@@ -6,8 +6,8 @@ import type { EvidenceRecord } from './types'
  * Records made from 0.12.0 name their file (`file_id`) and may have no page
  * (`page: null`, a file with no pages to cite) and no section (`section: null`,
  * text before a file's first heading). Records saved before have no `file_id`
- * and always a page and a section. A page-less or section-less record without a
- * file is malformed.
+ * and always a page and a section. The history API also serves an empty page when it
+ * has identified a pre-file record from a text-imported paper.
  */
 function isNonBlank(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
@@ -26,7 +26,7 @@ export function isEvidenceRecord(value: unknown): value is EvidenceRecord {
   return (
     typeof record.entity === 'string'
     && typeof record.verified_quote === 'string'
-    && (hasPage || (namesFile && record.page === null))
+    && (hasPage || ((namesFile || record.historical_page_suppressed === true) && record.page === null))
     && (hasSection || (namesFile && sectionEmpty))
     && typeof record.chunk_id === 'string'
   )

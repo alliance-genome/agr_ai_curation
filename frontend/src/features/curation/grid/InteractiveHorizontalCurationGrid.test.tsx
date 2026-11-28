@@ -602,6 +602,25 @@ describe('InteractiveHorizontalCurationGrid', () => {
     unsubscribe()
   })
 
+  it('shows the historical quote and section and dispatches no page hint', async () => {
+    const user = userEvent.setup()
+    const projection = evidenceProjection('old-quote', 'citation.authors')
+    projection.page_number = null
+    projection.anchor.page_number = null
+    renderGrid({ model: buildModel({ authorsEvidence: [projection] }) })
+    const navigate = vi.fn()
+    const unsubscribe = onPDFViewerNavigateEvidence(navigate)
+    try {
+      await user.click(screen.getByRole('button', { name: /^Show evidence and validation details for Authors:/ }))
+      const details = screen.getByRole('dialog', { name: /Authors:/ })
+      expect(within(details).getByText('Results')).toBeInTheDocument()
+      expect(within(details).queryByText(/Page 1/)).not.toBeInTheDocument()
+      expect(navigate.mock.lastCall?.[0].detail.command.pageNumber).toBeNull()
+    } finally {
+      unsubscribe()
+    }
+  })
+
   it('keeps every field evidence anchor independently focusable from one details popup', async () => {
     const user = userEvent.setup()
     const navigateEvidence = vi.fn()

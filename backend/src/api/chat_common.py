@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 
 from .auth import get_auth_dependency
+from ..lib.document_files.historical_evidence import display_evidence_record, owned_historical_text_papers
 from ..lib.evidence_search_text import with_fragment_search_texts
 from .chat_models import *
 from ..lib.chat_history_repository import (
@@ -993,7 +994,30 @@ def _history_table_notices(record: ChatMessageRecord) -> list[dict[str, Any]]:
     return notices
 
 
-def _serialize_message(record: ChatMessageRecord) -> ChatSessionMessageResponse:
+def _transcript_evidence_groups(payload: Any):
+    if isinstance(payload, dict):
+        for container in (payload, payload.get("data"), payload.get("details")):
+            if isinstance(container, dict) and isinstance(container.get("evidence_records"), list):
+                yield container
+
+
+def _serialize_transcript_messages(
+    messages: list[ChatMessageRecord], db: Session, user_id: str,
+) -> list[ChatSessionMessageResponse]:
+    document_ids = {
+        record["document_id"] for message in messages
+        for group in _transcript_evidence_groups(message.payload_json)
+        for record in group["evidence_records"]
+        if isinstance(record, dict) and isinstance(record.get("document_id"), str)
+        and record.get("page") == 1
+    }
+    text_papers = owned_historical_text_papers(db, document_ids, user_id)
+    return [_serialize_message(message, text_papers=text_papers) for message in messages]
+
+
+def _serialize_message(
+    record: ChatMessageRecord, *, text_papers: set[str] | frozenset[str] = frozenset(),
+) -> ChatSessionMessageResponse:
     """Convert a repository message row into the API detail payload."""
 
     payload_json: Dict[str, Any] | List[Any] | None = None
@@ -1012,6 +1036,17 @@ def _serialize_message(record: ChatMessageRecord) -> ChatSessionMessageResponse:
     elif isinstance(record.payload_json, list):
         payload_json = list(record.payload_json)
 
+    payload_json = with_fragment_search_texts(payload_json)
+    for group in _transcript_evidence_groups(payload_json):
+        for index, evidence in enumerate(group["evidence_records"]):
+            if not isinstance(evidence, dict):
+                continue
+            document_id = evidence.get("document_id")
+            if isinstance(document_id, str) and document_id in text_papers:
+                served = display_evidence_record(evidence, document_id)
+                if served is not evidence:
+                    group["evidence_records"][index] = {**served, "historical_page_suppressed": True}
+
     return ChatSessionMessageResponse(
         message_id=str(record.message_id),
         session_id=record.session_id,
@@ -1020,7 +1055,7 @@ def _serialize_message(record: ChatMessageRecord) -> ChatSessionMessageResponse:
         role=record.role,
         message_type=record.message_type,
         content=record.content,
-        payload_json=with_fragment_search_texts(payload_json),
+        payload_json=payload_json,
         trace_id=record.trace_id,
         created_at=record.created_at,
     )

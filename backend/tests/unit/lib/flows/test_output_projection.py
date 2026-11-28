@@ -2749,3 +2749,42 @@ def test_all_retired_is_explicit_complete_empty_only_from_verified_manifest(monk
     metadata["record_counts"] = {"active": 0, "retired": 0, "pending": 0}
     with pytest.raises(ValueError, match="no canonical object rows"):
         finalize_output_projection(bundle, plan)
+
+
+def test_new_flow_file_projects_old_evidence_before_renaming_columns(monkeypatch):
+    step = _completed_domain_step()
+    source = step["candidate"].payload_json["extracted_objects"][0]["evidence"][0]
+    source["page"] = 1
+    monkeypatch.setattr(output_projection_module, "owned_historical_text_papers", lambda *_: {"doc"})
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step], flow_name="Export", document_id="doc", user_id="owner",
+    )
+    result = apply_projection_plan(bundle, FlowOutputProjectionPlan(
+        format="csv", row_source="evidence", columns=[
+            FlowOutputColumnSpec(key="location", field_ref="evidence.page"),
+            FlowOutputColumnSpec(key="number", field_ref="artifact.step"),
+        ],
+    ))
+    assert result.rows == [{"location": "", "number": 1}]
+    assert bundle.rows_for_source("object")[0]["object.supporting_evidence"][0]["page"] is None
+    assert source["page"] == 1
+
+
+def test_new_flow_file_projects_the_page_in_both_declared_gene_columns(monkeypatch):
+    step = _completed_domain_step()
+    result = step["candidate"].payload_json
+    evidence = {"evidence_record_id": "E1", "page": 1, "verified_quote": "Original quote."}
+    payload = {"mention": "Example", "evidence_record_id": "E1", "page": 1}
+    result.update(extracted_objects=[{
+        "object_type": "gene_mention_evidence", "object_id": "gene-1",
+        "payload": payload, "evidence_record_ids": ["E1"],
+    }], metadata={"evidence_records": [evidence]})
+    monkeypatch.setattr(output_projection_module, "owned_historical_text_papers", lambda *_: {"doc"})
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step], flow_name="Export", document_id="doc", user_id="owner",
+    )
+    row, = bundle.rows_for_source("object")
+    assert row["object.pack.gene_mention_evidence.page"] is None
+    assert row["object.payload.page"] is None
+    assert row["object.supporting_evidence"][0]["page"] is None
+    assert payload["page"] == evidence["page"] == 1

@@ -6281,3 +6281,53 @@ def test_manual_candidate_evidence_stores_its_file(db_session):
     stored = db_session.scalars(select(EvidenceRecordModel)).one()
     assert stored.source_file_id == document.main_file.id
     assert response.candidate.evidence_anchors[0].file_id == str(document.main_file.id)
+
+
+def test_historical_text_paper_workspace_projects_page_and_preserves_the_draft(db_session, tmp_path, monkeypatch):
+    seeded = _create_domain_envelope_submission_session(
+        db_session, tmp_path=tmp_path, monkeypatch=monkeypatch,
+        payload={"artifact": {"title": "Example"}, "evidence_record_id": "E1", "page": 1},
+        object_evidence_record_ids=["E1"],
+        envelope_metadata={"evidence_records": [{
+            "evidence_record_id": "E1", "verified_quote": "Original quote.", "page": 1,
+            "section": "Results", "source_fragments": [{"text": "Original quote.", "page": 1}],
+        }]},
+    )
+    candidate = db_session.get(CurationCandidate, UUID(seeded["candidate_id"]))
+    paper = candidate.session.document
+    paper.source_provider = "abc_literature"
+    paper.main_file.source_markdown_path = "text/source.md"
+    candidate.draft.fields = [{
+        "field_key": "page", "value": 1, "seed_value": 1, "label": "Page", "read_only": True,
+        "metadata": {"field_metadata": {"evidence_locator_field": True}},
+    }]
+    db_session.commit()
+    for serialize in (serializer_module._candidate_payload, serializer_module._candidate_detail):
+        served = serialize(candidate)
+        projection, = served.evidence_anchor_projections
+        assert (projection.page_number, projection.anchor.page_number, projection.page_label) == (None, None, None)
+        assert projection.quote == "Original quote."
+        assert "page" not in projection.metadata["source_record"]["source_fragments"][0]
+        assert served.draft.fields[0].value is None
+    assert candidate.draft.fields[0]["value"] == 1
+    assert candidate.domain_envelope.envelope_json["metadata"]["evidence_records"][0]["page"] == 1
+
+
+def test_historical_text_paper_lookup_requires_the_owner_and_abc_text_import(db_session):
+    from src.lib.document_files.historical_evidence import owned_historical_text_papers
+
+    db_session.add(User(id=1, auth_sub="owner", email="owner@example.org", display_name="Owner",
+                        is_active=True, created_at=_now(), last_login=_now()))
+    paper = _create_document(db_session)
+    paper.source_provider = "abc_literature"
+    doc_id = str(paper.id)
+    assert owned_historical_text_papers(db_session, [doc_id], "owner") == set()
+
+    paper.main_file.source_markdown_path = "source.md"
+    db_session.commit()
+    assert owned_historical_text_papers(db_session, [doc_id], "owner") == {doc_id}
+    assert owned_historical_text_papers(db_session, [doc_id], "another-owner") == set()
+
+    paper.source_provider = "another-provider"
+    db_session.commit()
+    assert owned_historical_text_papers(db_session, [doc_id], "owner") == set()

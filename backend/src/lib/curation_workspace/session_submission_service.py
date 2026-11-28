@@ -39,6 +39,7 @@ from src.lib.curation_workspace.session_common import (
     active_groups_from_actor_claims,
     actor_user_id,
 )
+from src.lib.document_files.historical_evidence import historical_text_paper
 from src.lib.evidence_search_text import without_fragment_search_texts
 from src.lib.curation_workspace.session_queries import get_session_detail
 from src.lib.curation_workspace.session_ownership import owned_by, submission_not_found
@@ -1757,7 +1758,7 @@ def _base_submission_payload_context(
     session_row: ReviewSessionModel,
     ready_candidates: Sequence[CurationCandidate],
     session_validation: CurationValidationSnapshotSchema | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], PDFDocument | None]:
     for candidate in ready_candidates:
         require_candidate_conformance(db, candidate)
     document = db.get(PDFDocument, session_row.document_id)
@@ -1778,7 +1779,7 @@ def _base_submission_payload_context(
             else None
         ),
         "warnings": dedupe(warnings),
-    }
+    }, document
 
 
 def _submission_payload_context(
@@ -1790,7 +1791,7 @@ def _submission_payload_context(
     domain_context: _DomainEnvelopeSubmissionContext | None = None,
     readiness: Sequence[CurationCandidateSubmissionReadiness] = (),
 ) -> dict[str, Any]:
-    payload_context = _base_submission_payload_context(
+    payload_context, _ = _base_submission_payload_context(
         db=db,
         session_row=session_row,
         ready_candidates=ready_candidates,
@@ -1837,7 +1838,7 @@ def _export_submission_payload_context(
     domain_context: _DomainEnvelopeSubmissionContext | None = None,
     readiness: Sequence[CurationCandidateSubmissionReadiness] = (),
 ) -> dict[str, Any]:
-    payload_context = _base_submission_payload_context(
+    payload_context, document = _base_submission_payload_context(
         db=db,
         session_row=session_row,
         ready_candidates=ready_candidates,
@@ -1864,6 +1865,7 @@ def _export_submission_payload_context(
 
     return {
         **payload_context,
+        "historical_text_document_id": historical_text_paper(document),
         "candidate_ids": candidate_ids,
         "candidate_count": len(candidate_ids),
         "candidates": export_candidates,
@@ -2075,7 +2077,7 @@ def _non_envelope_candidate_submission_intent(
     """Return core-owned curator content without derived validation/lifecycle state."""
 
     # The fingerprint hashes stored content only, never the served search text.
-    material = without_fragment_search_texts(_candidate_payload(candidate).model_dump(mode="json"))
+    material = without_fragment_search_texts(_candidate_payload(candidate, display_pages=False).model_dump(mode="json"))
     for key in ("created_at", "updated_at", "last_reviewed_at"):
         material.pop(key, None)
     material.pop("validation", None)

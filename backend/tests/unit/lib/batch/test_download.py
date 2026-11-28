@@ -137,7 +137,7 @@ def test_paths_order_bytes_duplicates_and_closed_sql(monkeypatch, tmp_path):
     root = tmp_path / "outputs"
     root.mkdir()
     valid = root / "ok.csv"
-    valid.write_bytes(b"a,b\n1,2\n")
+    valid.write_bytes(b"Evidence page,Flow step\r\n1,1\r\n")
     secret = tmp_path / "secret"
     secret.write_bytes(b"secret")
     (root / "escape").symlink_to(secret)

@@ -26,6 +26,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PostgresUUID
 from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
 
 from src.models.sql.database import Base
+from src.models.sql.pdf_document import PDFDocument
 from src.schemas.curation_workspace import (
     CurationActionType,
     CurationActorType,
@@ -181,6 +182,7 @@ class CurationReviewSession(Base):
         onupdate=func.now(),
     )
 
+    document: Mapped[PDFDocument] = relationship(viewonly=True)
     candidates: Mapped[list["CurationCandidate"]] = relationship(
         "CurationCandidate",
         back_populates="session",

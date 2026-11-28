@@ -25,6 +25,7 @@ from ..lib.agent_studio.tool_idea_service import get_primary_project_id_for_user
 
 from .auth import get_auth_dependency
 from ..lib.http_errors import raise_sanitized_http_exception
+from ..lib.document_files.historical_evidence import owned_historical_text_papers
 from ..lib.flows.evidence_export import (
     FlowEvidenceExportFormat,
     FlowRunEvidenceExportDataError,
@@ -749,6 +750,9 @@ async def export_flow_evidence(
             flow_run_id=flow_run_id,
             extraction_results=extraction_results,
             export_format=export_format,
+            text_papers=owned_historical_text_papers(
+                db, (record.document_id for record in extraction_results), auth_user_id,
+            ),
         )
     except FlowRunEvidenceExportNotFoundError as exc:
         raise_sanitized_http_exception(

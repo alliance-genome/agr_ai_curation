@@ -10,6 +10,7 @@ import re
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
 from pydantic import BaseModel, Field
+from src.lib.document_files.historical_evidence import display_evidence_record, owned_historical_text_papers
 from src.lib.export_accounting import ExportAccounting
 
 from src.lib.config.agent_loader import get_agent_definition_for_package
@@ -988,7 +989,8 @@ def _explicit_evidence_records(item: Mapping[str, Any]) -> list[Mapping[str, Any
 
 def _attach_source_linked_evidence(
     rows: list[dict[str, Any]], items: Sequence[Mapping[str, Any]], payload: Any,
-) -> None:
+    text_document_id: str | None = None,
+) -> set[str]:
     """Expose exact saved quote/location records beside each source statement.
 
     Joins are scoped to this artifact and explicit evidence IDs. Never join on
@@ -998,6 +1000,7 @@ def _attach_source_linked_evidence(
     from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
 
     snapshot = EvidenceSnapshot.from_payload(payload if isinstance(payload, Mapping) else {}, items)
+    suppressed = set()
     for row, item in zip(rows, items):
         evidence, issues = [], []
         for identity in _object_evidence_record_ids(item):
@@ -1005,9 +1008,13 @@ def _attach_source_linked_evidence(
             if problem:
                 issues.append({"evidence_record_id": identity, "status": problem})
             else:
-                evidence.append(record)
+                served = display_evidence_record(record, text_document_id)
+                if served is not record:
+                    suppressed.add(identity)
+                evidence.append(served)
         row["object.supporting_evidence"] = evidence
         row["object.evidence_link_issues"] = issues
+    return suppressed
 
 
 def _evidence_rows_from_records(
@@ -1015,6 +1022,7 @@ def _evidence_rows_from_records(
     artifact_context: Mapping[str, Any],
     object_row: Mapping[str, Any] | None,
     records: Sequence[Mapping[str, Any]],
+    text_document_id: str | None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     object_context = (
@@ -1029,7 +1037,8 @@ def _evidence_rows_from_records(
             "object.pending_ref_id": "",
         }
     )
-    for record in records:
+    for source in records:
+        record = display_evidence_record(dict(source), text_document_id)
         row: dict[str, Any] = dict(artifact_context)
         row.update(object_context)
         row.update(
@@ -1201,6 +1210,7 @@ def _evidence_rows_from_step_records(
     artifact_context: Mapping[str, Any],
     object_rows: Sequence[Mapping[str, Any]],
     records: Sequence[Mapping[str, Any]],
+    text_document_id: str | None,
 ) -> tuple[list[dict[str, Any]], int]:
     rows: list[dict[str, Any]] = []
     unassociated = 0
@@ -1213,6 +1223,7 @@ def _evidence_rows_from_step_records(
                 artifact_context=artifact_context,
                 object_row=object_row,
                 records=[record],
+                text_document_id=text_document_id,
             )
         )
     return rows, unassociated
@@ -1546,6 +1557,7 @@ def _build_artifact_from_step(
     *,
     user_id: str | None = None,
     source_document_id: str | None = None,
+    text_document_id: str | None = None,
     profile_resolver: ProfileResolver | None = None,
     packaged_sources: dict[tuple[str, str], Any] | None = None,
     review_reasons: bool = True,
@@ -1726,7 +1738,7 @@ def _build_artifact_from_step(
         profile_fields=profile_fields,
     )
     rows_by_source["object"] = object_rows
-    _attach_source_linked_evidence(object_rows, object_items, payload)
+    suppressed_ids = _attach_source_linked_evidence(object_rows, object_items, payload, text_document_id)
     # Derive review status from findings, including older persisted envelopes
     # whose lifecycle status was promoted by one successful field lookup.
     if isinstance(payload, Mapping):
@@ -1744,6 +1756,7 @@ def _build_artifact_from_step(
                 artifact_context=artifact_context,
                 object_row=object_row,
                 records=_explicit_evidence_records(object_item),
+                text_document_id=text_document_id,
             )
         )
         rows_by_source["validation_finding"].extend(
@@ -1759,6 +1772,7 @@ def _build_artifact_from_step(
                 artifact_context=artifact_context,
                 object_row=None,
                 records=_explicit_evidence_records(payload),
+                text_document_id=text_document_id,
             )
         )
         payload_metadata = payload.get("metadata")
@@ -1768,6 +1782,7 @@ def _build_artifact_from_step(
                     artifact_context=artifact_context,
                     object_row=None,
                     records=_explicit_evidence_records(payload_metadata),
+                    text_document_id=text_document_id,
                 )
             )
         rows_by_source["validation_finding"].extend(
@@ -1792,6 +1807,7 @@ def _build_artifact_from_step(
             artifact_context=artifact_context,
             object_rows=object_rows,
             records=step_evidence_records,
+            text_document_id=text_document_id,
         )
         rows_by_source["evidence"].extend(
             step_evidence_rows
@@ -1883,9 +1899,17 @@ def _build_artifact_from_step(
                 )
                 for item in object_items
             ]
+        from src.lib.domain_packs.materialization import project_object_evidence_pages
+
         for row, item in zip(rows_by_source["object"], object_items):
             effective = source.effective_item(item) if source is not None else item
             if source is not None:
+                served = project_object_evidence_pages(
+                    effective, source.evidence_page_paths.get(item.get("object_type"), ()), suppressed_ids,
+                )
+                if served is not effective and "object.payload.page" in row:
+                    row["object.payload.page"] = served["payload"]["page"]
+                effective = served
                 _read_payload_refs_effectively(
                     row, effective, source.resolvable_fields.get(str(item.get("object_type") or ""), {}),
                 )
@@ -2107,6 +2131,7 @@ def build_flow_output_artifact_bundle(
 ) -> FlowOutputArtifactBundle:
     """Build the canonical projection bundle from completed flow steps."""
 
+    text_papers = owned_historical_text_papers(None, [document_id], user_id)
     packaged_sources: dict[tuple[str, str], Any] = {}
     artifacts = [
         artifact
@@ -2114,6 +2139,7 @@ def build_flow_output_artifact_bundle(
         if (artifact := _build_artifact_from_step(
             step, profile_resolver=profile_resolver, packaged_sources=packaged_sources,
             user_id=user_id, source_document_id=document_id, review_reasons=review_reasons,
+            text_document_id=document_id if document_id in text_papers else None,
         )) is not None
     ]
     return _build_artifact_bundle(
@@ -2183,13 +2209,15 @@ def build_extraction_result_artifact_bundle(
         _step_from_extraction_result(extraction_result, step_number=index)
         for index, extraction_result in enumerate(extraction_results, start=1)
     ]
+    text_papers = owned_historical_text_papers(None, (r.document_id for r in extraction_results), user_id)
     packaged_sources: dict[tuple[str, str], Any] = {}
     artifacts = [
         artifact
-        for step in completed_steps
+        for step, record in zip(completed_steps, extraction_results, strict=True)
         if (artifact := _build_artifact_from_step(
             step, profile_resolver=profile_resolver, packaged_sources=packaged_sources,
             user_id=user_id, source_document_id=document_id,
+            text_document_id=record.document_id if record.document_id in text_papers else None,
         )) is not None
     ]
     return _build_artifact_bundle(

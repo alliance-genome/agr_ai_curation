@@ -6,6 +6,8 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from src.lib.document_files.historical_evidence import pre_file_text_evidence
+from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
 from src.lib.curation_workspace.export_adapters.base import (
     DeterministicExportAdapter,
     ExportBundleArtifact,
@@ -74,6 +76,7 @@ def build_gene_mention_evidence_export(
     envelope: DomainEnvelope,
     *,
     selected_object_ids: Sequence[str] | None = None,
+    historical_text_document_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the Alliance gene validated-reference/evidence export payload."""
 
@@ -83,13 +86,12 @@ def build_gene_mention_evidence_export(
         )
 
     selected = set(selected_object_ids or ())
-    evidence_files = {
-        record.get("evidence_record_id"): record.get("file_id")
-        for record in envelope.metadata.get("evidence_records") or []
-        if isinstance(record, Mapping)
-    }
+    sources = EvidenceSnapshot.from_payload(envelope.metadata)
     records = [
-        _gene_evidence_record(domain_object, evidence_files=evidence_files)
+        _gene_evidence_record(
+            domain_object, source=sources.resolve(domain_object.payload.get("evidence_record_id"))[0],
+            text_document_id=historical_text_document_id,
+        )
         for domain_object in envelope.extracted_objects
         if domain_object.object_type == GENE_MENTION_EVIDENCE_OBJECT_TYPE
         and (not selected or stable_object_id(domain_object) in selected)
@@ -142,6 +144,7 @@ class GeneMentionEvidenceExportAdapter(DeterministicExportAdapter):
             export_payload = build_gene_mention_evidence_export(
                 envelope,
                 selected_object_ids=selected_object_ids_for_snapshot,
+                historical_text_document_id=export_context.historical_text_document_id,
             )
             records.extend(export_payload["records"])
 
@@ -180,7 +183,8 @@ class GeneMentionEvidenceExportAdapter(DeterministicExportAdapter):
 def _gene_evidence_record(
     domain_object: CuratableObjectEnvelope,
     *,
-    evidence_files: Mapping[str, Any],
+    source: Mapping[str, Any] | None,
+    text_document_id: str | None,
 ) -> dict[str, Any]:
     """One export record; an unresolved gene is exported as explicitly unresolved.
 
@@ -209,7 +213,7 @@ def _gene_evidence_record(
 
     evidence = {
         field: (
-            _required_locator(domain_object.payload, evidence_files, field)
+            _required_locator(domain_object.payload, source, field, text_document_id)
             if field in ("page", "section")
             else _required_payload_value(domain_object.payload, field)
         )
@@ -242,18 +246,20 @@ def _gene_evidence_record(
 
 
 def _required_locator(
-    payload: Mapping[str, Any], evidence_files: Mapping[str, Any], field_path: str
+    payload: Mapping[str, Any], source: Mapping[str, Any] | None, field_path: str,
+    text_document_id: str | None,
 ) -> Any:
-    """Page or section, required unless the evidence record names a file (ALL-1460).
+    """Validated locator, including empty pages on pre-file provider-text evidence."""
 
-    The key stays in the export: null when the file has no page numbers there, or
-    no heading before the quote.
-    """
+    if field_path == "page" and source is not None and pre_file_text_evidence(source, text_document_id):
+        pages = (payload.get("page"), source.get("page"))
+        if all(page is None or (type(page) is int and page == 1) for page in pages):
+            return None
 
     located = {
         "page": payload.get("page"),
         "section": payload.get("section"),
-        "file_id": evidence_files.get(payload.get("evidence_record_id")),
+        "file_id": source.get("file_id") if source else None,
     }
     rule = evidence_record_page if field_path == "page" else evidence_record_section
     valid, value = rule(located)

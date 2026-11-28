@@ -2051,6 +2051,34 @@ def _payload_container(payload: Mapping[str, Any], container_path: str) -> Any:
     return None if value is _MISSING else value
 
 
+def evidence_page_record_id(payload: Mapping[str, Any], field_path: str) -> str | None:
+    """Identify the evidence record owning a declared page field, including nested locators."""
+    parent_path, _, key = field_path.rpartition(".")
+    if key != "page":
+        return None
+    parent = _payload_container(payload, parent_path)
+    return _optional_string(parent.get("evidence_record_id")) if isinstance(parent, Mapping) else None
+
+
+def project_object_evidence_pages(
+    item: dict[str, Any], paths: Iterable[str], suppressed: set[str],
+) -> dict[str, Any]:
+    """Project declared page fields before selecting scalar or compound export columns."""
+    if not suppressed:
+        return item
+    payload = item.get("payload", {})
+    changed_paths = [
+        path for path in paths
+        if evidence_page_record_id(payload, path) in suppressed and _payload_value(payload, path) == 1
+    ]
+    if not changed_paths:
+        return item
+    served = copy.deepcopy(payload)
+    for path in changed_paths:
+        _set_payload_value(served, path, None)
+    return {**item, "payload": served}
+
+
 def _format_field_path(parts: Sequence[str | int]) -> str:
     text = ""
     for part in parts:

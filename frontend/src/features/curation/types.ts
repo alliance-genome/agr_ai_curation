@@ -401,6 +401,7 @@ export interface EvidenceSourceFragment {
 }
 
 export interface EvidenceRecord {
+  historical_page_suppressed?: true
   entity: string
   verified_quote: string
   /** Null when the file has no pages to cite (text files, PDF supplements without page data). */

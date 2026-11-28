@@ -279,7 +279,9 @@ describe('PdfViewer with a paper\'s files', () => {
       await showFourFilePaper()
       installPdfApp(MAIN_PAGES)
 
-      act(() => { dispatchPDFViewerNavigateEvidence(chatCommand({})) })
+      const command = chatCommand({ page: null, historical_page_suppressed: true })
+      expect(command.pageNumber).toBeNull()
+      act(() => { dispatchPDFViewerNavigateEvidence(command) })
 
       expect(await screen.findAllByText('This evidence was saved before files were recorded')).not.toHaveLength(0)
       expect(fuzzyMatchPdfEvidenceQuote).not.toHaveBeenCalled()

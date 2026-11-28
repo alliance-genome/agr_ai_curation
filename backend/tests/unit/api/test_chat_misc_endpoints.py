@@ -3131,3 +3131,29 @@ async def test_nonstream_review_stop_saves_interruption_without_reporting_crash(
                                        {"sub": "user-1", "cognito:groups": []}, db=_db_stub(commits=[]))
     assert "review was stopped" in response.response
     assert notices[0]["failure_state"] == "turn_interrupted"
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["assistant", "flow-step"])
+def test_history_projects_the_old_page_using_each_quotes_own_document(monkeypatch, nested):
+    first, second = str(uuid4()), str(uuid4())
+    sources = [{"document_id": first, "page": 1, "chunk_id": "piece-1"},
+               {"document_id": second, "page": 1, "chunk_id": "piece-2"},
+               {"document_id": first, "page": 1, "file_id": "new-file"}]
+    group = {"evidence_records": sources}
+    row = ChatMessageRecord(message_id=uuid4(), session_id="session", chat_kind=ASSISTANT_CHAT_KIND,
+                            turn_id="turn", role="flow" if nested else "assistant",
+                            message_type="flow_step_evidence" if nested else "text", content="",
+                            payload_json={"details": group} if nested else group, trace_id=None, created_at=_ts(9, 32))
+
+    def lookup(db, ids, owner):
+        assert ids == {first, second}
+        assert owner == "owner"
+        return {first}
+
+    monkeypatch.setattr(chat_common, "owned_historical_text_papers", lookup)
+    message, = chat_common._serialize_transcript_messages([row], object(), "owner")
+    payload = message.payload_json["details"] if nested else message.payload_json
+    assert payload["evidence_records"] == [
+        {**sources[0], "page": None, "historical_page_suppressed": True}, *sources[1:],
+    ]
+    assert sources[0]["page"] == 1

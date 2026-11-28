@@ -16,7 +16,9 @@ from src.lib.curation_adapters.entity_tag_bridge import (
     TOPIC_FIELD_KEYS,
 )
 from src.lib.curation_workspace.evidence_quality import summarize_evidence_records
+from src.lib.document_files.historical_evidence import display_evidence_record, historical_text_paper
 from src.lib.domain_packs.materialization import (
+    evidence_page_record_id,
     project_evidence_anchor_projections,
     project_validation_summary_projections,
     stable_object_id,
@@ -428,6 +430,51 @@ def _domain_validation_summary_projections(
     )
 
 
+def _display_candidate_evidence(
+    payload: CurationCandidatePayload, candidate: CurationCandidate,
+) -> CurationCandidatePayload:
+    """Project the saved locators on the response, including the viewer's nested anchor."""
+    text_document_id = historical_text_paper(candidate.session.document)
+    if text_document_id is None:
+        return payload
+    suppressed = set()
+    for projection in payload.evidence_anchor_projections:
+        source = projection.metadata["source_record"]
+        if projection.document_id != text_document_id:
+            continue
+        served = display_evidence_record(source, text_document_id)
+        if served is source:
+            continue
+        suppressed.add(projection.evidence_record_id)
+        projection.page_number = projection.anchor.page_number = None
+        projection.page_label = projection.anchor.page_label = None
+        projection.metadata["source_record"] = served
+    for record in payload.evidence_anchors:
+        if record.source.value == "extracted" and record.file_id is None and record.anchor.page_number == 1:
+            record.anchor.page_number = record.anchor.page_label = None
+    if suppressed:
+        envelope = _candidate_domain_envelope(candidate)
+        if envelope is None:
+            return payload
+        domain_object = next(obj for obj in envelope.extracted_objects if stable_object_id(obj) == candidate.object_id)
+        for field in payload.draft.fields:
+            metadata = field.metadata.get("field_metadata", {})
+            if not field.read_only:
+                continue
+            if metadata.get("evidence_locator_field") is True:
+                if evidence_page_record_id(domain_object.payload, field.field_key) in suppressed:
+                    if field.value == 1:
+                        field.value = None
+                    if field.seed_value == 1:
+                        field.seed_value = None
+            if metadata.get("render_as") == "evidence-locator":
+                for attr in ("value", "seed_value"):
+                    value = getattr(field, attr)
+                    if isinstance(value, dict) and value.get("evidence_record_id") in suppressed:
+                        setattr(field, attr, display_evidence_record(value, text_document_id))
+    return payload
+
+
 def _candidate_detail(candidate: CurationCandidate) -> CurationCandidatePayload:
     draft = _draft_detail(candidate.draft)
     if draft is None:
@@ -445,7 +492,7 @@ def _candidate_detail(candidate: CurationCandidate) -> CurationCandidatePayload:
         ),
     )
 
-    return CurationCandidatePayload(
+    payload = CurationCandidatePayload(
         candidate_id=str(candidate.id),
         execution_receipt=getattr(candidate, "execution_receipt", None),
         session_id=str(candidate.session_id),
@@ -476,6 +523,7 @@ def _candidate_detail(candidate: CurationCandidate) -> CurationCandidatePayload:
         last_reviewed_at=candidate.last_reviewed_at,
         metadata=dict(candidate.candidate_metadata or {}),
     )
+    return _display_candidate_evidence(payload, candidate)
 
 
 def _submission_payload(record: SubmissionModel) -> SubmissionPayloadContract | None:
@@ -1042,12 +1090,12 @@ def _entity_tag_payload(candidate: CurationCandidatePayload) -> CurationEntityTa
     )
 
 
-def _candidate_payload(candidate: CurationCandidate) -> CurationCandidatePayload:
+def _candidate_payload(candidate: CurationCandidate, *, display_pages: bool = True) -> CurationCandidatePayload:
     evidence_records = [
         _candidate_evidence_record(record)
         for record in candidate.evidence_anchors
     ]
-    return CurationCandidatePayload(
+    payload = CurationCandidatePayload(
         candidate_id=str(candidate.id),
         execution_receipt=getattr(candidate, "execution_receipt", None),
         session_id=str(candidate.session_id),
@@ -1080,6 +1128,9 @@ def _candidate_payload(candidate: CurationCandidate) -> CurationCandidatePayload
         last_reviewed_at=candidate.last_reviewed_at,
         metadata=dict(candidate.candidate_metadata or {}),
     )
+
+    return _display_candidate_evidence(payload, candidate) if display_pages else payload
+
 
 __all__ = [
     "build_action_log_entry",

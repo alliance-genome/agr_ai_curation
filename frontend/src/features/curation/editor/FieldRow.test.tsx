@@ -232,6 +232,16 @@ describe('FieldRow', () => {
     expect(onChange).toHaveBeenCalledWith('DOID:1234567')
   })
 
+  it.each([null, 1])('renders the served value of the read-only page field (%s)', (page) => {
+    renderFieldRow({ field: createField({
+      field_key: 'page', label: 'Page', field_type: 'integer', value: page, seed_value: page,
+      read_only: true, metadata: { field_metadata: { render_as: 'evidence-locator' } },
+    }) })
+
+    expect(screen.queryByText('1') !== null).toBe(page === 1)
+    expect(screen.queryByText('null')).not.toBeInTheDocument()
+  })
+
   it('supports adapter-owned custom input renderers', () => {
     const onChange = vi.fn()
 
