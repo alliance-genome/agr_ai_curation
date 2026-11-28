@@ -41,7 +41,7 @@ or another reference-level source rather than from the matched PDF bytes.
 | One authorized ABC main-PDF MD5 match without canonical Markdown | Request/poll ABC conversion, then import provider Markdown once main text is available. Do not silently run local PDFX for the known ABC main paper. |
 | One authorized ABC supplement MD5 match | Process the exact curator-uploaded supplement with local PDFX. Do not substitute reference-main converted Markdown. |
 | Multiple accessible ABC source matches | Stop as ambiguous and ask for a more specific identifier/import path. |
-| Source match inaccessible | Stop as access denied. Do not retry through a service-token bypass. |
+| Source match inaccessible | Stop as access denied (`document_source_access_denied`, HTTP 403). Keep distinct from `no_match` even when an authenticated curator has no authorized groups (ALL-1343), and never fall through to local PDF processing or retry through a service-token bypass. |
 
 This preserves the useful old behavior for genuinely unknown PDFs while avoiding
 repeated AI Curation-local extraction for papers ABC already knows about.
@@ -57,6 +57,10 @@ resolution:
   has been resolved and source-PDF-derived access has been applied.
 - If canonical Markdown already exists, import it directly and do not request
   conversion.
+- Keeping `access_denied` (`document_source_access_denied`) distinct from
+  `no_source_artifact` and `reference_not_found` is intentional product
+  behavior (ALL-1343) so authenticated curators without an authorized group on
+  a restricted paper know to verify group access.
 
 ## Conversion Response Mapping
 
@@ -68,7 +72,7 @@ ABC exposes provider conversion state through the `conversion_request` response:
 | `status=running` with a normalized `converted_merged_main` class or `per_file_progress[].converted.file_class=converted_merged_main` | Re-list reference files and import the canonical main Markdown if available. The ABC adapter translates its private per-MOD readiness payload into the normalized class signal. |
 | `status=converted` with canonical main Markdown | Re-list/download/import provider Markdown. |
 | `status=converted` but no canonical main Markdown | Fail locally with a clear missing-main-text message. |
-| `status=failed` | Fail locally with sanitized ABC error/progress details. |
+| `status=failed` | If an authorized canonical main Markdown artifact is listed for this paper, import it; otherwise fail locally with aggregate-only ABC failure wording (optional job ID only; never expose other files' names or error text) and log per-file details server-side. |
 | `status=no_sources` | Fail locally as no convertible provider source files. |
 
 The ABC adapter owns interpretation of all three main-text readiness signals,
@@ -117,9 +121,15 @@ endpoint names:
 - Provider hooks own conversion readiness, canonical-main identification, and
   main-text ranking. Reusable upload/import code applies only the normalized
   `AVAILABLE` requirement and provider-declared hooks.
-- Provider-neutral metadata such as `converted_classes` and
-  `per_file_progress` may be sanitized into local job metadata for UI/debugging.
-  ABC per-MOD status remains private to the adapter.
+- User-visible local job metadata under `metadata.document_source` keeps only
+  aggregate `conversion_status` and optional `conversion_job_id` (ALL-1343).
+  Because `conversion_request` is reference-wide, `per_file_progress`,
+  `converted_classes`, and raw provider `error_message` stay server-side only
+  (logged server-side; enforced by `PdfJobResponse` metadata allowlisting and
+  scrubbed from historical job/paper/file rows by Alembic revision
+  `e1343a1b2c3d`). ABC per-MOD status remains private to the adapter and never
+  changes curator-visible progress before this import selects an authorized
+  artifact.
 - Providers without conversion support can return ready text, PDF-only/source
   artifacts, or no match according to their own capability.
 

@@ -382,7 +382,9 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
 
     def conversion_progress_percentage(self, result: SourceConversionResult) -> int:
         if result.status is SourceConversionStatus.RUNNING:
-            return 35 if self.conversion_exposes_main_text(result) else 20
+            # Never vary progress on reference-wide readiness hints before this
+            # import selects an authorized main artifact (ALL-1343).
+            return 20
         if result.status is SourceConversionStatus.CONVERTED:
             return 35
         if result.status in {
@@ -393,11 +395,10 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         return 15
 
     def conversion_progress_message(self, result: SourceConversionResult) -> str:
-        if self.conversion_exposes_main_text(result):
-            return "ABC Literature main text is ready; importing converted Markdown"
         if result.status is SourceConversionStatus.RUNNING:
-            # No file count: the main paper's wait reads ABC's listing and does not
-            # refresh this answer, so a count would go stale (owner, 23 Nov 2026).
+            # No file count (owner, 23 Nov 2026) and no reference-wide readiness
+            # hint: another group's conversion must not change curator-visible
+            # progress before this import selects an authorized artifact (ALL-1343).
             return "ABC Literature conversion running"
         if result.status is SourceConversionStatus.CONVERTED:
             return "ABC Literature conversion completed; locating converted Markdown"
@@ -408,21 +409,16 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         return "Waiting for ABC Literature conversion status"
 
     def conversion_failure_message(self, result: SourceConversionResult) -> str:
-        if result.error_message:
-            return result.error_message
-        failures = []
-        for progress in result.per_file_progress:
-            if str(progress.get("status") or "").strip().lower() != "failed":
-                continue
-            source = progress.get("source")
-            source_name = source.get("display_name") if isinstance(source, Mapping) else None
-            error = progress.get("error")
-            if source_name and error:
-                failures.append(f"{source_name}: {error}")
-            elif error:
-                failures.append(str(error))
-        if failures:
-            return "; ".join(failures)
+        """Return aggregate-only ABC conversion failure wording safe for curators.
+
+        ABC's ``conversion_request`` endpoint is reference-wide, so ``error_message``
+        and ``per_file_progress`` can name or describe failures on files restricted
+        to other groups (ALL-1343). Keep only the aggregate failure state and optional
+        conversion job ID here; per-file details are logged server-side only.
+        """
+        job_id = (result.job_id or "").strip()
+        if job_id:
+            return f"ABC Literature conversion failed (job {job_id})"
         return "ABC Literature conversion failed"
 
     def conversion_file_statuses(

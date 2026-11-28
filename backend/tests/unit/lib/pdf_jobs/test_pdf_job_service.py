@@ -1025,3 +1025,50 @@ def test_start_supplement_wait_job_uses_persisted_paper_filename(
     assert stage_job.filename == "persisted-paper.pdf"
     assert session.added[0].filename == "persisted-paper.pdf"
     assert session.commit_calls == 1
+
+
+def test_get_job_strips_legacy_per_file_conversion_details_from_response_metadata(monkeypatch):
+    """ALL-1343: PdfJobResponse strips legacy per-file conversion metadata on read."""
+    job = _build_job(status=PdfJobStatus.FAILED.value)
+    job.metadata_json = {
+        "document_source": {
+            "provider": "abc_literature",
+            "conversion_status": "failed",
+            "conversion_job_id": "abc-job-99",
+            "converted_markdown_status": "access_denied",
+            "text_source": "local_pdf",
+            "converted_classes": ["converted_merged_main", "converted_merged_supplement"],
+            "conversion_error_message": "WB_secret.docx: parser failure",
+            "per_mod_status": [{"mod": "WB", "main_converted": True}],
+            "per_file_progress": [
+                {
+                    "source": {"display_name": "WB_secret.pdf", "file_class": "main"},
+                    "status": "failed",
+                    "error": "WB internal error",
+                }
+            ],
+        },
+        "supplements": [{"provider_file_id": "10", "state": "added"}],
+    }
+    session = _FakeSession([job])
+    monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
+
+    response = service_module.get_job(
+        job_id=job.id,
+        user_id=job.user_id,
+        reconcile_stale=False,
+    )
+
+    assert response is not None
+    assert response.metadata == {
+        "document_source": {
+            "provider": "abc_literature",
+            "conversion_status": "failed",
+            "conversion_job_id": "abc-job-99",
+            "converted_markdown_status": "access_denied",
+            "text_source": "local_pdf",
+        },
+        "supplements": [{"provider_file_id": "10", "state": "added"}],
+    }
+    # Does not mutate the stored ORM dict in place.
+    assert "per_file_progress" in job.metadata_json["document_source"]

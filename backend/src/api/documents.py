@@ -55,6 +55,7 @@ from ..lib.http_errors import log_exception, raise_sanitized_http_exception
 from ..lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from ..lib.observability.sentry import hash_sentry_identifier
 from ..lib.pdf_jobs import service as pdf_job_service
+from ..schemas.pdf_jobs import sanitize_pdf_job_metadata
 from ..lib.pdf_jobs.upload_execution_service import (
     UploadExecutionService,
 )
@@ -350,7 +351,7 @@ def _status_snapshot_from_job(job: Any) -> dict[str, Any]:
         "status": mapped_status,
         "updated_at": job.updated_at.isoformat() if job.updated_at else datetime.now(timezone.utc).isoformat(),
         "is_terminal": job.status in _TERMINAL_PDF_JOB_STATUSES,
-        "metadata": getattr(job, "metadata", None),
+        "metadata": sanitize_pdf_job_metadata(getattr(job, "metadata", None)),
     }
 
 
@@ -909,7 +910,7 @@ def _pipeline_payload_from_job(job: Any) -> dict[str, Any] | None:
         "completed_at": completed_at,
         "progress_percentage": payload.get("progress_percentage", 0),
         "message": payload.get("message"),
-        "metadata": payload.get("metadata"),
+        "metadata": sanitize_pdf_job_metadata(payload.get("metadata")),
         "error_count": 1 if payload.get("status") == PdfJobStatus.FAILED.value else 0,
         "stage_results": [],
     }

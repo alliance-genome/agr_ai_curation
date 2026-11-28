@@ -835,6 +835,92 @@ async def test_intake_upload_enabled_provider_no_match_falls_back_to_local_pdf_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("authorized_group_ids", "provider_groups"),
+    [((), ()), (("WB",), ("WBStaff",))],
+    ids=["no_groups", "other_group"],
+)
+async def test_intake_upload_restricted_checksum_returns_access_denied_and_never_falls_through(
+    tmp_path,
+    monkeypatch,
+    authorized_group_ids: tuple[str, ...],
+    provider_groups: tuple[str, ...],
+):
+    """ALL-1343: restricted checksum upload returns 403 ACCESS_DENIED (distinct
+    from NO_MATCH) even when an authenticated curator has no authorized groups,
+    and never falls through to local PDF processing."""
+    monkeypatch.setattr(
+        upload_intake_module,
+        "get_document_source_provider_metadata",
+        lambda provider_id: {"display_label": "Example Literature"}
+        if provider_id == "fake_provider"
+        else None,
+    )
+    session = _FakeSession()
+    dispatch = _DispatchRecorder()
+    provider = _FakeDocumentSourceProvider()
+    provider.provider_id = "fake_provider"
+    create_document_calls = []
+    create_job_calls = []
+
+    async def _selector(**kwargs):
+        return ChecksumImportDecision(
+            status=ChecksumImportDecisionStatus.ACCESS_DENIED,
+            provider=kwargs["provider"].provider_id,
+            checksum=kwargs["checksum"],
+            message="No checksum matches are accessible to this curator",
+        )
+
+    async def _create_document(user_sub, document):
+        create_document_calls.append((user_sub, document.id))
+
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: session,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(
+            storage_path=storage_path,
+            checksum="sha256-restricted",
+        ),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=_create_document,
+        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **kwargs: create_job_calls.append(kwargs) or SimpleNamespace(job_id="job-1"),
+        tenant_name_resolver=lambda _sub: "tenant-user-1",
+        document_source_import_enabled_fn=lambda: True,
+        document_source_provider_factory=lambda: provider,
+        checksum_import_selector=_selector,
+    )
+
+    with pytest.raises(UploadIntakeProviderDecisionError) as exc_info:
+        await service.intake_upload(
+            background_tasks=BackgroundTasks(),
+            file=UploadFile(filename="restricted.pdf", file=BytesIO(b"%PDF-1.7")),
+            user={"sub": "user-1"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                provider_groups=provider_groups,
+                authorized_group_ids=authorized_group_ids,
+                curator_token="curator-token",
+            ),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail["error"] == "document_source_access_denied"
+    assert exc_info.value.detail["status"] == ChecksumImportDecisionStatus.ACCESS_DENIED.value
+    assert provider.closed is True
+    assert create_document_calls == []
+    assert create_job_calls == []
+    assert dispatch.calls == []
+    assert dispatch.provider_markdown_calls == []
+    assert dispatch.provider_conversion_calls == []
+    assert session.commit_calls == 0
+    assert not any((tmp_path / "user-1").iterdir())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reporting_fails", [False, True])
 async def test_checksum_provider_failure_reports_sanitized_503(tmp_path, monkeypatch, caplog, reporting_fails):
     sensitive = "synthetic-private-provider-response"

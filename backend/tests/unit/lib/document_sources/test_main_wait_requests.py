@@ -226,16 +226,26 @@ async def test_a_paper_abc_converts_is_imported_with_no_further_conversion_reque
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_one_request(monkeypatch, quiet):
+async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_one_request(
+    monkeypatch, quiet, caplog,
+):
     abc = _Abc(answers=[FAILED])
     job = _Job(metadata=_sent_at_import()).install(monkeypatch)
     ingested: list = []
 
-    await _service(abc, ingested).execute_provider_conversion(_request())
+    with caplog.at_level("WARNING", logger="src.lib.document_sources.import_selection"):
+        await _service(abc, ingested).execute_provider_conversion(_request())
 
     assert abc.conversion_requests == 1  # the one request at the end
     assert ingested == []
-    assert job.ended == [("failed", "Made-up PDF could not be parsed")]
+    # ALL-1343: curator-visible failure keeps only aggregate status + job ID;
+    # raw provider error_message and per-file details stay server-side only.
+    assert job.ended == [("failed", "ABC Literature conversion failed (job made-up-job)")]
+    assert job.metadata["document_source"] == {
+        "conversion_status": "failed",
+        "conversion_job_id": "made-up-job",
+    }
+    assert any("Made-up PDF could not be parsed" in rec.getMessage() for rec in caplog.records)
     assert job.metadata[service_module.pdf_job_service.CONVERSION_REQUESTS_KEY]["end_sent_at"]
 
 
@@ -259,7 +269,7 @@ async def test_a_paper_abc_never_converts_times_out_after_one_request_at_the_end
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("first_answer", "reason"), [
     (NO_SOURCES, "Provider conversion found no convertible source files"),
-    (FAILED, "Made-up PDF could not be parsed"),
+    (FAILED, "ABC Literature conversion failed (job made-up-job)"),
 ], ids=["nothing_to_convert", "immediate_failure"])
 async def test_a_first_answer_that_ends_the_wait_ends_it_at_once_as_today(monkeypatch, quiet, first_answer, reason):
     """No request was sent at import (the listing already showed ABC converting the main
@@ -408,7 +418,7 @@ async def test_abcs_reason_from_the_end_request_is_kept_when_the_next_read_fails
     await _service(abc, []).execute_provider_conversion(_request())
 
     assert abc.conversion_requests == 1
-    assert job.ended == [("failed", "Made-up PDF could not be parsed")]
+    assert job.ended == [("failed", "ABC Literature conversion failed (job made-up-job)")]
 
 
 @pytest.mark.asyncio

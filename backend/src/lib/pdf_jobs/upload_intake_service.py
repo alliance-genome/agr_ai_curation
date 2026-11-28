@@ -139,6 +139,11 @@ _CHECKSUM_DECISION_ERROR_FIELDS: dict[
         "The document source match did not include an importable source PDF.",
         "Contact support with the uploaded paper details.",
     ),
+    # Intentional product behavior (ALL-1343): keep ACCESS_DENIED (HTTP 403)
+    # distinct from NO_MATCH (which continues to local PDF processing) even when
+    # an authenticated curator has no authorized groups on a restricted paper, so
+    # curators know to verify group access and restricted uploads never fall
+    # through to local processing.
     ChecksumImportDecisionStatus.ACCESS_DENIED: (
         403,
         "document_source_access_denied",

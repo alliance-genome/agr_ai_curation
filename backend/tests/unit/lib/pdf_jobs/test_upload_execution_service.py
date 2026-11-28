@@ -218,22 +218,18 @@ class _Provider:
             SourceConversionStatus.NO_SOURCES,
         }:
             return 100
-        return 35 if self.conversion_exposes_main_text(result) else 20
+        return 35 if result.status is SourceConversionStatus.CONVERTED else 20
 
     def conversion_progress_message(self, result):
-        if self.conversion_exposes_main_text(result):
-            return "ABC Literature main text is ready; importing converted Markdown"
+        if result.status is SourceConversionStatus.FAILED:
+            return self.conversion_failure_message(result)
         return "ABC Literature conversion running"
 
     def conversion_failure_message(self, result):
-        if result.error_message:
-            return result.error_message
-        failures = [
-            str(progress.get("error"))
-            for progress in result.per_file_progress
-            if progress.get("status") == "failed" and progress.get("error")
-        ]
-        return "; ".join(failures) or "ABC Literature conversion failed"
+        job_id = (result.job_id or "").strip()
+        if job_id:
+            return f"ABC Literature conversion failed (job {job_id})"
+        return "ABC Literature conversion failed"
 
     async def request_conversion(self, reference, *, wait=False, request_bearer_token=None):
         self.conversion_requests.append(
@@ -1141,8 +1137,121 @@ async def test_execute_provider_conversion_polls_then_ingests_main_markdown(monk
         },
     )
     assert progress_updates[0]["stage"] == "provider_conversion"
-    assert progress_updates[0]["metadata"]["document_source"]["conversion_job_id"] == "abc-job-1"
+    assert progress_updates[0]["progress_percentage"] == 35
+    assert progress_updates[0]["message"].endswith("main text is ready; importing converted Markdown")
+    # ALL-1343: job metadata exposes only aggregate status + job ID (no per-file progress or classes).
+    assert progress_updates[0]["metadata"] == {
+        "document_source": {
+            "conversion_status": "running",
+            "conversion_job_id": "abc-job-1",
+        }
+    }
     assert completed_events == [{"job_id": "job-conversion", "message": "Processing completed"}]
+
+
+@pytest.mark.asyncio
+async def test_execute_provider_conversion_progress_is_invariant_to_other_groups_readiness(
+    monkeypatch,
+):
+    """ALL-1343: with aggregate status=running and no selected artifact for this import,
+    another group's main_converted=True / converted_classes / per_file_progress must not
+    change curator-visible progress_percentage, message, or metadata."""
+    from agr_ai_curation_alliance.document_sources.abc_literature import (
+        ABCLiteratureDocumentSourceProvider,
+    )
+    from tests.unit.lib.document_sources.test_abc_literature_provider import (
+        FakeABCLiteratureClient,
+    )
+
+    async def _run_single_poll(payload: dict) -> dict:
+        fake_client = FakeABCLiteratureClient()
+        fake_client.conversion_payload = payload
+        fake_client.referencefiles_payload = []
+        abc_provider = ABCLiteratureDocumentSourceProvider(fake_client)
+        updates: list[dict] = []
+
+        service = UploadExecutionService(
+            pipeline_tracker=_Tracker(),
+            document_source_provider_factory=lambda: abc_provider,
+        )
+        monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: 60)
+        monkeypatch.setattr(service_module, "get_document_source_poll_interval_seconds", lambda: 5)
+        monkeypatch.setattr(service_module, "get_document_source_request_timeout_seconds", lambda: 5)
+        monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_k: None)
+        monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_k: None)
+        monkeypatch.setattr(
+            service_module.pdf_job_service,
+            "is_cancel_requested",
+            lambda **_k: len(updates) >= 1,
+        )
+        monkeypatch.setattr(
+            service_module.pdf_job_service,
+            "update_progress",
+            lambda **kwargs: updates.append(kwargs),
+        )
+        monkeypatch.setattr(service_module.pdf_job_service, "mark_cancelled", lambda **_k: None)
+        monkeypatch.setattr(service_module, "update_document_status_detailed", AsyncMock(return_value={"success": True}))
+        monkeypatch.setattr(service_module.asyncio, "sleep", AsyncMock())
+
+        await service.execute_provider_conversion(
+            ProviderConversionExecutionRequest(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                document_id="doc-invariant",
+                job_id="job-invariant",
+                user_id="user-fb",
+                owner_user_id=42,
+                filename="paper.pdf",
+                file_path=Path("/tmp/paper.pdf"),
+                reference="AGRKB:101",
+                source_artifact_id="source-pdf-fb",
+                curator_token="curator-token",
+                source_provenance={"provider": "abc_literature"},
+            )
+        )
+        assert updates
+        return updates[0]
+
+    baseline = await _run_single_poll(
+        {
+            "reference_curie": "AGRKB:101",
+            "status": "running",
+            "job_id": "abc-job-9",
+            "converted_classes": [],
+            "per_file_progress": [],
+            "per_mod_status": [{"mod": "WB", "main_converted": False}],
+        }
+    )
+    with_other_group_ready = await _run_single_poll(
+        {
+            "reference_curie": "AGRKB:101",
+            "status": "running",
+            "job_id": "abc-job-9",
+            "converted_classes": ["converted_merged_main"],
+            "per_file_progress": [
+                {
+                    "source": {"display_name": "WB_restricted.pdf", "file_class": "main"},
+                    "converted": {
+                        "display_name": "WB_restricted_merged",
+                        "file_class": "converted_merged_main",
+                        "referencefile_id": 999,
+                    },
+                    "status": "success",
+                    "error": None,
+                }
+            ],
+            "per_mod_status": [{"mod": "WB", "main_converted": True}],
+        }
+    )
+
+    assert baseline == with_other_group_ready
+    assert baseline["progress_percentage"] == 20
+    assert baseline["message"] == "ABC Literature conversion running"
+    assert baseline["metadata"] == {
+        "document_source": {
+            "conversion_status": "running",
+            "conversion_job_id": "abc-job-9",
+        }
+    }
 
 
 @pytest.fixture
@@ -1810,7 +1919,11 @@ async def test_execute_provider_conversion_fails_when_completed_without_canonica
 
 
 @pytest.mark.asyncio
-async def test_execute_provider_conversion_marks_failed_when_provider_fails(monkeypatch, index_status_write):
+async def test_execute_provider_conversion_marks_failed_when_provider_fails(
+    monkeypatch,
+    index_status_write,
+    caplog,
+):
     tracker = _Tracker()
     provider = _Provider()
     provider.conversion_results = [
@@ -1819,10 +1932,11 @@ async def test_execute_provider_conversion_marks_failed_when_provider_fails(monk
             status=SourceConversionStatus.FAILED,
             reference_curie="AGRKB:101",
             job_id="abc-job-1",
-            error_message="pdfx 500",
+            error_message="WB_restricted_supp.docx: pdfx 500",
+            converted_classes=("converted_merged_supplement",),
             per_file_progress=(
                 {
-                    "source": {"display_name": "paper", "file_class": "main"},
+                    "source": {"display_name": "WB_restricted_main.pdf", "file_class": "main"},
                     "converted": None,
                     "status": "failed",
                     "error": "pdfx 500",
@@ -1863,34 +1977,55 @@ async def test_execute_provider_conversion_marks_failed_when_provider_fails(monk
         _sync_sql_failure,
     )
 
-    await service.execute_provider_conversion(
-        ProviderConversionExecutionRequest(
-            bearer_kind=ProviderBearerKind.CURATOR,
-            document_id="doc-conversion",
-            job_id="job-conversion",
-            user_id="user-provider",
-            owner_user_id=42,
-            filename="paper.pdf",
-            file_path=Path("/tmp/paper.pdf"),
-            reference="AGRKB:101",
-            source_artifact_id="source-pdf-1",
-            curator_token="curator-token",
-            source_provenance={"provider": "abc_literature"},
+    with caplog.at_level("WARNING", logger="src.lib.document_sources.import_selection"):
+        await service.execute_provider_conversion(
+            ProviderConversionExecutionRequest(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                document_id="doc-conversion",
+                job_id="job-conversion",
+                user_id="user-provider",
+                owner_user_id=42,
+                filename="paper.pdf",
+                file_path=Path("/tmp/paper.pdf"),
+                reference="AGRKB:101",
+                source_artifact_id="source-pdf-1",
+                curator_token="curator-token",
+                source_provenance={"provider": "abc_literature"},
+            )
         )
-    )
 
+    expected_message = "ABC Literature conversion failed (job abc-job-1)"
     assert failed_events == [
         {
             "job_id": "job-conversion",
-            "message": "pdfx 500",
+            "message": expected_message,
             "stage": ProcessingStage.FAILED.value,
         }
     ]
     index_status_write.assert_awaited_once_with(
         "doc-conversion", "user-provider", processing_status="failed", caller_reports_failure=True,
     )
-    assert sql_failures == [("doc-conversion", "pdfx 500")]
-    assert progress_updates[-1]["metadata"]["document_source"]["per_file_progress"][0]["error"] == "pdfx 500"
+    assert sql_failures == [("doc-conversion", expected_message)]
+    # ALL-1343: curator-visible metadata keeps only aggregate status + job ID.
+    assert progress_updates[-1]["metadata"] == {
+        "document_source": {
+            "conversion_status": "failed",
+            "conversion_job_id": "abc-job-1",
+        }
+    }
+    for update in progress_updates:
+        doc_source = (update.get("metadata") or {}).get("document_source") or {}
+        assert "per_file_progress" not in doc_source
+        assert "converted_classes" not in doc_source
+        assert "conversion_error_message" not in doc_source
+    # Per-file failure detail is logged server-side only (and skipped by Sentry log promotion).
+    detail_logs = [
+        record
+        for record in caplog.records
+        if "WB_restricted_main.pdf" in record.getMessage() and "pdfx 500" in record.getMessage()
+    ]
+    assert len(detail_logs) == 1
+    assert getattr(detail_logs[0], "sentry_skip_event", False) is True
     assert provider.closed is True
 
 

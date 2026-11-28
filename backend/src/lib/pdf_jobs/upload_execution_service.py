@@ -23,6 +23,10 @@ from fastapi import BackgroundTasks
 from src.lib.observability import runtime
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.document_sources.file_reasons import FileReason
+from src.lib.document_sources.import_selection import (
+    aggregate_conversion_metadata,
+    log_provider_conversion_details,
+)
 from src.lib.document_sources.ingestion import (
     DocumentSourceIngestionError,
     ProviderMarkdownIngestionRequest,
@@ -840,6 +844,11 @@ class UploadExecutionService:
                 last_result = await provider.request_conversion(
                     request.reference, wait=False, request_bearer_token=curator_token,
                 )
+                log_provider_conversion_details(
+                    last_result,
+                    job_id=request.job_id,
+                    document_id=request.document_id,
+                )
             import_started_at = _recorded_import_started_at(existing_job, requested_at)
             wait_ends_at = requested_at + deadline_seconds
             request_timeout_seconds = get_document_source_request_timeout_seconds()
@@ -906,7 +915,14 @@ class UploadExecutionService:
                     "status": PdfJobStatus.RUNNING.value,
                     "metadata": progress_metadata,
                 }
-                if last_result is not None:
+                if selected_artifact is not None:
+                    provider_label = _conversion_provider_label(
+                        source_provenance=getattr(request, "source_provenance", None),
+                    )
+                    progress["message"] = (
+                        f"{provider_label} main text is ready; importing converted Markdown"
+                    )
+                elif last_result is not None:
                     progress["message"] = provider.conversion_progress_message(last_result)
                 pdf_job_service.update_progress(**progress)
 
@@ -994,6 +1010,11 @@ class UploadExecutionService:
                         )
                     last_result = await provider.request_conversion(
                         request.reference, wait=False, request_bearer_token=curator_token,
+                    )
+                    log_provider_conversion_details(
+                        last_result,
+                        job_id=request.job_id,
+                        document_id=request.document_id,
                     )
                     # ABC's reason is kept even if the next read fails.
                     _raise_if_conversion_ended(provider, last_result)
@@ -1916,31 +1937,7 @@ def _refuse_if_login_expired(
 
 
 def _conversion_job_metadata(result: SourceConversionResult) -> dict[str, Any]:
-    document_source: dict[str, Any] = {
-        "conversion_status": result.status.value,
-        "converted_classes": list(result.converted_classes),
-        "per_file_progress": [_json_safe_mapping(item) for item in result.per_file_progress],
-    }
-    if result.job_id:
-        document_source["conversion_job_id"] = result.job_id
-    if result.error_message:
-        document_source["conversion_error_message"] = result.error_message
-    return {"document_source": document_source}
-
-
-def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
-    safe: dict[str, Any] = {}
-    for key, raw_value in value.items():
-        if isinstance(raw_value, Mapping):
-            safe[str(key)] = _json_safe_mapping(raw_value)
-        elif isinstance(raw_value, list | tuple):
-            safe[str(key)] = [
-                _json_safe_mapping(item) if isinstance(item, Mapping) else item
-                for item in raw_value
-            ]
-        else:
-            safe[str(key)] = raw_value
-    return safe
+    return {"document_source": aggregate_conversion_metadata(result)}
 
 
 def _source_provenance_with_converted_artifact(

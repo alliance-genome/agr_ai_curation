@@ -767,6 +767,64 @@ async def test_select_reference_import_candidate_requests_conversion_when_suppor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conversion_status", "expected_decision_status", "log_level"),
+    [
+        (SourceConversionStatus.RUNNING, ReferenceImportDecisionStatus.CONVERSION_RUNNING, "INFO"),
+        (SourceConversionStatus.FAILED, ReferenceImportDecisionStatus.CONVERSION_FAILED, "WARNING"),
+    ],
+)
+async def test_select_reference_import_candidate_strips_other_files_conversion_metadata(
+    caplog,
+    conversion_status: SourceConversionStatus,
+    expected_decision_status: str,
+    log_level: str,
+):
+    """ALL-1343: decision metadata keeps only aggregate status + job ID; per-file details log server-side."""
+    provider = _FakeConversionProvider(
+        artifacts=(_source_artifact(artifact_id="pdf-1", provider="abc_literature"),),
+        conversion_result=SourceConversionResult(
+            provider="abc_literature",
+            status=conversion_status,
+            reference_curie="AGRKB:123",
+            job_id="job-abc",
+            converted_classes=("converted_merged_supplement",),
+            error_message="WB_secret_supp.docx: internal error",
+            per_file_progress=(
+                {
+                    "source": {"display_name": "WB_secret_main.pdf", "file_class": "main"},
+                    "status": "failed",
+                    "error": "WB secret parser failure",
+                },
+            ),
+        ),
+    )
+    provider.provider_id = "abc_literature"
+
+    with caplog.at_level(log_level, logger="src.lib.document_sources.import_selection"):
+        decision = await select_reference_import_candidate(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider=provider,
+            identifier="PMID:123",
+            authorized_group_ids=("FB",),
+            request_bearer_token="curator-token",
+        )
+
+    assert decision.status == expected_decision_status
+    assert decision.metadata == {
+        "conversion_status": conversion_status.value,
+        "conversion_job_id": "job-abc",
+    }
+    detail_logs = [
+        record
+        for record in caplog.records
+        if "WB_secret_main.pdf" in record.getMessage()
+    ]
+    assert len(detail_logs) == 1
+    assert getattr(detail_logs[0], "sentry_skip_event", False) is True
+
+
+@pytest.mark.asyncio
 async def test_select_reference_import_candidate_uses_reference_nxml_after_conversion():
     source = _source_artifact(artifact_id="pdf-1")
     nxml_markdown = _converted_artifact(
@@ -1195,6 +1253,79 @@ async def test_reference_not_found_is_per_item_without_runtime_error(tmp_path, m
     assert "Check the publication" in result.results[0].message
     assert result.results[1].error_code == "document_source_no_source_artifact"
     assert reports == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("import_mode", [False, True], ids=["resolve", "import"])
+@pytest.mark.parametrize("authorized_group_ids", [(), ("WB",)], ids=["no_groups", "other_group"])
+async def test_identifier_resolve_and_import_keep_access_denied_distinct_from_not_found(
+    tmp_path,
+    import_mode: bool,
+    authorized_group_ids: tuple[str, ...],
+):
+    """ALL-1343: authenticated curator without an authorized group on a restricted
+    paper gets ACCESS_DENIED, distinct from NO_SOURCE_ARTIFACT and REFERENCE_NOT_FOUND."""
+    from src.lib.document_sources.models import DocumentSourceReferenceNotFound
+
+    class _MixedProvider(_FakeProvider):
+        async def resolve_reference(self, identifier, **kwargs):
+            if identifier == "PMID:404":
+                raise DocumentSourceReferenceNotFound("Reference not found.")
+            return SourceReference(
+                provider=self.provider_id,
+                reference_id=identifier,
+                reference_curie=f"AGRKB:{identifier.split(':', 1)[1]}",
+                title=f"Title for {identifier}",
+            )
+
+        async def list_artifacts(self, reference, **kwargs):
+            if reference.reference_curie == "AGRKB:403":
+                return [
+                    _source_artifact(
+                        artifact_id="pdf-fb-only",
+                        access_scope=SourceAccessScope.RESTRICTED,
+                        group_ids=("FB",),
+                    ),
+                ]
+            return []
+
+    provider = _MixedProvider(artifacts=())
+    dispatch = _DispatchRecorder()
+    service = IdentifierImportService(
+        upload_execution_service=dispatch,
+        provider_factory=lambda: provider,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        import_batch_limit_provider=lambda: 10,
+    )
+    kwargs = dict(
+        identifiers="403,204,404",
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=(),
+            authorized_group_ids=authorized_group_ids,
+            curator_token="curator-token",
+        ),
+    )
+
+    if import_mode:
+        result = await service.import_identifiers(background_tasks=BackgroundTasks(), **kwargs)
+    else:
+        result = await service.resolve_identifiers(**kwargs)
+
+    assert [item.error_code for item in result.results] == [
+        "document_source_access_denied",
+        "document_source_no_source_artifact",
+        "document_source_reference_not_found",
+    ]
+    assert provider.download_calls == []
+    assert dispatch.upload_calls == []
+    assert dispatch.provider_markdown_calls == []
+    assert dispatch.provider_conversion_calls == []
 
 
 @pytest.mark.asyncio
