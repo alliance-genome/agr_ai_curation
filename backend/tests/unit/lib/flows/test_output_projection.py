@@ -2788,3 +2788,35 @@ def test_new_flow_file_projects_the_page_in_both_declared_gene_columns(monkeypat
     assert row["object.payload.page"] is None
     assert row["object.supporting_evidence"][0]["page"] is None
     assert payload["page"] == evidence["page"] == 1
+
+
+def test_compound_flow_column_projects_each_evidence_record(monkeypatch):
+    records = [
+        {"evidence_record_id": f"E{i}", "verified_quote": f"Quote {i}.", "page": 1}
+        for i in range(3)
+    ]
+    sources = [*records[:2], {**records[2], "file_id": "quoted-file"}]
+    step = _completed_domain_source_step(
+        step=1, agent_id="disease_extractor", adapter_key="agr.alliance.disease", object_type="DiseaseAnnotation",
+        object_id="D1", payload={"evidence_records": records},
+    )
+    envelope = step["candidate"].payload_json
+    envelope["metadata"] = {"evidence_records": sources}
+    envelope["extracted_objects"][0]["evidence_record_ids"] = [rec["evidence_record_id"] for rec in records]
+    envelope["extracted_objects"][0]["evidence"] = records
+    monkeypatch.setattr(output_projection_module, "owned_historical_text_papers", lambda *_: {"doc"})
+
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step], flow_name="Export", document_id="doc", user_id="owner",
+    )
+    row, = bundle.rows_for_source("object")
+    assert row["object.pack.DiseaseAnnotation.evidence_records"] == [
+        {**records[0], "page": None}, {**records[1], "page": None}, records[2],
+    ]
+    assert [rec["page"] for rec in row["object.supporting_evidence"]] == [None, None, 1]
+    file_pages = [
+        row["evidence.page"] for row in bundle.rows_for_source("evidence")
+        if row["evidence.evidence_record_id"] == "E2"
+    ]
+    assert file_pages and all(page == 1 for page in file_pages)
+    assert [rec["page"] for rec in records] == [1, 1, 1]

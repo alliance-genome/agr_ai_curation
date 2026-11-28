@@ -11,6 +11,7 @@ from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
 from pydantic import BaseModel, Field
 from src.lib.document_files.historical_evidence import display_evidence_record, owned_historical_text_papers
+from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
 from src.lib.export_accounting import ExportAccounting
 
 from src.lib.config.agent_loader import get_agent_definition_for_package
@@ -990,17 +991,14 @@ def _explicit_evidence_records(item: Mapping[str, Any]) -> list[Mapping[str, Any
 def _attach_source_linked_evidence(
     rows: list[dict[str, Any]], items: Sequence[Mapping[str, Any]], payload: Any,
     text_document_id: str | None = None,
-) -> set[str]:
+) -> EvidenceSnapshot:
     """Expose exact saved quote/location records beside each source statement.
 
     Joins are scoped to this artifact and explicit evidence IDs. Never join on
     labels, genes, row position, or a different extraction's evidence inventory.
     Conflicting duplicate IDs and missing references stay visible as issues.
     """
-    from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
-
     snapshot = EvidenceSnapshot.from_payload(payload if isinstance(payload, Mapping) else {}, items)
-    suppressed = set()
     for row, item in zip(rows, items):
         evidence, issues = [], []
         for identity in _object_evidence_record_ids(item):
@@ -1008,13 +1006,10 @@ def _attach_source_linked_evidence(
             if problem:
                 issues.append({"evidence_record_id": identity, "status": problem})
             else:
-                served = display_evidence_record(record, text_document_id)
-                if served is not record:
-                    suppressed.add(identity)
-                evidence.append(served)
+                evidence.append(display_evidence_record(record, text_document_id))
         row["object.supporting_evidence"] = evidence
         row["object.evidence_link_issues"] = issues
-    return suppressed
+    return snapshot
 
 
 def _evidence_rows_from_records(
@@ -1023,6 +1018,7 @@ def _evidence_rows_from_records(
     object_row: Mapping[str, Any] | None,
     records: Sequence[Mapping[str, Any]],
     text_document_id: str | None,
+    sources: EvidenceSnapshot | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     object_context = (
@@ -1038,7 +1034,7 @@ def _evidence_rows_from_records(
         }
     )
     for source in records:
-        record = display_evidence_record(dict(source), text_document_id)
+        record = display_evidence_record(dict(source), text_document_id, sources=sources)
         row: dict[str, Any] = dict(artifact_context)
         row.update(object_context)
         row.update(
@@ -1738,7 +1734,7 @@ def _build_artifact_from_step(
         profile_fields=profile_fields,
     )
     rows_by_source["object"] = object_rows
-    suppressed_ids = _attach_source_linked_evidence(object_rows, object_items, payload, text_document_id)
+    sources = _attach_source_linked_evidence(object_rows, object_items, payload, text_document_id)
     # Derive review status from findings, including older persisted envelopes
     # whose lifecycle status was promoted by one successful field lookup.
     if isinstance(payload, Mapping):
@@ -1756,6 +1752,7 @@ def _build_artifact_from_step(
                 artifact_context=artifact_context,
                 object_row=object_row,
                 records=_explicit_evidence_records(object_item),
+                sources=sources,
                 text_document_id=text_document_id,
             )
         )
@@ -1772,6 +1769,7 @@ def _build_artifact_from_step(
                 artifact_context=artifact_context,
                 object_row=None,
                 records=_explicit_evidence_records(payload),
+                sources=sources,
                 text_document_id=text_document_id,
             )
         )
@@ -1782,6 +1780,7 @@ def _build_artifact_from_step(
                     artifact_context=artifact_context,
                     object_row=None,
                     records=_explicit_evidence_records(payload_metadata),
+                    sources=sources,
                     text_document_id=text_document_id,
                 )
             )
@@ -1905,7 +1904,7 @@ def _build_artifact_from_step(
             effective = source.effective_item(item) if source is not None else item
             if source is not None:
                 served = project_object_evidence_pages(
-                    effective, source.evidence_page_paths.get(item.get("object_type"), ()), suppressed_ids,
+                    effective, source.evidence_page_paths.get(item.get("object_type"), ()), sources, text_document_id,
                 )
                 if served is not effective and "object.payload.page" in row:
                     row["object.payload.page"] = served["payload"]["page"]

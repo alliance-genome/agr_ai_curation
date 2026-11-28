@@ -26,7 +26,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 
 from .auth import get_auth_dependency
-from ..lib.document_files.historical_evidence import display_evidence_record, owned_historical_text_papers
+from ..lib.document_files.historical_evidence import (
+    display_evidence_record,
+    has_historical_page_one,
+    owned_historical_text_papers,
+)
 from ..lib.evidence_search_text import with_fragment_search_texts
 from .chat_models import *
 from ..lib.chat_history_repository import (
@@ -1044,8 +1048,9 @@ def _serialize_message(
             document_id = evidence.get("document_id")
             if isinstance(document_id, str) and document_id in text_papers:
                 served = display_evidence_record(evidence, document_id)
-                if served is not evidence:
-                    group["evidence_records"][index] = {**served, "historical_page_suppressed": True}
+                if has_historical_page_one(evidence, document_id):
+                    served = {**served, "historical_page_suppressed": True}
+                group["evidence_records"][index] = served
 
     return ChatSessionMessageResponse(
         message_id=str(record.message_id),

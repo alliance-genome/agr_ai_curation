@@ -6331,3 +6331,56 @@ def test_historical_text_paper_lookup_requires_the_owner_and_abc_text_import(db_
     paper.source_provider = "another-provider"
     db_session.commit()
     assert owned_historical_text_papers(db_session, [doc_id], "owner") == set()
+
+
+@pytest.mark.parametrize("source", list(CurationEvidenceSource))
+@pytest.mark.parametrize("quoted_file", [False, True])
+def test_workspace_anchor_page_hint_uses_file_provenance_for_every_origin(db_session, source, quoted_file):
+    _, _, candidate, document = _seed_anchor_with_file(db_session, quoted_file=quoted_file)
+    document.source_provider = "abc_literature"
+    document.main_file.source_markdown_path = "text/source.md"
+    record, = candidate.evidence_anchors
+    record.source = source
+    record.anchor = {**record.anchor, "page_number": 1, "page_label": "1"}
+    db_session.commit()
+
+    for serialize in (serializer_module._candidate_payload, serializer_module._candidate_detail):
+        served, = serialize(candidate).evidence_anchors
+        assert served.source == source
+        assert served.anchor.page_number == (1 if quoted_file else None)
+        assert served.anchor.page_label == ("1" if quoted_file else None)
+    assert record.anchor["page_number"] == 1
+
+
+def test_new_review_bundle_projects_envelope_and_candidate_copies(db_session, tmp_path, monkeypatch):
+    copies = [{"evidence_record_id": f"E{i}", "verified_quote": f"Quote {i}.", "page": 1} for i in range(3)]
+    sources = [*copies[:2], {**copies[2], "file_id": str(uuid4())}]
+    seeded = _create_domain_envelope_submission_session(
+        db_session, tmp_path=tmp_path, monkeypatch=monkeypatch,
+        payload={"artifact": {"accession_id": "A-1", "title": "Example"}, "evidence_records": copies},
+        object_evidence_record_ids=[r["evidence_record_id"] for r in copies],
+        envelope_metadata={"evidence_records": sources},
+    )
+    candidate = db_session.get(CurationCandidate, UUID(seeded["candidate_id"]))
+    session = candidate.session
+    context = submission_module._build_domain_envelope_submission_context(
+        db=db_session, candidates={seeded["candidate_id"]: candidate},
+        target_candidate_ids=[seeded["candidate_id"]], user_id=SESSION_OWNER,
+    )
+    fingerprint = _intent_fingerprint(db_session, session, candidate, context)
+    session.document.source_provider = "abc_literature"
+    session.document.main_file.source_markdown_path = "text/source.md"
+    db_session.commit()
+    response = module.submission_preview(db_session, seeded["session_id"], CurationSubmissionPreviewRequest(
+        session_id=seeded["session_id"], mode=SubmissionMode.EXPORT, target_key=DEFAULT_JSON_BUNDLE_TARGET_KEY,
+    ))
+    bundle = json.loads(response.submission.payload.payload_text)
+    envelope, = bundle["domain_envelopes"]
+    exported, = bundle["domain_envelope_candidates"]
+    expected = [{**copies[0], "page": None}, {**copies[1], "page": None}, copies[2]]
+    assert envelope["metadata"]["evidence_records"] == [*expected[:2], sources[2]]
+    assert envelope["extracted_objects"][0]["payload"]["evidence_records"] == expected
+    assert exported["payload"]["evidence_records"] == expected
+    assert exported["object"]["payload"]["evidence_records"] == expected
+    assert candidate.domain_envelope.envelope_json["metadata"]["evidence_records"] == sources
+    assert _intent_fingerprint(db_session, session, candidate, context) == fingerprint

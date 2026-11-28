@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .evidence_snapshot import EvidenceSnapshot
     from .profile_validation import ProfileValidationContext
 
 from sqlalchemy.orm import Session
@@ -2061,22 +2062,22 @@ def evidence_page_record_id(payload: Mapping[str, Any], field_path: str) -> str 
 
 
 def project_object_evidence_pages(
-    item: dict[str, Any], paths: Iterable[str], suppressed: set[str],
+    item: dict[str, Any], paths: Sequence[str], sources: EvidenceSnapshot, text_document_id: str | None,
 ) -> dict[str, Any]:
-    """Project declared page fields before selecting scalar or compound export columns."""
-    if not suppressed:
+    """Project every locator in a declared evidence collection before selecting columns."""
+    if not paths or text_document_id is None or not isinstance(item.get("payload"), dict):
         return item
-    payload = item.get("payload", {})
-    changed_paths = [
-        path for path in paths
-        if evidence_page_record_id(payload, path) in suppressed and _payload_value(payload, path) == 1
-    ]
-    if not changed_paths:
-        return item
-    served = copy.deepcopy(payload)
-    for path in changed_paths:
-        _set_payload_value(served, path, None)
-    return {**item, "payload": served}
+    from src.lib.document_files.historical_evidence import display_evidence_record
+
+    payload = copy.deepcopy(item["payload"])
+    for path in paths:
+        # Indexed scalar columns and their enclosing collection share a locator schema.
+        parent_keys = [part for part in parse_field_path(path)[:-1] if isinstance(part, str)]
+        for tokens in _concrete_value_paths(payload, parent_keys, ()):
+            locator = _payload_container(payload, _format_field_path(tokens))
+            if isinstance(locator.get("evidence_record_id"), str):
+                locator.update(display_evidence_record(locator, text_document_id, sources=sources))
+    return {**item, "payload": payload}
 
 
 def _format_field_path(parts: Sequence[str | int]) -> str:

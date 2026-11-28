@@ -16,7 +16,11 @@ from src.lib.curation_adapters.entity_tag_bridge import (
     TOPIC_FIELD_KEYS,
 )
 from src.lib.curation_workspace.evidence_quality import summarize_evidence_records
-from src.lib.document_files.historical_evidence import display_evidence_record, historical_text_paper
+from src.lib.document_files.historical_evidence import (
+    display_evidence_record,
+    has_historical_page_one,
+    historical_text_paper,
+)
 from src.lib.domain_packs.materialization import (
     evidence_page_record_id,
     project_evidence_anchor_projections,
@@ -442,15 +446,14 @@ def _display_candidate_evidence(
         source = projection.metadata["source_record"]
         if projection.document_id != text_document_id:
             continue
-        served = display_evidence_record(source, text_document_id)
-        if served is source:
+        projection.metadata["source_record"] = display_evidence_record(source, text_document_id)
+        if not has_historical_page_one(source, text_document_id):
             continue
         suppressed.add(projection.evidence_record_id)
         projection.page_number = projection.anchor.page_number = None
         projection.page_label = projection.anchor.page_label = None
-        projection.metadata["source_record"] = served
     for record in payload.evidence_anchors:
-        if record.source.value == "extracted" and record.file_id is None and record.anchor.page_number == 1:
+        if record.file_id is None and record.anchor.page_number == 1:
             record.anchor.page_number = record.anchor.page_label = None
     if suppressed:
         envelope = _candidate_domain_envelope(candidate)

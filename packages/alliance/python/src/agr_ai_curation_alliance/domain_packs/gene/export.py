@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from src.lib.document_files.historical_evidence import pre_file_text_evidence
+from src.lib.document_files.historical_evidence import has_historical_page_one
 from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
 from src.lib.curation_workspace.export_adapters.base import (
     DeterministicExportAdapter,
@@ -251,9 +251,8 @@ def _required_locator(
 ) -> Any:
     """Validated locator, including empty pages on pre-file provider-text evidence."""
 
-    if field_path == "page" and source is not None and pre_file_text_evidence(source, text_document_id):
-        pages = (payload.get("page"), source.get("page"))
-        if all(page is None or (type(page) is int and page == 1) for page in pages):
+    if field_path == "page" and source is not None and has_historical_page_one(source, text_document_id):
+        if "page" in payload and (payload["page"] is None or has_historical_page_one(payload, text_document_id)):
             return None
 
     located = {

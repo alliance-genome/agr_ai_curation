@@ -450,3 +450,13 @@ describe('navigation commands carry the stored fragments and raw section names (
     expect(command?.textEvidence.fragments).toBeNull()
   })
 })
+
+it.each(['manual', 'recomputed', 'extracted'] as const)(
+  'opens a historical %s quote without a viewer page hint',
+  (source) => {
+    const record = makeCurationEvidenceRecord({ source, anchor: { page_number: null, page_label: null } })
+    const command = buildNavigationCommandFromCurationEvidenceRecord(record)
+    expect(command).toMatchObject({ pageNumber: null, anchor: { page_number: null } })
+    expect(command?.searchText).toBe(record.anchor.sentence_text)
+  },
+)
