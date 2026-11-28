@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from agents import Agent, ModelSettings, function_tool
 
 
-pytestmark = pytest.mark.usefixtures("isolated_validation_history")
+pytestmark = pytest.mark.usefixtures("isolated_validation_history", "nonhistorical_flow_papers")
 
 
 def _executor_module():

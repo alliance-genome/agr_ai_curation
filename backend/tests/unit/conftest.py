@@ -5,6 +5,15 @@ import pytest
 
 
 @pytest.fixture
+def nonhistorical_flow_papers(monkeypatch):
+    """The synthetic papers in these formatter and flow tests have no historical pages."""
+    monkeypatch.setattr(
+        "src.lib.flows.output_projection.owned_historical_text_papers",
+        lambda db, document_ids, user_id: set(),
+    )
+
+
+@pytest.fixture
 def isolated_agent_history(monkeypatch, tmp_path):
     """Keep real history/projection behavior without an external unit-test DB."""
     from sqlalchemy import create_engine
