@@ -6,7 +6,7 @@ Use **Agent Studio → Agents** to inspect the agents available to you, includin
 
 | Agent | Use it for |
 |-------|------------|
-| **General PDF Extraction Agent** | Custom information from a paper, using a custom output structure or flexible fields |
+| **General PDF Extraction Agent** | Custom information from a paper, using a custom output structure |
 | **Gene Expression Extractor** | Expression observations in the supported packaged expression format |
 | **Gene Extraction Agent** | Gene mentions and paper evidence |
 | **Allele/Variant Extraction Agent** | Allele or variant observations and paper evidence |

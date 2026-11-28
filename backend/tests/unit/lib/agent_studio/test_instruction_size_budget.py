@@ -55,9 +55,11 @@ DIAGNOSTIC_TOOLS_TEXT = "- **`fixture_diagnostic_tool`** - " + "d" * 1_290
 
 # Budgets sit a little above the post-ALL-1292 sizes; the pre-change sizes are
 # 49,064 / 70,597 / 69,023, so these fail on the pre-change builder.
+# ALL-1622 adds the `paper_files_and_supplements` Alliance Studio guide topic
+# (+310 chars in the Studio Guide index), bringing none to 18,246 and flows to 26,790.
 STUDIO_BUDGETS = {
-    "none": 18_000,
-    "flows": 26_500,
+    "none": 18_400,
+    "flows": 27_000,
     "agent_workshop": 30_000,
 }
 # ALL-1287 added 885 chars of inspect_results guidance (18,967 -> 19,852 before
@@ -171,6 +173,7 @@ def test_moved_reference_material_is_reachable_through_the_guide():
         "workshop_profile_design": "Use update_field with field_update",
         "workshop_output_and_validators": 'inspect_workshop_profile(action="validator_options")',
         "prompt_playbook": "prioritize deterministic wording over creative language",
+        "paper_files_and_supplements": "Adding and managing files:",
     }
     for topic_id, phrase in moved_phrases.items():
         if phrase != "{{PACKAGE_DIAGNOSTIC_TOOLS}}":

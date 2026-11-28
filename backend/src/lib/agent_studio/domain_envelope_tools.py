@@ -68,7 +68,6 @@ SessionFactory = Callable[[], Session]
 # Env-configurable (defaults unchanged); see config.py getters and .env.example
 # (DOMAIN_ENVELOPE_* group).
 _MAX_LIMIT = get_domain_envelope_max_limit()
-_DEFAULT_LIMIT = get_domain_envelope_default_limit()
 _MAX_LOOKUP_ATTEMPTS = get_domain_envelope_max_lookup_attempts()
 _MAX_VALIDATOR_SUMMARIES = get_domain_envelope_max_validator_summaries()
 _MAX_SUMMARY_JSON_CHARS = get_domain_envelope_max_summary_json_chars()
@@ -1528,12 +1527,13 @@ def _latest_candidate_validation_snapshot(candidate: CurationCandidate) -> Any |
     return _validation_snapshot(latest_snapshot)
 
 
-def _bounded_limit(value: int | None, *, default: int = _DEFAULT_LIMIT) -> int:
+def _bounded_limit(value: int | None) -> int:
+    max_limit = get_domain_envelope_max_limit()
     if value is None:
-        return default
+        return min(get_domain_envelope_default_limit(), max_limit)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("limit must be an integer")
-    return max(1, min(value, _MAX_LIMIT))
+    return max(1, min(value, max_limit))
 
 
 def _required_text(value: Any, field_name: str) -> str:

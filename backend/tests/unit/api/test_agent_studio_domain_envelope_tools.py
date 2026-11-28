@@ -91,6 +91,71 @@ def test_get_all_opus_tools_includes_domain_envelope_inspection_tools():
     assert "opt-out reason" not in validation_plan_description.lower()
 
 
+def test_list_domain_envelopes_tool_propagates_configured_limits(monkeypatch):
+    class _EmptyResult:
+        def all(self):
+            return []
+
+    class _FakeSession:
+        def __init__(self):
+            self.limits: list[int | None] = []
+
+        def scalar(self, _stmt):
+            return 0
+
+        def scalars(self, stmt):
+            limit_clause = getattr(stmt, "_limit_clause", None)
+            self.limits.append(getattr(limit_clause, "value", None))
+            return _EmptyResult()
+
+        def close(self):
+            return None
+
+    def _run_handler(limit=None):
+        session = _FakeSession()
+        result = domain_tools.list_domain_envelopes(
+            limit=limit,
+            user_auth_sub="auth-sub-1",
+            session_factory=lambda: session,
+        )
+        return result, session.limits
+
+    monkeypatch.setenv("DOMAIN_ENVELOPE_DEFAULT_LIMIT", "18")
+    monkeypatch.setenv("DOMAIN_ENVELOPE_MAX_LIMIT", "12")
+
+    tools = api_module._get_all_opus_tools(ChatContext(active_tab="agents"))
+    tools_by_name = {tool.get("name"): tool for tool in tools}
+    limit_schema = tools_by_name["list_domain_envelopes"]["input_schema"]["properties"][
+        "limit"
+    ]
+    assert limit_schema["default"] == 12
+    assert limit_schema["maximum"] == 12
+    assert "(default: 12, max: 12)" in limit_schema["description"]
+    omitted_result, omitted_sql = _run_handler(limit=None)
+    oversized_result, oversized_sql = _run_handler(limit=100)
+    assert omitted_result["limit"] == 12
+    assert omitted_sql == [12]
+    assert oversized_result["limit"] == 12
+    assert oversized_sql == [12]
+
+    monkeypatch.setenv("DOMAIN_ENVELOPE_DEFAULT_LIMIT", "7")
+    monkeypatch.setenv("DOMAIN_ENVELOPE_MAX_LIMIT", "25")
+    tools = api_module._get_all_opus_tools(ChatContext(active_tab="agents"))
+    tools_by_name = {tool.get("name"): tool for tool in tools}
+    limit_schema = tools_by_name["list_domain_envelopes"]["input_schema"]["properties"][
+        "limit"
+    ]
+    assert limit_schema["default"] == 7
+    assert limit_schema["maximum"] == 25
+    assert "(default: 7, max: 25)" in limit_schema["description"]
+    omitted_result, omitted_sql = _run_handler(limit=None)
+    oversized_result, oversized_sql = _run_handler(limit=100)
+    assert omitted_result["limit"] == 7
+    assert omitted_sql == [7]
+    assert oversized_result["limit"] == 25
+    assert oversized_sql == [25]
+
+
 def test_handle_tool_call_dispatches_domain_plan_section_inputs(monkeypatch):
     captured = {}
 

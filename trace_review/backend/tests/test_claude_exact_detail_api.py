@@ -499,6 +499,91 @@ async def test_trace_and_tool_summaries_project_large_collections_to_exact_views
 
 
 @pytest.mark.asyncio
+async def test_trace_summary_exposes_bounded_files_read_and_pages_large_lists():
+    analyzed = _large_analysis(call_count=1)
+    analyzed["analysis"]["summary"] = {"trace_id": TRACE_ID, "trace_name": "files summary"}
+
+    # Pre-0.12.0 trace without files_read stays None.
+    analyzed["analysis"]["trace_summary"] = {"has_errors": False, "files_read": None}
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        older = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert older.data["files_read"] is None
+
+    # Empty files_read stays an empty complete list.
+    analyzed["analysis"]["trace_summary"] = {"has_errors": False, "files_read": []}
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        empty = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert empty.data["files_read"] == {
+        "total_items": 0,
+        "items": [],
+        "complete": True,
+        "next_call": None,
+    }
+
+    # Normal run returns all files inline with complete=True.
+    small_files = [
+        {"file_id": "file-1", "file_name": "main.pdf"},
+        {"file_id": "file-2", "file_name": "Table_S1.xlsx"},
+    ]
+    analyzed["analysis"]["trace_summary"] = {"has_errors": False, "files_read": small_files}
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        normal = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert normal.data["files_read"] == {
+        "total_items": 2,
+        "items": small_files,
+        "complete": True,
+        "next_call": None,
+    }
+
+    # Oversized list stays bounded and continues losslessly via get_trace_view.
+    many_files = [
+        {"file_id": f"file-{index}", "file_name": f"Supplement_{index}_" + "a" * 260}
+        for index in range(12)
+    ]
+    analyzed["analysis"]["trace_summary"] = {"has_errors": False, "files_read": many_files}
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        summary = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+        assert len(json.dumps(summary.data, default=str)) < 12_000
+        assert summary.data["files_read"]["total_items"] == 12
+        assert summary.data["files_read"]["complete"] is False
+        next_call = summary.data["files_read"]["next_call"]
+        assert next_call == {
+            "trace_id": TRACE_ID,
+            "view_name": "trace_summary",
+            "section": "files_read",
+            "offset": 0,
+            "limit": claude.TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+        }
+        replayed = []
+        while next_call is not None:
+            page = await claude.get_trace_view(request=Mock(), source="local", **next_call)
+            replayed.extend(page.data["page"]["items"])
+            next_call = page.data["page"]["next_call"]
+        assert replayed == many_files
+
+    # Malformed containers and entries fail explicitly instead of masquerading as empty/complete.
+    for malformed in (
+        (),
+        {"file_id": "file-1", "file_name": "main.pdf"},
+        "main.pdf",
+        [{}],
+        [{"file_id": "file-1", "file_name": ""}],
+        ["main.pdf"],
+        [
+            *[{"file_id": f"file-{index}", "file_name": f"doc_{index}.pdf"} for index in range(6)],
+            {"file_id": "file-bad"},
+        ],
+    ):
+        analyzed["analysis"]["trace_summary"] = {"has_errors": False, "files_read": malformed}
+        with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+            bad = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+        assert bad.data["files_read"]["status"] == "error"
+        assert bad.data["files_read"]["complete"] is False
+        assert bad.data["files_read"]["next_call"] is None
+        assert "Malformed files_read" in bad.data["files_read"]["error"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["input", "tool_result"])
 async def test_large_tool_call_fields_reconstruct_exactly_with_stable_hashes(
     field: Literal["input", "tool_result"],
