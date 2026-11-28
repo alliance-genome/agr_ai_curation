@@ -1093,10 +1093,13 @@ def markdown_to_pipeline_elements(
     kind, before it is added; section paths hold heading titles that were
     already cleaned.
 
-    Pages (ALL-1460): with ``page_provenance`` every element takes its page from
-    it. Otherwise an element claims a page only when a page marker in the text
-    stands before it; text with no marker (converted Word, Excel and PDF text,
-    main papers imported as text, benchmark text papers) claims no page.
+    Pages (ALL-1460, ALL-1730): with ``page_provenance``, an element takes its
+    page only when its first content byte falls in a PDFX bookkeeping range
+    (``direct``, ``native_start_page``, or ``deterministic_owner``); ranges
+    produced by other methods give no page (``None``). Otherwise an element
+    claims a page only when a page marker in the text stands before it; text
+    with no marker (converted Word, Excel and PDF text, main papers imported as
+    text, benchmark text papers) claims no page.
     """
     lines, line_byte_starts = _markdown_lines_with_byte_starts(markdown)
     elements: List[Dict[str, Any]] = []
