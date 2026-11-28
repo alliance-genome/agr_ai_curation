@@ -1,6 +1,7 @@
 """Unit tests covering the FastAPI startup sequence."""
 
 import importlib
+import logging
 import os
 import shutil
 from contextlib import contextmanager
@@ -825,3 +826,415 @@ async def test_lifespan_supports_core_only_runtime_packages(
     client.collections.list_all.assert_called()
     assert db.committed is True
     assert any(getattr(item, "agent_name", None) == "supervisor" for item in db.added)
+
+
+def _startup_validation_subsystems(
+    main_module,
+    connection,
+    agents,
+    *,
+    expected_system_keys,
+    package_required_tool_ids=None,
+):
+    """Build patch context managers to run real startup agent runtime validation."""
+    from contextlib import ExitStack
+
+    stack = ExitStack()
+    mock_db = MagicMock()
+    stack.enter_context(patch.object(main_module, "WeaviateConnection", return_value=connection))
+    stack.enter_context(patch.object(main_module, "initialize_weaviate_collections", AsyncMock()))
+    stack.enter_context(patch.object(main_module, "SessionLocal", return_value=mock_db))
+    stack.enter_context(
+        patch("src.lib.config.prompt_loader.load_prompts", return_value={"base_prompts": 0, "group_rules": 0})
+    )
+    stack.enter_context(
+        patch(
+            "src.lib.agent_studio.system_agent_sync.sync_system_agents",
+            return_value={
+                "inserted": 0,
+                "updated": 0,
+                "reactivated": 0,
+                "deactivated": 0,
+                "discovered": 0,
+            },
+        )
+    )
+    stack.enter_context(patch("src.lib.prompts.cache.initialize"))
+    stack.enter_context(patch("src.lib.agent_studio.catalog_service.validate_active_agent_output_schemas"))
+    stack.enter_context(patch("src.lib.config.connections_loader.load_connections", return_value=[]))
+    stack.enter_context(patch("src.lib.config.connections_loader.get_required_connections", return_value=[]))
+    stack.enter_context(patch("src.lib.config.connections_loader.get_optional_connections", return_value=[]))
+    stack.enter_context(
+        patch(
+            "src.lib.config.connections_loader.check_required_services_healthy",
+            new_callable=AsyncMock,
+            return_value=(True, []),
+        )
+    )
+    stack.enter_context(
+        patch(
+            "src.lib.config.provider_validation.validate_and_cache_provider_runtime_contracts",
+            return_value={
+                "status": "healthy",
+                "strict_mode": True,
+                "validated_at": "2026-02-23T00:00:00+00:00",
+                "errors": [],
+                "warnings": [],
+                "providers": [],
+                "models": [],
+                "summary": {},
+            },
+        )
+    )
+    stack.enter_context(
+        patch("src.lib.openai_agents.langfuse_client.is_langfuse_configured", return_value=False)
+    )
+    stack.enter_context(patch("src.lib.batch.recovery.schedule_startup_batch_recovery", return_value=0))
+    stack.enter_context(
+        patch("src.lib.benchmarks.document_conversions.reconcile_stale_conversions", return_value=())
+    )
+    stack.enter_context(
+        patch("src.lib.curation_workspace.submission_attempt_cleanup.schedule_submission_attempt_cleanup")
+    )
+    stack.enter_context(
+        patch(
+            "src.lib.curation_workspace.submission_attempt_cleanup.stop_submission_attempt_cleanup",
+            new_callable=AsyncMock,
+        )
+    )
+    stack.enter_context(
+        patch("src.lib.agent_studio.runtime_validation._fetch_active_agents", lambda: list(agents))
+    )
+    stack.enter_context(
+        patch("src.lib.agent_studio.runtime_validation._fetch_head_output_contracts", lambda _rows: {})
+    )
+    stack.enter_context(
+        patch(
+            "src.lib.agent_studio.runtime_validation._load_expected_system_agent_keys",
+            lambda: (set(expected_system_keys), None),
+        )
+    )
+    stack.enter_context(patch("src.lib.agent_studio.runtime_validation.load_models", lambda: None))
+    stack.enter_context(
+        patch(
+            "src.lib.agent_studio.runtime_validation.list_models",
+            lambda: [SimpleNamespace(model_id="gpt-5.4-mini")],
+        )
+    )
+    stack.enter_context(
+        patch(
+            "src.lib.agent_studio.runtime_validation._load_runtime_policy",
+            lambda: {
+                "tool_bindings": {
+                    "demo_search_tool": {"required_context": []},
+                    "demo_helper_tool": {"required_context": []},
+                    "finalize_demo": {"required_context": []},
+                },
+                "canonicalize_tool_id": lambda tool_id: tool_id,
+                "document_tool_ids": set(),
+                "package_required_tool_ids": set(package_required_tool_ids or set()),
+            },
+        )
+    )
+    return stack
+
+
+@pytest.mark.asyncio
+async def test_lifespan_logs_three_custom_agent_warnings_and_preserves_summary_line(
+    monkeypatch,
+    caplog,
+):
+    from src.lib.agent_studio import runtime_validation
+    from src.lib.packages import tool_roles
+
+    monkeypatch.delenv("AGENT_RUNTIME_STRICT_MODE", raising=False)
+    monkeypatch.setenv("STARTUP_ENV_SECRET_CHECK", "SECRET_ENV_VALUE_DO_NOT_LOG")
+    monkeypatch.setattr(tool_roles, "builder_finalization_tool_names", lambda: frozenset({"finalize_demo"}))
+
+    prompt_sentinel = "CUSTOM_AGENT_PROMPT_SENTINEL_NEVER_LOG"
+    curator_sentinel = "Curator Pat Example"
+
+    agents = [
+        SimpleNamespace(
+            agent_key="demo_system_template",
+            name="Demo System Template",
+            instructions=prompt_sentinel,
+            category=None,
+            visibility="system",
+            user_id=None,
+            project_id=None,
+            template_source=None,
+            model_id="gpt-5.4-mini",
+            model_reasoning=None,
+            tool_ids=["demo_search_tool"],
+            output_schema_key=None,
+        ),
+        SimpleNamespace(
+            agent_key="ca_custom_missing_critical",
+            name=f"{curator_sentinel} Custom Agent 1",
+            instructions=prompt_sentinel,
+            category=None,
+            visibility="private",
+            user_id=101,
+            project_id=None,
+            template_source="demo_system_template",
+            model_id="gpt-5.4-mini",
+            model_reasoning=None,
+            tool_ids=[],
+            output_schema_key=None,
+        ),
+        SimpleNamespace(
+            agent_key="ca_custom_missing_template",
+            name=f"{curator_sentinel} Custom Agent 2",
+            instructions=prompt_sentinel,
+            category=None,
+            visibility="project",
+            user_id=102,
+            project_id="proj-1",
+            template_source="retired_template",
+            model_id="gpt-5.4-mini",
+            model_reasoning=None,
+            tool_ids=["demo_helper_tool"],
+            output_schema_key=None,
+        ),
+        SimpleNamespace(
+            agent_key="ca_custom_missing_finalizer",
+            name=f"{curator_sentinel} Custom Agent 3",
+            instructions=prompt_sentinel,
+            category="Extraction",
+            visibility="private",
+            user_id=103,
+            project_id=None,
+            template_source=None,
+            model_id="gpt-5.4-mini",
+            model_reasoning=None,
+            tool_ids=["demo_search_tool"],
+            output_schema_key=None,
+        ),
+    ]
+
+    main = _main_module()
+    connection, _ = make_connection()
+    groups_loader.reset_cache()
+    runtime_validation.reset_startup_agent_validation_report()
+    try:
+        with _startup_validation_subsystems(
+            main,
+            connection,
+            agents,
+            expected_system_keys={"demo_system_template"},
+            package_required_tool_ids={"demo_search_tool"},
+        ):
+            with caplog.at_level(logging.DEBUG):
+                async with main.lifespan(FastAPI()):
+                    pass
+        cached_report = runtime_validation.get_startup_agent_validation_report()
+    finally:
+        groups_loader.reset_cache()
+        runtime_validation.reset_startup_agent_validation_report()
+
+    assert cached_report is not None
+    assert set(cached_report.keys()) == {
+        "status",
+        "strict_mode",
+        "validated_at",
+        "errors",
+        "warnings",
+        "agents",
+        "summary",
+    }
+    for agent_row in cached_report["agents"]:
+        assert set(agent_row.keys()) == {
+            "agent_key",
+            "name",
+            "visibility",
+            "template_source",
+            "model_id",
+            "tool_ids",
+            "errors",
+            "warnings",
+            "disabled",
+            "disable_reason",
+            "missing_tool_backfill_candidate",
+            "critical_missing_tool_backfill_candidate",
+            "suggested_tool_ids",
+        }
+
+    finding_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.getMessage().startswith("Agent runtime validation ")
+    ]
+    assert finding_warnings == [
+        "Agent runtime validation warning (agent_key=ca_custom_missing_critical class=missing_critical_template_tools visibility=private)",
+        "Agent runtime validation warning (agent_key=ca_custom_missing_template class=missing_template_source visibility=project)",
+        "Agent runtime validation warning (agent_key=ca_custom_missing_finalizer class=extractor_finalize_tool_missing visibility=private)",
+    ]
+
+    summary_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+        and record.getMessage().startswith("Agent runtime validation passed ")
+    ]
+    assert summary_lines == [
+        "Agent runtime validation passed (status=degraded strict_mode=False agents=4 errors=0 warnings=3)"
+    ]
+    assert prompt_sentinel not in caplog.text
+    assert curator_sentinel not in caplog.text
+    assert "SECRET_ENV_VALUE_DO_NOT_LOG" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_lifespan_logs_system_error_and_custom_warning_before_fail_fast(
+    monkeypatch,
+    caplog,
+):
+    from src.lib.agent_studio import runtime_validation
+    from src.lib.packages import tool_roles
+
+    monkeypatch.delenv("AGENT_RUNTIME_STRICT_MODE", raising=False)
+    monkeypatch.setattr(tool_roles, "builder_finalization_tool_names", lambda: frozenset({"finalize_demo"}))
+
+    prompt_sentinel = "SYSTEM_AND_CUSTOM_PROMPT_SENTINEL"
+    curator_sentinel = "Curator Jordan Example"
+    env_model_sentinel = "ENV_SECRET_MODEL_SENTINEL_DO_NOT_LOG"
+    env_reasoning_sentinel = "ENV_SECRET_REASONING_SENTINEL_DO_NOT_LOG"
+
+    agents = [
+        SimpleNamespace(
+            agent_key="sys_extractor_missing_finalizer",
+            name=f"{curator_sentinel} System Extractor",
+            instructions=prompt_sentinel,
+            category="Extraction",
+            visibility="system",
+            user_id=55,
+            project_id=None,
+            template_source=None,
+            model_id=env_model_sentinel,
+            model_reasoning=None,
+            tool_ids=["demo_search_tool"],
+            output_schema_key=None,
+        ),
+        SimpleNamespace(
+            agent_key="ca_custom_missing_template",
+            name=f"{curator_sentinel} Custom Agent",
+            instructions=prompt_sentinel,
+            category=None,
+            visibility="private",
+            user_id=101,
+            project_id=None,
+            template_source="retired_template",
+            model_id="gpt-5.4-mini",
+            model_reasoning=env_reasoning_sentinel,
+            tool_ids=["demo_helper_tool"],
+            output_schema_key=None,
+        ),
+    ]
+
+    main = _main_module()
+    connection, _ = make_connection()
+    groups_loader.reset_cache()
+    runtime_validation.reset_startup_agent_validation_report()
+    try:
+        with _startup_validation_subsystems(
+            main,
+            connection,
+            agents,
+            expected_system_keys={"sys_extractor_missing_finalizer"},
+        ):
+            with caplog.at_level(logging.INFO):
+                with pytest.raises(RuntimeError, match="Agent runtime validation failed") as exc_info:
+                    async with main.lifespan(FastAPI()):
+                        pass
+        cached_report = runtime_validation.get_startup_agent_validation_report()
+    finally:
+        groups_loader.reset_cache()
+        runtime_validation.reset_startup_agent_validation_report()
+
+    finding_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.getMessage().startswith("Agent runtime validation ")
+    ]
+    assert finding_warnings == [
+        "Agent runtime validation error (agent_key=sys_extractor_missing_finalizer class=unavailable_model visibility=system)",
+        "Agent runtime validation error (agent_key=sys_extractor_missing_finalizer class=extractor_finalize_tool_missing visibility=system)",
+        "Agent runtime validation warning (agent_key=sys_extractor_missing_finalizer class=system_visibility_unexpected_user_id visibility=system)",
+        "Agent runtime validation warning (agent_key=ca_custom_missing_template class=invalid_model_reasoning visibility=private)",
+        "Agent runtime validation warning (agent_key=ca_custom_missing_template class=missing_template_source visibility=private)",
+    ]
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+    assert env_model_sentinel not in str(exc_info.value)
+    assert env_reasoning_sentinel not in str(exc_info.value)
+    assert env_model_sentinel not in caplog.text
+    assert env_reasoning_sentinel not in caplog.text
+    assert prompt_sentinel not in caplog.text
+    assert curator_sentinel not in caplog.text
+
+    # Detailed error message remains available in the cached startup report (exact original shape).
+    assert cached_report is not None
+    assert set(cached_report.keys()) == {
+        "status",
+        "strict_mode",
+        "validated_at",
+        "errors",
+        "warnings",
+        "agents",
+        "summary",
+    }
+    assert any(env_model_sentinel in err for err in cached_report["errors"])
+
+
+@pytest.mark.asyncio
+async def test_lifespan_sanitizes_exception_escaping_report_construction(
+    monkeypatch,
+    caplog,
+):
+    from src.lib.agent_studio import runtime_validation
+
+    monkeypatch.delenv("AGENT_RUNTIME_STRICT_MODE", raising=False)
+    db_secret_sentinel = "DB_URL_PASSWORD_SENTINEL_DO_NOT_LOG"
+
+    main = _main_module()
+    connection, _ = make_connection()
+    groups_loader.reset_cache()
+    runtime_validation.reset_startup_agent_validation_report()
+    try:
+        with _startup_validation_subsystems(
+            main,
+            connection,
+            [],
+            expected_system_keys=set(),
+        ):
+            with patch(
+                "src.lib.agent_studio.runtime_validation._fetch_active_agents",
+                side_effect=RuntimeError(f"connection failed: {db_secret_sentinel}"),
+            ):
+                with caplog.at_level(logging.DEBUG):
+                    with pytest.raises(
+                        RuntimeError,
+                        match="Agent runtime validation failed: agent_key=<global> class=runtime_validation_failed visibility=<none>",
+                    ) as exc_info:
+                        async with main.lifespan(FastAPI()):
+                            pass
+    finally:
+        groups_loader.reset_cache()
+        runtime_validation.reset_startup_agent_validation_report()
+
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    assert db_secret_sentinel not in str(exc_info.value)
+    assert db_secret_sentinel not in caplog.text
+    assert any(record.levelno >= logging.ERROR for record in caplog.records)
+    finding_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.getMessage().startswith("Agent runtime validation ")
+    ]
+    assert finding_warnings == [
+        "Agent runtime validation error (agent_key=<global> class=runtime_validation_failed visibility=<none>)"
+    ]
