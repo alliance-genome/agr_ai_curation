@@ -93,7 +93,8 @@ function reasoningHelperLine(model: ModelOption | null, selected: string, descri
   }
   const label = formatReasoningLabel(selected)
   const modelDefault = normalizeReasoningValue(model.default_reasoning)
-  const detail = description ? ` ${description}.` : ''
+  const punctuation = /[.!?]$/.test(description) ? '' : '.'
+  const detail = description ? ` ${description}${punctuation}` : ''
   if (modelDefault && modelDefault === normalizeReasoningValue(selected)) {
     return `${label} is the default reasoning for ${model.name}.${detail}`
   }

@@ -185,7 +185,7 @@ describe('SetupSection', () => {
     const props = renderSetup()
     expect(screen.getByRole('combobox', { name: 'Model' })).toHaveTextContent('GPT-6.1 Sol')
     expect(screen.getByRole('combobox', { name: 'Reasoning' })).toHaveTextContent('Medium')
-    expect(screen.getByText(/Medium is the default reasoning for GPT-6.1 Sol\. Balanced\./)).toBeInTheDocument()
+    expect(screen.getByText('Medium is the default reasoning for GPT-6.1 Sol. Balanced.')).toBeInTheDocument()
 
     fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Reasoning' }))
     fireEvent.click(await screen.findByRole('option', { name: 'High' }))
@@ -196,9 +196,14 @@ describe('SetupSection', () => {
     expect(screen.queryByText(/Confused about models/)).not.toBeInTheDocument()
   })
 
-  it('names the model default when a non-default reasoning is selected', () => {
-    renderSetup({ selectedModelReasoning: 'high', reasoningDescription: 'Deep' })
-    expect(screen.getByText(/High reasoning selected\. The default for GPT-6.1 Sol is Medium\. Deep\./)).toBeInTheDocument()
+  it.each(['Deep', 'Deep.'])('names the model default and ends "%s" with one period', (reasoningDescription) => {
+    renderSetup({ selectedModelReasoning: 'high', reasoningDescription })
+    expect(screen.getByText('High reasoning selected. The default for GPT-6.1 Sol is Medium. Deep.')).toBeInTheDocument()
+  })
+
+  it.each(['Need more detail?', 'Use this setting!'])('preserves "%s" when the model has no default', (reasoningDescription) => {
+    renderSetup({ selectedModelOption: { ...modelOptions[0], default_reasoning: undefined }, reasoningDescription })
+    expect(screen.getByText(`Medium reasoning selected. ${reasoningDescription}`)).toBeInTheDocument()
   })
 
   it('omits the reasoning select for models without reasoning', () => {
