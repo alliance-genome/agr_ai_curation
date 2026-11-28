@@ -1013,6 +1013,89 @@ async def test_select_checksum_import_candidate_requests_conversion_when_support
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conversion_status", "expected_decision_status", "log_level"),
+    [
+        (SourceConversionStatus.RUNNING, ChecksumImportDecisionStatus.CONVERSION_RUNNING, "INFO"),
+        (SourceConversionStatus.FAILED, ChecksumImportDecisionStatus.CONVERSION_FAILED, "WARNING"),
+    ],
+)
+async def test_select_checksum_import_candidate_strips_other_files_conversion_metadata(
+    caplog,
+    conversion_status: SourceConversionStatus,
+    expected_decision_status: ChecksumImportDecisionStatus,
+    log_level: str,
+):
+    """ALL-1343: decision metadata keeps only aggregate status + job ID; per-file details log server-side."""
+    source = _source("source-1", provider="abc_literature")
+    provider = FakeConversionProvider(
+        [source],
+        conversion_result=SourceConversionResult(
+            provider="abc_literature",
+            status=conversion_status,
+            reference_curie="AGRKB:101",
+            job_id="job-1",
+            converted_classes=("converted_merged_supplement",),
+            error_message="WB_secret_supp.docx: internal error",
+            per_file_progress=(
+                {
+                    "source": {"display_name": "WB_secret_main.pdf", "file_class": "main"},
+                    "status": "failed",
+                    "error": "WB secret parser failure",
+                },
+            ),
+        ),
+    )
+    provider.provider_id = "abc_literature"
+
+    with caplog.at_level(log_level, logger="src.lib.document_sources.import_selection"):
+        decision = await select_checksum_import_candidate(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider=provider,
+            checksum="abc123",
+            authorized_group_ids=(),
+            request_bearer_token="curator-token",
+        )
+
+    assert decision.status is expected_decision_status
+    assert decision.metadata == {
+        "conversion_status": conversion_status.value,
+        "conversion_job_id": "job-1",
+    }
+    detail_logs = [
+        record
+        for record in caplog.records
+        if "WB_secret_main.pdf" in record.getMessage()
+    ]
+    assert len(detail_logs) == 1
+    assert getattr(detail_logs[0], "sentry_skip_event", False) is True
+
+
+def test_log_provider_conversion_details_logs_class_only_nonfailed_responses(caplog):
+    """Class-only readiness diagnostics (no per_file_progress/error_message) still log server-side."""
+    from src.lib.document_sources.import_selection import log_provider_conversion_details
+
+    result = SourceConversionResult(
+        provider="abc_literature",
+        status=SourceConversionStatus.RUNNING,
+        reference_curie="AGRKB:101",
+        job_id="abc-job-2",
+        converted_classes=("converted_merged_main",),
+    )
+
+    with caplog.at_level("INFO", logger="src.lib.document_sources.import_selection"):
+        log_provider_conversion_details(result, job_id="local-job-2", document_id="doc-2")
+
+    detail_logs = [
+        record
+        for record in caplog.records
+        if "converted_merged_main" in record.getMessage()
+    ]
+    assert len(detail_logs) == 1
+    assert getattr(detail_logs[0], "sentry_skip_event", False) is True
+
+
+@pytest.mark.asyncio
 async def test_select_checksum_import_candidate_reports_no_sources_conversion():
     source = _source("source-1")
     provider = FakeConversionProvider(
@@ -1258,6 +1341,39 @@ async def test_abc_checksum_open_access_source_is_allowed_to_a_caller_without_gr
     )
 
     assert decision.status is ChecksumImportDecisionStatus.READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized_group_ids", [(), ("WB",)], ids=["no_groups", "other_group"])
+async def test_select_checksum_import_candidate_keeps_access_denied_distinct_from_no_match(
+    authorized_group_ids: tuple[str, ...],
+):
+    """ALL-1343: authenticated curator on a restricted paper gets ACCESS_DENIED, not NO_MATCH."""
+    restricted_provider = FakeChecksumProvider(
+        [
+            _source("source-1", scope=SourceAccessScope.RESTRICTED, group_ids=("FB",)),
+            _converted("md-1", "source-1"),
+        ]
+    )
+    missing_provider = FakeChecksumProvider([])
+
+    denied_decision = await select_checksum_import_candidate(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider=restricted_provider,
+        checksum="abc123",
+        authorized_group_ids=authorized_group_ids,
+    )
+    no_match_decision = await select_checksum_import_candidate(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider=missing_provider,
+        checksum="abc123",
+        authorized_group_ids=authorized_group_ids,
+    )
+
+    assert denied_decision.status is ChecksumImportDecisionStatus.ACCESS_DENIED
+    assert denied_decision.selected is None
+    assert no_match_decision.status is ChecksumImportDecisionStatus.NO_MATCH
+    assert no_match_decision.selected is None
 
 
 @pytest.mark.parametrize(

@@ -133,3 +133,47 @@ def test_documents_job_status_payloads_preserve_job_metadata():
 
     assert status_snapshot["metadata"] == metadata
     assert pipeline_payload["metadata"] == metadata
+
+
+def test_documents_job_status_payloads_strip_per_file_conversion_metadata():
+    raw_metadata = {
+        "document_source": {
+            "provider": "abc_literature",
+            "conversion_status": "failed",
+            "conversion_job_id": "abc-job-7",
+            "converted_classes": ["converted_merged_main"],
+            "conversion_error_message": "WB_secret.pdf: error",
+            "per_file_progress": [
+                {
+                    "source": {"display_name": "WB_secret.pdf", "file_class": "main"},
+                    "status": "failed",
+                    "error": "secret error",
+                }
+            ],
+        }
+    }
+    updated_at = datetime(2026, 6, 26, tzinfo=timezone.utc)
+    job = SimpleNamespace(
+        document_id="doc-1",
+        current_stage="provider_conversion",
+        started_at=updated_at,
+        updated_at=updated_at,
+        completed_at=None,
+        progress_percentage=42,
+        message="ABC Literature conversion failed (job abc-job-7)",
+        status=PdfJobStatus.FAILED.value,
+        error_message="ABC Literature conversion failed (job abc-job-7)",
+        metadata=raw_metadata,
+    )
+
+    expected = {
+        "document_source": {
+            "provider": "abc_literature",
+            "conversion_status": "failed",
+            "conversion_job_id": "abc-job-7",
+        }
+    }
+    assert documents._status_snapshot_from_job(job)["metadata"] == expected
+    pipeline_payload = documents._pipeline_payload_from_job(job)
+    assert pipeline_payload is not None
+    assert pipeline_payload["metadata"] == expected

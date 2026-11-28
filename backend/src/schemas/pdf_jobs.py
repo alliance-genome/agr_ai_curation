@@ -2,10 +2,45 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+# Allowed keys under ``PdfJobResponse.metadata["document_source"]``.
+# Provider conversion payloads are reference-wide and can include file names,
+# classes, and errors for files belonging to other groups; keeping an explicit
+# allowlist here enforces aggregate-only metadata at the response boundary
+# (historical job metadata and copied failure text are scrubbed by Alembic
+# revision ``e1343a1b2c3d``; ALL-1343).
+ALLOWED_DOCUMENT_SOURCE_METADATA_KEYS = frozenset(
+    {
+        "provider",
+        "conversion_status",
+        "conversion_job_id",
+        "converted_markdown_status",
+        "text_source",
+    }
+)
+
+
+def sanitize_pdf_job_metadata(metadata: Any) -> Any:
+    """Strip per-file provider conversion details from curator-visible job metadata."""
+    if not isinstance(metadata, Mapping):
+        return metadata
+    raw_document_source = metadata.get("document_source")
+    if not isinstance(raw_document_source, Mapping):
+        return dict(metadata)
+    sanitized_document_source = {
+        str(key): value
+        for key, value in raw_document_source.items()
+        if str(key) in ALLOWED_DOCUMENT_SOURCE_METADATA_KEYS
+    }
+    sanitized = dict(metadata)
+    sanitized["document_source"] = sanitized_document_source
+    return sanitized
 
 
 class PdfJobResponse(BaseModel):
@@ -27,6 +62,11 @@ class PdfJobResponse(BaseModel):
     started_at: Optional[datetime] = None
     updated_at: datetime
     completed_at: Optional[datetime] = None
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _sanitize_metadata(cls, value: Any) -> Any:
+        return sanitize_pdf_job_metadata(value)
 
 
 class PdfJobListResponse(BaseModel):

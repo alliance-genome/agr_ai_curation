@@ -115,11 +115,24 @@ Known ABC main papers without usable converted Markdown do not fall back to
 local PDFX extraction. Unknown/no-MD5-match PDFs and checksum-matched
 supplements keep the ordinary local PDF path.
 
+Keeping `access_denied` (`document_source_access_denied`, HTTP 403) distinct
+from `no_match` is intentional product behavior (ALL-1343), including when an
+authenticated curator has no authorized groups on a restricted paper: curators
+know to check group access, and restricted checksum uploads never silently fall
+through to local PDF processing.
+
 ## Identifier Import Preflight
 
 Identifier import resolves a reference, lists provider artifacts, applies
 source-PDF-derived access, then follows the same selected-artifact behavior as
 upload checksum imports.
+
+Keeping `access_denied` (`document_source_access_denied`) distinct from
+`no_source_artifact` (`document_source_no_source_artifact`) and
+`reference_not_found` (`document_source_reference_not_found`) is likewise
+intentional product behavior (ALL-1343) so authenticated curators without an
+authorized group on a restricted paper know to check group access instead of
+treating the paper as missing.
 
 Resolve-only requests are dry runs. They must not call ABC
 `conversion_request`, create a local PDF job, download bytes, or ingest content.
@@ -141,14 +154,20 @@ the Blue Team on 2026-10-02, SCRUM-6624) makes ABC convert references whose only
 main text is legacy TEI-derived Markdown. It must not call Literature upload or
 reference creation paths.
 
-ABC conversion response fields are stored under PDF job
-`metadata.document_source` after JSON-safe sanitization:
+Only aggregate ABC conversion response fields are stored and exposed to
+curators under PDF job `metadata.document_source` (ALL-1343):
 
 - `conversion_status`
-- `conversion_job_id`
-- `converted_classes`
-- `per_file_progress`
-- `conversion_error_message`
+- `conversion_job_id` (when present)
+
+Because ABC's `conversion_request` endpoint is reference-wide and can include
+files belonging to other groups, `per_file_progress`, `converted_classes`, and
+raw provider `error_message` are logged server-side only and never exposed in
+curator-visible `PdfJobResponse.metadata` or failure messages (Alembic revision
+`e1343a1b2c3d` scrubs historical rows and copied paper/file error messages).
+Curator-visible progress percentage and message during a `running` wait depend
+only on aggregate `conversion_status` until this import selects an authorized
+main Markdown artifact for the curator.
 
 | ABC status/signal | Local mapping |
 | --- | --- |
@@ -156,7 +175,7 @@ ABC conversion response fields are stored under PDF job
 | `running` with a normalized `converted_merged_main` class or `per_file_progress[].converted.file_class=converted_merged_main` | Re-list artifacts with `show_all`; if one canonical non-TEI Markdown artifact is available, continue to provider-Markdown ingestion. The ABC adapter folds its private per-MOD readiness payload into the normalized class signal. |
 | `converted` with one canonical non-TEI Markdown artifact | Continue to provider-Markdown ingestion. |
 | `converted` but no canonical non-TEI Markdown artifact | Mark failed: `Provider conversion completed without canonical converted Markdown`. |
-| `failed` | Mark failed with ABC `error_message` or failed per-file errors. |
+| `failed` | If an authorized canonical main Markdown artifact is listed for this paper, continue to provider-Markdown ingestion; otherwise mark failed with aggregate wording (`ABC Literature conversion failed` or `ABC Literature conversion failed (job <id>)`) and log per-file details and raw provider `error_message` server-side only. |
 | `no_sources` | Mark failed: `Provider conversion found no convertible source files`. |
 | Multiple equally preferred canonical Markdown artifacts | Mark failed/ambiguous rather than selecting alphabetically. |
 
@@ -324,10 +343,12 @@ So:
 - **At most one more request, at the end.** When another read would no longer
   fit before the deadline (`DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS` minus one
   poll interval and one request timeout), the wait asks ABC once more, recorded
-  first (`end_sent_at`), only to learn why: `failed` fails the import with ABC's
-  reason, `no_sources` as today, a main text now listed is ingested, `running`
-  times out at the deadline as today. This relies on ABC's one-hour failure
-  hold (see the deadline above).
+  first (`end_sent_at`), only to learn why: `failed` fails the import with
+  aggregate failure wording (and optional conversion job ID; ABC's raw reason
+  and per-file details are logged server-side for operators), `no_sources` as
+  today, a main text now listed is ingested, `running` times out at the
+  deadline as today. This relies on ABC's one-hour failure hold (see the
+  deadline above).
 - **A first answer that ends the wait** (nothing to convert, an immediate
   failure) ends it at once, as before.
 - **Timed from the paper's own request.** A request's papers run one after
@@ -349,8 +370,9 @@ So:
   stale sweep ends it.
 - **What curators notice.** A paper ABC converts is imported as soon as the
   text is listed, as before. A paper ABC fails is reported at the end of the
-  wait (up to the deadline, 60 minutes) with ABC's reason, instead of within one
-  poll interval.
+  wait (up to the deadline, 60 minutes) with the aggregate failure message and
+  optional conversion job ID (operators can inspect ABC's raw failure reason
+  and per-file details in server logs), instead of within one poll interval.
 
 Retry policy:
 
@@ -572,9 +594,9 @@ carries the progress of ABC's most recent job), so such a file is
 | No converted Markdown | `The source document does not have converted Markdown available.` |
 | Conversion running | `ABC Literature conversion running` (no file count: the wait does not refresh ABC's answer). |
 | Conversion completed, locating text | `ABC Literature conversion completed; locating converted Markdown`. |
-| Main text ready | `ABC Literature main text is ready; importing converted Markdown`. |
+| Main text ready | `<provider> main text is ready; importing converted Markdown` (published only after this import selects an authorized main Markdown artifact). |
 | No convertible sources | `Provider conversion found no convertible source files`. |
-| Conversion failed | ABC `error_message`, failed per-file errors, or `ABC Literature conversion failed`. |
+| Conversion failed | `ABC Literature conversion failed` (or `ABC Literature conversion failed (job <id>)` when a conversion job ID is present); per-file details and raw provider `error_message` are logged server-side only. |
 | Timeout | `Provider conversion exceeded <seconds> seconds` or `Provider Markdown import exceeded <seconds> seconds`. |
 | Duplicate import | Existing duplicate document response with existing document ID/date. |
 | Partial identifier batch success | Per-identifier result rows; imported/duplicate/error counts summarize the batch. |

@@ -44,7 +44,9 @@ from src.lib.document_files.service import (
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.supplement_plan import ChosenSupplement, SupplementPlan
 from src.lib.document_sources.import_selection import (
+    aggregate_conversion_metadata,
     artifact_is_bound_to_source,
+    log_provider_conversion_details,
     provider_metadata_artifacts_for_source,
     source_artifact_is_authorized,
 )
@@ -475,6 +477,10 @@ async def decide_reference_import(
         )
     )
     if not authorized_sources:
+        # Intentional product behavior (ALL-1343): keep ACCESS_DENIED distinct
+        # from NO_SOURCE_ARTIFACT and REFERENCE_NOT_FOUND even when an
+        # authenticated curator has no authorized groups, so curators know to
+        # check group access rather than thinking the paper is missing.
         return _reference_decision(
             provider=provider.provider_id,
             identifier=identifier,
@@ -614,6 +620,7 @@ async def decide_reference_import(
             request_bearer_token=request_bearer_token,
         )
     if conversion_result is not None:
+        log_provider_conversion_details(conversion_result)
         conversion_metadata = _reference_conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
             refreshed_artifacts = await provider.list_artifacts(
@@ -1905,14 +1912,7 @@ def _select_reference_level_markdown_artifact(
 
 
 def _reference_conversion_metadata(result: SourceConversionResult) -> dict[str, Any]:
-    metadata: dict[str, Any] = {"conversion_status": result.status.value}
-    if result.job_id:
-        metadata["conversion_job_id"] = result.job_id
-    if result.converted_classes:
-        metadata["converted_classes"] = list(result.converted_classes)
-    if result.per_file_progress:
-        metadata["per_file_progress"] = list(result.per_file_progress)
-    return metadata
+    return aggregate_conversion_metadata(result)
 
 
 def _normalize_display_name(value: object) -> str | None:

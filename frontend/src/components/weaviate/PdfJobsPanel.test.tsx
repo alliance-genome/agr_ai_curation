@@ -120,29 +120,36 @@ describe('PdfJobsPanel', () => {
     expect(onCancelJob).toHaveBeenCalledWith(job.job_id);
   });
 
-  it('shows provider conversion progress details from job metadata', () => {
+  it('shows only aggregate provider conversion status and job ID without rendering per-file details', () => {
     const job = {
       ...buildJobs(1)[0],
       message: 'ABC Literature conversion running',
       metadata: {
         document_source: {
           conversion_status: 'running',
+          conversion_job_id: 'abc-job-42',
+          converted_classes: ['converted_merged_main', 'converted_merged_supplement'],
+          conversion_error_message: 'GROUP_B_secret_supp.docx: parser failure',
           per_file_progress: [
             {
-              source: { display_name: 'paper', file_class: 'main' },
-              converted: { display_name: 'paper_merged', file_class: 'converted_merged_main' },
-              status: 'pending',
-              error: null,
+              source: { display_name: 'GROUP_B_secret_paper', file_class: 'main' },
+              converted: { display_name: 'GROUP_B_secret_paper_merged', file_class: 'converted_merged_main' },
+              status: 'failed',
+              error: 'GROUP_B internal pdfx 500',
             },
           ],
         },
       },
     };
 
-    render(<PdfJobsPanel jobs={[job]} />);
+    render(<PdfJobsPanel jobs={[job]} providerShortLabel="ABC" />);
 
     expect(screen.getByText('10% • ABC Literature conversion running')).toBeInTheDocument();
-    expect(screen.getByText('paper pending')).toBeInTheDocument();
+    expect(screen.getByText('ABC conversion status: running (job abc-job-42)')).toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B_secret_paper/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B_secret_supp\.docx/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B internal pdfx 500/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/converted_merged_main/)).not.toBeInTheDocument();
   });
 
   it('shows disabled gray cancel button when cancellation is unavailable', () => {
@@ -590,6 +597,7 @@ describe('PdfJobsPanel', () => {
       metadata: {
         supplements: [],
         document_source: {
+          conversion_status: 'converted',
           converted_classes: ['main'],
         },
       },
@@ -617,7 +625,8 @@ describe('PdfJobsPanel', () => {
     expect(screen.getByText('upload-only.pdf')).toBeInTheDocument();
     expect(screen.getByText('main-only.pdf')).toBeInTheDocument();
     expect(screen.getByText('slot-wait.pdf')).toBeInTheDocument();
-    expect(screen.getByText('Converted text available: main')).toBeInTheDocument();
+    expect(screen.getByText('ABC conversion status: converted')).toBeInTheDocument();
+    expect(screen.queryByText(/Converted text available/)).not.toBeInTheDocument();
     expect(screen.queryByText('Adding files')).not.toBeInTheDocument();
     expect(screen.queryByRole('list', { name: 'Supplement files' })).not.toBeInTheDocument();
     expect(screen.queryByText(/0 files/i)).not.toBeInTheDocument();

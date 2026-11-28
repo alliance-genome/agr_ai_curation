@@ -94,14 +94,6 @@ const canOpenDocument = (job: PdfProcessingJob): boolean => {
   return job.status === 'completed' && Boolean(job.document_id);
 };
 
-const sourceDisplayName = (value: unknown): string | null => {
-  if (!value || typeof value !== 'object') {
-    return null;
-  }
-  const displayName = (value as Record<string, unknown>).display_name;
-  return typeof displayName === 'string' && displayName.trim() ? displayName : null;
-};
-
 const conversionSummary = (
   job: PdfProcessingJob,
   configuredProviderName?: string | null,
@@ -110,38 +102,24 @@ const conversionSummary = (
   if (!documentSource || typeof documentSource !== 'object') {
     return null;
   }
+  // Provider conversion is reference-wide; render only aggregate status and
+  // optional job ID here, never per-file progress, classes, or error details (ALL-1343).
   const payload = documentSource as Record<string, unknown>;
-  const fileProgress = Array.isArray(payload.per_file_progress) ? payload.per_file_progress : [];
-  if (fileProgress.length > 0) {
-    const summaries = fileProgress.slice(0, 3).map((entry) => {
-      if (!entry || typeof entry !== 'object') {
-        return null;
-      }
-      const item = entry as Record<string, unknown>;
-      const status = typeof item.status === 'string' && item.status.trim() ? item.status : 'pending';
-      const sourceName = sourceDisplayName(item.source) ?? 'source file';
-      const error = typeof item.error === 'string' && item.error.trim() ? `: ${item.error}` : '';
-      return `${sourceName} ${status}${error}`;
-    }).filter(Boolean);
-    if (summaries.length > 0) {
-      const remainder = fileProgress.length > summaries.length ? ` +${fileProgress.length - summaries.length} more` : '';
-      return `${summaries.join(' · ')}${remainder}`;
-    }
-  }
-
-  const convertedClasses = Array.isArray(payload.converted_classes)
-    ? payload.converted_classes.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    : [];
-  if (convertedClasses.length > 0) {
-    return `Converted text available: ${convertedClasses.join(', ')}`;
-  }
-  const conversionStatus = typeof payload.conversion_status === 'string' ? payload.conversion_status : null;
+  const conversionStatus =
+    typeof payload.conversion_status === 'string' && payload.conversion_status.trim()
+      ? payload.conversion_status.trim()
+      : null;
   if (!conversionStatus) {
     return null;
   }
-  return configuredProviderName
+  const conversionJobId =
+    typeof payload.conversion_job_id === 'string' && payload.conversion_job_id.trim()
+      ? payload.conversion_job_id.trim()
+      : null;
+  const statusLine = configuredProviderName
     ? `${configuredProviderName} conversion status: ${conversionStatus}`
     : `Conversion status: ${conversionStatus}`;
+  return conversionJobId ? `${statusLine} (job ${conversionJobId})` : statusLine;
 };
 
 const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({

@@ -1172,11 +1172,11 @@ async def test_conversion_maps_private_per_mod_status_to_generic_readiness() -> 
 
     assert result.converted_classes == ("converted_merged_main",)
     assert not hasattr(result, "per_mod_status")
+    # Internal re-list signal stays true, while curator-visible progress depends
+    # only on aggregate status until an authorized artifact is selected (ALL-1343).
     assert provider.conversion_exposes_main_text(result) is True
-    assert provider.conversion_progress_percentage(result) == 35
-    assert provider.conversion_progress_message(result) == (
-        "ABC Literature main text is ready; importing converted Markdown"
-    )
+    assert provider.conversion_progress_percentage(result) == 20
+    assert provider.conversion_progress_message(result) == "ABC Literature conversion running"
 
 
 @pytest.mark.asyncio
@@ -1209,6 +1209,57 @@ async def test_tei_derived_progress_row_is_not_reported_as_main_text() -> None:
     assert provider.conversion_progress_percentage(result) == 20
     # No file count (KANBAN-2191 / ALL-1725): the wait does not refresh this answer.
     assert provider.conversion_progress_message(result) == "ABC Literature conversion running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("job_id", "expected_message"),
+    [
+        ("abc-job-42", "ABC Literature conversion failed (job abc-job-42)"),
+        (None, "ABC Literature conversion failed"),
+        ("   ", "ABC Literature conversion failed"),
+    ],
+)
+async def test_conversion_failure_message_omits_other_files_names_and_errors(
+    job_id: str | None,
+    expected_message: str,
+) -> None:
+    """ALL-1343: failed conversion messages keep only aggregate status and optional job ID."""
+    fake_client = FakeABCLiteratureClient()
+    fake_client.conversion_payload = {
+        "reference_curie": "AGRKB:101",
+        "status": "failed",
+        "job_id": job_id,
+        "error_message": "WB_restricted_supplement.docx: private parser error",
+        "converted_classes": ["converted_merged_supplement"],
+        "per_file_progress": [
+            {
+                "source": {
+                    "display_name": "WB_restricted_main.pdf",
+                    "file_class": "main",
+                    "referencefile_id": 77,
+                },
+                "status": "failed",
+                "error": "WB internal PDFX stack trace",
+            },
+        ],
+    }
+    provider = provider_from_fake(fake_client)
+    result = await provider.request_conversion("AGRKB:101")
+
+    failure_message = provider.conversion_failure_message(result)
+    progress_message = provider.conversion_progress_message(result)
+
+    assert failure_message == expected_message
+    assert progress_message == expected_message
+    for leaked in (
+        "WB_restricted_supplement.docx",
+        "private parser error",
+        "WB_restricted_main.pdf",
+        "WB internal PDFX stack trace",
+    ):
+        assert leaked not in failure_message
+        assert leaked not in progress_message
 
 
 @pytest.mark.asyncio

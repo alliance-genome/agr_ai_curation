@@ -443,11 +443,14 @@ async def test_an_imported_pdf_supplement_reuses_the_stage_listing_and_downloads
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_one_more_request(
+async def test_a_paper_abc_fails_is_reported_at_the_end_with_aggregate_failure_after_one_more_request(
     owner, monkeypatch, tmp_path,
 ):
     """A 12-second main wait read every 5 s; the one late request goes out once another
-    read would not fit (12 - (5 + 1) s), inside ABC's failure hold."""
+    read would not fit (12 - (5 + 1) s), inside ABC's failure hold.
+
+    ALL-1343: curator-visible job/document state records only aggregate failure wording
+    and the conversion job ID, never ABC's raw error_message or per-file progress."""
 
     owner_id, subject = owner
     monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS", "12")
@@ -455,12 +458,34 @@ async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_o
     abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}", fails_main=True)
     document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
 
+    expected_error = "ABC Literature conversion failed (job made-up-job)"
     assert abc.conversion_requests == ["main", "main"]  # the import's, and the one at the end
     main_job = _main_job(document_id)
-    assert (main_job.status, main_job.error_message) == ("failed", "Made-up PDF could not be parsed")
+    assert (main_job.status, main_job.message, main_job.error_message) == (
+        "failed",
+        expected_error,
+        expected_error,
+    )
+    assert main_job.metadata_json["document_source"] == {
+        "conversion_status": "failed",
+        "conversion_job_id": "made-up-job",
+    }
     assert set(main_job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at", "end_sent_at"}
+    latest = job_service.get_latest_paper_job_for_document(document_id=document_id, user_id=owner_id)
+    assert latest is not None
+    assert (latest.status, latest.message, latest.error_message) == (
+        "failed",
+        expected_error,
+        expected_error,
+    )
+    assert "Made-up PDF could not be parsed" not in latest.model_dump_json()
     with SessionLocal() as db:
-        assert db.get(PDFDocument, document_id).status == "failed"
+        paper = db.get(PDFDocument, document_id)
+        assert paper is not None
+        assert (paper.status, paper.error_message) == ("failed", expected_error)
+        main_files = [row for row in paper.files if row.role == "main"]
+        assert len(main_files) == 1
+        assert (main_files[0].status, main_files[0].error_message) == ("failed", expected_error)
 
 
 

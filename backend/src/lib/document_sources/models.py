@@ -329,15 +329,29 @@ class DocumentSourceProvider(Protocol):
         raise NotImplementedError
 
     def conversion_progress_percentage(self, result: SourceConversionResult) -> int:
-        """Map provider conversion state to local job progress."""
+        """Map aggregate provider conversion status to local job progress.
+
+        Must depend only on aggregate ``result.status`` (never on reference-wide
+        ``converted_classes`` or ``per_file_progress`` that can reflect another
+        group's file).
+        """
         raise NotImplementedError
 
     def conversion_progress_message(self, result: SourceConversionResult) -> str:
-        """Return provider-owned curator-facing conversion progress wording."""
+        """Return provider-owned curator-facing conversion progress wording.
+
+        Must depend only on aggregate ``result.status`` (and optional job ID on
+        failure); readiness for this import is published only after selecting an
+        authorized artifact for the curator.
+        """
         raise NotImplementedError
 
     def conversion_failure_message(self, result: SourceConversionResult) -> str:
-        """Return provider-owned sanitized conversion failure wording."""
+        """Return provider-owned aggregate conversion failure wording safe for curators.
+
+        Must not expose per-file progress, filenames, or free-text error details
+        from other files on the reference (keep at most aggregate status and job ID).
+        """
         raise NotImplementedError
 
     def conversion_file_statuses(

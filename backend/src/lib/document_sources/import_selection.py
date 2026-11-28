@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+import logging
 from typing import Any, cast
 
 from src.lib.document_sources.main_text import select_preferred_main_text_artifact
@@ -22,6 +23,8 @@ from src.lib.document_sources.models import (
     SourceConversionResult,
     SourceConversionStatus,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ChecksumImportDecisionStatus(str, Enum):
@@ -124,6 +127,10 @@ async def select_checksum_import_candidate(
         )
     ]
     if not authorized_source_list:
+        # Intentional product behavior (ALL-1343): return ACCESS_DENIED rather
+        # than NO_MATCH even when an authenticated curator has no authorized
+        # groups, so curators know to check group access and restricted
+        # checksum uploads never fall through to local PDF processing.
         return _decision(
             provider=provider.provider_id,
             checksum=normalized_checksum,
@@ -266,6 +273,7 @@ async def select_checksum_import_candidate(
             request_bearer_token=request_bearer_token,
         )
     if conversion_result is not None:
+        log_provider_conversion_details(conversion_result)
         conversion_metadata = _conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
             refreshed_artifacts = await provider.list_artifacts(
@@ -553,17 +561,75 @@ def _reference_lookup_value(artifact: SourceArtifact) -> str:
     return artifact.reference_curie or artifact.reference_id or ""
 
 
-def _conversion_metadata(result: SourceConversionResult) -> dict[str, Any]:
+def aggregate_conversion_metadata(result: SourceConversionResult) -> dict[str, Any]:
+    """Return aggregate-only conversion metadata safe for curator-visible payloads.
+
+    Provider conversion responses are reference-wide and can include file names,
+    classes, and errors for files restricted to other groups; keep only
+    aggregate conversion status and optional job ID here (ALL-1343).
+    """
     metadata: dict[str, Any] = {
         "conversion_status": result.status.value,
     }
-    if result.job_id:
-        metadata["conversion_job_id"] = result.job_id
-    if result.converted_classes:
-        metadata["converted_classes"] = list(result.converted_classes)
-    if result.per_file_progress:
-        metadata["per_file_progress"] = list(result.per_file_progress)
+    job_id = (result.job_id or "").strip()
+    if job_id:
+        metadata["conversion_job_id"] = job_id
     return metadata
+
+
+def _plain_conversion_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _plain_conversion_value(raw) for key, raw in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain_conversion_value(item) for item in value]
+    return value
+
+
+def log_provider_conversion_details(
+    result: SourceConversionResult,
+    *,
+    job_id: str | None = None,
+    document_id: str | None = None,
+) -> None:
+    """Log per-file provider conversion details server-side only (ALL-1343).
+
+    Curator-visible metadata and failure messages omit per-file progress,
+    converted classes, and raw provider ``error_message`` because reference-wide
+    conversion responses can describe files belonging to other groups.
+    ``sentry_skip_event=True`` keeps raw provider file details in server logs
+    without promoting them to Sentry events.
+    """
+    if (
+        result.status is not SourceConversionStatus.FAILED
+        and not result.per_file_progress
+        and not result.converted_classes
+        and not result.error_message
+    ):
+        return
+    log_fn = (
+        logger.warning
+        if result.status is SourceConversionStatus.FAILED
+        else logger.info
+    )
+    log_fn(
+        "Provider conversion details provider=%s reference=%s job_id=%s "
+        "document_id=%s conversion_status=%s conversion_job_id=%s "
+        "error_message=%r converted_classes=%s per_file_progress=%s",
+        result.provider,
+        result.reference_curie or result.reference_id,
+        job_id,
+        document_id,
+        result.status.value,
+        result.job_id,
+        result.error_message,
+        list(result.converted_classes),
+        [_plain_conversion_value(item) for item in result.per_file_progress],
+        extra={"sentry_skip_event": True},
+    )
+
+
+def _conversion_metadata(result: SourceConversionResult) -> dict[str, Any]:
+    return aggregate_conversion_metadata(result)
 
 
 def _is_converted_markdown(artifact: SourceArtifact) -> bool:
