@@ -256,12 +256,14 @@ async def lifespan(app: FastAPI):
     # Validate critical environment variables
     try:
         from src.lib.openai_agents.config import (
+            validate_document_main_converted_text_limit,
             validate_document_source_wait_settings,
             validate_validation_review_quick_check_settings,
         )
 
         validate_validation_review_quick_check_settings()
         validate_document_source_wait_settings()
+        validate_document_main_converted_text_limit()
         validate_flow_transfer_config()
         _validate_pdf_extraction_timeout()
         _validate_embedding_env()

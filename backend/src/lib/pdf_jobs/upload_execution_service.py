@@ -31,6 +31,7 @@ from src.lib.document_sources.ingestion import (
 from src.lib.document_sources.main_text import select_preferred_main_text_artifact
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
+    DocumentSourceArtifactTooLarge,
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
@@ -49,6 +50,7 @@ from src.lib.observability.background_tasks import (
     report_background_task_exception,
 )
 from src.lib.openai_agents.config import (
+    get_document_main_max_converted_text_bytes,
     get_document_source_import_timeout_seconds,
     get_document_source_listing_max_failed_reads,
     get_document_source_poll_interval_seconds,
@@ -1150,16 +1152,28 @@ class UploadExecutionService:
                 status=PdfJobStatus.RUNNING.value,
             )
             provider = self._document_source_provider_factory()
+            max_converted_text_bytes = get_document_main_max_converted_text_bytes()
             try:
                 markdown_bytes = await provider.download_artifact(
                     request.converted_artifact_id,
                     request_bearer_token=curator_token,
+                    max_bytes=max_converted_text_bytes,
                 )
             except DocumentSourceAccessDenied as exc:
                 # The same-job local-PDF continuation bypasses replay protection.
                 # Keep this signal before every ingestion side effect so the bypass
                 # can never repeat partially completed provider ingestion.
                 raise _ProviderMainMarkdownAccessDenied(str(exc)) from exc
+            except DocumentSourceArtifactTooLarge as exc:
+                raise DocumentSourceArtifactTooLarge(
+                    _main_converted_text_too_large_message(exc.max_bytes),
+                    max_bytes=exc.max_bytes,
+                ) from None
+            if len(markdown_bytes) > max_converted_text_bytes:
+                raise DocumentSourceArtifactTooLarge(
+                    _main_converted_text_too_large_message(max_converted_text_bytes),
+                    max_bytes=max_converted_text_bytes,
+                )
             if pdf_job_service.is_cancel_requested(job_id=request.job_id):
                 raise PDFCancellationError("Processing cancelled by user request")
             converted_artifact_sha256 = hashlib.sha256(markdown_bytes).hexdigest()
@@ -1222,12 +1236,26 @@ class UploadExecutionService:
         except _ProviderMainMarkdownAccessDenied:
             raise
         except Exception as exc:
-            logger.exception(
-                "Error ingesting provider Markdown document %s",
-                request.document_id,
-                extra={"sentry_skip_event": True},
-            )
-            if not isinstance(exc, (PDFCancellationError, DocumentSourceLoginExpired)):
+            if isinstance(exc, DocumentSourceArtifactTooLarge):
+                logger.info(
+                    "Refused oversized provider Markdown document %s (limit=%s bytes)",
+                    request.document_id,
+                    exc.max_bytes,
+                )
+            else:
+                logger.exception(
+                    "Error ingesting provider Markdown document %s",
+                    request.document_id,
+                    extra={"sentry_skip_event": True},
+                )
+            if not isinstance(
+                exc,
+                (
+                    PDFCancellationError,
+                    DocumentSourceLoginExpired,
+                    DocumentSourceArtifactTooLarge,
+                ),
+            ):
                 self._report_execution_failure(
                     exc,
                     task_name="pdf_jobs.execute_provider_markdown",
@@ -2025,6 +2053,29 @@ def _dedupe_strings(values: tuple[str, ...] | list[str]) -> tuple[str, ...]:
         deduped.append(normalized)
         seen.add(normalized)
     return tuple(deduped)
+
+
+def _format_byte_limit(byte_limit: int) -> str:
+    """Format a byte limit with decimal SI units only when exact, matching Card 20 wording."""
+    for unit_bytes, step, unit in (
+        (1_000_000_000, 100_000_000, "GB"),
+        (1_000_000, 100_000, "MB"),
+        (1_000, 100, "KB"),
+    ):
+        if byte_limit >= unit_bytes:
+            if byte_limit % step == 0:
+                if byte_limit % unit_bytes == 0:
+                    return f"{byte_limit // unit_bytes} {unit}"
+                return f"{byte_limit / unit_bytes:.1f} {unit}"
+            return f"{byte_limit:,} bytes"
+    return "1 byte" if byte_limit == 1 else f"{byte_limit:,} bytes"
+
+
+def _main_converted_text_too_large_message(max_bytes: int) -> str:
+    return (
+        f"This paper's converted text is larger than the {_format_byte_limit(max_bytes)} "
+        "limit, so it could not be imported."
+    )
 
 
 def _non_empty_string(value: object) -> str | None:

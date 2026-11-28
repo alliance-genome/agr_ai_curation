@@ -21,6 +21,7 @@ from sqlalchemy.exc import NoResultFound, OperationalError
 from src.lib.document_sources.main_text import select_preferred_main_text_artifact
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
+    DocumentSourceArtifactTooLarge,
     DocumentSourceError,
     DocumentSourceProvider,
     SourceAccessPolicy,
@@ -175,6 +176,7 @@ class _Provider:
         self.payloads = {}
         self.download_errors = {}
         self.downloads = []
+        self.download_max_bytes = []
         self.conversion_requests = []
         self.list_artifact_calls = []
         self.artifacts = []
@@ -254,16 +256,25 @@ class _Provider:
         )
         return list(self.artifacts)
 
-    async def download_artifact(self, artifact_id, *, request_bearer_token=None):
+    async def download_artifact(
+        self, artifact_id, *, request_bearer_token=None, max_bytes=None
+    ):
         self.downloads.append(
             {
                 "artifact_id": artifact_id,
                 "request_bearer_token": request_bearer_token,
             }
         )
+        self.download_max_bytes.append(max_bytes)
         if artifact_id in self.download_errors:
             raise self.download_errors[artifact_id]
-        return self.payloads.get(artifact_id, self.payload)
+        payload = self.payloads.get(artifact_id, self.payload)
+        if max_bytes is not None and len(payload) > max_bytes:
+            raise DocumentSourceArtifactTooLarge(
+                f"Provider artifact is larger than {max_bytes} bytes",
+                max_bytes=max_bytes,
+            )
+        return payload
 
     def provider_metadata_artifacts_for_source(self, source_artifact, artifacts):
         return tuple(
@@ -284,13 +295,16 @@ class _Provider:
 
 
 class _RaisingProvider(_Provider):
-    async def download_artifact(self, artifact_id, *, request_bearer_token=None):
+    async def download_artifact(
+        self, artifact_id, *, request_bearer_token=None, max_bytes=None
+    ):
         self.downloads.append(
             {
                 "artifact_id": artifact_id,
                 "request_bearer_token": request_bearer_token,
             }
         )
+        self.download_max_bytes.append(max_bytes)
         raise RuntimeError("provider unavailable")
 
 
@@ -4965,3 +4979,427 @@ async def test_upload_execution_request_hands_off_to_supplement_wait_without_fil
         }
     ]
     assert started == ["stage-job-upload-1"]
+
+
+@pytest.mark.parametrize(
+    ("limit_bytes", "expected_limit"),
+    [
+        (1_000_000, "1 MB"),
+        (1_500_000, "1.5 MB"),
+        (2_000_000, "2 MB"),
+        (1_060_000, "1,060,000 bytes"),
+        (500_000, "500 KB"),
+        (1_500, "1.5 KB"),
+        (500, "500 bytes"),
+        (1, "1 byte"),
+    ],
+)
+def test_main_converted_text_too_large_message_formats_limits_exactly(
+    limit_bytes: int,
+    expected_limit: str,
+):
+    assert service_module._main_converted_text_too_large_message(limit_bytes) == (
+        f"This paper's converted text is larger than the {expected_limit} limit, "
+        "so it could not be imported."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_limit", "payload_bytes", "should_succeed", "expected_message"),
+    [
+        ("128", 127, True, None),
+        ("128", 128, True, None),
+        (
+            "128",
+            129,
+            False,
+            "This paper's converted text is larger than the 128 bytes limit, so it could not be imported.",
+        ),
+        (
+            None,
+            1_000_001,
+            False,
+            "This paper's converted text is larger than the 1 MB limit, so it could not be imported.",
+        ),
+    ],
+)
+async def test_main_paper_converted_text_size_boundaries(
+    monkeypatch,
+    tmp_path,
+    index_status_write,
+    env_limit: str | None,
+    payload_bytes: int,
+    should_succeed: bool,
+    expected_message: str | None,
+):
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    if env_limit is None:
+        monkeypatch.delenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", raising=False)
+        expected_cap = 1_000_000
+    else:
+        monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", env_limit)
+        expected_cap = int(env_limit)
+
+    payload = b"# Title\n\n" + b"a" * (payload_bytes - len(b"# Title\n\n"))
+    assert len(payload) == payload_bytes
+
+    provider = _Provider(payload=payload)
+    tracker = _Tracker()
+    ingested = []
+    completed = []
+    failed = []
+    sql_failures = []
+
+    async def _ingest(request, *, weaviate_client):
+        ingested.append((request, weaviate_client))
+        return None
+
+    async def _record_sql_failure(request, exc):
+        sql_failures.append((request.document_id, str(exc)))
+
+    _quiet_jobs(monkeypatch, completed, failed)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_failed",
+        lambda **kwargs: failed.append(kwargs)
+        or SimpleNamespace(
+            status=PdfJobStatus.FAILED.value,
+            message=kwargs["message"],
+            error_message=kwargs["message"],
+        ),
+    )
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_completed",
+        lambda **kwargs: completed.append(kwargs)
+        or SimpleNamespace(
+            status=PdfJobStatus.COMPLETED.value,
+            message=kwargs["message"],
+            error_message=None,
+        ),
+    )
+
+    local_pdf = tmp_path / "uploaded.pdf"
+    local_pdf.write_bytes(b"%PDF-1.4\n%local")
+    orchestrator_called = False
+
+    def _unexpected_orchestrator(*_args, **_kwargs):
+        nonlocal orchestrator_called
+        orchestrator_called = True
+        raise AssertionError("Oversized main paper must not fall back to local PDFX")
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        orchestrator_factory=_unexpected_orchestrator,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service, "_sync_provider_markdown_sql_failure", _record_sql_failure)
+
+    request = _markdown_request(file_path=local_pdf)
+    with _capture_upload_events(monkeypatch, event_level=logging.WARNING) as sentry_events:
+        await service._execute_provider_markdown_bounded(request)
+
+    assert sentry_events == []
+    assert provider.download_max_bytes == [expected_cap]
+    assert provider.closed is True
+    assert orchestrator_called is False
+    if should_succeed:
+        assert len(ingested) == 1
+        assert ingested[0][0].markdown == payload.decode("utf-8")
+        assert completed == [{"job_id": request.job_id, "message": "Processing completed"}]
+        assert failed == []
+        assert sql_failures == []
+    else:
+        assert ingested == []
+        assert completed == []
+        assert failed == [
+            {
+                "job_id": request.job_id,
+                "message": expected_message,
+                "stage": ProcessingStage.FAILED.value,
+            }
+        ]
+        assert sql_failures == [(request.document_id, expected_message)]
+        assert index_status_write.await_count == 1
+        assert tracker.calls[-1]["stage"] == ProcessingStage.FAILED
+        assert tracker.calls[-1]["message"] == expected_message
+
+
+@pytest.mark.asyncio
+async def test_main_paper_download_refuses_oversized_response_when_provider_ignores_max_bytes(
+    monkeypatch,
+    index_status_write,
+):
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "64")
+
+    class _UnboundedProvider(_Provider):
+        async def download_artifact(
+            self, artifact_id, *, request_bearer_token=None, max_bytes=None
+        ):
+            self.download_max_bytes.append(max_bytes)
+            return b"x" * 65
+
+    provider = _UnboundedProvider()
+    tracker = _Tracker()
+    ingested = []
+    failed = []
+    sql_failures = []
+
+    _quiet_jobs(monkeypatch, [], failed)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_failed",
+        lambda **kwargs: failed.append(kwargs)
+        or SimpleNamespace(status=PdfJobStatus.FAILED.value, message=kwargs["message"]),
+    )
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=AsyncMock(side_effect=lambda *a, **k: ingested.append((a, k))),
+    )
+
+    async def _record_sql_failure(request, exc):
+        sql_failures.append((request.document_id, str(exc)))
+
+    monkeypatch.setattr(service, "_sync_provider_markdown_sql_failure", _record_sql_failure)
+
+    request = _markdown_request()
+    await service.execute_provider_markdown(request)
+
+    expected = (
+        "This paper's converted text is larger than the 64 bytes limit, "
+        "so it could not be imported."
+    )
+    assert provider.download_max_bytes == [64]
+    assert ingested == []
+    assert failed == [
+        {"job_id": request.job_id, "message": expected, "stage": ProcessingStage.FAILED.value}
+    ]
+    assert sql_failures == [(request.document_id, expected)]
+    assert index_status_write.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["exact_stream", "overflow_stream", "declared_content_length"])
+async def test_main_paper_streamed_abc_download_stops_reading_past_limit(
+    monkeypatch,
+    index_status_write,
+    mode: str,
+):
+    import httpx
+    from agr_ai_curation_alliance.document_sources.abc_literature import (
+        ABCLiteratureDocumentSourceProvider,
+    )
+    from agr_ai_curation_alliance.literature.client import (
+        ABCLiteratureAuthMode,
+        ABCLiteratureClient,
+        ABCLiteratureClientConfig,
+    )
+
+    monkeypatch.delenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", raising=False)
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+
+    class _CountingStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]):
+            self._chunks = chunks
+            self.reads = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                self.reads += 1
+                yield chunk
+
+        async def aclose(self):
+            self.closed = True
+
+    prefix = b"# Streamed Main Paper\n\n"
+    first_chunk = prefix + b"a" * (600_000 - len(prefix))
+    headers: dict[str, str] = {}
+    if mode == "exact_stream":
+        chunks = [first_chunk, b"b" * 400_000]
+    elif mode == "overflow_stream":
+        chunks = [
+            first_chunk,
+            b"b" * 400_001,
+            b"must-not-be-read-chunk-3",
+            b"must-not-be-read-chunk-4",
+        ]
+    else:
+        chunks = [first_chunk, b"must-not-be-read"]
+        headers["Content-Length"] = "1000001"
+
+    stream = _CountingStream(chunks)
+
+    def _handle(http_request: httpx.Request) -> httpx.Response:
+        assert http_request.url.path.endswith("/reference/referencefile/download_file/4672234")
+        assert http_request.headers["Authorization"] == "Bearer curator-token"
+        assert http_request.headers["Accept-Encoding"] == "identity"
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handle))
+    abc_client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(
+            base_url="https://literature.test",
+            auth_mode=ABCLiteratureAuthMode.STATIC_BEARER,
+            bearer_token="service-token",
+        ),
+        http_client=http_client,
+    )
+    provider = ABCLiteratureDocumentSourceProvider(abc_client)
+
+    tracker = _Tracker()
+    ingested = []
+    completed = []
+    failed = []
+    sql_failures = []
+
+    async def _ingest(request, *, weaviate_client):
+        ingested.append(request)
+        return None
+
+    async def _record_sql_failure(request, exc):
+        sql_failures.append((request.document_id, str(exc)))
+
+    _quiet_jobs(monkeypatch, completed, failed)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_completed",
+        lambda **kwargs: completed.append(kwargs)
+        or SimpleNamespace(status=PdfJobStatus.COMPLETED.value, message=kwargs["message"]),
+    )
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_failed",
+        lambda **kwargs: failed.append(kwargs)
+        or SimpleNamespace(status=PdfJobStatus.FAILED.value, message=kwargs["message"]),
+    )
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service, "_sync_provider_markdown_sql_failure", _record_sql_failure)
+
+    request = _markdown_request(
+        converted_artifact_id="4672234",
+        source_provenance={"provider": "abc_literature"},
+    )
+    with _capture_upload_events(monkeypatch, event_level=logging.WARNING) as sentry_events:
+        await service._execute_provider_markdown_bounded(request)
+
+    assert sentry_events == []
+    assert stream.closed is True
+    expected_refusal = (
+        "This paper's converted text is larger than the 1 MB limit, "
+        "so it could not be imported."
+    )
+    if mode == "exact_stream":
+        assert stream.reads == 2
+        assert len(ingested) == 1
+        assert len(ingested[0].markdown.encode("utf-8")) == 1_000_000
+        assert completed == [{"job_id": request.job_id, "message": "Processing completed"}]
+        assert failed == []
+        assert sql_failures == []
+    elif mode == "overflow_stream":
+        assert stream.reads == 2  # Stopped immediately on chunk 2; chunks 3 & 4 never read.
+        assert ingested == []
+        assert completed == []
+        assert failed == [
+            {
+                "job_id": request.job_id,
+                "message": expected_refusal,
+                "stage": ProcessingStage.FAILED.value,
+            }
+        ]
+        assert sql_failures == [(request.document_id, expected_refusal)]
+        assert index_status_write.await_count == 1
+    else:
+        assert stream.reads == 0  # Refused on declared Content-Length before reading body.
+        assert ingested == []
+        assert completed == []
+        assert failed == [
+            {
+                "job_id": request.job_id,
+                "message": expected_refusal,
+                "stage": ProcessingStage.FAILED.value,
+            }
+        ]
+        assert sql_failures == [(request.document_id, expected_refusal)]
+        assert index_status_write.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_conversion_handoff_refuses_main_paper_over_limit(
+    monkeypatch,
+    index_status_write,
+):
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "100")
+
+    converted_artifact = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="markdown-88",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        parent_artifact_id="source-pdf-1",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "converted_merged_main", "file_extension": "md"},
+    )
+    provider = _Provider(payload=b"# Oversized\n\n" + b"z" * 100)
+    provider.artifacts = [converted_artifact]
+    provider.conversion_results = [
+        SourceConversionResult(
+            provider="abc_literature",
+            status=SourceConversionStatus.CONVERTED,
+            converted_classes=("converted_merged_main",),
+        )
+    ]
+
+    tracker = _Tracker()
+    ingested = []
+    failed = []
+    sql_failures = []
+
+    _quiet_jobs(monkeypatch, [], failed)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_failed",
+        lambda **kwargs: failed.append(kwargs)
+        or SimpleNamespace(status=PdfJobStatus.FAILED.value, message=kwargs["message"]),
+    )
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=AsyncMock(side_effect=lambda *a, **k: ingested.append((a, k))),
+    )
+    monkeypatch.setattr(service, "_sync_provider_conversion_sql_selection", AsyncMock())
+
+    async def _record_sql_failure(request, exc):
+        sql_failures.append((request.document_id, str(exc)))
+
+    monkeypatch.setattr(service, "_sync_provider_markdown_sql_failure", _record_sql_failure)
+
+    request = _wait_request()
+    await service.execute_provider_conversion(request)
+
+    expected = (
+        "This paper's converted text is larger than the 100 bytes limit, "
+        "so it could not be imported."
+    )
+    assert provider.download_max_bytes == [100]
+    assert ingested == []
+    assert failed == [
+        {"job_id": request.job_id, "message": expected, "stage": ProcessingStage.FAILED.value}
+    ]
+    assert sql_failures == [(request.document_id, expected)]
+    assert index_status_write.await_count == 1

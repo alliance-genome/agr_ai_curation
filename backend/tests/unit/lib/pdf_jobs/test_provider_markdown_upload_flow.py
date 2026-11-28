@@ -131,6 +131,7 @@ class _FakeDocumentSourceProvider:
         self.markdown_payload = markdown_payload
         self.checksum_lookups = []
         self.downloads = []
+        self.download_max_bytes = []
         self.closed = False
 
     async def __aenter__(self):
@@ -176,6 +177,7 @@ class _FakeDocumentSourceProvider:
         artifact_id: str,
         *,
         request_bearer_token: str | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
         self.downloads.append(
             {
@@ -183,6 +185,7 @@ class _FakeDocumentSourceProvider:
                 "request_bearer_token": request_bearer_token,
             }
         )
+        self.download_max_bytes.append(max_bytes)
         return self.markdown_payload
 
     async def health(self) -> DocumentSourceHealth:
@@ -209,6 +212,8 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
     monkeypatch,
     tmp_path,
 ):
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "750000")
     checksum = FAKE_UPLOAD_MD5
     local_checksum = "sha256-provider-source"
     access_policy = SourceAccessPolicy(
@@ -532,6 +537,7 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
             "request_bearer_token": "curator-token",
         }
     ]
+    assert download_provider.download_max_bytes == [750_000]
     assert download_provider.closed is True
     assert providers == []
     assert source_markdown_writes == [

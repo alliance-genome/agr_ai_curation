@@ -2335,6 +2335,50 @@ def test_provider_poll_interval_default_and_override(monkeypatch):
     assert get_document_source_poll_interval_seconds() == 5.0
 
 
+def test_document_main_converted_text_cap_default_override_and_validation(monkeypatch):
+    from src.lib.openai_agents.config import (
+        get_document_main_max_converted_text_bytes,
+        validate_document_main_converted_text_limit,
+    )
+
+    monkeypatch.delenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", raising=False)
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    assert get_document_main_max_converted_text_bytes() == 1_000_000
+    validate_document_main_converted_text_limit()
+
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "750000")
+    assert get_document_main_max_converted_text_bytes() == 750_000
+    validate_document_main_converted_text_limit()
+
+    # Exact equality with DOCUMENT_PAPER_MAX_TEXT_BYTES is allowed.
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "2000000")
+    assert get_document_main_max_converted_text_bytes() == 2_000_000
+    validate_document_main_converted_text_limit()
+
+    # Invalid positive-integer values fail loudly.
+    for invalid in ("", "0", "-1", "not-an-int", "1000.5"):
+        monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", invalid)
+        with pytest.raises(ValueError, match="DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"):
+            get_document_main_max_converted_text_bytes()
+        with pytest.raises(RuntimeError, match="DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"):
+            validate_document_main_converted_text_limit()
+
+    # Exceeding DOCUMENT_PAPER_MAX_TEXT_BYTES fails loudly at getter and startup.
+    monkeypatch.setenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", "2000001")
+    with pytest.raises(ValueError, match="DOCUMENT_PAPER_MAX_TEXT_BYTES"):
+        get_document_main_max_converted_text_bytes()
+    with pytest.raises(RuntimeError, match="DOCUMENT_PAPER_MAX_TEXT_BYTES"):
+        validate_document_main_converted_text_limit()
+
+    # Lowering DOCUMENT_PAPER_MAX_TEXT_BYTES below the main limit also fails loudly.
+    monkeypatch.delenv("DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES", raising=False)
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "500000")
+    with pytest.raises(ValueError, match="DOCUMENT_PAPER_MAX_TEXT_BYTES"):
+        get_document_main_max_converted_text_bytes()
+    with pytest.raises(RuntimeError, match="DOCUMENT_PAPER_MAX_TEXT_BYTES"):
+        validate_document_main_converted_text_limit()
+
+
 def test_document_file_converted_text_cap_default_and_override(monkeypatch):
     from src.lib.openai_agents.config import get_document_file_max_converted_text_bytes
 

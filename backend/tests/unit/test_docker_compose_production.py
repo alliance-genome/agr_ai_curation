@@ -480,6 +480,20 @@ def test_removed_abstract_lookup_settings_are_declared_nowhere():
         assert "ABSTRACT_EXTRACTION_" not in path.read_text(encoding="utf-8"), path
 
 
+def test_compose_forwards_main_paper_converted_text_cap_preserving_empty_string():
+    name = "DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"
+    dev_env = _list_environment(_load_dev_compose()["services"]["backend"]["environment"])
+    production_env = _load_compose()["services"]["backend"]["environment"]
+    documented_default = _load_env_assignments(ENV_EXAMPLE_PATH)[name]
+
+    assert documented_default == "1000000"
+    # Omit ':' so an unset variable defaults to 1000000 while an explicit empty string
+    # reaches the backend as "" and fails strict startup parsing.
+    expected = f"${{{name}-{documented_default}}}"
+    assert dev_env[name] == expected
+    assert production_env[name] == expected
+
+
 def test_compose_forwards_document_file_converted_text_cap():
     dev_env = _list_environment(
         _load_dev_compose()["services"]["backend"]["environment"]
