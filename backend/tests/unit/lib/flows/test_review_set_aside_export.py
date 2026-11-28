@@ -49,7 +49,7 @@ def _reviewed_step(objects, pack=PACK, agent="gene_expression", node_id="node_1"
 
 
 @pytest.fixture
-def reviewed(monkeypatch):
+def reviewed(monkeypatch, nonhistorical_flow_papers):
     """The current publication: ``state['pending']`` records are pending, of which a
     finished run's set-aside fact covers ``state['set_aside']``; reasons are ``state['reasons']``."""
 

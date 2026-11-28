@@ -13,6 +13,7 @@ from typing import Any, Sequence
 from sqlalchemy.orm import Session
 
 from src.lib.curation_workspace.extraction_results import list_extraction_results
+from src.lib.document_files.historical_evidence import display_evidence_record
 from src.lib.openai_agents.evidence_summary import (
     _EvidenceRegistry,
     extract_evidence_records_from_structured_result,
@@ -131,6 +132,7 @@ def build_flow_evidence_export_artifact(
     flow_run_id: str,
     extraction_results: Sequence[CurationExtractionResultRecord],
     export_format: FlowEvidenceExportFormat,
+    text_papers: frozenset[str] | set[str] = frozenset(),
 ) -> FlowEvidenceExportArtifact:
     """Build a stable CSV, TSV, or JSON export artifact for one flow run."""
 
@@ -139,7 +141,7 @@ def build_flow_evidence_export_artifact(
         extraction_results
     )
     unique_evidence_records = build_flow_evidence_records(exportable_step_results)
-    evidence_steps = build_flow_evidence_steps(exportable_step_results)
+    evidence_steps = build_flow_evidence_steps(exportable_step_results, text_papers=text_papers)
     filename = (
         f"flow-{_safe_filename_fragment(flow_run_id)}-evidence.{export_format.value}"
     )
@@ -187,6 +189,8 @@ def build_flow_evidence_records(
 
 def build_flow_evidence_steps(
     extraction_results: Sequence[CurationExtractionResultRecord],
+    *,
+    text_papers: frozenset[str] | set[str] = frozenset(),
 ) -> list[FlowEvidenceExportStep]:
     """Build step-scoped evidence groupings with per-step provenance preserved."""
 
@@ -207,7 +211,11 @@ def build_flow_evidence_steps(
                 agent_id=_resolve_agent_id(extraction_result),
                 agent_name=_optional_text(metadata.get("agent_name")),
                 tool_name=_optional_text(metadata.get("tool_name")),
-                evidence_records=local_registry.records(),
+                evidence_records=[
+                    display_evidence_record(record, extraction_result.document_id)
+                    if extraction_result.document_id in text_papers else record
+                    for record in local_registry.records()
+                ],
             )
         )
 

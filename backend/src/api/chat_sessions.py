@@ -203,10 +203,7 @@ async def get_session_history(
     return ChatSessionDetailResponse(
         session=_serialize_session(detail.session, title_override=generated_title),
         active_document=active_document,
-        messages=[
-            _serialize_message(message)
-            for message in detail.messages
-        ],
+        messages=_serialize_transcript_messages(detail.messages, db, user_id),
         message_limit=message_limit,
         next_message_cursor=_encode_message_cursor(detail.next_message_cursor),
     )

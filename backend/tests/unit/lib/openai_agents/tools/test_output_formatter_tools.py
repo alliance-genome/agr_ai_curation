@@ -242,7 +242,7 @@ def _tool_param_names(tool) -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_supervisor_chat_csv_from_saved_flow_and_chat_results(monkeypatch):
+async def test_supervisor_chat_csv_from_saved_flow_and_chat_results(monkeypatch, nonhistorical_flow_papers):
     import csv
     import io
 

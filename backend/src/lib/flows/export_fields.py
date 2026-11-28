@@ -213,6 +213,14 @@ class PackagedExportSource:
         self.curatable_unit_types = [
             object_type for object_type, role in self._roles.items() if role == "curatable_unit"
         ]
+        self.evidence_page_paths = {
+            obj.object_type: [
+                field.field_path for field in obj.fields
+                if field.metadata.get("evidence_locator_field") is True
+                and field.field_path.rsplit(".", 1)[-1] == "page"
+            ]
+            for obj in metadata.object_definitions
+        }
         self.display_specs = self._display_specs()
         self.resolvable_fields = self._resolvable_fields()
         self.object_label_paths = self._object_label_paths()

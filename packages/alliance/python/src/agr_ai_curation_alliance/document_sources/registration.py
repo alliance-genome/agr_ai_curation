@@ -124,6 +124,7 @@ def get_document_source_provider_registrations(
             ),
             capabilities={
                 "identifier_import": True,
+                "suppress_pre_file_text_page_one": True,
                 "checksum_lookup": True,
                 "conversion_requests": True,
                 "provider_pdf_proxy": True,

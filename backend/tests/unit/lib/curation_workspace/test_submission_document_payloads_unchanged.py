@@ -109,7 +109,7 @@ def _digests(db) -> dict[str, str]:
         ready_candidates=[candidate],
         domain_context=None,
     )
-    persisted = submission_module._base_submission_payload_context(
+    persisted = submission_module._submission_payload_context(
         db=db,
         session_row=session_row,
         ready_candidates=[candidate],

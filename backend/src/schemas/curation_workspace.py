@@ -1455,6 +1455,8 @@ class CurationEntityTag(CurationWorkspaceBaseModel):
 class CurationExportPayloadContext(CurationWorkspaceBaseModel):
     """Deterministic adapter input for export bundles built from approved candidates."""
 
+    historical_text_document_id: str | None = Field(default=None, exclude=True)
+
     session_id: str = Field(description="Owning session identifier")
     document: Optional[CurationDocumentRef] = Field(
         default=None,

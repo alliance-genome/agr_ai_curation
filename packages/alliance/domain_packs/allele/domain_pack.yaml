@@ -589,6 +589,8 @@ object_definitions:
       - field_path: page
         field_type: integer
         display_name: Page
+        metadata:
+          evidence_locator_field: true
       - field_path: section
         field_type: string
         display_name: Section

@@ -177,7 +177,11 @@ def test_the_submission_intent_fingerprint_material_holds_no_served_search_text(
         def model_dump(self, mode):
             return deepcopy(served_payload)
 
-    monkeypatch.setattr(submission, "_candidate_payload", lambda candidate: _Payload())
+    def candidate_payload(candidate, *, display_pages):
+        assert display_pages is False
+        return _Payload()
+
+    monkeypatch.setattr(submission, "_candidate_payload", candidate_payload)
 
     material = submission._non_envelope_candidate_submission_intent(object())
 

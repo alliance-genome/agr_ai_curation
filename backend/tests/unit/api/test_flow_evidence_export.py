@@ -418,6 +418,7 @@ async def test_export_flow_evidence_route_returns_attachment_response(monkeypatc
         lambda **_kwargs: [record],
     )
 
+    monkeypatch.setattr(flows, "owned_historical_text_papers", lambda *_: set())
     response = await flows.export_flow_evidence(
         flow_run_id="flow-run-123",
         export_format=evidence_export.FlowEvidenceExportFormat.CSV,
@@ -452,6 +453,7 @@ def test_export_flow_evidence_route_maps_service_errors(
     expected_status,
     expected_detail,
 ):
+    monkeypatch.setattr(flows, "owned_historical_text_papers", lambda *_: set())
     if isinstance(error, evidence_export.FlowRunEvidenceExportDataError):
         monkeypatch.setattr(
             flows,
@@ -484,3 +486,57 @@ def test_export_flow_evidence_route_maps_service_errors(
     assert exc.value.status_code == expected_status
     assert exc.value.detail == expected_detail
     assert str(error) in caplog.text
+
+
+@pytest.mark.parametrize("fmt", list(evidence_export.FlowEvidenceExportFormat))
+def test_export_projects_only_the_old_text_paper_page(fmt):
+    records = []
+    for index, page in enumerate((1, 1, 1, 4)):
+        evidence = _evidence_record(
+            evidence_record_id=f"e{index}", entity="sample", quote="Quoted text.",
+            page=page, section="Results", chunk_id=f"c{index}",
+        )
+        if index == 2:
+            evidence["file_id"] = str(uuid4())
+        records.append(_extraction_result(extraction_result_id=str(index), evidence_records=[evidence], step=index + 1))
+
+    # Mix old and file-identified evidence on the same text-imported paper.
+    text_document_id = records[0].document_id
+    for record in records[2:]:
+        record.document_id = text_document_id
+    result = evidence_export.build_flow_evidence_export_artifact(
+        flow_run_id="run", extraction_results=records, export_format=fmt,
+        text_papers={text_document_id},
+    )
+    if fmt is evidence_export.FlowEvidenceExportFormat.JSON:
+        steps = json.loads(result.payload_text)["steps"]
+        assert [step["evidence_records"][0]["page"] for step in steps] == [None, 1, 1, 4]
+    else:
+        rows = csv.DictReader(io.StringIO(result.payload_text), delimiter=fmt.delimiter)
+        assert [row["page"] for row in rows] == ["", "1", "1", "4"]
+    assert records[0].payload_json["evidence_records"][0]["page"] == 1
+
+
+@pytest.mark.parametrize("file_identified", [False, True])
+def test_json_export_projects_revision_sources_independently(file_identified):
+    record = _evidence_record(evidence_record_id="e1", entity="sample", quote="Current.",
+                              page=1, section="Results", chunk_id="c1")
+    if file_identified:
+        record["file_id"] = str(uuid4())
+    history = [
+        {"revision": i, "replaced_at": "2026-10-01", "previous_source": {"verified_quote": f"Prior {i}.", **source}}
+        for i, source in enumerate([{"page": 1}, {"page": 1, "file_id": str(uuid4())}, {"page": 4},
+                                    {"page": 1, "document_id": "another-paper"}], start=1)
+    ]
+    record["evidence_revision_history"] = history
+    extraction = _extraction_result(extraction_result_id="ex", evidence_records=[record], step=1)
+    result = evidence_export.build_flow_evidence_export_artifact(
+        flow_run_id="run", extraction_results=[extraction], export_format=evidence_export.FlowEvidenceExportFormat.JSON,
+        text_papers={extraction.document_id},
+    )
+    served, = json.loads(result.payload_text)["steps"][0]["evidence_records"]
+    assert served["page"] == (1 if file_identified else None)
+    assert served["evidence_revision_history"] == [
+        {**history[0], "previous_source": {**history[0]["previous_source"], "page": None}}, *history[1:],
+    ]
+    assert extraction.payload_json["evidence_records"][0]["evidence_revision_history"][0]["previous_source"]["page"] == 1

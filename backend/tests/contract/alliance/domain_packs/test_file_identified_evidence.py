@@ -430,3 +430,39 @@ def test_the_gene_page_and_section_finding_without_a_file_never_blocks_submissio
     assert set(missing) == {"page", "section"}
     assert all(finding.severity.value == "error" for finding in missing.values())
     assert not any(_finding_blocks_readiness(finding) for finding in missing.values())
+
+
+@pytest.fixture
+def old_text_gene_envelope():
+    result = gene_tests._materialize_one_candidate()
+    envelope = DomainEnvelope(
+        envelope_id="old-gene-result", domain_pack_id=gene_tests.GENE_DOMAIN_PACK_ID,
+        extracted_objects=result.payload["curatable_objects"], metadata=result.payload["metadata"],
+    )
+    for source in envelope.metadata["evidence_records"]:
+        source.pop("file_id", None)
+        source.update(document_id="text-paper", page=1)
+    return envelope
+
+
+@pytest.mark.parametrize("object_page", [1, None])
+def test_gene_export_accepts_the_old_text_paper_page(old_text_gene_envelope, object_page):
+    envelope = old_text_gene_envelope
+    for obj in envelope.extracted_objects:
+        obj.payload["page"] = object_page
+    exported = build_gene_mention_evidence_export(envelope, historical_text_document_id="text-paper")
+    assert [record["evidence"]["page"] for record in exported["records"]] == [None]
+    assert envelope.extracted_objects[0].payload["page"] == object_page
+    assert envelope.metadata["evidence_records"][0]["page"] == 1
+
+
+@pytest.mark.parametrize("omit_key", [True, False])
+def test_gene_export_requires_a_saved_page_before_projecting_it(old_text_gene_envelope, omit_key):
+    envelope = old_text_gene_envelope
+    for record in [*(obj.payload for obj in envelope.extracted_objects), *envelope.metadata["evidence_records"]]:
+        if omit_key:
+            record.pop("page")
+        else:
+            record["page"] = None
+    with pytest.raises(ValueError, match="missing page"):
+        build_gene_mention_evidence_export(envelope, historical_text_document_id="text-paper")

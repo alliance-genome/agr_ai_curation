@@ -44,8 +44,14 @@ rewritten.
   `file_id` beside the anchor, never inside the anchor JSON. Envelope evidence
   projections serve the stored record's `file_id`.
 - Where a record has no file, the served `file_id` key is absent, not null. The
-  serialized shape of older evidence, and so its submission payloads, exports and
-  submission intent fingerprints, stays exactly as it was.
+  file-ID writer and the text-import page fix shipped together in 0.12.0.
+  On an ABC main paper with a stored `source_markdown_path`, a record with
+  no `file_id` and page 1 therefore carries the old synthetic page. Chat,
+  the review workspace, and structured and newly generated exports omit that
+  page on read. Gene export accepts an empty page for those
+  records. Saved evidence and submission intent fingerprints retain the
+  original values. Downloads serve historical flow attachments byte for byte,
+  including attachments inside batch ZIPs.
 - The evidence record ID does not include the file: the chunk ID already fixes
   it.
 - The page rule lives in one place, `evidence_record_page`

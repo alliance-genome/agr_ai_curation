@@ -203,7 +203,8 @@ def test_download_file_sanitizes_filename_and_updates_metrics(monkeypatch, tmp_p
     base_path = tmp_path / "storage"
     base_path.mkdir(parents=True)
     file_path = base_path / "danger.csv"
-    file_path.write_text("a,b\n1,2\n", encoding="utf-8")
+    archive_content = b"Evidence page,Flow step\r\n1,1\r\n"
+    file_path.write_bytes(archive_content)
 
     file_obj = SimpleNamespace(
         id=uuid4(),
@@ -221,6 +222,7 @@ def test_download_file_sanitizes_filename_and_updates_metrics(monkeypatch, tmp_p
     response = files.download_file(file_obj.id, db, {"sub": "curator-a"})
 
     assert db.commit_calls == 1
+    assert Path(response.path).read_bytes() == archive_content
     assert file_obj.download_count == 1
     assert "\n" not in response.headers["content-disposition"]
     assert '"' in response.headers["content-disposition"]
