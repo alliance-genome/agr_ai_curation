@@ -128,11 +128,11 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
     assert module.revision == "e1343a1b2c3d"
     assert module.down_revision == "c1460f9a0b1d"
 
-    restricted_name = "WB_restricted_other_group_secret.pdf"
+    restricted_name = "GB_restricted_other_group_secret.pdf"
     long_raw_error = f"{restricted_name}: private parser trace " + ("x" * 60)
-    interrupted_err = "WB_internal_supplement.pdf: conversion failed"
-    short_raw_error = "WB.pdf: parser error"
-    whitespace_err_name = "WB_whitespace_error_secret.pdf"
+    interrupted_err = "GB_internal_supplement.pdf: conversion failed"
+    short_raw_error = "GB.pdf: parser error"
+    whitespace_err_name = "GB_whitespace_error_secret.pdf"
     whitespace_raw_error = f"{whitespace_err_name}:  "
 
     engine = sa.create_engine("sqlite://")
@@ -170,7 +170,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
                             "conversion_job_id": "abc-job-77",
                             "converted_classes": ["converted_merged_supplement"],
                             "conversion_error_message": long_raw_error,
-                            "per_mod_status": [{"mod": "WB", "main_converted": False}],
+                            "per_mod_status": [{"mod": "GROUP_B", "main_converted": False}],
                             "per_file_progress": [
                                 {
                                     "source": {"display_name": restricted_name, "file_class": "main"},
@@ -218,7 +218,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
                             "conversion_error_message": interrupted_err,
                             "per_file_progress": [
                                 {
-                                    "source": {"display_name": "WB_internal_supplement.pdf"},
+                                    "source": {"display_name": "GB_internal_supplement.pdf"},
                                     "status": "failed",
                                     "error": "conversion failed",
                                 }
@@ -255,7 +255,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
                             "conversion_error_message": interrupted_err,
                             "per_file_progress": [
                                 {
-                                    "source": {"display_name": "WB_internal_supplement.pdf"},
+                                    "source": {"display_name": "GB_internal_supplement.pdf"},
                                     "status": "failed",
                                     "error": "conversion failed",
                                 }
@@ -266,22 +266,22 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
             },
         )
 
-        # 4. Short truncation limits (6 chars "WB.pdf" on paper, 1 char "W" on file)
-        #    copied from a longer provider error beginning "WB.pdf: parser error".
+        # 4. Short truncation limits (6 chars "GB.pdf" on paper, 1 char "G" on file)
+        #    copied from a longer provider error beginning "GB.pdf: parser error".
         connection.execute(
-            sa.text("INSERT INTO pdf_documents VALUES ('doc-short-trunc', 'failed', 'WB.pdf')"),
+            sa.text("INSERT INTO pdf_documents VALUES ('doc-short-trunc', 'failed', 'GB.pdf')"),
         )
         connection.execute(
             sa.text(
                 "INSERT INTO pdf_document_files VALUES "
-                "('file-short-trunc', 'doc-short-trunc', 'main', 'failed', NULL, 'W')"
+                "('file-short-trunc', 'doc-short-trunc', 'main', 'failed', NULL, 'G')"
             ),
         )
         connection.execute(
             sa.text(
                 "INSERT INTO pdf_processing_jobs VALUES "
                 "('job-short-trunc', 'doc-short-trunc', 42, 'short.pdf', 'failed', 'failed', 100, "
-                ":err, 0, 'WB.pdf', :meta)"
+                ":err, 0, 'GB.pdf', :meta)"
             ),
             {
                 "err": short_raw_error,
@@ -291,7 +291,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
                             "conversion_status": "failed",
                             "per_file_progress": [
                                 {
-                                    "source": {"display_name": "WB.pdf"},
+                                    "source": {"display_name": "GB.pdf"},
                                     "status": "failed",
                                     "error": "parser error",
                                 }
@@ -543,7 +543,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
         # 11. Prior 20% vs prior 35% waits receiving the exact same terminal provider
         #     answer (failed or no_sources): after migration both expose identical
         #     progress (20%) and preserve their terminal reasons.
-        term_fail_raw = "WB_other_group_term.pdf: final parser crash"
+        term_fail_raw = "GB_other_group_term.pdf: final parser crash"
         term_nosrc_msg = "ABC Literature conversion found no convertible source files"
         for pct in (20, 35):
             connection.execute(
@@ -580,7 +580,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
                                 "converted_classes": [],
                                 "per_file_progress": [
                                     {
-                                        "source": {"display_name": "WB_other_group_term.pdf"},
+                                        "source": {"display_name": "GB_other_group_term.pdf"},
                                         "status": "failed",
                                         "error": "final parser crash",
                                     }
@@ -737,7 +737,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
     assert public_interrupted.error_message == stale_msg
     assert docs["doc-interrupted"]["error_message"] == "Provider conversion failed (job abc-job-int)"
     assert files["file-interrupted"]["error_message"] == "Provider conversion failed (job abc-job-int)"
-    assert "WB_internal_supplement.pdf" not in json.dumps(
+    assert "GB_internal_supplement.pdf" not in json.dumps(
         [public_interrupted.model_dump(mode="json"), docs["doc-interrupted"], files["file-interrupted"]]
     )
 
@@ -752,7 +752,7 @@ def test_upgrade_scrubs_restricted_filenames_short_truncations_counts_and_readin
     assert public_short.error_message == "Provider conversion failed"
     assert docs["doc-short-trunc"]["error_message"] == "Provider conversion failed"
     assert files["file-short-trunc"]["error_message"] == "Provider conversion failed"
-    assert "WB.pdf" not in json.dumps(
+    assert "GB.pdf" not in json.dumps(
         [public_short.model_dump(mode="json"), docs["doc-short-trunc"], files["file-short-trunc"]]
     )
 
@@ -939,8 +939,8 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                 "status": "failed",
                 "stage": "failed",
                 "pct": 35,
-                "msg": "WB_secret.pdf: parse error",
-                "err": "WB_secret.pdf: parse error",
+                "msg": "GB_secret.pdf: parse error",
+                "err": "GB_secret.pdf: parse error",
                 "doc_status": "failed",
                 "meta": {
                     "document_source": {
@@ -949,7 +949,7 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_secret.pdf"},
+                                "source": {"display_name": "GB_secret.pdf"},
                                 "status": "failed",
                                 "error": "parse error",
                             }
@@ -1132,10 +1132,10 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                 "status": "failed",
                 "stage": "failed",
                 "pct": 35,
-                "msg": "WB_secret.pdf: parse error",
-                "err": "WB_secret.pdf: parse error",
-                "doc_err": "WB_sec",
-                "file_err": "WB_sec",
+                "msg": "GB_secret.pdf: parse error",
+                "err": "GB_secret.pdf: parse error",
+                "doc_err": "GB_sec",
+                "file_err": "GB_sec",
                 "doc_status": "failed",
                 "meta": {
                     "document_source": {
@@ -1144,7 +1144,7 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_secret.pdf"},
+                                "source": {"display_name": "GB_secret.pdf"},
                                 "status": "failed",
                                 "error": "parse error",
                             }
@@ -1179,10 +1179,10 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                 "status": "failed",
                 "stage": "failed",
                 "pct": 35,
-                "msg": "WB_sec",
-                "err": "WB_sec",
-                "doc_err": "WB_sec",
-                "file_err": "WB_sec",
+                "msg": "GB_sec",
+                "err": "GB_sec",
+                "doc_err": "GB_sec",
+                "file_err": "GB_sec",
                 "doc_status": "failed",
                 "meta": {
                     "document_source": {
@@ -1191,7 +1191,7 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_secret.pdf"},
+                                "source": {"display_name": "GB_secret.pdf"},
                                 "status": "failed",
                                 "error": "parse error",
                             }
@@ -1229,8 +1229,8 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                 "pct": 35,
                 "msg": stale_msg,
                 "err": stale_msg,
-                "doc_err": "WB_sec",
-                "file_err": "WB_sec",
+                "doc_err": "GB_sec",
+                "file_err": "GB_sec",
                 "expected_doc_err": "Provider conversion failed (job same)",
                 "doc_status": "failed",
                 "meta": {
@@ -1240,7 +1240,7 @@ def test_upgrade_converges_clean_and_detail_bearing_rows_for_every_aggregate_sta
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_secret.pdf"},
+                                "source": {"display_name": "GB_secret.pdf"},
                                 "status": "failed",
                                 "error": "parse error",
                             }

@@ -1198,12 +1198,12 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
                 bearer_kind=ProviderBearerKind.CURATOR,
                 document_id="doc-invariant",
                 job_id="job-invariant",
-                user_id="user-fb",
+                user_id="user-group-a",
                 owner_user_id=42,
                 filename="paper.pdf",
                 file_path=Path("/tmp/paper.pdf"),
                 reference="AGRKB:101",
-                source_artifact_id="source-pdf-fb",
+                source_artifact_id="source-pdf-group-a",
                 curator_token="curator-token",
                 source_provenance={"provider": "abc_literature"},
             )
@@ -1218,7 +1218,7 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
             "job_id": "abc-job-9",
             "converted_classes": [],
             "per_file_progress": [],
-            "per_mod_status": [{"mod": "WB", "main_converted": False}],
+            "per_mod_status": [{"mod": "GROUP_B", "main_converted": False}],
         }
     )
     with_other_group_ready = await _run_single_poll(
@@ -1229,9 +1229,9 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
             "converted_classes": ["converted_merged_main"],
             "per_file_progress": [
                 {
-                    "source": {"display_name": "WB_restricted.pdf", "file_class": "main"},
+                    "source": {"display_name": "GROUP_B_restricted.pdf", "file_class": "main"},
                     "converted": {
-                        "display_name": "WB_restricted_merged",
+                        "display_name": "GROUP_B_restricted_merged",
                         "file_class": "converted_merged_main",
                         "referencefile_id": 999,
                     },
@@ -1239,7 +1239,7 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
                     "error": None,
                 }
             ],
-            "per_mod_status": [{"mod": "WB", "main_converted": True}],
+            "per_mod_status": [{"mod": "GROUP_B", "main_converted": True}],
         }
     )
 
@@ -1932,11 +1932,11 @@ async def test_execute_provider_conversion_marks_failed_when_provider_fails(
             status=SourceConversionStatus.FAILED,
             reference_curie="AGRKB:101",
             job_id="abc-job-1",
-            error_message="WB_restricted_supp.docx: pdfx 500",
+            error_message="GROUP_B_restricted_supp.docx: pdfx 500",
             converted_classes=("converted_merged_supplement",),
             per_file_progress=(
                 {
-                    "source": {"display_name": "WB_restricted_main.pdf", "file_class": "main"},
+                    "source": {"display_name": "GROUP_B_restricted_main.pdf", "file_class": "main"},
                     "converted": None,
                     "status": "failed",
                     "error": "pdfx 500",
@@ -2022,7 +2022,7 @@ async def test_execute_provider_conversion_marks_failed_when_provider_fails(
     detail_logs = [
         record
         for record in caplog.records
-        if "WB_restricted_main.pdf" in record.getMessage() and "pdfx 500" in record.getMessage()
+        if "GROUP_B_restricted_main.pdf" in record.getMessage() and "pdfx 500" in record.getMessage()
     ]
     assert len(detail_logs) == 1
     assert getattr(detail_logs[0], "sentry_skip_event", False) is True

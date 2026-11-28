@@ -66,15 +66,15 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
 ) -> None:
     command.upgrade(_config(), PREVIOUS_HEAD)
 
-    restricted = "WB_pg_restricted_secret.pdf"
+    restricted = "GB_pg_restricted_secret.pdf"
     raw_err = f"{restricted}: pg parser trace"
-    interrupted_err = "WB_pg_interrupted.pdf: conversion failed"
-    whitespace_name = "WB_pg_ws_secret.pdf"
+    interrupted_err = "GB_pg_interrupted.pdf: conversion failed"
+    whitespace_name = "GB_pg_ws_secret.pdf"
     whitespace_err = f"{whitespace_name}:  "
     stale_msg = "Job marked failed automatically after stale inactivity"
     timeout_msg = "ABC had not converted this paper 60 minutes after the import started, so the import stopped."
     listing_err = "ABC Literature artifact listing failed"
-    term_fail_raw = "WB_pg_term_secret.pdf: final parser crash"
+    term_fail_raw = "GB_pg_term_secret.pdf: final parser crash"
     term_nosrc_abc_msg = "ABC Literature found no convertible source files"
     term_nosrc_expected = "Provider conversion found no convertible source files"
 
@@ -131,7 +131,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
             (doc_failed, "failed", "failed", None, raw_err),
             (doc_interrupted, "failed", "failed", None, interrupted_err),
             (doc_completed, "completed", "ready", "md-1", None),
-            (doc_short, "failed", "failed", None, "WB.pdf"),
+            (doc_short, "failed", "failed", None, "GB.pdf"),
             (doc_ws, "failed", "failed", None, whitespace_err),
             (doc_running_clean, "processing", "pending", None, None),
             (doc_running, "processing", "pending", None, None),
@@ -139,11 +139,11 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
             (doc_term_fail_20, "failed", "failed", None, "ABC Literature conversion failed"),
             (doc_term_fail_35, "failed", "failed", None, term_fail_raw),
             (doc_term_fail_trunc_20, "failed", "failed", None, "ABC Li"),
-            (doc_term_fail_trunc_35, "failed", "failed", None, "WB_pg_"),
+            (doc_term_fail_trunc_35, "failed", "failed", None, "GB_pg_"),
             (doc_trunc_job_20, "failed", "failed", None, "ABC Li"),
-            (doc_trunc_job_35, "failed", "failed", None, "WB_pg_"),
+            (doc_trunc_job_35, "failed", "failed", None, "GB_pg_"),
             (doc_stale_trunc_20, "failed", "failed", None, "ABC Li"),
-            (doc_stale_trunc_35, "failed", "failed", None, "WB_pg_"),
+            (doc_stale_trunc_35, "failed", "failed", None, "GB_pg_"),
             (doc_stale_collide, "failed", "failed", None, "Job ma"),
             (doc_canon_trunc, "failed", "failed", None, "Provid"),
             (doc_indep_trunc, "failed", "failed", None, "Provider conversion requires a request curator token"),
@@ -210,7 +210,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                         "conversion_job_id": "pg-job-1",
                         "converted_classes": ["converted_merged_main"],
                         "conversion_error_message": raw_err,
-                        "per_mod_status": [{"mod": "WB", "main_converted": False}],
+                        "per_mod_status": [{"mod": "GROUP_B", "main_converted": False}],
                         "per_file_progress": [
                             {
                                 "source": {"display_name": restricted},
@@ -261,14 +261,14 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                 "status": "failed",
                 "stage": "failed",
                 "pct": 100,
-                "msg": "WB.pdf: parser error",
-                "err": "WB.pdf",
+                "msg": "GB.pdf: parser error",
+                "err": "GB.pdf",
                 "meta": {
                     "document_source": {
                         "conversion_status": "failed",
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB.pdf"},
+                                "source": {"display_name": "GB.pdf"},
                                 "status": "failed",
                                 "error": "parser error",
                             }
@@ -378,7 +378,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_pg_term_secret.pdf"},
+                                "source": {"display_name": "GB_pg_term_secret.pdf"},
                                 "status": "failed",
                                 "error": "final parser crash",
                             }
@@ -600,7 +600,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_pg_term_secret.pdf"},
+                                "source": {"display_name": "GB_pg_term_secret.pdf"},
                                 "status": "failed",
                                 "error": "final parser crash",
                             }
@@ -665,8 +665,8 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                 "status": "failed",
                 "stage": "failed",
                 "pct": 35,
-                "msg": "WB_pg_",
-                "err": "WB_pg_",
+                "msg": "GB_pg_",
+                "err": "GB_pg_",
                 "meta": {
                     "document_source": {
                         "conversion_status": "failed",
@@ -674,7 +674,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_pg_term_secret.pdf"},
+                                "source": {"display_name": "GB_pg_term_secret.pdf"},
                                 "status": "failed",
                                 "error": "final parser crash",
                             }
@@ -714,7 +714,7 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
                         "converted_classes": [],
                         "per_file_progress": [
                             {
-                                "source": {"display_name": "WB_pg_term_secret.pdf"},
+                                "source": {"display_name": "GB_pg_term_secret.pdf"},
                                 "status": "failed",
                                 "error": "final parser crash",
                             }
@@ -1171,10 +1171,10 @@ def test_migration_scrubs_postgresql_jsonb_jobs_documents_and_files(
     for leaked in (
         restricted,
         "pg parser trace",
-        "WB_pg_interrupted.pdf",
-        "WB_pg_term_secret.pdf",
+        "GB_pg_interrupted.pdf",
+        "GB_pg_term_secret.pdf",
         "final parser crash",
-        "WB.pdf",
+        "GB.pdf",
         whitespace_name,
         "2 files pending",
         "per_file_progress",

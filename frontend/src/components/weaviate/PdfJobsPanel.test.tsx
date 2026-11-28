@@ -129,13 +129,13 @@ describe('PdfJobsPanel', () => {
           conversion_status: 'running',
           conversion_job_id: 'abc-job-42',
           converted_classes: ['converted_merged_main', 'converted_merged_supplement'],
-          conversion_error_message: 'WB_secret_supp.docx: parser failure',
+          conversion_error_message: 'GROUP_B_secret_supp.docx: parser failure',
           per_file_progress: [
             {
-              source: { display_name: 'WB_secret_paper', file_class: 'main' },
-              converted: { display_name: 'WB_secret_paper_merged', file_class: 'converted_merged_main' },
+              source: { display_name: 'GROUP_B_secret_paper', file_class: 'main' },
+              converted: { display_name: 'GROUP_B_secret_paper_merged', file_class: 'converted_merged_main' },
               status: 'failed',
-              error: 'WB internal pdfx 500',
+              error: 'GROUP_B internal pdfx 500',
             },
           ],
         },
@@ -146,9 +146,9 @@ describe('PdfJobsPanel', () => {
 
     expect(screen.getByText('10% • ABC Literature conversion running')).toBeInTheDocument();
     expect(screen.getByText('ABC conversion status: running (job abc-job-42)')).toBeInTheDocument();
-    expect(screen.queryByText(/WB_secret_paper/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/WB_secret_supp\.docx/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/WB internal pdfx 500/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B_secret_paper/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B_secret_supp\.docx/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GROUP_B internal pdfx 500/)).not.toBeInTheDocument();
     expect(screen.queryByText(/converted_merged_main/)).not.toBeInTheDocument();
   });
 

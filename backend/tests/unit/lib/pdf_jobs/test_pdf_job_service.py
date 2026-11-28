@@ -1038,13 +1038,13 @@ def test_get_job_strips_legacy_per_file_conversion_details_from_response_metadat
             "converted_markdown_status": "access_denied",
             "text_source": "local_pdf",
             "converted_classes": ["converted_merged_main", "converted_merged_supplement"],
-            "conversion_error_message": "WB_secret.docx: parser failure",
-            "per_mod_status": [{"mod": "WB", "main_converted": True}],
+            "conversion_error_message": "GROUP_B_secret.docx: parser failure",
+            "per_mod_status": [{"mod": "GROUP_B", "main_converted": True}],
             "per_file_progress": [
                 {
-                    "source": {"display_name": "WB_secret.pdf", "file_class": "main"},
+                    "source": {"display_name": "GROUP_B_secret.pdf", "file_class": "main"},
                     "status": "failed",
-                    "error": "WB internal error",
+                    "error": "GROUP_B internal error",
                 }
             ],
         },
