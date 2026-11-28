@@ -49,21 +49,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  backend-unit-tests:
-    name: Backend Unit Tests
+  backend-unit-shards:
+    name: Backend Unit Shard
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    outputs:
+      shard-count: ${{ strategy.job-total }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.shard == 1 && '0' || '1' }}
 
       - name: Select image checks
+        if: matrix.shard == 1
         id: image-scope
         run: python3 scripts/testing/ci_image_scope.py >> "$GITHUB_OUTPUT"
 
       - name: Test CI image selection
+        if: matrix.shard == 1
         run: python3 -m unittest discover -s scripts/tests -p test_ci_image_scope.py
 
       - name: Set up Docker Buildx
@@ -81,13 +89,15 @@ jobs:
           # Without an explicit scope, unrelated CI image builds can overwrite
           # the default GHA cache entry and make layer reuse less predictable.
           cache-from: type=gha,scope=backend-unit-test
-          cache-to: type=gha,mode=max,scope=backend-unit-test,ignore-error=true
+          cache-to: ${{ matrix.shard == 1 && 'type=gha,mode=max,scope=backend-unit-test,ignore-error=true' || '' }}
 
       - name: Validate ignored test paths
+        if: matrix.shard == 1
         run: |
           bash backend/tests/unit/run_ci_unit_tests.sh --validate-only
 
       - name: Validate rendered production Compose contract
+        if: matrix.shard == 1
         run: |
           bash scripts/testing/production_compose_contract_test.sh
 
@@ -111,7 +121,7 @@ jobs:
 
       - name: Run unit tests
         run: |
-          mkdir -p backend/htmlcov backend/file_outputs/ci
+          mkdir -p backend/file_outputs/ci
           start_seconds="${SECONDS}"
           set +e
           docker run --rm \
@@ -147,7 +157,7 @@ jobs:
             -e BACKEND_UNIT_JUNIT_XML=file_outputs/ci/backend-unit-junit.xml \
             -e BACKEND_UNIT_SUMMARY_FILE=file_outputs/ci/backend-unit-summary.md \
             ai-curation-unit-tests:latest \
-            bash /app/backend/tests/unit/run_ci_unit_tests.sh
+            bash /app/backend/tests/unit/run_ci_unit_tests.sh --shard "${{ matrix.shard }}/${{ strategy.job-total }}"
           test_status="$?"
           set -e
           duration_seconds="$((SECONDS - start_seconds))"
@@ -168,8 +178,46 @@ jobs:
         shell: bash
         run: bash scripts/testing/assert_no_backend_test_cache_artifacts.sh
 
-      - name: Upload backend coverage artifacts
+      - name: Stage raw shard coverage
+        run: cp backend/.coverage backend/file_outputs/ci/.coverage.${{ matrix.shard }}
+
+      - name: Upload shard coverage and test reports
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-shard-${{ matrix.shard }}
+          path: |
+            backend/file_outputs/ci/.coverage.${{ matrix.shard }}
+            backend/file_outputs/ci/backend-unit-junit.xml
+            backend/file_outputs/ci/backend-unit-summary.md
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  backend-unit-tests:
+    name: Backend Unit Tests
+    runs-on: ubuntu-latest
+    needs: backend-unit-shards
+    if: always()
+    steps:
+      - run: test '${{ needs.backend-unit-shards.result }}' = success
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install the coverage version used by the shards
+        run: python -m pip install --no-deps "$(grep '^coverage==' backend/requirements.lock.txt)"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backend-unit-shard-*
+          path: shard-reports
+      - name: Combine coverage and enforce the full-suite threshold
+        working-directory: backend
+        env:
+          SHARD_COUNT: ${{ needs.backend-unit-shards.outputs.shard-count }}
+        run: bash ../scripts/testing/report_ci_unit_coverage.sh ../shard-reports "$SHARD_COUNT"
+      - name: Upload combined coverage
+        if: ${{ !cancelled() && hashFiles('backend/coverage.xml') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: backend-unit-coverage
@@ -177,20 +225,9 @@ jobs:
             backend/.coverage
             backend/coverage.xml
             backend/htmlcov
-            backend/file_outputs/ci/backend-unit-junit.xml
-            backend/file_outputs/ci/backend-unit-summary.md
-
-      - name: Test Summary
-        if: always()
-        run: |
-          echo "## Unit Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Backend unit tests completed. See logs above for details." >> $GITHUB_STEP_SUMMARY
-          echo "Coverage artifacts uploaded: \`backend-unit-coverage\`." >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Excluded Tests (Require Database or External Dependencies)" >> $GITHUB_STEP_SUMMARY
-          echo "- \`test_files.py\` - Requires PostgreSQL" >> $GITHUB_STEP_SUMMARY
-          echo "- \`test_batch_service.py\` - Requires PostgreSQL" >> $GITHUB_STEP_SUMMARY
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
 
   backend-contract-core-tests:
     name: Backend Contract Core Tests
@@ -482,7 +519,7 @@ jobs:
         run: bash scripts/tests/test_agent_pr_gate_backend_smoke.sh
       - name: Check installed package freshness across builds and workspaces
         run: python3 scripts/tests/test_docker_test_compose_freshness.py
-      - name: Check the agent PR gate requires exactly the Unit Tests jobs
+      - name: Check the agent PR gate covers every Unit Tests job
         run: |
           python3 scripts/tests/test_gate_required_checks_cases.py
           python3 scripts/tests/test_gate_required_checks.py
@@ -511,9 +548,13 @@ jobs:
             echo "::endgroup::"
           done
 
-  backend-persistence-tests:
-    name: Backend Persistence Tests
+  backend-persistence-shards:
+    name: Backend Persistence Shard
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       COMPOSE_PROJECT_NAME: backend-persistence-ci
 
@@ -535,7 +576,6 @@ jobs:
           # Reuse the same cache scope as Backend Unit Tests because this job
           # builds the same backend/Dockerfile.unit-test image.
           cache-from: type=gha,scope=backend-unit-test
-          cache-to: type=gha,mode=max,scope=backend-unit-test,ignore-error=true
 
       - name: Run persistence tests
         run: |
@@ -550,21 +590,21 @@ jobs:
             echo "  Attempt $i/30..."
             sleep 2
           done
-          docker compose -f docker-compose.test.yml run --rm backend-persistence-tests
+          docker compose -f docker-compose.test.yml run --rm backend-persistence-tests \
+            python -m pytest tests/integration/persistence/ -v --tb=short --confcutdir=tests/integration/persistence \
+            -p tests.ci_shard --ci-shard="${{ matrix.shard }}/${{ strategy.job-total }}"
 
       - name: Cleanup
         if: always()
         run: docker compose -f docker-compose.test.yml down -v
 
-      - name: Test Summary
-        if: always()
-        run: |
-          echo "## Persistence Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Chunk persistence integration tests completed." >> $GITHUB_STEP_SUMMARY
-          echo "These tests verify chunks actually persist in Weaviate after batch insert." >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**No OpenAI API key required** - uses vectorizer: none" >> $GITHUB_STEP_SUMMARY
+  backend-persistence-tests:
+    name: Backend Persistence Tests
+    runs-on: ubuntu-latest
+    needs: backend-persistence-shards
+    if: always()
+    steps:
+      - run: test '${{ needs.backend-persistence-shards.result }}' = success
 
   benchmark-replacement-canary:
     name: Benchmark Replacement Canary
@@ -576,9 +616,13 @@ jobs:
           AI_CURATION_TEST_DOCKER_MODE: rootful
         run: scripts/testing/benchmark-replacement-canary.sh
 
-  frontend-tests:
-    name: Frontend Tests
+  frontend-shards:
+    name: Frontend Shard
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
 
     steps:
       - name: Checkout repository
@@ -595,17 +639,22 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      - name: Verify frontend shard membership
+        if: matrix.shard == 1
+        working-directory: frontend
+        run: node scripts/test-ci-shards.mjs ${{ strategy.job-total }}
+
       - name: Run frontend tests
         working-directory: frontend
-        run: npm run test -- --run
+        run: npm run test -- --run --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
-      - name: Frontend Test Summary
-        if: always()
-        run: |
-          echo "## Frontend Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Frontend tests completed. See logs above for details." >> $GITHUB_STEP_SUMMARY
-          echo "This blocking job is the authoritative clean-checkout frontend suite." >> $GITHUB_STEP_SUMMARY
+  frontend-tests:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    needs: frontend-shards
+    if: always()
+    steps:
+      - run: test '${{ needs.frontend-shards.result }}' = success
 
   frontend-type-check:
     name: Frontend Type Check

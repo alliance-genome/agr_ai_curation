@@ -10,8 +10,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("gate_checks", HERE / "test_gate_required_checks.py")
+assert spec is not None and spec.loader is not None
 gate_checks = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
 spec.loader.exec_module(gate_checks)
 
 HEADER = "name: Unit Tests\n\non:\n  pull_request:\n\njobs:\n"
@@ -57,6 +57,31 @@ expect_pass("matrix expanded names listed", HEADER + MATRIX_INLINE,
             "Backend Unit Tests,Shard Tests (1),Shard Tests (2)")
 expect_fail("matrix listed by its plain name", HEADER + MATRIX_INLINE,
             "Backend Unit Tests,Shard Tests", "Shard Tests (1)")
+# The gate can instead require an aggregator that enforces every matrix result.
+AGGREGATOR = (
+    "  summary:\n    name: Shard Summary\n    runs-on: ubuntu-latest\n"
+    "    needs: shards\n    if: always()\n    steps:\n"
+    "      - run: test '${{ needs.shards.result }}' = success\n"
+)
+AGGREGATED_CHECKS = "Backend Unit Tests,Shard Summary"
+expect_pass("aggregator covers shards", HEADER + MATRIX_INLINE + AGGREGATOR, AGGREGATED_CHECKS)
+expect_fail("aggregator missing from gate", HEADER + MATRIX_INLINE + AGGREGATOR, "Backend Unit Tests", "Shard Summary")
+for broken in (
+    AGGREGATOR.replace("if: always()", "if: success()"),
+    AGGREGATOR.replace("needs: shards", "needs: unit"),
+    AGGREGATOR.replace("= success", "!= failure"),
+    AGGREGATOR + "        continue-on-error: true\n",
+):
+    expect_fail("aggregator must propagate every failure", HEADER + MATRIX_INLINE + broken, AGGREGATED_CHECKS, "Shard Tests (1)")
+expect_fail("shard failures reach aggregator",
+            HEADER + MATRIX_INLINE.replace("    strategy:", "    continue-on-error: true\n    strategy:") + AGGREGATOR,
+            AGGREGATED_CHECKS, "propagate failures")
+expect_pass("shard enumeration order is immaterial", HEADER + MATRIX_INLINE.replace("[1, 2]", "[2, 1]") + AGGREGATOR,
+            AGGREGATED_CHECKS)
+expect_fail("missing shard index", HEADER + MATRIX_INLINE.replace("[1, 2]", "[1, 3]") + AGGREGATOR,
+            AGGREGATED_CHECKS, "each index")
+expect_fail("duplicate shard index", HEADER + MATRIX_INLINE.replace("[1, 2]", "[1, 1]") + AGGREGATOR,
+            AGGREGATED_CHECKS, "each index")
 # Two keys give "Name (a, b)": REQUIRED_CHECKS is split on commas, so it can never name them.
 expect_fail("two-key matrix cannot be required", HEADER + MATRIX_BLOCK_TWO_KEYS,
             "Backend Unit Tests", "contains a comma")
