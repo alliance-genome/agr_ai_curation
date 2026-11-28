@@ -28,7 +28,7 @@ interface MockDocumentListProps {
   sortModel?: DocumentSortModel;
   onSortModelChange?: (model: DocumentSortModel) => void;
   onRefresh?: () => void;
-  onDelete?: (id: string) => void;
+  onDelete?: (id: string) => Promise<void> | void;
   onReembed?: (id: string) => void;
   onMetadataUpdate?: (id: string, title: string, filename: string) => Promise<void>;
 }
@@ -40,6 +40,7 @@ interface MockInlineFilterBarProps {
 }
 
 let capturedDocumentListRefresh: (() => void) | undefined;
+let capturedDocumentListDelete: ((id: string) => Promise<void> | void) | undefined;
 
 vi.mock('../../components/weaviate/DocumentList', () => ({
   default: ({
@@ -57,6 +58,7 @@ vi.mock('../../components/weaviate/DocumentList', () => ({
     onMetadataUpdate,
   }: MockDocumentListProps) => {
     capturedDocumentListRefresh = onRefresh;
+    capturedDocumentListDelete = onDelete;
     return (
     <section
       data-testid="document-list"
@@ -87,7 +89,12 @@ vi.mock('../../components/weaviate/DocumentList', () => ({
       <button type="button" onClick={() => onRefresh?.()}>
         Refresh documents
       </button>
-      <button type="button" onClick={() => onDelete?.(documents[0]?.id ?? '')}>
+      <button
+        type="button"
+        onClick={() => {
+          void Promise.resolve(onDelete?.(documents[0]?.id ?? '')).catch(() => undefined);
+        }}
+      >
         Delete first document
       </button>
       <button type="button" onClick={() => onReembed?.(documents[0]?.id ?? '')}>
@@ -284,6 +291,52 @@ describe('DocumentsPage request ownership', () => {
         method,
       }),
     ]);
+  });
+
+  it('propagates delete failures to callers without emitting a duplicate page snackbar', async () => {
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(documentListResponse('failing-document', 1))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ detail: 'Cannot delete while paper is locked' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      ));
+
+    render(<DocumentsPage />);
+    await screen.findByText('failing-document.pdf');
+
+    await expect(capturedDocumentListDelete?.('failing-document')).rejects.toThrow(
+      'Cannot delete while paper is locked',
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('ignores a duplicate in-flight delete call for the same document id', async () => {
+    const deleteResponse = deferred<Response>();
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(documentListResponse('dup-document', 1))
+      .mockImplementationOnce(() => deleteResponse.promise)
+      .mockResolvedValueOnce(documentListResponse('remaining-document', 0));
+
+    render(<DocumentsPage />);
+    await screen.findByText('dup-document.pdf');
+
+    const firstAttempt = capturedDocumentListDelete?.('dup-document');
+    const secondAttempt = capturedDocumentListDelete?.('dup-document');
+    await secondAttempt;
+
+    const deleteCalls = vi.mocked(global.fetch).mock.calls.filter(
+      ([url, init]) => String(url) === '/api/weaviate/documents/dup-document' && init?.method === 'DELETE',
+    );
+    expect(deleteCalls).toHaveLength(1);
+
+    deleteResponse.resolve(new Response(JSON.stringify({
+      success: true,
+      message: 'Deleted',
+      document_id: 'dup-document',
+      operation: 'delete_document',
+      error: null,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await firstAttempt;
   });
 
   it('updates title and filename in row state immediately after PATCH success', async () => {

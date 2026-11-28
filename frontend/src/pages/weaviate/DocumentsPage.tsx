@@ -101,6 +101,7 @@ const DocumentsPage: React.FC = () => {
   const requestControllerRef = useRef<AbortController | null>(null);
   const documentRequestIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const deletingDocumentIdsRef = useRef<Set<string>>(new Set());
   const debouncedSearchTerm = useDebouncedDocumentSearchTerm(filters.searchTerm ?? '');
   const { mutateAsync: deleteDocument } = useDeleteDocument();
   const { mutateAsync: reembedDocument } = useReembedDocument();
@@ -210,16 +211,18 @@ const DocumentsPage: React.FC = () => {
   }, [handleRefresh, paginationModel, queryFilters, sortModel]);
 
   const handleDelete = React.useCallback(async (id: string) => {
+    if (deletingDocumentIdsRef.current.has(id)) {
+      return;
+    }
+    deletingDocumentIdsRef.current.add(id);
     try {
       await deleteDocument(id);
       void handleRefresh();
     } catch (error) {
       console.error('Error deleting document:', error);
-      setSnackbar({
-        open: true,
-        message: error instanceof Error ? error.message : 'Failed to delete document',
-        severity: 'error',
-      });
+      throw error;
+    } finally {
+      deletingDocumentIdsRef.current.delete(id);
     }
   }, [deleteDocument, handleRefresh]);
 

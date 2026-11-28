@@ -43,6 +43,11 @@ If a paper is already in your **Library**, Add Literature links you to it there 
    - If the paper's newest extraction result quotes that file, the confirmation dialog warns that Review & Curate will ask you to run the extraction again.
    - A file quoted in an existing review session cannot be removed on its own; to remove it, delete the paper.
 
+### Delete a paper
+
+1. From **Documents → Library**, click the delete icon on a paper's row, or open **View Details** and click **Delete**.
+2. Review the confirmation dialog and click **Delete paper**. The paper and any added supplements or review sessions for it are permanently deleted from your Library; this cannot be undone.
+
 ## Find your way around
 
 The main workspace has a PDF viewer, chat, and a right panel with **Audit** and **Tools**.
