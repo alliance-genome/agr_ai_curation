@@ -13,10 +13,12 @@ import {
   Paper,
   Popper,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 
+import { fileDisplayLabel, type ViewerFile } from '@/components/pdfViewer/viewerFiles'
 import { buildNavigationCommandFromEnvelopeEvidenceProjection } from '@/features/curation/evidence'
 import type { FieldStateKind } from '@/features/curation/editor/fieldState'
 import type {
@@ -80,6 +82,7 @@ function comparisonPresentation(
 }
 
 export interface HorizontalGridEvidencePopoverProps {
+  documentFiles: readonly ViewerFile[]
   onClose: () => void
   onReviewChanged?: () => void | Promise<void>
   beforeReviewChange?: () => Promise<void>
@@ -92,6 +95,10 @@ const POPPER_MODIFIERS = [
   { name: 'preventOverflow', options: { altAxis: true, padding: 12, tether: false } },
 ]
 
+const MAIN_PAPER_LOCATION_LABEL = 'Main paper'
+// Distinct from pre-0.12.0 records (absent file_id) and matched files with an empty name (UNNAMED_FILE_LABEL).
+const UNAVAILABLE_FILE_LOCATION_LABEL = 'File unavailable'
+
 function evidenceQuote(projection: DomainEnvelopeEvidenceAnchorProjection): string {
   return projection.quote
     ?? projection.anchor.snippet_text
@@ -100,7 +107,7 @@ function evidenceQuote(projection: DomainEnvelopeEvidenceAnchorProjection): stri
     ?? 'No quoted passage is available for this evidence anchor.'
 }
 
-function evidenceLocation(projection: DomainEnvelopeEvidenceAnchorProjection): string {
+function evidenceDetailLocation(projection: DomainEnvelopeEvidenceAnchorProjection): string | null {
   const location = [
     projection.page_label
       ? `Page ${projection.page_label}`
@@ -113,7 +120,139 @@ function evidenceLocation(projection: DomainEnvelopeEvidenceAnchorProjection): s
     projection.table_reference,
   ].filter((item): item is string => Boolean(item))
 
-  return location.length > 0 ? location.join(' · ') : 'Document location available through evidence focus'
+  return location.length > 0 ? location.join(' · ') : null
+}
+
+interface ResolvedEvidenceLocation {
+  detailText: string | null
+  fileKind: 'main' | 'supplement' | 'unavailable' | null
+  fileLabel: string | null
+}
+
+function resolveEvidenceLocation(
+  projection: DomainEnvelopeEvidenceAnchorProjection,
+  filesById: ReadonlyMap<string, ViewerFile>,
+): ResolvedEvidenceLocation {
+  const detailText = evidenceDetailLocation(projection)
+  const fileId = projection.file_id?.trim() || null
+
+  if (!fileId) {
+    return {
+      detailText,
+      fileKind: null,
+      fileLabel: null,
+    }
+  }
+
+  const matchedFile = filesById.get(fileId) ?? null
+  if (!matchedFile) {
+    return {
+      detailText,
+      fileKind: 'unavailable',
+      fileLabel: UNAVAILABLE_FILE_LOCATION_LABEL,
+    }
+  }
+
+  if (matchedFile.role === 'main') {
+    return {
+      detailText,
+      fileKind: 'main',
+      fileLabel: MAIN_PAPER_LOCATION_LABEL,
+    }
+  }
+
+  return {
+    detailText,
+    fileKind: 'supplement',
+    fileLabel: fileDisplayLabel({ display_name: matchedFile.display_name.trim() }),
+  }
+}
+
+function EvidenceLocationFooter({
+  filesById,
+  projection,
+}: {
+  filesById: ReadonlyMap<string, ViewerFile>
+  projection: DomainEnvelopeEvidenceAnchorProjection
+}) {
+  const location = resolveEvidenceLocation(projection, filesById)
+
+  if (location.fileKind === 'supplement' && location.fileLabel) {
+    return (
+      <Typography
+        component="footer"
+        data-testid="evidence-location"
+        sx={{
+          alignItems: 'baseline',
+          color: 'text.secondary',
+          display: 'flex',
+          fontFamily: 'inherit',
+          fontSize: 9,
+          minWidth: 0,
+          mt: '5px',
+        }}
+      >
+        <Tooltip title={location.fileLabel}>
+          <Box
+            component="span"
+            data-testid="evidence-location-file"
+            tabIndex={0}
+            sx={(theme) => ({
+              borderRadius: '2px',
+              flex: '0 1 auto',
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              '&:focus-visible': {
+                outline: `2px solid ${theme.palette.primary.main}`,
+                outlineOffset: '1px',
+              },
+            })}
+          >
+            {location.fileLabel}
+          </Box>
+        </Tooltip>
+        {location.detailText ? (
+          <>
+            <Box component="span" sx={{ flexShrink: 0, whiteSpace: 'pre' }}>
+              {' · '}
+            </Box>
+            <Box
+              component="span"
+              data-testid="evidence-location-detail"
+              sx={{
+                flexShrink: 0,
+                maxWidth: '70%',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {location.detailText}
+            </Box>
+          </>
+        ) : null}
+      </Typography>
+    )
+  }
+
+  const text = location.fileLabel
+    ? (location.detailText ? `${location.fileLabel} · ${location.detailText}` : location.fileLabel)
+    : (location.detailText ?? 'Document location available through evidence focus')
+
+  return (
+    <Typography
+      component="footer"
+      data-testid="evidence-location"
+      sx={{
+        color: 'text.secondary',
+        fontFamily: 'inherit',
+        fontSize: 9,
+        mt: '5px',
+      }}
+    >
+      {text}
+    </Typography>
+  )
 }
 
 function statePresentation(state: FieldStateKind | null) {
@@ -130,11 +269,16 @@ function statePresentation(state: FieldStateKind | null) {
 }
 
 export default function HorizontalGridEvidencePopover({
+  documentFiles,
   onReviewChanged, beforeReviewChange,
   onClose,
   target,
 }: HorizontalGridEvidencePopoverProps) {
   const titleId = useId()
+  const filesById = useMemo(
+    () => new Map(documentFiles.map((file) => [file.file_id, file])),
+    [documentFiles],
+  )
   const [showHistory, setShowHistory] = useState(false)
   useEffect(() => setShowHistory(false), [target])
   const [arrowElement, setArrowElement] = useState<HTMLSpanElement | null>(null)
@@ -327,6 +471,7 @@ export default function HorizontalGridEvidencePopover({
                     key={projection.anchor_id}
                     sx={(theme) => ({
                       m: 0,
+                      minWidth: 0,
                       p: '11px 12px',
                       borderLeft: `3px solid ${theme.palette.warning.main}`,
                       backgroundColor: theme.palette.mode === 'light'
@@ -339,16 +484,7 @@ export default function HorizontalGridEvidencePopover({
                     })}
                   >
                     {evidenceQuote(projection)}
-                    <Typography
-                      component="footer"
-                      sx={{
-                        color: "text.secondary",
-                        fontFamily: 'inherit',
-                        fontSize: 9,
-                        mt: '5px'
-                      }}>
-                      {evidenceLocation(projection)}
-                    </Typography>
+                    <EvidenceLocationFooter filesById={filesById} projection={projection} />
                     {buildNavigationCommandFromEnvelopeEvidenceProjection(projection) ? (
                       <Button
                         aria-label={`Focus evidence ${index + 1} for ${target.fieldLabel} in paper`}

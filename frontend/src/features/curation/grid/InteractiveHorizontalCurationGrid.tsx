@@ -128,6 +128,7 @@ export default function InteractiveHorizontalCurationGrid({
   const {
     activeCandidateId,
     candidates,
+    session,
     setActiveCandidate,
   } = useCurationWorkspaceContext()
   const autosave = useCurationWorkspaceAutosave()
@@ -446,6 +447,7 @@ export default function InteractiveHorizontalCurationGrid({
         validationPreviewNotice={validationPreviewNotice}
       />
       <HorizontalGridEvidencePopover
+        documentFiles={session.document.files}
         onReviewChanged={onReviewChanged}
         beforeReviewChange={async () => { if (!await autosave.flush()) throw new Error("Save your current edits before requesting validation.") }}
         onClose={() => setEvidenceTarget(null)}
