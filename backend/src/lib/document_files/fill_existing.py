@@ -20,7 +20,8 @@ What it writes (PostgreSQL only, one transaction):
 - on each paper: ``next_chunk_index``.
 
 It writes nothing to the search index or disk, and touches no evidence,
-session, flow result or piece. It stops, writing nothing, if any paper's piece
+session, flow result or piece. It stops, writing nothing, if any unrepaired
+legacy pending paper still has stored pieces, if any paper's piece
 numbers are not unbroken from 0, if a ready file would have no range or text
 size, if a paper already has more than one file, or if a stored value differs
 from what it measures. Running it again gives the same result. After writing,
@@ -40,7 +41,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 
 from src.lib.document_files.piece_numbers import PaperOwner, PieceNumbers, scan_papers
 from src.lib.document_files.service import DocumentFileError, element_text_bytes
@@ -50,6 +51,7 @@ from src.models.sql.pdf_document import (
     PDFDocument,
     PDFDocumentFile,
 )
+from src.models.sql.pdf_processing_job import PdfProcessingJob
 from src.models.sql.user import User
 
 
@@ -103,6 +105,50 @@ def _file_counts(session) -> dict[str, int]:
     }
 
 
+def _legacy_pending_candidate_ids(session) -> list[str]:
+    """Return internal ids of pending papers with no error, timestamps, or job rows."""
+
+    has_job = exists(
+        select(PdfProcessingJob.id).where(PdfProcessingJob.document_id == PDFDocument.id)
+    )
+    return [
+        str(document_id)
+        for document_id in session.scalars(
+            select(PDFDocument.id)
+            .where(
+                PDFDocument.status == "pending",
+                PDFDocument.error_message.is_(None),
+                PDFDocument.processing_started_at.is_(None),
+                PDFDocument.processing_completed_at.is_(None),
+                ~has_job,
+            )
+            .order_by(PDFDocument.id)
+        )
+    ]
+
+
+def _require_no_unrepaired_legacy_pending(session, numbers: dict[str, PieceNumbers]) -> None:
+    """Stop before writing if any unrepaired legacy pending paper still has stored pieces."""
+
+    unrepaired = [
+        document_id
+        for document_id in _legacy_pending_candidate_ids(session)
+        if numbers[document_id].count > 0
+    ]
+    if not unrepaired:
+        return
+    count = len(unrepaired)
+    noun = "paper" if count == 1 else "papers"
+    verb = "remains" if count == 1 else "remain"
+    raise FillStepError(
+        f"{count} unrepaired legacy pending {noun} with stored pieces {verb}; "
+        "apply the ALL-1643 / KANBAN-2160 hotfix repair at tag v0.11.13 "
+        "(deployment note 2026-11-22_v0.11.13_PROD_DEPLOYMENT_NOTES.md, section F) "
+        "before running the 0.12.0 fill step",
+        unrepaired,
+    )
+
+
 def _measure_text(storage_root: Path, relative_path: str | None) -> int | None:
     """Text bytes from the processed JSON, or None when the file holds no JSON on disk."""
 
@@ -129,6 +175,7 @@ def measure(session, client: Any, storage_root: Path) -> tuple[list[MainFileMeas
     )
     owners = [PaperOwner(str(paper.id), auth_sub, paper.status) for paper, _, auth_sub in rows]
     numbers, scan_counts = scan_papers(client, owners)
+    _require_no_unrepaired_legacy_pending(session, numbers)
     _require(
         [document_id for document_id, value in numbers.items() if not value.unbroken],
         "papers whose piece numbers are not unbroken from 0",

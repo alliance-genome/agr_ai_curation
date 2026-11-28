@@ -17,6 +17,7 @@ from alembic.config import Config
 from src.lib.document_files import fill_existing, piece_numbers
 from src.models.sql.database import SessionLocal
 from src.models.sql.pdf_document import PDFDocument, PDFDocumentFile
+from src.models.sql.pdf_processing_job import PdfJobStatus, PdfProcessingJob
 from src.models.sql.user import User
 
 from .conftest import TEST_TENANT_NAME, TEST_USER_ID
@@ -44,7 +45,8 @@ def migrated_library(historical_migration_database, weaviate_connection, setup_c
         owner_id = owner.id
 
     def add_paper(*, status: str, file_status: str, pieces: list[int], processed: bool = True,
-                  elements: list | None = None, write_json: bool = True) -> str:
+                  elements: list | None = None, write_json: bool = True,
+                  with_job: bool = False) -> str:
         document_id = uuid4()
         processed_path = None
         if processed:
@@ -65,6 +67,13 @@ def migrated_library(historical_migration_database, weaviate_connection, setup_c
                 processed_json_path=processed_path,
             ))
             db.add(paper)
+            if with_job:
+                db.add(PdfProcessingJob(
+                    document_id=document_id,
+                    user_id=owner_id,
+                    filename=paper.filename,
+                    status=PdfJobStatus.FAILED.value,
+                ))
         with weaviate_connection.session() as client:
             collection = client.collections.get("DocumentChunk").with_tenant(TEST_TENANT_NAME)
             for number in pieces:
@@ -87,31 +96,60 @@ def _file(document_id: str) -> tuple[PDFDocumentFile, int | None]:
 
 def test_fill_step_records_ranges_sizes_and_counters_and_repeats_cleanly(migrated_library):
     ready = migrated_library(status="completed", file_status="ready", pieces=[0, 1, 2])
-    pending_with_pieces = migrated_library(status="pending", file_status="failed", pieces=[0, 1], processed=False)
+    pending_with_job = migrated_library(
+        status="pending", file_status="failed", pieces=[0, 1], processed=False, with_job=True,
+    )
+    pending_orphan = migrated_library(status="pending", file_status="failed", pieces=[], processed=False)
     failed_without_pieces = migrated_library(status="failed", file_status="failed", pieces=[], processed=False)
 
     report = fill_existing.run(verify_only=False)
 
-    assert report["papers_written"] == 3
-    assert report["main_files_measured"] == 3
-    assert report["main_files_without_processed_json"] == 2
+    assert report["papers_written"] == 4
+    assert report["main_files_measured"] == 4
+    assert report["main_files_without_processed_json"] == 3
     assert fill_existing._verify_ok(report["verify"])
     ready_file, ready_next = _file(ready)
     assert (ready_file.chunk_index_start, ready_file.chunk_index_end, ready_file.chunk_count) == (0, 2, 3)
     assert ready_file.text_bytes == EXPECTED_TEXT_BYTES
     assert ready_next == 3
-    pending_file, pending_next = _file(pending_with_pieces)
+    pending_file, pending_next = _file(pending_with_job)
     assert (pending_file.chunk_index_start, pending_file.chunk_index_end) == (0, 1)
     assert pending_file.status == "failed" and pending_file.text_bytes is None
     assert pending_next == 2
+    orphan_file, orphan_next = _file(pending_orphan)
+    assert orphan_file.chunk_index_start is None and orphan_file.chunk_count == 0
+    assert orphan_next == 0
     failed_file, failed_next = _file(failed_without_pieces)
     assert failed_file.chunk_index_start is None and failed_file.chunk_count == 0
     assert failed_next == 0
 
     again = fill_existing.run(verify_only=False)
     assert again["papers_written"] == 0
-    assert again["papers_already_filled"] == 3
+    assert again["papers_already_filled"] == 4
     assert fill_existing._verify_ok(fill_existing.run(verify_only=True)["verify"])
+
+
+def test_unrepaired_legacy_pending_paper_with_pieces_stops_fill_step_before_any_write(
+    migrated_library, capsys,
+):
+    ready = migrated_library(status="completed", file_status="ready", pieces=[0, 1])
+    legacy_pending = migrated_library(status="pending", file_status="failed", pieces=[0, 1])
+
+    with pytest.raises(fill_existing.FillStepError) as raised:
+        fill_existing.run(verify_only=False)
+
+    assert raised.value.document_ids == [legacy_pending]
+    assert "1 unrepaired legacy pending paper with stored pieces remains" in raised.value.reason
+    assert "v0.11.13" in raised.value.reason
+    ready_file, ready_next = _file(ready)
+    assert ready_file.chunk_count is None and ready_next is None
+
+    assert fill_existing.main([]) == 1
+    raw_output = capsys.readouterr().out
+    assert "made-up-" not in raw_output
+    printed = json.loads(raw_output)
+    assert printed["document_ids"] == [legacy_pending]
+    assert "v0.11.13" in printed["error"]
 
 
 def test_a_gap_in_piece_numbers_stops_the_fill_step_before_any_write(migrated_library, capsys):

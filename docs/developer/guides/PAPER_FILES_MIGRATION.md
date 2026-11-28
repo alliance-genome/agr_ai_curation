@@ -237,6 +237,9 @@ and touches no evidence, session, flow result or piece.
 
 It stops, writing nothing (exit status 1, with the reason and internal ids), if:
 
+- any unrepaired legacy `pending` paper (no error message, no processing
+  timestamps, no `pdf_processing_jobs` row) still has stored pieces in the
+  search index — apply the `v0.11.13` hotfix repair before upgrading;
 - a paper's stored piece numbers are not exactly `0..count-1`, each once;
 - a `ready` file has no stored pieces or no processed JSON;
 - a processed JSON file cannot be read as a list of elements;
