@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import os
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 from src.lib.packages.tool_roles import (
     forbidden_tools_on_validator, validator_tool_message,
@@ -24,6 +25,99 @@ from src.models.sql.database import SessionLocal
 
 _startup_report: Optional[Dict[str, Any]] = None
 logger = logging.getLogger(__name__)
+
+ValidationSeverity = Literal["warning", "error"]
+_VALID_SEVERITIES = frozenset({"warning", "error"})
+_LOG_LINE_BREAK_TRANSLATION = str.maketrans(
+    {
+        "\\": "\\\\",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\x0b": "\\x0b",
+        "\x0c": "\\x0c",
+        "\x1c": "\\x1c",
+        "\x1d": "\\x1d",
+        "\x1e": "\\x1e",
+        "\x85": "\\x85",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AgentRuntimeValidationFinding:
+    """One structured agent runtime validation warning or error."""
+
+    code: str
+    severity: ValidationSeverity
+    message: str
+    agent_key: Optional[str] = None
+    visibility: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str):
+            raise TypeError(
+                f"Runtime validation finding code must be str, got {type(self.code).__name__}"
+            )
+        if not self.code.strip():
+            raise ValueError("Runtime validation finding code must be a non-empty string")
+        if not isinstance(self.severity, str):
+            raise TypeError(
+                f"Runtime validation finding severity must be str, got {type(self.severity).__name__}"
+            )
+        if self.severity not in _VALID_SEVERITIES:
+            raise ValueError(
+                f"Invalid runtime validation finding severity: {self.severity!r}"
+            )
+        if not isinstance(self.message, str):
+            raise TypeError(
+                f"Runtime validation finding message must be str, got {type(self.message).__name__}"
+            )
+        if not self.message.strip():
+            raise ValueError("Runtime validation finding message must be a non-empty string")
+        if self.agent_key is not None:
+            if not isinstance(self.agent_key, str):
+                raise TypeError(
+                    "Runtime validation finding agent_key must be str or None, "
+                    f"got {type(self.agent_key).__name__}"
+                )
+            if not self.agent_key.strip():
+                raise ValueError(
+                    "Runtime validation finding agent_key must be None or a non-empty string"
+                )
+        if self.visibility is not None:
+            if not isinstance(self.visibility, str):
+                raise TypeError(
+                    "Runtime validation finding visibility must be str or None, "
+                    f"got {type(self.visibility).__name__}"
+                )
+            if not self.visibility.strip():
+                raise ValueError(
+                    "Runtime validation finding visibility must be None or a non-empty string"
+                )
+
+
+def _escape_log_value(value: str) -> str:
+    """Escape ASCII and Unicode line breaks so each finding stays on one line."""
+    return value.translate(_LOG_LINE_BREAK_TRANSLATION)
+
+
+def _format_finding_scope(
+    finding: AgentRuntimeValidationFinding,
+) -> Tuple[str, str, str]:
+    agent_key = (
+        "<global>"
+        if finding.agent_key is None
+        else _escape_log_value(finding.agent_key)
+    )
+    code = _escape_log_value(finding.code)
+    visibility = (
+        "<none>"
+        if finding.visibility is None
+        else _escape_log_value(finding.visibility)
+    )
+    return agent_key, code, visibility
 
 
 def _now_iso() -> str:
@@ -221,11 +315,11 @@ def _should_warn_for_user_agent_contract_violation(
     return not strict and visibility in {"private", "project"}
 
 
-def build_agent_runtime_report(
+def build_agent_runtime_report_with_findings(
     *,
     strict_mode: Optional[bool] = None,
-) -> Dict[str, Any]:
-    """Build diagnostics report for runtime agent configuration safety."""
+) -> Tuple[Dict[str, Any], Tuple[AgentRuntimeValidationFinding, ...]]:
+    """Build runtime diagnostics report alongside typed structural findings."""
     strict = (
         get_agent_runtime_validation_strict_mode()
         if strict_mode is None
@@ -233,48 +327,78 @@ def build_agent_runtime_report(
     )
     errors: List[str] = []
     warnings: List[str] = []
+    findings: List[AgentRuntimeValidationFinding] = []
     agent_payload: List[Dict[str, Any]] = []
+
+    def _record_report_finding(
+        severity: ValidationSeverity,
+        code: str,
+        message: str,
+    ) -> None:
+        findings.append(
+            AgentRuntimeValidationFinding(
+                code=code,
+                severity=severity,
+                message=message,
+            )
+        )
+        if severity == "error":
+            errors.append(message)
+        else:
+            warnings.append(message)
 
     try:
         load_models()
         models_by_id = index_models(list_models())  # replaced ids resolve to their entry (ALL-1708)
     except Exception as exc:
-        return {
-            "status": "unhealthy",
-            "strict_mode": strict,
-            "validated_at": _now_iso(),
-            "errors": [f"Failed to load models.yaml: {exc}"],
-            "warnings": [],
-            "agents": [],
-            "summary": {
-                "agent_count": 0,
-                "unhealthy_agent_count": 0,
-                "degraded_agent_count": 0,
-                "missing_tool_backfill_candidates": 0,
-                "critical_missing_tool_backfill_candidates": 0,
-                "missing_system_agent_count": 0,
+        _record_report_finding("error", "models_load_failed", f"Failed to load models.yaml: {exc}")
+        return (
+            {
+                "status": "unhealthy",
+                "strict_mode": strict,
+                "validated_at": _now_iso(),
+                "errors": errors,
+                "warnings": warnings,
+                "agents": [],
+                "summary": {
+                    "agent_count": 0,
+                    "unhealthy_agent_count": 0,
+                    "degraded_agent_count": 0,
+                    "missing_tool_backfill_candidates": 0,
+                    "critical_missing_tool_backfill_candidates": 0,
+                    "missing_system_agent_count": 0,
+                },
             },
-        }
+            tuple(findings),
+        )
 
     try:
         policy = _load_runtime_policy()
     except Exception as exc:
-        return {
-            "status": "unhealthy",
-            "strict_mode": strict,
-            "validated_at": _now_iso(),
-            "errors": [f"Failed to load runtime tool policy: {exc}"],
-            "warnings": [],
-            "agents": [],
-            "summary": {
-                "agent_count": 0,
-                "unhealthy_agent_count": 0,
-                "degraded_agent_count": 0,
-                "missing_tool_backfill_candidates": 0,
-                "critical_missing_tool_backfill_candidates": 0,
-                "missing_system_agent_count": 0,
+        _record_report_finding(
+            "error",
+            "runtime_policy_load_failed",
+            f"Failed to load runtime tool policy: {exc}",
+        )
+        return (
+            {
+                "status": "unhealthy",
+                "strict_mode": strict,
+                "validated_at": _now_iso(),
+                "errors": errors,
+                "warnings": warnings,
+                "agents": [],
+                "summary": {
+                    "agent_count": 0,
+                    "unhealthy_agent_count": 0,
+                    "degraded_agent_count": 0,
+                    "missing_tool_backfill_candidates": 0,
+                    "critical_missing_tool_backfill_candidates": 0,
+                    "missing_system_agent_count": 0,
+                },
             },
-        }
+            tuple(findings),
+        )
 
     tool_bindings = dict(policy["tool_bindings"])
     canonicalize_tool_id = policy["canonicalize_tool_id"]
@@ -305,7 +429,11 @@ def build_agent_runtime_report(
     missing_system_agent_count = 0
     expected_system_agent_keys, expected_system_agent_error = _load_expected_system_agent_keys()
     if expected_system_agent_error:
-        warnings.append(expected_system_agent_error)
+        _record_report_finding(
+            "warning",
+            "expected_system_agents_load_failed",
+            expected_system_agent_error,
+        )
     else:
         actual_system_agent_keys = set(system_rows_by_key.keys())
         missing_system_agents = sorted(expected_system_agent_keys - actual_system_agent_keys)
@@ -315,15 +443,19 @@ def build_agent_runtime_report(
                 actual_system_agent_keys=actual_system_agent_keys,
                 agent_count=len(agents),
             ):
-                warnings.append(
+                _record_report_finding(
+                    "warning",
+                    "unseeded_system_agents_bootstrap",
                     "No active system agents are seeded yet; allowing package runtime "
                     "bootstrap with expected agent(s): "
-                    + ", ".join(missing_system_agents)
+                    + ", ".join(missing_system_agents),
                 )
             else:
-                errors.append(
+                _record_report_finding(
+                    "error",
+                    "missing_system_agents",
                     "Missing active system agents in unified agents table: "
-                    + ", ".join(missing_system_agents)
+                    + ", ".join(missing_system_agents),
                 )
 
     unhealthy_agent_count = 0
@@ -333,14 +465,38 @@ def build_agent_runtime_report(
     critical_missing_tool_candidates = 0
 
     for row in agents:
+        agent_key = str(getattr(row, "agent_key", "") or "")
+        visibility = str(getattr(row, "visibility", "") or "").strip()
         row_errors: List[str] = []
         row_warnings: List[str] = []
         disable_reason: Optional[str] = None
+
+        def _record_agent_finding(
+            severity: ValidationSeverity,
+            code: str,
+            detail: str,
+        ) -> None:
+            findings.append(
+                AgentRuntimeValidationFinding(
+                    code=code,
+                    severity=severity,
+                    message=detail,
+                    agent_key=agent_key,
+                    visibility=visibility or None,
+                )
+            )
+            if severity == "error":
+                row_errors.append(detail)
+                errors.append(f"{agent_key}: {detail}")
+            else:
+                row_warnings.append(detail)
+                warnings.append(f"{agent_key}: {detail}")
+
         raw_tool_ids, tool_shape_error = _normalize_tool_ids(getattr(row, "tool_ids", []))
         canonical_tool_ids: List[str] = []
 
         if tool_shape_error:
-            row_errors.append(tool_shape_error)
+            _record_agent_finding("error", "invalid_tool_ids_shape", tool_shape_error)
         else:
             unknown_tool_ids: List[str] = []
             for tool_id in raw_tool_ids:
@@ -350,15 +506,19 @@ def build_agent_runtime_report(
                 if canonical_id and canonical_id not in tool_bindings:
                     unknown_tool_ids.append(tool_id)
             if unknown_tool_ids:
-                row_warnings.append(
-                    "Unknown tool_ids: " + ", ".join(sorted(set(unknown_tool_ids)))
+                _record_agent_finding(
+                    "warning",
+                    "unknown_tool_ids",
+                    "Unknown tool_ids: " + ", ".join(sorted(set(unknown_tool_ids))),
                 )
                 disable_reason = (
                     "references tools from uninstalled package(s). Install the "
                     "required package and restart to enable."
                 )
-                row_warnings.append(
-                    "Disabled: " + disable_reason
+                _record_agent_finding(
+                    "warning",
+                    "agent_disabled_missing_tools",
+                    "Disabled: " + disable_reason,
                 )
 
         model_id = str(getattr(row, "model_id", "") or "").strip()
@@ -367,30 +527,39 @@ def build_agent_runtime_report(
             from src.lib.openai_agents.config import normalize_reasoning_effort
 
             if normalize_reasoning_effort(reasoning) is None:
-                row_warnings.append(f"Invalid model_reasoning '{reasoning}'")
+                _record_agent_finding(
+                    "warning",
+                    "invalid_model_reasoning",
+                    f"Invalid model_reasoning '{reasoning}'",
+                )
 
-        visibility = str(getattr(row, "visibility", "") or "").strip()
         user_id = getattr(row, "user_id", None)
         project_id = getattr(row, "project_id", None)
 
         output_schema_key = str(getattr(row, "output_schema_key", "") or "").strip()
-        row_errors.extend(agent_runtime_compatibility_errors(
-            model_id=model_id, model_reasoning=reasoning, output_schema_key=output_schema_key,
+        for compat_code, compat_detail in agent_runtime_compatibility_errors(
+            model_id=model_id,
+            model_reasoning=reasoning,
+            output_schema_key=output_schema_key,
             models_by_id=models_by_id,
-        ).values())
+        ).items():
+            _record_agent_finding("error", compat_code, compat_detail)
+
         for violation in validate_agent_finalize_tool_invariant(
-            agent_key=str(getattr(row, "agent_key", "") or ""),
+            agent_key=agent_key,
             category=str(getattr(row, "category", "") or ""),
             output_schema_key=output_schema_key,
             tool_ids=canonical_tool_ids,
         ):
-            if _should_warn_for_user_agent_contract_violation(
-                strict=strict,
-                visibility=visibility,
-            ):
-                row_warnings.append(violation.detail)
-            else:
-                row_errors.append(violation.detail)
+            finalize_severity: ValidationSeverity = (
+                "warning"
+                if _should_warn_for_user_agent_contract_violation(
+                    strict=strict,
+                    visibility=visibility,
+                )
+                else "error"
+            )
+            _record_agent_finding(finalize_severity, violation.reason, violation.detail)
         # Group-scoped tools count too: an extraction agent may not gain a lookup for any group.
         group_rule_tool_ids = [
             str(rule.get("tool_id") or "")
@@ -408,12 +577,21 @@ def build_agent_runtime_report(
         )
         if identity_lookups:
             detail = extraction_identity_lookup_message(
-                f"Agent '{getattr(row, 'agent_key', '')}'", identity_lookups
+                f"Agent '{agent_key}'", identity_lookups
             )
-            if _should_warn_for_user_agent_contract_violation(strict=strict, visibility=visibility):
-                row_warnings.append(detail)
-            else:
-                row_errors.append(detail)
+            lookup_severity: ValidationSeverity = (
+                "warning"
+                if _should_warn_for_user_agent_contract_violation(
+                    strict=strict,
+                    visibility=visibility,
+                )
+                else "error"
+            )
+            _record_agent_finding(
+                lookup_severity,
+                "extraction_identity_lookup_forbidden",
+                detail,
+            )
 
         validator_forbidden = forbidden_tools_on_validator(
             [*canonical_tool_ids, *group_rule_tool_ids],
@@ -421,19 +599,40 @@ def build_agent_runtime_report(
         )
         if validator_forbidden:
             detail = validator_tool_message(
-                f"Agent '{getattr(row, 'agent_key', '')}'", validator_forbidden,
+                f"Agent '{agent_key}'", validator_forbidden,
             )
-            if _should_warn_for_user_agent_contract_violation(strict=strict, visibility=visibility):
-                row_warnings.append(detail)
-            else:
-                row_errors.append(detail)
+            validator_severity: ValidationSeverity = (
+                "warning"
+                if _should_warn_for_user_agent_contract_violation(
+                    strict=strict,
+                    visibility=visibility,
+                )
+                else "error"
+            )
+            _record_agent_finding(
+                validator_severity,
+                "validator_forbidden_tool",
+                detail,
+            )
 
         if visibility == "project" and project_id is None:
-            row_errors.append("project visibility requires project_id")
+            _record_agent_finding(
+                "error",
+                "project_visibility_missing_project_id",
+                "project visibility requires project_id",
+            )
         if visibility in {"private", "project"} and user_id is None:
-            row_errors.append(f"{visibility} visibility requires user_id")
+            _record_agent_finding(
+                "error",
+                "user_visibility_missing_user_id",
+                f"{visibility} visibility requires user_id",
+            )
         if visibility == "system" and user_id is not None:
-            row_warnings.append("system visibility should typically have null user_id")
+            _record_agent_finding(
+                "warning",
+                "system_visibility_unexpected_user_id",
+                "system visibility should typically have null user_id",
+            )
 
         template_source = str(getattr(row, "template_source", "") or "").strip()
         missing_tool_candidate = False
@@ -443,8 +642,10 @@ def build_agent_runtime_report(
         if template_source and visibility in {"private", "project"}:
             parent_profile = system_rows_by_key.get(template_source)
             if parent_profile is None:
-                row_warnings.append(
-                    f"template_source '{template_source}' does not match an active system template"
+                _record_agent_finding(
+                    "warning",
+                    "missing_template_source",
+                    f"template_source '{template_source}' does not match an active system template",
                 )
             else:
                 parent_tool_ids = list(parent_profile.get("tool_ids", []))
@@ -460,14 +661,17 @@ def build_agent_runtime_report(
                             f"Likely missing critical tools from template '{template_source}'. "
                             f"Suggested restore: {', '.join(parent_tool_ids)}"
                         )
-                        if strict:
-                            row_errors.append(message)
-                        else:
-                            row_warnings.append(message)
+                        _record_agent_finding(
+                            "error" if strict else "warning",
+                            "missing_critical_template_tools",
+                            message,
+                        )
                     else:
-                        row_warnings.append(
+                        _record_agent_finding(
+                            "warning",
+                            "missing_template_tools",
                             f"Likely missing tools from template '{template_source}'. "
-                            f"Suggested restore: {', '.join(parent_tool_ids)}"
+                            f"Suggested restore: {', '.join(parent_tool_ids)}",
                         )
 
         if row_errors:
@@ -477,14 +681,9 @@ def build_agent_runtime_report(
         if disable_reason:
             disabled_agent_count += 1
 
-        for msg in row_errors:
-            errors.append(f"{row.agent_key}: {msg}")
-        for msg in row_warnings:
-            warnings.append(f"{row.agent_key}: {msg}")
-
         agent_payload.append(
             {
-                "agent_key": str(row.agent_key),
+                "agent_key": agent_key,
                 "name": str(getattr(row, "name", "") or ""),
                 "visibility": visibility,
                 "template_source": template_source or None,
@@ -506,45 +705,122 @@ def build_agent_runtime_report(
     elif warnings:
         status = "degraded"
 
-    return {
-        "status": status,
-        "strict_mode": strict,
-        "validated_at": _now_iso(),
-        "errors": errors,
-        "warnings": warnings,
-        "agents": agent_payload,
-        "summary": {
-            "agent_count": len(agent_payload),
-            "unhealthy_agent_count": unhealthy_agent_count,
-            "degraded_agent_count": degraded_agent_count,
-            "disabled_agent_count": disabled_agent_count,
-            "missing_tool_backfill_candidates": missing_tool_candidates,
-            "critical_missing_tool_backfill_candidates": critical_missing_tool_candidates,
-            "missing_system_agent_count": missing_system_agent_count,
+    return (
+        {
+            "status": status,
+            "strict_mode": strict,
+            "validated_at": _now_iso(),
+            "errors": errors,
+            "warnings": warnings,
+            "agents": agent_payload,
+            "summary": {
+                "agent_count": len(agent_payload),
+                "unhealthy_agent_count": unhealthy_agent_count,
+                "degraded_agent_count": degraded_agent_count,
+                "disabled_agent_count": disabled_agent_count,
+                "missing_tool_backfill_candidates": missing_tool_candidates,
+                "critical_missing_tool_backfill_candidates": critical_missing_tool_candidates,
+                "missing_system_agent_count": missing_system_agent_count,
+            },
         },
-    }
+        tuple(findings),
+    )
 
 
-def validate_agent_runtime_contracts(
+def build_agent_runtime_report(
     *,
     strict_mode: Optional[bool] = None,
-) -> Tuple[bool, Dict[str, Any]]:
-    """Validate runtime agent contracts and return `(is_valid, report)`."""
-    report = build_agent_runtime_report(strict_mode=strict_mode)
-    return (len(report.get("errors", [])) == 0, report)
+) -> Dict[str, Any]:
+    """Build diagnostics report for runtime agent configuration safety."""
+    report, _ = build_agent_runtime_report_with_findings(strict_mode=strict_mode)
+    return report
+
+
+def log_agent_runtime_validation_findings(
+    findings: Sequence[AgentRuntimeValidationFinding],
+    *,
+    target_logger: Optional[logging.Logger] = None,
+) -> int:
+    """Log each typed runtime validation warning and error on its own WARNING line.
+
+    Logs only structural metadata (severity, agent_key, class, visibility) and
+    never prompt text, curator names, agent display names, or environment values.
+    """
+    log = target_logger or logger
+    logged = 0
+    for finding in findings:
+        if not isinstance(finding, AgentRuntimeValidationFinding):
+            raise TypeError(
+                "Expected AgentRuntimeValidationFinding, "
+                f"got {type(finding).__name__}"
+            )
+        agent_key, code, visibility = _format_finding_scope(finding)
+        log.warning(
+            "Agent runtime validation %s (agent_key=%s class=%s visibility=%s)",
+            finding.severity,
+            agent_key,
+            code,
+            visibility,
+            extra={
+                "agent_key": agent_key,
+                "validation_severity": finding.severity,
+                "warning_class": code,
+                "visibility": visibility,
+            },
+        )
+        logged += 1
+    return logged
+
+
+def _format_sanitized_failure_message(
+    findings: Sequence[AgentRuntimeValidationFinding],
+) -> str:
+    """Build a startup failure message containing only structural finding metadata."""
+    error_summaries: List[str] = []
+    for finding in findings:
+        if finding.severity != "error":
+            continue
+        agent_key, code, visibility = _format_finding_scope(finding)
+        error_summaries.append(
+            f"agent_key={agent_key} class={code} visibility={visibility}"
+        )
+    if not error_summaries:
+        raise ValueError("Cannot format runtime validation failure without error findings")
+    return "Agent runtime validation failed: " + "; ".join(error_summaries)
 
 
 def validate_and_cache_agent_runtime_contracts(
     *,
     strict_mode: Optional[bool] = None,
+    log: Optional[logging.Logger] = None,
+    sanitize_error_message: bool = False,
 ) -> Dict[str, Any]:
-    """Validate agent runtime contracts and cache startup report."""
+    """Validate agent runtime contracts, log findings, and cache startup report."""
     global _startup_report
 
-    is_valid, report = validate_agent_runtime_contracts(strict_mode=strict_mode)
+    try:
+        report, findings = build_agent_runtime_report_with_findings(
+            strict_mode=strict_mode,
+        )
+    except Exception as exc:
+        if sanitize_error_message:
+            finding = AgentRuntimeValidationFinding(
+                code="runtime_validation_failed",
+                severity="error",
+                message=f"Agent runtime validation raised {type(exc).__name__}",
+            )
+            log_agent_runtime_validation_findings((finding,), target_logger=log)
+            raise RuntimeError(
+                _format_sanitized_failure_message((finding,))
+            ) from None
+        raise
+    is_valid = len(report.get("errors", [])) == 0
     _disable_agents_with_missing_tools(report)
     _startup_report = deepcopy(report)
+    log_agent_runtime_validation_findings(findings, target_logger=log)
     if not is_valid:
+        if sanitize_error_message:
+            raise RuntimeError(_format_sanitized_failure_message(findings))
         joined = "; ".join(report.get("errors", []))
         raise RuntimeError(f"Agent runtime validation failed: {joined}")
     return report

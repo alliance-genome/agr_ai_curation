@@ -422,6 +422,8 @@ async def lifespan(app: FastAPI):
             agent_strict_mode = get_agent_runtime_validation_strict_mode()
             agent_report = validate_and_cache_agent_runtime_contracts(
                 strict_mode=agent_strict_mode,
+                log=logger,
+                sanitize_error_message=True,
             )
             logger.info(
                 "Agent runtime validation passed (status=%s strict_mode=%s agents=%s errors=%s warnings=%s)",
