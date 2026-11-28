@@ -59,6 +59,7 @@ write_test_env() {
       'PDF_JOB_RECOVERY_BATCH_SIZE=25' \
       'PDF_JOB_RECOVERY_TIMEOUT_SECONDS=15' \
       'WEAVIATE_CHUNK_FETCH_PAGE_SIZE=40' \
+      'DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=750000' \
       'DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=250000' \
       'DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=7' \
       'DOCUMENT_FILE_LISTING_CHECK_LIMIT=9' \
@@ -146,7 +147,7 @@ assert_rejected_with() {
 }
 
 write_test_env
-unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS
+unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES
 # The defaults render must omit these settings from both interpolation sources.
 operational_settings='^(AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE)='
 host_overrides=(
@@ -156,7 +157,7 @@ host_overrides=(
   WEAVIATE_CHUNK_FETCH_PAGE_SIZE=60
 )
 unset "${host_overrides[@]%%=*}"
-grep -Ev -e "${operational_settings}" -e '^(ADMIN_EMAILS=|AGR_PREBUILT_PACKAGE_ENVS_DIR=|MAX_PARALLEL_VALIDATORS=|OPENAI_RESPONSES_INPUT_ITEM_ID_RETRIES=|WORKSPACE_REVIEW_CONCURRENCY=|VALIDATION_REVIEW_|EXTRACTION_FANOUT_|VALIDATION_HISTORY_PAGE_SIZE=|VITE_(CHAT_STREAM_RECOVERY_|PDF_PROGRESS_|BENCHMARK_PORTAL_URL=)|BATCH_STREAM_POLL_INTERVAL_SECONDS=|PDF_JOB_RECOVERY_|PDF_EXTRACTION_QUEUE_TIMEOUT_SECONDS=|PDF_EXTRACTION_STATUS_REQUEST_TIMEOUT_SECONDS=|DOCUMENT_TABLE_HEADER_|DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_MAX_PDF_BYTES=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=|DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS=|DOCUMENT_SOURCE_DEAD_WAIT_POLLS=|DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS=|DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS=|DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS=|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT=|DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS=|DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS=)' "${env_file}" >"${default_env_file}"
+grep -Ev -e "${operational_settings}" -e '^(ADMIN_EMAILS=|AGR_PREBUILT_PACKAGE_ENVS_DIR=|MAX_PARALLEL_VALIDATORS=|OPENAI_RESPONSES_INPUT_ITEM_ID_RETRIES=|WORKSPACE_REVIEW_CONCURRENCY=|VALIDATION_REVIEW_|EXTRACTION_FANOUT_|VALIDATION_HISTORY_PAGE_SIZE=|VITE_(CHAT_STREAM_RECOVERY_|PDF_PROGRESS_|BENCHMARK_PORTAL_URL=)|BATCH_STREAM_POLL_INTERVAL_SECONDS=|PDF_JOB_RECOVERY_|PDF_EXTRACTION_QUEUE_TIMEOUT_SECONDS=|PDF_EXTRACTION_STATUS_REQUEST_TIMEOUT_SECONDS=|DOCUMENT_TABLE_HEADER_|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_MAX_PDF_BYTES=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=|DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS=|DOCUMENT_SOURCE_DEAD_WAIT_POLLS=|DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS=|DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS=|DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS=|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT=|DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS=|DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS=)' "${env_file}" >"${default_env_file}"
 printf '%s\n' '{"schema_version":1,"vite_dev_mode":false,"git_sha":"abcdef1"}' \
   >"${frontend_build_metadata_file}"
 printf '%s\n' '{"schema_version":1,"vite_dev_mode":true,"git_sha":"abcdef1"}' \
@@ -184,6 +185,7 @@ config = json.load(open(sys.argv[1], encoding="utf-8"))
 # The abstract lookup was removed; no service may still receive its settings.
 for service_name, service in config["services"].items():
     assert not [key for key in (service.get("environment") or {}) if key.startswith("ABSTRACT_EXTRACTION_")], service_name
+assert str(config["services"]["backend"]["environment"]["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_DOWNLOAD_CONCURRENCY"]) == "4"
@@ -241,7 +243,7 @@ PY
 # Exercise the environment created by a fresh `make setup` and the effective
 # development Compose interpolation, without starting containers.
 # Omit these settings so this render exercises their Compose defaults.
-grep -Ev -e "${operational_settings}" -e '^(EXTRACTION_FANOUT_|MAX_PARALLEL_VALIDATORS=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=)' "${repo_root}/.env.example" >"${development_env_file}"
+grep -Ev -e "${operational_settings}" -e '^(EXTRACTION_FANOUT_|MAX_PARALLEL_VALIDATORS=|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=)' "${repo_root}/.env.example" >"${development_env_file}"
 cat >>"${development_env_file}" <<'ENV'
 SENTRY_DEV_DSN=http://dev-public-key@dev-ingest.example.internal/3
 SENTRY_ENVIRONMENT=dev
@@ -307,6 +309,7 @@ for service in ("backend", "benchmark_worker"):
     assert str(services[service]["environment"]["AGR_PREBUILT_PACKAGE_ENVS_DIR"]) == "/opt/package-envs"
     assert str(override_services[service]["environment"]["AGR_PACKAGE_ENV_BOOTSTRAP_MODE"]) == "prebuilt"
     assert str(override_services[service]["environment"]["AGR_PREBUILT_PACKAGE_ENVS_DIR"]) == "/srv/custom-package-envs"
+assert str(backend_env["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(backend_env["DOCUMENT_FILE_LISTING_CHECK_LIMIT"]) == "20"
 assert str(backend_env["DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES"]) == "512"
 assert str(backend_env["DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS"]) == "10"
@@ -320,6 +323,7 @@ assert str(backend_env["DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"]) == "400"
 assert str(backend_env["DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS"]) == "900"
 assert str(backend_env["DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS"]) == "10"
 override_backend_env = override_services["backend"]["environment"]
+assert str(override_backend_env["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"]) == "750000"
 assert str(override_backend_env["DOCUMENT_FILE_LISTING_CHECK_LIMIT"]) == "9"
 assert str(override_backend_env["DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES"]) == "64"
 assert str(override_backend_env["DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS"]) == "25"
@@ -379,7 +383,7 @@ PY
 empty_limits_env="${temp_dir}/empty-limits.env"
 empty_limits_prod="${temp_dir}/empty-limits-prod.json"
 empty_limits_dev="${temp_dir}/empty-limits-dev.json"
-sed -E 's/^(DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+)=[0-9]+$/\1=/' \
+sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+)=[0-9]+$/\1=/' \
   "${env_file}" >"${empty_limits_env}"
 docker compose --env-file "${empty_limits_env}" -f "${compose_file}" config --format json >"${empty_limits_prod}"
 AGR_DEV_ENV_FILE="${empty_limits_env}" docker compose --env-file "${empty_limits_env}" \
@@ -393,6 +397,7 @@ settings = [line.split("|") for line in Path(sys.argv[1]).read_text().splitlines
             if line and not line.startswith("#")]
 for path in sys.argv[2:]:
     services = json.loads(Path(path).read_text())["services"]
+    assert services["backend"]["environment"]["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"] == "", path
     assert services["backend"]["environment"]["DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"] == "", path
     for key, default, _ in settings:
         if default.isdigit():
@@ -429,6 +434,7 @@ for service in ("backend", "benchmark_worker"):
     assert str(config["services"][service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "3"
     assert str(config["services"][service]["environment"]["AGR_PACKAGE_ENV_BOOTSTRAP_MODE"]) == "prebuilt"
     assert str(config["services"][service]["environment"]["AGR_PREBUILT_PACKAGE_ENVS_DIR"]) == "/srv/custom-package-envs"
+assert str(backend_env["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"]) == "750000"
 assert str(backend_env["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "250000"
 assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "250000"
 assert str(backend_env["DOCUMENT_FILE_DOWNLOAD_CONCURRENCY"]) == "7"

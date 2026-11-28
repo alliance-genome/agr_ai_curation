@@ -2608,6 +2608,31 @@ def validate_document_source_wait_settings() -> None:
     )
 
 
+def get_document_main_max_converted_text_bytes() -> int:
+    """Largest converted text, in downloaded bytes, read for a provider main paper.
+
+    The download stops mid-stream as soon as it passes this size, before the
+    file is parsed or held in memory beyond it. Must be a positive integer no
+    larger than ``DOCUMENT_PAPER_MAX_TEXT_BYTES``.
+    """
+    name = "DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"
+    value = _get_positive_env_int(name, 1_000_000)
+    paper_limit = get_document_paper_max_text_bytes()
+    if value > paper_limit:
+        raise ValueError(
+            f"{name} ({value}) must not exceed DOCUMENT_PAPER_MAX_TEXT_BYTES ({paper_limit})"
+        )
+    return value
+
+
+def validate_document_main_converted_text_limit() -> None:
+    """Startup check: an invalid main-paper converted text limit fails the deploy."""
+    try:
+        get_document_main_max_converted_text_bytes()
+    except ValueError as error:
+        raise RuntimeError(f"Invalid main-paper converted text limit: {error}") from error
+
+
 def get_document_file_max_converted_text_bytes() -> int:
     """Largest converted text, in downloaded bytes, read for one provider file.
 

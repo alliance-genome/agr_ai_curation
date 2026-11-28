@@ -207,10 +207,12 @@ stored file with an unhandled 500, which stays the generic failure.
 `download_artifact(..., max_bytes=N)` streams the raw (identity-encoded) body and
 stops once more than `N` bytes have arrived, so an oversized file is never held
 in memory. ABC's `download_file` gunzips the stored object before serving it,
-so the count is the converted text's own size. The per-file limit for converted
-text is `DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES` (default 1,000,000). Today's
-main-paper imports do not pass a limit; file listing and supplement import
-(KANBAN-1976) apply it.
+so the count is the converted text's own size. Main-paper imports enforce
+`DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES` (default 1,000,000, startup-validated
+`<= DOCUMENT_PAPER_MAX_TEXT_BYTES`; KANBAN-2187 / ALL-1721) and refuse oversized
+papers with `"This paper's converted text is larger than the {limit} limit, so it
+could not be imported."` File listing and supplement import (KANBAN-1976) enforce
+`DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES` (default 1,000,000).
 
 ## Timeouts, Polling, Retry, And Staleness
 
@@ -271,6 +273,9 @@ Configured knobs:
 - `DOCUMENT_SOURCE_DEAD_WAIT_POLLS`: missed polls after which a cancel
   finalizes a provider wait that no task is polling (default 3, minimum 2,
   checked at start-up; see Cancellation).
+- `DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES`: largest converted text, in
+  downloaded bytes, read for one main paper imported from a provider (default
+  1,000,000; startup-validated positive integer `<= DOCUMENT_PAPER_MAX_TEXT_BYTES`).
 - `DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES`: largest converted text, in
   downloaded bytes, read for one provider file (default 1,000,000).
 - `PDF_JOB_STALE_TIMEOUT_SECONDS`: stale durable-job reconciliation timeout
