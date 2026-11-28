@@ -87,6 +87,22 @@ _FLOW_TEMPLATE_DEFAULT_ITEMS = get_agent_studio_flow_template_default_items()
 _FLOW_TEMPLATE_MAX_ITEMS = get_agent_studio_flow_template_max_items()
 
 
+def build_flow_agent_page_limit_schema() -> Dict[str, Any]:
+    """Return the live environment-backed limit schema for flow agent catalog tools."""
+    page_max = get_tool_page_max_limit()
+    page_default = min(get_tool_page_default_limit(), page_max)
+    return {
+        "type": "integer",
+        "description": (
+            "How many agents to return in this page "
+            f"(default: {page_default}, max: {page_max})."
+        ),
+        "minimum": 1,
+        "maximum": page_max,
+        "default": page_default,
+    }
+
+
 def _flow_catalog_json(value: Any) -> str:
     """Return stable UTF-8 canonical JSON used for exact record reconstruction."""
     return json.dumps(
@@ -2158,7 +2174,13 @@ def _get_flow_templates_handler():
 
         normalized_query = str(query or "").strip() or None
         normalized_template_query = str(template_query or "").strip() or None
-        bounded_limit = normalize_page_limit(limit)
+        page_maximum = get_tool_page_max_limit()
+        page_default = min(get_tool_page_default_limit(), page_maximum)
+        bounded_limit = normalize_page_limit(
+            limit,
+            default=page_default,
+            maximum=page_maximum,
+        )
         bounded_template_limit = normalize_page_limit(
             template_limit,
             default=_FLOW_TEMPLATE_DEFAULT_ITEMS,
@@ -3727,6 +3749,7 @@ and node/edge identity. Errors block apply/save; warnings and info do not.""",
     # -------------------------------------------------------------------------
     # get_flow_templates - Return common flow patterns
     # -------------------------------------------------------------------------
+    agent_page_limit_schema = build_flow_agent_page_limit_schema()
     registry.register(
         name="get_flow_templates",
         description="""Get list of common flow patterns and examples.
@@ -3755,12 +3778,7 @@ Use this as a starting point when helping users design flows.""",
                     "type": "string",
                     "description": "Optional exact category to keep, such as Extraction, Validation, or Output.",
                 },
-                "limit": {
-                    "type": "integer",
-                    "description": "How many agents to return in this page (default: 20, max: 50).",
-                    "minimum": 1,
-                    "maximum": 50,
-                },
+                "limit": dict(agent_page_limit_schema),
                 "cursor": {
                     "type": "string",
                     "description": "Page marker returned as next_cursor by a previous call. Omit to start from the first page.",
@@ -3986,10 +4004,6 @@ Do not infer omitted details; use the returned bounded detail calls.""",
     # -------------------------------------------------------------------------
     # get_available_agents - Return agent metadata for verification
     # -------------------------------------------------------------------------
-    available_agent_page_max = get_tool_page_max_limit()
-    available_agent_page_default = min(
-        get_tool_page_default_limit(), available_agent_page_max
-    )
     registry.register(
         name="get_available_agents",
         description="""Get available agents organized by category with descriptions.
@@ -4022,17 +4036,7 @@ Output catalog without treating attachment branches as terminal control nodes.""
                     "type": "string",
                     "description": "Optional exact category to keep, such as Extraction, Validation, or Output.",
                 },
-                "limit": {
-                    "type": "integer",
-                    "description": (
-                        "How many agents to return in this page "
-                        f"(default: {available_agent_page_default}, "
-                        f"max: {available_agent_page_max})."
-                    ),
-                    "minimum": 1,
-                    "maximum": available_agent_page_max,
-                    "default": available_agent_page_default,
-                },
+                "limit": dict(agent_page_limit_schema),
                 "cursor": {
                     "type": "string",
                     "description": "Page marker returned as next_cursor by a previous call. Omit to start from the first page.",
@@ -4065,6 +4069,7 @@ Output catalog without treating attachment branches as terminal control nodes.""
 
 # Export public API
 __all__ = [
+    "build_flow_agent_page_limit_schema",
     "register_flow_tools",
     "set_workflow_user_context",
     "clear_workflow_user_context",

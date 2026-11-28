@@ -15,7 +15,10 @@ from .logs import (
 from src.lib.agent_studio import ChatContext, SUBMIT_SUGGESTION_TOOL
 from src.lib.agent_studio.capability_catalog import CAPABILITY_KINDS
 from src.lib.agent_studio.diagnostic_tools import get_diagnostic_tools_registry
-from src.lib.agent_studio.flow_tools import register_flow_tools
+from src.lib.agent_studio.flow_tools import (
+    build_flow_agent_page_limit_schema,
+    register_flow_tools,
+)
 from src.lib.agent_studio.workshop_authoring import WorkshopOperation
 from src.lib.agent_studio.saved_resource_inspection import SavedResourceInspection
 from src.lib.agent_studio.studio_guide import READ_STUDIO_GUIDE_TOOL_NAME
@@ -38,6 +41,8 @@ from src.lib.openai_agents.config import (
     get_agent_studio_trace_search_default_limit,
     get_agent_studio_trace_search_filter_max_chars,
     get_agent_studio_trace_search_max_limit,
+    get_domain_envelope_default_limit,
+    get_domain_envelope_max_limit,
     get_domain_pack_validation_plan_default_limit,
     get_domain_pack_validation_plan_max_limit,
     get_domain_runtime_inspection_default_limit,
@@ -1026,47 +1031,56 @@ GET_SERVICE_LOGS_TOOL = {
     },
 }
 
-LIST_DOMAIN_ENVELOPES_TOOL = {
-    "name": "list_domain_envelopes",
-    "description": (
-        "List visible persisted domain envelopes for a session, document, flow run, "
-        "or domain pack. Use this before discussing live envelope state when the "
-        "curator has not already supplied an envelope_id."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "session_id": {
-                "type": "string",
-                "description": "Optional curation review session UUID.",
+def _build_list_domain_envelopes_tool() -> Dict[str, Any]:
+    max_limit = get_domain_envelope_max_limit()
+    default_limit = min(get_domain_envelope_default_limit(), max_limit)
+    return {
+        "name": "list_domain_envelopes",
+        "description": (
+            "List visible persisted domain envelopes for a session, document, flow run, "
+            "or domain pack. Use this before discussing live envelope state when the "
+            "curator has not already supplied an envelope_id."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional curation review session UUID.",
+                },
+                "document_id": {
+                    "type": "string",
+                    "description": "Optional document UUID.",
+                },
+                "flow_run_id": {
+                    "type": "string",
+                    "description": "Optional flow run identifier.",
+                },
+                "domain_pack_id": {
+                    "type": "string",
+                    "description": "Optional domain pack ID to filter results.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        "Maximum envelopes to return "
+                        f"(default: {default_limit}, max: {max_limit})."
+                    ),
+                    "default": default_limit,
+                    "minimum": 1,
+                    "maximum": max_limit,
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "Deterministic decimal offset from next_request.",
+                },
             },
-            "document_id": {
-                "type": "string",
-                "description": "Optional document UUID.",
-            },
-            "flow_run_id": {
-                "type": "string",
-                "description": "Optional flow run identifier.",
-            },
-            "domain_pack_id": {
-                "type": "string",
-                "description": "Optional domain pack ID to filter results.",
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Maximum envelopes to return (default: 10, max: 50).",
-                "default": 10,
-                "minimum": 1,
-                "maximum": 50,
-            },
-            "cursor": {
-                "type": "string",
-                "description": "Deterministic decimal offset from next_request.",
-            },
+            "required": [],
         },
-        "required": [],
-    },
-}
+    }
+
+
+LIST_DOMAIN_ENVELOPES_TOOL = _build_list_domain_envelopes_tool()
 
 GET_DOMAIN_ENVELOPE_STATE_TOOL = {
     "name": "get_domain_envelope_state",
@@ -1586,11 +1600,15 @@ def get_all_opus_tools(
     Combines the suggestion tool, workflow analysis tools, and diagnostic tools.
     """
 
-    tools = [
-        tool
-        for tool in _BUILTIN_OPUS_TOOLS
-        if is_allowed(str(tool.get("name", "")), context)
-    ]
+    tools = []
+    for tool in _BUILTIN_OPUS_TOOLS:
+        tool_name = str(tool.get("name", ""))
+        if not is_allowed(tool_name, context):
+            continue
+        if tool_name == "list_domain_envelopes":
+            tools.append(_build_list_domain_envelopes_tool())
+        else:
+            tools.append(tool)
 
     registry = diagnostic_registry_factory()
     ensure_registered(registry)
@@ -1610,6 +1628,10 @@ def get_all_opus_tools(
             description, input_schema = _get_prompt_diagnostic_contract(
                 active_group_ids=active_group_ids
             )
+        elif tool.name in {"get_flow_templates", "get_available_agents"}:
+            properties = dict((input_schema or {}).get("properties") or {})
+            properties["limit"] = build_flow_agent_page_limit_schema()
+            input_schema = {**(input_schema or {}), "properties": properties}
         diagnostic_tools.append(
             {
                 "name": tool.name,

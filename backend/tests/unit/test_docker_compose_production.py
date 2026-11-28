@@ -20,6 +20,8 @@ from src.lib.openai_agents.config import (
     get_max_parallel_validators,
     get_pdf_max_file_size_bytes,
     get_pdf_upload_max_page_count,
+    get_tool_page_default_limit,
+    get_tool_page_max_limit,
     get_weaviate_chunk_fetch_page_size,
 )
 
@@ -90,6 +92,8 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
          get_weaviate_chunk_fetch_page_size, ("backend", "benchmark_worker")),
         ("CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS", 45, 8.5,
          get_connections_health_snapshot_ttl_seconds, ("backend",)),
+        ("TOOL_PAGE_DEFAULT_LIMIT", 20, 7, get_tool_page_default_limit, ("backend",)),
+        ("TOOL_PAGE_MAX_LIMIT", 50, 25, get_tool_page_max_limit, ("backend",)),
     ],
 )
 def test_compose_forwards_operational_settings_to_consumers(

@@ -258,3 +258,80 @@ def test_review_guidance_explains_refused_retires_restores_and_the_system_error_
         "does not offer Continue existing round for it",
     ):
         assert phrase in guide
+
+
+def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
+    core_template = (ROOT / "packages/core/config/agent_studio_system_prompt.md").read_text()
+    _core_always_sent, core_topics = prepare_studio_prompt_template(core_template)
+    assert "paper_files_and_supplements" not in {topic.topic_id for topic in core_topics}
+    assert all("ABC Literature" not in topic.content for topic in core_topics)
+    assert all("AGRKB" not in topic.content for topic in core_topics)
+
+    template = (ROOT / "packages/alliance/config/agent_studio_system_prompt.md").read_text()
+    always_sent, topics = prepare_studio_prompt_template(template)
+    assert "paper_files_and_supplements" in {topic.topic_id for topic in topics}
+    result = read_studio_guide(
+        template=template,
+        render_diagnostic_tools=str,
+        topic="paper_files_and_supplements",
+    )
+    assert result["success"] and result["complete"]
+    assert result["content"] not in always_sent
+    assert "paper_files_and_supplements" in {
+        item["topic"]
+        for item in read_studio_guide(
+            template=template,
+            render_diagnostic_tools=str,
+            query="files_read",
+        )["topics"]
+    }
+    for phrase in (
+        "Choose supplements",
+        "main-paper conversion wait lasts up to 1 hour (polling every 30 s)",
+        "supplement conversion wait lasts up to 3 hours (polling every 60 s after the main paper becomes ready)",
+        "DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT",
+        "View Details -> Files",
+        '"Delete this paper?"',
+        "batch runs read the main file only",
+        "benchmark snapshots refuse supplement evidence",
+        "500 rows at a time",
+        "p.Tyr318*",
+        "w_1118",
+        "<UAS:GFP>",
+        "hides its false page 1",
+        "determined it by bookkeeping",
+        "DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES",
+        "when literature importing is enabled, unmatched uploaded papers show Not linked to ABC Literature",
+        "Unlink appears only after a curator-created link exists.",
+        "get_trace_summary lists files_read",
+        "extraction.files_read events",
+        "evidence.unrecorded_records_dropped",
+    ):
+        assert phrase in result["content"]
+
+
+def test_v0120_studio_readiness_updates_cover_writers_stopped_review_and_document_rules():
+    fanout = _alliance_guide("extraction_fanout")
+    assert "extraction_fanout.writers_stopped records" in fanout
+    assert "stop_ms" in fanout
+    assert 'that writer\'s "Done" reply is not the run\'s result.' in fanout
+
+    review = _alliance_guide("review_history")
+    assert "(section, page where the file has page numbers, file name, figure or table" in review
+    assert "Each validator check receives only quotes tagged to its own claimed fields" in review
+    assert 'stops with configured_extractor_changed ("re-check did not run")' in review
+    assert "match_parts" not in review
+
+    validator_inputs = _alliance_guide("validator_inputs")
+    assert "selected_inputs.evidence_quotes does not carry file_name" in validator_inputs
+    assert "page (when the file has real page numbers), file_name (when present)" in validator_inputs
+
+    domain_envelopes = _alliance_guide("domain_envelopes")
+    assert "In a table, each row is one numbered line shown under the table's column names." in domain_envelopes
+    assert "invalid_result_cursor" in domain_envelopes
+    assert "All selections in one `record_evidence` call must come from one file" in domain_envelopes
+    assert "omit page when the file has no real page numbers" in domain_envelopes
+
+    trace_guide = _alliance_guide("trace_investigation")
+    assert "`files_read`" in trace_guide
+    assert "read studio guide topic `paper_files_and_supplements`" in trace_guide

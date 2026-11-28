@@ -438,6 +438,78 @@ def _unique_tools_projection(values: Any, *, trace_id: str) -> Dict[str, Any]:
     }
 
 
+def _files_read_projection(values: Any, *, trace_id: str) -> Optional[Dict[str, Any]]:
+    """Return a bounded summary of files whose text a model was shown in the trace."""
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        return {
+            "status": "error",
+            "error": (
+                "Malformed files_read metadata: expected a list of "
+                "{file_id, file_name} entries."
+            ),
+            "complete": False,
+            "next_call": None,
+        }
+    validated: List[Dict[str, str]] = []
+    for index, item in enumerate(values):
+        if not isinstance(item, Mapping):
+            return {
+                "status": "error",
+                "error": (
+                    f"Malformed files_read entry at index {index}: "
+                    "expected an object with non-empty file_id and file_name strings."
+                ),
+                "complete": False,
+                "next_call": None,
+            }
+        raw_id = item.get("file_id")
+        raw_name = item.get("file_name")
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id.strip()
+            or not isinstance(raw_name, str)
+            or not raw_name.strip()
+        ):
+            return {
+                "status": "error",
+                "error": (
+                    f"Malformed files_read entry at index {index}: "
+                    "file_id and file_name must be non-empty strings."
+                ),
+                "complete": False,
+                "next_call": None,
+            }
+        validated.append({"file_id": raw_id, "file_name": raw_name})
+
+    preview: List[Dict[str, str]] = []
+    truncated_item = False
+    for entry in validated[:TRACE_REVIEW_AGGREGATE_PAGE_SIZE]:
+        bounded_id = _bounded_summary(entry["file_id"])
+        bounded_name = _bounded_summary(entry["file_name"])
+        if bounded_id != entry["file_id"] or bounded_name != entry["file_name"]:
+            truncated_item = True
+        preview.append({"file_id": bounded_id, "file_name": bounded_name})
+    complete = len(validated) <= TRACE_REVIEW_AGGREGATE_PAGE_SIZE and not truncated_item
+    return {
+        "total_items": len(validated),
+        "items": preview,
+        "complete": complete,
+        "next_call": (
+            None
+            if complete
+            else {
+                "trace_id": trace_id,
+                "view_name": "trace_summary",
+                "section": "files_read",
+                "offset": 0 if truncated_item else TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+                "limit": TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+            }
+        ),
+    }
+
+
 def _tool_call_metadata_projection(
     tool_call: Mapping[str, Any],
     *,
@@ -1761,7 +1833,7 @@ async def get_langfuse_duplicates(
     analyzing a trace. Token cost: ~500 tokens.
 
     Includes: trace name, duration, cost, token counts, tool call count,
-    error status, context overflow detection.
+    error status, context overflow detection, files_read.
     """
 )
 async def get_trace_summary(
@@ -1790,6 +1862,10 @@ async def get_trace_summary(
         "tool_call_count": tool_calls_data.get("total_count", 0),
         "unique_tools": _unique_tools_projection(
             tool_calls_data.get("unique_tools", []),
+            trace_id=trace_id,
+        ),
+        "files_read": _files_read_projection(
+            trace_summary.get("files_read"),
             trace_id=trace_id,
         ),
         "has_errors": trace_summary.get("has_errors", False),

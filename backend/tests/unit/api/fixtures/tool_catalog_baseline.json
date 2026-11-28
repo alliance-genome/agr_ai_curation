@@ -4311,7 +4311,7 @@
     "agent_methods": null,
     "binding_kind": "context_factory",
     "category": "PDF Extraction",
-    "description": "Read the full text of one passage from the PDF, numbered sentence by sentence, so any sentence can be saved as evidence.",
+    "description": "Read the full text of one passage from the paper's files, numbered sentence by sentence, so any sentence can be saved as evidence.",
     "documentation": {
       "parameters": [
         {
@@ -4482,7 +4482,7 @@
     "agent_methods": null,
     "binding_kind": "context_factory",
     "category": "PDF Extraction",
-    "description": "Save one piece of supporting evidence from the PDF, using snippets picked out of a passage that was read.",
+    "description": "Save one piece of supporting evidence from the paper's files, using numbered sentences picked out of a passage that was read.",
     "documentation": {
       "parameters": [
         {
@@ -4504,7 +4504,7 @@
           "type": "string"
         }
       ],
-      "summary": "Turns chosen snippets from a passage into a saved piece of evidence with the exact verified quote and where it came from in the paper. Each call saves one piece of evidence; if several snippets are chosen together, they are stored as one joined quote. Supplying an existing evidence_record_id updates that active-run record with newly validated source spans instead of creating a replacement ID."
+      "summary": "Turns chosen snippets from a passage into a saved piece of evidence with the exact verified quote and where it came from in the paper. Each call saves one piece of evidence; if several snippets are chosen together, they are stored as one joined quote. Supplying an existing evidence_record_id updates that active-run record with newly validated source spans instead of creating a replacement ID. All selections in one call must come from one file; record each file's sentences in a separate call."
     },
     "methods": null,
     "name": "Record Evidence",
@@ -4797,7 +4797,7 @@
           "type": "enum"
         }
       ],
-      "summary": "Finds passages in the paper's files that match a query. The default blended search combines meaning-based and exact-word matching, so it catches passages worded differently from the query (for example \"expressed in\" versus \"detected in\"). Exact-word matching is best for specific gene symbols, strains, alleles, probes, or identifiers, and very short queries automatically lean on exact-word matching. The search can be limited to particular sections, such as Results or figure legends. The matching passages can then be read in full to pick out exact supporting quotes. Every selected match is returned in rank order with its full text. Read Chunk provides the exact spans used to record evidence."
+      "summary": "Finds passages in the paper's files that match a query. The default blended search combines meaning-based and exact-word matching, so it catches passages worded differently from the query (for example \"expressed in\" versus \"detected in\"). Exact-word matching is best for specific gene symbols, strains, alleles, probes, or identifiers, and very short queries automatically lean on exact-word matching. The search can be limited to particular sections, such as Results or figure legends. The matching passages can then be read in full to pick out exact supporting quotes. Every selected match is returned in rank order with its full text. Read Chunk, Read Section, and Read Subsection each return numbered sentences that can be passed directly to Record Evidence."
     },
     "methods": null,
     "name": "Search Document",

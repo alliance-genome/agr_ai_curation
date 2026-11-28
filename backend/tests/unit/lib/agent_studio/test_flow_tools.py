@@ -2432,6 +2432,11 @@ def test_register_flow_tools_propagates_configured_limits(monkeypatch):
     ]
     assert available_agents_properties["limit"]["default"] == 13
     assert available_agents_properties["limit"]["maximum"] == 13
+    assert "(default: 13, max: 13)" in available_agents_properties["limit"]["description"]
+    templates_properties = by_name["get_flow_templates"]["input_schema"]["properties"]
+    assert templates_properties["limit"]["default"] == 13
+    assert templates_properties["limit"]["maximum"] == 13
+    assert "(default: 13, max: 13)" in templates_properties["limit"]["description"]
     assert {
         "detail_index",
         "detail_cursor",
@@ -2446,6 +2451,49 @@ def test_register_flow_tools_propagates_configured_limits(monkeypatch):
     assert (
         "flow ends with an appropriate output agent" not in available_agents_description
     )
+
+
+def test_get_flow_templates_propagates_configured_tool_page_limits(monkeypatch):
+    from src.api import agent_studio as api_module
+    from src.lib.agent_studio.diagnostic_tools import get_diagnostic_tools_registry
+    from src.lib.agent_studio.models import ChatContext
+
+    monkeypatch.setattr(flow_tools, "FLOW_AGENT_IDS", ["pdf_extraction"])
+
+    # Populate the shared diagnostic registry once under the first config.
+    monkeypatch.setenv("TOOL_PAGE_DEFAULT_LIMIT", "17")
+    monkeypatch.setenv("TOOL_PAGE_MAX_LIMIT", "13")
+    flow_tools.register_flow_tools()
+    registry = get_diagnostic_tools_registry()
+    flow_context = ChatContext(active_tab="flows", flow_definition={"nodes": [], "edges": []})
+
+    tools_by_name = {
+        tool["name"]: tool for tool in api_module._get_all_opus_tools(flow_context)
+    }
+    for tool_name in ("get_flow_templates", "get_available_agents"):
+        limit_schema = tools_by_name[tool_name]["input_schema"]["properties"]["limit"]
+        assert limit_schema["default"] == 13
+        assert limit_schema["maximum"] == 13
+        assert "(default: 13, max: 13)" in limit_schema["description"]
+        handler = registry.get_tool(tool_name).handler
+        assert handler()["limit"] == 13
+        assert handler(limit=100)["limit"] == 13
+
+    # Change env WITHOUT re-registering: normal Studio path skips re-registration,
+    # so advertised schemas and handlers must stay in sync on the populated registry.
+    monkeypatch.setenv("TOOL_PAGE_DEFAULT_LIMIT", "7")
+    monkeypatch.setenv("TOOL_PAGE_MAX_LIMIT", "25")
+    tools_by_name = {
+        tool["name"]: tool for tool in api_module._get_all_opus_tools(flow_context)
+    }
+    for tool_name in ("get_flow_templates", "get_available_agents"):
+        limit_schema = tools_by_name[tool_name]["input_schema"]["properties"]["limit"]
+        assert limit_schema["default"] == 7
+        assert limit_schema["maximum"] == 25
+        assert "(default: 7, max: 25)" in limit_schema["description"]
+        handler = registry.get_tool(tool_name).handler
+        assert handler()["limit"] == 7
+        assert handler(limit=100)["limit"] == 25
 
 
 def test_projection_source_catalog_reads_exact_authorized_draft_and_pages(monkeypatch):

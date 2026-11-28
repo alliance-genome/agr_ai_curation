@@ -1,6 +1,6 @@
 # Curator AI Chat capability audit
 
-Tracking: ALL-1057 / KANBAN-1644. This records implemented capabilities and their verification boundaries. ALL-1056 separately owns guided flow creation, reliable Apply and readable flow proposals. Both will deploy together to dev.
+Tracking: ALL-1057 / KANBAN-1644. This records implemented capabilities and their verification boundaries. ALL-1056 separately owns guided flow creation, reliable Apply and readable flow proposals.
 
 ## Evidence standard
 
@@ -61,9 +61,9 @@ A capability needs a provider-visible tool, working dispatch, current authentica
 | “Why does this answer say ‘Checked once with 3 other records’? Did the validator check my record?” | Read guide topic `validator_inputs`; confirm the shared run from the trace or saved results; each record has its own copy of one exact-match answer, which is not a skipped check; offer Revalidate record when the curator wants a separate assessment |
 | “Which record did the supervisor's decision D4 concern, and why?” | Read guide topic `review_history`; map the handle through that save call's applied list or the `review_decision_packet` fact; read the decision fact for the reason |
 
-## Current verification
+## Verification baseline (ALL-1057)
 
-- 297 focused backend tests pass across tools, authenticated dispatch, source reads, saved resources, action reauthorization, nested field mappings, proposal validation and exact revision retargeting.
+- Historical ALL-1057 baseline: 297 focused backend tests passed across tools, authenticated dispatch, source reads, saved resources, action reauthorization, nested field mappings, proposal validation and exact revision retargeting.
 - Database inspection is typed, rejects arbitrary SQL/write actions, scopes saved flows to the authenticated owner, uses existing revision authorization, and runs inside a PostgreSQL read-only transaction.
 - Source reads and search share a path boundary; regressions cover deployment files, private paths, symlinks and explicit search globs. Live testing exposed incorrect glob anchoring outside the repository cwd; both search modes now run from the source root, with four real-rg regressions. Saved revision inspection includes its authorized pinned profile so field questions do not require editor navigation.
 - Chat actions are prepared without side effects, reauthorized on click and rejected when the draft, tab, source or saved revision changes. Lifecycle actions wait for Save/authoring/hydration and explicitly reset discarded drafts even for the same source.
@@ -154,3 +154,10 @@ also use explicit runtime Sentry capture. Disabled notification channels and
 ordinary 400/403/404 responses do not trigger these incidents. Diagnostic capture
 contains failure categories/counts rather than paper text, prompts, credentials,
 or notification bodies.
+
+## Release 0.12.0 updates
+
+- **Exact section-name reading and cursor recovery:** `read_section` and `read_subsection` return whole sections as numbered sentences usable directly with `record_evidence`, requiring exact outline section names and optional `file` disambiguation; `read_chunk` returns the paper's valid index range (`invalid_result_cursor`) for negative or past-the-end `chunk_index` instead of ending the run.
+- **Paper files, supplements, and `files_read`:** Added the on-demand `paper_files_and_supplements` Alliance Studio guide topic, exposed `files_read` in `get_trace_summary` and documented `files_read` and `dropped_evidence` across `get_trace_summary` and `get_extraction_timeline`, updated `record_evidence` guidance for single-file calls and page-less converted text, and updated `review_history` and `validator_inputs` for `file_name` and field-scoped validator quote routing.
+- **Validator-step refusal parity:** Attachment-only validators and custom validator clones are refused as standalone flow steps across open, save, and run.
+- **Group-scoped diagnostics and dynamic tool limits:** `get_prompt`, `get_tool_inventory`, `get_tool_details`, and `get_domain_pack_validation_plan` enforce `allowed_group_ids` scoping, and `list_domain_envelopes`, `get_flow_templates`, and `get_available_agents` read their `limit` schema defaults and ceilings from environment configuration.
