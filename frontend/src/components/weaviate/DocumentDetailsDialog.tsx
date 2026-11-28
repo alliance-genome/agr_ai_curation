@@ -32,6 +32,7 @@ import {
   documentSourceProviderLabel,
   documentSourceReferenceLabel,
 } from '../../utils/documentSourcePresentation';
+import DeleteDocumentDialog, { getPaperDisplayName } from './DeleteDocumentDialog';
 import DocumentFilesSection, {
   listedProviderLabel,
   paperActiveJobsQueryKey,
@@ -111,6 +112,24 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const queryClient = useQueryClient();
   const [actionError, setActionError] = React.useState<string | null>(null);
   const [actionLoading, setActionLoading] = React.useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
+  const [deleting, setDeleting] = React.useState(false);
+  const deleteInFlightRef = React.useRef(false);
+  const deleteConfirmConsumedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    if (!open) {
+      deleteConfirmConsumedRef.current = true;
+      setDeleteConfirmOpen(false);
+      setActionError(null);
+    }
+  }, [open]);
+
+  React.useEffect(() => {
+    deleteConfirmConsumedRef.current = true;
+    setDeleteConfirmOpen(false);
+    setActionError(null);
+  }, [documentId]);
 
   const placeholderData = React.useMemo<DocumentDetailData | undefined>(() => {
     if (!documentSummary) {
@@ -181,32 +200,70 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     }
   }, [documentId, onReembed, onRefreshRequested, refetch]);
 
-  const handleDelete = React.useCallback(async () => {
-    if (!documentId || !onDelete) {
-      return;
-    }
-    setActionError(null);
-    setActionLoading(true);
-    try {
-      await onDelete(documentId);
-      if (onRefreshRequested) {
-        await onRefreshRequested();
-      }
-      onClose();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to delete document';
-      setActionError(message);
-    } finally {
-      setActionLoading(false);
-    }
-  }, [documentId, onDelete, onRefreshRequested, onClose]);
-
   const documentTitle = details?.document.filename ?? 'Document details';
+  const paperDisplayName = getPaperDisplayName(details?.document);
   const processingStatusCurrent = details?.document.processingStatus ?? null;
   const sourceProvenance = details?.document.sourceProvenance ?? null;
 
   const processingActive = isActiveDocumentStatus(processingStatusCurrent);
   const actionsDisabled = disableActions || actionLoading || isFetching || processingActive;
+  const actionsDisabledRef = React.useRef(actionsDisabled);
+  actionsDisabledRef.current = actionsDisabled;
+  const isDeleteConfirmIneligible = !deleting && (actionsDisabled || !paperDisplayName);
+
+  const handleOpenDeleteConfirm = React.useCallback(() => {
+    if (!documentId || !onDelete || actionsDisabled || !paperDisplayName || deleteInFlightRef.current) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = false;
+    setActionError(null);
+    setDeleteConfirmOpen(true);
+  }, [actionsDisabled, documentId, onDelete, paperDisplayName]);
+
+  const handleCancelDelete = React.useCallback(() => {
+    if (deleteInFlightRef.current) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = true;
+    setDeleteConfirmOpen(false);
+  }, []);
+
+  const handleConfirmDelete = React.useCallback(async () => {
+    if (
+      !open
+      || !deleteConfirmOpen
+      || deleteConfirmConsumedRef.current
+      || !documentId
+      || !onDelete
+      || deleteInFlightRef.current
+      || actionsDisabled
+      || actionsDisabledRef.current
+      || !paperDisplayName
+    ) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = true;
+    deleteInFlightRef.current = true;
+    setActionError(null);
+    setActionLoading(true);
+    setDeleting(true);
+    try {
+      await onDelete(documentId);
+      if (onRefreshRequested) {
+        await onRefreshRequested();
+      }
+      setDeleteConfirmOpen(false);
+      onClose();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to delete document';
+      setActionError(message);
+      setDeleteConfirmOpen(false);
+    } finally {
+      deleteInFlightRef.current = false;
+      setDeleting(false);
+      setActionLoading(false);
+    }
+  }, [actionsDisabled, deleteConfirmOpen, documentId, onClose, onDelete, onRefreshRequested, open, paperDisplayName]);
 
   const renderInfoItem = (label: string, value: React.ReactNode) => (
     <Box key={label} sx={{ mb: 1.5 }}>
@@ -237,38 +294,49 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const sourceReferenceText = documentSourceReferenceLabel(sourceProvenance);
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="md">
-      <DialogTitle sx={{ pb: 1 }}>
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between"
-          }}>
-          <Typography variant="h6" component="span">
-            {documentTitle}
-          </Typography>
-          <Stack direction="row" spacing={1} sx={{
-            alignItems: "center"
-          }}>
-            <Tooltip title="Refresh details">
-              <span>
-                <IconButton
-                  onClick={handleManualRefresh}
-                  size="small"
-                  disabled={!documentId || isFetching}
-                  aria-label="refresh details"
-                >
-                  <RefreshIcon fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
-            <IconButton onClick={onClose} size="small" aria-label="close details dialog">
-              <Close fontSize="small" />
-            </IconButton>
-          </Stack>
-        </Box>
-      </DialogTitle>
+    <>
+      <Dialog
+        open={open}
+        onClose={deleting ? undefined : onClose}
+        fullWidth
+        maxWidth="md"
+      >
+        <DialogTitle sx={{ pb: 1 }}>
+          <Box
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between"
+            }}>
+            <Typography variant="h6" component="span">
+              {documentTitle}
+            </Typography>
+            <Stack direction="row" spacing={1} sx={{
+              alignItems: "center"
+            }}>
+              <Tooltip title="Refresh details">
+                <span>
+                  <IconButton
+                    onClick={handleManualRefresh}
+                    size="small"
+                    disabled={!documentId || isFetching || deleting}
+                    aria-label="refresh details"
+                  >
+                    <RefreshIcon fontSize="small" />
+                  </IconButton>
+                </span>
+              </Tooltip>
+              <IconButton
+                onClick={onClose}
+                size="small"
+                disabled={deleting}
+                aria-label="close details dialog"
+              >
+                <Close fontSize="small" />
+              </IconButton>
+            </Stack>
+          </Box>
+        </DialogTitle>
       <DialogContent dividers sx={{ pt: 1, pb: 0 }}>
         {isInitialLoading && (
           <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
@@ -404,8 +472,8 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
           <Button
             variant="outlined"
             color="error"
-            onClick={handleDelete}
-            disabled={actionsDisabled}
+            onClick={handleOpenDeleteConfirm}
+            disabled={actionsDisabled || !paperDisplayName}
           >
             Delete
           </Button>
@@ -414,7 +482,16 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
           Close
         </Button>
       </DialogActions>
-    </Dialog>
+      </Dialog>
+      <DeleteDocumentDialog
+        open={deleteConfirmOpen}
+        paperName={paperDisplayName}
+        deleting={deleting}
+        confirmDisabled={isDeleteConfirmIneligible}
+        onCancel={handleCancelDelete}
+        onConfirm={() => void handleConfirmDelete()}
+      />
+    </>
   );
 };
 

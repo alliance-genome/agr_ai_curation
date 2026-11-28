@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '../../test/test-utils';
+import { fireEvent, render, screen, waitFor, within } from '../../test/test-utils';
 import DocumentDetailsDialog from './DocumentDetailsDialog';
 import {
   normalizeDocumentDetailResponse,
@@ -504,5 +504,366 @@ describe('DocumentDetailsDialog', () => {
     } finally {
       invalidateSpy.mockRestore();
     }
+  });
+
+  describe('paper delete confirmation', () => {
+    it('opens the shared confirmation dialog naming the paper without deleting until confirmed, and restores focus on Cancel and Escape', async () => {
+      const user = userEvent.setup();
+      const onDelete = vi.fn();
+      const onClose = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: {
+          ...providerDocument,
+          document: {
+            ...providerDocument.document,
+            title: 'Approved Paper Title',
+          },
+        },
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={onClose}
+          onDelete={onDelete}
+        />,
+      );
+
+      const deleteButton = screen.getByRole('button', { name: 'Delete' });
+      await user.click(deleteButton);
+
+      expect(onDelete).not.toHaveBeenCalled();
+
+      let confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      expect(confirmDialog).toHaveAccessibleDescription(
+        '"Approved Paper Title" and any added supplements or review sessions for it will be permanently deleted from your Library. This cannot be undone.',
+      );
+      const cancelButton = within(confirmDialog).getByRole('button', { name: 'Cancel' });
+      expect(cancelButton).toHaveFocus();
+
+      await user.click(cancelButton);
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onDelete).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(deleteButton).toHaveFocus();
+
+      await user.click(deleteButton);
+      confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      expect(within(confirmDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onDelete).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(deleteButton).toHaveFocus();
+    });
+
+    it('falls back to filename in the confirmation dialog when title is null', async () => {
+      const user = userEvent.setup();
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      expect(confirmDialog).toHaveAccessibleDescription(
+        '"provider.pdf" and any added supplements or review sessions for it will be permanently deleted from your Library. This cannot be undone.',
+      );
+    });
+
+    it('sends one delete request on confirm, locks dialog controls while in flight, and closes after completion', async () => {
+      const user = userEvent.setup();
+      let resolveDelete!: () => void;
+      const onDelete = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveDelete = resolve;
+          }),
+      );
+      const onRefreshRequested = vi.fn().mockResolvedValue(undefined);
+      const onClose = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={onClose}
+          onDelete={onDelete}
+          onRefreshRequested={onRefreshRequested}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Delete' }));
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
+
+      // Rapid double-click must send only one delete request.
+      fireEvent.click(confirmButton);
+      fireEvent.click(confirmButton);
+
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(onDelete).toHaveBeenCalledWith('doc-provider');
+
+      const deletingButton = await within(confirmDialog).findByRole('button', { name: 'Deleting…' });
+      expect(deletingButton).toBeDisabled();
+      expect(within(confirmDialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+      // Escape and backdrop click cannot dismiss while deletion is in flight.
+      await user.keyboard('{Escape}');
+      const backdrops = document.querySelectorAll('.MuiBackdrop-root');
+      fireEvent.click(backdrops[backdrops.length - 1] as HTMLElement);
+      expect(screen.getByRole('dialog', { name: 'Delete this paper?' })).toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+
+      resolveDelete();
+
+      await waitFor(() => {
+        expect(onRefreshRequested).toHaveBeenCalledTimes(1);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      });
+      expect(onDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the details dialog open, shows the error, and re-enables Delete when deletion fails', async () => {
+      const user = userEvent.setup();
+      let rejectDelete!: (error: Error) => void;
+      const onDelete = vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectDelete = reject;
+          }),
+      );
+      const onClose = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={onClose}
+          onDelete={onDelete}
+        />,
+      );
+
+      const deleteButton = screen.getByRole('button', { name: 'Delete' });
+      await user.click(deleteButton);
+
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      await user.click(within(confirmDialog).getByRole('button', { name: 'Delete paper' }));
+
+      expect(await within(confirmDialog).findByRole('button', { name: 'Deleting…' })).toBeDisabled();
+
+      rejectDelete(new Error('Delete failed on server'));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByText('Delete failed on server')).toBeInTheDocument();
+      expect(deleteButton).toBeEnabled();
+      expect(deleteButton).toHaveFocus();
+    });
+
+    it('sends only one delete request on double-click even when the first request rejects immediately', async () => {
+      const user = userEvent.setup();
+      const onDelete = vi.fn().mockRejectedValue(new Error('Conflict: paper is locked'));
+      const onClose = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={onClose}
+          onDelete={onDelete}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Delete' }));
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
+
+      await user.dblClick(confirmButton);
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onDelete).toHaveBeenCalledTimes(1);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByText('Conflict: paper is locked')).toBeInTheDocument();
+    });
+
+    it('does not delete if Delete paper is clicked during the exit animation after Escape', async () => {
+      const user = userEvent.setup();
+      const onDelete = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={vi.fn()}
+          onDelete={onDelete}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Delete' }));
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
+
+      await user.keyboard('{Escape}');
+      expect(confirmButton).toBeDisabled();
+      fireEvent.click(confirmButton);
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onDelete).not.toHaveBeenCalled();
+    });
+
+    it('still allows dismissing the details dialog via header close while Re-embed is in flight', async () => {
+      const user = userEvent.setup();
+      const onReembed = vi.fn(() => new Promise<void>(() => {}));
+      const onClose = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={onClose}
+          onReembed={onReembed}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Re-embed' }));
+      const headerCloseButton = screen.getByRole('button', { name: 'close details dialog' });
+      expect(headerCloseButton).toBeEnabled();
+      await user.click(headerCloseButton);
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('disables confirmation while keeping Cancel available if the paper becomes busy while confirm is open', async () => {
+      const user = userEvent.setup();
+      const onDelete = vi.fn();
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      const view = render(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={vi.fn()}
+          onDelete={onDelete}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Delete' }));
+      const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
+      const cancelButton = within(confirmDialog).getByRole('button', { name: 'Cancel' });
+      expect(confirmButton).toBeEnabled();
+
+      useDocumentMock.mockReturnValue({
+        data: {
+          ...providerDocument,
+          document: {
+            ...providerDocument.document,
+            processingStatus: 'embedding',
+          },
+        },
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      view.rerender(
+        <DocumentDetailsDialog
+          open
+          documentId="doc-provider"
+          onClose={vi.fn()}
+          onDelete={onDelete}
+        />,
+      );
+
+      expect(confirmButton).toBeDisabled();
+      expect(cancelButton).toBeEnabled();
+      fireEvent.click(confirmButton);
+      expect(onDelete).not.toHaveBeenCalled();
+
+      await user.click(cancelButton);
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(onDelete).not.toHaveBeenCalled();
+    });
   });
 });

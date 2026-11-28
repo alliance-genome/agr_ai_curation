@@ -59,6 +59,7 @@ import {
   RestartAlt,
   ViewColumn,
 } from '@mui/icons-material';
+import DeleteDocumentDialog, { getPaperDisplayName } from './DeleteDocumentDialog';
 import DocumentDetailsDialog from './DocumentDetailsDialog';
 import DocumentDownloadDialog from './DocumentDownloadDialog';
 import EditDocumentDialog from './EditDocumentDialog';
@@ -104,7 +105,7 @@ interface DocumentListProps {
   documents: DocumentSummary[];
   loading: boolean;
   totalCount: number;
-  onDelete: (id: string) => void;
+  onDelete: (id: string) => Promise<void> | void;
   onReembed: (id: string) => void;
   onRefresh: () => void;
   pipelineBusy?: boolean;
@@ -304,6 +305,102 @@ const getStatusColor = (
   }
 };
 
+const DeletingDocumentIdsContext = React.createContext<ReadonlySet<string>>(new Set());
+
+interface DocumentRowActionsProps {
+  summary: DocumentSummary;
+  onViewDetails: (id: string) => void;
+  onLoadForChat: (summary: DocumentSummary) => void;
+  onDownload: (id: string) => void;
+  onReembed: (id: string) => void;
+  onEdit?: (summary: DocumentSummary) => void;
+  onDeleteRequest: (summary: DocumentSummary) => void;
+}
+
+const DocumentRowActions: React.FC<DocumentRowActionsProps> = ({
+  summary,
+  onViewDetails,
+  onLoadForChat,
+  onDownload,
+  onReembed,
+  onEdit,
+  onDeleteRequest,
+}) => {
+  const deletingDocumentIds = React.useContext(DeletingDocumentIdsContext);
+  const disableLoad = summary.embeddingStatus !== 'completed';
+  const paperDisplayName = getPaperDisplayName(summary);
+  const isRowBusy = isDocumentBusy(summary) || deletingDocumentIds.has(summary.id);
+
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center' }}>
+      <Tooltip title="View Details">
+        <IconButton size="small" onClick={() => onViewDetails(summary.id)}>
+          <Visibility fontSize="small" />
+        </IconButton>
+      </Tooltip>
+      <Tooltip title="Load for Chat">
+        <span>
+          <IconButton
+            size="small"
+            onClick={() => onLoadForChat(summary)}
+            disabled={disableLoad}
+            color="success"
+          >
+            <FileOpen fontSize="small" />
+          </IconButton>
+        </span>
+      </Tooltip>
+      <PreparedReviewAndCurateButton
+        documentId={summary.id}
+        disabled={disableLoad}
+        iconOnly={true}
+        size="small"
+      />
+      <Tooltip title="Download">
+        <IconButton size="small" onClick={() => onDownload(summary.id)}>
+          <Download fontSize="small" />
+        </IconButton>
+      </Tooltip>
+      <Tooltip title="Re-embed">
+        <span>
+          <IconButton
+            size="small"
+            onClick={() => onReembed(summary.id)}
+            disabled={isRowBusy}
+          >
+            <Refresh fontSize="small" />
+          </IconButton>
+        </span>
+      </Tooltip>
+      {onEdit && (
+        <Tooltip title="Edit title and PDF filename">
+          <span>
+            <IconButton
+              size="small"
+              disabled={isRowBusy}
+              onClick={() => onEdit(summary)}
+            >
+              <Edit fontSize="small" />
+            </IconButton>
+          </span>
+        </Tooltip>
+      )}
+      <Tooltip title="Delete">
+        <span>
+          <IconButton
+            size="small"
+            aria-label={paperDisplayName ? `Delete ${paperDisplayName}` : 'Delete paper'}
+            onClick={() => onDeleteRequest(summary)}
+            disabled={isRowBusy}
+          >
+            <Delete fontSize="small" />
+          </IconButton>
+        </span>
+      </Tooltip>
+    </Box>
+  );
+};
+
 const DocumentList: React.FC<DocumentListProps> = ({
   documents,
   loading,
@@ -332,6 +429,12 @@ const DocumentList: React.FC<DocumentListProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const draggedColumnIdRef = useRef<string | null>(null);
+  const documentsRef = useRef(documents);
+  documentsRef.current = documents;
+  const onReembedRef = useRef(onReembed);
+  onReembedRef.current = onReembed;
+  const deletingDocumentIdsRef = useRef<Set<string>>(new Set());
+  const deleteConfirmConsumedRef = useRef(true);
   const [internalPaginationModel, setInternalPaginationModel] = useState<DocumentPaginationModel>({
     page: 0,
     pageSize: 20,
@@ -340,11 +443,13 @@ const DocumentList: React.FC<DocumentListProps> = ({
   const [internalSelectedIds, setInternalSelectedIds] = useState<string[]>([]);
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
-  const [selectedDocument, setSelectedDocument] = useState<DocumentSummary | null>(null);
   const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
   const [downloadDocumentId, setDownloadDocumentId] = useState<string | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editDocument, setEditDocument] = useState<DocumentSummary | null>(null);
+  const [deletingDocumentIds, setDeletingDocumentIds] = useState<Set<string>>(() => new Set());
+  const [deleteConfirmDocument, setDeleteConfirmDocument] = useState<DocumentSummary | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [layoutMenuAnchor, setLayoutMenuAnchor] = useState<HTMLElement | null>(null);
   const [tablePreferences, setTablePreferences] = useState<DocumentTablePreferences>(() => (
     loadDocumentTablePreferences(preferenceUserId, DOCUMENT_COLUMN_FIELDS)
@@ -464,12 +569,11 @@ const DocumentList: React.FC<DocumentListProps> = ({
     setTablePreferences(defaultDocumentTablePreferences(DOCUMENT_COLUMN_FIELDS));
   }, [preferenceUserId]);
 
-  React.useEffect(() => {
+  const liveSelectedDocument = React.useMemo(() => {
     if (!selectedDocumentId) {
-      return;
+      return null;
     }
-    const match = documents.find((doc) => doc.id === selectedDocumentId) || null;
-    setSelectedDocument(match);
+    return documents.find((doc) => doc.id === selectedDocumentId) ?? null;
   }, [documents, selectedDocumentId]);
 
   const extractionHealthy = extractionHealth?.status === 'healthy';
@@ -487,16 +591,13 @@ const DocumentList: React.FC<DocumentListProps> = ({
         : null;
 
   const handleViewDetails = React.useCallback((id: string) => {
-    const doc = documents.find((item) => item.id === id) || null;
-    setSelectedDocument(doc);
     setSelectedDocumentId(id);
     setDetailsDialogOpen(true);
-  }, [documents]);
+  }, []);
 
   const handleCloseDetails = () => {
     setDetailsDialogOpen(false);
     setSelectedDocumentId(null);
-    setSelectedDocument(null);
   };
 
   const handleOpenDownload = React.useCallback((id: string) => {
@@ -509,6 +610,98 @@ const DocumentList: React.FC<DocumentListProps> = ({
     setDownloadDocumentId(null);
   };
 
+  const handleOpenEdit = React.useCallback((summary: DocumentSummary) => {
+    setEditDocument(summary);
+    setEditDialogOpen(true);
+  }, []);
+
+  const executeDocumentDelete = React.useCallback(async (documentId: string) => {
+    if (deletingDocumentIdsRef.current.has(documentId)) {
+      return;
+    }
+    setDeleteError(null);
+    deletingDocumentIdsRef.current.add(documentId);
+    setDeletingDocumentIds((previous) => {
+      const next = new Set(previous);
+      next.add(documentId);
+      return next;
+    });
+    try {
+      await onDelete(documentId);
+    } finally {
+      deletingDocumentIdsRef.current.delete(documentId);
+      setDeletingDocumentIds((previous) => {
+        if (!previous.has(documentId)) {
+          return previous;
+        }
+        const next = new Set(previous);
+        next.delete(documentId);
+        return next;
+      });
+    }
+  }, [onDelete]);
+
+  const handleOpenDeleteConfirm = React.useCallback((summary: DocumentSummary) => {
+    if (isDocumentBusy(summary) || deletingDocumentIdsRef.current.has(summary.id)) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = false;
+    setDeleteError(null);
+    setDeleteConfirmDocument(summary);
+  }, []);
+
+  const handleCancelDelete = React.useCallback(() => {
+    if (deleteConfirmDocument && deletingDocumentIdsRef.current.has(deleteConfirmDocument.id)) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = true;
+    setDeleteError(null);
+    setDeleteConfirmDocument(null);
+  }, [deleteConfirmDocument]);
+
+  const handleConfirmDelete = React.useCallback(async () => {
+    if (deleteConfirmConsumedRef.current || !deleteConfirmDocument) {
+      return;
+    }
+    const targetId = deleteConfirmDocument.id;
+    const currentDocument = documentsRef.current.find((doc) => doc.id === targetId);
+    if (!currentDocument || isDocumentBusy(currentDocument) || deletingDocumentIdsRef.current.has(targetId)) {
+      return;
+    }
+    deleteConfirmConsumedRef.current = true;
+    setDeleteError(null);
+    try {
+      await executeDocumentDelete(targetId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to delete document';
+      setDeleteError(message);
+    } finally {
+      setDeleteConfirmDocument((current) => (current?.id === targetId ? null : current));
+    }
+  }, [deleteConfirmDocument, executeDocumentDelete]);
+
+  const liveDeleteConfirmDocument = React.useMemo(() => {
+    if (!deleteConfirmDocument) {
+      return null;
+    }
+    return documents.find((doc) => doc.id === deleteConfirmDocument.id) ?? null;
+  }, [deleteConfirmDocument, documents]);
+
+  const isSelectedDocumentDeleting =
+    selectedDocumentId !== null && deletingDocumentIds.has(selectedDocumentId);
+  const isSelectedDocumentIneligible =
+    detailsDialogOpen
+    && selectedDocumentId !== null
+    && !isSelectedDocumentDeleting
+    && (liveSelectedDocument === null || isDocumentBusy(liveSelectedDocument));
+
+  const isDeleteConfirmDeleting =
+    deleteConfirmDocument !== null && deletingDocumentIds.has(deleteConfirmDocument.id);
+  const isDeleteConfirmIneligible =
+    deleteConfirmDocument !== null
+    && !isDeleteConfirmDeleting
+    && (liveDeleteConfirmDocument === null || isDocumentBusy(liveDeleteConfirmDocument));
+
   const toDocumentSummary = React.useCallback(
     (doc: DocumentSummary | null): DocumentSummary | undefined => {
       if (!doc) {
@@ -520,9 +713,15 @@ const DocumentList: React.FC<DocumentListProps> = ({
   );
 
   const loadDocumentForChat = useLoadDocumentForChat();
+  const loadDocumentForChatRef = useRef(loadDocumentForChat);
+  loadDocumentForChatRef.current = loadDocumentForChat;
   const handleLoadFromTable = React.useCallback((summary: DocumentSummary) => {
-    loadDocumentForChat({ id: summary.id, filename: summary.filename });
-  }, [loadDocumentForChat]);
+    loadDocumentForChatRef.current({ id: summary.id, filename: summary.filename });
+  }, []);
+  const handleReembedRow = React.useCallback((id: string) => {
+    onReembedRef.current(id);
+  }, []);
+  const hasMetadataUpdate = Boolean(onMetadataUpdate);
 
   const handleUploadClick = () => {
     fileInputRef.current?.click();
@@ -823,93 +1022,30 @@ const DocumentList: React.FC<DocumentListProps> = ({
     documentColumnHelper.display({
       id: 'actions',
       header: 'Actions',
-      size: onMetadataUpdate ? 280 : 240,
-      minSize: onMetadataUpdate ? 280 : 240,
+      size: hasMetadataUpdate ? 280 : 240,
+      minSize: hasMetadataUpdate ? 280 : 240,
       enableSorting: false,
-      cell: ({ row }) => {
-        const summary = row.original;
-        const disableLoad = summary.embeddingStatus !== 'completed';
-
-        return (
-          <Box sx={{ display: 'flex', alignItems: 'center' }}>
-            <Tooltip title="View Details">
-              <IconButton size="small" onClick={() => handleViewDetails(summary.id)}>
-                <Visibility fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Load for Chat">
-              <span>
-                <IconButton
-                  size="small"
-                  onClick={() => handleLoadFromTable(summary)}
-                  disabled={disableLoad}
-                  color="success"
-                >
-                  <FileOpen fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
-            <PreparedReviewAndCurateButton
-              documentId={summary.id}
-              disabled={disableLoad}
-              iconOnly={true}
-              size="small"
-            />
-            <Tooltip title="Download">
-              <IconButton size="small" onClick={() => handleOpenDownload(summary.id)}>
-                <Download fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Re-embed">
-              <span>
-                <IconButton
-                  size="small"
-                  onClick={() => onReembed(summary.id)}
-                  disabled={isDocumentBusy(summary)}
-                >
-                  <Refresh fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
-            {onMetadataUpdate && (
-              <Tooltip title="Edit title and PDF filename">
-                <span>
-                  <IconButton
-                    size="small"
-                    disabled={isDocumentBusy(summary)}
-                    onClick={() => {
-                      setEditDocument(summary);
-                      setEditDialogOpen(true);
-                    }}
-                  >
-                    <Edit fontSize="small" />
-                  </IconButton>
-                </span>
-              </Tooltip>
-            )}
-            <Tooltip title="Delete">
-              <span>
-                <IconButton
-                  size="small"
-                  onClick={() => onDelete(summary.id)}
-                  disabled={isDocumentBusy(summary)}
-                >
-                  <Delete fontSize="small" />
-                </IconButton>
-              </span>
-            </Tooltip>
-          </Box>
-        );
-      },
+      cell: ({ row }) => (
+        <DocumentRowActions
+          summary={row.original}
+          onViewDetails={handleViewDetails}
+          onLoadForChat={handleLoadFromTable}
+          onDownload={handleOpenDownload}
+          onReembed={handleReembedRow}
+          onEdit={hasMetadataUpdate ? handleOpenEdit : undefined}
+          onDeleteRequest={handleOpenDeleteConfirm}
+        />
+      ),
     }),
   ]), [
     checkboxSelection,
     handleLoadFromTable,
+    handleOpenDeleteConfirm,
     handleOpenDownload,
+    handleOpenEdit,
+    handleReembedRow,
     handleViewDetails,
-    onDelete,
-    onReembed,
-    onMetadataUpdate,
+    hasMetadataUpdate,
   ]);
 
   const tanStackSorting = useMemo(() => toTanStackSorting(sortModel), [sortModel]);
@@ -1216,6 +1352,12 @@ const DocumentList: React.FC<DocumentListProps> = ({
       {/* Optional filter bar */}
       {filterBar}
 
+      {deleteError && (
+        <Alert severity="error" onClose={() => setDeleteError(null)} sx={{ mb: 2 }}>
+          {deleteError}
+        </Alert>
+      )}
+
       {loading && (
         <LinearProgress
           sx={{
@@ -1459,6 +1601,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
                     </TableRow>
                   ))}
                 </TableHead>
+                <DeletingDocumentIdsContext.Provider value={deletingDocumentIds}>
                 <TableBody>
                   {table.getRowModel().rows.map((row) => (
                     <TableRow
@@ -1490,6 +1633,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
                     </TableRow>
                   ))}
                 </TableBody>
+                </DeletingDocumentIdsContext.Provider>
               </Table>
             </TableContainer>
             <TablePagination
@@ -1517,12 +1661,20 @@ const DocumentList: React.FC<DocumentListProps> = ({
       <DocumentDetailsDialog
         open={detailsDialogOpen}
         documentId={selectedDocumentId}
-        documentSummary={toDocumentSummary(selectedDocument)}
+        documentSummary={toDocumentSummary(liveSelectedDocument)}
         onClose={handleCloseDetails}
-        onDelete={onDelete ? (id) => Promise.resolve(onDelete(id)) : undefined}
+        onDelete={executeDocumentDelete}
         onReembed={onReembed ? (id) => Promise.resolve(onReembed(id)) : undefined}
         onRefreshRequested={() => Promise.resolve(onRefresh())}
-        disableActions={false}
+        disableActions={isSelectedDocumentDeleting || isSelectedDocumentIneligible}
+      />
+      <DeleteDocumentDialog
+        open={deleteConfirmDocument !== null}
+        paperName={getPaperDisplayName(liveDeleteConfirmDocument ?? deleteConfirmDocument)}
+        deleting={isDeleteConfirmDeleting}
+        confirmDisabled={isDeleteConfirmIneligible}
+        onCancel={handleCancelDelete}
+        onConfirm={() => void handleConfirmDelete()}
       />
       <DocumentDownloadDialog
         open={downloadDialogOpen}

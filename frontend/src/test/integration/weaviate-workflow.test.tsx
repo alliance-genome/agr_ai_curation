@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '../test-utils';
+import { render, screen, fireEvent, userEvent, waitFor, within } from '../test-utils';
 import { Routes, Route } from 'react-router-dom';
 import DocumentList from '../../components/weaviate/DocumentList';
 import DocumentDetail from '../../pages/weaviate/DocumentDetail';
+import DocumentsPage from '../../pages/weaviate/DocumentsPage';
 import Settings from '../../pages/weaviate/Settings';
 import ErrorBoundary from '../../components/weaviate/ErrorBoundary';
 import type { DocumentSummary } from '../../services/weaviate';
@@ -308,6 +309,129 @@ describe('Weaviate Workflow Integration Tests', () => {
 
       expect(screen.getByRole('button', { name: /upload document/i })).toBeInTheDocument();
       expect(container).toBeInTheDocument();
+    });
+
+    it('renders exactly one error alert and re-enables deletion on HTTP 409 across real DocumentsPage row and details entry points', async () => {
+      const user = userEvent.setup();
+      const lockedMessage = 'Cannot delete document while pipeline is actively processing';
+
+      mockFetch.mockReset();
+      mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.startsWith('/api/weaviate/documents?') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              documents: [{
+                document_id: 'doc-1',
+                user_id: '5',
+                filename: 'locked-paper.pdf',
+                title: 'Locked Library Paper',
+                status: 'COMPLETED',
+                upload_timestamp: '2026-08-18T00:00:00Z',
+                processing_started_at: null,
+                processing_completed_at: null,
+                file_size_bytes: 1024,
+                weaviate_tenant: 'tenant-user-1',
+                chunk_count: 1,
+                vector_count: 1,
+                embedding_status: 'completed',
+                error_message: null,
+                source_provenance: null,
+              }],
+              total: 1,
+              limit: 20,
+              offset: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/weaviate/documents/doc-1' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-1',
+              job_id: null,
+              user_id: 5,
+              filename: 'locked-paper.pdf',
+              title: 'Locked Library Paper',
+              status: 'COMPLETED',
+              upload_timestamp: '2026-08-18T00:00:00Z',
+              processing_started_at: null,
+              processing_completed_at: null,
+              file_size_bytes: 1024,
+              weaviate_tenant: 'tenant-user-1',
+              chunk_count: 1,
+              error_message: null,
+              source_provenance: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/weaviate/documents/doc-1' && method === 'DELETE') {
+          return new Response(
+            JSON.stringify({ detail: lockedMessage }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/pdf-viewer/documents/doc-1/files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({ document_id: 'doc-1', files: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === '/api/weaviate/documents/doc-1/source-files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({ files: [], not_shown_count: 0, duplicate_copies_count: 0 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(
+          JSON.stringify({ files: [], jobs: [], total: 0, limit: 50, offset: 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      render(<DocumentsPage />);
+
+      const rowDeleteButton = await screen.findByRole('button', { name: 'Delete Locked Library Paper' });
+      await user.click(rowDeleteButton);
+
+      let confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      await user.click(within(confirmDialog).getByRole('button', { name: 'Delete paper' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getAllByText(lockedMessage)).toHaveLength(1);
+      expect(rowDeleteButton).toBeEnabled();
+      expect(rowDeleteButton).toHaveFocus();
+
+      // Now trigger delete from DocumentDetailsDialog on the same real DocumentsPage.
+      const viewButton = screen.getByTestId('VisibilityIcon').closest('button') as HTMLElement;
+      await user.click(viewButton);
+
+      const detailsDialog = await screen.findByRole('dialog');
+      const detailsDeleteButton = await within(detailsDialog).findByRole('button', { name: 'Delete' });
+      await waitFor(() => expect(detailsDeleteButton).toBeEnabled());
+      await user.click(detailsDeleteButton);
+
+      confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
+      await user.click(within(confirmDialog).getByRole('button', { name: 'Delete paper' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getAllByText(lockedMessage)).toHaveLength(1);
+      expect(detailsDeleteButton).toBeEnabled();
+      expect(detailsDeleteButton).toHaveFocus();
     });
   });
 });
