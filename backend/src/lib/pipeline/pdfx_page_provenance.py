@@ -12,11 +12,15 @@ from typing import Any, Mapping
 
 _SCHEMA = "pdfx-merged-page-provenance"
 _CONTRACT_VERSION = "merged-page-provenance-v1"
-_METHODS = frozenset(
+BOOKKEEPING_PAGE_METHODS = frozenset(
     {
         "direct",
         "native_start_page",
         "deterministic_owner",
+    }
+)
+_METHODS = BOOKKEEPING_PAGE_METHODS | frozenset(
+    {
         "aligned_agreement",
         "llm_selected",
         "deterministic_fallback",
@@ -80,6 +84,7 @@ class _PageRange:
     byte_start: int
     byte_end: int
     page_number: int
+    method: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,15 +100,18 @@ class MergedPageProvenance:
     expected_page_count: int
     summary: Mapping[str, Any]
 
-    def page_for_byte_offset(self, byte_offset: int) -> int:
-        """Return the page owning one zero-based merged-Markdown byte."""
+    def page_for_byte_offset(self, byte_offset: int) -> int | None:
+        """Return the bookkeeping page owning one zero-based merged-Markdown byte, or None."""
 
         if type(byte_offset) is not int or not 0 <= byte_offset < self.markdown_size_bytes:
             raise ValueError("page provenance byte offset is out of bounds")
         index = bisect_right(self.range_starts, byte_offset) - 1
         if index < 0 or byte_offset >= self.ranges[index].byte_end:
             raise ValueError("page provenance byte offset is not covered")
-        return self.ranges[index].page_number
+        page_range = self.ranges[index]
+        if page_range.method not in BOOKKEEPING_PAGE_METHODS:
+            return None
+        return page_range.page_number
 
     def receipt(self) -> dict[str, Any]:
         """Return compact durable evidence without duplicating all ranges."""
@@ -212,7 +220,7 @@ def parse_merged_page_provenance(
             raise ValueError("page provenance range is invalid")
 
         size = end - start
-        validated_ranges.append(_PageRange(start, end, page))
+        validated_ranges.append(_PageRange(start, end, page, method))
         method_counts[method] += 1
         method_bytes[method] += size
         source_counts[source] += 1

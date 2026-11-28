@@ -211,6 +211,38 @@ def _holds_only_headings(chunk: Dict[str, Any]) -> bool:
     )
 
 
+def _element_page_number(element: Dict[str, Any]) -> int | None:
+    """Return an element's positive integer page number, or None when absent or invalid."""
+    metadata = element.get("metadata") or {}
+    page_number = metadata.get("page_number")
+    if page_number is None:
+        provenance = metadata.get("provenance")
+        if provenance:
+            page_number = provenance[0].get("page_no")
+    if isinstance(page_number, bool) or page_number is None:
+        return None
+    try:
+        parsed = int(page_number)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _mixes_paged_and_pageless(chunk: Dict[str, Any], element: Dict[str, Any]) -> bool:
+    """True when adding ``element`` to ``chunk`` would combine paged and pageless text.
+
+    Keeping paged and pageless elements in separate chunks prevents a passage
+    without a trusted page (for example a non-bookkeeping PDFX range) from
+    inheriting a neighbouring element's page on its chunk and evidence spans.
+    """
+    elements = chunk.get("elements") or []
+    if not elements:
+        return False
+    return (_element_page_number(elements[0]) is not None) != (
+        _element_page_number(element) is not None
+    )
+
+
 def _joins_heading_stack(chunk: Dict[str, Any], heading: Dict[str, Any], max_characters: int) -> bool:
     """Whether a heading may join a chunk that holds only headings.
 
@@ -218,9 +250,11 @@ def _joins_heading_stack(chunk: Dict[str, Any], heading: Dict[str, Any], max_cha
     of the new one (its section path a proper prefix of the new heading's, in
     the same parent section), so the merged chunk's metadata still reaches every
     stacked heading. A sibling heading starts its own chunk, as does a heading
-    that would push the stack past max_characters.
+    that would push the stack past max_characters or mix paged and pageless text.
     """
     if not _holds_only_headings(chunk):
+        return False
+    if _mixes_paged_and_pageless(chunk, heading):
         return False
     if len(chunk["content"]) + 2 + len(heading.get("text", "")) > max_characters:
         return False
@@ -247,17 +281,23 @@ def _chunk_by_title(
     that does not fit beside its next element is carried into that element's
     first piece, which can then exceed max_characters by the headings' length.
     A heading followed by a sibling heading, or with nothing after it, is
-    still a piece of its own, so it keeps its section metadata.
+    still a piece of its own, so it keeps its section metadata. Paged and
+    pageless elements are never combined into one chunk.
     """
     chunks: List[Dict[str, Any]] = []
     current_chunk = _new_chunk()
     header_rule = current_table_header_rule()
     table_index = 0
 
-    def take_carried_headings() -> Dict[str, Any] | None:
-        """Flush the current chunk, or return it when it holds only headings."""
+    def take_carried_headings(next_element: Dict[str, Any]) -> Dict[str, Any] | None:
+        """Flush the current chunk, or return it when it holds only compatible headings."""
         nonlocal current_chunk
-        carried = current_chunk if _holds_only_headings(current_chunk) else None
+        carried = (
+            current_chunk
+            if _holds_only_headings(current_chunk)
+            and not _mixes_paged_and_pageless(current_chunk, next_element)
+            else None
+        )
         if carried is None and current_chunk["content"]:
             chunks.append(current_chunk)
         current_chunk = _new_chunk()
@@ -298,7 +338,10 @@ def _chunk_by_title(
             table_index += 1
             table_text = layout.text
             separator = "\n\n" if current_chunk["content"] else ""
-            if len(current_chunk["content"]) + len(separator) + len(table_text) <= strategy.max_characters:
+            if (
+                not _mixes_paged_and_pageless(current_chunk, element)
+                and len(current_chunk["content"]) + len(separator) + len(table_text) <= strategy.max_characters
+            ):
                 char_start = len(current_chunk["content"]) + len(separator)
                 current_chunk["content"] = f"{current_chunk['content']}{separator}{table_text}"
                 current_chunk["elements"].append(element)
@@ -313,7 +356,7 @@ def _chunk_by_title(
                 )
                 continue
 
-            carried = take_carried_headings()
+            carried = take_carried_headings(element)
             pieces = pack_table_rows(layout, strategy.max_characters)
             if len(pieces) > 1 or len(pieces[0].text) > strategy.max_characters:
                 logger.info(
@@ -340,10 +383,13 @@ def _chunk_by_title(
                     current_chunk = chunk
             continue
 
-        # Add to current chunk if within size limit
+        # Add to current chunk if within size limit and page presence matches
         new_content = current_chunk["content"] + "\n\n" + element_text if current_chunk["content"] else element_text
 
-        if len(new_content) <= strategy.max_characters:
+        if (
+            not _mixes_paged_and_pageless(current_chunk, element)
+            and len(new_content) <= strategy.max_characters
+        ):
             current_chunk["content"] = new_content
             current_chunk["elements"].append(element)
             if not current_chunk["metadata"]:
@@ -352,7 +398,7 @@ def _chunk_by_title(
 
         # Keep source elements independent across chunk boundaries.
         # Overlap remains available within an oversized element below.
-        carried = take_carried_headings()
+        carried = take_carried_headings(element)
         if len(element_text) > strategy.max_characters:
             logger.warning(
                 "Single element exceeds max_characters (%d > %d). Splitting element of type '%s'.",
@@ -399,10 +445,13 @@ def _chunk_by_paragraph(
     for element in elements:
         element_text = element.get("text", "")
 
-        # Check if adding this element exceeds max_characters
+        # Check if adding this element exceeds max_characters or mixes paged/pageless text
         new_content = current_chunk["content"] + "\n\n" + element_text if current_chunk["content"] else element_text
 
-        if len(new_content) > strategy.max_characters:
+        if (
+            len(new_content) > strategy.max_characters
+            or _mixes_paged_and_pageless(current_chunk, element)
+        ):
             # Save current chunk
             if current_chunk["content"]:
                 chunks.append(current_chunk)
@@ -594,21 +643,9 @@ def _create_document_chunk(
     page_number = None
     if chunk_data.get("elements"):
         for element in chunk_data["elements"]:
-            metadata = element.get("metadata", {})
-            if metadata.get("page_number") is not None:
-                page_number = metadata.get("page_number")
+            page_number = _element_page_number(element)
+            if page_number is not None:
                 break
-            provenance = metadata.get("provenance")
-            if provenance:
-                page_number = provenance[0].get("page_no")
-                if page_number is not None:
-                    break
-    try:
-        page_number = int(page_number) if page_number is not None else None
-        if page_number is not None and page_number <= 0:
-            page_number = None
-    except (TypeError, ValueError):
-        page_number = None
 
     # Determine element type
     element_type = ElementType.NARRATIVE_TEXT  # Default

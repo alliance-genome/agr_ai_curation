@@ -53,7 +53,7 @@ def _data_rows(count, columns=4, note="Kept at 20 C. Fed daily."):
 
 
 def _table_element(text, section="Sheet1"):
-    return {"type": "Table", "text": text, "metadata": {"section_title": section, "page_number": 1}}
+    return {"type": "Table", "text": text, "metadata": {"section_title": section}}
 
 
 def _title(text, path=None):
@@ -61,7 +61,7 @@ def _title(text, path=None):
     return {
         "type": "Title",
         "text": text,
-        "metadata": {"section_title": text, "section_path": path or [text], "page_number": 1},
+        "metadata": {"section_title": text, "section_path": path or [text]},
     }
 
 
