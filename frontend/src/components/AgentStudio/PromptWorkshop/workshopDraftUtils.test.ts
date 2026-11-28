@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import type { ToolIdeaRequest } from '@/types/promptExplorer'
 import { emptyOutputDraft } from './workshopOutputDraft'
 import {
+  buildDiscussDraftMessage,
+  buildDiscussPromptMessage,
   changedOverrideGroups,
   computeDirtyState,
   describeChangedSections,
@@ -201,5 +203,31 @@ describe('resolveModelSelection', () => {
   it('keeps an offered id and uses the default for an unknown one', () => {
     expect(resolveModelSelection(models, 'sol-2', 'astra-2')).toBe('astra-2')
     expect(resolveModelSelection(models, 'sol-2', 'unknown-model')).toBe('sol-2')
+  })
+})
+
+describe('AI Chat discussion quick-prompt builders', () => {
+  it('uses the numbered-sentence evidence workflow in buildDiscussDraftMessage', () => {
+    const message = buildDiscussDraftMessage('Paper Draft', 'ca_123', 'GROUP_A')
+    expect(message).toContain('Discuss my Agent Workshop draft for "Paper Draft".')
+    expect(message).toContain('search_document')
+    expect(message).toContain('read_section/read_subsection/read_chunk numbered sentences (span_index)')
+    expect(message).toContain('record_evidence(selections=[{chunk_index, span_index}, ...])')
+    expect(message).not.toContain('read_chunk span IDs')
+    expect(message).not.toContain('record_evidence(span_ids)')
+    expect(message).toContain('Agent ID: ca_123')
+    expect(message).toContain('Selected Group: GROUP_A')
+  })
+
+  it('uses the numbered-sentence evidence workflow in buildDiscussPromptMessage', () => {
+    const message = buildDiscussPromptMessage('Paper Draft', 'unsaved_draft', '')
+    expect(message).toContain('Help me improve the SYSTEM PROMPT for "Paper Draft".')
+    expect(message).toContain('search_document for candidates')
+    expect(message).toContain('read_section/read_subsection/read_chunk for numbered sentences (span_index)')
+    expect(message).toContain('record_evidence(selections=[{chunk_index, span_index}, ...]) for retained evidence.')
+    expect(message).not.toContain('read_chunk for span IDs')
+    expect(message).not.toContain('record_evidence(span_ids)')
+    expect(message).toContain('Agent ID: unsaved_draft')
+    expect(message).toContain('Selected Group: none')
   })
 })
