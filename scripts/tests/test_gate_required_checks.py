@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The agent PR gate's REQUIRED_CHECKS must name exactly the check runs of the Unit Tests workflow.
+"""The agent PR gate's REQUIRED_CHECKS must cover every job in the Unit Tests workflow.
 
 A job added to .github/workflows/test.yml but missing from the gate's list would run
 without blocking anything; a required name with no matching check run (a renamed job)
-would make every pull request's gate wait for its full timeout and then fail. Every job
-in test.yml is unconditional, so each one is required.
+would make every pull request's gate wait for its full timeout and then fail. A required
+aggregator can cover a matrix if it always runs and fails unless the matrix succeeded.
+Otherwise each check run must be required directly.
 
 A matrix job does not report a check run under its plain name: GitHub names each run
 "Name (value, ...)" in matrix key order. The expected names are expanded from simple
@@ -62,16 +63,16 @@ def _job_blocks(text: str) -> dict[str, list[str]]:
     except ValueError as exc:
         raise WorkflowShapeError("test.yml has no top-level 'jobs:' block") from exc
     blocks: dict[str, list[str]] = {}
-    current: str | None = None
+    current: list[str] | None = None
     for line in _significant(lines[start + 1:]):
         if _indent(line) == 0:
             break  # the next top-level key ends the jobs block
         key = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*(#.*)?", line)
         if key:
-            current = key.group(1)
-            blocks[current] = []
+            current = []
+            blocks[key.group(1)] = current
         elif current is not None:
-            blocks[current].append(line)
+            current.append(line)
     return blocks
 
 
@@ -128,13 +129,42 @@ def _matrix_values(matrix: list[str], job: str) -> list[tuple[str, list[str]]]:
     return dimensions
 
 
+def _job_fields(lines: list[str]) -> dict[str, str]:
+    fields = {}
+    for line in lines:
+        if _indent(line) == 4:
+            key, _, value = line.strip().partition(":")
+            fields[key] = _scalar(value)
+    return fields
+
+
+def _aggregated_matrices(jobs: dict[str, list[str]]) -> set[str]:
+    """Recognize the workflow's single-dependency, fail-closed shard guard."""
+    covered = set()
+    for lines in jobs.values():
+        fields = _job_fields(lines)
+        if fields.get("if") != "always()" or fields.get("continue-on-error", "false") != "false":
+            continue
+        dependency = fields.get("needs")
+        if dependency is None or dependency not in jobs or _child_block(jobs[dependency], "strategy", 4) is None:
+            continue
+        steps = _child_block(lines, "steps", 4) or []
+        guard = f"      - run: test '${{{{ needs.{dependency}.result }}}}' = success"
+        # The first step must be unconditional, with no continue-on-error or other modifiers.
+        if steps[:1] == [guard] and (len(steps) == 1 or _indent(steps[1]) == 6):
+            covered.add(dependency)
+    return covered
+
+
 def expected_check_names(text: str) -> list[str]:
     names: list[str] = []
-    for job, lines in _job_blocks(text).items():
-        name_lines = [line for line in lines if _indent(line) == 4 and re.match(r"\s*name:", line)]
-        if not name_lines:
+    jobs = _job_blocks(text)
+    covered = _aggregated_matrices(jobs)
+    for job, lines in jobs.items():
+        fields = _job_fields(lines)
+        name = fields.get("name")
+        if not name:
             raise WorkflowShapeError(f"test.yml job {job!r} has no name: line")
-        name = _scalar(name_lines[0].split(":", 1)[1])
         strategy = _child_block(lines, "strategy", 4)
         if strategy is None:
             names.append(name)
@@ -145,6 +175,14 @@ def expected_check_names(text: str) -> list[str]:
         if matrix is None:
             raise WorkflowShapeError(f"job {job!r}: 'strategy:' without a 'matrix:' is not supported")
         dimensions = _matrix_values(matrix, job)
+        if job in covered:
+            if fields.get("continue-on-error", "false") != "false":
+                raise WorkflowShapeError(f"job {job!r}: aggregated shards must propagate failures")
+            key, values = dimensions[0]
+            indices = {str(i) for i in range(1, len(values) + 1)}
+            if len(dimensions) != 1 or key != "shard" or set(values) != indices:
+                raise WorkflowShapeError(f"job {job!r}: aggregated shards must list each index from 1 to N")
+            continue
         for combination in itertools.product(*(values for _key, values in dimensions)):
             expanded = f"{name} ({', '.join(combination)})"
             if "," in expanded:
@@ -197,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             print(problem, file=sys.stderr)
         return 1
     count = len(expected_check_names(args.test_workflow.read_text()))
-    print(f"gate required checks match the {count} Unit Tests check runs")
+    print(f"gate required checks match the {count} required Unit Tests check runs")
     return 0
 
 

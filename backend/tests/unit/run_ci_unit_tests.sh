@@ -8,6 +8,7 @@ IGNORE_FILE="${SCRIPT_DIR}/.ci-ignore-paths"
 DOMAIN_ENVELOPE_RELEASE_PATH_FILE="${SCRIPT_DIR}/.domain-envelope-release-test-paths"
 SUITE="all"
 VALIDATE_ONLY=0
+CI_SHARD=""
 UNIT_TEST_WORKERS="${BACKEND_UNIT_TEST_WORKERS:-0}"
 UNIT_TEST_DURATIONS="${BACKEND_UNIT_TEST_DURATIONS:-25}"
 UNIT_TEST_JUNIT_XML="${BACKEND_UNIT_JUNIT_XML:-file_outputs/ci/backend-unit-junit.xml}"
@@ -15,13 +16,14 @@ UNIT_TEST_SUMMARY_FILE="${BACKEND_UNIT_SUMMARY_FILE:-file_outputs/ci/backend-uni
 
 usage() {
   cat <<'USAGE'
-Usage: run_ci_unit_tests.sh [--validate-only] [--suite SUITE] [--workers N] [--durations N] [--junitxml PATH]
+Usage: run_ci_unit_tests.sh [--validate-only] [--suite SUITE] [--shard INDEX/TOTAL] [--workers N] [--durations N] [--junitxml PATH]
 
 Suites:
   all                       Full unit suite with CI ignore paths and coverage.
   domain-envelope-release   Offline 0.7.0 domain-envelope release-gate unit slice.
 
 Options:
+  --shard INDEX/TOTAL       Partition the full suite and emit raw coverage for CI aggregation.
   --workers N               Run the full unit suite with pytest-xdist workers.
                             Use 0 for serial execution. Defaults to
                             BACKEND_UNIT_TEST_WORKERS or 0.
@@ -46,6 +48,10 @@ while (($#)); do
     --suite=*)
       SUITE="${1#--suite=}"
       shift
+      ;;
+    --shard)
+      CI_SHARD="${2:?--shard requires INDEX/TOTAL}"
+      shift 2
       ;;
     --workers)
       UNIT_TEST_WORKERS="${2:?--workers requires a value}"
@@ -182,13 +188,14 @@ case "${SUITE}" in
       --strict-markers
       "--durations=${UNIT_TEST_DURATIONS}"
       "--junitxml=${UNIT_TEST_JUNIT_XML}"
-      --cov=src
-      --cov-report=term-missing
-      --cov-report=html
-      --cov-report=xml:coverage.xml
-      --cov-fail-under=50
       "${ignore_args[@]}"
     )
+
+    if [[ -n "${CI_SHARD}" ]]; then
+      pytest_args+=(-p tests.ci_shard "--ci-shard=${CI_SHARD}" --cov --cov-config=tests/unit/ci.coveragerc --cov-report=)
+    else
+      pytest_args+=(--cov=src --cov-report=term-missing --cov-report=html --cov-report=xml:coverage.xml --cov-fail-under=50)
+    fi
 
     if ((UNIT_TEST_WORKERS > 0)); then
       pytest_args+=(-n "${UNIT_TEST_WORKERS}" --dist loadscope)

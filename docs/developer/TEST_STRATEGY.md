@@ -66,8 +66,17 @@ The `Unit Tests` workflow runs every backend test that can run in CI:
 - **Backend Integration Tests:** `tests/integration/` outside `persistence/`.
 - **Backend Persistence Tests:** `tests/integration/persistence/`.
 
-The contract, integration and persistence jobs run with PostgreSQL, Redis and
-Weaviate.
+CI hashes each collected pytest node ID (including parameter IDs) into one of
+four unit shards or eight persistence shards. Each persistence shard has its
+own PostgreSQL, Redis and Weaviate services. Contract and integration each run
+once with their own services. Vitest partitions the frontend suite by file
+across three runners using its native `--shard` option.
+
+The required checks **Backend Unit Tests**, **Backend Persistence Tests** and
+**Frontend Tests** each require their entire matrix to succeed. Unit shards
+upload raw coverage, JUnit XML and timing summaries. The unit aggregator
+combines all shard databases, produces XML and HTML reports, and enforces the
+50% threshold on combined coverage.
 
 The same workflow also runs the tooling tests:
 
@@ -81,9 +90,8 @@ The same workflow also runs the tooling tests:
 - the **Installer**, **Publish Artifact** and **OpenAI Agents Upgrade Gate** shell
   regression suites.
 
-Every job in the workflow is unconditional, and the agent PR gate waits for all
-of them: a red job fails the gate. (`main` has no branch protection, so the gate
-blocks a merge only because whoever merges reads the checks first.) The gate also
+The agent PR gate waits for the suite checks, including the three aggregators.
+(`main` has no branch protection, so the gate blocks a merge only because whoever merges reads the checks first.) The gate also
 runs its own script tests when their target files change; the slowest of them,
 `scripts/tests/test_agent_pr_gate_standalone_suites.sh`, copies the repository
 into a sandbox and runs the gate there, so it runs only when the gate changes.

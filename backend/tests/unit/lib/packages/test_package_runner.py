@@ -817,8 +817,10 @@ def test_package_runner_executes_alliance_weaviate_bindings_in_isolation(
 
 def test_package_runner_does_not_expose_removed_raw_file_output_binding(
     _shared_alliance_runner,
+    mocker,
 ):
     runner, env_manager = _shared_alliance_runner
+    ensure_environment = mocker.spy(env_manager, "ensure_environment")
 
     result = runner.execute_tool(
         "save_csv_file",
@@ -828,7 +830,7 @@ def test_package_runner_does_not_expose_removed_raw_file_output_binding(
     assert result.ok is False
     assert result.error is not None
     assert result.error.code == "tool_not_found"
-    _assert_isolated_python(env_manager)
+    ensure_environment.assert_not_called()
 
 
 def test_package_runner_executes_alliance_agr_curation_binding_in_isolation(

@@ -1,0 +1,4 @@
+[run]
+# Shards run in /app/backend. The reporting job runs from the checked-out backend/.
+relative_files = True
+source = src
