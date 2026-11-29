@@ -42,6 +42,9 @@ on:
       - 'docs/testing/executable-flow-graph-parity.json'
       - '.github/workflows/test.yml'
 
+permissions:
+  contents: read
+
 # Supersede checks only within the same PR and workflow. Give every non-PR
 # run its own group so pushes cannot evict running or pending validation.
 concurrency:
