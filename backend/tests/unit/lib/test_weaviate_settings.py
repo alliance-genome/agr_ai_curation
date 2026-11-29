@@ -47,12 +47,8 @@ class _Connection:
 
 
 @pytest.fixture(autouse=True)
-def _reset_settings_state(monkeypatch):
-    original_config = copy.deepcopy(settings._current_config)
-    original_connection = settings.connection_module._connection
-    yield
-    monkeypatch.setattr(settings, "_current_config", original_config)
-    monkeypatch.setattr(settings.connection_module, "_connection", original_connection)
+def _isolate_settings_state(monkeypatch):
+    monkeypatch.setattr(settings, "_current_config", copy.deepcopy(settings._current_config))
 
 
 def test_get_embedding_config_returns_copy():
