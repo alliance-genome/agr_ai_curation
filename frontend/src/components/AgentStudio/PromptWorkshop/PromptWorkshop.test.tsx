@@ -1606,8 +1606,8 @@ describe('PromptWorkshop', () => {
     expect(onVerifyRequest.mock.calls[0][0]).toContain('inspect current prompt/tool schemas')
     expect(onVerifyRequest.mock.calls[0][0]).toContain('draft for "Gene Specialist (Custom)"')
     expect(onVerifyRequest.mock.calls[0][0]).toContain('Agent ID: unsaved_draft')
-    expect(onVerifyRequest.mock.calls[0][0]).toContain('read_chunk span IDs')
-    expect(onVerifyRequest.mock.calls[0][0]).toContain('record_evidence(span_ids)')
+    expect(onVerifyRequest.mock.calls[0][0]).toContain('read_section/read_subsection/read_chunk numbered sentences (span_index)')
+    expect(onVerifyRequest.mock.calls[0][0]).toContain('record_evidence(selections=[{chunk_index, span_index}, ...])')
   }, 15000)
 
   it('opens a system-prompt discussion request with AI Chat', async () => {
@@ -1620,7 +1620,8 @@ describe('PromptWorkshop', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Discuss prompt changes with AI Chat' }))
     expect(onVerifyRequest).toHaveBeenCalledTimes(1)
     expect(onVerifyRequest.mock.calls[0][0]).toContain('Help me improve the SYSTEM PROMPT')
-    expect(onVerifyRequest.mock.calls[0][0]).toContain('record_evidence(span_ids)')
+    expect(onVerifyRequest.mock.calls[0][0]).toContain('read_section/read_subsection/read_chunk for numbered sentences (span_index)')
+    expect(onVerifyRequest.mock.calls[0][0]).toContain('record_evidence(selections=[{chunk_index, span_index}, ...])')
   })
 
   it('hides the AI Chat entry points when no handoff is available', async () => {
