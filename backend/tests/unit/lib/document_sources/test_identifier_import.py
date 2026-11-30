@@ -2903,3 +2903,392 @@ class TestIntakeCompensation(IntakeCompensationContract):
                 curator_token="curator-token",
             ),
         )
+
+
+def _assert_sanitized_provider_close_report(
+    capture_call: tuple[Exception, dict],
+    *,
+    expected_operation: str,
+    expected_exception_type: str,
+    forbidden_substrings: tuple[str, ...],
+) -> None:
+    exc, kwargs = capture_call
+    assert isinstance(exc, RuntimeError)
+    assert str(exc) == "Document-source provider close failed"
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    assert kwargs == {
+        "component": "identifier_import",
+        "operation": expected_operation,
+        "level": "warning",
+        "context": {"exception_type": expected_exception_type},
+        "fingerprint": [expected_operation, expected_exception_type],
+        "include_request": False,
+    }
+    serialized = repr(capture_call)
+    for forbidden in forbidden_substrings:
+        assert forbidden not in serialized
+
+
+class _TaskAttachingDispatchRecorder(_DispatchRecorder):
+    def __init__(self, executed: list[str]):
+        super().__init__()
+        self._executed = executed
+
+    async def dispatch_provider_markdown_execution(self, *, background_tasks, request):
+        await super().dispatch_provider_markdown_execution(
+            background_tasks=background_tasks,
+            request=request,
+        )
+        background_tasks.add_task(self._executed.append, request.document_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_broken", [False, True], ids=["reporter_ok", "reporter_broken"])
+async def test_import_identifiers_preserves_committed_result_and_background_tasks_when_normalization_close_fails(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    reporter_broken: bool,
+):
+    from src.lib.document_sources import identifier_import as module
+
+    close_secret = "private-close-url-secret-token"
+    curator_token = "curator-secret-bearer-token"
+    captures: list[tuple[Exception, dict]] = []
+
+    def _capture(exc, **kwargs):
+        captures.append((exc, kwargs))
+        if reporter_broken:
+            raise RuntimeError("private-reporter-boom")
+        return True
+
+    monkeypatch.setattr(module, "report_runtime_exception", _capture)
+
+    normalization_provider = _FakeProvider()
+    item_provider = _FakeProvider()
+
+    async def _failing_norm_aclose():
+        normalization_provider.closed = True
+        raise OSError(f"close failed for {close_secret} PMID:123")
+
+    normalization_provider.aclose = _failing_norm_aclose
+    providers = iter((normalization_provider, item_provider))
+
+    executed_tasks: list[str] = []
+    dispatch = _TaskAttachingDispatchRecorder(executed_tasks)
+    background_tasks = BackgroundTasks()
+    sessions: list[_FakeSession] = []
+
+    service = IdentifierImportService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: _FakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: next(providers),
+        create_document_fn=AsyncMock(return_value={"success": True}),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
+        get_document_fn=AsyncMock(return_value=None),
+        delete_document_fn=AsyncMock(return_value={"success": True}),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    with caplog.at_level("WARNING", logger=module.logger.name):
+        result = await service.import_identifiers(
+            background_tasks=background_tasks,
+            identifiers="PMID:123",
+            user={"sub": "user-1"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                provider_groups=("FBStaff",),
+                authorized_group_ids=("FB",),
+                curator_token=curator_token,
+            ),
+        )
+
+    assert result.requested_count == 1
+    assert result.imported_count == 1
+    assert result.error_count == 0
+    assert result.results[0].status == "imported"
+    assert normalization_provider.closed is True
+    assert item_provider.closed is True
+    assert len(background_tasks.tasks) == 1
+    await background_tasks()
+    assert executed_tasks == [result.results[0].document_id]
+
+    assert len(captures) == 1
+    forbidden = (close_secret, curator_token, "PMID:123", "private-reporter-boom")
+    _assert_sanitized_provider_close_report(
+        captures[0],
+        expected_operation="source_import_normalization_provider_close_failed",
+        expected_exception_type="OSError",
+        forbidden_substrings=forbidden,
+    )
+    warnings = [r for r in caplog.records if r.name == module.logger.name and r.levelname == "WARNING"]
+    assert len(warnings) == (2 if reporter_broken else 1)
+    assert all(getattr(r, "sentry_skip_event", False) is True for r in warnings)
+    assert all(text not in r.getMessage() for r in warnings for text in forbidden)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_broken", [False, True], ids=["reporter_ok", "reporter_broken"])
+async def test_resolve_identifiers_preserves_result_when_normalization_close_fails(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    reporter_broken: bool,
+):
+    from src.lib.document_sources import identifier_import as module
+
+    close_secret = "private-resolve-close-detail"
+    curator_token = "curator-resolve-secret-token"
+    captures: list[tuple[Exception, dict]] = []
+
+    def _capture(exc, **kwargs):
+        captures.append((exc, kwargs))
+        if reporter_broken:
+            raise RuntimeError("private-reporter-boom")
+        return True
+
+    monkeypatch.setattr(module, "report_runtime_exception", _capture)
+
+    normalization_provider = _FakeProvider()
+    item_provider = _FakeProvider()
+
+    async def _failing_norm_aclose():
+        normalization_provider.closed = True
+        raise RuntimeError(f"resolve close error {close_secret}")
+
+    normalization_provider.aclose = _failing_norm_aclose
+    providers = iter((normalization_provider, item_provider))
+
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: next(providers),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    with caplog.at_level("WARNING", logger=module.logger.name):
+        result = await service.resolve_identifiers(
+            identifiers="PMID:123",
+            user={"sub": "user-1"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                provider_groups=("FBStaff",),
+                authorized_group_ids=("FB",),
+                curator_token=curator_token,
+            ),
+        )
+
+    assert result.requested_count == 1
+    assert result.error_count == 0
+    assert result.results[0].status == "resolved"
+    assert normalization_provider.closed is True
+    assert item_provider.closed is True
+
+    assert len(captures) == 1
+    forbidden = (close_secret, curator_token, "PMID:123", "private-reporter-boom")
+    _assert_sanitized_provider_close_report(
+        captures[0],
+        expected_operation="source_resolve_normalization_provider_close_failed",
+        expected_exception_type="RuntimeError",
+        forbidden_substrings=forbidden,
+    )
+    warnings = [r for r in caplog.records if r.name == module.logger.name and r.levelname == "WARNING"]
+    assert len(warnings) == (2 if reporter_broken else 1)
+    assert all(getattr(r, "sentry_skip_event", False) is True for r in warnings)
+    assert all(text not in r.getMessage() for r in warnings for text in forbidden)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("import_mode", [True, False], ids=["import", "resolve"])
+async def test_provider_close_failure_during_primary_error_preserves_primary_exception(
+    tmp_path,
+    monkeypatch,
+    import_mode: bool,
+):
+    from src.lib.document_sources import identifier_import as module
+
+    captures: list[tuple[Exception, dict]] = []
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: captures.append((exc, kwargs)) or True,
+    )
+
+    normalization_provider = _FakeProvider()
+    item_provider = _FakeProvider()
+
+    async def _failing_norm_aclose():
+        normalization_provider.closed = True
+        raise OSError("private-norm-close-failure")
+
+    async def _failing_item_aclose():
+        item_provider.closed = True
+        raise ConnectionError("private-item-close-failure")
+
+    normalization_provider.aclose = _failing_norm_aclose
+    item_provider.aclose = _failing_item_aclose
+    providers = iter((normalization_provider, item_provider))
+
+    async def _primary_boom(**_kwargs):
+        raise ValueError("primary selector boom")
+
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: next(providers),
+        reference_import_selector=_primary_boom,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    common_kwargs = dict(
+        identifiers="PMID:123",
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token="curator-token",
+        ),
+    )
+
+    with pytest.raises(ValueError, match="primary selector boom"):
+        if import_mode:
+            await service.import_identifiers(background_tasks=BackgroundTasks(), **common_kwargs)
+        else:
+            await service.resolve_identifiers(**common_kwargs)
+
+    assert item_provider.closed is True
+    assert normalization_provider.closed is True
+    assert len(captures) == 2
+    _assert_sanitized_provider_close_report(
+        captures[0],
+        expected_operation=(
+            "source_import_provider_close_failed"
+            if import_mode
+            else "source_resolve_provider_close_failed"
+        ),
+        expected_exception_type="ConnectionError",
+        forbidden_substrings=("private-item-close-failure", "curator-token", "PMID:123"),
+    )
+    _assert_sanitized_provider_close_report(
+        captures[1],
+        expected_operation=(
+            "source_import_normalization_provider_close_failed"
+            if import_mode
+            else "source_resolve_normalization_provider_close_failed"
+        ),
+        expected_exception_type="OSError",
+        forbidden_substrings=("private-norm-close-failure", "curator-token", "PMID:123"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("import_mode", [True, False], ids=["import", "resolve"])
+async def test_per_item_provider_close_failure_reports_sanitized_event_without_dropping_result(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    import_mode: bool,
+):
+    from src.lib.document_sources import identifier_import as module
+
+    close_secret = "private-per-item-close-detail"
+    curator_token = "curator-per-item-secret"
+    captures: list[tuple[Exception, dict]] = []
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: captures.append((exc, kwargs)) or True,
+    )
+
+    normalization_provider = _FakeProvider()
+    item_provider = _FakeProvider()
+
+    async def _failing_item_aclose():
+        item_provider.closed = True
+        raise OSError(f"item close failed: {close_secret}")
+
+    item_provider.aclose = _failing_item_aclose
+    providers = iter((normalization_provider, item_provider))
+
+    executed_tasks: list[str] = []
+    dispatch = _TaskAttachingDispatchRecorder(executed_tasks)
+    background_tasks = BackgroundTasks()
+
+    service = IdentifierImportService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: _FakeSession([]),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: next(providers),
+        create_document_fn=AsyncMock(return_value={"success": True}),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-1"),
+        get_document_fn=AsyncMock(return_value=None),
+        delete_document_fn=AsyncMock(return_value={"success": True}),
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    common_kwargs = dict(
+        identifiers="PMID:123",
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token=curator_token,
+        ),
+    )
+
+    with caplog.at_level("WARNING", logger=module.logger.name):
+        if import_mode:
+            result = await service.import_identifiers(
+                background_tasks=background_tasks,
+                **common_kwargs,
+            )
+        else:
+            result = await service.resolve_identifiers(**common_kwargs)
+
+    assert item_provider.closed is True
+    assert normalization_provider.closed is True
+    assert result.requested_count == 1
+    assert result.error_count == 0
+    if import_mode:
+        assert result.imported_count == 1
+        assert result.results[0].status == "imported"
+        assert len(background_tasks.tasks) == 1
+        await background_tasks()
+        assert executed_tasks == [result.results[0].document_id]
+    else:
+        assert result.results[0].status == "resolved"
+
+    assert len(captures) == 1
+    forbidden = (close_secret, curator_token, "PMID:123")
+    _assert_sanitized_provider_close_report(
+        captures[0],
+        expected_operation=(
+            "source_import_provider_close_failed"
+            if import_mode
+            else "source_resolve_provider_close_failed"
+        ),
+        expected_exception_type="OSError",
+        forbidden_substrings=forbidden,
+    )
+    warnings = [r for r in caplog.records if r.name == module.logger.name and r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert getattr(warnings[0], "sentry_skip_event", False) is True
+    assert all(text not in warnings[0].getMessage() for text in forbidden)
