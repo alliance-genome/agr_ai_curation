@@ -3257,3 +3257,156 @@ async def test_undo_reports_sanitized_secondary_row_fail_error_once_and_reraises
         if record.levelno >= logging.ERROR and not getattr(record, "sentry_skip_event", False)
     ]
     assert promotable_errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+@pytest.mark.parametrize(
+    "retry_counts",
+    [
+        pytest.param((1, 1, 0), id="retry-clears-remaining"),
+        pytest.param((0, 0, 0), id="retry-zero-match"),
+    ],
+)
+async def test_rollback_incomplete_chunk_range_wipe_retains_failed_row_until_retry_succeeds(
+    monkeypatch, storage, caplog, reporter_raises, retry_counts,
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.lib.weaviate_client import chunks as weaviate_chunks
+
+    finishing = asyncio.Event()
+    retry_successful, retry_matches, retry_failed = retry_counts
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.side_effect = [
+        SimpleNamespace(successful=2, matches=3, failed=0),
+        SimpleNamespace(successful=retry_successful, matches=retry_matches, failed=retry_failed),
+    ]
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    report = Mock(side_effect=RuntimeError("sentry offline") if reporter_raises else None)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(supplement_add, "_delete_pieces", _REAL_DELETE_PIECES)
+    monkeypatch.setattr(weaviate_chunks, "get_connection", lambda **_kwargs: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_args, **_kwargs: (chunk_collection, MagicMock()),
+    )
+    _, provider = _provider(ROWS, GOOD)
+    _paper_lookup(monkeypatch)
+
+    async def checkpoint(stage):
+        if stage == "finishing":
+            finishing.set()
+            await asyncio.Future()
+
+    with caplog.at_level(logging.WARNING):
+        add = asyncio.create_task(_add(provider, [_chosen(20)], checkpoint))
+        await asyncio.wait_for(finishing.wait(), timeout=10)
+        add.cancel("deadline")
+        with pytest.raises(asyncio.CancelledError, match="deadline"):
+            await add
+
+    assert len(storage.inserted) == 1
+    retained = storage.inserted[0]
+    assert retained.status == "failed"
+    assert retained.chunk_index_start is not None and retained.chunk_index_end is not None
+    assert storage.deleted_rows == []
+    assert storage.removed_paths == []
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "supplement_add_cancelled_rollback_failed"
+    assert report.call_args.kwargs["include_request"] is False
+    assert report.call_args.kwargs["context"] == {"exception_type": "RuntimeError"}
+
+    leftover = supplement_add._Leftover.from_row(retained)
+    monkeypatch.setattr(supplement_add, "_paper_state", lambda *_: _paper(leftovers=(leftover,)))
+    result = await _add(provider, [_chosen(20)])
+
+    assert len(result.added) == 1
+    assert storage.deleted_rows == [retained.id]
+    assert set(leftover.paths).issubset(set(storage.removed_paths))
+    assert chunk_collection.data.delete_many.call_count == 2
+    report.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+@pytest.mark.parametrize(
+    "retry_counts",
+    [
+        pytest.param((1, 1, 0), id="retry-clears-remaining"),
+        pytest.param((0, 0, 0), id="retry-zero-match"),
+    ],
+)
+async def test_rollback_deleted_paper_incomplete_chunk_wipe_raises_and_retries_cleanly(
+    monkeypatch, storage, caplog, reporter_raises, retry_counts,
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.lib.weaviate_client import chunks as weaviate_chunks
+
+    finishing = asyncio.Event()
+    storage.paper_exists = False
+    retry_successful, retry_matches, retry_failed = retry_counts
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.side_effect = [
+        SimpleNamespace(successful=2, matches=3, failed=0),
+        SimpleNamespace(successful=retry_successful, matches=retry_matches, failed=retry_failed),
+    ]
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    report = Mock(side_effect=RuntimeError("sentry offline") if reporter_raises else None)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(
+        supplement_add, "_delete_pieces_of_deleted_paper", _REAL_DELETE_PIECES_OF_DELETED_PAPER,
+    )
+    monkeypatch.setattr(weaviate_chunks, "get_connection", lambda **_kwargs: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_args, **_kwargs: (chunk_collection, MagicMock()),
+    )
+    _, provider = _provider(ROWS, GOOD)
+    _paper_lookup(monkeypatch)
+
+    async def checkpoint(stage):
+        if stage == "finishing":
+            finishing.set()
+            await asyncio.Future()
+
+    with caplog.at_level(logging.WARNING):
+        add = asyncio.create_task(_add(provider, [_chosen(20)], checkpoint))
+        await asyncio.wait_for(finishing.wait(), timeout=10)
+        add.cancel("deadline")
+        with pytest.raises(asyncio.CancelledError, match="deadline"):
+            await add
+
+    assert storage.removed_paths == []
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "supplement_add_cancelled_rollback_failed"
+    assert report.call_args.kwargs["include_request"] is False
+    assert report.call_args.kwargs["context"] == {"exception_type": "RuntimeError"}
+
+    row = storage.inserted[0]
+    planned_paths = [row.source_markdown_path, row.processed_json_path]
+    await supplement_add._undo(
+        row.document_id, "owner-subject", [row.id], planned_paths, caller_reports_failure=True,
+    )
+    assert storage.removed_paths == planned_paths
+    assert chunk_collection.data.delete_many.call_count == 2
+    report.assert_called_once()

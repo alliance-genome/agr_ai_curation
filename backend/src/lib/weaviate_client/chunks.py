@@ -1600,6 +1600,37 @@ async def get_document_sections_hierarchical(
     return await asyncio.to_thread(_fetch)
 
 
+def _non_negative_int_count(delete_result: Any, field: str) -> int:
+    value = getattr(delete_result, field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Weaviate chunk delete returned invalid {field} count")
+    return int(value)
+
+
+def chunk_wipe_counts(delete_result: Any) -> tuple[int, int, int]:
+    """Return validated non-negative (successful, matches, failed) counts from delete_many."""
+    return (
+        _non_negative_int_count(delete_result, "successful"),
+        _non_negative_int_count(delete_result, "matches"),
+        _non_negative_int_count(delete_result, "failed"),
+    )
+
+
+def chunk_wipe_is_complete(chunks_deleted: int, chunks_matched: int, chunks_failed: int) -> bool:
+    """A bulk chunk wipe is complete only when zero failed and every matched chunk was deleted."""
+    return chunks_failed == 0 and chunks_deleted == chunks_matched
+
+
+def _require_complete_chunk_wipe(delete_result: Any, *, scope: str) -> int:
+    chunks_deleted, chunks_matched, chunks_failed = chunk_wipe_counts(delete_result)
+    if not chunk_wipe_is_complete(chunks_deleted, chunks_matched, chunks_failed):
+        raise RuntimeError(
+            f"Incomplete chunk deletion for {scope} "
+            f"(deleted={chunks_deleted}, matched={chunks_matched}, failed={chunks_failed})"
+        )
+    return chunks_deleted
+
+
 def delete_chunk_range(
     document_id: str,
     user_id: str,
@@ -1638,9 +1669,7 @@ def delete_chunk_range(
                 & Filter.by_property("chunkIndex").less_or_equal(end)
             )
         )
-    if result.failed:
-        raise RuntimeError(f"{result.failed} pieces of a range could not be deleted")
-    return int(result.successful)
+    return _require_complete_chunk_wipe(result, scope="a range")
 
 
 def delete_pieces_of_deleted_paper(
@@ -1671,9 +1700,7 @@ def delete_pieces_of_deleted_paper(
     with connection.session(caller_reports_failure=caller_reports_failure) as client:
         chunk_collection, _ = get_user_collections(client, user_id)
         result = chunk_collection.data.delete_many(where=Filter.by_property("documentId").equal(document_id))
-    if result.failed:
-        raise RuntimeError(f"{result.failed} pieces of a deleted paper could not be deleted")
-    return int(result.successful)
+    return _require_complete_chunk_wipe(result, scope="a deleted paper")
 
 
 def delete_chunks(document_id: str, user_id: str) -> Dict[str, Any]:

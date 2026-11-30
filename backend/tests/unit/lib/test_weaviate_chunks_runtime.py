@@ -895,3 +895,97 @@ async def test_hybrid_search_transient_retry_budget_spans_lexical_first_attempts
         record for record in caplog.records
         if getattr(record, "operation", None) == "weaviate_hybrid_search_transient_retry"
     ]) == 1
+
+
+def _call_wipe_helper(helper_name: str, document_id: str, user_id: str) -> int:
+    if helper_name == "delete_chunk_range":
+        return chunks.delete_chunk_range(document_id, user_id, start=3, end=5)
+    assert helper_name == "delete_pieces_of_deleted_paper"
+    return chunks.delete_pieces_of_deleted_paper(document_id, user_id)
+
+
+def _connection_accepting_caller_reports(client):
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        yield client
+
+    connection = MagicMock()
+    connection.session.side_effect = _session
+    return connection
+
+
+@pytest.mark.parametrize("helper_name", ["delete_chunk_range", "delete_pieces_of_deleted_paper"])
+@pytest.mark.parametrize(
+    ("successful", "matches", "failed"),
+    [
+        pytest.param(3, 3, 0, id="complete-delete"),
+        pytest.param(0, 0, 0, id="zero-match-retry"),
+    ],
+)
+def test_chunk_wipe_helpers_succeed_on_complete_and_zero_match_deletes(
+    helper_name, successful, matches, failed,
+):
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.return_value = SimpleNamespace(
+        successful=successful, matches=matches, failed=failed,
+    )
+    connection = _connection_accepting_caller_reports(MagicMock())
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunk_collection, MagicMock())):
+        deleted = _call_wipe_helper(helper_name, "doc-1", "user-1")
+
+    assert deleted == successful
+    chunk_collection.data.delete_many.assert_called_once()
+
+
+@pytest.mark.parametrize("helper_name", ["delete_chunk_range", "delete_pieces_of_deleted_paper"])
+@pytest.mark.parametrize(
+    ("successful", "matches", "failed"),
+    [
+        pytest.param(2, 3, 0, id="unaccounted-match"),
+        pytest.param(2, 3, 1, id="partial-failure"),
+        pytest.param(3, 3, 1, id="reported-failure-with-equal-counts"),
+        pytest.param(3, 2, 0, id="deleted-exceeds-matches"),
+    ],
+)
+def test_chunk_wipe_helpers_reject_incomplete_counts(helper_name, successful, matches, failed):
+    user_id = "fake-private-curator"
+    document_id = "dddddddd-0000-0000-0000-000000001769"
+    private_detail = "fake-private-object-detail"
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.return_value = SimpleNamespace(
+        successful=successful, matches=matches, failed=failed, objects=[private_detail],
+    )
+    connection = _connection_accepting_caller_reports(MagicMock())
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunk_collection, MagicMock())):
+        with pytest.raises(RuntimeError, match="Incomplete chunk deletion") as raised:
+            _call_wipe_helper(helper_name, document_id, user_id)
+
+    for sensitive in (user_id, document_id, private_detail):
+        assert sensitive not in str(raised.value)
+
+
+@pytest.mark.parametrize("helper_name", ["delete_chunk_range", "delete_pieces_of_deleted_paper"])
+@pytest.mark.parametrize(
+    ("delete_result", "expected_exc"),
+    [
+        pytest.param(SimpleNamespace(successful=2, failed=0), AttributeError, id="missing-matches"),
+        pytest.param(SimpleNamespace(successful=None, matches=0, failed=0), ValueError, id="none-count"),
+        pytest.param(SimpleNamespace(successful=True, matches=1, failed=0), ValueError, id="bool-count"),
+        pytest.param(SimpleNamespace(successful=-1, matches=-1, failed=0), ValueError, id="negative-counts"),
+        pytest.param(SimpleNamespace(successful=0, matches=0, failed=-1), ValueError, id="negative-failed"),
+        pytest.param(SimpleNamespace(successful="2", matches="2", failed="0"), ValueError, id="string-counts"),
+    ],
+)
+def test_chunk_wipe_helpers_reject_missing_or_invalid_counts(helper_name, delete_result, expected_exc):
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.return_value = delete_result
+    connection = _connection_accepting_caller_reports(MagicMock())
+
+    with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunk_collection, MagicMock())):
+        with pytest.raises(expected_exc):
+            _call_wipe_helper(helper_name, "doc-1", "user-1")
