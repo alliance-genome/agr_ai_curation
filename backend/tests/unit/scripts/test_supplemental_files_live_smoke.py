@@ -302,10 +302,43 @@ def test_select_supplement_only_probe_tiers_and_clue_redaction():
 def test_partition_chunks_by_file_handles_boundary_and_markdown():
     smoke = _load_smoke_module()
     chunks = [
-        {"chunk_index": 0, "content": "Introduction: This main manuscript investigates embryonic polarity."},
-        {"chunk_index": 1, "content": "Results: We measured wild-type phenotypes across five replicates."},
-        {"chunk_index": 2, "content": "Supplementary Figure S1 shows strain ZYX-9012 confocal imaging."},
-        {"chunk_index": 3, "content": "| Primer | Sequence |\n| QRT-4481 | ACGTACGTACGT |"},
+        {
+            "id": "c-0",
+            "chunk_index": 0,
+            "content": "Introduction: This main manuscript investigates embryonic polarity.",
+            "metadata": {"character_count": 67, "word_count": 8},
+        },
+        {
+            "id": "c-1",
+            "chunk_index": 1,
+            "content": "Results: We measured wild-type phenotypes across five replicates.",
+            "metadata": {"character_count": 65, "word_count": 9},
+        },
+        {
+            "id": "c-2",
+            "chunk_index": 2,
+            "content": "Supplementary Figure S1 shows strain ZYX-9012 confocal imaging.",
+            "metadata": {"character_count": 63, "word_count": 9},
+        },
+        {
+            "id": "c-3",
+            "chunk_index": 3,
+            "content": "Supplementary Table S1 details reagent KLM-5501 concentrations.",
+            "metadata": {"character_count": 63, "word_count": 8},
+        },
+        {
+            # Tail boilerplate echoing main manuscript must NOT swallow the supplement!
+            "id": "c-4",
+            "chunk_index": 4,
+            "content": "This main manuscript investigates embryonic polarity.",
+            "metadata": {"character_count": 53, "word_count": 7},
+        },
+        {
+            "id": "c-5",
+            "chunk_index": 5,
+            "content": "| Primer | Sequence |\n| QRT-4481 | ACGTACGTACGT |",
+            "metadata": {"character_count": 49, "word_count": 9},
+        },
     ]
     main_md = (
         "# Introduction\nThis main manuscript investigates embryonic polarity.\n\n"
@@ -316,12 +349,65 @@ def test_partition_chunks_by_file_handles_boundary_and_markdown():
         main_file_id="main-fid",
         initial_supplement_file_id="init-fid",
         attach_supplement_file_id="attach-fid",
-        chunk_count_before_attach=3,
+        before_chunk_ids={"c-0", "c-1", "c-2", "c-3", "c-4"},
         main_source_markdown=main_md,
     )
     assert [c["chunk_index"] for c in grouped["main-fid"]] == [0, 1]
-    assert [c["chunk_index"] for c in grouped["init-fid"]] == [2]
-    assert [c["chunk_index"] for c in grouped["attach-fid"]] == [3]
+    assert [c["chunk_index"] for c in grouped["init-fid"]] == [2, 3, 4]
+    assert [c["chunk_index"] for c in grouped["attach-fid"]] == [5]
+
+
+def test_select_secondary_supplement_prefers_non_pdf_office():
+    smoke = _load_smoke_module()
+    listing = {
+        "main_status": "ready",
+        "files": [
+            {
+                "provider_file_id": "s2-pdf",
+                "display_name": "MOESM2.pdf",
+                "file_role": "supplement",
+                "format": "pdf",
+                "status": "ready",
+                "tickable": True,
+                "converted_md5": "c-pdf",
+                "check": {"status": "passed"},
+            },
+            {
+                "provider_file_id": "s2-xlsx",
+                "display_name": "MOESM3.xlsx",
+                "file_role": "supplement",
+                "format": "xlsx",
+                "status": "ready",
+                "tickable": True,
+                "converted_md5": "c-xlsx",
+                "check": {"status": "passed"},
+            },
+        ],
+    }
+    chosen = smoke.select_secondary_supplement(listing)
+    assert chosen["provider_file_id"] == "s2-xlsx"
+
+
+def test_probe_viewer_text_fallback_verifies_presence_in_chunks():
+    smoke = _load_smoke_module()
+    supp_file = {"file_id": "fid-attach", "display_name": "MOESM2.docx", "display_mode": "text"}
+    probe = smoke._select_probe_with_viewer_text_fallback(
+        supplement_file=supp_file,
+        supplement_chunks=[{"chunk_index": 10, "content": "Short."}],
+        main_text="Main paper discusses standard fruit fly wing assays.",
+        viewer_blocks=[
+            {
+                "section_title": "Supplementary Table 1",
+                "text": "Reagent VEX-9942 was validated across triplicate larval cohorts.",
+            }
+        ],
+        all_document_chunks=[
+            {"chunk_index": 0, "content": "Main paper discusses standard fruit fly wing assays."},
+            {"chunk_index": 10, "content": "Reagent VEX-9942 was validated across triplicate larval cohorts."},
+        ],
+    )
+    assert probe is not None
+    assert probe.probe_term == "VEX-9942"
 
 
 def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str | None = None):
@@ -722,22 +808,28 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
         if method == "GET" and f"/weaviate/documents/{doc1_id}/chunks" in url:
             base_chunks = [
                 {
+                    "id": "doc1-chunk-0",
                     "chunk_index": 0,
                     "sectionTitle": "Main Paper",
                     "content": "Main manuscript discusses wild-type fruit fly wings.",
+                    "metadata": {"character_count": 52, "word_count": 7},
                 },
                 {
+                    "id": "doc1-chunk-1",
                     "chunk_index": 1,
                     "sectionTitle": "Supplement S1 Methods",
                     "content": "Supplement S1 PDF details allele PDF-3391 lethality assays.",
+                    "metadata": {"character_count": 59, "word_count": 8},
                 },
             ]
             if state["doc1_attached"]:
                 base_chunks.append(
                     {
+                        "id": "doc1-chunk-2",
                         "chunk_index": 2,
                         "sectionTitle": "Dataset S1 Table",
                         "content": "Dataset S1 reports probe XYL-7741 in mutant larvae.",
+                        "metadata": {"character_count": 51, "word_count": 8},
                     }
                 )
             return resp(
@@ -757,14 +849,18 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
         if method == "GET" and f"/weaviate/documents/{doc2_id}/chunks" in url:
             sec_chunks = [
                 {
+                    "id": "doc2-chunk-0",
                     "chunk_index": 0,
                     "sectionTitle": "Paper Two",
                     "content": "Second manuscript describes zebrafish heart valves.",
+                    "metadata": {"character_count": 51, "word_count": 6},
                 },
                 {
+                    "id": "doc2-chunk-1",
                     "chunk_index": 1,
                     "sectionTitle": "Table S1",
                     "content": "Table S1 lists reagent ZEB-8810 for RNAi validation.",
+                    "metadata": {"character_count": 52, "word_count": 8},
                 },
             ]
             return resp(
@@ -828,8 +924,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                         "evidence_records": [
                             {
                                 "evidence_record_id": "ev-flow-1",
-                                "file_id": supp1_pdf_fid,
-                                "verified_quote": "Supplement S1 PDF details allele PDF-3391 lethality assays.",
+                                "file_id": supp1_xlsx_fid,
+                                "verified_quote": "Dataset S1 reports probe XYL-7741 in mutant larvae.",
                             }
                         ],
                     },
@@ -841,7 +937,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "download_url": "/api/files/file-out-1/download",
                         },
                     },
-                    {"type": "TEXT_MESSAGE_CONTENT", "content": "Extracted PDF-3391 from Supplement S1.pdf."},
+                    {"type": "TEXT_MESSAGE_CONTENT", "content": "Extracted XYL-7741 from Dataset S1.docx."},
                     {
                         "type": "FLOW_FINISHED",
                         "data": {
@@ -855,7 +951,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
             return resp(200, raw_text=sse)
 
         if method == "GET" and url.endswith("/api/files/file-out-1/download"):
-            return resp(200, [{"item": "PDF-3391", "evidence_record_ids": ["ev-flow-1"]}])
+            return resp(200, [{"item": "XYL-7741", "evidence_record_ids": ["ev-flow-1"]}])
 
         if method == "GET" and "/api/flows/runs/flow-run-1/evidence/export" in url:
             return resp(
@@ -870,8 +966,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "evidence_records": [
                                 {
                                     "evidence_record_id": "ev-flow-1",
-                                    "file_id": supp1_pdf_fid,
-                                    "verified_quote": "Supplement S1 PDF details allele PDF-3391 lethality assays.",
+                                    "file_id": supp1_xlsx_fid,
+                                    "verified_quote": "Dataset S1 reports probe XYL-7741 in mutant larvae.",
                                 }
                             ],
                         }
@@ -1058,9 +1154,9 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
     assert evidence["stages"]["stage3_chat"]["probe_term"] == "XYL-7741"
     assert evidence["stages"]["stage3_chat"]["trace_id"] == "trace-supp-1"
 
-    # Stage 4 flow verified against PDF supplement
-    assert evidence["stages"]["stage4_flow"]["probe_term"] == "PDF-3391"
-    assert ids["supp1_pdf_fid"] in evidence["stages"]["stage4_flow"]["quoted_supplement_file_ids"]
+    # Stage 4 flow verified against guaranteed attached-supplement probe
+    assert evidence["stages"]["stage4_flow"]["probe_term"] == "XYL-7741"
+    assert ids["supp1_xlsx_fid"] in evidence["stages"]["stage4_flow"]["quoted_supplement_file_ids"]
 
     # Stage 5 batch verified for both documents
     s5 = evidence["stages"]["stage5_batch"]

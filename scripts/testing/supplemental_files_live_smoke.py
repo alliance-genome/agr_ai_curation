@@ -311,7 +311,11 @@ def select_primary_supplements(
 
 
 def select_secondary_supplement(listing: Mapping[str, Any]) -> Dict[str, Any]:
-    """Select the first ready, tickable, check-passed supplement for the secondary paper."""
+    """Select a ready, tickable, check-passed supplement for the secondary paper.
+
+    Prefers a non-PDF (Office/text) supplement when available so `/files/{id}/text`
+    provides exact display blocks for cross-checking chunks and probe selection.
+    """
     main_status = str(listing.get("main_status") or "").strip().lower()
     dev_smoke.require(
         main_status == "ready",
@@ -331,7 +335,10 @@ def select_secondary_supplement(listing: Mapping[str, Any]) -> Dict[str, Any]:
             f"found 0 out of {len(files)} listed files."
         ),
     )
-    return ready_supps[0]
+    return next(
+        (item for item in ready_supps if str(item.get("format") or "").strip().lower() != "pdf"),
+        ready_supps[0],
+    )
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -401,15 +408,16 @@ def partition_chunks_by_file(
     initial_supplement_file_id: str,
     attach_supplement_file_id: Optional[str] = None,
     chunk_count_before_attach: Optional[int] = None,
+    before_chunk_ids: Optional[Iterable[str]] = None,
     main_source_markdown: str = "",
     text_by_file_id: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, list[Dict[str, Any]]]:
     """Partition document chunks into per-file lists.
 
-    Uses explicit file_id metadata if present; otherwise uses the exact
-    pre-attach chunk_index boundary for the attached supplement and matches
-    contiguous chunk ranges against main_source_markdown / viewer text blocks
-    to separate main vs initial supplement chunks.
+    Uses explicit file_id metadata if present; otherwise uses exact pre-attach
+    chunk IDs (or chunk_index boundary) for the attached supplement and finds
+    the optimal contiguous split separating main paper chunks from initial
+    supplement chunks against main_source_markdown / viewer text blocks.
     """
     ordered = sorted(
         (dict(chunk) for chunk in chunks),
@@ -434,7 +442,17 @@ def partition_chunks_by_file(
         return grouped
 
     pre_attach_chunks: list[Dict[str, Any]] = []
-    if attach_supplement_file_id and chunk_count_before_attach is not None:
+    before_id_set = {str(cid).strip() for cid in (before_chunk_ids or ()) if str(cid).strip()}
+    if attach_supplement_file_id and before_id_set:
+        for chunk in ordered:
+            cid = str(chunk.get("id") or "").strip()
+            if cid and cid in before_id_set:
+                pre_attach_chunks.append(chunk)
+            elif not cid and chunk_count_before_attach is not None and _chunk_index(chunk, 0) < chunk_count_before_attach:
+                pre_attach_chunks.append(chunk)
+            else:
+                grouped[attach_supplement_file_id].append(chunk)
+    elif attach_supplement_file_id and chunk_count_before_attach is not None:
         for chunk in ordered:
             if _chunk_index(chunk, 0) >= chunk_count_before_attach:
                 grouped[attach_supplement_file_id].append(chunk)
@@ -449,39 +467,98 @@ def partition_chunks_by_file(
     normalized_main = _normalize_for_corpus_match(main_source_markdown)
     initial_text = _normalize_for_corpus_match((text_by_file_id or {}).get(initial_supplement_file_id, ""))
 
-    # Main file chunks occupy a contiguous prefix 0..split_idx-1, followed by
-    # initial_supplement chunks in split_idx..len(pre_attach_chunks)-1.
-    last_main_pos = -1
-    if normalized_main:
-        for idx, chunk in enumerate(pre_attach_chunks):
-            content = _chunk_content(chunk)
-            if _chunk_matches_text_corpus(content, normalized_main):
-                last_main_pos = idx
-            elif initial_text and _chunk_matches_text_corpus(content, initial_text):
-                # Once we hit content matching the initial supplement, stop extending main.
-                break
+    # Find the optimal contiguous split point `split_idx` separating main paper
+    # chunks [0:split_idx] from initial_supplement chunks [split_idx:n].
+    # Scoring every candidate boundary prevents a single boilerplate/license line
+    # at the end of a supplement that overlaps main_source_markdown from pulling
+    # the entire supplement into the main bucket.
+    n = len(pre_attach_chunks)
+    if normalized_main or initial_text:
+        in_main = [
+            _chunk_matches_text_corpus(_chunk_content(chunk), normalized_main) if normalized_main else False
+            for chunk in pre_attach_chunks
+        ]
+        in_init = [
+            _chunk_matches_text_corpus(_chunk_content(chunk), initial_text) if initial_text else False
+            for chunk in pre_attach_chunks
+        ]
 
-    if last_main_pos >= 0 and last_main_pos < len(pre_attach_chunks) - 1:
-        split_idx = last_main_pos + 1
-    elif initial_text:
-        # Fallback: find first chunk matching initial_supplement's viewer text.
-        first_supp_pos = next(
-            (
-                idx
-                for idx, chunk in enumerate(pre_attach_chunks)
-                if _chunk_matches_text_corpus(_chunk_content(chunk), initial_text)
-            ),
-            len(pre_attach_chunks),
-        )
-        split_idx = first_supp_pos
+        # Prefix sums for O(n) boundary scoring.
+        prefix_main_only = [0] * (n + 1)
+        prefix_not_init = [0] * (n + 1)
+        suffix_supp_score = [0] * (n + 1)
+        for i in range(n):
+            prefix_main_only[i + 1] = prefix_main_only[i] + (1 if (in_main[i] and not in_init[i]) else 0)
+            prefix_not_init[i + 1] = prefix_not_init[i] + (1 if not in_init[i] else 0)
+        for i in range(n - 1, -1, -1):
+            if normalized_main and initial_text:
+                gain = 2 if in_init[i] else (1 if not in_main[i] else 0)
+            elif normalized_main:
+                gain = 1 if not in_main[i] else 0
+            else:
+                gain = 1 if in_init[i] else 0
+            suffix_supp_score[i] = suffix_supp_score[i + 1] + gain
+
+        best_split = n
+        best_score = -1
+        for candidate in range(1, n + 1):
+            left_score = prefix_main_only[candidate] if normalized_main else prefix_not_init[candidate]
+            score = left_score + suffix_supp_score[candidate]
+            # Prefer a split with strictly better score; on exact ties prefer keeping
+            # the main boundary as far right as needed for main chunks.
+            if score > best_score or (score == best_score and candidate < n and best_split == n):
+                best_score = score
+                best_split = candidate
+        split_idx = best_split
     else:
-        # Last resort: if main_source_markdown matched everything, keep all in main
-        # so the caller's non-empty supplement-chunk assertion catches the bug truthfully.
-        split_idx = len(pre_attach_chunks)
+        split_idx = n
 
     grouped[main_file_id] = pre_attach_chunks[:split_idx]
     grouped[initial_supplement_file_id] = pre_attach_chunks[split_idx:]
     return grouped
+
+
+def _select_probe_with_viewer_text_fallback(
+    *,
+    supplement_file: Mapping[str, Any],
+    supplement_chunks: Sequence[Mapping[str, Any]],
+    main_text: str,
+    other_files_text: str = "",
+    viewer_blocks: Optional[Sequence[Mapping[str, Any]]] = None,
+    all_document_chunks: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[SupplementProbe]:
+    """Extract a supplemental-only probe from chunks, falling back to viewer /text blocks."""
+    probe = select_supplement_only_probe(
+        supplement_file=supplement_file,
+        supplement_chunks=supplement_chunks,
+        main_text=main_text,
+        other_files_text=other_files_text,
+    )
+    if probe is not None or not viewer_blocks:
+        return probe
+
+    synthetic_chunks = [
+        {
+            "chunk_index": idx,
+            "sectionTitle": str(block.get("section_title") or block.get("parent_section") or "").strip(),
+            "content": str(block.get("text") or "").strip(),
+        }
+        for idx, block in enumerate(viewer_blocks)
+        if isinstance(block, Mapping) and str(block.get("text") or "").strip()
+    ]
+    fallback_probe = select_supplement_only_probe(
+        supplement_file=supplement_file,
+        supplement_chunks=synthetic_chunks,
+        main_text=main_text,
+        other_files_text=other_files_text,
+    )
+    if fallback_probe is None:
+        return None
+    if all_document_chunks is not None:
+        chunks_blob = "\n".join(_chunk_content(c) for c in all_document_chunks).lower()
+        if fallback_probe.probe_term.lower() not in chunks_blob:
+            return None
+    return fallback_probe
 
 
 def _clean_candidate_token(raw: str) -> str:
@@ -1267,9 +1344,13 @@ def validate_viewer_file_endpoints(
     headers: Dict[str, str],
     checks: list[Dict[str, Any]],
     step_prefix: str,
-) -> Dict[str, str]:
-    """Validate /content for PDF files and /text for text files; return text_by_file_id."""
+) -> tuple[Dict[str, str], Dict[str, list[Dict[str, Any]]]]:
+    """Validate /content for PDF files and /text for text files.
+
+    Returns `(text_by_file_id, blocks_by_file_id)`.
+    """
     text_by_file_id: Dict[str, str] = {}
+    blocks_by_file_id: Dict[str, list[Dict[str, Any]]] = {}
     for file_ref in viewer_files:
         if str(file_ref.get("status") or "").strip().lower() != "ready":
             continue
@@ -1325,6 +1406,7 @@ def validate_viewer_file_endpoints(
                 if isinstance(block, Mapping) and block.get("text")
             )
             text_by_file_id[file_id] = combined_text
+            blocks_by_file_id[file_id] = [dict(b) for b in blocks if isinstance(b, Mapping)]
             dev_smoke.append_check(
                 checks,
                 step=f"{step_prefix}_viewer_text:{file_id}",
@@ -1338,7 +1420,7 @@ def validate_viewer_file_endpoints(
                     "text_chars": len(combined_text),
                 },
             )
-    return text_by_file_id
+    return text_by_file_id, blocks_by_file_id
 
 
 def fetch_all_document_chunks(
@@ -2291,7 +2373,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             ),
         )
 
-        text_by_file_id = validate_viewer_file_endpoints(
+        text_by_file_id, blocks_by_file_id = validate_viewer_file_endpoints(
             base_url=base_url,
             document_id=primary_doc_id,
             viewer_files=ready_viewer_files,
@@ -2320,12 +2402,16 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             ),
         )
 
+        before_chunk_ids = {
+            str(c.get("id") or "").strip() for c in pre_attach_chunks if str(c.get("id") or "").strip()
+        }
         grouped_primary_chunks = partition_chunks_by_file(
             primary_chunks,
             main_file_id=main_file_id,
             initial_supplement_file_id=initial_supp_file_id,
             attach_supplement_file_id=attach_supp_file_id,
             chunk_count_before_attach=chunk_boundary_before_attach,
+            before_chunk_ids=before_chunk_ids,
             main_source_markdown=primary_main_markdown,
             text_by_file_id=text_by_file_id,
         )
@@ -2343,33 +2429,41 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             f"Expected attach supplement ({attach_supp_file_id}) chunks > 0",
         )
 
+        # Primary probe: compare attached supplement chunks against ALL pre-attach
+        # chunks + main source markdown so the probe is 100% guaranteed to exist
+        # ONLY in the attached supplement (nowhere in main paper or initial supplement).
+        pre_attach_all_text = "\n".join(
+            [primary_main_markdown, *(_chunk_content(c) for c in pre_attach_chunks)]
+        )
+        attach_probe = _select_probe_with_viewer_text_fallback(
+            supplement_file=viewer_by_id[attach_supp_file_id],
+            supplement_chunks=attach_supp_chunks,
+            main_text=pre_attach_all_text,
+            viewer_blocks=blocks_by_file_id.get(attach_supp_file_id),
+            all_document_chunks=primary_chunks,
+        )
+
         combined_main_text = "\n".join(
             [primary_main_markdown, *(_chunk_content(c) for c in main_chunks)]
         )
-        initial_supp_text = "\n".join(_chunk_content(c) for c in initial_supp_chunks)
         attach_supp_text = "\n".join(_chunk_content(c) for c in attach_supp_chunks)
-
-        initial_probe = select_supplement_only_probe(
+        initial_probe = _select_probe_with_viewer_text_fallback(
             supplement_file=viewer_by_id[initial_supp_file_id],
             supplement_chunks=initial_supp_chunks,
             main_text=combined_main_text,
             other_files_text=attach_supp_text,
-        )
-        attach_probe = select_supplement_only_probe(
-            supplement_file=viewer_by_id[attach_supp_file_id],
-            supplement_chunks=attach_supp_chunks,
-            main_text=combined_main_text,
-            other_files_text=initial_supp_text,
+            viewer_blocks=blocks_by_file_id.get(initial_supp_file_id),
+            all_document_chunks=primary_chunks,
         )
         dev_smoke.require(
-            initial_probe is not None or attach_probe is not None,
+            attach_probe is not None or initial_probe is not None,
             "Could not extract a supplemental-only probe term from either primary supplement",
         )
 
-        # Prefer attach_supplement (Office/text) for Chat and initial_supplement (PDF) for Flow
-        # so both supplement modalities are exercised live, with clean fallback if only one yielded a probe.
+        # Prefer the 100%-guaranteed attached-supplement probe for Stages 3 & 4
+        # (falling back to initial_probe only if attach_probe could not be extracted).
         chat_probe = attach_probe or initial_probe
-        flow_probe = initial_probe or attach_probe
+        flow_probe = attach_probe or initial_probe
         assert chat_probe is not None and flow_probe is not None
 
         evidence["stages"]["stage2_viewer_chunks_and_probes"] = {
@@ -2529,7 +2623,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 f"Secondary supplement {sec_supp_file_id} not in ready viewer files: {sorted(sec_viewer_by_id)}",
             )
 
-            sec_text_by_file_id = validate_viewer_file_endpoints(
+            sec_text_by_file_id, sec_blocks_by_file_id = validate_viewer_file_endpoints(
                 base_url=base_url,
                 document_id=secondary_doc_id,
                 viewer_files=sec_ready_files,
@@ -2565,13 +2659,25 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     f"supp={len(grouped_sec_chunks[sec_supp_file_id])}"
                 ),
             )
-            sec_probe = select_supplement_only_probe(
+            sec_main_comparison = "\n".join(
+                [sec_main_markdown, *(_chunk_content(c) for c in grouped_sec_chunks[sec_main_file_id])]
+            )
+            sec_probe = _select_probe_with_viewer_text_fallback(
                 supplement_file=sec_viewer_by_id[sec_supp_file_id],
                 supplement_chunks=grouped_sec_chunks[sec_supp_file_id],
-                main_text="\n".join(
-                    [sec_main_markdown, *(_chunk_content(c) for c in grouped_sec_chunks[sec_main_file_id])]
-                ),
+                main_text=sec_main_comparison,
+                viewer_blocks=sec_blocks_by_file_id.get(sec_supp_file_id),
+                all_document_chunks=sec_chunks,
             )
+            dev_smoke.require(
+                sec_probe is not None,
+                f"Could not extract a supplemental-only probe term for secondary paper {secondary_doc_id}",
+            )
+            if sec_main_markdown:
+                dev_smoke.require(
+                    sec_probe.probe_term.lower() not in sec_main_markdown.lower(),
+                    f"Secondary probe {sec_probe.probe_term!r} unexpectedly appeared in main source_markdown",
+                )
 
             print_step("Stage 5: Creating, validating, and running two-document supplemental batch")
             batch_flow_id = dev_smoke.create_flow(
