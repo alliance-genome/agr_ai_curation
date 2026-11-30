@@ -1654,6 +1654,17 @@ def ask_streaming_chat_about_supplement(
     return summary
 
 
+_FLOW_STEP_GOAL_SAFE_MAX_CHARS = 450
+_FLOW_TASK_INSTRUCTIONS_SAFE_MAX_CHARS = 4500
+
+
+def _truncate_for_limit(text: str, max_chars: int) -> str:
+    cleaned = _normalize_whitespace(text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
 def build_supplement_flow_definition(
     *,
     probe: Optional[SupplementProbe] = None,
@@ -1667,20 +1678,27 @@ def build_supplement_flow_definition(
     file and extract one evidence-backed item from it.
     """
     if probe is not None:
-        task_instructions = (
-            f"Read the attached supplemental file '{probe.display_name}' "
-            f"(around {probe.context_clue}). "
-            "Identify the exact verbatim token or item belonging at [TARGET_ITEM] in that "
-            "supplemental passage. Call record_evidence on the sentence in that supplemental "
-            "file containing that exact item, stage exactly ONE generic object whose label "
-            "includes that exact verbatim token and references the returned evidence_record_id, "
-            "and save the canonical JSON output file."
+        short_name = _truncate_for_limit(probe.display_name, 80)
+        short_clue = _truncate_for_limit(probe.context_clue, 140)
+        task_instructions = _truncate_for_limit(
+            (
+                f"Read the attached supplemental file '{probe.display_name}' "
+                f"(around {probe.context_clue}). "
+                "Identify the exact verbatim token or item belonging at [TARGET_ITEM] in that "
+                "supplemental passage. Call record_evidence on the sentence in that supplemental "
+                "file containing that exact item, stage exactly ONE generic object whose label "
+                "includes that exact verbatim token and references the returned evidence_record_id, "
+                "and save the canonical JSON output file."
+            ),
+            _FLOW_TASK_INSTRUCTIONS_SAFE_MAX_CHARS,
         )
-        step_goal = (
-            f"Read the attached supplemental file '{probe.display_name}' around "
-            f"{probe.context_clue}. Record verified evidence directly from that supplemental "
-            "file for the passage containing the verbatim item at [TARGET_ITEM], stage exactly "
-            "one canonical object whose label includes that verbatim token, and finalize."
+        step_goal = _truncate_for_limit(
+            (
+                f"Read supplemental file '{short_name}' ({short_clue}). "
+                "Record verified evidence from that supplemental file for [TARGET_ITEM], "
+                "stage one object whose label includes that verbatim token, and finalize."
+            ),
+            _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
         )
     else:
         task_instructions = (
@@ -1691,13 +1709,24 @@ def build_supplement_flow_definition(
             "supplemental file or a concrete item/heading found inside that supplemental file "
             "and retains the returned evidence_record_id, then save one JSON file."
         )
-        step_goal = (
-            "Read the paper's attached supplemental file listed in the paper outline (prefer "
-            "a supplemental file rather than the main manuscript), call record_evidence for "
-            "exactly one verbatim quote from that supplemental file, stage exactly one "
-            "canonical object with a descriptive label from that supplemental file and its "
-            "evidence_record_id, and finalize."
+        step_goal = _truncate_for_limit(
+            (
+                "Read the paper's attached supplemental file from the paper outline (not only "
+                "the main manuscript), call record_evidence for one verbatim quote from that "
+                "supplemental file, stage one canonical object from that supplement with its "
+                "evidence_record_id, and finalize."
+            ),
+            _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
         )
+
+    json_step_goal = _truncate_for_limit(
+        (
+            f"Save exactly one JSON downloadable file named {filename_stem} built "
+            "from the canonical extraction object rows. Include each retained "
+            "object's label and its evidence_record_ids."
+        ),
+        _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
+    )
 
     return {
         "version": "1.1",
@@ -1739,11 +1768,7 @@ def build_supplement_flow_definition(
                         "objects, do not ask the previous specialist to rewrite data, and do "
                         "not include extra prose or alternate rows."
                     ),
-                    "step_goal": (
-                        f"Save exactly one JSON downloadable file named {filename_stem} built "
-                        "from the canonical extraction object rows. Include each retained "
-                        "object's label and its evidence_record_ids."
-                    ),
+                    "step_goal": json_step_goal,
                     "projection_plan": {
                         "format": "json",
                         "row_source": "object",

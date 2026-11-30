@@ -129,6 +129,28 @@ def test_flow_definitions_match_backend_pydantic_schema():
         "json_formatter",
     ]
 
+    # Very long display_name and context_clue must still pass FlowDefinition (step_goal <= 500).
+    long_probe = smoke.SupplementProbe(
+        file_id="11111111-1111-1111-1111-111111111111",
+        display_name="41467_2026_78410_MOESM2_ESM_" + ("very_long_supplement_title_" * 8) + ".docx",
+        display_mode="text",
+        probe_term="Na2HPO4",
+        probe_excerpt="Buffer prepared with Na2HPO4 and potassium chloride.",
+        section_title="Supplementary Methods " + ("Extended Protocol Details " * 12),
+        context_clue="section 'Supplementary Methods', passage context: \"" + ("buffer protocol details " * 40) + '[TARGET_ITEM]"',
+        chunk_index=130,
+        tier=1,
+    )
+    long_flow = FlowDefinition.model_validate(
+        smoke.build_supplement_flow_definition(probe=long_probe)
+    )
+    for node in long_flow.nodes:
+        if node.data.step_goal is not None:
+            assert len(node.data.step_goal) <= 450
+    for node in batch_flow.nodes:
+        if node.data.step_goal is not None:
+            assert len(node.data.step_goal) <= 450
+
 
 def test_select_primary_supplements_prefers_pdf_then_non_pdf():
     smoke = _load_smoke_module()
