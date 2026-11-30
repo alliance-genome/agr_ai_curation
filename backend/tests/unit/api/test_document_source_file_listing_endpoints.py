@@ -21,6 +21,7 @@ from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_listing import FileListing, ListingRoute, listing_to_payload
 from src.lib.document_sources.file_listing_service import FileListingUnavailable
 from src.lib.document_sources.models import (
+    DocumentSourceLoginExpired,
     DocumentSourceReferenceNotFound,
     ProviderBearerKind,
     SourceReference,
@@ -55,9 +56,13 @@ def _capture_sentry_events(monkeypatch, request_url):
         sdk.flush()
 
 
-def _context(token: str | None = "curator-token") -> DocumentSourceRequestContext:
+def _context(
+    token: str | None = "curator-token",
+    *,
+    bearer_kind: ProviderBearerKind = ProviderBearerKind.CURATOR,
+) -> DocumentSourceRequestContext:
     return DocumentSourceRequestContext(
-        provider_groups=("group-a",), authorized_group_ids=("group-a",), bearer_kind=ProviderBearerKind.CURATOR,
+        provider_groups=("group-a",), authorized_group_ids=("group-a",), bearer_kind=bearer_kind,
         curator_token=token,
     )
 
@@ -195,6 +200,140 @@ async def test_unexpected_listing_failure_is_sanitized(monkeypatch, wired, caplo
         value, = event["exception"]["values"]
         assert value["type"] == "RuntimeError"
         assert value["value"] == "Document-source file listing failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["identifier", "paper"])
+async def test_expired_curator_login_returns_409_without_sentry_event(monkeypatch, wired, caplog, route):
+    error = DocumentSourceLoginExpired("private provider 401 response")
+    error.__cause__ = OSError("private transport token")
+    error.__cause__.__context__ = ValueError("private provider context")
+    lookup = AsyncMock(side_effect=error)
+    user = {"sub": "private-curator"}
+    if route == "paper":
+        identifier = str(uuid4())
+        url = f"/documents/{identifier}/source-files"
+        monkeypatch.setattr(file_listing_service, "list_files_for_paper", lookup)
+        listing = documents.list_document_source_files_for_paper(_request(), document_id=identifier, user=user)
+    else:
+        identifier = "SOURCE:private-listing-id"
+        url = f"/document-sources/files?identifier={identifier}"
+        monkeypatch.setattr(file_listing_service, "list_files_for_identifier", lookup)
+        listing = documents.list_document_source_files_by_identifier(_request(), identifier=identifier, user=user)
+
+    reporter = Mock(wraps=documents.report_runtime_exception)
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    with _capture_sentry_events(monkeypatch, url) as events:
+        with pytest.raises(HTTPException) as raised:
+            await listing
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == {"error": "document_source_curator_token_unavailable"}
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert wired.closed is True
+    reporter.assert_not_called()
+    assert events == []
+    assert [record for record in caplog.records if record.name == documents.__name__] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["identifier", "paper"])
+@pytest.mark.parametrize("reporter_fails", [False, True], ids=["reported", "reporter-raises"])
+async def test_rejected_service_bearer_returns_503_with_sanitized_sentry_event(
+    monkeypatch, wired, caplog, route, reporter_fails,
+):
+    service_token = "private-service-reader-token"
+
+    async def service_context(**_):
+        return _context(token=service_token, bearer_kind=ProviderBearerKind.SERVICE)
+
+    monkeypatch.setattr(documents, "_document_source_context_or_503", service_context)
+    error = DocumentSourceLoginExpired("private provider 401 response")
+    error.__cause__ = OSError("private transport token")
+    error.__cause__.__context__ = ValueError("private provider context")
+    lookup = AsyncMock(side_effect=error)
+    user = {"sub": "private-curator"}
+    if route == "paper":
+        identifier = str(uuid4())
+        url = f"/documents/{identifier}/source-files"
+        monkeypatch.setattr(file_listing_service, "list_files_for_paper", lookup)
+        listing = documents.list_document_source_files_for_paper(_request(), document_id=identifier, user=user)
+    else:
+        identifier = "SOURCE:private-listing-id"
+        url = f"/document-sources/files?identifier={identifier}"
+        monkeypatch.setattr(file_listing_service, "list_files_for_identifier", lookup)
+        listing = documents.list_document_source_files_by_identifier(_request(), identifier=identifier, user=user)
+
+    reporter = Mock(wraps=documents.report_runtime_exception)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError("private reporter detail")
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    monkeypatch.setenv("RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS", "12")
+    with _capture_sentry_events(monkeypatch, url) as events:
+        with pytest.raises(HTTPException) as raised:
+            await listing
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == {"error": "document_source_curator_token_unavailable"}
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert wired.closed is True
+    reporter.assert_called_once()
+    reported, = reporter.call_args.args
+    assert reported.__cause__ is None and reported.__context__ is None
+    record, = [record for record in caplog.records if record.name == documents.__name__]
+    assert record.levelno == logging.ERROR
+    assert record.sentry_skip_event is True and record.exc_info is None
+    for private in (
+        identifier, user["sub"], service_token, str(error), str(error.__cause__),
+        str(error.__cause__.__context__), "private reporter detail",
+    ):
+        assert private not in repr(events)
+        assert private not in caplog.text
+    if reporter_fails:
+        assert events == []
+    else:
+        event, = events
+        assert "request" not in event
+        assert event["level"] == "error"
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "document_file_listing",
+            "operation": "file_listing_service_bearer_rejected",
+            "bearer_kind": "service",
+            "exception_type": "DocumentSour",
+        }
+        value, = event["exception"]["values"]
+        assert value["type"] == "RuntimeError"
+        assert value["value"] == "Document-source file listing service bearer was rejected"
+
+
+@pytest.mark.asyncio
+async def test_provider_cleanup_failure_preserves_expired_curator_login_409(monkeypatch, wired, caplog):
+    close_error = OSError("private close failure")
+    close = AsyncMock(side_effect=close_error)
+    monkeypatch.setattr(wired, "aclose", close)
+    monkeypatch.setattr(
+        file_listing_service,
+        "list_files_for_identifier",
+        AsyncMock(side_effect=DocumentSourceLoginExpired("private 401")),
+    )
+    reporter = Mock(wraps=documents.report_runtime_exception)
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    with _capture_sentry_events(monkeypatch, "/document-sources/files?identifier=SOURCE:1") as events:
+        with pytest.raises(HTTPException) as raised:
+            await documents.list_document_source_files_by_identifier(
+                _request(), identifier="SOURCE:1", user={"sub": "private-curator"},
+            )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == {"error": "document_source_curator_token_unavailable"}
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    close.assert_awaited_once_with()
+    reporter.assert_called_once()
+    event, = events
+    assert event["level"] == "warning"
+    assert event["contexts"]["runtime_exception"]["operation"] == "provider_cleanup_failed"
+    assert "private 401" not in repr(events)
+    assert "private close failure" not in repr(events)
 
 
 @pytest.mark.asyncio
