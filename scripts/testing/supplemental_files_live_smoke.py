@@ -1667,57 +1667,32 @@ def _truncate_for_limit(text: str, max_chars: int) -> str:
 
 def build_supplement_flow_definition(
     *,
-    probe: Optional[SupplementProbe] = None,
+    probe: SupplementProbe,
     filename_stem: str = "supplemental_smoke_result",
 ) -> Dict[str, Any]:
-    """Build a pdf_extraction -> json_formatter flow definition targeting supplemental files.
-
-    When `probe` is provided (Stage 4 single-document flow), targets that specific
-    supplement file and context clue. When `probe` is None (Stage 5 multi-document
-    batch flow), instructs the extractor to read each paper's attached supplemental
-    file and extract one evidence-backed item from it.
-    """
-    if probe is not None:
-        short_name = _truncate_for_limit(probe.display_name, 80)
-        short_clue = _truncate_for_limit(probe.context_clue, 140)
-        task_instructions = _truncate_for_limit(
-            (
-                f"Read the attached supplemental file '{probe.display_name}' "
-                f"(around {probe.context_clue}). "
-                "Identify the exact verbatim token or item belonging at [TARGET_ITEM] in that "
-                "supplemental passage. Call record_evidence on the sentence in that supplemental "
-                "file containing that exact item, stage exactly ONE generic object whose label "
-                "includes that exact verbatim token and references the returned evidence_record_id, "
-                "and save the canonical JSON output file."
-            ),
-            _FLOW_TASK_INSTRUCTIONS_SAFE_MAX_CHARS,
-        )
-        step_goal = _truncate_for_limit(
-            (
-                f"Read supplemental file '{short_name}' ({short_clue}). "
-                "Record verified evidence from that supplemental file for [TARGET_ITEM], "
-                "stage one object whose label includes that verbatim token, and finalize."
-            ),
-            _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
-        )
-    else:
-        task_instructions = (
-            "For this supplemental-files batch smoke, inspect the paper's attached supplemental "
-            "file (NOT only the main manuscript). Read a passage from the attached supplemental "
-            "file, call record_evidence for one verbatim supporting quote directly from that "
-            "supplemental file, stage exactly ONE canonical object whose label names the "
-            "supplemental file or a concrete item/heading found inside that supplemental file "
-            "and retains the returned evidence_record_id, then save one JSON file."
-        )
-        step_goal = _truncate_for_limit(
-            (
-                "Read the paper's attached supplemental file from the paper outline (not only "
-                "the main manuscript), call record_evidence for one verbatim quote from that "
-                "supplemental file, stage one canonical object from that supplement with its "
-                "evidence_record_id, and finalize."
-            ),
-            _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
-        )
+    """Build a Stage 4 pdf_extraction -> json_formatter flow targeting a supplemental file."""
+    short_name = _truncate_for_limit(probe.display_name, 80)
+    short_clue = _truncate_for_limit(probe.context_clue, 140)
+    task_instructions = _truncate_for_limit(
+        (
+            f"Read the attached supplemental file '{probe.display_name}' "
+            f"(around {probe.context_clue}). "
+            "Identify the exact verbatim token or item belonging at [TARGET_ITEM] in that "
+            "supplemental passage. Call record_evidence on the sentence in that supplemental "
+            "file containing that exact item, stage exactly ONE generic object whose label "
+            "includes that exact verbatim token and references the returned evidence_record_id, "
+            "and save the canonical JSON output file."
+        ),
+        _FLOW_TASK_INSTRUCTIONS_SAFE_MAX_CHARS,
+    )
+    step_goal = _truncate_for_limit(
+        (
+            f"Read supplemental file '{short_name}' ({short_clue}). "
+            "Record verified evidence from that supplemental file for [TARGET_ITEM], "
+            "stage one object whose label includes that verbatim token, and finalize."
+        ),
+        _FLOW_STEP_GOAL_SAFE_MAX_CHARS,
+    )
 
     json_step_goal = _truncate_for_limit(
         (
@@ -2713,16 +2688,27 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     f"Secondary probe {sec_probe.probe_term!r} unexpectedly appeared in main source_markdown",
                 )
 
-            print_step("Stage 5: Creating, validating, and running two-document supplemental batch")
+            # NOTE (v0.12.0 / KANBAN-2133): Batches intentionally run under
+            # `ReadingScope.MAIN_FILE_ONLY` in `backend/src/lib/batch/processor.py`
+            # (supplements-in-batches is tracked separately in KANBAN-2133).
+            # Reuse `dev_smoke.build_batch_plumbing_flow_definition("json")` here
+            # to verify that multi-file papers with attached supplements complete
+            # 2/2 cleanly through POST /api/batches and produce valid JSON ZIP
+            # payloads. When KANBAN-2133 enables supplements in batches, upgrade
+            # this stage to assert supplemental file_id quotes in batch outputs.
+            print_step(
+                "Stage 5: Creating, validating, and running two-document batch on papers with "
+                "attached supplements (ReadingScope.MAIN_FILE_ONLY per KANBAN-2133)"
+            )
             batch_flow_id = dev_smoke.create_flow(
                 base_url=base_url,
                 headers=headers,
                 name=f"Supplemental Smoke Batch {uuid4().hex[:8]}",
-                description="Temporary live smoke batch flow reading supplemental files",
-                flow_definition=build_supplement_flow_definition(
-                    probe=None,
-                    filename_stem="supplemental_batch_smoke_result",
+                description=(
+                    "Temporary live smoke batch flow verifying papers with attached supplements "
+                    "under v0.12.0 MAIN_FILE_ONLY batch scope"
                 ),
+                flow_definition=dev_smoke.build_batch_plumbing_flow_definition("json"),
                 checks=checks,
                 step_name="stage5_create_batch_flow",
             )
@@ -2754,17 +2740,14 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             )
             dev_smoke.require(
                 int(terminal_batch.get("completed_documents") or 0) == 2
-                and int(terminal_batch.get("failed_documents") or 0) == 0,
+                and int(terminal_batch.get("failed_documents") or 0) == 0
+                and int(terminal_batch.get("review_pending_documents") or 0) == 0,
                 f"Batch did not complete 2/2 documents cleanly: {terminal_batch}",
             )
             batch_docs = terminal_batch.get("documents") or []
             dev_smoke.require(len(batch_docs) == 2, f"Expected 2 batch document entries: {terminal_batch}")
 
-            expected_supp_ids_by_doc = {
-                primary_doc_id: {initial_supp_file_id, attach_supp_file_id},
-                secondary_doc_id: {sec_supp_file_id},
-            }
-            batch_quoted_supp_by_doc: Dict[str, list[str]] = {}
+            batch_quoted_file_ids_by_doc: Dict[str, list[str]] = {}
             for doc_entry in batch_docs:
                 dev_smoke.require(
                     str(doc_entry.get("status") or "").lower() == "completed",
@@ -2772,9 +2755,17 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 result_files = doc_entry.get("result_files") or []
                 dev_smoke.require(bool(result_files), f"Batch document missing result_files: {doc_entry}")
+                dev_smoke.require(
+                    all(
+                        rf.get("file_id") and rf.get("filename") and rf.get("download_url")
+                        for rf in result_files
+                        if isinstance(rf, Mapping)
+                    ),
+                    f"Incomplete canonical result_files in batch document: {doc_entry}",
+                )
                 doc_flow_run_id = str(doc_entry.get("flow_run_id") or "").strip()
                 doc_uuid = str(doc_entry.get("document_id") or "").strip()
-                if doc_flow_run_id and doc_uuid in expected_supp_ids_by_doc:
+                if doc_flow_run_id and doc_uuid:
                     doc_export = dev_smoke.export_flow_evidence_json(
                         base_url=base_url,
                         headers=headers,
@@ -2782,18 +2773,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                         checks=checks,
                     )
                     doc_fids, _ = _collect_exported_evidence_details(doc_export)
-                    matched_supps = [
-                        fid for fid in doc_fids if fid in expected_supp_ids_by_doc[doc_uuid]
-                    ]
-                    batch_quoted_supp_by_doc[doc_uuid] = matched_supps
-                    dev_smoke.require(
-                        bool(matched_supps),
-                        (
-                            f"Batch document {doc_uuid} flow run {doc_flow_run_id} did not quote "
-                            f"any supplemental file_id. Expected one of "
-                            f"{sorted(expected_supp_ids_by_doc[doc_uuid])!r}, got {doc_fids!r}."
-                        ),
-                    )
+                    batch_quoted_file_ids_by_doc[doc_uuid] = doc_fids
 
             batch_zip = dev_smoke.download_batch_zip_payloads(
                 base_url=base_url,
@@ -2803,6 +2783,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 checks=checks,
                 step_name="stage5_batch_download_zip",
             )
+            dev_smoke.require_batch_plumbing_payload(batch_zip["payloads"], output_format="json")
             json_members = [
                 (name, payload)
                 for name, payload in batch_zip["payloads"].items()
@@ -2820,6 +2801,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
 
             evidence["stages"]["stage5_batch"] = {
                 "skipped": False,
+                "batch_reading_scope": "main_file_only (KANBAN-2133)",
                 "secondary_document_id": secondary_doc_id,
                 "secondary_supplement_file_id": sec_supp_file_id,
                 "secondary_total_chunks": sec_total_chunks,
@@ -2827,8 +2809,9 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 "batch_id": batch_id,
                 "completed_documents": terminal_batch.get("completed_documents"),
                 "failed_documents": terminal_batch.get("failed_documents"),
+                "review_pending_documents": terminal_batch.get("review_pending_documents", 0),
                 "zip_members": batch_zip["members"],
-                "quoted_supplement_file_ids_by_document": batch_quoted_supp_by_doc,
+                "quoted_file_ids_by_document": batch_quoted_file_ids_by_doc,
             }
 
         # ------------------------------------------------------------------

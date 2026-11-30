@@ -115,7 +115,7 @@ def test_flow_definitions_match_backend_pydantic_schema():
         smoke.build_supplement_flow_definition(probe=probe)
     )
     batch_flow = FlowDefinition.model_validate(
-        smoke.build_supplement_flow_definition(probe=None)
+        smoke.dev_smoke.build_batch_plumbing_flow_definition("json")
     )
     assert single_flow.entry_node_id == "task_input_1"
     assert [node.data.agent_id for node in single_flow.nodes] == [
@@ -1009,8 +1009,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "evidence_records": [
                                 {
                                     "evidence_record_id": "ev-b1",
-                                    "file_id": supp1_xlsx_fid,
-                                    "verified_quote": "Dataset S1 reports probe XYL-7741 in mutant larvae.",
+                                    "file_id": main1_fid,
+                                    "verified_quote": "Main manuscript discusses wild-type fruit fly wings.",
                                 }
                             ],
                         }
@@ -1030,8 +1030,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "evidence_records": [
                                 {
                                     "evidence_record_id": "ev-b2",
-                                    "file_id": supp2_docx_fid,
-                                    "verified_quote": "Table S1 lists reagent ZEB-8810 for RNAi validation.",
+                                    "file_id": main2_fid,
+                                    "verified_quote": "Second manuscript describes zebrafish heart valves.",
                                 }
                             ],
                         }
@@ -1052,6 +1052,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                     "total_documents": 2,
                     "completed_documents": 2,
                     "failed_documents": 0,
+                    "review_pending_documents": 0,
                     "documents": [
                         {
                             "document_id": doc1_id,
@@ -1060,7 +1061,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "result_files": [
                                 {
                                     "file_id": "bf-1",
-                                    "filename": "doc1.json",
+                                    "filename": "batch_release_smoke_result_json_json_1_a1b2_" + ("1" * 64) + "_" + ("a" * 32) + ".json",
                                     "download_url": "/api/files/bf-1/download",
                                 }
                             ],
@@ -1072,7 +1073,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                             "result_files": [
                                 {
                                     "file_id": "bf-2",
-                                    "filename": "doc2.json",
+                                    "filename": "batch_release_smoke_result_json_json_1_c3d4_" + ("2" * 64) + "_" + ("b" * 32) + ".json",
                                     "download_url": "/api/files/bf-2/download",
                                 }
                             ],
@@ -1083,8 +1084,12 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
         if method == "GET" and url.endswith(f"/api/batches/{batch_id}/download-zip"):
             archive = _make_zip_bytes(
                 {
-                    "001_doc1.json": json.dumps([{"item": "XYL-7741", "evidence_record_ids": ["ev-b1"]}]),
-                    "002_doc2.json": json.dumps([{"item": "ZEB-8810", "evidence_record_ids": ["ev-b2"]}]),
+                    f"batch_release_smoke_result_json_json_1_a1b2_{'1' * 64}_{'a' * 32}.json": json.dumps(
+                        [{"item": "fruit fly wings", "evidence_record_ids": ["ev-b1"]}]
+                    ),
+                    f"batch_release_smoke_result_json_json_1_c3d4_{'2' * 64}_{'b' * 32}.json": json.dumps(
+                        [{"item": "zebrafish heart valves", "evidence_record_ids": ["ev-b2"]}]
+                    ),
                 }
             )
             return resp(200, raw_bytes=archive)
@@ -1135,6 +1140,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
     return state, {
         "doc1_id": doc1_id,
         "doc2_id": doc2_id,
+        "main1_fid": main1_fid,
+        "main2_fid": main2_fid,
         "flow_id": flow_id,
         "batch_flow_id": batch_flow_id,
         "supp1_pdf_fid": supp1_pdf_fid,
@@ -1187,12 +1194,15 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
     assert evidence["stages"]["stage4_flow"]["probe_term"] == "XYL-7741"
     assert ids["supp1_xlsx_fid"] in evidence["stages"]["stage4_flow"]["quoted_supplement_file_ids"]
 
-    # Stage 5 batch verified for both documents
+    # Stage 5 batch verified for both multi-file papers under MAIN_FILE_ONLY scope
     s5 = evidence["stages"]["stage5_batch"]
+    assert s5["batch_reading_scope"] == "main_file_only (KANBAN-2133)"
     assert s5["completed_documents"] == 2
     assert s5["failed_documents"] == 0
-    assert s5["quoted_supplement_file_ids_by_document"][ids["doc1_id"]] == [ids["supp1_xlsx_fid"]]
-    assert s5["quoted_supplement_file_ids_by_document"][ids["doc2_id"]] == [ids["supp2_docx_fid"]]
+    assert s5["review_pending_documents"] == 0
+    assert s5["secondary_probe"]["probe_term"] == "ZEB-8810"
+    assert s5["quoted_file_ids_by_document"][ids["doc1_id"]] == [ids["main1_fid"]]
+    assert s5["quoted_file_ids_by_document"][ids["doc2_id"]] == [ids["main2_fid"]]
 
     # Stage 6 removal verified
     assert evidence["stages"]["stage6_remove"]["removed_file_id"] == ids["supp1_xlsx_fid"]
