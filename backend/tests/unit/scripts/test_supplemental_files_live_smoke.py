@@ -42,8 +42,8 @@ def test_parse_args_defaults_and_flags():
     assert defaults.base_url == "http://127.0.0.1:8000"
     assert defaults.auth_mode == "curator-cookie"
     assert defaults.env_file == "~/.agr_ai_curation/.env"
-    assert defaults.primary_identifier == "PMID:42754619"
-    assert defaults.secondary_identifier == "PMID:42750313"
+    assert defaults.primary_identifier == "PMID:42963348"
+    assert defaults.secondary_identifier == "PMID:42420622"
     assert defaults.flow_model == smoke.dev_smoke.DEFAULT_FLOW_MODEL
     assert defaults.import_timeout_seconds == 300.0
     assert defaults.chat_timeout_seconds == 300.0
@@ -334,14 +334,18 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
     main2_fid = "20000000-0000-0000-0000-000000000001"
     supp2_docx_fid = "20000000-0000-0000-0000-000000000002"
     job1_import = "30000000-0000-0000-0000-000000000001"
+    job1_supp_child = "30000000-0000-0000-0000-000000000011"
     job1_attach = "30000000-0000-0000-0000-000000000002"
     job2_import = "30000000-0000-0000-0000-000000000003"
+    job2_supp_child = "30000000-0000-0000-0000-000000000013"
     flow_id = "40000000-0000-0000-0000-000000000001"
     batch_flow_id = "40000000-0000-0000-0000-000000000002"
     batch_id = "50000000-0000-0000-0000-000000000001"
 
     state = {
         "old_doc1_deleted": False,
+        "doc1_child_polls": 0,
+        "doc2_child_polls": 0,
         "doc1_attached": False,
         "doc1_supp_removed": False,
         "deleted_flows": [],
@@ -398,20 +402,20 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                 },
             )
         if method == "GET" and "/weaviate/document-sources/files" in url:
-            if "PMID%3A42754619" in url:
+            if "PMID%3A42963348" in url:
                 return resp(
                     200,
                     {
                         "provider": "abc_literature",
-                        "reference_curie": "AGRKB:101000001311589",
+                        "reference_curie": "AGRKB:101000001316345",
                         "main_status": "ready",
                         "existing_document_id": None if state["old_doc1_deleted"] else old_doc1_id,
                         "files": [
                             {
                                 "provider_file_id": "p1-xlsx",
-                                "display_name": "Dataset S1.xlsx",
+                                "display_name": "Dataset S1.docx",
                                 "file_role": "supplement",
-                                "format": "xlsx",
+                                "format": "docx",
                                 "status": "ready",
                                 "tickable": True,
                                 "in_this_paper": False,
@@ -434,20 +438,20 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                         ],
                     },
                 )
-            if "PMID%3A42750313" in url:
+            if "PMID%3A42420622" in url:
                 return resp(
                     200,
                     {
                         "provider": "abc_literature",
-                        "reference_curie": "AGRKB:101000001312389",
+                        "reference_curie": "AGRKB:101000001304288",
                         "main_status": "ready",
                         "existing_document_id": None,
                         "files": [
                             {
                                 "provider_file_id": "p2-docx",
-                                "display_name": "Table S1.docx",
+                                "display_name": "Table S1.xlsx",
                                 "file_role": "supplement",
-                                "format": "docx",
+                                "format": "xlsx",
                                 "status": "ready",
                                 "tickable": True,
                                 "in_this_paper": False,
@@ -464,7 +468,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
 
         if method == "POST" and url.endswith("/weaviate/documents/import/source-identifiers"):
             ident = json_body["identifiers"]
-            if ident == "PMID:42754619":
+            if ident == "PMID:42963348":
                 return resp(
                     200,
                     {
@@ -492,6 +496,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                 },
             )
 
+        # Simulate real complete_import_and_start_supplement_wait handoff:
+        # completed import jobs have metadata.supplements stripped and transferred to child jobs.
         if method == "GET" and url.endswith(f"/weaviate/pdf-jobs/{job1_import}"):
             return resp(
                 200,
@@ -499,11 +505,7 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                     "job_id": job1_import,
                     "status": "completed",
                     "current_stage": "completed",
-                    "metadata": {
-                        "supplements": [
-                            {"provider_file_id": "p1-pdf", "state": "added", "file_id": supp1_pdf_fid}
-                        ]
-                    },
+                    "metadata": {},
                 },
             )
         if method == "GET" and url.endswith(f"/weaviate/pdf-jobs/{job1_attach}"):
@@ -528,11 +530,78 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                     "job_id": job2_import,
                     "status": "completed",
                     "current_stage": "completed",
+                    "metadata": {},
+                },
+            )
+        if method == "GET" and "/weaviate/pdf-jobs?" in url:
+            if doc1_id in url:
+                state["doc1_child_polls"] += 1
+                child_done = state["doc1_child_polls"] >= 2
+                child_job = {
+                    "job_id": job1_supp_child,
+                    "document_id": doc1_id,
+                    "status": "completed" if child_done else "running",
+                    "current_stage": "completed" if child_done else "adding_supplements",
                     "metadata": {
+                        "job_kind": "supplement_wait",
+                        "supplements": [
+                            {
+                                "provider_file_id": "p1-pdf",
+                                "state": "added" if child_done else "queued",
+                                "file_id": supp1_pdf_fid if child_done else None,
+                            }
+                        ],
+                    },
+                }
+                return resp(
+                    200,
+                    {
+                        "jobs": [
+                            child_job,
+                            {"job_id": job1_import, "document_id": doc1_id, "status": "completed", "metadata": {}},
+                        ],
+                        "total": 2,
+                    },
+                )
+            if doc2_id in url:
+                state["doc2_child_polls"] += 1
+                child_job = {
+                    "job_id": job2_supp_child,
+                    "document_id": doc2_id,
+                    "status": "completed",
+                    "current_stage": "completed",
+                    "metadata": {
+                        "job_kind": "supplement_wait",
                         "supplements": [
                             {"provider_file_id": "p2-docx", "state": "added", "file_id": supp2_docx_fid}
-                        ]
+                        ],
                     },
+                }
+                return resp(
+                    200,
+                    {
+                        "jobs": [
+                            child_job,
+                            {"job_id": job2_import, "document_id": doc2_id, "status": "completed", "metadata": {}},
+                        ],
+                        "total": 2,
+                    },
+                )
+
+        if method == "GET" and url.endswith(f"/weaviate/documents/{doc2_id}/source-files"):
+            return resp(
+                200,
+                {
+                    "files": [
+                        {
+                            "provider_file_id": "p2-docx",
+                            "display_name": "Table S1.xlsx",
+                            "in_this_paper": True,
+                            "tickable": False,
+                            "md5": "m2-docx",
+                            "converted_md5": "c2-docx",
+                        }
+                    ]
                 },
             )
 
@@ -1073,3 +1142,139 @@ def test_no_secret_values_leak_into_evidence_json(monkeypatch, tmp_path):
     assert secret_password not in raw_json
     assert secret_client not in raw_json
     assert "[REDACTED]" in raw_json
+
+
+def test_wait_for_import_and_initial_supplements_fails_fast_on_child_job_failure(monkeypatch):
+    smoke = _load_smoke_module()
+    doc_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    import_job_id = "30000000-0000-0000-0000-000000000001"
+    child_job_id = "30000000-0000-0000-0000-000000000099"
+
+    def make_resp(obj):
+        text = json.dumps(obj)
+        return smoke.dev_smoke.Response(200, text.encode(), text, obj)
+
+    # Case 1: child job failed
+    def fake_child_failed(method, url, **kwargs):
+        if url.endswith(f"/weaviate/pdf-jobs/{import_job_id}"):
+            return make_resp({"job_id": import_job_id, "status": "completed", "metadata": {}})
+        if "/weaviate/pdf-jobs?" in url:
+            return make_resp(
+                {
+                    "jobs": [
+                        {
+                            "job_id": child_job_id,
+                            "document_id": doc_id,
+                            "status": "failed",
+                            "error_message": "provider outage",
+                        }
+                    ]
+                }
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr(smoke.dev_smoke, "http_request", fake_child_failed)
+    with pytest.raises(smoke.dev_smoke.SmokeFailure, match="ended with status='failed'"):
+        smoke.wait_for_import_and_initial_supplements(
+            base_url="http://127.0.0.1:8000",
+            document_id=doc_id,
+            import_job_id=import_job_id,
+            expected_provider_file_ids=["p1-pdf"],
+            headers={},
+            timeout_seconds=10.0,
+            poll_interval_seconds=0.0,
+            checks=[],
+            step_prefix="test",
+        )
+
+    # Case 2: child job completed with left_out supplement entry
+    def fake_child_left_out(method, url, **kwargs):
+        if url.endswith(f"/weaviate/pdf-jobs/{import_job_id}"):
+            return make_resp({"job_id": import_job_id, "status": "completed", "metadata": {}})
+        if "/weaviate/pdf-jobs?" in url:
+            return make_resp(
+                {
+                    "jobs": [
+                        {
+                            "job_id": child_job_id,
+                            "document_id": doc_id,
+                            "status": "completed",
+                            "metadata": {
+                                "supplements": [
+                                    {
+                                        "provider_file_id": "p1-pdf",
+                                        "state": "left_out",
+                                        "reason_code": "file_changed_since_listed",
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+            )
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr(smoke.dev_smoke, "http_request", fake_child_left_out)
+    with pytest.raises(smoke.dev_smoke.SmokeFailure, match="failed/left_out supplement"):
+        smoke.wait_for_import_and_initial_supplements(
+            base_url="http://127.0.0.1:8000",
+            document_id=doc_id,
+            import_job_id=import_job_id,
+            expected_provider_file_ids=["p1-pdf"],
+            headers={},
+            timeout_seconds=10.0,
+            poll_interval_seconds=0.0,
+            checks=[],
+            step_prefix="test",
+        )
+
+
+def test_cleanup_document_with_retry_cancels_active_jobs_and_retries_409(monkeypatch):
+    smoke = _load_smoke_module()
+    doc_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    active_job_id = "30000000-0000-0000-0000-000000000077"
+    delete_attempts = {"count": 0}
+    cancelled_jobs: list[str] = []
+
+    def make_resp(code, obj):
+        text = json.dumps(obj)
+        return smoke.dev_smoke.Response(code, text.encode(), text, obj)
+
+    def fake_http(method, url, **kwargs):
+        if method == "DELETE" and url.endswith(f"/weaviate/documents/{doc_id}"):
+            delete_attempts["count"] += 1
+            if delete_attempts["count"] < 3:
+                return make_resp(409, {"detail": "paper lock held"})
+            return make_resp(200, {"success": True})
+        if method == "GET" and "/weaviate/pdf-jobs?" in url:
+            return make_resp(
+                200,
+                {
+                    "jobs": [
+                        {"job_id": active_job_id, "status": "running"},
+                    ]
+                },
+            )
+        if method == "POST" and url.endswith(f"/weaviate/pdf-jobs/{active_job_id}/cancel"):
+            cancelled_jobs.append(active_job_id)
+            return make_resp(200, {"success": True})
+        raise AssertionError(f"Unexpected call: {method} {url}")
+
+    monkeypatch.setattr(smoke.dev_smoke, "http_request", fake_http)
+    checks: list[dict] = []
+    resp = smoke.cleanup_document_with_retry(
+        base_url="http://127.0.0.1:8000",
+        document_id=doc_id,
+        headers={},
+        checks=checks,
+        max_attempts=5,
+        retry_delay_seconds=0.0,
+    )
+
+    assert resp.status_code == 200
+    assert delete_attempts["count"] == 3
+    assert active_job_id in cancelled_jobs
+    assert len(checks) == 1
+    assert checks[0]["ok"] is True
+    assert checks[0]["payload"]["attempts"] == 3
+    assert checks[0]["payload"]["cancelled_jobs"] == [active_job_id]

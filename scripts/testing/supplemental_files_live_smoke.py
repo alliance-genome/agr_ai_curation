@@ -50,8 +50,8 @@ from scripts.testing import dev_release_smoke as dev_smoke  # noqa: E402
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 DEFAULT_ENV_FILE = "~/.agr_ai_curation/.env"
-DEFAULT_PRIMARY_IDENTIFIER = "PMID:42754619"
-DEFAULT_SECONDARY_IDENTIFIER = "PMID:42750313"
+DEFAULT_PRIMARY_IDENTIFIER = "PMID:42963348"
+DEFAULT_SECONDARY_IDENTIFIER = "PMID:42420622"
 DEFAULT_EVIDENCE_DIR = "file_outputs/temp"
 DEFAULT_AUTH_MODE = "curator-cookie"
 SUPPORTED_AUTH_MODES = ("curator-cookie", "dev-mode")
@@ -62,6 +62,8 @@ DEFAULT_FLOW_TIMEOUT_SECONDS = 300.0
 DEFAULT_BATCH_TIMEOUT_SECONDS = 600.0
 DEFAULT_ZIP_TIMEOUT_SECONDS = 120.0
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+DEFAULT_CLEANUP_DELETE_MAX_ATTEMPTS = 5
+DEFAULT_CLEANUP_DELETE_RETRY_DELAY_SECONDS = 2.0
 DEFAULT_CHUNK_PAGE_SIZE = 100
 DEFAULT_MAX_CHUNK_PAGES = 50
 
@@ -714,21 +716,15 @@ def list_source_files_by_identifier(
                 "Re-run with --delete-existing-documents to start clean."
             )
         print_step(f"Deleting existing document {existing_doc_id} for {identifier}")
-        del_resp = dev_smoke.http_request(
-            "DELETE",
-            f"{base_url}/weaviate/documents/{existing_doc_id}",
+        del_resp = cleanup_document_with_retry(
+            base_url=base_url,
+            document_id=existing_doc_id,
             headers=headers,
-            timeout=45.0,
-        )
-        dev_smoke.append_check(
-            checks,
-            step=f"{step_prefix}_delete_existing:{existing_doc_id}",
-            ok=del_resp.status_code == 200,
-            status_code=del_resp.status_code,
-            payload=del_resp.json_body if del_resp.json_body is not None else del_resp.text,
+            checks=checks,
+            step_name=f"{step_prefix}_delete_existing:{existing_doc_id}",
         )
         dev_smoke.require(
-            del_resp.status_code == 200,
+            del_resp.status_code in {200, 404},
             f"Failed deleting existing document {existing_doc_id} for {identifier}: "
             f"{del_resp.status_code} {del_resp.text}",
         )
@@ -905,6 +901,226 @@ def wait_for_pdf_job_terminal(
 
     raise dev_smoke.SmokeFailure(
         f"Timed out waiting for pdf job {job_id}; last payload: {json.dumps(last_payload or {}, sort_keys=True)}"
+    )
+
+
+_ACTIVE_JOB_STATUSES = frozenset({"pending", "running", "cancel_requested"})
+_NON_TERMINAL_SUPPLEMENT_STATES = frozenset(
+    {"queued", "waiting", "converting", "adding", "pending", "running"}
+)
+
+
+def wait_for_import_and_initial_supplements(
+    *,
+    base_url: str,
+    document_id: str,
+    import_job_id: str,
+    expected_provider_file_ids: Sequence[str],
+    headers: Dict[str, str],
+    timeout_seconds: float,
+    poll_interval_seconds: float,
+    checks: list[Dict[str, Any]],
+    step_prefix: str,
+) -> tuple[Dict[str, Any], Optional[str], Dict[str, str]]:
+    """Wait for an identifier import job and its handed-off supplement_wait child job.
+
+    In `complete_import_and_start_supplement_wait`, once the main paper finishes,
+    the backend atomically marks the import job `completed`, strips
+    `metadata.supplements` from it, and creates a new `supplement_wait` child job
+    for the same `document_id`. This helper follows that handoff and confirms
+    every expected supplement is added, `in_this_paper=True`, and `ready` in the
+    viewer before returning `(import_job, child_job_id, file_id_by_provider_id)`.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    import_job = wait_for_pdf_job_terminal(
+        base_url=base_url,
+        job_id=import_job_id,
+        headers=headers,
+        timeout_seconds=max(1.0, deadline - time.monotonic()),
+        poll_interval_seconds=poll_interval_seconds,
+        expected_added_provider_file_ids=[],
+        checks=checks,
+        step_name=f"{step_prefix}_import_job_completed",
+    )
+
+    expected_set = {str(pid).strip() for pid in expected_provider_file_ids if str(pid).strip()}
+    file_id_by_provider_id: Dict[str, str] = {}
+    child_job_id: Optional[str] = None
+
+    # If the import job kept metadata.supplements (e.g. paper_busy_when_ready,
+    # import_cancelled, or direct completion), inspect them immediately.
+    import_meta = import_job.get("metadata") if isinstance(import_job.get("metadata"), Mapping) else {}
+    import_supps = import_meta.get("supplements")
+    if isinstance(import_supps, list) and import_supps:
+        for entry in import_supps:
+            if not isinstance(entry, Mapping):
+                continue
+            pid = str(entry.get("provider_file_id") or "").strip()
+            state = str(entry.get("state") or "").strip().lower()
+            if state == "added":
+                fid = str(entry.get("file_id") or "").strip()
+                if pid and fid:
+                    file_id_by_provider_id[pid] = fid
+            elif state not in _NON_TERMINAL_SUPPLEMENT_STATES:
+                raise dev_smoke.SmokeFailure(
+                    f"Import job {import_job_id} closed supplement {pid!r} with non-added state "
+                    f"{state!r}: {json.dumps(import_job, sort_keys=True)}"
+                )
+
+    jobs_url = f"{base_url}/weaviate/pdf-jobs?{urllib.parse.urlencode({'document_id': document_id, 'limit': 50})}"
+    source_files_url = f"{base_url}/weaviate/documents/{urllib.parse.quote(document_id)}/source-files"
+    viewer_files_url = f"{base_url}/api/pdf-viewer/documents/{urllib.parse.quote(document_id)}/files"
+
+    last_snapshot: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        jobs_resp = dev_smoke.http_request("GET", jobs_url, headers=headers, timeout=30.0)
+        dev_smoke.require(
+            jobs_resp.status_code == 200 and isinstance(jobs_resp.json_body, dict),
+            f"Unexpected /weaviate/pdf-jobs poll response for {document_id}: "
+            f"{jobs_resp.status_code} {jobs_resp.text}",
+        )
+        all_jobs = jobs_resp.json_body.get("jobs") or []
+        child_jobs = [
+            job
+            for job in all_jobs
+            if isinstance(job, Mapping) and str(job.get("job_id") or "").strip() != import_job_id
+        ]
+
+        active_children: list[Mapping[str, Any]] = []
+        for child in child_jobs:
+            cid = str(child.get("job_id") or "").strip()
+            cstatus = str(child.get("status") or "").strip().lower()
+            cmeta = child.get("metadata") if isinstance(child.get("metadata"), Mapping) else {}
+            csupps = cmeta.get("supplements")
+
+            if cstatus in {"failed", "cancelled"}:
+                raise dev_smoke.SmokeFailure(
+                    f"Supplement child job {cid} for document {document_id} ended with "
+                    f"status={cstatus!r}: {json.dumps(dict(child), sort_keys=True)}"
+                )
+
+            if isinstance(csupps, list) and csupps:
+                if child_job_id is None and cid:
+                    child_job_id = cid
+                for entry in csupps:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    pid = str(entry.get("provider_file_id") or "").strip()
+                    state = str(entry.get("state") or "").strip().lower()
+                    if state == "added":
+                        fid = str(entry.get("file_id") or "").strip()
+                        if pid and fid:
+                            file_id_by_provider_id[pid] = fid
+                    elif state not in _NON_TERMINAL_SUPPLEMENT_STATES:
+                        raise dev_smoke.SmokeFailure(
+                            f"Supplement child job {cid} reported failed/left_out supplement "
+                            f"{pid!r} (state={state!r}): {json.dumps(dict(child), sort_keys=True)}"
+                        )
+                    elif cstatus == "completed":
+                        raise dev_smoke.SmokeFailure(
+                            f"Completed supplement child job {cid} did not mark supplement "
+                            f"{pid!r} as added (state={state!r}): {json.dumps(dict(child), sort_keys=True)}"
+                        )
+            elif cid and child_job_id is None:
+                child_job_id = cid
+
+            if cstatus in _ACTIVE_JOB_STATUSES:
+                active_children.append(child)
+
+        last_snapshot = {
+            "child_jobs": [
+                {
+                    "job_id": j.get("job_id"),
+                    "status": j.get("status"),
+                    "current_stage": j.get("current_stage"),
+                    "supplements": (j.get("metadata") or {}).get("supplements")
+                    if isinstance(j.get("metadata"), Mapping)
+                    else None,
+                }
+                for j in child_jobs
+            ],
+        }
+
+        if not active_children:
+            sf_resp = dev_smoke.http_request("GET", source_files_url, headers=headers, timeout=45.0)
+            dev_smoke.require(
+                sf_resp.status_code == 200 and isinstance(sf_resp.json_body, dict),
+                f"Unexpected /source-files poll for {document_id}: {sf_resp.status_code} {sf_resp.text}",
+            )
+            sf_by_pid = {
+                str(item.get("provider_file_id") or "").strip(): item
+                for item in (sf_resp.json_body.get("files") or [])
+                if isinstance(item, Mapping)
+            }
+            all_in_paper = all(
+                (sf_by_pid.get(pid) or {}).get("in_this_paper") is True for pid in expected_set
+            )
+
+            vf_resp = dev_smoke.http_request("GET", viewer_files_url, headers=headers, timeout=30.0)
+            dev_smoke.require(
+                vf_resp.status_code == 200 and isinstance(vf_resp.json_body, dict),
+                f"Unexpected viewer /files poll for {document_id}: {vf_resp.status_code} {vf_resp.text}",
+            )
+            ready_viewer = [
+                f
+                for f in (vf_resp.json_body.get("files") or [])
+                if isinstance(f, Mapping) and str(f.get("status") or "").strip().lower() == "ready"
+            ]
+            ready_supp_ids = [
+                _viewer_file_id(f)
+                for f in ready_viewer
+                if _viewer_file_role(f) == "supplement" and _viewer_file_id(f)
+            ]
+            # If child job didn't expose file_id but exactly 1 supplement was expected & ready, bind it.
+            if (
+                len(expected_set) == 1
+                and not file_id_by_provider_id
+                and len(ready_supp_ids) == 1
+            ):
+                only_pid = next(iter(expected_set))
+                file_id_by_provider_id[only_pid] = ready_supp_ids[0]
+
+            all_viewer_ready = (
+                expected_set.issubset(file_id_by_provider_id.keys())
+                and all(file_id_by_provider_id[pid] in set(ready_supp_ids) for pid in expected_set)
+            )
+            last_snapshot["all_in_paper"] = all_in_paper
+            last_snapshot["ready_supplement_ids"] = ready_supp_ids
+            last_snapshot["file_id_by_provider_id"] = dict(file_id_by_provider_id)
+
+            if all_in_paper and all_viewer_ready:
+                dev_smoke.append_check(
+                    checks,
+                    step=f"{step_prefix}_supplement_stage_completed",
+                    ok=True,
+                    status_code=200,
+                    payload={
+                        "document_id": document_id,
+                        "import_job_id": import_job_id,
+                        "supplement_child_job_id": child_job_id,
+                        "file_id_by_provider_id": file_id_by_provider_id,
+                    },
+                )
+                return import_job, child_job_id, file_id_by_provider_id
+
+            # If a child supplement job already reached completed without adding the expected file, fail fast.
+            completed_supp_children = [
+                j
+                for j in child_jobs
+                if str(j.get("status") or "").strip().lower() == "completed"
+                and isinstance((j.get("metadata") or {}).get("supplements"), list)
+            ]
+            if completed_supp_children and not all_in_paper:
+                raise dev_smoke.SmokeFailure(
+                    f"Supplement child job completed for {document_id}, but expected supplements "
+                    f"{sorted(expected_set)!r} are not in_this_paper: {json.dumps(last_snapshot, sort_keys=True)}"
+                )
+
+        time.sleep(poll_interval_seconds)
+
+    raise dev_smoke.SmokeFailure(
+        f"Timed out waiting for supplement stage on document {document_id}; "
+        f"last snapshot: {json.dumps(last_snapshot, sort_keys=True)}"
     )
 
 
@@ -1644,6 +1860,92 @@ def execute_supplement_flow(
     return summary
 
 
+def _cancel_active_pdf_jobs_best_effort(
+    *,
+    base_url: str,
+    document_id: str,
+    headers: Dict[str, str],
+) -> list[str]:
+    cancelled: list[str] = []
+    jobs_url = f"{base_url}/weaviate/pdf-jobs?{urllib.parse.urlencode({'document_id': document_id, 'limit': 20})}"
+    try:
+        resp = dev_smoke.http_request("GET", jobs_url, headers=headers, timeout=20.0)
+        if resp.status_code != 200 or not isinstance(resp.json_body, dict):
+            return cancelled
+        for job in resp.json_body.get("jobs") or []:
+            if not isinstance(job, Mapping):
+                continue
+            jid = str(job.get("job_id") or "").strip()
+            status = str(job.get("status") or "").strip().lower()
+            if jid and status in {"pending", "running"}:
+                cancel_resp = dev_smoke.http_request(
+                    "POST",
+                    f"{base_url}/weaviate/pdf-jobs/{urllib.parse.quote(jid)}/cancel",
+                    headers=headers,
+                    timeout=20.0,
+                )
+                if cancel_resp.status_code in {200, 202}:
+                    cancelled.append(jid)
+    except Exception:
+        return cancelled
+    return cancelled
+
+
+def cleanup_document_with_retry(
+    *,
+    base_url: str,
+    document_id: str,
+    headers: Dict[str, str],
+    checks: list[Dict[str, Any]],
+    max_attempts: int = DEFAULT_CLEANUP_DELETE_MAX_ATTEMPTS,
+    retry_delay_seconds: float = DEFAULT_CLEANUP_DELETE_RETRY_DELAY_SECONDS,
+    step_name: Optional[str] = None,
+) -> dev_smoke.Response:
+    """DELETE /weaviate/documents/{document_id}, retrying briefly on 409 Conflict."""
+    attempts = max(1, int(max_attempts))
+    cancelled_jobs: list[str] = []
+    last_response: Optional[dev_smoke.Response] = None
+
+    for attempt in range(1, attempts + 1):
+        response = dev_smoke.http_request(
+            "DELETE",
+            f"{base_url}/weaviate/documents/{urllib.parse.quote(document_id)}",
+            headers=headers,
+            timeout=45.0,
+        )
+        last_response = response
+        if response.status_code != 409 or attempt == attempts:
+            break
+        cancelled_jobs.extend(
+            _cancel_active_pdf_jobs_best_effort(
+                base_url=base_url,
+                document_id=document_id,
+                headers=headers,
+            )
+        )
+        if retry_delay_seconds > 0:
+            time.sleep(retry_delay_seconds)
+
+    assert last_response is not None
+    dev_smoke.append_check(
+        checks,
+        step=step_name or f"cleanup_document:{document_id}",
+        ok=last_response.status_code in {200, 404},
+        status_code=last_response.status_code,
+        payload={
+            "document_id": document_id,
+            "attempts": attempt,
+            "cancelled_jobs": list(dict.fromkeys(cancelled_jobs)),
+            "response": (
+                last_response.json_body
+                if last_response.json_body is not None
+                else last_response.text
+            ),
+        },
+    )
+    return last_response
+
+
 def cleanup_chat_session(
     *,
     base_url: str,
@@ -1729,8 +2031,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "primary_document_id": None,
             "secondary_document_id": None,
             "primary_import_job_id": None,
+            "primary_supplement_child_job_id": None,
             "primary_attach_job_id": None,
             "secondary_import_job_id": None,
+            "secondary_supplement_child_job_id": None,
             "initial_supplement": None,
             "attach_supplement": None,
             "secondary_supplement": None,
@@ -1827,24 +2131,22 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         evidence["resources"]["primary_document_id"] = primary_doc_id
         evidence["resources"]["primary_import_job_id"] = import_job_id
 
-        print_step(f"Stage 1: Polling import job {import_job_id} until main + initial supplement finish")
-        import_job = wait_for_pdf_job_terminal(
+        print_step(
+            f"Stage 1: Polling import job {import_job_id} and handed-off supplement stage until finished"
+        )
+        _, primary_supp_child_job_id, primary_supp_file_ids = wait_for_import_and_initial_supplements(
             base_url=base_url,
-            job_id=import_job_id,
+            document_id=primary_doc_id,
+            import_job_id=import_job_id,
+            expected_provider_file_ids=[str(initial_supp["provider_file_id"])],
             headers=headers,
             timeout_seconds=args.import_timeout_seconds,
             poll_interval_seconds=args.poll_interval_seconds,
-            expected_added_provider_file_ids=[str(initial_supp["provider_file_id"])],
             checks=checks,
-            step_name="stage1_primary_import_job_completed",
+            step_prefix="stage1_primary",
         )
-        initial_supp_entry = next(
-            entry
-            for entry in (import_job.get("metadata") or {}).get("supplements") or []
-            if isinstance(entry, Mapping)
-            and str(entry.get("provider_file_id") or "") == str(initial_supp["provider_file_id"])
-        )
-        initial_supp_file_id = str(initial_supp_entry["file_id"]).strip()
+        evidence["resources"]["primary_supplement_child_job_id"] = primary_supp_child_job_id
+        initial_supp_file_id = primary_supp_file_ids[str(initial_supp["provider_file_id"])]
 
         primary_status_after_import = dev_smoke.wait_for_processing_complete(
             base_url=base_url,
@@ -2191,23 +2493,19 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             evidence["resources"]["secondary_document_id"] = secondary_doc_id
             evidence["resources"]["secondary_import_job_id"] = sec_import_job_id
 
-            sec_import_job = wait_for_pdf_job_terminal(
+            _, sec_supp_child_job_id, sec_supp_file_ids = wait_for_import_and_initial_supplements(
                 base_url=base_url,
-                job_id=sec_import_job_id,
+                document_id=secondary_doc_id,
+                import_job_id=sec_import_job_id,
+                expected_provider_file_ids=[str(sec_supp["provider_file_id"])],
                 headers=headers,
                 timeout_seconds=args.import_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
-                expected_added_provider_file_ids=[str(sec_supp["provider_file_id"])],
                 checks=checks,
-                step_name="stage5_secondary_import_job_completed",
+                step_prefix="stage5_secondary",
             )
-            sec_supp_entry = next(
-                entry
-                for entry in (sec_import_job.get("metadata") or {}).get("supplements") or []
-                if isinstance(entry, Mapping)
-                and str(entry.get("provider_file_id") or "") == str(sec_supp["provider_file_id"])
-            )
-            sec_supp_file_id = str(sec_supp_entry["file_id"]).strip()
+            evidence["resources"]["secondary_supplement_child_job_id"] = sec_supp_child_job_id
+            sec_supp_file_id = sec_supp_file_ids[str(sec_supp["provider_file_id"])]
 
             sec_viewer_files = fetch_viewer_files(
                 base_url=base_url,
@@ -2538,14 +2836,20 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     base_url=base_url,
                     headers=headers,
                 )
+            cleanup_retry_delay = min(
+                DEFAULT_CLEANUP_DELETE_RETRY_DELAY_SECONDS,
+                max(0.0, float(args.poll_interval_seconds)),
+            )
             for doc_id in reversed(created_documents):
                 dev_smoke.attempt_cleanup(
                     step=f"cleanup_document_exception:{doc_id}",
                     checks=checks,
-                    cleanup_fn=dev_smoke.cleanup_document,
+                    cleanup_fn=cleanup_document_with_retry,
                     base_url=base_url,
                     document_id=doc_id,
                     headers=headers,
+                    max_attempts=DEFAULT_CLEANUP_DELETE_MAX_ATTEMPTS,
+                    retry_delay_seconds=cleanup_retry_delay,
                 )
 
     dev_smoke.apply_cleanup_failures_to_evidence(evidence)
@@ -2595,12 +2899,12 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--primary-identifier",
         default=DEFAULT_PRIMARY_IDENTIFIER,
-        help="Primary ABC paper identifier with >= 2 ready supplements (default: PMID:42754619)",
+        help="Primary ABC paper identifier with >= 2 ready supplements (default: PMID:42963348)",
     )
     parser.add_argument(
         "--secondary-identifier",
         default=DEFAULT_SECONDARY_IDENTIFIER,
-        help="Secondary ABC paper identifier for Stage 5 batch with >= 1 ready supplement (default: PMID:42750313)",
+        help="Secondary ABC paper identifier for Stage 5 batch with >= 1 ready supplement (default: PMID:42420622)",
     )
     parser.add_argument(
         "--flow-model",
