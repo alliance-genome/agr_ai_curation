@@ -507,8 +507,8 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
                 {
                     "auth_sub": "dev-user-123",
                     "email": "dev@localhost",
-                    "provider_groups": ["FB"],
-                    "active_groups": ["FB"],
+                    "provider_groups": ["GROUP_A"],
+                    "active_groups": ["GROUP_A"],
                 },
             )
         if method == "GET" and "/weaviate/document-sources/files" in url:
