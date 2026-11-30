@@ -11,6 +11,7 @@ import asyncio
 import json
 from weaviate.classes.query import Filter
 
+from .chunks import chunk_wipe_counts, chunk_wipe_is_complete
 from .connection import get_connection
 from ..weaviate_helpers import get_user_collections
 from ..document_cleanup import (
@@ -668,10 +669,8 @@ def _submit_chunk_wipe(chunk_collection: Any, document_id: str) -> asyncio.Futur
 
 def _build_chunk_wipe_result(delete_result: Any, document_id: str) -> Dict[str, Any]:
     """Verify tenant-scoped bulk chunk-delete counts and report incomplete wipes."""
-    chunks_deleted = int(delete_result.successful)
-    chunks_matched = int(delete_result.matches)
-    chunks_failed = int(delete_result.failed)
-    if chunks_failed or chunks_deleted != chunks_matched:
+    chunks_deleted, chunks_matched, chunks_failed = chunk_wipe_counts(delete_result)
+    if not chunk_wipe_is_complete(chunks_deleted, chunks_matched, chunks_failed):
         counts = {
             "chunks_deleted": chunks_deleted,
             "chunks_matched": chunks_matched,

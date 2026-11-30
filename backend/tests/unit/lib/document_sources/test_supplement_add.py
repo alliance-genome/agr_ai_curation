@@ -3257,3 +3257,266 @@ async def test_undo_reports_sanitized_secondary_row_fail_error_once_and_reraises
         if record.levelno >= logging.ERROR and not getattr(record, "sentry_skip_event", False)
     ]
     assert promotable_errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+@pytest.mark.parametrize(
+    "retry_counts",
+    [
+        pytest.param((1, 1, 0), id="retry-clears-remaining"),
+        pytest.param((0, 0, 0), id="retry-zero-match"),
+    ],
+)
+async def test_rollback_incomplete_chunk_range_wipe_retains_failed_row_until_retry_succeeds(
+    monkeypatch, storage, caplog, reporter_raises, retry_counts,
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.lib.weaviate_client import chunks as weaviate_chunks
+
+    finishing = asyncio.Event()
+    retry_successful, retry_matches, retry_failed = retry_counts
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.side_effect = [
+        SimpleNamespace(successful=2, matches=3, failed=0),
+        SimpleNamespace(successful=retry_successful, matches=retry_matches, failed=retry_failed),
+    ]
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    report = Mock(side_effect=RuntimeError("sentry offline") if reporter_raises else None)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(supplement_add, "_delete_pieces", _REAL_DELETE_PIECES)
+    monkeypatch.setattr(weaviate_chunks, "get_connection", lambda **_kwargs: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_args, **_kwargs: (chunk_collection, MagicMock()),
+    )
+    _, provider = _provider(ROWS, GOOD)
+    _paper_lookup(monkeypatch)
+
+    async def checkpoint(stage):
+        if stage == "finishing":
+            finishing.set()
+            await asyncio.Future()
+
+    with caplog.at_level(logging.WARNING):
+        add = asyncio.create_task(_add(provider, [_chosen(20)], checkpoint))
+        await asyncio.wait_for(finishing.wait(), timeout=10)
+        add.cancel("deadline")
+        with pytest.raises(asyncio.CancelledError, match="deadline"):
+            await add
+
+    assert len(storage.inserted) == 1
+    retained = storage.inserted[0]
+    assert retained.status == "failed"
+    assert retained.chunk_index_start is not None and retained.chunk_index_end is not None
+    assert storage.deleted_rows == []
+    assert storage.removed_paths == []
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "supplement_add_cancelled_rollback_failed"
+    assert report.call_args.kwargs["include_request"] is False
+    assert report.call_args.kwargs["context"] == {"exception_type": "RuntimeError"}
+
+    leftover = supplement_add._Leftover.from_row(retained)
+    monkeypatch.setattr(supplement_add, "_paper_state", lambda *_: _paper(leftovers=(leftover,)))
+    result = await _add(provider, [_chosen(20)])
+
+    assert len(result.added) == 1
+    assert storage.deleted_rows == [retained.id]
+    assert set(leftover.paths).issubset(set(storage.removed_paths))
+    assert chunk_collection.data.delete_many.call_count == 2
+    report.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+@pytest.mark.parametrize(
+    "retry_counts",
+    [
+        pytest.param((1, 1, 0), id="retry-clears-remaining"),
+        pytest.param((0, 0, 0), id="retry-zero-match"),
+    ],
+)
+async def test_rollback_deleted_paper_incomplete_chunk_wipe_raises_and_retries_cleanly(
+    monkeypatch, storage, caplog, reporter_raises, retry_counts,
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from src.lib.weaviate_client import chunks as weaviate_chunks
+
+    finishing = asyncio.Event()
+    storage.paper_exists = False
+    retry_successful, retry_matches, retry_failed = retry_counts
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.side_effect = [
+        SimpleNamespace(successful=2, matches=3, failed=0),
+        SimpleNamespace(successful=retry_successful, matches=retry_matches, failed=retry_failed),
+    ]
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    report = Mock(side_effect=RuntimeError("sentry offline") if reporter_raises else None)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    monkeypatch.setattr(
+        supplement_add, "_delete_pieces_of_deleted_paper", _REAL_DELETE_PIECES_OF_DELETED_PAPER,
+    )
+    monkeypatch.setattr(weaviate_chunks, "get_connection", lambda **_kwargs: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_args, **_kwargs: (chunk_collection, MagicMock()),
+    )
+    _, provider = _provider(ROWS, GOOD)
+    _paper_lookup(monkeypatch)
+
+    async def checkpoint(stage):
+        if stage == "finishing":
+            finishing.set()
+            await asyncio.Future()
+
+    with caplog.at_level(logging.WARNING):
+        add = asyncio.create_task(_add(provider, [_chosen(20)], checkpoint))
+        await asyncio.wait_for(finishing.wait(), timeout=10)
+        add.cancel("deadline")
+        with pytest.raises(asyncio.CancelledError, match="deadline"):
+            await add
+
+    row = storage.inserted[0]
+    planned_paths = [row.source_markdown_path, row.processed_json_path]
+    # The paper and SQL rows are already gone, so stored files are cleared on the
+    # first rollback instead of stranding on disk even though piece deletion failed.
+    assert storage.removed_paths == planned_paths
+    report.assert_called_once()
+    assert report.call_args.kwargs["operation"] == "supplement_add_cancelled_rollback_failed"
+    assert report.call_args.kwargs["include_request"] is False
+    assert report.call_args.kwargs["context"] == {"exception_type": "RuntimeError"}
+
+    storage.removed_paths.clear()
+    await supplement_add._undo(
+        row.document_id, "owner-subject", [row.id], planned_paths, caller_reports_failure=True,
+    )
+    assert storage.removed_paths == planned_paths
+    assert chunk_collection.data.delete_many.call_count == 2
+    report.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_redaction", ["false", "true"])
+async def test_undo_deleted_paper_reports_sanitized_file_cleanup_error_without_masking_incomplete_wipe(
+    monkeypatch, caplog, content_redaction,
+):
+    from contextlib import contextmanager
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import sentry_sdk
+    from sentry_sdk import Client
+    from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.transport import Transport
+
+    from src.lib.observability.sentry import before_send
+    from src.lib.weaviate_client import chunks as weaviate_chunks
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", content_redaction)
+    fake_email = "curator.deleted.paper@alliance-example.org"
+    fake_doc_id = UUID("11111111-2222-3333-4444-555555555555")
+    fake_file_id = UUID("66666666-7777-8888-9999-aaaaaaaaaaaa")
+    fake_filename = "Private_Deleted_Paper_S9.md"
+    fake_path = f"{fake_email}/source_markdown/{fake_filename}"
+
+    chunk_collection = MagicMock()
+    chunk_collection.data.delete_many.return_value = SimpleNamespace(
+        successful=2, matches=3, failed=0,
+    )
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    monkeypatch.setattr(supplement_add, "_rollback_files", lambda _doc, _ids: None)
+    monkeypatch.setattr(
+        supplement_add, "_delete_pieces_of_deleted_paper", _REAL_DELETE_PIECES_OF_DELETED_PAPER,
+    )
+    monkeypatch.setattr(weaviate_chunks, "get_connection", lambda **_kwargs: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_args, **_kwargs: (chunk_collection, MagicMock()),
+    )
+    monkeypatch.setattr(
+        supplement_add,
+        "_remove_stored_files",
+        Mock(side_effect=OSError(f"unlink failed for {fake_path} doc={fake_doc_id} file={fake_file_id}")),
+    )
+    monkeypatch.setattr(supplement_add, "_mark_pending_rows_failed", Mock())
+
+    events: list[dict[str, Any]] = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            for item in envelope.items:
+                if item.headers.get("type") == "event":
+                    events.append(item.payload.json)
+
+    client = Client(
+        dsn="http://public@localhost/1",
+        transport=MemoryTransport,
+        default_integrations=False,
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        before_send=before_send,
+        send_default_pii=False,
+        include_local_variables=False,
+    )
+    try:
+        with caplog.at_level(logging.INFO), sentry_sdk.isolation_scope() as sentry_scope:
+            sentry_scope.set_client(client)
+            with pytest.raises(RuntimeError, match="Incomplete chunk deletion for a deleted paper"):
+                await supplement_add._undo(
+                    fake_doc_id, fake_email, [fake_file_id], [fake_path], caller_reports_failure=True,
+                )
+            client.flush()
+    finally:
+        client.close()
+
+    assert len(events) == 1
+    event = events[0]
+    assert event["tags"]["runtime_component"] == "document_files"
+    assert event["tags"]["operation"] == "supplement_add_deleted_paper_file_cleanup_failed"
+    assert event["level"] == "error"
+    assert event["fingerprint"] == ["supplement_add_deleted_paper_file_cleanup_failed"]
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "document_files",
+        "operation": "supplement_add_deleted_paper_file_cleanup_failed",
+        "exception_type": "[Filtered]" if content_redaction == "true" else "OSError",
+    }
+    assert "request" not in event
+
+    serialized = json.dumps(event)
+    for sensitive in (fake_email, str(fake_doc_id), str(fake_file_id), fake_filename, fake_path):
+        assert sensitive not in serialized
+        assert sensitive not in caplog.text
+
+    promotable_errors = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR and not getattr(record, "sentry_skip_event", False)
+    ]
+    assert promotable_errors == []

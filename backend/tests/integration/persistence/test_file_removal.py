@@ -962,3 +962,77 @@ async def test_uncontended_file_removal_succeeds_under_one_connection_pool(owner
         assert _indexes(index, str(paper)) == [0, 1, 2]
     finally:
         one_conn_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+async def test_incomplete_chunk_wipe_keeps_removed_row_in_postgres_until_retry_clears_index(
+    owner_id, index, monkeypatch, reporter_raises,
+):
+    from types import SimpleNamespace
+
+    from src.lib import weaviate_helpers
+
+    paper = await _paper_with_supplements(owner_id, index, 20)
+    (main, supplement) = _rows(paper)
+    leftover = list(range(supplement.chunk_index_start, supplement.chunk_index_end + 1))
+    _wire(monkeypatch, owner_id)
+
+    reports = []
+
+    def _report(_exc, **kwargs):
+        reports.append(kwargs)
+        if reporter_raises:
+            raise RuntimeError("sentry transport offline")
+
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", _report)
+
+    real_get_user_collections = weaviate_helpers.get_user_collections
+    calls = 0
+
+    class _IncompleteFirstDeleteData:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def delete_many(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return SimpleNamespace(successful=2, matches=3, failed=0)
+            return self._inner.delete_many(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _WrappedCollection:
+        def __init__(self, inner):
+            self._inner = inner
+            self.data = _IncompleteFirstDeleteData(inner.data)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _wrapped_collections(client, user_id):
+        chunk_collection, pdf_collection = real_get_user_collections(client, user_id)
+        return _WrappedCollection(chunk_collection), pdf_collection
+
+    monkeypatch.setattr(weaviate_helpers, "get_user_collections", _wrapped_collections)
+
+    first = await _remove(paper, supplement.id)
+    assert first["removed"] is True and first["cleanup_finished"] is False
+    assert [(r["operation"], r["level"], r["include_request"], r["context"]["step"]) for r in reports] == [
+        ("file_removal_cleanup_failed", "error", False, "pieces"),
+    ]
+    (_, lingering) = _rows(paper)
+    assert lingering.id == supplement.id and lingering.status == "removed"
+    assert (lingering.chunk_index_start, lingering.chunk_index_end) == (
+        supplement.chunk_index_start, supplement.chunk_index_end,
+    )
+    assert _indexes(index, str(paper)) == [0, 1, 2, *leftover]
+
+    retry = await _remove(paper, supplement.id)
+    assert retry["removed"] is True and retry["cleanup_finished"] is True
+    assert [row.id for row in _rows(paper)] == [main.id]
+    assert _indexes(index, str(paper)) == [0, 1, 2]
+    assert calls == 2
+    assert len(reports) == 1

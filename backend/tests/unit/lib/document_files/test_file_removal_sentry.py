@@ -807,3 +807,109 @@ async def test_remove_paper_file_cancel_preserves_cancellation_and_unlock_when_r
         await asyncio.wait_for(task, timeout=5)
 
     assert events == ["piece_count_failed", "reporter_raised", "lock_released"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True], ids=["reporter-ok", "reporter-fails"])
+@pytest.mark.parametrize(
+    "retry_counts",
+    [
+        pytest.param((1, 1, 0), id="retry-clears-remaining"),
+        pytest.param((0, 0, 0), id="retry-zero-match"),
+    ],
+)
+async def test_incomplete_chunk_wipe_retains_removed_row_until_retry_succeeds(
+    monkeypatch, caplog, reporter_raises, retry_counts,
+):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    document_id = uuid4()
+    file_id = uuid4()
+    fake_subject = "curator-incomplete-wipe@example.org"
+    stored_path = f"{fake_subject}/{document_id}/Secret_Table_S1.md"
+
+    def _next_removed(*_args, **_kwargs):
+        return _make_removed(
+            document_id, file_id, owner_subject=fake_subject, stored_path=stored_path,
+        )
+
+    monkeypatch.setattr(file_removal, "_mark_removed_or_busy", _next_removed)
+    monkeypatch.setattr("src.lib.document_files.service.remove_stored_files", lambda *_a, **_k: None)
+
+    async def _ok_piece_count(*_a, **_k):
+        return None
+
+    monkeypatch.setattr("src.lib.pipeline.store.update_document_piece_count", _ok_piece_count)
+    monkeypatch.setattr("src.lib.document_cache.invalidate_cache", lambda *_a, **_k: None)
+    delete_row = Mock()
+    monkeypatch.setattr(file_removal, "_delete_removed_row", delete_row)
+
+    chunk_collection = MagicMock()
+    retry_successful, retry_matches, retry_failed = retry_counts
+    chunk_collection.data.delete_many.side_effect = [
+        SimpleNamespace(successful=2, matches=3, failed=0),
+        SimpleNamespace(successful=retry_successful, matches=retry_matches, failed=retry_failed),
+    ]
+
+    @contextmanager
+    def _session(*, caller_reports_failure=False):
+        assert caller_reports_failure is True
+        yield MagicMock()
+
+    conn = MagicMock()
+    conn.session.side_effect = _session
+    monkeypatch.setattr("src.lib.weaviate_client.chunks.get_connection", lambda **_kw: conn)
+    monkeypatch.setattr(
+        "src.lib.weaviate_helpers.get_user_collections",
+        lambda *_a, **_kw: (chunk_collection, MagicMock()),
+    )
+
+    captured_events: list[dict] = []
+    if reporter_raises:
+        monkeypatch.setattr(
+            "src.lib.observability.runtime.report_runtime_exception",
+            Mock(side_effect=RuntimeError("sentry transport offline")),
+        )
+    else:
+        monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "false")
+        sentry_sdk.init(
+            dsn="https://public@example.invalid/1",
+            transport=captured_events.append,
+            before_send=before_send,
+            send_default_pii=False,
+            include_local_variables=False,
+            default_integrations=False,
+            integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        )
+
+    caplog.set_level(logging.WARNING, logger=file_removal.__name__)
+    try:
+        first = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
+        assert first.cleanup_finished is False
+        assert first.cleanup_failures == ["pieces"]
+        delete_row.assert_not_called()
+
+        if not reporter_raises:
+            sentry_sdk.flush(timeout=2.0)
+            assert len(captured_events) == 1
+            event = captured_events[0]
+            assert event["tags"]["operation"] == "file_removal_cleanup_failed"
+            assert event["fingerprint"] == ["file_removal_cleanup_failed", "pieces"]
+            assert event["contexts"]["runtime_exception"]["step"] == "pieces"
+            assert "request" not in event
+            serialized = json.dumps(event)
+            for sensitive in (fake_subject, str(document_id), str(file_id), "Secret_Table_S1.md"):
+                assert sensitive not in serialized
+                assert sensitive not in caplog.text
+
+        retry = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
+        assert retry.cleanup_finished is True
+        assert retry.cleanup_failures == []
+        delete_row.assert_called_once()
+        if not reporter_raises:
+            sentry_sdk.flush(timeout=2.0)
+            assert len(captured_events) == 1
+    finally:
+        if not reporter_raises:
+            sentry_sdk.init()

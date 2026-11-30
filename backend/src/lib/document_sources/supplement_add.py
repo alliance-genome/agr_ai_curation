@@ -1486,10 +1486,27 @@ async def _undo(
                 document_id, subject, leftovers, caller_reports_failure=caller_reports_failure,
             )
             return
-        await _delete_pieces_of_deleted_paper(
-            document_id, subject, caller_reports_failure=caller_reports_failure,
-        )
-        await asyncio.to_thread(_remove_stored_files, planned_paths, subject)
+        piece_delete_error: Exception | None = None
+        try:
+            await _delete_pieces_of_deleted_paper(
+                document_id, subject, caller_reports_failure=caller_reports_failure,
+            )
+        except Exception as exc:
+            piece_delete_error = exc
+        # The paper and its SQL rows are already gone, so no retry row remains to
+        # find these paths later; clear stored files even when piece deletion failed.
+        try:
+            await asyncio.to_thread(_remove_stored_files, planned_paths, subject)
+        except Exception as file_exc:
+            if piece_delete_error is None:
+                raise
+            _report_supplement_failure(
+                file_exc,
+                operation="supplement_add_deleted_paper_file_cleanup_failed",
+                message="Supplement add rollback could not remove stored files for deleted paper",
+            )
+        if piece_delete_error is not None:
+            raise piece_delete_error
     except Exception:
         if file_ids:
             try:
