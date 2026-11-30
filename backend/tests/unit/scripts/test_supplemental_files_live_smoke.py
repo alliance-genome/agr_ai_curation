@@ -35,7 +35,9 @@ def _sse_payload(events: list[dict]) -> str:
     return "\n".join(f"data: {json.dumps(event)}" for event in events) + "\n"
 
 
-def test_parse_args_defaults_and_flags():
+def test_parse_args_defaults_and_flags(monkeypatch):
+    monkeypatch.delenv("SUPPLEMENTAL_FILES_SMOKE_AUTH_MODE", raising=False)
+    monkeypatch.delenv("DEV_RELEASE_SMOKE_AUTH_MODE", raising=False)
     smoke = _load_smoke_module()
 
     defaults = smoke.parse_args([])
@@ -44,7 +46,7 @@ def test_parse_args_defaults_and_flags():
     assert defaults.env_file == "~/.agr_ai_curation/.env"
     assert defaults.primary_identifier == "PMID:42963348"
     assert defaults.secondary_identifier == "PMID:42420622"
-    assert defaults.flow_model == smoke.dev_smoke.DEFAULT_FLOW_MODEL
+    assert not hasattr(defaults, "flow_model")
     assert defaults.import_timeout_seconds == 300.0
     assert defaults.chat_timeout_seconds == 300.0
     assert defaults.flow_timeout_seconds == 300.0
@@ -1180,7 +1182,7 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
         "pre_attach": 2,
         "main": 1,
         "initial_supplement": 1,
-        "initial_supplement_chunk_count_heuristic": 1,
+        "initial_supplement_heuristic_used": True,
         "attach_supplement": 1,
     }
     assert s2["initial_supplement_probe"]["probe_term"] == "PDF-3391"
@@ -1258,6 +1260,8 @@ def test_no_secret_values_leak_into_evidence_json(monkeypatch, tmp_path):
         [
             "--auth-mode",
             "curator-cookie",
+            "--env-file",
+            str(tmp_path / "nonexistent.env"),
             "--curator-id-token",
             secret_token,
             "--curator-password",
@@ -1276,6 +1280,50 @@ def test_no_secret_values_leak_into_evidence_json(monkeypatch, tmp_path):
     assert secret_token not in raw_json
     assert secret_password not in raw_json
     assert secret_client not in raw_json
+    assert "[REDACTED]" in raw_json
+
+
+def test_env_file_secrets_are_redacted_on_auth_failure(monkeypatch, tmp_path, capsys):
+    smoke = _load_smoke_module()
+    env_password = "DotEnvCuratorPassword!4321"
+    env_client_secret = "DotEnvClientSecret!9876"
+    env_file = tmp_path / "smoke.env"
+    env_file.write_text(
+        f"ABC_LITERATURE_READY_UPLOAD_SMOKE_CURATOR_PASSWORD={env_password}\n"
+        f"ABC_LITERATURE_READY_UPLOAD_SMOKE_CLIENT_SECRET={env_client_secret}\n",
+        encoding="utf-8",
+    )
+
+    def failing_auth(args, resolved_env_file):
+        raise smoke.dev_smoke.SmokeFailure(
+            f"Cognito auth failed with password={env_password} secret={env_client_secret}"
+        )
+
+    monkeypatch.setattr(smoke.dev_smoke, "resolve_auth_context", failing_auth)
+
+    exit_code = smoke.main(
+        [
+            "--auth-mode",
+            "curator-cookie",
+            "--env-file",
+            str(env_file),
+            "--evidence-dir",
+            str(tmp_path),
+        ]
+    )
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    combined_io = captured.out + captured.err
+    assert env_password not in combined_io
+    assert env_client_secret not in combined_io
+    assert "[REDACTED]" in combined_io
+
+    evidence_files = list(tmp_path.glob("supplemental_files_live_smoke_*.json"))
+    assert len(evidence_files) == 1
+    raw_json = evidence_files[0].read_text(encoding="utf-8")
+    assert env_password not in raw_json
+    assert env_client_secret not in raw_json
     assert "[REDACTED]" in raw_json
 
 
@@ -1460,6 +1508,40 @@ def test_stage2_allows_one_chunk_pdf_initial_supplement_with_title_overlap(monke
     assert evidence["overall_status"] == "pass", evidence.get("error")
     s2 = evidence["stages"]["stage2_viewer_chunks_and_probes"]
     assert s2["chunk_counts"]["pre_attach"] == 2
-    assert s2["chunk_counts"]["initial_supplement_chunk_count_heuristic"] == 0
+    assert s2["chunk_counts"]["initial_supplement"] == 0
+    assert s2["chunk_counts"]["initial_supplement_heuristic_used"] is True
     assert s2["chunk_counts"]["attach_supplement"] == 1
     assert s2["attach_supplement_probe"]["probe_term"] == "XYL-7741"
+
+
+def test_stage4_flow_session_is_cleaned_up_on_execute_failure(monkeypatch, tmp_path):
+    smoke = _load_smoke_module()
+    state, _ids = _install_full_mock_backend(monkeypatch, smoke)
+    orig_http = smoke.dev_smoke.http_request
+
+    def wrapped_http(method, url, *, headers=None, json_body=None, data=None, timeout=30.0):
+        if method == "POST" and url.endswith("/api/chat/execute-flow"):
+            return smoke.dev_smoke.Response(500, b"boom", "boom", None)
+        return orig_http(method, url, headers=headers, json_body=json_body, data=data, timeout=timeout)
+
+    monkeypatch.setattr(smoke.dev_smoke, "http_request", wrapped_http)
+    args = smoke.parse_args(
+        [
+            "--auth-mode",
+            "dev-mode",
+            "--env-file",
+            str(tmp_path / "nonexistent.env"),
+            "--delete-existing-documents",
+            "--skip-chat",
+            "--skip-batch",
+            "--skip-remove",
+            "--evidence-dir",
+            str(tmp_path),
+            "--poll-interval-seconds",
+            "0.0",
+        ]
+    )
+    evidence = smoke.run(args)
+
+    assert evidence["overall_status"] == "fail"
+    assert any(sid.startswith("supplemental-smoke-flow-") for sid in state["deleted_sessions"])

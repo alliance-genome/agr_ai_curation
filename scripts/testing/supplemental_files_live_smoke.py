@@ -1815,13 +1815,14 @@ def execute_supplement_flow(
     supplement_file_ids: Sequence[str],
     flow_timeout_seconds: float,
     checks: list[Dict[str, Any]],
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     user_query = (
         f"Read the attached supplemental file '{probe.display_name}' around "
         f"{probe.context_clue}, extract the exact verbatim item at [TARGET_ITEM] with verified "
         "evidence from that supplemental file, and save it to JSON."
     )
-    session_id = f"supplemental-smoke-flow-{uuid4().hex[:8]}"
+    session_id = session_id or f"supplemental-smoke-flow-{uuid4().hex[:8]}"
     response = dev_smoke.http_request(
         "POST",
         f"{base_url}/api/chat/execute-flow",
@@ -2064,12 +2065,37 @@ def compute_scope_limitations(args: argparse.Namespace) -> list[str]:
     return limitations
 
 
-def _collect_secrets_to_redact(args: argparse.Namespace, auth_context: Optional[dev_smoke.AuthContext]) -> list[str]:
+_SECRET_ENV_KEYS = (
+    "DEV_RELEASE_SMOKE_CURATOR_ID_TOKEN",
+    "DEV_RELEASE_SMOKE_CURATOR_PASSWORD",
+    "DEV_RELEASE_SMOKE_CLIENT_SECRET",
+    "ABC_LITERATURE_READY_UPLOAD_SMOKE_CURATOR_ID_TOKEN",
+    "ABC_LITERATURE_READY_UPLOAD_SMOKE_CURATOR_PASSWORD",
+    "ABC_LITERATURE_READY_UPLOAD_SMOKE_CLIENT_SECRET",
+    "ABC_LITERATURE_SMOKE_CLIENT_SECRET",
+)
+
+
+def _collect_secrets_to_redact(
+    args: argparse.Namespace,
+    auth_context: Optional[dev_smoke.AuthContext],
+    *,
+    env_file: Optional[Path] = None,
+) -> list[str]:
     secrets: list[str] = []
     for attr in ("curator_password", "curator_id_token", "client_secret"):
         val = str(getattr(args, attr, "") or "").strip()
         if val:
             secrets.append(val)
+    resolved_env_file = (
+        env_file
+        if env_file is not None
+        else Path(str(getattr(args, "env_file", DEFAULT_ENV_FILE) or DEFAULT_ENV_FILE)).expanduser()
+    )
+    for key in _SECRET_ENV_KEYS:
+        env_val = str(dev_smoke.resolve_env_value(key, resolved_env_file) or "").strip()
+        if env_val:
+            secrets.append(env_val)
     if auth_context is not None:
         cookie = str(auth_context.headers.get("Cookie") or "").strip()
         if cookie:
@@ -2079,7 +2105,7 @@ def _collect_secrets_to_redact(args: argparse.Namespace, auth_context: Optional[
         api_key = str(auth_context.headers.get("X-API-Key") or "").strip()
         if api_key:
             secrets.append(api_key)
-    return secrets
+    return list(dict.fromkeys(secrets))
 
 
 def run(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2093,7 +2119,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         args.allow_dev_mode_fallback = False
 
     auth_context = dev_smoke.resolve_auth_context(args, env_file)
-    secrets_to_redact = _collect_secrets_to_redact(args, auth_context)
+    secrets_to_redact = _collect_secrets_to_redact(args, auth_context, env_file=env_file)
     scope_limitations = compute_scope_limitations(args)
 
     evidence: Dict[str, Any] = {
@@ -2104,7 +2130,6 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         "env_file": str(env_file),
         "primary_identifier": args.primary_identifier,
         "secondary_identifier": args.secondary_identifier,
-        "flow_model": args.flow_model,
         "auth": auth_context.evidence,
         "run_scope": "full" if not scope_limitations else "partial",
         "skipped_stages": scope_limitations,
@@ -2125,7 +2150,6 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "flow_run_id": None,
             "batch_flow_id": None,
             "batch_id": None,
-            "custom_agent_id": None,
         },
         "stages": {
             "stage0_preflight": {},
@@ -2149,7 +2173,6 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
     loaded_document = False
     flow_id: Optional[str] = None
     batch_flow_id: Optional[str] = None
-    custom_agent_id: Optional[str] = None
     batch_id: Optional[str] = None
 
     try:
@@ -2480,7 +2503,9 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 "pre_attach": len(pre_attach_chunks),
                 "main": len(main_chunks),
                 "initial_supplement": len(initial_supp_chunks),
-                "initial_supplement_chunk_count_heuristic": len(initial_supp_chunks),
+                "initial_supplement_heuristic_used": not (
+                    chunks_have_explicit_file_ids or initial_supp_file_id in text_by_file_id
+                ),
                 "attach_supplement": len(attach_supp_chunks),
             },
             "initial_supplement_probe": asdict(initial_probe) if initial_probe else None,
@@ -2547,6 +2572,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             )
             evidence["resources"]["flow_id"] = flow_id
 
+            flow_session_id = f"supplemental-smoke-flow-{uuid4().hex[:8]}"
+            created_chat_sessions.append(flow_session_id)
             flow_summary = execute_supplement_flow(
                 base_url=base_url,
                 headers=headers,
@@ -2556,8 +2583,8 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 supplement_file_ids=[initial_supp_file_id, attach_supp_file_id],
                 flow_timeout_seconds=args.flow_timeout_seconds,
                 checks=checks,
+                session_id=flow_session_id,
             )
-            created_chat_sessions.append(flow_summary["session_id"])
             evidence["resources"]["flow_run_id"] = flow_summary["flow_run_id"]
             evidence["stages"]["stage4_flow"] = {
                 "skipped": False,
@@ -2757,9 +2784,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 dev_smoke.require(bool(result_files), f"Batch document missing result_files: {doc_entry}")
                 dev_smoke.require(
                     all(
-                        rf.get("file_id") and rf.get("filename") and rf.get("download_url")
+                        isinstance(rf, Mapping)
+                        and rf.get("file_id")
+                        and rf.get("filename")
+                        and rf.get("download_url")
                         for rf in result_files
-                        if isinstance(rf, Mapping)
                     ),
                     f"Incomplete canonical result_files in batch document: {doc_entry}",
                 )
@@ -2933,15 +2962,6 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     flow_id=flow_id,
                     headers=headers,
                 )
-            if custom_agent_id:
-                dev_smoke.attempt_cleanup(
-                    step=f"cleanup_custom_agent_exception:{custom_agent_id}",
-                    checks=checks,
-                    cleanup_fn=dev_smoke.cleanup_custom_agent,
-                    base_url=base_url,
-                    custom_agent_id=custom_agent_id,
-                    headers=headers,
-                )
             for session_id in reversed(created_chat_sessions):
                 dev_smoke.attempt_cleanup(
                     step=f"cleanup_chat_session_exception:{session_id}",
@@ -3029,11 +3049,6 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         default=DEFAULT_SECONDARY_IDENTIFIER,
         help="Secondary ABC paper identifier for Stage 5 batch with >= 1 ready supplement (default: PMID:42420622)",
     )
-    parser.add_argument(
-        "--flow-model",
-        default=dev_smoke.DEFAULT_FLOW_MODEL,
-        help=f"Configured flow model reference (default: {dev_smoke.DEFAULT_FLOW_MODEL})",
-    )
     parser.add_argument("--import-timeout-seconds", type=float, default=DEFAULT_IMPORT_TIMEOUT_SECONDS)
     parser.add_argument("--chat-timeout-seconds", type=float, default=DEFAULT_CHAT_TIMEOUT_SECONDS)
     parser.add_argument("--flow-timeout-seconds", type=float, default=DEFAULT_FLOW_TIMEOUT_SECONDS)
@@ -3085,7 +3100,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = parse_args(argv)
     evidence_dir = Path(args.evidence_dir)
-    secrets_to_redact = _collect_secrets_to_redact(args, None)
+    env_file = Path(args.env_file).expanduser()
+    secrets_to_redact = _collect_secrets_to_redact(args, None, env_file=env_file)
 
     try:
         payload = run(args)
