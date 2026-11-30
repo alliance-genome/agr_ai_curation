@@ -777,9 +777,14 @@ produce no lookup event.
 
 Both file-listing routes report unexpected listing errors under component
 `document_file_listing` and operation `file_listing_failed`. They return the
-same HTTP 500 error code even if reporting fails. Provider close failures report
+same HTTP 500 error code even if reporting fails. An expired curator bearer
+returns HTTP 409 `document_source_curator_token_unavailable` without emitting a
+Sentry event, while a rejected service-reader bearer reports once under
+`document_file_listing` and operation `file_listing_service_bearer_rejected` and
+returns HTTP 503 `document_source_curator_token_unavailable` even if reporting
+fails. Provider close failures report
 as warnings under `provider_cleanup_failed` and preserve the listing payload or
-mapped HTTP error. Both operations send a fixed, chain-free exception and the
+mapped HTTP error. These operations send a fixed, chain-free exception and the
 bounded exception class. They omit the request because the URL can identify a
 document. Companion logs use fixed messages and skip log-event promotion.
 

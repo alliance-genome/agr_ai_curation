@@ -49,6 +49,7 @@ from ..lib.document_sources.identifier_import import (
     IdentifierImportValidationError,
     SupplementSelectionError,
 )
+from ..lib.document_sources.models import ProviderBearerKind
 from ..lib.document_sources.provenance import build_document_source_provenance
 from ..lib.document_sources.registry import get_document_source_provider_metadata
 from ..lib.http_errors import log_exception, raise_sanitized_http_exception
@@ -2110,15 +2111,23 @@ async def resolve_documents_by_source_identifiers(
         )
 
 
-async def _file_listing_response(list_call) -> dict[str, Any]:
+async def _file_listing_response(
+    list_call,
+    *,
+    bearer_kind: ProviderBearerKind,
+) -> dict[str, Any]:
     """Run a file listing and map its failures to codes (no names, no text)."""
 
     from ..lib.document_sources.file_listing import listing_to_payload
     from ..lib.document_sources.file_listing_service import FileListingUnavailable
-    from ..lib.document_sources.models import DocumentSourceReferenceNotFound
+    from ..lib.document_sources.models import (
+        DocumentSourceLoginExpired,
+        DocumentSourceReferenceNotFound,
+    )
     from ..lib.document_sources.registry import get_configured_document_source_provider
 
     provider = get_configured_document_source_provider()
+    mapped_error: tuple[int, str] = (500, "file_listing_failed")
     try:
         return listing_to_payload(await list_call(provider))
     except FileListingUnavailable as unavailable:
@@ -2126,6 +2135,27 @@ async def _file_listing_response(list_call) -> dict[str, Any]:
         raise HTTPException(status_code=status_code, detail={"error": unavailable.code}) from None
     except DocumentSourceReferenceNotFound:
         raise HTTPException(status_code=404, detail={"error": "reference_not_found"}) from None
+    except DocumentSourceLoginExpired as exc:
+        if bearer_kind is ProviderBearerKind.CURATOR:
+            mapped_error = (409, "document_source_curator_token_unavailable")
+        else:
+            message = "Document-source file listing service bearer was rejected"
+            logger.error(message, extra={"sentry_skip_event": True})
+            try:
+                report_runtime_exception(
+                    sanitized_runtime_error(message),
+                    component="document_file_listing",
+                    operation="file_listing_service_bearer_rejected",
+                    context={
+                        "bearer_kind": bearer_kind.value,
+                        "exception_type": type(exc).__name__,
+                    },
+                    include_request=False,
+                )
+            except Exception:
+                # A reporting failure must preserve the public HTTP error.
+                pass
+            mapped_error = (503, "document_source_curator_token_unavailable")
     except HTTPException:
         raise
     except Exception as exc:
@@ -2162,7 +2192,8 @@ async def _file_listing_response(list_call) -> dict[str, Any]:
                 pass
 
     # Raise outside the handler so the provider error cannot become __context__.
-    raise HTTPException(status_code=500, detail={"error": "file_listing_failed"}) from None
+    status_code, error_code = mapped_error
+    raise HTTPException(status_code=status_code, detail={"error": error_code}) from None
 
 
 @router.get("/document-sources/files")
@@ -2181,7 +2212,8 @@ async def list_document_source_files_by_identifier(
     return await _file_listing_response(
         lambda provider: list_files_for_identifier(
             identifier, owner_user_id=db_user.id, provider=provider, context=context,
-        )
+        ),
+        bearer_kind=context.bearer_kind,
     )
 
 
@@ -2202,7 +2234,8 @@ async def list_document_source_files_for_paper(
     return await _file_listing_response(
         lambda provider: list_files_for_paper(
             document_uuid, owner_user_id=db_user.id, provider=provider, context=context,
-        )
+        ),
+        bearer_kind=context.bearer_kind,
     )
 
 
