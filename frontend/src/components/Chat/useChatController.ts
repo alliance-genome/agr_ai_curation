@@ -157,7 +157,7 @@ export function useChatController({
   const [refinePrompt, setRefinePrompt] = useState<string | null>(null)
   const [refineText, setRefineText] = useState<string>('')
   const [limitNotices, setLimitNotices] = useState<string[]>([])
-  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const messagesContainerRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sessionIdCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const assistantBuffersRef = useRef<Record<string, string>>({})
@@ -393,7 +393,15 @@ export function useChatController({
   }, [getAssistantTurnContent])
 
   const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    const container = messagesContainerRef.current
+    if (!container) {
+      return
+    }
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
+    } else {
+      container.scrollTop = container.scrollHeight
+    }
   }
 
   // Activity describes what is happening now; never replay outdated events.
@@ -1842,7 +1850,7 @@ export function useChatController({
     isUnloadingPDF,
     limitNotices,
     messages,
-    messagesEndRef,
+    messagesContainerRef,
     normalizedSessionId,
     prepButtonDisabled,
     prepButtonLabel,

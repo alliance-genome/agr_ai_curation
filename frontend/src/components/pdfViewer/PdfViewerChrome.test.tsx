@@ -193,4 +193,18 @@ describe('PdfViewerChrome', () => {
     expect(onSearchNext).toHaveBeenCalledTimes(1)
     expect(onSearchPrevious).toHaveBeenCalledTimes(1)
   })
+
+  it('renders the screen-reader file announcement at 1px x 1px rather than 100%', () => {
+    renderChrome({ fileAnnouncement: 'Opened supplement.txt' })
+
+    const announcement = screen.getByTestId('viewer-file-announcement')
+    const computed = window.getComputedStyle(announcement)
+
+    expect(announcement).toHaveTextContent('Opened supplement.txt')
+    expect(computed.position).toBe('absolute')
+    expect(computed.width).toBe('1px')
+    expect(computed.height).toBe('1px')
+    expect(computed.width).not.toBe('100%')
+    expect(computed.height).not.toBe('100%')
+  })
 })

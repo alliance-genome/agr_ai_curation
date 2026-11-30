@@ -703,10 +703,8 @@ describe('AuditPanel - Session Change (T018)', () => {
 // Auto-scroll Tests
 // ===================================================================
 describe('AuditPanel - Auto-scroll (T018)', () => {
-  it('auto-scrolls to bottom on new event', async () => {
+  it('auto-scrolls its own events container smoothly without calling scrollIntoView', async () => {
     const scrollIntoViewMock = vi.fn()
-
-    // Mock scrollIntoView
     Element.prototype.scrollIntoView = scrollIntoViewMock
 
     const event1 = createTestEvent('SUPERVISOR_START', { message: 'Processing' })
@@ -714,6 +712,11 @@ describe('AuditPanel - Auto-scroll (T018)', () => {
     const { rerender } = render(
       <AuditPanel sessionId="session123" sseEvents={[]} initialEvents={[event1]} />
     )
+
+    const container = screen.getByTestId('audit-events-container')
+    const scrollToMock = vi.fn()
+    Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 480 })
+    container.scrollTo = scrollToMock
 
     // Add new event
     const event2 = createTestEvent('CREW_START', { crewName: 'test_crew' })
@@ -721,13 +724,13 @@ describe('AuditPanel - Auto-scroll (T018)', () => {
       <AuditPanel sessionId="session123" sseEvents={[]} initialEvents={[event1, event2]} />
     )
 
-    // Should call scrollIntoView (messagesEndRef pattern from Chat.tsx)
     await waitFor(() => {
-      expect(scrollIntoViewMock).toHaveBeenCalled()
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 480, behavior: 'smooth' })
     })
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
   })
 
-  it('uses smooth scrolling behavior', async () => {
+  it('falls back to assigning scrollTop on its own container when scrollTo is unavailable', async () => {
     const scrollIntoViewMock = vi.fn()
     Element.prototype.scrollIntoView = scrollIntoViewMock
 
@@ -738,14 +741,18 @@ describe('AuditPanel - Auto-scroll (T018)', () => {
       <AuditPanel sessionId="session123" sseEvents={[]} initialEvents={[event1]} />
     )
 
+    const container = screen.getByTestId('audit-events-container')
+    Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 620 })
+    Object.defineProperty(container, 'scrollTo', { configurable: true, value: undefined })
+
     rerender(
       <AuditPanel sessionId="session123" sseEvents={[]} initialEvents={[event1, event2]} />
     )
 
     await waitFor(() => {
-      // Should call with smooth behavior
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: 'smooth' })
+      expect(container.scrollTop).toBe(620)
     })
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
   })
 })
 

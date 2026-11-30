@@ -2833,3 +2833,96 @@ describe('Chat flow evidence rendering', () => {
     }
   })
 })
+
+describe('Chat local container auto-scroll', () => {
+  beforeEach(() => {
+    mockAuthState.user = { uid: 'user-1', email: 'curator@example.org' }
+    localStorage.clear()
+    Element.prototype.scrollIntoView = vi.fn()
+    mockNavigate.mockReset()
+    openCurationWorkspaceMock.mockReset()
+    emitGlobalToastMock.mockReset()
+    mockChatFetch()
+  })
+
+  it('scrolls only its own messages container smoothly without calling scrollIntoView', async () => {
+    const scrollIntoViewMock = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+    const baseProps = {
+      sessionId: 'session-scroll-1',
+      eventStreamVersion: 0,
+      processedEventCount: 0,
+      isLoading: false,
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      markEventsProcessed: vi.fn(),
+      onSessionChange: vi.fn(),
+    }
+
+    const { rerender } = renderChat({ ...baseProps, events: [] })
+    const container = screen.getByTestId('messages-container')
+    const scrollToMock = vi.fn()
+    Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 540 })
+    container.scrollTo = scrollToMock
+
+    rerender(
+      <MemoryRouter>
+        <Chat
+          {...baseProps}
+          events={[
+            {
+              type: 'TEXT_MESSAGE_CONTENT',
+              session_id: 'session-scroll-1',
+              turn_id: 'turn-scroll-1',
+              delta: 'Scoped auto-scroll response',
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(scrollToMock).toHaveBeenCalledWith({ top: 540, behavior: 'smooth' })
+    })
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
+  })
+
+  it('falls back to assigning scrollTop on messages-container when scrollTo is unavailable', async () => {
+    const scrollIntoViewMock = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+    const baseProps = {
+      sessionId: 'session-scroll-2',
+      eventStreamVersion: 0,
+      processedEventCount: 0,
+      isLoading: false,
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      markEventsProcessed: vi.fn(),
+      onSessionChange: vi.fn(),
+    }
+
+    const { rerender } = renderChat({ ...baseProps, events: [] })
+    const container = screen.getByTestId('messages-container')
+    Object.defineProperty(container, 'scrollHeight', { configurable: true, value: 710 })
+    Object.defineProperty(container, 'scrollTo', { configurable: true, value: undefined })
+
+    rerender(
+      <MemoryRouter>
+        <Chat
+          {...baseProps}
+          events={[
+            {
+              type: 'TEXT_MESSAGE_CONTENT',
+              session_id: 'session-scroll-2',
+              turn_id: 'turn-scroll-2',
+              delta: 'Fallback scrollTop response',
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => {
+      expect(container.scrollTop).toBe(710)
+    })
+    expect(scrollIntoViewMock).not.toHaveBeenCalled()
+  })
+})

@@ -553,4 +553,23 @@ describe('HorizontalCurationGrid', () => {
     expect(screen.getByText('No curation rows')).toBeInTheDocument()
     expect(screen.getByRole('table')).toBeInTheDocument()
   })
+
+  it('renders visually-hidden description and live status regions at 1px x 1px rather than 100%', () => {
+    renderGrid()
+
+    const description = screen.getByText(
+      'Use Left and Right arrows, or Shift + wheel, to move across fields.',
+    )
+    const liveStatus = screen.getByRole('status')
+
+    for (const element of [description, liveStatus]) {
+      const computed = window.getComputedStyle(element)
+      expect(computed.position).toBe('absolute')
+      expect(computed.width).toBe('1px')
+      expect(computed.height).toBe('1px')
+      expect(computed.margin).toBe('-1px')
+      expect(computed.width).not.toBe('100%')
+      expect(computed.height).not.toBe('100%')
+    }
+  })
 })

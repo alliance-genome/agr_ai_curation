@@ -13,12 +13,13 @@ describe('chat review readiness', () => {
     }
     const props = {
       messages: [message], isLoading: false, progressMessage: '', flowProgress: null,
-      messagesEndRef: createRef<HTMLDivElement>(), chatCssVariables: {} as ChatCssVariables,
+      messagesContainerRef: createRef<HTMLDivElement>(), chatCssVariables: {} as ChatCssVariables,
       sessionId: 'session', onCopyMessage: vi.fn(),
       onFeedbackClick: vi.fn(), onOpenCurationWorkspace: vi.fn().mockResolvedValue(null),
       onReviewAndCurateOpened: vi.fn(), onUnsupportedEvidenceReview: vi.fn(),
     }
     const view = render(<MemoryRouter><ChatMessageList {...props} /></MemoryRouter>)
+    expect(props.messagesContainerRef.current).toBe(screen.getByTestId('messages-container'))
     expect(screen.getByRole('status')).toHaveTextContent('Validation review pending')
     expect(screen.getByRole('status')).toHaveTextContent('Final export and curation preparation are unavailable')
     view.rerender(<MemoryRouter><ChatMessageList {...props} messages={[{ ...message,
@@ -35,7 +36,7 @@ describe('chat review readiness', () => {
     render(<MemoryRouter><ChatMessageList
       messages={[{ role: 'user', content, timestamp: new Date() }]}
       isLoading={false} progressMessage="" flowProgress={null}
-      messagesEndRef={createRef<HTMLDivElement>()} chatCssVariables={{} as ChatCssVariables}
+      messagesContainerRef={createRef<HTMLDivElement>()} chatCssVariables={{} as ChatCssVariables}
       sessionId="session" onCopyMessage={onCopyMessage} onFeedbackClick={vi.fn()}
       onOpenCurationWorkspace={vi.fn()} onReviewAndCurateOpened={vi.fn()} onUnsupportedEvidenceReview={vi.fn()}
     /></MemoryRouter>)

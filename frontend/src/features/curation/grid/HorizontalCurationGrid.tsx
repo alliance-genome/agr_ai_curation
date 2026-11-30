@@ -44,6 +44,19 @@ const CONTEXT_COLUMN_WIDTH = 220
 const FIELD_COLUMN_WIDTH = 184
 const ACTION_COLUMN_WIDTH = 104
 
+// Screen-reader-only text (MUI visuallyHidden equivalent, kept local to avoid a transitive @mui/utils import).
+const VISUALLY_HIDDEN_SX = {
+  border: 0,
+  clip: 'rect(0 0 0 0)',
+  height: '1px',
+  margin: '-1px',
+  overflow: 'hidden',
+  padding: 0,
+  position: 'absolute',
+  whiteSpace: 'nowrap',
+  width: '1px',
+} as const
+
 export type HorizontalGridDensity = 'compact' | 'comfortable'
 
 export interface HorizontalGridContextRenderArgs {
@@ -554,17 +567,7 @@ export default function HorizontalCurationGrid({
 
           <Typography
             id={descriptionId}
-            sx={{
-              color: "text.secondary",
-              position: 'absolute',
-              width: 1,
-              height: 1,
-              p: 0,
-              m: -1,
-              overflow: 'hidden',
-              clip: 'rect(0, 0, 0, 0)',
-              whiteSpace: 'nowrap'
-            }}>
+            sx={VISUALLY_HIDDEN_SX}>
             Use Left and Right arrows, or Shift + wheel, to move across fields.
           </Typography>
         </Stack>
@@ -1182,17 +1185,7 @@ export default function HorizontalCurationGrid({
         aria-atomic="true"
         aria-live="polite"
         role="status"
-        sx={{
-          position: 'absolute',
-          width: 1,
-          height: 1,
-          p: 0,
-          m: -1,
-          overflow: 'hidden',
-          clip: 'rect(0, 0, 0, 0)',
-          whiteSpace: 'nowrap',
-          border: 0,
-        }}
+        sx={VISUALLY_HIDDEN_SX}
       >
         {announcement}
       </Box>

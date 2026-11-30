@@ -66,7 +66,7 @@ function Chat(props: ChatProps) {
         isLoading={controller.isLoading}
         progressMessage={controller.progressMessage}
         flowProgress={controller.flowProgress}
-        messagesEndRef={controller.messagesEndRef}
+        messagesContainerRef={controller.messagesContainerRef}
         chatCssVariables={chatCssVariables}
         sessionId={controller.propSessionId}
         onCopyMessage={controller.handleCopyMessage}
