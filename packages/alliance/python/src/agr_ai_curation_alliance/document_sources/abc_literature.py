@@ -110,6 +110,11 @@ _CROSS_REFERENCE_PREFIX_KEYS = {
 # they restrict the file.
 _MOD_ABBREVIATIONS_METADATA_KEY = "mod_abbreviations"
 
+_REFERENCE_NOT_FOUND_MESSAGE = (
+    "No matching reference was found in ABC Literature. "
+    "Check the publication identifier or upload the PDF."
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -159,11 +164,12 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 # reference record carries the cross-references (PMID, DOI).
                 # No curie means ABC does not hold the paper.
                 found_curie = _first_string(payload, "reference_curie")
-                if found_curie is not None:
-                    payload = await self._client.show_reference(
-                        found_curie,
-                        request_bearer_token=request_bearer_token,
-                    )
+                if found_curie is None:
+                    raise DocumentSourceReferenceNotFound(_REFERENCE_NOT_FOUND_MESSAGE)
+                payload = await self._client.show_reference(
+                    found_curie,
+                    request_bearer_token=request_bearer_token,
+                )
             elif upper.startswith(("AGRKB:", "ABC:")):
                 payload = await self._client.show_reference(
                     normalized,
@@ -178,8 +184,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             _raise_if_login_refused(exc, "ABC Literature reference lookup failed")
             if exc.status_code == 404 and exc.endpoint.startswith("/reference/"):
                 raise DocumentSourceReferenceNotFound(
-                    "No matching reference was found in ABC Literature. "
-                    "Check the publication identifier or upload the PDF."
+                    _REFERENCE_NOT_FOUND_MESSAGE
                 ) from exc
             raise DocumentSourceError("ABC Literature reference lookup failed") from exc
         except ABCLiteratureClientError as exc:
