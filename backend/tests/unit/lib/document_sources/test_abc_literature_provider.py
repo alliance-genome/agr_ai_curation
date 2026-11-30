@@ -574,7 +574,11 @@ async def test_pmid_not_in_abc_does_not_fetch_a_reference() -> None:
     )
     provider = provider_from_fake(fake_client)
 
-    reference = await provider.resolve_reference("PMID:99999")
+    with pytest.raises(
+        DocumentSourceReferenceNotFound,
+        match="No matching reference was found in ABC Literature",
+    ):
+        await provider.resolve_reference("PMID:99999")
 
     assert fake_client.calls == [
         (
@@ -582,10 +586,111 @@ async def test_pmid_not_in_abc_does_not_fetch_a_reference() -> None:
             {"external_curie": "PMID:99999", "request_bearer_token": None},
         )
     ]
-    assert reference.reference_curie is None
-    assert reference.reference_id is None
-    assert reference.title == "Known to PubMed only"
-    assert reference.external_ids == {}
+
+
+@pytest.mark.asyncio
+async def test_select_reference_import_candidate_returns_reference_not_found_for_missing_pmid() -> None:
+    fake_client = FakeABCLiteratureClient()
+    fake_client.external_lookup_payload = _abc_external_lookup(
+        "PMID:99999",
+        reference_curie=None,
+        title="Known to PubMed only",
+    )
+    provider = provider_from_fake(fake_client)
+
+    decision = await select_reference_import_candidate(
+        provider=provider,
+        identifier="PMID:99999",
+        authorized_group_ids=("FB",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        request_bearer_token="curator-token",
+    )
+
+    assert decision.status == ReferenceImportDecisionStatus.REFERENCE_NOT_FOUND
+    assert decision.provider == "abc_literature"
+    assert decision.identifier == "PMID:99999"
+    assert decision.reference is None
+    assert decision.selected is None
+    assert "No matching reference was found in ABC Literature" in (decision.message or "")
+    assert fake_client.calls == [
+        (
+            "lookup_external_curie",
+            {"external_curie": "PMID:99999", "request_bearer_token": "curator-token"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_file_listing_endpoint_returns_404_reference_not_found_for_missing_pmid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from src.api import documents
+    from src.lib.document_sources.access import DocumentSourceRequestContext
+
+    fake_client = FakeABCLiteratureClient()
+    fake_client.external_lookup_payload = _abc_external_lookup(
+        "PMID:99999",
+        reference_curie=None,
+        title="Known to PubMed only",
+    )
+    provider = provider_from_fake(fake_client)
+
+    monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: True)
+
+    async def context(**_):
+        return DocumentSourceRequestContext(
+            provider_groups=("FB",),
+            authorized_group_ids=("FB",),
+            bearer_kind=ProviderBearerKind.CURATOR,
+            curator_token="curator-token",
+        )
+
+    async def provision(_principal):
+        return SimpleNamespace(id=7)
+
+    reporter = Mock()
+    monkeypatch.setattr(documents, "_document_source_context_or_503", context)
+    monkeypatch.setattr(documents, "provision_user_async", provision)
+    monkeypatch.setattr(documents, "principal_from_claims", lambda claims: claims)
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    monkeypatch.setattr(
+        "src.lib.document_sources.registry.get_configured_document_source_provider",
+        lambda: provider,
+    )
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/weaviate/document-sources/files",
+            "query_string": b"identifier=PMID:99999",
+            "headers": [],
+        }
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await documents.list_document_source_files_by_identifier(
+            request,
+            identifier="PMID:99999",
+            user={"sub": "curator"},
+        )
+
+    assert raised.value.status_code == 404
+    assert raised.value.detail == {"error": "reference_not_found"}
+    reporter.assert_not_called()
+    assert fake_client.calls == [
+        (
+            "lookup_external_curie",
+            {"external_curie": "PMID:99999", "request_bearer_token": "curator-token"},
+        )
+    ]
+    assert fake_client.closed is True
 
 
 @pytest.mark.asyncio
