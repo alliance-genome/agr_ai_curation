@@ -1040,3 +1040,34 @@ If you are picking this work up in a fresh session, do this next:
    - then only move forward after findings are addressed
 
 That should be enough to resume the work without needing the earlier context.
+
+## 19) Supplemental-files live smoke (`scripts/testing/supplemental_files_live_smoke.py`)
+
+`scripts/testing/supplemental_files_live_smoke.py` is a **manual-only paid live smoke test** for the `v0.12.0` supplemental-files pipeline (`ALL-1821` / `KANBAN-2236`). It reuses the auth, HTTP, SSE, flow, batch, ZIP, and cleanup helpers from `scripts/testing/dev_release_smoke.py` and writes a redacted JSON evidence artifact to `file_outputs/temp/` by default.
+
+### Policy
+
+- **Manual-only / never in GitHub CI:** running Stages 3–5 invokes real OpenAI-backed chat, agent flow, and two-document batch runs and incurs live API token spend. Only its fast mocked unit tests (`backend/tests/unit/scripts/test_supplemental_files_live_smoke.py`) run in automated CI.
+- **No secret leakage:** Cognito tokens, passwords, client secrets, and raw `Cookie` headers are never written to evidence JSON and are recursively redacted from any captured error strings.
+
+### Stages covered
+
+0. **Preflight:** `GET /weaviate/health` (Weaviate + ABC Literature `document_source` healthy) and `GET /api/users/me`.
+1. **Discovery, import, and post-import attach:** lists provider files for `--primary-identifier` (default `PMID:42963348` / `AGRKB:101000001316345`, verified open-access ABC paper with both PDF and Office/docx ready supplements), imports main + an initial supplement (preferring PDF), polls the durable import job and its handed-off `supplement_wait` child job plus `/source-files` and viewer readiness, then attaches a second supplement post-import via `POST /weaviate/documents/{id}/files` (preferring non-PDF/Office) and verifies completion.
+2. **Viewer, chunks, and dynamic probe extraction:** validates `/api/pdf-viewer/documents/{id}/files`, PDF `/content` (`application/pdf`, `%PDF` magic bytes), text `/text` (non-empty `blocks`), paginated `/weaviate/documents/{id}/chunks` across main + both supplements, and dynamically extracts verbatim **supplement-only probe terms** absent from the main paper.
+3. **Streaming chat (`--skip-chat` to skip):** loads the paper, creates a chat session, runs `/api/chat/stream` against a supplemental file using a masked context clue, and verifies the response returns the verbatim supplemental-only probe with grounding/tool evidence.
+4. **Agent flow (`--skip-flow` to skip):** creates and executes a `pdf_extraction -> json_formatter` flow via `/api/chat/execute-flow`, downloads the generated JSON output, exports `/api/flows/runs/{flow_run_id}/evidence/export?format=json`, and verifies a supplemental `file_id` was quoted and the supplemental-only probe appears in the flow result.
+5. **Two-document batch (`--skip-batch` to skip):** imports `--secondary-identifier` (default `PMID:42420622` / `AGRKB:101000001304288`, verified open-access ABC paper with ready PDF + Office/xlsx supplements) with a ready supplement, validates its viewer `/files`/`/content`/`/text`, chunks, and supplemental-only probe, then runs `dev_release_smoke.build_batch_plumbing_flow_definition("json")` across both multi-file papers under `v0.12.0`'s `ReadingScope.MAIN_FILE_ONLY` batch scope (`KANBAN-2133`), verifying `2/2` completed (`failed_documents == 0`, `review_pending_documents == 0`) and valid parsed JSON payloads in the batch ZIP.
+6. **Supplemental removal & cleanup (`--skip-remove`, `--keep-artifacts`):** runs `GET /weaviate/documents/{id}/files/{file_id}/removal-check`, deletes the attached supplement via `DELETE /weaviate/documents/{id}/files/{file_id}`, confirms it disappears from `/api/pdf-viewer/documents/{id}/files`, and cleans up temporary flows, chat sessions, loaded chat document, and imported papers (retrying `409 Conflict` briefly and cancelling any active PDF jobs if a background supplement job holds the paper lock).
+
+### Example command (against `ai-curation-dev` over SSH tunnel to `127.0.0.1:8000`)
+
+```bash
+python3 scripts/testing/supplemental_files_live_smoke.py \
+  --base-url http://127.0.0.1:8000 \
+  --auth-mode curator-cookie \
+  --env-file ~/.agr_ai_curation/.env \
+  --delete-existing-documents
+```
+
+For a zero-LLM-cost structural check (discovery, import, post-import attach, viewer/chunk validation, and removal only), append `--skip-chat --skip-flow --skip-batch`.
