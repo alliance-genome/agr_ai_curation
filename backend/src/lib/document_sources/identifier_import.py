@@ -152,6 +152,43 @@ def _report_service_login_expired(
         pass
 
 
+async def _close_provider(
+    provider: DocumentSourceProvider | None,
+    *,
+    operation: str,
+) -> None:
+    """Close an acquired provider without masking a primary result or exception."""
+    if provider is None:
+        return
+    try:
+        await provider.aclose()
+    except Exception as exc:
+        message = "Document-source provider close failed"
+        exception_type = type(exc).__name__
+        logger.warning(
+            "%s (%s)",
+            message,
+            exception_type,
+            extra={"sentry_skip_event": True},
+        )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="identifier_import",
+                operation=operation,
+                level="warning",
+                context={"exception_type": exception_type},
+                fingerprint=[operation, exception_type],
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Could not report %s",
+                operation,
+                extra={"sentry_skip_event": True},
+            )
+
+
 class IdentifierImportValidationError(ValueError):
     """Raised when the identifier import request itself is invalid."""
 
@@ -844,35 +881,39 @@ class IdentifierImportService:
                 duplicate_count=0,
                 error_count=len(raw_identifiers),
             )
-        for raw_identifier in raw_identifiers:
-            normalized = normalize_source_identifier(
-                raw_identifier,
-                provider=normalization_provider,
-            )
-            if not normalized.is_valid:
-                results.append(
-                    IdentifierImportItemResult(
-                        identifier=raw_identifier,
-                        normalized_identifier=None,
-                        status="error",
-                        error_code="invalid_identifier",
-                        message=normalized.error or "Invalid identifier",
-                    )
+        try:
+            for raw_identifier in raw_identifiers:
+                normalized = normalize_source_identifier(
+                    raw_identifier,
+                    provider=normalization_provider,
                 )
-                continue
+                if not normalized.is_valid:
+                    results.append(
+                        IdentifierImportItemResult(
+                            identifier=raw_identifier,
+                            normalized_identifier=None,
+                            status="error",
+                            error_code="invalid_identifier",
+                            message=normalized.error or "Invalid identifier",
+                        )
+                    )
+                    continue
 
-            result = await self._import_one_identifier(
-                background_tasks=background_tasks,
-                normalized=normalized,
-                user=user,
-                db_user=db_user,
-                document_source_context=document_source_context,
-                chosen=chosen_by_identifier.get(raw_identifier, ()),
-                login_expires_at=login_expires_at,
+                result = await self._import_one_identifier(
+                    background_tasks=background_tasks,
+                    normalized=normalized,
+                    user=user,
+                    db_user=db_user,
+                    document_source_context=document_source_context,
+                    chosen=chosen_by_identifier.get(raw_identifier, ()),
+                    login_expires_at=login_expires_at,
+                )
+                results.append(result)
+        finally:
+            await _close_provider(
+                normalization_provider,
+                operation="source_import_normalization_provider_close_failed",
             )
-            results.append(result)
-        if normalization_provider is not None:
-            await normalization_provider.aclose()
 
         return IdentifierImportBatchResult(
             results=tuple(results),
@@ -925,32 +966,36 @@ class IdentifierImportService:
                 duplicate_count=0,
                 error_count=len(raw_identifiers),
             )
-        for raw_identifier in raw_identifiers:
-            normalized = normalize_source_identifier(
-                raw_identifier,
-                provider=normalization_provider,
-            )
-            if not normalized.is_valid:
-                results.append(
-                    IdentifierImportItemResult(
-                        identifier=raw_identifier,
-                        normalized_identifier=None,
-                        status="error",
-                        error_code="invalid_identifier",
-                        message=normalized.error or "Invalid identifier",
-                    )
+        try:
+            for raw_identifier in raw_identifiers:
+                normalized = normalize_source_identifier(
+                    raw_identifier,
+                    provider=normalization_provider,
                 )
-                continue
+                if not normalized.is_valid:
+                    results.append(
+                        IdentifierImportItemResult(
+                            identifier=raw_identifier,
+                            normalized_identifier=None,
+                            status="error",
+                            error_code="invalid_identifier",
+                            message=normalized.error or "Invalid identifier",
+                        )
+                    )
+                    continue
 
-            result = await self._resolve_one_identifier(
-                normalized=normalized,
-                db_user=db_user,
-                user_sub=str(user["sub"]),
-                document_source_context=document_source_context,
+                result = await self._resolve_one_identifier(
+                    normalized=normalized,
+                    db_user=db_user,
+                    user_sub=str(user["sub"]),
+                    document_source_context=document_source_context,
+                )
+                results.append(result)
+        finally:
+            await _close_provider(
+                normalization_provider,
+                operation="source_resolve_normalization_provider_close_failed",
             )
-            results.append(result)
-        if normalization_provider is not None:
-            await normalization_provider.aclose()
 
         return IdentifierImportBatchResult(
             results=tuple(results),
@@ -1046,14 +1091,10 @@ class IdentifierImportService:
                 message="Document-source lookup is unavailable.",
             )
         finally:
-            if provider is not None:
-                try:
-                    await provider.aclose()
-                except Exception as cleanup_err:
-                    logger.warning(
-                        "Best-effort document-source provider cleanup failed: %s",
-                        cleanup_err,
-                    )
+            await _close_provider(
+                provider,
+                operation="source_resolve_provider_close_failed",
+            )
 
     async def _import_one_identifier(
         self,
@@ -1191,14 +1232,10 @@ class IdentifierImportService:
                 message="Document-source lookup is unavailable.",
             )
         finally:
-            if provider is not None:
-                try:
-                    await provider.aclose()
-                except Exception as cleanup_err:
-                    logger.warning(
-                        "Best-effort document-source provider cleanup failed: %s",
-                        cleanup_err,
-                    )
+            await _close_provider(
+                provider,
+                operation="source_import_provider_close_failed",
+            )
 
     async def _persist_pdf_backed_import(
         self,
