@@ -21,7 +21,7 @@ interface ChatMessageListProps {
   isLoading: boolean
   progressMessage: string
   flowProgress: FlowRunProgress | null
-  messagesEndRef: RefObject<HTMLDivElement>
+  messagesContainerRef: RefObject<HTMLDivElement>
   chatCssVariables: ChatCssVariables
   sessionId: string | null
   onCopyMessage: (text: string) => void
@@ -39,7 +39,7 @@ function ChatMessageList({
   isLoading,
   progressMessage,
   flowProgress,
-  messagesEndRef,
+  messagesContainerRef,
   chatCssVariables,
   sessionId,
   onCopyMessage,
@@ -51,7 +51,7 @@ function ChatMessageList({
   const theme = useTheme()
 
   return (
-    <div className="messages-container" data-testid="messages-container" style={{
+    <div ref={messagesContainerRef} className="messages-container" data-testid="messages-container" style={{
       flex: 1,
       minHeight: 0,
       overflowY: 'auto',
@@ -230,7 +230,6 @@ function ChatMessageList({
           <span>{progressMessage || 'Working on your request…'}</span>
         </div>
       )}
-      <div ref={messagesEndRef} />
     </div>
   )
 }

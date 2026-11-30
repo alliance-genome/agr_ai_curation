@@ -94,9 +94,9 @@ export interface AuditPanelProps {
  * - **Manual clear**: Provides a clear button to reset the panel
  * - **Query transparency**: Displays SQL queries and API parameters inline
  *
- * The panel uses the messagesEndRef pattern from Chat.tsx for scroll behavior and
- * matches the chat panel's styling with custom scrollbar, button placement, and
- * responsive layout.
+ * The panel scrolls its own events container (matching Chat's local container
+ * scroll pattern) and matches the chat panel's styling with custom scrollbar,
+ * button placement, and responsive layout.
  *
  * @component
  * @example
@@ -210,7 +210,7 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
   })
   const [copied, setCopied] = useState(false)
   const [prevSessionId, setPrevSessionId] = useState<string | null>(sessionId)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const eventsContainerRef = useRef<HTMLDivElement>(null)
   const processedEventCountRef = useRef(0)
   const processedEventStreamVersionRef = useRef(eventStreamVersion)
   const processedDurableReconciliationVersionRef = useRef(durableReconciliationVersion)
@@ -392,13 +392,16 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
     isAuditEvent,
   ])
 
-  // Auto-scroll to bottom when new events arrive
+  // Auto-scroll to bottom when new events arrive (scoped to the panel's own scroll container)
   useEffect(() => {
-    if (messagesEndRef.current && events.length > 0) {
-      // Check if scrollIntoView is available (may not be in test environment)
-      if (typeof messagesEndRef.current.scrollIntoView === 'function') {
-        messagesEndRef.current.scrollIntoView({ behavior: 'smooth' })
-      }
+    const container = eventsContainerRef.current
+    if (!container || events.length === 0) {
+      return
+    }
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
+    } else {
+      container.scrollTop = container.scrollHeight
     }
   }, [events])
 
@@ -523,6 +526,8 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
     >
       {/* Events container with scroll */}
       <Box
+        ref={eventsContainerRef}
+        data-testid="audit-events-container"
         sx={{
           flex: 1,
           minHeight: 0,
@@ -575,7 +580,6 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
                 isLatest={isStreaming && index === events.length - 1}
               />
             ))}
-            <div ref={messagesEndRef} />
           </>
         )}
       </Box>

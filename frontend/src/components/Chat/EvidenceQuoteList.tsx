@@ -164,7 +164,7 @@ export default function EvidenceQuoteList({
           <Box
             aria-hidden="true"
             ref={setScrollAnchorRef(activeGroup.entity)}
-            sx={{ height: 1, scrollMarginBottom: '20px' }}
+            sx={{ height: '1px', scrollMarginBottom: '20px' }}
           />
         </Box>
       ) : null}

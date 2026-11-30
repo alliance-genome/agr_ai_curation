@@ -252,5 +252,10 @@ describe('EvidenceCard', () => {
         inline: 'nearest',
       })
     })
+
+    const sentinel = scrollIntoViewMock.mock.contexts[0] as HTMLElement
+    const computed = window.getComputedStyle(sentinel)
+    expect(computed.height).toBe('1px')
+    expect(computed.height).not.toBe('100%')
   })
 })
