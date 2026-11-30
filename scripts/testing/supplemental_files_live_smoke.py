@@ -2418,16 +2418,23 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
         main_chunks = grouped_primary_chunks[main_file_id]
         initial_supp_chunks = grouped_primary_chunks[initial_supp_file_id]
         attach_supp_chunks = grouped_primary_chunks[attach_supp_file_id]
+        chunks_have_explicit_file_ids = bool(primary_chunks) and all(
+            _chunk_explicit_file_id(chunk) is not None for chunk in primary_chunks
+        )
 
-        dev_smoke.require(len(main_chunks) > 0, "Expected main paper chunks > 0")
         dev_smoke.require(
-            len(initial_supp_chunks) > 0,
-            f"Expected initial supplement ({initial_supp_file_id}) chunks > 0",
+            len(pre_attach_chunks) > 0 and len(main_chunks) > 0,
+            "Expected main paper chunks > 0",
         )
         dev_smoke.require(
             len(attach_supp_chunks) > 0,
             f"Expected attach supplement ({attach_supp_file_id}) chunks > 0",
         )
+        if chunks_have_explicit_file_ids or initial_supp_file_id in text_by_file_id:
+            dev_smoke.require(
+                len(initial_supp_chunks) > 0,
+                f"Expected initial supplement ({initial_supp_file_id}) chunks > 0",
+            )
 
         # Primary probe: compare attached supplement chunks against ALL pre-attach
         # chunks + main source markdown so the probe is 100% guaranteed to exist
@@ -2470,8 +2477,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "ready_file_count": len(ready_viewer_files),
             "chunk_counts": {
                 "total": primary_total_chunks,
+                "pre_attach": len(pre_attach_chunks),
                 "main": len(main_chunks),
                 "initial_supplement": len(initial_supp_chunks),
+                "initial_supplement_chunk_count_heuristic": len(initial_supp_chunks),
                 "attach_supplement": len(attach_supp_chunks),
             },
             "initial_supplement_probe": asdict(initial_probe) if initial_probe else None,

@@ -1146,7 +1146,14 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
 
     # Stage 2 probes verified
     s2 = evidence["stages"]["stage2_viewer_chunks_and_probes"]
-    assert s2["chunk_counts"] == {"total": 3, "main": 1, "initial_supplement": 1, "attach_supplement": 1}
+    assert s2["chunk_counts"] == {
+        "total": 3,
+        "pre_attach": 2,
+        "main": 1,
+        "initial_supplement": 1,
+        "initial_supplement_chunk_count_heuristic": 1,
+        "attach_supplement": 1,
+    }
     assert s2["initial_supplement_probe"]["probe_term"] == "PDF-3391"
     assert s2["attach_supplement_probe"]["probe_term"] == "XYL-7741"
 
@@ -1374,3 +1381,53 @@ def test_cleanup_document_with_retry_cancels_active_jobs_and_retries_409(monkeyp
     assert checks[0]["ok"] is True
     assert checks[0]["payload"]["attempts"] == 3
     assert checks[0]["payload"]["cancelled_jobs"] == [active_job_id]
+
+
+def test_stage2_allows_one_chunk_pdf_initial_supplement_with_title_overlap(monkeypatch, tmp_path):
+    """A 1-chunk PDF initial supplement whose text overlaps main_source_markdown
+    (e.g. repeated paper title) must not fail Stage 2 when GET /chunks omits
+    per-chunk file_id and the exact before/after attached-supplement delta > 0."""
+    smoke = _load_smoke_module()
+    _state, ids = _install_full_mock_backend(monkeypatch, smoke)
+    orig_http = smoke.dev_smoke.http_request
+
+    def wrapped_http(method, url, *, headers=None, json_body=None, data=None, timeout=30.0):
+        response = orig_http(method, url, headers=headers, json_body=json_body, data=data, timeout=timeout)
+        if method == "GET" and f"/weaviate/documents/{ids['doc1_id']}/chunks" in url:
+            payload = dict(response.json_body)
+            updated_chunks = []
+            for chunk in payload["chunks"]:
+                item = dict(chunk)
+                if item.get("id") == "doc1-chunk-1":
+                    # Single-chunk PDF supplement whose header overlaps main paper markdown.
+                    item["content"] = "Main manuscript discusses wild-type fruit fly wings. Supplementary Figure."
+                updated_chunks.append(item)
+            payload["chunks"] = updated_chunks
+            text = json.dumps(payload)
+            return smoke.dev_smoke.Response(200, text.encode(), text, payload)
+        return response
+
+    monkeypatch.setattr(smoke.dev_smoke, "http_request", wrapped_http)
+    args = smoke.parse_args(
+        [
+            "--auth-mode",
+            "dev-mode",
+            "--delete-existing-documents",
+            "--skip-chat",
+            "--skip-flow",
+            "--skip-batch",
+            "--skip-remove",
+            "--evidence-dir",
+            str(tmp_path),
+            "--poll-interval-seconds",
+            "0.0",
+        ]
+    )
+    evidence = smoke.run(args)
+
+    assert evidence["overall_status"] == "pass", evidence.get("error")
+    s2 = evidence["stages"]["stage2_viewer_chunks_and_probes"]
+    assert s2["chunk_counts"]["pre_attach"] == 2
+    assert s2["chunk_counts"]["initial_supplement_chunk_count_heuristic"] == 0
+    assert s2["chunk_counts"]["attach_supplement"] == 1
+    assert s2["attach_supplement_probe"]["probe_term"] == "XYL-7741"
