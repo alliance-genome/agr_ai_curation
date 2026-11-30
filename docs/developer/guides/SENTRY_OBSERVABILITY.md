@@ -788,6 +788,20 @@ mapped HTTP error. These operations send a fixed, chain-free exception and the
 bounded exception class. They omit the request because the URL can identify a
 document. Companion logs use fixed messages and skip log-event promotion.
 
+Identifier import and resolve close every acquired document-source provider
+inside a `finally` block. Close failures report once under component
+`identifier_import` at level `warning` with operation
+`source_import_normalization_provider_close_failed` or
+`source_resolve_normalization_provider_close_failed` for the batch
+normalization provider, and `source_import_provider_close_failed` or
+`source_resolve_provider_close_failed` for per-item providers. Each report
+uses a fixed, chain-free message (`Document-source provider close failed`),
+carries only `exception_type` in context, fingerprints on
+`[operation, exception_type]`, and sets `include_request=False`. Companion
+warning logs use fixed messages and skip log-event promotion. Cleanup and
+reporting failures preserve the committed import or resolve result, queued
+`BackgroundTasks`, and any primary exception.
+
 Upload intake reports checksum provider failures under component `upload_intake`
 and operation `checksum_lookup_failed`. The report carries a fixed, chain-free
 error and the exception class. Intake removes the staged upload and returns the
