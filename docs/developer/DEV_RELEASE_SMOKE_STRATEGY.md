@@ -10,8 +10,8 @@ xhigh code-review pass, then move to the next slice
 SDK upgrade gate: `openai-agents` is intentionally pinned exactly in
 `backend/requirements.txt` and `backend/requirements.lock.txt`. Any PR that
 changes that pin must pass the full `scripts/testing/dev_release_smoke.py`
-suite, which now starts with an installed-vs-lockfile SDK-version assertion and
-then exercises real chat, extractor finalization, flow completion, and batch
+suite, which checks the deployed backend’s SDK version against the checkout’s
+lockfile before it exercises real chat, extractor finalization, flow completion, and batch
 behavior against the deployed backend. Record the passing evidence in the PR body
 as `SDK-Smoke-Evidence: dev_release_smoke PASS <evidence-link-or-path>` so the
 Agent PR Gate can enforce the upgrade policy.
@@ -89,7 +89,7 @@ As of this document:
 
 1. `scripts/testing/dev_release_smoke.py` now covers the full intended
    release-critical API path on dev:
-   - installed `openai-agents` vs backend lockfile pin preflight
+   - deployed backend’s `openai-agents` version against the checkout’s lockfile pin
    - health and auth preflight
    - PDFX readiness
    - upload + artifacts
@@ -544,10 +544,16 @@ Purpose:
 Checks:
 
 1. Require `TESTING_API_KEY` or explicit `--api-key`.
-2. Call `/health`.
-3. Optionally call `/api/admin/health/llm-providers`.
-4. Optionally call `/api/users/me`.
-5. Verify the resolved current-user principal matches the expected API-key
+2. Read `sdk_version` from the authenticated `GET /api/admin/health/openai-agents`
+   on the target backend and compare it with `backend/requirements.lock.txt`.
+   The `sdk_version_pin` evidence records the endpoint, HTTP status and both
+   versions when available. A failed read or a mismatch stops the smoke.
+   The workstation only needs system Python for this check. CI uses the same
+   comparison with package metadata from the backend test image.
+3. Call `/health`.
+4. Optionally call `/api/admin/health/llm-providers`.
+5. Optionally call `/api/users/me`.
+6. Verify the resolved current-user principal matches the expected API-key
    identity rather than the synthetic DEV user.
 
 Acceptance:

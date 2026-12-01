@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
@@ -361,58 +362,53 @@ def _write_openai_agents_lockfile(repo_root: Path, version: str) -> Path:
     return lockfile_path
 
 
-def test_check_sdk_version_pin_accepts_matching_installed_version(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("status", "body", "failure"),
+    [
+        (200, {"sdk_version": "0.17.4"}, None),
+        (200, {"sdk_version": "0.12.5"}, "does not match lockfile pin"),
+        (200, {}, "sdk_version"),
+        (200, None, "sdk_version"),
+        (200, {"sdk_version": 42}, "sdk_version"),
+        (401, {"detail": "private response text"}, "HTTP 401"),
+    ],
+)
+def test_check_sdk_version_pin_uses_backend_metadata(monkeypatch, tmp_path, status, body, failure):
     smoke = _load_smoke_module()
     lockfile_path = _write_openai_agents_lockfile(tmp_path, "0.17.4")
+    headers = {"X-API-Key": "test-key"}
+    path = "/api/admin/health/openai-agents"
     checks = []
 
-    def _fake_version(distribution: str) -> str:
-        assert distribution == "openai-agents"
-        return "0.17.4"
+    def no_local_distribution(distribution):
+        raise importlib.metadata.PackageNotFoundError(distribution)
 
-    monkeypatch.setattr(smoke.importlib.metadata, "version", _fake_version)
+    def backend_response(method, url, **kwargs):
+        assert (method, url) == ("GET", f"http://backend.test{path}")
+        assert kwargs["headers"] == headers
+        return smoke.Response(status_code=status, body=b"", text="", json_body=body)
 
-    payload = smoke.check_sdk_version_pin(checks=checks, repo_root=tmp_path)
+    monkeypatch.setattr(importlib.metadata, "version", no_local_distribution)
+    monkeypatch.setattr(smoke, "http_request", backend_response)
+    args = dict(base_url="http://backend.test", headers=headers, checks=checks, repo_root=tmp_path)
+    if failure:
+        with pytest.raises(smoke.SmokeFailure, match=failure):
+            smoke.check_sdk_version_pin(**args)
+    else:
+        assert smoke.check_sdk_version_pin(**args) == checks[0]["payload"]
 
-    assert payload == {
-        "distribution": "openai-agents",
-        "installed_version": "0.17.4",
-        "lockfile_version": "0.17.4",
-        "lockfile_path": str(lockfile_path),
-    }
-    assert checks == [
-        {
-            "step": "sdk_version_pin",
-            "ok": True,
-            "status_code": 0,
-            "payload": payload,
-        }
-    ]
-
-
-def test_check_sdk_version_pin_rejects_installed_version_drift(monkeypatch, tmp_path):
-    smoke = _load_smoke_module()
-    lockfile_path = _write_openai_agents_lockfile(tmp_path, "0.17.4")
-    checks = []
-
-    monkeypatch.setattr(smoke.importlib.metadata, "version", lambda _distribution: "0.12.5")
-
-    with pytest.raises(smoke.SmokeFailure, match="does not match lockfile pin"):
-        smoke.check_sdk_version_pin(checks=checks, repo_root=tmp_path)
-
-    assert checks == [
-        {
-            "step": "sdk_version_pin",
-            "ok": False,
-            "status_code": 0,
-            "payload": {
-                "distribution": "openai-agents",
-                "installed_version": "0.12.5",
-                "lockfile_version": "0.17.4",
-                "lockfile_path": str(lockfile_path),
-            },
-        }
-    ]
+    [check] = checks
+    assert check["step"] == "sdk_version_pin"
+    assert check["ok"] is (failure is None)
+    assert check["status_code"] == status
+    payload = check["payload"]
+    assert payload["version_source"] == path
+    assert payload["lockfile_path"] == str(lockfile_path)
+    assert payload["lockfile_version"] == "0.17.4"
+    if body and isinstance(body.get("sdk_version"), str):
+        assert payload["installed_version"] == body["sdk_version"]
+    assert "private response text" not in str(payload)
+    assert "test-key" not in str(payload)
 
 
 def test_batch_plumbing_flow_projects_canonical_object_rows():

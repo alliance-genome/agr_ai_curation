@@ -130,28 +130,20 @@ load_path_file() {
 }
 
 assert_openai_agents_pin() {
-  REPO_ROOT="${REPO_ROOT}" python - <<'PY'
-import importlib.util
-import os
-from pathlib import Path
-import sys
+  PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" python - <<'PY'
+from importlib.metadata import PackageNotFoundError
 
-repo_root = Path(os.environ["REPO_ROOT"])
-module_path = repo_root / "scripts" / "testing" / "dev_release_smoke.py"
-spec = importlib.util.spec_from_file_location("dev_release_smoke", module_path)
-if spec is None or spec.loader is None:
-    raise SystemExit(f"Unable to load smoke module from {module_path}")
+from scripts.testing import dev_release_smoke as smoke
+from src.lib.openai_agents.model_settings_contract import installed_openai_agents_version
 
-smoke = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = smoke
-spec.loader.exec_module(smoke)
-
+lockfile = smoke.resolve_repo_root() / smoke.OPENAI_AGENTS_LOCKFILE_RELATIVE_PATH
 try:
-    payload = smoke.check_sdk_version_pin(checks=[], repo_root=repo_root)
-except smoke.SmokeFailure as exc:
+    installed = installed_openai_agents_version()
+    smoke.require_matching_sdk_pin(installed, smoke.parse_openai_agents_lockfile_pin(lockfile))
+except (smoke.SmokeFailure, PackageNotFoundError) as exc:
     raise SystemExit(str(exc)) from None
 
-print(f"openai-agents-pin-check: ok ({payload['installed_version']})")
+print(f"openai-agents-pin-check: ok ({installed})")
 PY
 }
 

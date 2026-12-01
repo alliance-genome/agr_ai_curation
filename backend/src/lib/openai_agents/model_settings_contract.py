@@ -16,6 +16,10 @@ class ModelSettingsContractError(ValueError):
 _POLICY_CONTRACTS = WeakKeyDictionary()
 
 
+def installed_openai_agents_version() -> str:
+    return version("openai-agents")
+
+
 def register_retry_policy(policy, descriptor):
     """Register factory-owned policies only; keep immutable JSON, not caller data."""
     serialized = json.dumps(descriptor, sort_keys=True, allow_nan=False)
@@ -34,7 +38,7 @@ def model_settings_contract(settings):
     retry = settings.retry
     if retry is not None:
         if retry.policy is None:
-            descriptor = {"id": "openai-agents.default", "sdk_version": version("openai-agents")}
+            descriptor = {"id": "openai-agents.default", "sdk_version": installed_openai_agents_version()}
         else:
             try:
                 serialized = _POLICY_CONTRACTS.get(retry.policy)

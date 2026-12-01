@@ -1,6 +1,7 @@
 """Unit tests for public and admin connections health endpoints."""
 
 import asyncio
+from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +25,19 @@ def _configure_api_key_identity(monkeypatch, *, email: str, api_key: str = "test
     monkeypatch.setenv("TESTING_API_KEY_EMAIL", email)
     monkeypatch.setenv("TESTING_API_KEY_USER", "api-tester")
     return {"X-API-Key": api_key}
+
+
+def test_openai_agents_health_reports_installed_version_to_authenticated_users(monkeypatch):
+    headers = _configure_api_key_identity(monkeypatch, email="curator@example.org")
+    app = FastAPI()
+    app.include_router(admin_connections.router)
+    client = TestClient(app)
+    path = "/api/admin/health/openai-agents"
+
+    assert client.get(path).status_code == 401
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"sdk_version": version("openai-agents")}
 
 
 def test_check_all_connections_requires_initialized(monkeypatch, request_stub):
