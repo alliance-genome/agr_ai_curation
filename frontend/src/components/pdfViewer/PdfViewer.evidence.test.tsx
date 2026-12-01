@@ -26,6 +26,8 @@ import {
   showPaperFilesInViewer,
   onPDFViewerEvidenceAnchorSelected,
 } from './pdfEvents'
+import type { PdfJsEvent, PdfJsFindRequest } from './pdfJsTypes'
+import { joinPdfJsTextContentItems } from './pdfEvidenceNavigation'
 import { MAIN_FILE_ID, singleMainPdfFile } from './viewerFilesFixtures'
 import {
   buildNormalizedTextSourceMap,
@@ -64,7 +66,7 @@ interface MockPageSpec {
 }
 
 class MockPdfEventBus {
-  listeners = new Map<string, Set<(event: any) => void>>()
+  listeners = new Map<string, Set<(event: PdfJsEvent) => void>>()
   findQueries: string[] = []
   findDispatches: Array<{ query: string; pageBeforeDispatch: number }> = []
   findbarCloseCount = 0
@@ -84,17 +86,20 @@ class MockPdfEventBus {
     private readonly clearNativeSelection: () => void,
   ) {}
 
-  on(eventName: string, handler: (event: any) => void) {
+  on(eventName: string, handler: (event: PdfJsEvent) => void) {
     const handlers = this.listeners.get(eventName) ?? new Set()
     handlers.add(handler)
     this.listeners.set(eventName, handlers)
   }
 
-  off(eventName: string, handler: (event: any) => void) {
+  off(eventName: string, handler: (event: PdfJsEvent) => void) {
     this.listeners.get(eventName)?.delete(handler)
   }
 
-  dispatch(eventName: string, payload: any) {
+  dispatch(...[eventName, payload]:
+    | ['find', PdfJsFindRequest]
+    | ['findbarclose' | 'updatetextlayermatches', PdfJsEvent]
+  ) {
     if (eventName === 'findbarclose') {
       this.findbarCloseCount += 1
       this.findController.selected.pageIdx = -1
@@ -968,6 +973,20 @@ describe('PdfViewer evidence navigation', () => {
     vi.mocked(fuzzyMatchPdfEvidenceQuote).mockReset()
     delete window.__pdfViewerEvidenceSpike
     delete window.__pdfViewerEvidenceSpikeLastResult
+  })
+
+  it('preserves source text and line breaks across PDF.js marked-content items', () => {
+    const glyph = { dir: 'ltr', transform: [1, 0, 0, 1, 0, 0], width: 1, height: 1, fontName: 'F1' }
+    expect(joinPdfJsTextContentItems({
+      lang: null,
+      styles: {},
+      items: [
+        { type: 'beginMarkedContentProps', id: 'p0' },
+        { ...glyph, str: 'First line', hasEOL: true },
+        { type: 'endMarkedContent', id: 'p0' },
+        { ...glyph, str: 'Second line', hasEOL: false },
+      ],
+    })).toBe('First line\nSecond line')
   })
 
   it('builds quote and section candidates with deterministic fallbacks', () => {

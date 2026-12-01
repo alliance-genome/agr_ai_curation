@@ -190,7 +190,7 @@ describe('formatAuditEvent (T013)', () => {
   })
 
   it('handles all 10 event types', () => {
-    const testCases: Array<{ type: AuditEventType, details: any, expectedPattern: RegExp }> = [
+    const testCases: Array<{ type: AuditEventType, details: AuditEvent['details'], expectedPattern: RegExp }> = [
       {
         type: 'SUPERVISOR_START',
         details: { message: 'Processing' },
@@ -955,7 +955,7 @@ describe('getEventLabel (T015)', () => {
         fatal: false,
         severity: 'warning',
         reason: 'domain_validator_dispatch_failed',
-      } as any,
+      },
     }
 
     const label = getEventLabel(event)
@@ -966,15 +966,15 @@ describe('getEventLabel (T015)', () => {
   })
 
   it('handles all 10 event types', () => {
-    const testEvents: Array<{ type: AuditEventType, details: any }> = [
+    const testEvents: Array<{ type: AuditEventType, details: AuditEvent['details'] }> = [
       { type: 'SUPERVISOR_START', details: { message: 'Test' } },
-      { type: 'SUPERVISOR_DISPATCH', details: { crewName: 'test', stepNumber: 0, totalSteps: 1 } },
+      { type: 'SUPERVISOR_DISPATCH', details: { domainName: 'test', stepNumber: 0, totalSteps: 1 } },
       { type: 'CREW_START', details: { crewName: 'test' } },
       { type: 'AGENT_COMPLETE', details: { agentRole: 'test_agent' } },
       { type: 'TOOL_START', details: { toolName: 'test_tool' } },
       { type: 'TOOL_COMPLETE', details: { toolName: 'test_tool' } },
       { type: 'LLM_CALL', details: {} },
-      { type: 'SUPERVISOR_RESULT', details: { crewName: 'test', stepNumber: 0 } },
+      { type: 'SUPERVISOR_RESULT', details: { domainName: 'test', stepNumber: 0, hasError: false } },
       { type: 'SUPERVISOR_COMPLETE', details: { message: 'Done', totalSteps: 1 } },
       { type: 'SUPERVISOR_ERROR', details: { error: 'Test error' } }
     ]

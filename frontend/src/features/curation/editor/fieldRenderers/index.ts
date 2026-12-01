@@ -23,7 +23,7 @@ const KNOWN_RENDERERS = new Set<RenderAs>([
   'default',
 ])
 
-export function fieldHints(field: CurationDraftField): Record<string, unknown> {
+export function fieldHints(field: Pick<CurationDraftField, 'metadata'>): Record<string, unknown> {
   const metadata = field.metadata
   const nested = metadata.field_metadata
   return nested && typeof nested === 'object' && !Array.isArray(nested)
@@ -31,7 +31,7 @@ export function fieldHints(field: CurationDraftField): Record<string, unknown> {
     : {}
 }
 
-export function resolveRenderAs(field: CurationDraftField): RenderAs {
+export function resolveRenderAs(field: Pick<CurationDraftField, 'metadata' | 'field_type'>): RenderAs {
   const hint = fieldHints(field).render_as
 
   if (typeof hint === 'string' && KNOWN_RENDERERS.has(hint as RenderAs)) {

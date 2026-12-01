@@ -1,4 +1,4 @@
-import { createElement, type ReactNode, useCallback, useMemo, useState } from 'react'
+import { type ReactNode, useCallback, useMemo, useState } from 'react'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -185,12 +185,10 @@ function createWrapper(
       ],
     )
 
-    return createElement(
-      CurationWorkspaceProvider,
-      {
-        value: contextValue,
-        children,
-      },
+    return (
+      <CurationWorkspaceProvider value={contextValue}>
+        {children}
+      </CurationWorkspaceProvider>
     )
   }
 }

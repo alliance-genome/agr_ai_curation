@@ -126,7 +126,7 @@ interface ResolvedWaitForProcessingOptions {
 const createAbortError = (): Error => {
   try {
     return new DOMException('Operation aborted', 'AbortError');
-  } catch (_error) {
+  } catch {
     return new Error('Operation aborted');
   }
 };
@@ -342,11 +342,7 @@ const pollDocumentProcessing = async (
   documentId: string,
   options: ResolvedWaitForProcessingOptions,
 ): Promise<UploadProgressUpdate> => {
-  while (true) {
-    if (options.signal?.aborted) {
-      throw createAbortError();
-    }
-
+  while (!options.signal?.aborted) {
     const response = await fetch(`/api/weaviate/documents/${documentId}/status`, {
       credentials: 'include',
       signal: options.signal,
@@ -370,6 +366,7 @@ const pollDocumentProcessing = async (
 
     await wait(options.pollingIntervalMs, options.signal);
   }
+  throw createAbortError();
 };
 
 const streamDocumentProcessing = async (

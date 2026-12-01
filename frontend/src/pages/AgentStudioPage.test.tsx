@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { webcrypto } from 'node:crypto'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { FlowState } from '@/components/AgentStudio/FlowBuilder/types'
 import type { Ref } from 'react'
 import { createTheme } from '@mui/material/styles'
 
@@ -189,7 +190,7 @@ vi.mock('@/components/AgentStudio/OpusChat', async (importOriginal) => {
   ) }
 })
 
-const flowBuilderInstances = vi.hoisted(() => ({ direct: false, count: 0, draft: undefined as Record<string, any> | undefined }))
+const flowBuilderInstances = vi.hoisted(() => ({ direct: false, count: 0, draft: undefined as FlowState | undefined }))
 
 vi.mock('@/components/AgentStudio/FlowBuilder', async () => {
   const react = await import('react')
@@ -204,10 +205,10 @@ vi.mock('@/components/AgentStudio/FlowBuilder', async () => {
   }: {
     flowId?: string | null
     flowOpenRequestId?: number
-    onFlowChange?: (flow: Record<string, unknown>) => void
+    onFlowChange?: (flow: FlowState) => void
     onVerifyRequest?: () => void
     active?: boolean
-    authoringContextRef?: Ref<any>
+    authoringContextRef?: Ref<{ captureAuthoringContext: () => FlowState | undefined }>
   }) => {
     // One id per mounted instance, so a test can prove the builder was not remounted.
     const [instance] = react.useState(() => {
@@ -222,28 +223,40 @@ vi.mock('@/components/AgentStudio/FlowBuilder', async () => {
       Flow
       <button
         onClick={() => {
-          const draft = {
-          flowName: 'Propagation Flow',
-          version: '1.1',
-          entry_node_id: 'extract',
-          nodes: [{
-            id: 'extract',
-            position: { x: 250, y: 280 },
-            type: 'agent',
-            agent_id: 'gene_extractor',
-            agent_display_name: 'Gene Extractor',
-            output_key: 'genes',
-            step_goal: 'Extract genes',
-            prompt_version: 11,
-            validation_attachments: [],
-            validation_groups: [
-              { group_id: 'replacement', state: 'replaced', validator_node_id: 'custom' },
-              { group_id: 'supplemental', state: 'supplemental', validator_node_id: 'extra' },
-            ],
-          }],
-          edges: [],
+          const draft: FlowState = {
+            flowName: 'Propagation Flow',
+            flowDescription: '',
+            isDirty: true,
+            version: '1.1',
+            entry_node_id: 'extract',
+            nodes: [{
+              id: 'extract',
+              position: { x: 250, y: 280 },
+              type: 'agent',
+              agent_id: 'gene_extractor',
+              agent_display_name: 'Gene Extractor',
+              output_key: 'genes',
+              step_goal: 'Extract genes',
+              prompt_version: 11,
+              validation_attachments: [],
+              validation_groups: [
+                { group_id: 'replacement', state: 'replaced', validator_node_id: 'custom', required: false, blocking: false, allow_opt_out: true },
+                { group_id: 'supplemental', state: 'supplemental', validator_node_id: 'extra', required: false, blocking: false, allow_opt_out: true },
+              ],
+            }],
+            edges: [],
           }
-          if (flowBuilderInstances.direct) draft.nodes.push({ ...draft.nodes[0], id: 'export', type: 'output', agent_id: 'csv_formatter', agent_display_name: 'CSV', output_key: 'csv', export_execution_mode: 'direct' } as typeof draft.nodes[number])
+          if (flowBuilderInstances.direct) {
+            draft.nodes.push({
+              ...draft.nodes[0],
+              id: 'export',
+              type: 'output',
+              agent_id: 'csv_formatter',
+              agent_display_name: 'CSV',
+              output_key: 'csv',
+              export_execution_mode: 'direct',
+            })
+          }
           flowBuilderInstances.draft = draft
           onFlowChange?.(draft)
         }}

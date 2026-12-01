@@ -37,11 +37,6 @@ export type ViewerSession = ViewerDocument & ViewerState
 
 export type ViewerStatus = 'idle' | 'loading' | 'ready' | 'error'
 
-export interface ViewerTelemetry {
-  lastLoadMs: number | null
-  slowLoad: boolean
-}
-
 export interface PdfViewerProps {
   activeDocumentOwnerToken?: string
   storageUserId?: string | null

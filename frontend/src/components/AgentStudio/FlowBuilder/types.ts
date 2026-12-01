@@ -46,11 +46,8 @@ export interface ValidationAttachmentSelection extends ValidationAttachmentOptio
 }
 
 export const validationAttachmentForPersistence = <T extends { export_blocking?: boolean }>(
-  attachment: T
-): Omit<T, 'export_blocking'> => {
-  const { export_blocking: _exportBlocking, ...selection } = attachment
-  return selection
-}
+  { export_blocking: _exportBlocking, ...selection }: T
+): Omit<T, 'export_blocking'> => selection
 
 export interface ValidationAttachmentGroup {
   group_id: string

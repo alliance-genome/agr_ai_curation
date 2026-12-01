@@ -6,7 +6,7 @@ function field(renderAs?: string, fieldType = 'string') {
   return {
     field_type: fieldType,
     metadata: { field_metadata: renderAs ? { render_as: renderAs } : {} },
-  } as any
+  }
 }
 
 describe('resolveRenderAs', () => {

@@ -104,7 +104,7 @@ describe('AuditEventItem - Severity Styling (T017)', () => {
       fatal: false,
       severity: 'warning',
       reason: 'domain_validator_dispatch_failed',
-    } as any)
+    })
 
     const { container } = render(<AuditEventItem event={event} />)
 

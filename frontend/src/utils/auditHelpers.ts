@@ -8,7 +8,7 @@ import type {
   AuditEvent,
   AuditEventSSE,
   AuditEventType,
-  AuditEventDetails,
+  AuditStatusDetails,
   SupervisorStartDetails,
   SupervisorDispatchDetails,
   CrewStartDetails,
@@ -37,6 +37,18 @@ import type {
   FlowValidationGroupTimingDetails,
   FileReadyDetails,
 } from '../types/AuditEvent'
+
+interface AuditDisplayDetails extends AuditStatusDetails {
+  toolName?: string | null
+  isSpecialistInternal?: boolean
+  success?: boolean | number
+  total?: number
+  hasError?: boolean
+  error?: string
+  friendlyName?: string
+  evidence_count?: number
+  status?: string
+}
 
 export type AuditSeverity = 'info' | 'success' | 'warning' | 'error' | 'processing'
 
@@ -87,15 +99,15 @@ const FORMATTER_SPECIALISTS = new Set([
   'ask_json_formatter_specialist',
 ])
 
-function explicitWarning(details?: any): boolean {
+function explicitWarning(details?: AuditStatusDetails): boolean {
   return details?.fatal === false || String(details?.severity || '').toLowerCase() === 'warning'
 }
 
-function explicitError(details?: any): boolean {
+function explicitError(details?: AuditStatusDetails): boolean {
   return details?.fatal === true || String(details?.severity || '').toLowerCase() === 'error'
 }
 
-function looksLikeValidatorWarning(details?: any): boolean {
+function looksLikeValidatorWarning(details: SpecialistErrorDetails): boolean {
   const text = [
     details?.reason,
     details?.code,
@@ -133,7 +145,7 @@ export function parseSSEEvent(sseData: AuditEventSSE): AuditEvent {
     timestamp: new Date(sseData.timestamp),
     sessionId: sseData.session_id,
     turnId: sseData.turn_id,
-    details: sseData.details as AuditEventDetails
+    details: sseData.details
   }
 }
 
@@ -206,7 +218,7 @@ export function formatAuditEvent(event: AuditEvent): string {
  * getEventPrefix('SUPERVISOR_ERROR') // Returns: "[SUPERVISOR ERROR]"
  * ```
  */
-export function getEventPrefix(type: AuditEventType, details?: any): string {
+export function getEventPrefix(type: AuditEventType, details?: AuditDisplayDetails): string {
   // Check if this is a specialist agent being called as a tool
   if ((type === 'TOOL_START' || type === 'TOOL_COMPLETE') && details?.toolName) {
     // Specialist agents have toolNames starting with "ask_"
@@ -269,7 +281,7 @@ export function getEventPrefix(type: AuditEventType, details?: any): string {
  * getEventSeverity('SUPERVISOR_START')   // Returns: 'info'
  * ```
  */
-export function getEventSeverity(type: AuditEventType, details?: any): AuditSeverity {
+export function getEventSeverity(type: AuditEventType, details?: AuditDisplayDetails): AuditSeverity {
   if (explicitWarning(details)) return 'warning'
   if (explicitError(details)) return 'error'
   if (type.includes('ERROR')) return 'error'
@@ -338,7 +350,7 @@ export function getEventSeverity(type: AuditEventType, details?: any): AuditSeve
   // File ready is a success event
   if (type === 'FILE_READY') return 'success'
   if (type === 'FLOW_STEP_EVIDENCE') {
-    return details?.evidence_count > 0 ? 'success' : 'info'
+    return typeof details?.evidence_count === 'number' && details.evidence_count > 0 ? 'success' : 'info'
   }
   if (type === 'FLOW_STEP_TIMING') return 'info'
   if (type === 'FLOW_VALIDATION_GROUP_TIMING') {
@@ -630,7 +642,7 @@ export function getEventLabel(event: AuditEvent): string {
   }
 }
 
-function formatToolQuery(toolArgs: Record<string, any>): string {
+function formatToolQuery(toolArgs: Record<string, unknown>): string {
   if (!toolArgs || typeof toolArgs !== 'object') {
     return ''
   }
@@ -642,8 +654,8 @@ function formatToolQuery(toolArgs: Record<string, any>): string {
   // Handle agr_curation_query tool (Gene Specialist, Allele Specialist, etc.)
   // AGR curation methods are like "get_gene_by_exact_symbol", "search_alleles", etc.
   // Not HTTP methods like "GET", "POST"
-  if (toolArgs.method && AGR_METHOD_LABELS[toolArgs.method]) {
-    return formatAGRCurationQuery(toolArgs)
+  if (typeof toolArgs.method === 'string' && AGR_METHOD_LABELS[toolArgs.method]) {
+    return formatAGRCurationQuery(toolArgs, AGR_METHOD_LABELS[toolArgs.method])
   }
 
   if (toolArgs.query) {
@@ -693,9 +705,7 @@ const AGR_METHOD_LABELS: Record<string, string> = {
   search_go_terms: 'GO Terms Search'
 }
 
-function formatAGRCurationQuery(toolArgs: Record<string, any>): string {
-  const method = toolArgs.method || 'unknown'
-  const methodLabel = AGR_METHOD_LABELS[method] || method
+function formatAGRCurationQuery(toolArgs: Record<string, unknown>, methodLabel: string): string {
   const lines: string[] = [`AGR Curation: ${methodLabel}`]
 
   // Add the primary search term
@@ -717,14 +727,14 @@ function formatAGRCurationQuery(toolArgs: Record<string, any>): string {
 
   // Add species/provider context
   if (toolArgs.data_provider) {
-    const species = getSpeciesName(PROVIDER_TO_TAXON[toolArgs.data_provider] || '')
+    const species = getSpeciesName(PROVIDER_TO_TAXON[String(toolArgs.data_provider)] || '')
     if (species && species !== toolArgs.data_provider) {
       lines.push(`  Species: ${species} (${toolArgs.data_provider})`)
     } else {
       lines.push(`  Provider: ${toolArgs.data_provider}`)
     }
   } else if (toolArgs.taxon_id) {
-    lines.push(`  Species: ${getSpeciesName(toolArgs.taxon_id)}`)
+    lines.push(`  Species: ${getSpeciesName(String(toolArgs.taxon_id))}`)
   }
 
   return lines.join('\n')
@@ -741,12 +751,12 @@ const PROVIDER_TO_TAXON: Record<string, string> = {
   'HGNC': 'NCBITaxon:9606',
 }
 
-function formatAGRQuery(toolArgs: Record<string, any>): string {
+function formatAGRQuery(toolArgs: Record<string, unknown>): string {
   const method = toolArgs.method || 'GET'
-  const endpoint = toolArgs._agr_endpoint ? formatEndpointName(toolArgs._agr_endpoint) : (toolArgs.url || '')
+  const endpoint = toolArgs._agr_endpoint ? formatEndpointName(String(toolArgs._agr_endpoint)) : (toolArgs.url || '')
   const lines: string[] = [`${method} ${endpoint}`]
 
-  const body = (toolArgs.body && typeof toolArgs.body === 'object') ? { ...toolArgs.body } : {}
+  const body: Record<string, unknown> = (toolArgs.body && typeof toolArgs.body === 'object') ? { ...toolArgs.body } : {}
   const summary: string[] = []
 
   const symbol = body.alleleSymbol || body.symbol
@@ -782,11 +792,11 @@ function formatAGRQuery(toolArgs: Record<string, any>): string {
   return lines.join('\n')
 }
 
-function formatParameters(params: Record<string, any>, indent = 2, maxLength = MAX_PARAMETER_DISPLAY_LENGTH): string {
+function formatParameters(params: object, indent = 2, maxLength = MAX_PARAMETER_DISPLAY_LENGTH): string {
   const lines: string[] = ['Parameters:']
   const valueLimit = maxLength > 0 ? Math.min(maxLength, 200) : 200
 
-  const renderEntry = (key: string, value: any, level: number) => {
+  const renderEntry = (key: string, value: unknown, level: number) => {
     if (value === undefined || value === null) {
       return
     }

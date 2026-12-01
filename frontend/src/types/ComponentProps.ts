@@ -4,6 +4,7 @@
  * TypeScript interfaces for component props and state.
  */
 
+import type { ReactNode } from 'react'
 import type { AuditEvent } from './AuditEvent'
 
 /**
@@ -114,7 +115,7 @@ export interface TabConfig {
   /**
    * Optional icon component (MUI icon or string)
    */
-  icon?: any
+  icon?: ReactNode
 
   /**
    * Whether tab is disabled
