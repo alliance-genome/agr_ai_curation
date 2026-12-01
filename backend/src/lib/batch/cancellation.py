@@ -6,9 +6,12 @@ from contextvars import ContextVar
 from threading import Lock
 from typing import Awaitable, Callable, ParamSpec, TypeVar
 
+from src.lib.openai_agents.extraction_trace_events import ExtractionTraceRun
+
 
 class DocumentCancellation:
     def __init__(self):
+        self.trace_run: ExtractionTraceRun | None = None
         self._lock = Lock()
         self._stopped = False
         self._tasks: set[asyncio.Task] = set()
@@ -39,6 +42,18 @@ class DocumentCancellation:
 current_document: ContextVar[DocumentCancellation | None] = ContextVar(
     "batch_document_cancellation", default=None
 )
+
+
+@contextmanager
+def document_cancellation_scope():
+    document = DocumentCancellation()
+    token = current_document.set(document)
+    try:
+        yield document
+    finally:
+        current_document.reset(token)
+
+
 P = ParamSpec("P")
 T = TypeVar("T")
 

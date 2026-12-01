@@ -245,7 +245,8 @@ def planned(scope, tmp_path, monkeypatch, request):
         admission.attach_episode(scope, artifact_id=aid, episode_id=ep, scope_id=sid)
     adapter = ValidatorAdapter(scope, aid, ep, plan_ref, authenticated_groups=groups)
     return SimpleNamespace(
-        plan=plan, adapter=adapter, aid=aid, ep=ep, scope=scope, pack=pack, source_envelope=env
+        plan=plan, adapter=adapter, aid=aid, ep=ep, scope_id=sid if admit_initial else None,
+        scope=scope, pack=pack, source_envelope=env
     )
 
 

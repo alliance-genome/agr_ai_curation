@@ -73,11 +73,9 @@ class FlowReview(ChatReview):
             metadata={**(source_metadata or {}), **self.step_provenance, "flow_review": ref, "flow_step_key": self.node_id,
                       "execution_context": self.execution_context})
         scope_id = await asyncio.to_thread(self.operation_scope, binding.scope)
-        await asyncio.to_thread(admission.attach_episode, binding.scope, artifact_id=binding.artifact_id,
-            episode_id=episode_id, scope_id=scope_id)
         await asyncio.to_thread(flow_steps.bind,
             store.HistoryScope(self.owner_id, self.document_id, self.session_id), self.step_id,
-            artifact_id=binding.artifact_id, episode_id=episode_id, history_scope=binding.scope)
+            artifact_id=binding.artifact_id, episode_id=episode_id, scope_id=scope_id, history_scope=binding.scope)
 
         def load():
             from uuid import UUID

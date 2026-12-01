@@ -168,22 +168,101 @@ async def test_executor_uses_shared_budget_without_reviewer_tool_charge_and_neve
         assert db.get(ValidationReviewWork, work_id).state == ("uncertain" if cancel else "completed")
 
 
-def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, monkeypatch):
-    import asyncio
+@pytest.fixture
+def review_batch(planned):
     from uuid import UUID
+    from src.lib.batch.service import BatchService
+    from src.models.sql.curation_flow import CurationFlow
+    from src.models.sql.pdf_document import PDFDocument
+
+    paper_id = UUID(planned.scope.document_id)
+    with store.SessionLocal() as db:
+        user_id = db.get(PDFDocument, paper_id).user_id
+        flow = CurationFlow(user_id=user_id, name="Cancellation test", flow_definition={})
+        db.add(flow)
+        db.flush()
+        batch_id = BatchService(db).create_batch(user_id, flow.id, [paper_id], []).id
+    return batch_id, user_id
+
+
+def test_cancel_during_document_preparation_prevents_flow_start(review_batch, monkeypatch):
+    from unittest.mock import AsyncMock
+    from src.lib.batch import processor
+    from src.lib.batch.service import BatchService
+
+    batch_id, user_id = review_batch
+
+    def cancel_during_authorization(*args, **kwargs):
+        with store.SessionLocal() as db:
+            BatchService(db).cancel_batch(batch_id, user_id)
+        return []
+
+    flow = AsyncMock(return_value=([], ["review"], "complete", [], None))
+    monkeypatch.setattr(processor, "inaccessible_flow_agent_keys", cancel_during_authorization)
+    monkeypatch.setattr(processor, "_execute_flow_for_document", flow)
+    processor.process_batch_task(batch_id)
+    flow.assert_not_called()
+
+
+@pytest.mark.parametrize("final_write", ["cancelled", "lease_lost", "pending"])
+def test_pending_flow_final_write_uses_committed_batch_status(planned, review_batch, monkeypatch, final_write):
+    from src.lib.batch import processor
+    from src.lib.batch.service import BatchService
+    from src.lib.validation_review import flow_steps
+    from src.models.sql.batch import Batch, BatchDocumentStatus
+    from src.models.sql.validation_review import FlowReviewStep, ValidationReviewEpisode
+
+    batch_id, user_id = review_batch
+    baseline = store.read_baseline(planned.scope, planned.aid)
+    decision_id = request_args(planned)["parent_decision_id"]
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "60")
+
+    async def pending_flow(*, document_id, session_id, flow_run_id, **kwargs):
+        scope = store.HistoryScope(planned.scope.owner_id, document_id, session_id)
+        step = flow_steps.claim(scope, run_id=flow_run_id, node_id="extract", contract={})
+        flow_steps.bind(scope, step["step_id"], artifact_id=planned.aid,
+                        episode_id=planned.ep, scope_id=planned.scope_id, history_scope=planned.scope)
+        with store.SessionLocal.begin() as db:
+            if final_write == "cancelled":
+                BatchService(db).cancel_batch(batch_id, user_id)
+            elif final_write == "lease_lost":
+                db.get(Batch, batch_id).lease_owner = uuid4()
+        yield {"type": "FLOW_FINISHED", "data": {"status": "review_pending"}}
+
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", pending_flow)
+    processor.process_batch_task(batch_id)
+    with store.SessionLocal() as db:
+        step = db.scalar(select(FlowReviewStep).where(FlowReviewStep.run_id == str(batch_id)))
+        assert step.state == ("interrupted" if final_write == "cancelled" else "review_pending")
+        episode = db.get(ValidationReviewEpisode, planned.ep)
+        assert episode.state == ("cancelled" if final_write == "cancelled" else "open")
+        assert db.get(Batch, batch_id).documents[0].status == {
+            "cancelled": BatchDocumentStatus.INTERRUPTED, "lease_lost": BatchDocumentStatus.PROCESSING,
+            "pending": BatchDocumentStatus.REVIEW_PENDING,
+        }[final_write]
+        decision = store._fact(db, planned.aid, decision_id, kind="decision")
+        assert store._content(db, decision)["entries"][0]["action"] == "defer"
+    assert store.read_baseline(planned.scope, planned.aid) == baseline
+
+
+def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, review_batch, monkeypatch, tmp_path):
+    import asyncio
+    from pathlib import Path
 
     from agents import Agent
+    from src.lib.openai_agents import extraction_trace_events as trace
     from src.lib.batch import processor
     from src.lib.batch.service import BatchService
     from src.lib.validation_review import extraction_execution, extractor_phase, flow_steps
     from src.lib.validation_review.flow import FlowReview
     from src.lib.validation_review.provider import register_provider_call
     from src.models.sql.batch import Batch, BatchDocumentStatus, BatchStatus
-    from src.models.sql.curation_flow import CurationFlow
-    from src.models.sql.pdf_document import PDFDocument
     from src.models.sql.validation_review import FlowReviewStep, ValidationReviewEpisode, ValidationReviewReservation
 
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.1")
+    trace_id = uuid4().hex
+    monkeypatch.setenv("EXTRACTION_TRACE_EVENT_DIR", str(tmp_path))
+    monkeypatch.setattr(trace, "_mirror_to_langfuse", lambda event: None)
     item = planned
     baseline = store.read_baseline(item.scope, item.aid)
     agent = Agent(name="Saved extractor", model="gpt-test", instructions="Saved policy")
@@ -195,13 +274,7 @@ def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, monk
         unsent = work.enqueue_in_transaction(db, item.scope, item.ep, operation_id="unsent",
                                              payload={"requests": []}, charges={"initial_tokens": 0})
     assert work.claim(item.scope, unsent) is not None
-    paper_id = UUID(item.scope.document_id)
-    with store.SessionLocal() as db:
-        user_id = db.get(PDFDocument, paper_id).user_id
-        flow = CurationFlow(user_id=user_id, name="Cancellation test", flow_definition={})
-        db.add(flow)
-        db.flush()
-        batch_id = BatchService(db).create_batch(user_id, flow.id, [paper_id], []).id
+    batch_id, user_id = review_batch
     calls = []
     reservations = []
 
@@ -229,12 +302,18 @@ def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, monk
         return {"entries": []}
 
     async def review_flow(*, user_id, document_id, session_id, flow_run_id, **kwargs):
-        scope = store.HistoryScope(user_id, document_id, session_id)
-        step = flow_steps.claim(scope, run_id=flow_run_id, node_id="extract", contract={})
-        flow_steps.bind(scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, history_scope=item.scope)
-        review = FlowReview(user_id, document_id, session_id, flow_run_id, None, (), "review", step_provenance={})
-        await review.until_stop(extraction_execution.execute(item.scope, work_id, resolve_agent=lambda _: agent))
-        yield {"type": "FLOW_FINISHED", "data": {"status": "completed"}}
+        trace.start_extraction_trace_run(trace_id=trace_id, session_id=session_id, user_id=user_id)
+        try:
+            yield {"type": "RUN_STARTED", "data": {"trace_id": trace_id}}
+            scope = store.HistoryScope(user_id, document_id, session_id)
+            step = flow_steps.claim(scope, run_id=flow_run_id, node_id="extract", contract={})
+            flow_steps.bind(scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep,
+                            scope_id=item.scope_id, history_scope=item.scope)
+            review = FlowReview(user_id, document_id, session_id, flow_run_id, None, (), "review", step_provenance={})
+            await review.until_stop(extraction_execution.execute(item.scope, work_id, resolve_agent=lambda _: agent))
+            yield {"type": "FLOW_FINISHED", "data": {"status": "completed"}}
+        finally:
+            trace.clear_extraction_trace_run()
 
     monkeypatch.setattr(extractor_phase, "invoke", fake_followup)
     monkeypatch.setattr("src.lib.flows.executor.execute_flow", review_flow)
@@ -253,6 +332,21 @@ def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, monk
         assert batch.status == BatchStatus.CANCELLED and batch.lease_owner is None
         assert batch.interrupted_documents == 1
         assert batch.documents[0].status == BatchDocumentStatus.INTERRUPTED
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "trace_review/backend/src"))
+    from analyzers.extraction_timeline import ExtractionTimelineAnalyzer
+    timeline = ExtractionTimelineAnalyzer.analyze(trace_id=trace_id, raw_trace={}, observations=[],
+                                                 include_raw_outputs=True)
+    events = timeline["validation_review"]["events"]
+    with store.SessionLocal() as db:
+        for kind in ("review_cancellation", "review_usage", "review_recovery"):
+            fact = db.scalars(select(ValidationFact).where(
+                ValidationFact.artifact_id == item.aid, ValidationFact.kind == kind)).one()
+            event, = [event for event in events if event["output"]["preview"]["fact_id"] == fact.id]
+            assert event["event_type"] == "validation_review." + kind
+            assert event["output"]["preview"]["sha256"] == fact.body_sha
+    sequences = [event["sequence"] for event in events]
+    assert sequences == sorted(set(sequences))
 
 
 @pytest.mark.asyncio

@@ -47,15 +47,16 @@ def claim(scope, *, run_id, node_id, contract):
         return {**snapshot(row), "claimed": created is not None}
 
 
-def bind(scope, step_id, *, artifact_id, episode_id, history_scope=None):
-    """Called after immutable source and episode admission, before provider work."""
+def bind(scope, step_id, *, artifact_id, episode_id, scope_id, history_scope=None):
+    """Admit and link the saved source in one transaction, before provider work."""
     with store.SessionLocal.begin() as db:
         bound_scope = history_scope or scope
         if (bound_scope.owner_id, bound_scope.document_id) != (scope.owner_id, scope.document_id):
             raise store.HistoryAccessError("Flow source belongs to another owner or document")
-        ep, _ = admission.lock_episode(db, bound_scope, episode_id)
-        if ep.artifact_id != artifact_id:
-            raise store.HistoryConflict("Flow review episode belongs to another extraction")
+        admission.attach_episode(bound_scope, artifact_id=artifact_id, episode_id=episode_id,
+                                 scope_id=scope_id, db=db)
+        db.flush()
+        admission.lock_episode(db, bound_scope, episode_id)
         row = _owned(db, scope, step_id)
         if row.state == "review_pending" and (row.artifact_id, row.episode_id) == (artifact_id, episode_id):
             return snapshot(row)

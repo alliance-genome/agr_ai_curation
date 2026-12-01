@@ -35,9 +35,9 @@ def test_concurrent_claim_never_resubmits_and_contract_is_immutable(scope):
 def test_saved_extraction_remains_pending_until_actual_decisions(planned):
     item = planned
     step = flow_steps.claim(item.scope, run_id=uuid4().hex, node_id="extract", contract={"extractor": "saved"})
-    bound = flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep)
+    bound = flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, scope_id=item.scope_id)
     assert bound["state"] == "review_pending"
-    assert flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep) == bound
+    assert flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, scope_id=item.scope_id) == bound
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
         flow_steps.finish(item.scope, step["step_id"], outcome={"message": "All good"})
     stopped = flow_steps.stop(item.scope, step["step_id"], reason="review_pending")
@@ -584,3 +584,63 @@ async def _assert_scoped_bootstrap(flow, item, monkeypatch):
         after = {row.id: row.body_sha for row in db.scalars(select(ValidationFact).where(
             ValidationFact.artifact_id == ref["artifact_id"]))}
         assert all(after[fact_id] == digest for fact_id, digest in facts.items())
+
+
+def test_cancellation_during_flow_admission_retains_linked_source(planned, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from src.lib.domain_packs.validator_dispatch import ValidatorRuntimeContext
+    from src.lib.validation_history import runtime
+    from src.lib.validation_review.flow import FlowReview
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from src.schemas.domain_envelope import DomainEnvelope
+
+    scope, pack = planned.scope, planned.pack
+    run_id = uuid4().hex
+    step = flow_steps.claim(scope, run_id=run_id, node_id="extract", contract={})
+    flow = FlowReview(scope.owner_id, scope.document_id, scope.session_id, run_id, None, (), "extract",
+                      flow_run_id=run_id, step_id=step["step_id"], node_id="extract",
+                      step_provenance={"tool_name": "extract"})
+    env = DomainEnvelope(envelope_id=uuid4().hex, domain_pack_id=pack.pack_id, extracted_objects=[])
+    env = runtime.capture_extraction(scope=scope, producer_id=uuid4().hex, envelope=env,
+                                     typed=env.model_dump(mode="json"), provenance={})
+
+    # Suspend the admission transaction after the source is saved. Cancellation
+    # interrupts the awaiting coroutine while the database thread can still commit.
+    admitted, release = Event(), Event()
+    append_fact = admission.append_fact
+
+    def pause_before_commit(db, artifact_id, **kwargs):
+        fact = append_fact(db, artifact_id, **kwargs)
+        if kwargs["kind"] == "review_admission":
+            admitted.set()
+            assert release.wait(10)
+        return fact
+
+    monkeypatch.setattr(admission, "append_fact", pause_before_commit)
+
+    async def cancel_admission():
+        task = asyncio.create_task(flow.receive(
+            env, pack, agent_key="fixture", adapter_key="fixture", tool_name="extract",
+            execution_receipt=None, context=ValidatorRuntimeContext(
+                user_id=scope.owner_id, document_id=scope.document_id, authenticated_groups=())))
+        try:
+            if not await asyncio.to_thread(admitted.wait, 10):
+                await task
+                pytest.fail("Flow never reached episode admission")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+    asyncio.run(cancel_admission())  # Joins the committing thread, as the batch worker does.
+    flow_steps.interrupt_batch_document(run_id=run_id, document_id=scope.document_id, owner_id=scope.owner_id)
+    claim = flow_steps.claim(scope, run_id=run_id, node_id="extract", contract={})
+    assert claim["state"] == "interrupted"
+    assert claim["artifact_id"] == env.metadata["validation_history"]["artifact_id"]
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, claim["episode_id"]).state == "cancelled"
+    flow.restore_source(claim)
+    assert flow.record.payload_json["envelope_id"] == env.envelope_id

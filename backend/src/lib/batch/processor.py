@@ -38,7 +38,8 @@ from src.lib.openai_agents.config import (
     get_batch_worker_heartbeat_seconds,
     get_batch_worker_lease_seconds,
 )
-from .cancellation import DocumentCancellation, current_document
+from src.lib.openai_agents.extraction_trace_events import get_current_extraction_trace_run, use_extraction_trace_run
+from .cancellation import current_document, document_cancellation_scope
 from .events import get_batch_broadcaster
 from .service import BatchService
 from .status import require_batch_document_status_transition
@@ -104,7 +105,11 @@ def _batch_failure_message(error: Exception) -> str:
     return failure.message
 
 
-class BatchCancelled(RuntimeError):
+class BatchProcessingStopped(RuntimeError):
+    """The worker can no longer write under its running lease."""
+
+
+class BatchCancelled(BatchProcessingStopped):
     """Raised internally when persisted cancellation wins a checkpoint."""
 
 
@@ -121,14 +126,16 @@ def _require_running_batch(
     concurrent cancellation cannot interleave between the check and counters.
     """
     db.refresh(batch, with_for_update=lock_for_update)
+    if batch.status == BatchStatus.CANCELLED:
+        raise BatchCancelled(f"Batch {batch.id} was cancelled")
     if batch.status != BatchStatus.RUNNING:
-        raise BatchCancelled(f"Batch {batch.id} is no longer running")
+        raise BatchProcessingStopped(f"Batch {batch.id} is no longer running")
     if lease_owner is not None:
         now = datetime.now(timezone.utc)
         if batch.lease_owner != lease_owner or (
             batch.lease_expires_at is None or batch.lease_expires_at <= now
         ):
-            raise BatchCancelled(f"Batch {batch.id} worker lease is no longer owned")
+            raise BatchProcessingStopped(f"Batch {batch.id} worker lease is no longer owned")
 
 
 @contextmanager
@@ -296,47 +303,54 @@ def _process_claimed_batch(
     for batch_doc in batch.documents:
         if batch_doc.status != BatchDocumentStatus.PENDING:
             continue
-        try:
-            _require_running_batch(db, batch, lease_owner=lease_owner)
-            _process_single_document(
-                db, batch, batch_doc, flow, cognito_sub, lease_owner=lease_owner
-            )
-        except BatchCancelled:
-            db.rollback()
-            logger.info("Batch cancelled during document processing: batch_id=%s", batch_id)
-            break
-        except Exception as error:
-            db.rollback()
-            _report_document_failure(error, batch_id, batch_doc)
-            batch = db.get(Batch, batch_id)
-            batch_doc = db.get(BatchDocument, batch_doc.id)
-            if not batch or not batch_doc:
-                continue
+        with document_cancellation_scope() as document:
             try:
-                _require_running_batch(
-                    db, batch, lock_for_update=True, lease_owner=lease_owner
-                )
-            except BatchCancelled:
-                logger.info(
-                    "Skipping document failure update after lease loss: batch_id=%s",
-                    batch_id,
-                )
+                _process_claimed_document(db, service, batch, batch_doc, flow, cognito_sub, lease_owner)
+            except BatchProcessingStopped as stopped:
+                db.rollback()
+                if isinstance(stopped, BatchCancelled):
+                    # asyncio.run has joined the document loop and executor. Any
+                    # in-progress admission committed before reconciliation reads it.
+                    from src.lib.validation_review import flow_steps
+                    with use_extraction_trace_run(document.trace_run):
+                        flow_steps.interrupt_batch_document(
+                            run_id=str(batch_id), document_id=str(batch_doc.document_id), owner_id=cognito_sub,
+                        )
+                logger.info("Batch processing stopped: %s", stopped)
                 break
-            if batch_doc.status != BatchDocumentStatus.FAILED:
-                require_batch_document_status_transition(
-                    batch_doc.status, BatchDocumentStatus.FAILED
-                )
-                batch_doc.status = BatchDocumentStatus.FAILED
-                batch_doc.error_message = _batch_failure_message(error)
-                batch_doc.processed_at = datetime.now(timezone.utc)
-                service.recompute_batch_counters(batch)
-                db.commit()
 
     if service.complete_running_batch(batch_id, lease_owner):
         logger.info(
             "Batch completed: batch_id=%s, completed=%d, failed=%d",
             batch_id, batch.completed_documents, batch.failed_documents
         )
+
+
+def _process_claimed_document(
+    db: Session, service: BatchService, batch: Batch, batch_doc: BatchDocument,
+    flow: CurationFlow, cognito_sub: str, lease_owner: UUID,
+) -> None:
+    batch_id = batch.id
+    try:
+        _require_running_batch(db, batch, lease_owner=lease_owner)
+        _process_single_document(db, batch, batch_doc, flow, cognito_sub, lease_owner=lease_owner)
+    except BatchProcessingStopped:
+        raise
+    except Exception as error:
+        db.rollback()
+        _report_document_failure(error, batch_id, batch_doc)
+        batch = db.get(Batch, batch_id)
+        batch_doc = db.get(BatchDocument, batch_doc.id)
+        if not batch or not batch_doc:
+            return
+        _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
+        if batch_doc.status != BatchDocumentStatus.FAILED:
+            require_batch_document_status_transition(batch_doc.status, BatchDocumentStatus.FAILED)
+            batch_doc.status = BatchDocumentStatus.FAILED
+            batch_doc.error_message = _batch_failure_message(error)
+            batch_doc.processed_at = datetime.now(timezone.utc)
+            service.recompute_batch_counters(batch)
+            db.commit()
 
 
 def _report_document_failure(
@@ -427,7 +441,7 @@ def _process_single_document(
         # Batches read the paper's main file only (supplements in batches: KANBAN-2133).
         # asyncio.run copies this context into the flow's task.
         with reading_scope(ReadingScope.MAIN_FILE_ONLY):
-            result_files, review_session_ids, output_status, output_branches, set_aside = _run_batch_flow(
+            result = asyncio.run(_run_document_until_cancelled(
                 flow=flow,
                 document_id=str(batch_doc.document_id),
                 document_name=document_name,
@@ -435,7 +449,8 @@ def _process_single_document(
                 batch_id=batch.id,
                 db_user_id=batch.user_id,
                 active_groups=batch.active_group_ids,
-            )
+            ))
+        result_files, review_session_ids, output_status, output_branches, set_aside = result
 
         if (
             not result_files
@@ -487,7 +502,7 @@ def _process_single_document(
         BatchService(db).recompute_batch_counters(batch)
         db.commit()
         return
-    except BatchCancelled:
+    except BatchProcessingStopped:
         db.rollback()
         raise
     except Exception as e:
@@ -534,19 +549,6 @@ def _process_single_document(
         raise
 
 
-def _run_batch_flow(*, batch_id: UUID, document_id: str, cognito_sub: str, **flow_inputs):
-    try:
-        return asyncio.run(_run_document_until_cancelled(
-            batch_id=batch_id, document_id=document_id, cognito_sub=cognito_sub, **flow_inputs,
-        ))
-    except BatchCancelled:
-        # asyncio.run has now joined the loop and its executor. Even a step
-        # claim that was committing in a thread when cancelled is visible here.
-        from src.lib.validation_review import flow_steps
-        flow_steps.interrupt_batch_document(run_id=str(batch_id), document_id=document_id, owner_id=cognito_sub)
-        raise
-
-
 async def _run_document_until_cancelled(*, batch_id: UUID, **flow_inputs):
     """Watch the committed batch row even while a provider is silent."""
     interval = get_batch_cancel_poll_interval_seconds()
@@ -555,12 +557,11 @@ async def _run_document_until_cancelled(*, batch_id: UUID, **flow_inputs):
         with get_db_session() as db:
             return BatchService(db).is_batch_cancelled(batch_id)
 
-    document = DocumentCancellation()
-    token = current_document.set(document)
-    try:
-        flow_task = asyncio.create_task(_execute_flow_for_document(batch_id=str(batch_id), **flow_inputs))
-    finally:
-        current_document.reset(token)
+    document = current_document.get()
+    assert document is not None
+    if await asyncio.to_thread(cancelled):
+        raise BatchCancelled(f"Batch {batch_id} was cancelled")
+    flow_task = asyncio.create_task(_execute_flow_for_document(batch_id=str(batch_id), **flow_inputs))
 
     try:
         while True:
@@ -659,6 +660,12 @@ async def _execute_flow_for_document(
             review_parent_scope_id=review_parent,
         ):
             event_type = event.get("type", "")
+            if event_type == "RUN_STARTED":
+                # Keep the same trace object (including its sequence counter)
+                # after the streamed runner clears its task-local context.
+                document = current_document.get()
+                assert document is not None
+                document.trace_run = get_current_extraction_trace_run()
 
             # Look for file output in FILE_READY events
             # The runner emits FILE_READY when file output tools produce FileInfo

@@ -86,6 +86,7 @@ def mocked_batch_persistence(monkeypatch):
     def no_heartbeat(*_args, **_kwargs):
         yield
 
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: False)
     monkeypatch.setattr(BatchService, "recompute_batch_counters", recompute)
     monkeypatch.setattr(BatchService, "claim_recoverable_batch", claim)
     monkeypatch.setattr(BatchService, "complete_running_batch", complete)
@@ -95,6 +96,9 @@ def mocked_batch_persistence(monkeypatch):
         "inaccessible_flow_agent_keys",
         lambda *_args, **_kwargs: [],
     )
+
+    with processor.document_cancellation_scope():
+        yield
 
 
 def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
@@ -1403,7 +1407,8 @@ def test_failed_flow_cleanup_is_reported_without_replacing_cancellation(monkeypa
             raise RuntimeError(secret)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", failing_cleanup)
-    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: True)
+    checks = iter((False, True))
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: next(checks))
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
     monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
     with pytest.raises(processor.BatchCancelled):
