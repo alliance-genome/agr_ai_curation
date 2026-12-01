@@ -11,7 +11,7 @@ import hashlib
 import logging
 import math
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -419,16 +419,12 @@ def _job_was_finalized_elsewhere(job_id: str) -> bool:
 
 @dataclass
 class _RequestJobQueue:
-    """The job ids of one request's background tasks, in the order they run.
+    """Jobs waiting for a slot share one heartbeat per request."""
 
-    FastAPI runs one request's background tasks one after another, so a job
-    waits ``pending`` until every job before it has finished.
-    """
-
-    job_ids: list[str] = field(default_factory=list)
-
-    def queued_after(self, job_id: str) -> tuple[str, ...]:
-        return tuple(self.job_ids[self.job_ids.index(job_id) + 1:])
+    owner: weakref.ReferenceType[BackgroundTasks]
+    pending: list[str] = field(default_factory=list)
+    running: int = 0
+    heartbeat: asyncio.Task[None] | None = None
 
 
 class UploadExecutionService:
@@ -449,51 +445,51 @@ class UploadExecutionService:
         self._queues_by_request: weakref.WeakKeyDictionary[BackgroundTasks, _RequestJobQueue] = (
             weakref.WeakKeyDictionary()
         )
-        # Weak values: when the request's BackgroundTasks goes away (its tasks
-        # ran, raised, were cancelled or never started), so do its entries.
-        self._queues_by_job: weakref.WeakValueDictionary[str, _RequestJobQueue] = (
-            weakref.WeakValueDictionary()
-        )
 
-    def _record_queued_job(self, background_tasks: BackgroundTasks, job_id: str) -> None:
-        queue = self._queues_by_request.setdefault(background_tasks, _RequestJobQueue())
-        queue.job_ids.append(str(job_id))
-        self._queues_by_job[str(job_id)] = queue
+    def _record_queued_job(self, background_tasks: BackgroundTasks, job_id: str) -> _RequestJobQueue:
+        queue = self._queues_by_request.get(background_tasks)
+        if queue is None:
+            queue = _RequestJobQueue(weakref.ref(background_tasks))
+            self._queues_by_request[background_tasks] = queue
+        queue.pending.append(str(job_id))
+        return queue
 
     @asynccontextmanager
-    async def _keep_queued_jobs_fresh(self, job_id: str) -> AsyncIterator[None]:
-        """While this job runs, record activity on the jobs queued behind it.
-
-        A queued job has no task of its own yet, so without this a long import
-        (up to the import deadline) would leave the jobs behind it looking
-        stale to the stale-job sweep, which would fail them before they start.
-        """
-        queue = self._queues_by_job.pop(str(job_id), None)
-        queued = queue.queued_after(str(job_id)) if queue is not None else ()
-        if not queued:
+    async def _keep_queued_jobs_fresh(
+        self, job_id: str, queue: _RequestJobQueue | None,
+    ) -> AsyncIterator[None]:
+        """Keep this request's waiting jobs fresh until they start or the request stops."""
+        # Direct execution and replays have no waiting slot to release.
+        if queue is None or str(job_id) not in queue.pending:
             yield
             return
-        keeper = asyncio.create_task(self._touch_queued_jobs(queued))
+
+        # Dispatch is complete when execution starts. Each task already holds
+        # the queue, even if an error reporter retains the request traceback.
+        owner = queue.owner()
+        if owner is not None:
+            self._queues_by_request.pop(owner, None)
+        queue.pending.remove(str(job_id))
+        queue.running += 1
+        if queue.pending and queue.heartbeat is None:
+            queue.heartbeat = asyncio.create_task(self._touch_queued_jobs(queue.pending))
         try:
             yield
-        except BaseException:
-            # This task raised or was cancelled, so FastAPI runs none of the
-            # tasks queued behind it: their entries are dropped now.
-            for queued_job_id in queued:
-                self._queues_by_job.pop(queued_job_id, None)
-            raise
         finally:
-            keeper.cancel()
-            await asyncio.gather(keeper, return_exceptions=True)
+            queue.running -= 1
+            if not queue.running and queue.heartbeat is not None:
+                keeper, queue.heartbeat = queue.heartbeat, None
+                keeper.cancel()
+                await asyncio.gather(keeper, return_exceptions=True)
 
-    async def _touch_queued_jobs(self, job_ids: tuple[str, ...]) -> None:
+    async def _touch_queued_jobs(self, job_ids: Sequence[str]) -> None:
         from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 
         interval_seconds = get_document_source_poll_interval_seconds()
         outage_reported = False
-        while True:
+        while job_ids:
             try:
-                await asyncio.to_thread(pdf_job_service.touch_pending_jobs, job_ids=job_ids)
+                await asyncio.to_thread(pdf_job_service.touch_pending_jobs, job_ids=tuple(job_ids))
             except Exception as exc:
                 if not outage_reported:
                     outage_reported = True
@@ -524,11 +520,11 @@ class UploadExecutionService:
     ) -> None:
         """Prime tracking and queue upload execution on FastAPI background tasks."""
         await self.pipeline_tracker.track_pipeline_progress(request.document_id, ProcessingStage.UPLOAD)
-        self._record_queued_job(background_tasks, request.job_id)
         add_observed_background_task(
             background_tasks,
             self.execute_upload,
             request,
+            queue=self._record_queued_job(background_tasks, request.job_id),
             task_name="pdf_jobs.execute_upload",
             tags={
                 "component": "pdf_jobs",
@@ -545,11 +541,11 @@ class UploadExecutionService:
     ) -> None:
         """Prime tracking and queue provider Markdown ingestion on background tasks."""
         await self.pipeline_tracker.track_pipeline_progress(request.document_id, ProcessingStage.UPLOAD)
-        self._record_queued_job(background_tasks, request.job_id)
         add_observed_background_task(
             background_tasks,
             self.execute_provider_markdown,
             request,
+            queue=self._record_queued_job(background_tasks, request.job_id),
             task_name="pdf_jobs.execute_provider_markdown",
             tags={
                 "component": "pdf_jobs",
@@ -566,11 +562,11 @@ class UploadExecutionService:
     ) -> None:
         """Prime tracking and queue provider conversion polling."""
         await self.pipeline_tracker.track_pipeline_progress(request.document_id, ProcessingStage.UPLOAD)
-        self._record_queued_job(background_tasks, request.job_id)
         add_observed_background_task(
             background_tasks,
             self.execute_provider_conversion,
             request,
+            queue=self._record_queued_job(background_tasks, request.job_id),
             task_name="pdf_jobs.execute_provider_conversion",
             tags={
                 "component": "pdf_jobs",
@@ -580,9 +576,11 @@ class UploadExecutionService:
         )
 
     @costed_document_processing
-    async def execute_upload(self, request: UploadExecutionRequest) -> None:
+    async def execute_upload(
+        self, request: UploadExecutionRequest, *, queue: _RequestJobQueue | None = None,
+    ) -> None:
         """Run upload orchestration and persist durable job transitions."""
-        async with self._keep_queued_jobs_fresh(request.job_id):
+        async with self._keep_queued_jobs_fresh(request.job_id, queue):
             await self._execute_upload_unbounded(request)
 
     async def _execute_upload_unbounded(
@@ -673,9 +671,11 @@ class UploadExecutionService:
                 )
 
     @costed_document_processing
-    async def execute_provider_markdown(self, request: ProviderMarkdownExecutionRequest) -> None:
+    async def execute_provider_markdown(
+        self, request: ProviderMarkdownExecutionRequest, *, queue: _RequestJobQueue | None = None,
+    ) -> None:
         """Run provider Markdown ingestion with the configured wall-clock bound."""
-        async with self._keep_queued_jobs_fresh(request.job_id):
+        async with self._keep_queued_jobs_fresh(request.job_id, queue):
             await self._execute_provider_markdown_bounded(request)
 
     async def _execute_provider_markdown_bounded(self, request: ProviderMarkdownExecutionRequest) -> None:
@@ -723,9 +723,11 @@ class UploadExecutionService:
             )
 
     @costed_document_processing
-    async def execute_provider_conversion(self, request: ProviderConversionExecutionRequest) -> None:
+    async def execute_provider_conversion(
+        self, request: ProviderConversionExecutionRequest, *, queue: _RequestJobQueue | None = None,
+    ) -> None:
         """Poll provider conversion until main Markdown can be ingested."""
-        async with self._keep_queued_jobs_fresh(request.job_id):
+        async with self._keep_queued_jobs_fresh(request.job_id, queue):
             await self._execute_provider_conversion_bounded(request)
 
     async def _execute_provider_conversion_bounded(self, request: ProviderConversionExecutionRequest) -> None:

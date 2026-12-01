@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from uuid import uuid4
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import BackgroundTasks
@@ -207,7 +207,7 @@ class _FakeProvider:
         _ = checksum, request_bearer_token
         return []
 
-    async def download_artifact(self, artifact_id: str, *, request_bearer_token=None):
+    async def download_artifact(self, artifact_id: str, *, request_bearer_token=None) -> bytes:
         self.download_calls.append(
             {"artifact_id": artifact_id, "request_bearer_token": request_bearer_token}
         )
@@ -3292,3 +3292,199 @@ async def test_per_item_provider_close_failure_reports_sanitized_event_without_d
     assert len(warnings) == 1
     assert getattr(warnings[0], "sentry_skip_event", False) is True
     assert all(text not in warnings[0].getMessage() for text in forbidden)
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_limits_downloads_and_jobs_and_drains_peers_after_failure(tmp_path, monkeypatch):
+    import asyncio
+    from src.lib.pdf_jobs.upload_execution_service import UploadExecutionService
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_CONCURRENCY", "2")
+    monkeypatch.setattr("src.lib.observability.cost_context.execution_context", lambda **fields: fields)
+    last_download = asyncio.Event()
+    release_first_download = asyncio.Event()
+    providers = []
+    downloading = set()
+    download_peak = 0
+
+    class Provider(_FakeProvider):
+        def __init__(self):
+            super().__init__()
+            providers.append(self)
+
+        async def download_artifact(self, artifact_id, **kwargs):
+            nonlocal download_peak
+            downloading.add(artifact_id)
+            download_peak = max(download_peak, len(downloading))
+            try:
+                if artifact_id == "pdf-1":
+                    await release_first_download.wait()
+                if artifact_id == "pdf-5":
+                    last_download.set()
+                await asyncio.sleep(0)
+                if artifact_id == "pdf-4":
+                    raise DocumentSourceAccessDenied("denied")
+                return f"%PDF-{artifact_id}".encode()
+            finally:
+                downloading.remove(artifact_id)
+
+    async def select_paper(*, identifier, **kwargs):
+        paper = identifier.removeprefix("PMID:")
+        reference = SourceReference(provider="fake_provider", reference_id=paper)
+        candidate = ReferenceImportCandidate(
+            reference=reference,
+            source_artifact=_source_artifact(artifact_id=f"pdf-{paper}"),
+            converted_artifact=_converted_artifact(artifact_id=f"md-{paper}") if paper in {"3", "5"} else None,
+        )
+        return ReferenceImportDecision(
+            status=(ReferenceImportDecisionStatus.CONVERSION_RUNNING if paper == "2"
+                    else ReferenceImportDecisionStatus.READY),
+            provider=reference.provider, identifier=identifier, reference=reference, selected=candidate,
+        )
+
+    active_jobs = set()
+    job_peak = 0
+    finished = []
+    release_pdfx = asyncio.Event()
+    heartbeat_seen = asyncio.Event()
+    touched = []
+    loop = asyncio.get_running_loop()
+
+    def touch(*, job_ids):
+        touched.append(job_ids)
+        loop.call_soon_threadsafe(heartbeat_seen.set)
+        return len(job_ids)
+
+    last_ready = asyncio.Event()
+    sessions = []
+    created_jobs = []
+
+    def create_job(**values):
+        created_jobs.append(values)
+        return SimpleNamespace(job_id=str(len(created_jobs)))
+
+    async def execute(request):
+        nonlocal job_peak
+        active_jobs.add(request.job_id)
+        job_peak = max(job_peak, len(active_jobs))
+        try:
+            if isinstance(request, UploadExecutionRequest):
+                await release_pdfx.wait()
+            if isinstance(request, ProviderConversionExecutionRequest):
+                await asyncio.wait_for(heartbeat_seen.wait(), timeout=3)
+                raise RuntimeError("conversion worker failed")
+            if isinstance(request, ProviderMarkdownExecutionRequest) and request.converted_artifact_id == "md-5":
+                last_ready.set()
+            finished.append(request.job_id)
+        finally:
+            active_jobs.remove(request.job_id)
+
+    execution = UploadExecutionService(pipeline_tracker=AsyncMock())
+    monkeypatch.setattr(execution, "_execute_upload_unbounded", execute)
+    monkeypatch.setattr(execution, "_execute_provider_conversion_bounded", execute)
+    monkeypatch.setattr(execution, "_execute_provider_markdown_bounded", execute)
+    monkeypatch.setattr("src.lib.pdf_jobs.service.touch_pending_jobs", touch)
+    service = IdentifierImportService(
+        upload_execution_service=execution,
+        session_factory=lambda: _FakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=Mock(side_effect=Provider),
+        reference_import_selector=select_paper,
+        create_document_fn=AsyncMock(),
+        create_job_fn=create_job,
+        find_existing_source_document_fn=lambda *args, **kwargs: None,
+    )
+    background = BackgroundTasks()
+    importing = asyncio.create_task(service.import_identifiers(
+        background_tasks=background, identifiers="1,2,3,4,5", user={"sub": "curator"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR, curator_token="token",
+            provider_groups=(), authorized_group_ids=(),
+        ),
+    ))
+    try:
+        await asyncio.wait_for(last_download.wait(), timeout=3)
+    finally:
+        release_first_download.set()
+        result = await asyncio.wait_for(importing, timeout=3)
+    assert download_peak == 2
+    assert [item.identifier for item in result.results] == ["1", "2", "3", "4", "5"]
+    assert [item.job_id for item in result.results] == ["1", "2", "3", None, "4"]
+    assert result.results[3].error_code == "document_source_access_denied"
+    assert (result.imported_count, result.error_count) == (4, 1)
+    assert len(providers) == 6 and all(provider.closed for provider in providers)
+    assert len({job["document_id"] for job in created_jobs}) == 4
+    assert all(session.closed for session in sessions)
+
+    running = asyncio.create_task(background())
+    try:
+        await asyncio.wait_for(last_ready.wait(), timeout=3)
+        assert finished == ["3", "4"]
+        assert active_jobs == {"1"}
+    finally:
+        release_pdfx.set()
+        with pytest.raises(RuntimeError, match="conversion worker failed"):
+            await asyncio.wait_for(running, timeout=3)
+    assert finished == ["3", "4", "1"]
+    assert job_peak == 2
+    assert touched[0] == ("3", "4")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("match", ["source", "pdf_hash"])
+async def test_overlapping_aliases_keep_first_document_and_job(tmp_path, monkeypatch, match):
+    import asyncio
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_CONCURRENCY", "2")
+    later_downloaded = asyncio.Event()
+    sessions = []
+    created_jobs = []
+
+    def committed():
+        return next((row for session in sessions if session.commits for row in session.added), None)
+
+    class Session(_FakeSession):
+        def execute(self, *args, **kwargs):
+            return _ExecuteResult(committed() if match == "pdf_hash" else None)
+
+    class First(_FakeProvider):
+        async def download_artifact(self, *args, **kwargs):
+            await asyncio.wait_for(later_downloaded.wait(), timeout=3)
+            return b"%PDF-same"
+
+    class Second(_FakeProvider):
+        async def download_artifact(self, *args, **kwargs):
+            later_downloaded.set()
+            if match == "source":
+                raise DocumentSourceAccessDenied("duplicate does not need a second download")
+            return b"%PDF-same"
+
+    def create_job(**values):
+        created_jobs.append(values)
+        return SimpleNamespace(job_id="only-job")
+
+    providers = [_FakeProvider(), First(), Second()]
+    service = IdentifierImportService(
+        upload_execution_service=AsyncMock(),
+        session_factory=lambda: Session(sessions),
+        storage_path_provider=lambda: tmp_path,
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=Mock(side_effect=providers),
+        create_document_fn=AsyncMock(),
+        get_document_fn=AsyncMock(return_value={"present": True}),
+        create_job_fn=create_job,
+        find_existing_source_document_fn=lambda *args, **kwargs: committed() if match == "source" else None,
+    )
+    result = await service.import_identifiers(
+        background_tasks=BackgroundTasks(), identifiers="123,PMID:123", user={"sub": "curator"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR, curator_token="token",
+            provider_groups=("FBStaff",), authorized_group_ids=("FB",),
+        ),
+    )
+    first, second = result.results
+    assert [first.status, second.status] == ["imported", "duplicate"]
+    assert first.document_id == second.existing_document_id == created_jobs[0]["document_id"]
+    assert (result.imported_count, result.duplicate_count, result.error_count) == (1, 1, 0)
+    assert len(created_jobs) == 1
+    assert list((tmp_path / "curator").iterdir()) == [tmp_path / "curator" / first.document_id]

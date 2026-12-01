@@ -2319,6 +2319,11 @@ def get_document_source_import_batch_limit() -> int:
     return max(1, _get_env_int_with_fallback("DOCUMENT_SOURCE_IMPORT_BATCH_LIMIT", 10))
 
 
+def get_document_source_import_concurrency() -> int:
+    """Maximum simultaneous PDF downloads or background jobs per identifier request."""
+    return _get_positive_env_int("DOCUMENT_SOURCE_IMPORT_CONCURRENCY", 3)
+
+
 # How long an import waits on the provider, and how often it reads its listing.
 # Each poll is one provider request: at 30 s a one-hour wait is about 121 reads.
 DOCUMENT_SOURCE_MIN_POLL_INTERVAL_SECONDS = 5.0
