@@ -177,12 +177,44 @@ describe('CurationFlows', () => {
     ['review_pending', 'Review pending'],
     ['review_exhausted', 'Review limit reached'],
     ['interrupted', 'Interrupted'],
-  ])('shows %s truthfully without offering unfinished review recovery', async (status, label) => {
-    renderComponent([completedRunEvent({ status, review_reason: 'Review stopped at the configured limit.' })])
+    ['failed', 'Failed'],
+  ])('opens the saved extraction after a %s review and keeps export disabled', async (status, label) => {
+    const user = userEvent.setup()
+    const reason = 'The extraction review could not finish.'
+    renderComponent([completedRunEvent({
+      status,
+      review_session_ids: [],
+      review_details: { result_ref: 'extraction-result:extract-1' },
+      ...(status === 'failed' ? { failure_reason: reason } : { review_reason: reason }),
+    })])
     expect(await screen.findByText(label)).toBeInTheDocument()
-    expect(screen.getByText('Review stopped at the configured limit.')).toBeInTheDocument()
-    expect(screen.queryByText('Failed')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Review & Curate/i })).toBeDisabled()
+    expect(screen.getByText(reason)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Export Evidence/i })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: /Review saved extraction/i }))
+    expect(openCurationWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({
+      documentId: 'document-123', flowRunId: 'flow-run-123', originSessionId: 'session-123',
+      adapterKeys: ['gene'], sessionId: undefined,
+    }))
+  })
+
+  it.each([
+    { extraction_result_ids: [], extraction_result_refs: [] },
+    { extraction_result_ids: ['extract-1', 'extract-2'] },
+    { review_details: { result_ref: 'extraction-result:other' } },
+    { review_session_ids: ['unfinished-session'] },
+    { extraction_result_refs: [{
+      extraction_result_id: 'extract-1', result_ref: 'extraction-result:extract-1', adapter_key: 'gene', candidate_count: 0,
+    }] },
+    { origin_session_id: undefined },
+  ])('keeps incomplete reviews without an unambiguous source closed', async (overrides) => {
+    renderComponent([completedRunEvent({
+      status: 'failed',
+      review_session_ids: [],
+      review_details: { result_ref: 'extraction-result:extract-1' },
+      ...overrides,
+    })])
+    expect(await screen.findByRole('button', { name: /Review/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Export Evidence/i })).toBeDisabled()
   })
 
   it('bootstraps review for a completed extraction-only flow with durable scope', async () => {

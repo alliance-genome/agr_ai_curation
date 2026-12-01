@@ -40,6 +40,7 @@ export interface FlowRunCompletionSummary {
   flowName: string
   flowRunId: string
   originSessionId: string | null
+  pendingReviewResultRef: string | null
   reviewSessionIds: string[]
   status: string
   totalEvidenceRecords: number
@@ -162,14 +163,15 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
 
   const exportReady = run.status === 'completed' && run.totalEvidenceRecords > 0
   const hasAuthoritativeReviewSession = run.reviewSessionIds.length > 0
-  const canBootstrapReviewSession = run.status === 'completed'
+  const reviewStopped = ['review_pending', 'review_exhausted', 'interrupted'].includes(run.status)
+  const hasSavedReviewSource = (reviewStopped || run.status === 'failed')
+    && run.extractionResultIds.length === 1
+    && run.extractionResultRefs.length === 1
+    && run.pendingReviewResultRef === run.extractionResultRefs[0].result_ref
+  const canBootstrapReviewSession = (run.status === 'completed' || hasSavedReviewSource)
     && !hasAuthoritativeReviewSession
     && hasCompleteFlowBootstrapScope(run)
-  // Do not reduce this gate to reviewSessionIds.length > 0. Extraction-only
-  // flows persist candidates first and intentionally create the session on click.
-  const reviewReady = run.status === 'completed'
-    && (hasAuthoritativeReviewSession || canBootstrapReviewSession)
-  const reviewStopped = ['review_pending', 'review_exhausted', 'interrupted'].includes(run.status)
+  const reviewReady = canBootstrapReviewSession || (run.status === 'completed' && hasAuthoritativeReviewSession)
   const statusColor = run.status === 'completed'
     ? theme.palette.success.main
     : reviewStopped ? theme.palette.warning.main : theme.palette.error.main
@@ -335,7 +337,7 @@ export default function FlowRunCompletionCard({ run }: FlowRunCompletionCardProp
             size="small"
             variant="outlined"
             color="primary"
-            label="Review & Curate"
+            label={reviewReady && hasSavedReviewSource ? 'Review saved extraction' : 'Review & Curate'}
             sx={{
               whiteSpace: 'nowrap',
               borderColor: alpha(theme.palette.success.main, 0.5),

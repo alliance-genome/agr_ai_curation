@@ -700,6 +700,14 @@ fallback is accepted. Stored proposals and scientific values keep their canonica
 shape. The encoding instructions live in the output schema, leaving the saved
 extractor's pinned follow-up protocol unchanged.
 
+If a follow-up records evidence and proposes no changes, the curator still sees
+the current record with its existing evidence. Removing the whole record requires
+an explicit retirement decision. If a failure or interruption prevents automatic
+handoff, the flow card shows the reason. When the pending review identifies a
+single saved extraction with candidates, **Review saved extraction** opens that
+record through the owner-scoped workspace. The review stays incomplete and flow
+evidence export stays disabled.
+
 Contributions are immutable proposals. The supervisor explicitly selects fields
 and evidence before they affect current values. Collections require explicit
 retain/revise/merge/split/add/retire relationships from the extractor. The runtime
