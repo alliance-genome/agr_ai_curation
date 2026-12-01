@@ -1346,15 +1346,16 @@ def test_cancel_stops_validator_in_its_own_loop_and_fences_later_work(monkeypatc
     from src.lib.openai_agents import runner
     from src.lib.batch.cancellation import run_document_child
 
-    started, closed = Event(), Event()
+    started, cancelled = Event(), Event()
     late_call = Mock()
 
     async def fake_model(*args, **kwargs):
         started.set()
         try:
             await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
-        finally:
-            closed.set()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
     async def run_document(**kwargs):
         try:
@@ -1371,7 +1372,7 @@ def test_cancel_stops_validator_in_its_own_loop_and_fences_later_work(monkeypatc
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
     with pytest.raises(processor.BatchCancelled):
         asyncio.run(processor._run_document_until_cancelled(batch_id=uuid4()))
-    assert closed.is_set()
+    assert cancelled.is_set()
     late_call.assert_not_called()
 
 
