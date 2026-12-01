@@ -151,6 +151,18 @@ handoff metadata only for changed documents, serializes events, and closes its
 session before the response yields any payload. Reconnects include all documents.
 The interval is `BATCH_STREAM_POLL_INTERVAL_SECONDS` (default 1 second).
 
+The Batch page reopens the stream after a transport error. The first snapshot
+restores progress, including documents that finished during the outage. The
+stream sends no SSE event IDs. Document-status audit entries use the batch
+document ID and status so receiving the same snapshot again preserves the
+stored log. The page reports malformed messages and continues with the next
+event. Completion, cancellation, and leaving the page release the subscription
+and any scheduled reconnect.
+
+Reconnect delays double from `VITE_BATCH_STREAM_RECONNECT_INITIAL_MS` (1000 ms)
+up to `VITE_BATCH_STREAM_RECONNECT_MAX_MS` (30000 ms). Accepting a valid
+`BATCH_STATUS` snapshot resets the delay for the next disconnect.
+
 Subscribers are registered before the initial snapshot and removed when the
 response exits, including disconnects during a paused send or a database query.
 Cancellation abandons the worker await, not the synchronous query. The worker
