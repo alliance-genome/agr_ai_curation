@@ -166,15 +166,44 @@ _BUILDER_FINALIZATION = {
 }
 
 
-def _direct_gene_extractor(instructions="Extract genes mentioned in this paper."):
+@pytest.fixture
+def direct_chat_group_prompts(monkeypatch):
+    from src.models.sql.prompts import PromptTemplate
+
+    group_prompts = [
+        PromptTemplate(agent_name="gene_extractor", prompt_type="group_rules", group_id=group,
+                       content=f"Use the {group} extraction guidance.", version=1)
+        for group in ("WB", "FB")
+    ]
+    templates = [
+        PromptTemplate(agent_name="gene_extractor", prompt_type="system",
+                       content="Extract genes mentioned in this paper.", version=1),
+        PromptTemplate(agent_name="supervisor", prompt_type="system",
+                       content="Review the extraction.", version=1),
+        *group_prompts,
+    ]
+    cache = {
+        f"{prompt.agent_name}:{prompt.prompt_type}:{prompt.group_id or 'base'}": prompt
+        for prompt in templates
+    }
+    monkeypatch.setattr("src.lib.prompts.assembly.get_all_active_prompts", lambda: cache)
+    return group_prompts
+
+
+def _direct_gene_extractor(**runtime_kwargs):
+    from types import SimpleNamespace
     from agents import Agent
     from src.lib.agent_studio import catalog_service
     from src.lib.observability.cost_context import attach_agent_cost_identity
 
     tool_context = catalog_service.ToolExecutionContext(database_url="unused")
-    agent = Agent(name="Synthetic direct gene", model="gpt-6.2-astra", instructions=instructions, tools=[
-        catalog_service._resolve_package_tool(name, tool_context)
-        for name in ("stage_gene_mention_evidence", "finalize_gene_extraction", "patch_gene_mention_evidence")
+    tool_ids = ["stage_gene_mention_evidence", "finalize_gene_extraction", "patch_gene_mention_evidence"]
+    prompt = catalog_service._build_runtime_instructions(
+        SimpleNamespace(agent_key="gene_extractor", visibility="system", group_rules_enabled=True),
+        runtime_kwargs, canonical_tool_ids=tool_ids,
+    )
+    agent = Agent(name="Synthetic direct gene", model="gpt-6.2-astra", instructions=prompt.render(), tools=[
+        catalog_service._resolve_package_tool(name, tool_context) for name in tool_ids
     ])
     attach_agent_cost_identity(agent, {"agent_id": "gene_extractor", "agent_role": "extraction"})
     agent.agent_key = "gene_extractor"
@@ -182,7 +211,7 @@ def _direct_gene_extractor(instructions="Extract genes mentioned in this paper."
     return agent
 
 
-async def _run_direct_chat_builder(monkeypatch, document_id, route_mode):
+async def _run_direct_chat_builder(monkeypatch, document_id, route_mode, *, active_groups=()):
     """Actual package stage/finalize -> runner -> committed SQL -> chat ref, no provider."""
     import json
     from types import SimpleNamespace
@@ -210,14 +239,11 @@ async def _run_direct_chat_builder(monkeypatch, document_id, route_mode):
             yield event
 
     monkeypatch.setattr(runner, "_run_agent_with_tracing", with_resources)
-    agent = _direct_gene_extractor()
+    agent = _direct_gene_extractor(active_groups=active_groups, authenticated_groups=active_groups)
     captured = {}
     # This provider-free persistence fixture must also work in CI without secrets.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr("src.lib.openai_agents.config.get_model_for_agent", lambda model, **kwargs: model)
-    monkeypatch.setattr("src.lib.prompts.assembly.get_all_active_prompts", lambda: {})
-    monkeypatch.setattr("src.lib.prompts.assembly.build_agent_prompt_layers",
-                        lambda *a, **k: SimpleNamespace(layers=(), hash="fixture"))
     install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
     monkeypatch.setattr(catalog_service, "resolve_tools", lambda *args: [])
 
@@ -290,7 +316,7 @@ async def _run_direct_chat_builder(monkeypatch, document_id, route_mode):
         user_id="test_pdf_owner_inline_extraction", document_id=document_id,
         document_name="Synthetic paper", session_id=session_id, turn_id=turn_id,
         chat_route_mode=route_mode, chat_route_target_id="gene_extractor",
-        inline_chat_persistence=True,
+        inline_chat_persistence=True, active_groups=list(active_groups),
         doc_context=SimpleNamespace(hierarchy={}, section_count=lambda: 0),
     ):
         if event["type"] in {"INTERNAL_EXTRACTION_RESULT", "STRUCTURED_RESULT", "RUN_FINISHED"}:
@@ -324,6 +350,7 @@ async def _run_direct_chat_builder(monkeypatch, document_id, route_mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("direct_chat_group_prompts")
 @pytest.mark.parametrize("route_mode", ["agent", "flow", None])
 async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, document_id, route_mode):
     import json
@@ -383,7 +410,9 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed_prompt", [False, True], ids=["same-config", "changed-config"])
-async def test_direct_chat_followup_rebuilds_configured_extractor(monkeypatch, document_id, changed_prompt):
+async def test_direct_chat_followup_rebuilds_configured_extractor(
+    monkeypatch, document_id, changed_prompt, direct_chat_group_prompts,
+):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from src.lib.agent_studio import catalog_service
@@ -395,7 +424,8 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(monkeypatch, d
     from tests.integration.persistence.test_review_followup_rounds import curator_round, packet_flag
     from tests.integration.persistence.test_selected_value_authority import review
 
-    _, captured, _ = await _run_direct_chat_builder(monkeypatch, document_id, "agent")
+    groups = [prompt.group_id for prompt in direct_chat_group_prompts]
+    _, captured, _ = await _run_direct_chat_builder(monkeypatch, document_id, "agent", active_groups=groups)
     assert "patch_gene_mention_evidence" in captured["deferred_tools"]
     envelope = DomainEnvelope.model_validate(captured["pending_payload"])
     history = envelope.metadata["validation_history"]
@@ -403,11 +433,15 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(monkeypatch, d
     artifact = history["artifact_id"]
     entry = envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
 
+    saved_contract = store.read_baseline(scope, artifact)["provenance"]["extractor_contract"]
+    for prompt in direct_chat_group_prompts:
+        assert prompt.content in saved_contract["instructions"]
+    if changed_prompt:
+        direct_chat_group_prompts[0].content = "Edited group extraction policy."
+
     def rebuild(key, **kwargs):
         assert key == "gene_extractor"
-        if changed_prompt:
-            return _direct_gene_extractor("Edited extraction policy.")
-        return _direct_gene_extractor()
+        return _direct_gene_extractor(**kwargs)
 
     monkeypatch.setattr(catalog_service, "get_agent_by_id", rebuild)
     episode = curator_round(scope, artifact, envelope.metadata["review_episode_id"], entry)
@@ -421,8 +455,9 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(monkeypatch, d
         "remaining_uncertainty": "Gene identity is unresolved.", "evidence_record_ids": [], "proposed_values": [],
     }]}))
     monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_with_owned_openai_resources", provider)
+    # Workspace review stores the authorized memberships in sorted order.
     adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), artifact,
-        authenticated_groups=(), checkpoint_provider=lambda: SimpleNamespace(envelope=envelope))
+        authenticated_groups=sorted(groups), checkpoint_provider=lambda: SimpleNamespace(envelope=envelope))
     request = adapter.request(operation_id="followup", parent_decision_id=decision_id,
                               entry_ids=[entry], instructions="Re-check this gene mention.")
     if changed_prompt:

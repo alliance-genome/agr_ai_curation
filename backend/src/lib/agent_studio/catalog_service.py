@@ -1899,9 +1899,10 @@ def _build_runtime_instructions(
 ) -> PromptLayerBundle:
     """Build final instructions through the shared prompt assembler."""
 
-    active_groups = list(runtime_kwargs.get("active_groups", []) or [])
+    # Match pinned revisions: membership order can differ between chat and a
+    # workspace round, but the same group rules must render the same prompt.
     group_ids = (
-        active_groups
+        sorted(runtime_kwargs.get("active_groups") or [])
         if bool(getattr(db_agent, "group_rules_enabled", False))
         else []
     )
