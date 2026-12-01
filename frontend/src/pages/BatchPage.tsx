@@ -737,7 +737,7 @@ const BatchPage: React.FC = () => {
             if (status === 'cancelled') {
               setSnackbar({
                 open: true,
-                message: 'Batch processing cancelled',
+                message: 'Batch cancelled. Any work in progress is stopping. Saved results and review history are retained.',
                 severity: 'info',
               });
             } else if (reviewPending + reviewExhausted + interrupted > 0) {

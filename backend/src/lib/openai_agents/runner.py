@@ -720,10 +720,12 @@ def run_agent_sync_with_owned_openai_resources(
     **run_kwargs: Any,
 ) -> Any:
     """Run owned native/compatible resources and close them before loop shutdown."""
+    from src.lib.batch.cancellation import current_document, run_document_child
 
     agent_model = getattr(agent, "model", None)
     if (
-        agent_model is not None
+        current_document.get() is None
+        and agent_model is not None
         and not isinstance(agent_model, str)
         and not _uses_openai_http_model(agent_model)
     ):
@@ -740,8 +742,11 @@ def run_agent_sync_with_owned_openai_resources(
             **run_kwargs,
         )
 
+    # A batch validator runs on a separate thread. Register this loop's root
+    # task so the document can interrupt an in-flight SDK model or tool call.
     return asyncio.run(
-        run_agent_with_owned_openai_resources(
+        run_document_child(
+            run_agent_with_owned_openai_resources,
             agent,
             input,
             max_turns=max_turns,
