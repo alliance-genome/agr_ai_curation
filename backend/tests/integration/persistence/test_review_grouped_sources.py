@@ -37,11 +37,11 @@ def _object(index, evidence_ids, *, source="RRID:BDSC_1"):
                  "classification_notes": [], "semantic_class": "genetic_reagent_inventory_item"})
 
 
-def _build(scope, objects, evidence):
+def _build(scope, objects, evidence, *, provenance=None):
     envelope = DomainEnvelope(envelope_id=uuid4().hex, domain_pack_id="generic", extracted_objects=objects,
                               metadata={"evidence_records": evidence})
     envelope = runtime.capture_extraction(scope=scope, producer_id=uuid4().hex, envelope=envelope,
-                                          typed=envelope.model_dump(mode="json"), provenance={})
+                                          typed=envelope.model_dump(mode="json"), provenance={} if provenance is None else provenance)
     artifact_id = envelope.metadata["validation_history"]["artifact_id"]
     envelope = selections.declare_envelope_episode(runtime.CapturedArtifact(scope, artifact_id), envelope, [])
     episode_id = envelope.metadata["review_episode_id"]

@@ -657,8 +657,8 @@ async def test_reviewer_packet_read_is_unchanged_by_the_shadow_check(outcome, de
         second = await _invoke(tool, {"packet_id": "packet-1", "page": 1})
         await _drain()
     assert first == page and second == page
-    assert calls == [((SCOPE, "episode-1"), {"packet_id": None, "page": None}),
-                     ((SCOPE, "episode-1"), {"packet_id": "packet-1", "page": 1})]
+    assert calls == [((SCOPE, "episode-1"), {"packet_id": None, "page": None, "check_followup": None}),
+                     ((SCOPE, "episode-1"), {"packet_id": "packet-1", "page": 1, "check_followup": None})]
     [event] = captured.events
     assert event["output_summary"]["status"] == ("completed" if outcome == "completed" else "failed")
     assert len(decisions.requests) == (0 if outcome == "observer_defect" else 2)
@@ -816,7 +816,7 @@ async def test_chat_review_binds_the_scope_only_while_the_reviewer_runs(monkeypa
                               refresh_inputs=None)
     monkeypatch.setattr(chat, "ValidatorAdapter", lambda *a, **kw: adapter)
     monkeypatch.setattr(review, "extractor_adapter",
-                        lambda *a: SimpleNamespace(request=None, receipt={"agent_key": "saved", "contract": None}))
+                        lambda *a: SimpleNamespace(request=None, check_followup=None, receipt={"agent_key": "saved", "contract": None}))
     monkeypatch.setattr(chat.reviewer, "create_supervisor_phase", lambda *a, **kw: SimpleNamespace(tools=[]))
     monkeypatch.setattr(extraction_trace_events, "write_extraction_trace_event", lambda **kw: None)
     during = []

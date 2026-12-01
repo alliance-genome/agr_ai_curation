@@ -230,7 +230,7 @@ def review_subjects(db, scope, ep, permitted, modes):
                            completions=completions, sources=sources, units=units)
 
 
-def inspect(context, tool_names):
+def inspect(context, tool_names, check_followup=None):
     """Read current scope once; no listing facts or durable continuation counters."""
     scope = context.history_scope
     status = admission.status(scope, context.episode_id)
@@ -267,8 +267,8 @@ def inspect(context, tool_names):
             return None
 
         entry_roots = {tid: source_entry(tid) for tid in permitted}
-        followups = followup_available(db, ep, provenance,
-                                       sorted({entry for entry in entry_roots.values() if entry}))
+        followups = followup_available(db, ep, sorted({entry for entry in entry_roots.values() if entry}),
+                                       check_followup)
 
         units = {}
         for unit in manifest["units"]:

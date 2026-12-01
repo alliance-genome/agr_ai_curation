@@ -234,7 +234,7 @@ def create_supervisor_phase(
     return agent
 
 
-async def run(context, agent, *, input, run_config=None):
+async def run(context, agent, *, input, run_config=None, check_followup=None):
     """A model's final prose cannot mark the episode complete; consult the ledger."""
     from src.lib.validation_history import store
     from src.lib.openai_agents.config import get_validation_review_initial_corrective_continuations
@@ -284,7 +284,7 @@ async def run(context, agent, *, input, run_config=None):
             surface = getattr(agent, "tool_surface", None)
             source_tools = surface.source_tools if surface is not None else agent.tools
             tool_names = {tool.name for tool in source_tools}
-            view = await asyncio.to_thread(continuation.inspect, context, tool_names)
+            view = await asyncio.to_thread(continuation.inspect, context, tool_names, check_followup)
             observations.progress(view["signature"])
             while True:
                 turns = await asyncio.to_thread(policy_turns)
@@ -294,7 +294,7 @@ async def run(context, agent, *, input, run_config=None):
                     )
                 )
                 last_output = result.final_output
-                view = await asyncio.to_thread(continuation.inspect, context, tool_names)
+                view = await asyncio.to_thread(continuation.inspect, context, tool_names, check_followup)
                 if view["review"]["ready"]:
                     return {"output": last_output, "review": view["review"]}
                 _, refusals = observations.snapshot()

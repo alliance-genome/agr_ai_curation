@@ -409,9 +409,9 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed_prompt", [False, True], ids=["same-config", "changed-config"])
+@pytest.mark.parametrize("prompt_change", ["unchanged", "before_packet", "after_packet"])
 async def test_direct_chat_followup_rebuilds_configured_extractor(
-    monkeypatch, document_id, changed_prompt, direct_chat_group_prompts,
+    monkeypatch, document_id, prompt_change, direct_chat_group_prompts,
 ):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -420,6 +420,9 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(
     from src.lib.validation_review.admission import ReviewStopped
     from src.lib.validation_review.decisions import ReviewContext
     from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+    from src.lib.validation_review.extraction_scheduling import attempt_counts
+    from src.models.sql.validation_history import ValidationFact
+    from src.models.sql.validation_review import ValidationReviewEpisode
     from src.schemas.domain_envelope import DomainEnvelope
     from tests.integration.persistence.test_review_followup_rounds import curator_round, packet_flag
     from tests.integration.persistence.test_selected_value_authority import review
@@ -436,7 +439,7 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(
     saved_contract = store.read_baseline(scope, artifact)["provenance"]["extractor_contract"]
     for prompt in direct_chat_group_prompts:
         assert prompt.content in saved_contract["instructions"]
-    if changed_prompt:
+    if prompt_change == "before_packet":
         direct_chat_group_prompts[0].content = "Edited group extraction policy."
 
     def rebuild(key, **kwargs):
@@ -445,8 +448,12 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(
 
     monkeypatch.setattr(catalog_service, "get_agent_by_id", rebuild)
     episode = curator_round(scope, artifact, envelope.metadata["review_episode_id"], entry)
-    if not changed_prompt:
-        assert packet_flag(scope, episode)
+    # Workspace review stores the authorized memberships in sorted order.
+    adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), artifact,
+        authenticated_groups=sorted(groups), checkpoint_provider=lambda: SimpleNamespace(envelope=envelope))
+    assert packet_flag(adapter) is (prompt_change != "before_packet")
+    if prompt_change == "after_packet":
+        direct_chat_group_prompts[0].content = "Edited after the list was built."
     selection, = review(scope, artifact, episode, entry, None, action="defer")
     decision_id = store.read_fact(scope, artifact, selection)["parent_id"]
 
@@ -455,18 +462,21 @@ async def test_direct_chat_followup_rebuilds_configured_extractor(
         "remaining_uncertainty": "Gene identity is unresolved.", "evidence_record_ids": [], "proposed_values": [],
     }]}))
     monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_with_owned_openai_resources", provider)
-    # Workspace review stores the authorized memberships in sorted order.
-    adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), artifact,
-        authenticated_groups=sorted(groups), checkpoint_provider=lambda: SimpleNamespace(envelope=envelope))
     request = adapter.request(operation_id="followup", parent_decision_id=decision_id,
                               entry_ids=[entry], instructions="Re-check this gene mention.")
-    if changed_prompt:
+    if prompt_change != "unchanged":
         with pytest.raises(ReviewStopped, match="configured_extractor_changed"):
             await request
         provider.assert_not_awaited()
     else:
         assert (await request)["state"] == "completed"
         provider.assert_awaited_once()
+
+    with store.SessionLocal() as db:
+        requests = db.scalars(select(ValidationFact).where(
+            ValidationFact.parent_id == episode, ValidationFact.kind == "extraction_followup_request")).all()
+        assert len(requests) == (0 if prompt_change == "before_packet" else 1)
+        assert attempt_counts(db, db.get(ValidationReviewEpisode, episode), [entry]) == {entry: 1 + len(requests)}
 
 
 def _persist(

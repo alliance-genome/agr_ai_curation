@@ -140,7 +140,7 @@ async def test_partly_and_fully_refused_rechecks_name_spent_records_through_the_
     async def unused(**arguments):
         raise AssertionError('not called')
     tool = next(tool for tool in create_tools(context, checkpoint_provider=checkpoint,
-                                              request_extraction=adapter.request,
+                                              extractor=adapter,
                                               select_source=unused, assess_source=unused)
                 if tool.name == 'request_targeted_extraction')
 
