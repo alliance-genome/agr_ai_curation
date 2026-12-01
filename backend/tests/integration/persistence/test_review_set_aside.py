@@ -31,7 +31,8 @@ ACCEPTED_REASON = "The legend names this code."
 
 
 async def _finished(item, monkeypatch, action, *, outcome=None, aside=("aside",),
-                    codes=(("kept", "eco:1"), ("aside", "eco:2")), accepted_first=False):
+                    codes=(("kept", "eco:1"), ("aside", "eco:2")), accepted_first=False,
+                    contribute_records=False):
     """Run one configured flow step whose review accepts the other records and decides ``aside`` with ``action``.
 
     The review outcome is the real continuation view of the saved decisions
@@ -71,10 +72,14 @@ async def _finished(item, monkeypatch, action, *, outcome=None, aside=("aside",)
         for key, code in codes])
     env = runtime.capture_extraction(scope=source_scope, producer_id=uuid4().hex,
         envelope=env, typed=env.model_dump(mode="json"), provenance={})
+    def validate(request, binding, **kwargs):
+        curie = request.selected_inputs["curie"].upper()
+        objects = [{"object_type": "SupportingTerm", "canonical_id": curie,
+                    "payload": {"primary_external_id": curie}}] if contribute_records else []
+        return {**_result_payload(request, resolved_values={"curie": curie}), "resolved_objects": objects}
+
     monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_runner",
-        lambda: lambda request, binding, **kwargs: {
-            **_result_payload(request, resolved_values={"curie": request.selected_inputs["curie"].upper()}),
-            "resolved_objects": []})
+                        lambda: validate)
     monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_batch_runner",
                         lambda: lambda *args, **kwargs: pytest.fail("Unexpected batch"))
     await flow.receive(env, item.pack, agent_key="fixture", adapter_key="fixture", tool_name="specialist-label",
@@ -192,7 +197,7 @@ async def test_a_check_that_could_not_run_still_stops_the_paper(planned, monkeyp
     # Without a recorded set-aside fact the step fence refuses as before.
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
         flow_steps.finish(store.HistoryScope(item.scope.owner_id, item.scope.document_id, item.scope.session_id),
-                          step["step_id"], outcome={})
+                          step["step_id"], checkpoint=flow.checkpoint(flow.record))
 
 
 @pytest.mark.asyncio
@@ -215,10 +220,11 @@ async def test_the_set_aside_fact_is_written_with_the_step_and_pins_the_state_it
 
     # A flag read from another state stops the step and writes no fact.
     stale = {**outcome["set_aside"], "manifest_sha256": "0" * 64}
+    checkpoint = flow.checkpoint(flow.record)
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
-        flow_steps.finish(scope, step["step_id"], outcome={"done": True}, set_aside=stale)
+        flow_steps.finish(scope, step["step_id"], checkpoint=checkpoint, set_aside=stale)
     assert facts() == [] and _step_row(step).state == "review_pending"
-    flow_steps.finish(scope, step["step_id"], outcome={"done": True}, set_aside=outcome["set_aside"])
+    flow_steps.finish(scope, step["step_id"], checkpoint=checkpoint, set_aside=outcome["set_aside"])
     assert _step_row(step).state == "completed" and len(facts()) == 1
     finalize_output_projection(_bundle(flow, item, monkeypatch), _plan("tsv", [("record", "object.pending_ref_id")]))
 
@@ -235,6 +241,29 @@ async def test_the_set_aside_fact_is_written_with_the_step_and_pins_the_state_it
     with pytest.raises(store.SelectionNotReady):
         finalize_output_projection(_bundle(flow, item, monkeypatch),
                                    _plan("tsv", [("record", "object.pending_ref_id")]))
+
+
+@pytest.mark.asyncio
+async def test_finish_does_not_save_a_stale_count_after_the_review_becomes_ready(planned, monkeypatch):
+    from dataclasses import replace
+    from src.lib.validation_review import decisions
+
+    flow, step, _ = await _finished(planned, monkeypatch, "defer")
+    pending = await flow.review_result(flow.record)
+    checkpoint = flow.checkpoint(flow.record)
+    artifact = SimpleNamespace(aid=flow.reference(flow.record)["artifact_id"])
+    decisions.record_decisions(flow.context(flow.record), checkpoint_request=checkpoint,
+                               operation_id="accept-all", entries=entries_for(artifact, "accept"))
+
+    def finish(request):
+        return flow_steps.finish(planned.scope, step["step_id"], checkpoint=request, set_aside=pending["set_aside"])
+
+    finished = finish(checkpoint)
+    assert finished["state"] == "completed"
+    assert finished["outcome"]["set_aside_record_target_ids"] == []
+    assert finish(checkpoint) == finished
+    with pytest.raises(store.HistoryConflict, match="different result"):
+        finish(replace(checkpoint, expected_revision=checkpoint.expected_revision + 1))
 
 
 @pytest.mark.asyncio
@@ -336,6 +365,37 @@ async def test_a_stopped_review_is_not_exported_even_with_review_status(planned,
     bundle = _bundle(flow, item, monkeypatch)
     with pytest.raises(store.SelectionNotReady):
         finalize_output_projection(bundle, _plan("tsv", [("record", "object.pending_ref_id"), ("status", STATUS)]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("contribute_records", "expected"), [(False, 1), (True, 2)])
+async def test_run_file_and_viewer_count_the_same_set_aside_records(planned, monkeypatch, contribute_records, expected):
+    from src.lib.flows.executor import _build_set_aside_summary
+    from src.lib.flows.output_projection import finalize_output_projection
+    from src.lib.flows.set_aside_records import list_set_aside_records
+    from src.lib.openai_agents.tools.output_formatter_tools import _set_aside_summary
+    from src.schemas.domain_pack_metadata import DomainPackObjectDefinition
+
+    planned.pack.metadata.object_definitions.append(DomainPackObjectDefinition.model_validate({
+        "object_type": "SupportingTerm", "display_name": "Supporting term",
+        "metadata": {"object_role": "validated_reference"},
+        "fields": [{"field_path": "primary_external_id", "field_type": "string"}],
+    }))
+    flow, step, _ = await _finished(planned, monkeypatch, "reject", accepted_first=True,
+                                    contribute_records=contribute_records)
+    await flow.finish_review()
+    file = finalize_output_projection(_bundle(flow, planned, monkeypatch),
+                                      _plan("tsv", [("record", "object.pending_ref_id")]))
+    receipt = _set_aside_summary([file])
+    viewer = list_set_aside_records(user_id=planned.scope.owner_id, flow_run_id=flow.flow_run_id,
+                                    document_id=planned.scope.document_id)
+    completed = _step_row(step).outcome
+    assert completed["set_aside_record_target_ids"] == flow.set_aside_record_target_ids
+    summary = _build_set_aside_summary([{"node_id": "extract", "extraction_result_id": completed["extraction_result_id"],
+                                         "validation_review": completed}],
+                                       [{"type": "FILE_READY", "details": {"set_aside": receipt}}])
+    assert viewer.set_aside_count == len(viewer.results[0].records) == receipt["left_out"] == expected
+    assert summary["count"] == expected
 
 
 @pytest.mark.asyncio
