@@ -197,7 +197,7 @@ async def test_a_check_that_could_not_run_still_stops_the_paper(planned, monkeyp
     # Without a recorded set-aside fact the step fence refuses as before.
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
         flow_steps.finish(store.HistoryScope(item.scope.owner_id, item.scope.document_id, item.scope.session_id),
-                          step["step_id"], outcome={})
+                          step["step_id"], checkpoint=flow.checkpoint(flow.record))
 
 
 @pytest.mark.asyncio
@@ -220,10 +220,11 @@ async def test_the_set_aside_fact_is_written_with_the_step_and_pins_the_state_it
 
     # A flag read from another state stops the step and writes no fact.
     stale = {**outcome["set_aside"], "manifest_sha256": "0" * 64}
+    checkpoint = flow.checkpoint(flow.record)
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
-        flow_steps.finish(scope, step["step_id"], outcome={"done": True}, set_aside=stale)
+        flow_steps.finish(scope, step["step_id"], checkpoint=checkpoint, set_aside=stale)
     assert facts() == [] and _step_row(step).state == "review_pending"
-    flow_steps.finish(scope, step["step_id"], outcome={"done": True}, set_aside=outcome["set_aside"])
+    flow_steps.finish(scope, step["step_id"], checkpoint=checkpoint, set_aside=outcome["set_aside"])
     assert _step_row(step).state == "completed" and len(facts()) == 1
     finalize_output_projection(_bundle(flow, item, monkeypatch), _plan("tsv", [("record", "object.pending_ref_id")]))
 
@@ -244,18 +245,25 @@ async def test_the_set_aside_fact_is_written_with_the_step_and_pins_the_state_it
 
 @pytest.mark.asyncio
 async def test_finish_does_not_save_a_stale_count_after_the_review_becomes_ready(planned, monkeypatch):
+    from dataclasses import replace
     from src.lib.validation_review import decisions
 
     flow, step, _ = await _finished(planned, monkeypatch, "defer")
     pending = await flow.review_result(flow.record)
+    checkpoint = flow.checkpoint(flow.record)
     artifact = SimpleNamespace(aid=flow.reference(flow.record)["artifact_id"])
-    decisions.record_decisions(flow.context(flow.record), checkpoint_request=flow.checkpoint(flow.record),
+    decisions.record_decisions(flow.context(flow.record), checkpoint_request=checkpoint,
                                operation_id="accept-all", entries=entries_for(artifact, "accept"))
-    finished = flow_steps.finish(planned.scope, step["step_id"],
-                                 outcome={"set_aside_record_target_ids": pending["set_aside"]["record_target_ids"]},
-                                 set_aside=pending["set_aside"])
+
+    def finish(request):
+        return flow_steps.finish(planned.scope, step["step_id"], checkpoint=request, set_aside=pending["set_aside"])
+
+    finished = finish(checkpoint)
     assert finished["state"] == "completed"
     assert finished["outcome"]["set_aside_record_target_ids"] == []
+    assert finish(checkpoint) == finished
+    with pytest.raises(store.HistoryConflict, match="different result"):
+        finish(replace(checkpoint, expected_revision=checkpoint.expected_revision + 1))
 
 
 @pytest.mark.asyncio

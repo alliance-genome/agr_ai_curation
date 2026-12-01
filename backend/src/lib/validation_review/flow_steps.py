@@ -6,7 +6,7 @@ create another identity to bypass the fence. Saved review remains inspectable.
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from src.lib.validation_history import store, selections
+from src.lib.validation_history import projection, selections, store
 from src.models.sql.validation_review import FlowReviewStep
 from . import admission
 
@@ -80,7 +80,7 @@ def _bound_episode(db, scope, step_id):
     return bound_scope, ep
 
 
-def finish(scope, step_id, *, outcome, set_aside=None):
+def finish(scope, step_id, *, checkpoint, set_aside=None):
     """No downstream completion on model prose: require current recorded readiness.
 
     ``set_aside`` is the review outcome's structural flag
@@ -93,8 +93,13 @@ def finish(scope, step_id, *, outcome, set_aside=None):
     with store.SessionLocal.begin() as db:
         bound_scope, ep = _bound_episode(db, scope, step_id)
         row = _owned(db, scope, step_id)
+        if checkpoint.source_extraction_result_id is None:
+            raise ValueError("Flow completion requires a checkpoint with an extraction result")
+        completion = {"extraction_result_id": str(checkpoint.source_extraction_result_id), "episode_id": ep.id,
+                      "checkpoint_revision": checkpoint.expected_revision}
         if row.state == "completed":
-            if row.outcome != outcome:
+            # Replay the saved projection for the same extraction checkpoint.
+            if any(row.outcome[key] != value for key, value in completion.items()):
                 raise store.HistoryConflict("Flow step already has a different result")
             return snapshot(row)
         if row.state != "review_pending":
@@ -102,9 +107,13 @@ def finish(scope, step_id, *, outcome, set_aside=None):
         if set_aside is not None:
             selections._lock_artifact(db, bound_scope, ep.artifact_id, write=True)
         manifest = selections.manifest_in_transaction(db, bound_scope, ep.artifact_id, episode_id=ep.id)
+        set_aside_ids = []
         if not manifest["ready"]:
             if set_aside is None or manifest["sha256"] != set_aside["manifest_sha256"]:
                 raise admission.ReviewStopped("flow_review_pending", resource=step_id)
+            _, _, targets = projection.projected_review_records_in_transaction(
+                db, checkpoint.envelope, manifest, set_aside, reasons=False)
+            set_aside_ids = sorted(targets)
             from .audit import append_fact
             append_fact(db, ep.artifact_id,
                 operation_id=f"review-set-aside:{step_id}:{manifest['sha256']}",
@@ -118,9 +127,7 @@ def finish(scope, step_id, *, outcome, set_aside=None):
                       "unit_versions": {
                           blocker["target_id"]: store._current(db, ep.artifact_id, blocker["target_id"])["version"]
                           for blocker in manifest["blockers"]}})
-        elif set_aside is not None:
-            # The last pending records were resolved before the step acquired its lock.
-            outcome = {**outcome, "set_aside_record_target_ids": []}
+        outcome = {**completion, "set_aside_record_target_ids": set_aside_ids}
         row.state, row.outcome = "completed", store.canonical(outcome)[1]
         return snapshot(row)
 
