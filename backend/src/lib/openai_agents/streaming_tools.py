@@ -25,6 +25,7 @@ import re
 import time
 import uuid
 from collections import deque
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -4696,6 +4697,8 @@ async def run_specialist_with_events(
         Callable[[SupervisorExtractionHandoff], None]
     ] = None,
     validated_result_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    *,
+    isolate_run_config: bool = False,
 ) -> str:
     """
     Run a specialist agent and collect its internal tool call events.
@@ -4708,6 +4711,7 @@ async def run_specialist_with_events(
         input_text: The input/query for the specialist
         specialist_name: Human-readable name for logging
         run_config: Optional run configuration
+        isolate_run_config: Give the run its own provider even for an eager tool surface.
         max_turns: Maximum turns for the specialist
         tool_name: The tool name (e.g., "ask_gene_validation_specialist") for batching nudge tracking
         inline_chat_persistence: When True (chat supervisor path), validated builder
@@ -4727,6 +4731,36 @@ async def run_specialist_with_events(
     Returns:
         The specialist's final output as a string
     """
+    async with AsyncExitStack() as resources:
+        return await _stream_specialist(
+            agent=agent,
+            input_text=input_text,
+            specialist_name=specialist_name,
+            run_config=run_config,
+            max_turns=max_turns,
+            tool_name=tool_name,
+            inline_chat_persistence=inline_chat_persistence,
+            validated_handoff_callback=validated_handoff_callback,
+            validated_result_callback=validated_result_callback,
+            isolate_run_config=isolate_run_config,
+            resources=resources,
+        )
+
+
+async def _stream_specialist(
+    *,
+    agent: Agent,
+    input_text: str,
+    specialist_name: str,
+    run_config: Optional[RunConfig],
+    max_turns: Optional[int],
+    tool_name: Optional[str],
+    inline_chat_persistence: bool,
+    validated_handoff_callback: Optional[Callable[[SupervisorExtractionHandoff], None]],
+    validated_result_callback: Optional[Callable[[Dict[str, Any]], None]],
+    isolate_run_config: bool,
+    resources: AsyncExitStack,
+) -> str:
     _set_last_supervisor_extraction_handoff(None)
     start_time = datetime.now(timezone.utc)
     wall_started_at = time.monotonic()
@@ -4911,8 +4945,6 @@ async def run_specialist_with_events(
     # tool surface has added its runtime layer (see below).
     prompt_agent = runtime_agent
 
-    effective_config = _run_config_with_full_trace_payloads(run_config)
-
     # Bind the run-scoped extraction context (evidence records, builder workspace)
     # BEFORE starting the streamed run. Runner.run_streamed() snapshots
     # the current context for the SDK's background execution task, so any contextvar bound
@@ -5025,6 +5057,20 @@ async def run_specialist_with_events(
             ),
         )
         record_tool_surface_prompt(prompt_agent, tool_surface, target_agent=runtime_agent)
+        if isolate_run_config or tool_surface.mode == MODE_DEFERRED:
+            from .runner import build_isolated_openai_run_config, close_owned_openai_resources
+
+            # ALL-1602: Since 20 Nov 2026 OpenAI has refused grouped tools on reused
+            # WebSockets (dev: 27/48 refused on reuse, 0/78 on fresh connections).
+            # The extra connections are deliberate. On a shared provider a sibling
+            # can use the fresh connection before the refused request is resent.
+            effective_config, owned = build_isolated_openai_run_config(run_config)
+            resources.push_async_callback(
+                close_owned_openai_resources, owned,
+                trace_id=get_current_trace_id(), user_id=get_current_user_id(),
+            )
+        else:
+            effective_config = _run_config_with_full_trace_payloads(run_config)
         # The specialist run gets tool-not-found recovery for its deferred
         # tools; the tool-less structured-output retry keeps effective_config.
         specialist_run_config = run_config_for_tool_surface(effective_config, tool_surface)
