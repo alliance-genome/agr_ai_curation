@@ -170,6 +170,10 @@ Document-source operational limits are env-configurable in `.env.example`:
 - ABC Literature live-smoke timeout/evidence knobs
 - READY upload and identifier-import smoke timeout/evidence knobs
 
+In an identifier batch, background processing starts papers with ready main
+Markdown ahead of papers that need conversion polling or PDFX. The import
+response lists papers in the curator's input order.
+
 **`DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT` (default 400) is our own polling cap,
 not a protection for ABC.** It bounds the listing reads one wait makes (plus the
 main wait's two conversion requests); start-up refuses wait settings over it.

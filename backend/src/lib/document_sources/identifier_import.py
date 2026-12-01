@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
-from src.lib.observability.sentry import hash_sentry_identifier
+from src.lib.observability.sentry import exception_chain_already_captured, hash_sentry_identifier
 import logging
 import re
 import shutil
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 from fastapi import BackgroundTasks
+from starlette.background import BackgroundTask
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from src.config import get_pdf_storage_path
@@ -805,7 +806,39 @@ class _PreparedImport:
     download: _DownloadedPDF | IdentifierImportItemResult
 
 
-async def _run_import_jobs(jobs: BackgroundTasks, concurrency: int) -> None:
+async def _cancel_preparations(
+    tasks: Sequence[asyncio.Task[_PreparedImport | IdentifierImportItemResult]],
+    primary: BaseException,
+) -> None:
+    """Drain peers and report server errors that the request handler will never see."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+    seen = {id(primary)}
+    for exc in outcomes:
+        if not isinstance(exc, Exception) or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, (IdentifierImportValidationError, SupplementSelectionError)):
+            continue
+        if exception_chain_already_captured(exc):
+            continue
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Concurrent identifier import preparation failed"),
+                component="identifier_import",
+                operation="source_import_peer_preparation_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Could not report concurrent import preparation failure", extra={"sentry_skip_event": True},
+            )
+
+
+async def _run_import_jobs(jobs: Sequence[BackgroundTask], concurrency: int) -> None:
     """Drain every observed job, including peers of a job that raises."""
     slots = asyncio.Semaphore(concurrency)
 
@@ -813,7 +846,7 @@ async def _run_import_jobs(jobs: BackgroundTasks, concurrency: int) -> None:
         async with slots:
             await job()
 
-    outcomes = await asyncio.gather(*(run(job) for job in jobs.tasks), return_exceptions=True)
+    outcomes = await asyncio.gather(*(run(job) for job in jobs), return_exceptions=True)
     for outcome in outcomes:
         if isinstance(outcome, BaseException):
             raise outcome
@@ -916,7 +949,11 @@ class IdentifierImportService:
                 error_count=len(raw_identifiers),
             )
         slots = asyncio.Semaphore(concurrency)
-        jobs = BackgroundTasks()
+        # Each dispatch registers with the same request heartbeat. Collect its
+        # observed tasks by route so ready Markdown gets the first execution slots.
+        dispatch_tasks = BackgroundTasks()
+        ready_jobs: list[BackgroundTask] = []
+        waiting_jobs: list[BackgroundTask] = []
 
         duplicate_lock = asyncio.Lock()
         results: list[IdentifierImportItemResult] = []
@@ -960,26 +997,31 @@ class IdentifierImportService:
                     if isinstance(item, _PreparedImport):
                         async with slots, duplicate_lock:
                             result = await self._finish_import(
-                                item, background_tasks=jobs, user=user, db_user=db_user,
+                                item, background_tasks=dispatch_tasks, user=user, db_user=db_user,
                                 curator_token=curator_token, bearer_kind=document_source_context.bearer_kind,
                                 login_expires_at=login_expires_at, recheck_duplicate=bool(imported),
                             )
+                        selected = item.decision.selected
+                        markdown_ready = selected is not None and selected.converted_artifact is not None
+                        route_jobs = ready_jobs if markdown_ready else waiting_jobs
+                        route_jobs.extend(dispatch_tasks.tasks)
+                        dispatch_tasks.tasks.clear()
                     else:
                         result = item
                     results.append(result)
                     if result.status == "imported":
                         imported += 1
+            except BaseException as primary:
+                await drain_shielded(_cancel_preparations(tasks, primary))
+                raise
             finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
                 await _close_provider(
                     normalization_provider,
                     operation="source_import_normalization_provider_close_failed",
                 )
 
-        if jobs.tasks:
+        jobs = ready_jobs + waiting_jobs
+        if jobs:
             background_tasks.add_task(_run_import_jobs, jobs, concurrency)
 
         return IdentifierImportBatchResult(

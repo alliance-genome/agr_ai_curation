@@ -3346,6 +3346,8 @@ async def test_mixed_batch_limits_downloads_and_jobs_and_drains_peers_after_fail
     job_peak = 0
     finished = []
     release_pdfx = asyncio.Event()
+    release_conversion = asyncio.Event()
+    conversion_failed = asyncio.Event()
     heartbeat_seen = asyncio.Event()
     touched = []
     loop = asyncio.get_running_loop()
@@ -3368,13 +3370,16 @@ async def test_mixed_batch_limits_downloads_and_jobs_and_drains_peers_after_fail
         active_jobs.add(request.job_id)
         job_peak = max(job_peak, len(active_jobs))
         try:
-            if isinstance(request, UploadExecutionRequest):
-                await release_pdfx.wait()
-            if isinstance(request, ProviderConversionExecutionRequest):
-                await asyncio.wait_for(heartbeat_seen.wait(), timeout=3)
+            if isinstance(request, ProviderMarkdownExecutionRequest):
+                await heartbeat_seen.wait()
+                if request.converted_artifact_id == "md-5":
+                    last_ready.set()
+            elif isinstance(request, ProviderConversionExecutionRequest):
+                await release_conversion.wait()
+                conversion_failed.set()
                 raise RuntimeError("conversion worker failed")
-            if isinstance(request, ProviderMarkdownExecutionRequest) and request.converted_artifact_id == "md-5":
-                last_ready.set()
+            else:
+                await release_pdfx.wait()
             finished.append(request.job_id)
         finally:
             active_jobs.remove(request.job_id)
@@ -3421,14 +3426,17 @@ async def test_mixed_batch_limits_downloads_and_jobs_and_drains_peers_after_fail
     try:
         await asyncio.wait_for(last_ready.wait(), timeout=3)
         assert finished == ["3", "4"]
+        release_conversion.set()
+        await asyncio.wait_for(conversion_failed.wait(), timeout=3)
         assert active_jobs == {"1"}
     finally:
+        release_conversion.set()
         release_pdfx.set()
         with pytest.raises(RuntimeError, match="conversion worker failed"):
             await asyncio.wait_for(running, timeout=3)
     assert finished == ["3", "4", "1"]
     assert job_peak == 2
-    assert touched[0] == ("3", "4")
+    assert touched[0] == ("1", "2")
 
 
 @pytest.mark.asyncio
@@ -3488,3 +3496,67 @@ async def test_overlapping_aliases_keep_first_document_and_job(tmp_path, monkeyp
     assert (result.imported_count, result.duplicate_count, result.error_count) == (1, 1, 0)
     assert len(created_jobs) == 1
     assert list((tmp_path / "curator").iterdir()) == [tmp_path / "curator" / first.document_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_broken", [False, True])
+async def test_concurrent_preparation_reports_only_discarded_server_errors(monkeypatch, caplog, reporter_broken):
+    import asyncio
+    from src.lib.document_sources import identifier_import as module
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_IMPORT_CONCURRENCY", "7")
+    all_started = asyncio.Event()
+    primary = OSError("private database parameters")
+    secondary = RuntimeError("private provider response")
+    previously_captured = RuntimeError("previously captured")
+    monkeypatch.setattr(previously_captured, "_ai_curation_sentry_captured", True, raising=False)
+    failures = {
+        "PMID:2": secondary,
+        "PMID:3": secondary,
+        "PMID:4": module.IdentifierImportValidationError("private invalid input"),
+        "PMID:5": previously_captured,
+        "PMID:6": ValueError("private selector failure"),
+    }
+
+    async def select_paper(*, identifier, **kwargs):
+        if identifier == "PMID:1":
+            await all_started.wait()
+            raise primary
+        if identifier == "PMID:7":
+            all_started.set()
+            await asyncio.Future()  # Cancelled when the first paper fails.
+        raise failures[identifier]
+
+    capture = Mock(side_effect=OSError("private reporter detail") if reporter_broken else None)
+    monkeypatch.setattr(module, "report_runtime_exception", capture)
+    service = IdentifierImportService(
+        upload_execution_service=AsyncMock(),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=Mock(side_effect=_FakeProvider),
+        reference_import_selector=select_paper,
+    )
+    with pytest.raises(OSError) as raised:
+        await asyncio.wait_for(service.import_identifiers(
+            background_tasks=BackgroundTasks(), identifiers="1,2,3,4,5,6,7",
+            user={"sub": "private curator"},
+            document_source_context=DocumentSourceRequestContext(
+                bearer_kind=ProviderBearerKind.CURATOR, curator_token="private token",
+                provider_groups=(), authorized_group_ids=(),
+            ),
+        ), timeout=3)
+
+    assert raised.value is primary
+    assert capture.call_count == 2
+    for call, exception_type in zip(capture.call_args_list, ("RuntimeError", "ValueError"), strict=True):
+        sanitized, = call.args
+        assert str(sanitized) == "Concurrent identifier import preparation failed"
+        assert sanitized.__traceback__ is not None
+        assert sanitized.__cause__ is sanitized.__context__ is None
+        assert call.kwargs == {
+            "component": "identifier_import",
+            "operation": "source_import_peer_preparation_failed",
+            "context": {"exception_type": exception_type},
+            "include_request": False,
+        }
+    assert "private" not in repr(capture.call_args_list)
+    assert "private" not in caplog.text

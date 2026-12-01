@@ -578,6 +578,12 @@ even if reporting fails. It reports once per outage, and a successful write
 enables a new report on the next failure. Companion warnings skip log promotion.
 Ordinary keeper cancellation is quiet.
 
+If concurrent identifier preparation fails for several papers, the request
+handler owns the error that reaches it. Each additional distinct server failure
+reports `source_import_peer_preparation_failed` under `identifier_import`,
+with a fixed, chain-free exception and only the exception class as context.
+Cancellation, request validation and previously captured failures stay quiet.
+
 Upload execution reports secondary reconciliation and provider cleanup failures
 under component `pdf_jobs`. Each failed operation emits a separate event.
 
