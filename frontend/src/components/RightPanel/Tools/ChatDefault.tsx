@@ -168,7 +168,7 @@ const ChatDefault: React.FC = () => {
     return (
       <Alert
         severity="error"
-        action={<Button color="inherit" onClick={() => void loadPreference()} sx={{ minHeight: 44 }}>Retry</Button>}
+        action={<Button color="inherit" onClick={() => void loadPreference()} sx={{ minHeight: 44 }}>Try again</Button>}
       >
         {loadError ?? 'Could not load your chat default.'}
       </Alert>
@@ -316,7 +316,7 @@ const ChatDefault: React.FC = () => {
         )}
 
         {pickerError && (
-          <Alert severity="error" action={<Button color="inherit" onClick={() => void loadTargets()} sx={{ minHeight: 44 }}>Retry</Button>}>
+          <Alert severity="error" action={<Button color="inherit" onClick={() => void loadTargets()} sx={{ minHeight: 44 }}>Try again</Button>}>
             {pickerError}
           </Alert>
         )}
@@ -326,7 +326,7 @@ const ChatDefault: React.FC = () => {
             role="alert"
             action={failedUpdate && (
               <Button color="inherit" onClick={() => void save(failedUpdate)} sx={{ minHeight: 44 }}>
-                Retry
+                Try again
               </Button>
             )}
           >

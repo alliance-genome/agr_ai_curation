@@ -376,7 +376,7 @@ export default function HistoryPage() {
         <Alert
           action={
             <Button color="inherit" onClick={() => void listQuery.refetch()} size="small">
-              Retry
+              Try again
             </Button>
           }
           severity="error"

@@ -542,7 +542,7 @@ function PromptWorkshop({
           )}
 
           {draft.outputLoading ? <Alert severity="info" role="status">Loading the saved executable revision and Output Structure…</Alert>
-          : draft.outputLoadError ? <Alert severity="error" action={<Button onClick={draft.retryOutputLoad}>Retry</Button>}>{draft.outputLoadError}</Alert>
+          : draft.outputLoadError ? <Alert severity="error" action={<Button onClick={draft.retryOutputLoad}>Try again</Button>}>{draft.outputLoadError}</Alert>
           : showStartScreen ? (
             <WorkshopStartScreen
               onChoose={(mode) => guard(() => handleChooseStart(mode))}

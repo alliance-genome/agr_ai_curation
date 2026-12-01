@@ -60,7 +60,7 @@ export default function SelectProfileDialog({ onSelect, onClose }: Props) {
     <DialogContent>
       <Stack spacing={2}>
         <Typography>Choose a saved revision to inspect. Using it replaces only the Output Structure in this draft, including any unsaved field edits. Nothing is saved yet.</Typography>
-        {error && <Alert severity="error" action={<Button onClick={() => setAttempt((value) => value + 1)}>Retry</Button>}>{error}</Alert>}
+        {error && <Alert severity="error" action={<Button onClick={() => setAttempt((value) => value + 1)}>Try again</Button>}>{error}</Alert>}
         {loading && <Typography role="status">Loading saved structures…</Typography>}
         {!loading && !error && profiles.length === 0 && <Typography>No saved structures are available. Cancel to keep creating your own.</Typography>}
         {profiles.map((profile) => <Button key={profile.id} variant={selection?.profile.id === profile.id ? 'contained' : 'outlined'}

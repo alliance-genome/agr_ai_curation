@@ -145,6 +145,7 @@ describe('admin cost presentation', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 403, json: async () => ({}) }));
     render(<CostApp />);
     expect(await screen.findByText('Your account does not have admin access.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
     expect(screen.queryByText('Recorded charges')).not.toBeInTheDocument();
   });
   it('offers existing login for an expired session', async () => {

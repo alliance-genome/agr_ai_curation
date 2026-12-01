@@ -201,7 +201,7 @@ describe('AgentDetailsPanel', () => {
     expect(screen.getAllByText('Not loaded')).toHaveLength(5)
     expect(screen.queryByText('No description yet')).not.toBeInTheDocument()
 
-    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Retry' }))
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Try again' }))
     await waitFor(() => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })

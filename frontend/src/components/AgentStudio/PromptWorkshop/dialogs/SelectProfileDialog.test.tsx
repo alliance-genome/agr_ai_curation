@@ -40,7 +40,7 @@ describe('existing Output Structure picker', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Load more structures' }))
     await screen.findByText('Temporarily unavailable')
     expect(screen.getByRole('button', { name: /Collected details/ })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await screen.findByRole('button', { name: /Second structure/ })
     expect(api.listGenericProfiles.mock.calls.map(([cursor]) => cursor)).toEqual([undefined, 'opaque-next', 'opaque-next'])
   })

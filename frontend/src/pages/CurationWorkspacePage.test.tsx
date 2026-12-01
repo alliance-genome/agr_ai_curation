@@ -1771,7 +1771,7 @@ describe('CurationWorkspacePage', () => {
       expect(screen.getByText('Network timeout')).toBeInTheDocument()
     })
 
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
   })
 
   it('preserves location state across route normalization', async () => {

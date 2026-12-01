@@ -350,6 +350,7 @@ describe('CurationFlows', () => {
     renderComponent([])
 
     expect(await screen.findByText(parseError.message)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
     expect(screen.queryByText('Failed to connect to server')).not.toBeInTheDocument()
   })
 

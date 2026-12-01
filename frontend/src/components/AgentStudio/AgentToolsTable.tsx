@@ -47,7 +47,7 @@ function InventoryErrorAlert({ message, onRetry }: { message: string; onRetry?: 
       sx={{ py: 0.25, '& .MuiAlert-message': { fontSize: 12.5 } }}
       action={onRetry ? (
         <Button color="inherit" size="small" onClick={onRetry} sx={{ textTransform: 'none' }}>
-          Retry
+          Try again
         </Button>
       ) : undefined}
     >

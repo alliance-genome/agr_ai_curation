@@ -457,7 +457,7 @@ describe('HistoryPage', () => {
     expect(screen.getByRole('checkbox', { name: 'Select all conversations' })).toBeDisabled()
   })
 
-  it('shows an inline load error with Retry', async () => {
+  it('shows an inline load error with a Try again button', async () => {
     const user = userEvent.setup()
     const refetch = vi.fn()
     listQueryOverride = {
@@ -473,7 +473,7 @@ describe('HistoryPage', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Could not load chat history: the server returned 502')
     expect(screen.queryByRole('list', { name: 'Conversations' })).not.toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
     expect(refetch).toHaveBeenCalledTimes(1)
   })
 

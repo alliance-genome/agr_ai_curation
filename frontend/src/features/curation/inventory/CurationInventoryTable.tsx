@@ -381,7 +381,7 @@ export default function CurationInventoryTable({
                         }}
                         size="small"
                       >
-                        Retry
+                        Try again
                       </Button>
                     }
                     severity="error"
