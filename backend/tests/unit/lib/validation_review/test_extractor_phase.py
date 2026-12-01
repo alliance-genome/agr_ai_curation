@@ -328,6 +328,24 @@ def test_resumed_extractor_reconstructs_original_context_and_reauthorizes(monkey
     assert len(calls) == 1
 
 
+def test_followup_offer_propagates_unexpected_catalog_failure(monkeypatch):
+    from unittest.mock import Mock
+    from src.lib.validation_review.decisions import ReviewContext
+    from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+
+    context = ReviewContext(HistoryScope("7", "00000000-0000-0000-0000-000000000001", "session"),
+                            "episode", "supervisor")
+    agent = Agent(name="Extractor", model="test", instructions="Extract.")
+    monkeypatch.setattr("src.lib.validation_history.store.read_baseline", lambda *args: {"provenance": {
+        "agent_key": "saved", "extractor_contract": extractor_phase.contract(agent, max_turns=2)}})
+    failure = ValueError("Unexpected catalog failure")
+    monkeypatch.setattr("src.lib.agent_studio.catalog_service.get_agent_by_id", Mock(side_effect=failure))
+    adapter = ExtractorAdapter(context, "artifact", authenticated_groups=(), checkpoint_provider=lambda: None)
+    with pytest.raises(ValueError) as raised:
+        adapter.check_followup()
+    assert raised.value is failure
+
+
 @pytest.mark.asyncio
 async def test_old_contract_stops_before_admission_and_provider(monkeypatch):
     from unittest.mock import Mock, AsyncMock

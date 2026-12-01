@@ -35,7 +35,7 @@ class ExtractorAdapter:
                         "contract": provenance.get("extractor_contract")}
 
     def resolve_agent(self, receipt):
-        from src.lib.agent_studio.catalog_service import get_agent_by_id
+        from src.lib.agent_studio.catalog_service import SavedToolUnavailable, get_agent_by_id
         if receipt != self.receipt or not receipt["agent_key"] or not receipt["contract"]:
             raise admission.ReviewStopped("saved_extractor_contract_unavailable")
         if self.source_agent is not None:
@@ -55,7 +55,10 @@ class ExtractorAdapter:
         pin = receipt["execution_receipt"]
         if pin is not None:
             kwargs.update(execution_revision_id=pin["agent_revision_id"], execution_receipt=pin)
-        agent = get_agent_by_id(receipt["agent_key"], **kwargs)
+        try:
+            agent = get_agent_by_id(receipt["agent_key"], **kwargs)
+        except SavedToolUnavailable as exc:
+            raise admission.ReviewStopped("configured_extractor_changed") from exc
         from src.lib.openai_agents.streaming_tools import _with_builder_finalization_guidance, is_builder_materializer_agent
         return _with_builder_finalization_guidance(agent) if is_builder_materializer_agent(agent) else agent
 

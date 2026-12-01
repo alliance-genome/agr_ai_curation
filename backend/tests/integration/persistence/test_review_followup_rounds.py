@@ -266,6 +266,59 @@ def test_packet_flag_reopens_in_a_curator_round_and_closes_after_its_recheck(sco
     assert packet_flag(extractor(scope, aid, ep)) is False
 
 
+@pytest.mark.asyncio
+async def test_curator_round_keeps_saved_evidence_after_tool_revocation(scope, monkeypatch):
+    from contextlib import nullcontext
+    from sqlalchemy import select
+    from src.lib.agent_studio import catalog_service, custom_agent_service
+    from src.lib.agent_studio.custom_profile_validators import runtime_validator_user_id
+    from src.lib.openai_agents import langfuse_client
+    from src.models.sql import database
+    from src.models.sql.tool_policy import ToolPolicy
+    from src.models.sql.validation_history import ValidationFact
+
+    owner = runtime_validator_user_id(scope.owner_id)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-not-a-credential")
+    monkeypatch.setattr(langfuse_client, "log_agent_config", lambda **kwargs: None)
+    # Keep the policy change local to the catalog transaction.
+    with store.SessionLocal() as db:
+        monkeypatch.setattr(database, "SessionLocal", lambda: nullcontext(db))
+        head = custom_agent_service.create_custom_agent(
+            db, owner, "Paper extractor", custom_prompt="Extract records.", model_id="gpt-6.1-sol",
+            include_group_rules=False, tool_ids=["read_chunk"],
+        )
+        agent = catalog_service.get_agent_by_id(
+            head.agent_key, db_user_id=owner, user_id=scope.owner_id, document_id=scope.document_id,
+            authenticated_groups=[], active_groups=[],
+        )
+        aid, ep, target, *_ = setup_record(scope, provenance={
+            "agent_key": head.agent_key, "execution_receipt": agent.execution_receipt,
+            "extractor_contract": contract(agent, max_turns=3),
+        })
+        episode = curator_round(scope, aid, ep, target)
+        adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), aid,
+                                   authenticated_groups=(), checkpoint_provider=lambda: None)
+        assert packet_flag(adapter) is True
+
+        db.get(ToolPolicy, "read_chunk").allow_execute = False
+        db.flush()
+        packet = reads.review_packet(scope, episode, check_followup=adapter.check_followup)
+        record, = packet["records"]
+        assert record["target_id"] == target
+        assert record["follow_up_available"] is False
+        citation, = record["evidence"]
+        assert packet["evidence"][citation]["quote"] == "β source"
+        selection, = review(scope, aid, episode, target, "baseline", action="defer")
+        decision = store.read_fact(scope, aid, selection)["parent_id"]
+        with pytest.raises(admission.ReviewStopped, match="configured_extractor_changed"):
+            await adapter.request(operation_id="recheck", parent_decision_id=decision,
+                                  entry_ids=[target], instructions="Check the paper again.")
+        assert db.scalar(select(ValidationFact.id).where(
+            ValidationFact.parent_id == episode, ValidationFact.kind == "extraction_followup_request")) is None
+        assert extraction_scheduling.attempt_counts(
+            db, db.get(ValidationReviewEpisode, episode), [target]) == {target: 1}
+
+
 def later_episode(item, *, predecessor, curator_round):
     with store.SessionLocal() as db:
         obligations = store._content(db, store._fact(db, item.aid, item.ep))["obligations"]
