@@ -4,7 +4,7 @@ from uuid import uuid4
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from src.lib.validation_history import store, runtime
 from src.lib.validation_review import admission, extraction_scheduling, work
@@ -172,6 +172,7 @@ async def test_executor_uses_shared_budget_without_reviewer_tool_charge_and_neve
 def review_batch(planned):
     from uuid import UUID
     from src.lib.batch.service import BatchService
+    from src.models.sql.batch import Batch
     from src.models.sql.curation_flow import CurationFlow
     from src.models.sql.pdf_document import PDFDocument
 
@@ -181,8 +182,12 @@ def review_batch(planned):
         flow = CurationFlow(user_id=user_id, name="Cancellation test", flow_definition={})
         db.add(flow)
         db.flush()
-        batch_id = BatchService(db).create_batch(user_id, flow.id, [paper_id], []).id
-    return batch_id, user_id
+        flow_id = flow.id
+        batch_id = BatchService(db).create_batch(user_id, flow_id, [paper_id], []).id
+    yield batch_id, user_id
+    with store.SessionLocal.begin() as db:
+        db.execute(delete(Batch).where(Batch.id == batch_id))
+        db.execute(delete(CurationFlow).where(CurationFlow.id == flow_id))
 
 
 def test_cancel_during_document_preparation_prevents_flow_start(review_batch, monkeypatch):
