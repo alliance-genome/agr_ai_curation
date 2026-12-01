@@ -341,9 +341,9 @@ def test_a_cell_override_cannot_rewrite_review_status(reviewed):
     assert apply_projection_plan(bundle, edited).rows[1] == {"statement": "edited", "status": "set aside"}
 
 
-def test_objects_a_set_aside_answer_contributed_are_set_aside_with_it():
+def test_objects_a_set_aside_answer_contributed_are_set_aside_with_it(monkeypatch):
     """R4: contributed objects hang under the envelope, not the blocked record; they follow their answer."""
-    from src.lib.validation_history.projection import contributed_records
+    from src.lib.validation_history.projection import projected_review_records_in_transaction
 
     def obj(key, completion=None):
         metadata = {"validation_history": {"target_id": f"target-{key}"}}
@@ -351,13 +351,21 @@ def test_objects_a_set_aside_answer_contributed_are_set_aside_with_it():
             metadata["selected_contribution"] = {"completion_id": completion, "selected_result_slots": []}
         return {"object_type": "GeneExpressionAnnotation", "pending_ref_id": key, "payload": {}, "metadata": metadata}
 
-    projection = DomainEnvelope.model_validate({"envelope_id": "e", "domain_pack_id": PACK, "extracted_objects": [
+    projection = DomainEnvelope.model_validate({"envelope_id": "e", "domain_pack_id": PACK,
+        "metadata": {"validation_history": {"artifact_id": "artifact"}}, "extracted_objects": [
         obj("record"), obj("from-blocked", "answer-a"), obj("from-accepted", "answer-b")]})
     manifest = {"units": [{"target_id": "unit-a", "selected": "answer-a"},
                           {"target_id": "unit-b", "selected": "answer-b"},
-                          {"target_id": "unit-c", "selected": None}]}
-    assert contributed_records(projection, manifest, {"unit-a", "unit-c"}) == {"target-from-blocked"}
-    assert contributed_records(projection, manifest, set()) == set()
+                          {"target_id": "unit-c", "selected": None}],
+                "blockers": [{"target_id": "unit-a"}, {"target_id": "unit-c"}]}
+    monkeypatch.setattr("src.lib.validation_history.store._target_lineage",
+                        lambda db, artifact_id, unit: {unit: 1, "target-record": 1})
+    covered = {"record_target_ids": ["target-record"]}
+    _, pending, set_aside = projected_review_records_in_transaction(None, projection, manifest, covered, reasons=False)
+    assert set_aside == pending == {"target-record", "target-from-blocked"}
+    _, pending, set_aside = projected_review_records_in_transaction(None, projection, manifest, None, reasons=False)
+    assert pending == {"target-record", "target-from-blocked"}
+    assert set_aside == set()
 
 
 def test_viewer_fields_of_a_custom_profile_use_its_declared_labels_without_bookkeeping():

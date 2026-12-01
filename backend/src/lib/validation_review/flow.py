@@ -158,11 +158,8 @@ class FlowReview(ChatReview):
                 db.flush()
                 return _record_to_schema(row)
         self.record = await asyncio.to_thread(retain_checkpoint)
-        result = {"extraction_result_id": str(self.record.extraction_result_id),
-                  "episode_id": ref["episode_id"], "checkpoint_revision": checkpoint.expected_revision,
-                  "set_aside_record_target_ids": set_aside["record_target_ids"] if set_aside else []}
-        await asyncio.to_thread(flow_steps.finish,
+        finished = await asyncio.to_thread(flow_steps.finish,
             store.HistoryScope(self.owner_id, self.document_id, self.session_id), self.step_id,
-            outcome=result, set_aside=set_aside)
-        self.set_aside_record_target_ids = result["set_aside_record_target_ids"]
+            checkpoint=checkpoint, set_aside=set_aside)
+        self.set_aside_record_target_ids = finished["outcome"]["set_aside_record_target_ids"]
         return checkpoint.envelope
