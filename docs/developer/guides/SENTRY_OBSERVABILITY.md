@@ -319,6 +319,13 @@ so logging integration keeps breadcrumbs without promoting a second event.
 Unrelated errors without an explicit capture owner remain eligible for logging
 capture; there is no global trace/message deduplication cache.
 
+During figure-locator classification in the PDF pipeline, the orchestrator owns
+the terminal failure. SDK error logs still reach local handlers, and the OpenAI
+Agents integration leaves exception reporting to `process_pdf_document_failed`.
+That event carries the request trace, hashed document ID and exception details.
+If explicit capture fails, the tracker error log remains eligible for promotion.
+Standalone classifier runs retain their SDK reporting.
+
 Provider conversion starts Markdown ingestion only after the selected artifact
 is committed. A selection transaction failure goes through the existing
 `provider_conversion` failure stage with a fixed, chain-free exception. The
