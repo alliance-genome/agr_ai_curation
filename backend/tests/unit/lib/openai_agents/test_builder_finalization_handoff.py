@@ -1125,9 +1125,14 @@ async def test_specialist_validation_consumes_builder_finalized_payload(monkeypa
     _disable_package_tool_rebinding(monkeypatch)
     run_result = _BuilderFinalizingPayloadRunResult(payload)
 
-    async def _capture_validator_input(final_output, **_kwargs):
+    async def _capture_validator_input(final_output, *, source_agent, **_kwargs):
+        assert not hasattr(source_agent, "tool_surface")
         captured["validator_payload"] = json.loads(final_output)
         return final_output
+
+    def run_streamed(runtime_agent, **kwargs):
+        assert runtime_agent.tool_surface is not None
+        return run_result
 
     monkeypatch.setattr(streaming_tools, "add_specialist_event", captured_events.append)
     monkeypatch.setattr(streaming_tools, "commit_pending_prompts", lambda _agent_name: None)
@@ -1141,11 +1146,7 @@ async def test_specialist_validation_consumes_builder_finalized_payload(monkeypa
         "_dispatch_domain_envelope_validators_for_chat",
         _capture_validator_input,
     )
-    monkeypatch.setattr(
-        streaming_tools.Runner,
-        "run_streamed",
-        lambda *args, **kwargs: run_result,
-    )
+    monkeypatch.setattr(streaming_tools.Runner, "run_streamed", run_streamed)
 
     agent = SimpleNamespace(
         name="Gene Expression Extractor",

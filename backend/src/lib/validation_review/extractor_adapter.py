@@ -46,6 +46,7 @@ class ExtractorAdapter:
         kwargs = {**saved_context, "db_user_id": runtime_validator_user_id(self.context.history_scope.owner_id),
                   "user_id": self.context.history_scope.owner_id,
                   "document_id": self.context.history_scope.document_id,
+                  "active_groups": list(self.authenticated_groups),
                   "authenticated_groups": list(self.authenticated_groups)}
         pin = receipt["execution_receipt"]
         if pin is not None:

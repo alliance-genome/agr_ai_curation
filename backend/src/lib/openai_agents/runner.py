@@ -1678,25 +1678,26 @@ async def _run_agent_with_owned_resources(
     try:
         from src.lib.agent_studio.profile_tools import assert_profile_tool_contract
 
-        # Bind a caller-owned copy before compiling the final provider tool surface.
-        agent = _bind_run_state_into_tools(
+        # Keep the configured extractor for the saved follow-up contract. Run-state
+        # bindings and the provider's tool-loading prompt belong to this run only.
+        runtime_agent = _bind_run_state_into_tools(
             fork_prompt_run(agent, copy(agent)),
             evidence_records=evidence_records,
             builder_workspace=builder_workspace,
         )
-        for tool in agent.tools:
+        for tool in runtime_agent.tools:
             if hasattr(tool, "profile_bound_schema"):
                 assert_profile_tool_contract(tool)
         # ALL-1280: compile the provider-facing tool surface LAST, after
         # run-state rebinding, then commit the prompts the model receives.
-        tool_surface = apply_tool_surface(agent)
-        record_tool_surface_prompt(agent, tool_surface, target_agent=agent)
-        commit_pending_prompts(agent)
+        tool_surface = apply_tool_surface(runtime_agent)
+        record_tool_surface_prompt(runtime_agent, tool_surface, target_agent=runtime_agent)
+        commit_pending_prompts(runtime_agent)
         if sdk_session is not None:
             await sdk_session.acquire_run()
         with tool_surface_trace_attributes(tool_surface):
             result = Runner.run_streamed(
-                agent,
+                runtime_agent,
                 input=input_items,
                 max_turns=max_turns,
                 run_config=run_config_for_tool_surface(run_config, tool_surface),
@@ -1729,7 +1730,7 @@ async def _run_agent_with_owned_resources(
     write_extraction_trace_event(
         event_type="model.reasoning_summary.request",
         trace_id=trace_id,
-        input_summary=_reasoning_request_metadata(agent),
+        input_summary=_reasoning_request_metadata(runtime_agent),
         metadata={"agent": current_agent},
     )
 

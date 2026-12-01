@@ -301,6 +301,7 @@ def test_resumed_extractor_reconstructs_original_context_and_reauthorizes(monkey
         'document_name': 'paper.pdf', 'sections': [{'title': 'Methods'}],
         'additional_runtime_context': ['Configured extraction instructions'],
         'model_reasoning_override': 'high', 'user_id': 'must-not-restore', 'api_key': 'must-not-save',
+        'active_groups': ['OLD_GROUP'], 'authenticated_groups': ['OLD_GROUP'],
     })
     pinned = extractor_phase.contract(original, max_turns=17)
     receipt = {'agent_key': 'saved', 'execution_receipt': None, 'contract': pinned}
@@ -311,6 +312,7 @@ def test_resumed_extractor_reconstructs_original_context_and_reauthorizes(monkey
     def build(key, **kwargs):
         calls.append((key, kwargs))
         assert kwargs['user_id'] == 'owner' and kwargs['db_user_id'] == 7
+        assert kwargs['active_groups'] == ['TEAM_A']
         assert kwargs['authenticated_groups'] == ['TEAM_A']
         assert kwargs['document_name'] == 'paper.pdf'
         assert kwargs['sections'] == [{'title': 'Methods'}]
