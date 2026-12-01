@@ -77,10 +77,13 @@ def test_terminal_flow_call_keeps_its_result_without_another_generation(monkeypa
     analyzer = importlib.import_module("trace_review.backend.src.analyzers.tool_calls").ToolCallAnalyzer
     call = {"type": "function_call", "name": "ask_export", "arguments": '{"query":"export"}',
             "call_id": "last-step"}
-    receipt = {"status": "ok", "saved_file": True}
+    receipt = {"status": "ok", "status_code": 201, "saved_file": True}
     observations = [
-        {"id": "gen", "type": "GENERATION", "output": {"object": "response", "output": [call]}},
+        {"id": "gen", "type": "GENERATION", "model": "supervisor-model",
+         "startTime": "2026-01-01T00:00:00Z", "endTime": "2026-01-01T00:00:01Z",
+         "output": {"object": "response", "output": [call]}},
         {"id": "step", "type": "TOOL", "name": call["name"],
+         "startTime": "2026-01-01T00:00:01Z", "endTime": "2026-01-01T00:00:09Z",
          "metadata": {"tool_call_id": call["call_id"]}, "output": receipt},
     ]
     calls = analyzer.extract_tool_calls(observations)["tool_calls"]
@@ -88,4 +91,32 @@ def test_terminal_flow_call_keeps_its_result_without_another_generation(monkeypa
     assert terminal["call_id"] == "last-step"
     assert terminal["name"] == call["name"]
     assert terminal["input"] == {"query": "export"}
+    assert terminal["model"] == "supervisor-model"
+    assert terminal["id"] == "step"
+    assert terminal["time"] == "2026-01-01T00:00:01Z"
+    assert terminal["duration"] == "8.00s"
+    assert terminal["status"] == "ok"
+    assert terminal["status_code"] == 201
+    assert terminal["output"] == receipt
     assert terminal["tool_result"]["parsed"] == {"json_data": receipt}
+
+
+def test_nested_formatter_save_counted_once_without_span_call_id(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[5]))
+    analyzer = importlib.import_module("trace_review.backend.src.analyzers.tool_calls").ToolCallAnalyzer
+    save = {"type": "function_call", "name": "finalize_and_save", "arguments": "{}", "call_id": "save"}
+    step = {"type": "function_call", "name": "ask_export", "arguments": "{}", "call_id": "export"}
+    receipt = {"status": "ok", "saved_file": True}
+    observations = [
+        {"id": "supervisor", "type": "GENERATION", "output": {"object": "response", "output": [step]}},
+        {"id": "step-span", "type": "TOOL", "name": step["name"],
+         "metadata": {"tool_call_id": step["call_id"]}, "output": receipt},
+        {"id": "formatter", "type": "GENERATION", "parentObservationId": "step-span",
+         "output": {"object": "response", "output": [save]}},
+        {"id": "save-span", "type": "TOOL", "parentObservationId": "formatter",
+         "name": save["name"], "output": receipt},
+    ]
+    calls = analyzer.extract_tool_calls(observations)["tool_calls"]
+    assert sorted(call["id"] for call in calls) == ["save-span", "step-span"]
+    [execution] = [call for call in calls if call["name"] == save["name"]]
+    assert execution["output"] == receipt
