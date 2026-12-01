@@ -1,35 +1,31 @@
 # Auto-generated lockfile — DO NOT EDIT MANUALLY
 # Updated: 2026-12-01 from backend/requirements.txt in a clean python:3.11-slim container.
-# Existing dependency versions constrained; only upgrades pypdf from 6.14.2 to 6.21.4.
-# Previous refresh (2026-11-20): openai-agents 0.25.0 with openai 3.48.0
-# (HTTPX2 stack httpx2/httpcore2 2.14.0, jiter 0.17.0, truststore 0.10.4, mcp 1.30.0 as in
-# the SDK's own v0.25.0 uv.lock), agr-curation-api-client 0.16.0 (opensearch-py replaces
-# elasticsearch 7.13), and the floors those raise (urllib3 2.8.0, starlette 1.10.0, certifi).
+# Security and routine dependency refresh; unrelated pins constrained to their existing versions.
 # Clean install and pip check passed.
 # Upgrade-gated exact SDK pin openai-agents 0.25.0 / openai 3.48.0.
 # Future openai-agents bumps require dev_release_smoke.py PASS evidence.
 # To update: resolve requirements.txt in a clean environment and re-freeze.
 # To use: pip install -r requirements.lock.txt
 #
-agr-abc-document-parsers==1.5.1
+agr-abc-document-parsers==1.8.0
 agr-cognito-py==0.1.0
 agr-curation-api-client==0.16.0
 aiohappyeyeballs==2.6.2
-aiohttp==3.14.1
+aiohttp==3.14.5
 aiosignal==1.4.0
 alabaster==1.0.0
-alembic==1.18.4
+alembic==1.20.1
 annotated-doc==0.0.4
 annotated-types==0.7.0
 antlr4-python3-runtime==4.9.3
-anyio==4.13.0
+anyio==4.16.0
 arrow==1.4.0
 ast_serialize==0.5.0
 attrs==26.1.0
-Authlib==1.7.2
+Authlib==1.9.10
 babel==2.18.0
 backoff==2.2.1
-black==26.5.1
+black==26.10.1
 boto3==1.43.24
 botocore==1.43.24
 certifi==2026.10.23
@@ -39,7 +35,7 @@ chardet==5.2.0
 charset-normalizer==3.4.7
 click==8.4.1
 coverage==7.14.1
-cryptography==48.0.0
+cryptography==48.0.1
 curies==0.13.11
 Deprecated==1.3.1
 docutils==0.22.4
@@ -73,7 +69,7 @@ isoduration==20.11.0
 Jinja2==3.1.6
 jiter==0.17.0
 jmespath==1.1.0
-joserfc==1.7.1
+joserfc==1.8.0
 json-flattener==0.1.9
 jsonasobj==1.3.1
 jsonasobj2==1.0.4
@@ -91,7 +87,7 @@ MarkupSafe==3.0.3
 mccabe==0.7.0
 mcp==1.30.0
 mdurl==0.1.2
-multidict==6.7.1
+multidict==6.9.1
 mypy==2.1.0
 mypy_extensions==1.1.0
 networkx==3.6.1
@@ -121,13 +117,13 @@ prefixmaps==0.2.6
 pronto==2.7.3
 propcache==0.5.2
 protobuf==6.33.6
-psycopg2-binary==2.9.12
-pyasn1==0.6.3
+psycopg2-binary==2.9.13
+pyasn1==0.6.5
 pycodestyle==2.14.0
 pycparser==3.0
-pydantic==2.13.4
-pydantic-settings==2.14.1
-pydantic_core==2.46.4
+pydantic==2.14.3
+pydantic-settings==2.16.3
+pydantic_core==2.50.4
 pyflakes==3.4.0
 Pygments==2.20.0
 PyJSG==0.12.4
@@ -153,7 +149,7 @@ RapidFuzz==3.14.5
 rdflib==7.6.0
 rdflib-jsonld==0.6.1
 rdflib-shim==1.0.3
-redis==8.0.0
+redis==8.1.0
 referencing==0.37.0
 regex==2026.5.9
 requests==2.34.2
@@ -163,7 +159,7 @@ roman-numerals==4.1.0
 rpds-py==2026.5.1
 rsa==4.9.1
 s3transfer==0.18.0
-sentry-sdk==2.63.0
+sentry-sdk==2.75.0
 ShExJSG==0.9.0
 six==1.17.0
 sniffio==1.3.1
@@ -178,15 +174,15 @@ sphinxcontrib-htmlhelp==2.1.0
 sphinxcontrib-jsmath==1.0.1
 sphinxcontrib-qthelp==2.0.0
 sphinxcontrib-serializinghtml==2.0.0
-SQLAlchemy==2.0.50
+SQLAlchemy==2.0.58
 sse-starlette==3.4.4
 starlette==1.10.0
 tenacity==9.1.4
-tiktoken==0.13.0
+tiktoken==0.14.0
 tqdm==4.68.1
 truststore==0.10.4
-typing-inspection==0.4.2
-typing_extensions==4.15.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
 tzdata==2026.2
 uri-template==1.3.0
 urllib3==2.8.0
@@ -199,4 +195,4 @@ weaviate-client==4.21.3
 webcolors==25.10.0
 websockets==16.0
 wrapt==1.17.3
-yarl==1.24.2
+yarl==1.25.1
