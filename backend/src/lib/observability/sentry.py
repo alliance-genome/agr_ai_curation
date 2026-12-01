@@ -74,9 +74,17 @@ _SPAN_NUMERIC_KEYS = {"client_sample_rate", "exclusive_time"}
 _SPAN_TIMESTAMP_KEYS = {"start_timestamp", "timestamp"}
 _SENTRY_TIMESTAMP_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?$")
 _SENTRY_SKIP_LOG_EVENT_ATTRIBUTE = "sentry_skip_event"
-_TERMINAL_FAILURE_CAPTURE_OWNED: ContextVar[bool] = ContextVar(
+
+
+@dataclass
+class _TerminalFailureOwner:
+    sdk_exceptions: bool
+    active: bool = True
+
+
+_TERMINAL_FAILURE_CAPTURE_OWNED: ContextVar[_TerminalFailureOwner | None] = ContextVar(
     "terminal_failure_capture_owned",
-    default=False,
+    default=None,
 )
 _SENTRY_CORRELATION_TAG_KEYS = {
     "document_id": "ai_curation.document.id_hash",
@@ -149,30 +157,34 @@ class _OpenAIAgentsPropagationFilter(logging.Filter):
     """Mark SDK ERROR records when an application layer owns final capture."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if _TERMINAL_FAILURE_CAPTURE_OWNED.get() and record.levelno >= logging.ERROR:
+        if record.levelno >= logging.ERROR and terminal_failure_capture_owned():
             setattr(record, _SENTRY_SKIP_LOG_EVENT_ATTRIBUTE, True)
         return True
 
 
-_OPENAI_AGENTS_PROPAGATION_FILTER = _OpenAIAgentsPropagationFilter()
-logging.getLogger("openai.agents").addFilter(_OPENAI_AGENTS_PROPAGATION_FILTER)
-
-
 @contextmanager
-def application_owned_terminal_failure_capture():
-    """Make SDK propagation logs breadcrumbs while the app owns final capture."""
+def application_owned_terminal_failure_capture(*, sdk_exceptions: bool = False):
+    """Leave SDK propagation logs and, when delegated, exceptions to the caller."""
 
-    token = _TERMINAL_FAILURE_CAPTURE_OWNED.set(True)
+    owner = _TerminalFailureOwner(sdk_exceptions=sdk_exceptions)
+    token = _TERMINAL_FAILURE_CAPTURE_OWNED.set(owner)
     try:
         yield
     finally:
+        # A child task can keep a copy of this context after the owner exits.
+        owner.active = False
         _TERMINAL_FAILURE_CAPTURE_OWNED.reset(token)
 
 
-def terminal_failure_capture_owned() -> bool:
+def terminal_failure_capture_owned(*, sdk_exceptions: bool = False) -> bool:
     """Return whether the active run has an application-owned Sentry capture."""
 
-    return _TERMINAL_FAILURE_CAPTURE_OWNED.get()
+    owner = _TERMINAL_FAILURE_CAPTURE_OWNED.get()
+    return owner is not None and owner.active and (not sdk_exceptions or owner.sdk_exceptions)
+
+
+_OPENAI_AGENTS_PROPAGATION_FILTER = _OpenAIAgentsPropagationFilter()
+logging.getLogger("openai.agents").addFilter(_OPENAI_AGENTS_PROPAGATION_FILTER)
 
 
 _RUNTIME_TEXT_LIST_CONTEXT_KEYS = {"stages_completed"}
@@ -1857,13 +1869,8 @@ def _structured_error_detail(hint: Mapping[str, Any] | None) -> dict[str, Any] |
     return detail
 
 
-def _is_review_owned_sdk_capture(event: Mapping[str, Any], hint: Mapping[str, Any] | None) -> bool:
-    """The live review owner classifies and reports SDK failures exactly once.
-
-    Only the synchronous SDK capture within a trusted review scope is covered.
-    Other reporters remain observable; genuine failures use the review owner
-    rather than a premature SDK event before the owner classifies the result.
-    """
+def _is_owned_sdk_capture(event: Mapping[str, Any], hint: Mapping[str, Any] | None) -> bool:
+    """Defer the Agents integration's live exception to its terminal reporter."""
     exception = event.get("exception")
     values = exception.get("values") if isinstance(exception, Mapping) else None
     if not isinstance(values, list) or not values or not isinstance(values[-1], Mapping):
@@ -1874,6 +1881,8 @@ def _is_review_owned_sdk_capture(event: Mapping[str, Any], hint: Mapping[str, An
     exc_info = (hint or {}).get("exc_info")
     if not isinstance(exc_info, tuple) or len(exc_info) < 2 or not isinstance(exc_info[1], Exception):
         return False
+    if terminal_failure_capture_owned(sdk_exceptions=True):
+        return True
     # Import only on this SDK path. An early-startup/import failure must retain
     # the original event, never make before_send raise and lose that failure.
     try:
@@ -1897,7 +1906,7 @@ def before_send(
 ) -> dict[str, Any] | None:
     """Redact error events before Sentry upload."""
 
-    if _is_review_owned_sdk_capture(event, hint):
+    if _is_owned_sdk_capture(event, hint):
         return None
     if _is_known_httpcore_closed_loop_cleanup(event):
         return None

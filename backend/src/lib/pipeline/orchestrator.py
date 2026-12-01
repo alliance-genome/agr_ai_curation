@@ -15,6 +15,7 @@ from ..exceptions import PDFCancellationError, PDFParsingError
 from src.lib.openai_agents.config import get_pdf_document_error_message_max_chars
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
+from src.lib.observability.sentry import application_owned_terminal_failure_capture
 from .processing_receipt import PDFProcessingReceipt
 
 logger = logging.getLogger(__name__)
@@ -280,7 +281,10 @@ class DocumentPipelineOrchestrator:
 
             from .figure_locator_resolution import resolve_figure_locators
 
-            with receipt.observe_stage("figure_locator"):
+            with (
+                receipt.observe_stage("figure_locator"),
+                application_owned_terminal_failure_capture(sdk_exceptions=True),
+            ):
                 chunks = await resolve_figure_locators(chunks)
 
             # Stage 3: Store to Weaviate (Weaviate handles embeddings)

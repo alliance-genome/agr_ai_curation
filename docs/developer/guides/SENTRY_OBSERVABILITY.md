@@ -319,6 +319,16 @@ so logging integration keeps breadcrumbs without promoting a second event.
 Unrelated errors without an explicit capture owner remain eligible for logging
 capture; there is no global trace/message deduplication cache.
 
+During upload figure-locator classification, the local PDF orchestrator reports
+`process_pdf_document_failed`. The provider Markdown worker reports
+`pdf_jobs.execute_provider_markdown` with the `provider_markdown` failure stage.
+Both events carry the upload trace, hashed document ID and exception details.
+While either upload owns the classifier failure, SDK errors and overload retry
+diagnostics reach local logs and the worker's terminal report carries the
+exception to Sentry. If the PDF orchestrator's explicit capture fails, its tracker
+error log remains eligible for promotion. Standalone classifiers retain their SDK
+reporting.
+
 Provider conversion starts Markdown ingestion only after the selected artifact
 is committed. A selection transaction failure goes through the existing
 `provider_conversion` failure stage with a fixed, chain-free exception. The

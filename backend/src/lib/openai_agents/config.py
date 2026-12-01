@@ -838,12 +838,20 @@ def responses_websocket_retry_after(
 RESPONSES_WS_OVERLOAD_AFTER_START = "responses_websocket_server_overloaded_after_start"
 
 
+def _overload_log_extra() -> dict[str, bool]:
+    # The Sentry module itself loads configuration from this module.
+    from src.lib.observability.sentry import terminal_failure_capture_owned
+
+    return {"sentry_skip_event": terminal_failure_capture_owned(sdk_exceptions=True)}
+
+
 def _log_overload_not_resent(reason: str, attempt: int, max_retries: int) -> None:
     logger.warning(
         "Not resending Responses WebSocket overload frame (reason=%s; attempt %s/%s)",
         reason,
         attempt,
         max_retries,
+        extra=_overload_log_extra(),
     )
 
 
@@ -971,6 +979,7 @@ def build_default_model_retry():
             context.attempt,
             context.max_retries,
             retry_budget_exhausted,
+            extra=_overload_log_extra(),
         )
 
         decision = RetryDecision(

@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from src.lib.document_sources.figure_metadata import (
 )
 from src.lib.document_sources.provenance import sanitize_document_source_provenance
 from src.lib.openai_agents.config import get_pdf_document_error_message_max_chars
+from src.lib.observability.sentry import application_owned_terminal_failure_capture
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.pipeline.orchestrator import ProcessingResult
@@ -94,6 +96,7 @@ class ProviderMarkdownIngestionRequest:
     filename: str | None = None
     strategy: ChunkingStrategy | None = None
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = ()
+    caller_reports_figure_failure: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +221,7 @@ async def ingest_provider_markdown_document(
             strategy=strategy,
             sectioning=model_sections(document_id),
             provider_figure_metadata=request.provider_figure_metadata,
+            caller_reports_figure_failure=request.caller_reports_figure_failure,
         )
         stages_completed.extend((ProcessingStage.CHUNKING, ProcessingStage.STORING))
 
@@ -343,6 +347,7 @@ async def store_file_pieces(
     weaviate_client: Any,
     added_to_finished_paper: bool,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
+    caller_reports_figure_failure: bool = False,
     stage_checkpoint: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[int, int]:
     """Reserve the file's piece range and store its pieces there; returns the range.
@@ -367,7 +372,11 @@ async def store_file_pieces(
 
         if stage_checkpoint is not None:
             await stage_checkpoint("figure_locators")
-        chunks = await resolve_figure_locators(chunks, provider_figure_metadata=provider_figure_metadata)
+        with (
+            application_owned_terminal_failure_capture(sdk_exceptions=True)
+            if caller_reports_figure_failure else nullcontext()
+        ):
+            chunks = await resolve_figure_locators(chunks, provider_figure_metadata=provider_figure_metadata)
     if stage_checkpoint is not None:
         await stage_checkpoint("vector_storage")
     range_end = range_start + len(chunks) - 1
@@ -387,6 +396,7 @@ async def index_owned_document_elements(
     strategy: ChunkingStrategy,
     sectioning: FileSectioning,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
+    caller_reports_figure_failure: bool = False,
     stage_checkpoint: Callable[[str], Awaitable[None]] | None = None,
 ) -> int:
     """Index one main file of a paper: sections, chunking, figures and vector storage.
@@ -415,6 +425,7 @@ async def index_owned_document_elements(
         prepared, document_id=document_id, file_id=file_id, user_id=user_id,
         weaviate_client=weaviate_client, added_to_finished_paper=False,
         provider_figure_metadata=provider_figure_metadata, stage_checkpoint=stage_checkpoint,
+        caller_reports_figure_failure=caller_reports_figure_failure,
     )
     await asyncio.to_thread(mark_file_ready, file_id, text_bytes=prepared.text_bytes)
     return len(prepared.chunks)
