@@ -284,7 +284,7 @@ export default function DocumentReferenceControl({
             size="small"
             sx={{ minWidth: 0, py: 0, fontSize: '0.72rem' }}
           >
-            Retry
+            Try again
           </Button>
         </>
       ) : null}

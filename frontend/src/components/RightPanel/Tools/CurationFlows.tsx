@@ -178,7 +178,7 @@ export default function CurationFlows({ sessionId, sseEvents, onExecuteFlow, onS
       {latestCompletedRun && <FlowRunCompletionCard run={latestCompletedRun} />}
       {runError && <Alert severity="error" onClose={() => setRunError(null)}>{runError}</Alert>}
       {loading && <Box sx={{ textAlign: 'center', p: 2 }}><CircularProgress size={24} aria-label="Loading flows" /></Box>}
-      {error && <Alert severity="error" action={<Button onClick={() => void fetchFlows()}>Retry</Button>}>{error}</Alert>}
+      {error && <Alert severity="error" action={<Button onClick={() => void fetchFlows()}>Try again</Button>}>{error}</Alert>}
       {saveError && <Alert severity="error" action={<Button disabled={saving} onClick={() => void fetchFlows()}>Refresh</Button>}>{saveError}</Alert>}
       {!loading && !error && <FlowShortcutCards flows={flows} selectedIds={selectedIds} saving={saving} onChange={change} onRun={flow => void run(flow)} onStop={onStopFlow ? () => { void onStopFlow() } : undefined} runningId={runningId} canRun={Boolean(sessionId) && !isExecuting} onOpenWorkspace={() => navigate('/agent-studio?tab=flows')} onOpenFlow={flow => navigate(`/agent-studio?tab=flows&flow=${encodeURIComponent(flow.id)}`)} />}
     </Stack></Collapse>

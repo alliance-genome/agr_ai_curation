@@ -295,7 +295,7 @@ describe('DocumentReferenceControl', () => {
     renderControl({}, false, { onRetrySource, sourceCheckFailed: true })
 
     expect(screen.getByText('Could not check the literature source.')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(onRetrySource).toHaveBeenCalledTimes(1)
   })
 

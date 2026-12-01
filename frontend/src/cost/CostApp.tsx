@@ -174,7 +174,7 @@ export default function CostApp() {
         </div></details>
       </form>
       {loading ? <div role="status"><p>Reading the ledger…</p><LinearProgress /></div> : null}
-      {error ? <Alert severity="error" action={status === 401 ? <Button href="/api/auth/login?destination=cost">Sign in</Button> : <Button onClick={() => setRefresh(value => value + 1)}>Retry</Button>}>{error}</Alert> : null}
+      {error ? <Alert severity="error" action={status === 401 ? <Button href="/api/auth/login?destination=cost">Sign in</Button> : <Button onClick={() => setRefresh(value => value + 1)}>Try again</Button>}>{error}</Alert> : null}
       {report ? <>
         <div className="cost-scope"><div><strong>{report.scope === 'active_conversations_all_turns' ? 'Active conversations · all recorded turns' : report.scope === 'time_window' ? 'Selected window subtotal' : parameters.has('invocation_id') ? 'Selected invocation subtotal' : 'Full recorded conversation / run'}</strong><p>Deployment: <code>{report.deployment_id}</code> · Read {new Date(report.generated_at).toLocaleString()}</p></div>
           <div className="cost-actions"><a href={`/api/admin/cost/export?${query}&format=json`}>Export JSON</a><a href={`/api/admin/cost/export?${query}&format=csv`}>Export CSV</a></div></div>
