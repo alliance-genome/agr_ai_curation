@@ -307,6 +307,58 @@ describe('BatchPage', () => {
       expect(stream.close).toHaveBeenCalled()
     })
 
+    it.each([
+      { label: 'null branch', branches: [null] },
+      { label: 'non-list manifest', branches: {} },
+      { label: 'invalid branch output', branches: [{
+        source_node_id: 'extract', output_node_id: 'format', status: 'completed', output: { type: [] },
+      }] },
+    ])('keeps the last valid document after a $label and accepts later progress', async ({ branches }) => {
+      await renderRunningBatch()
+      const stream = MockEventSource.instances[0]
+      act(() => stream.emit(liveDocument))
+      act(() => stream.emit({ ...liveDocument, status: 'completed', output_branches: branches }))
+
+      expect(screen.getByText('Processing...')).toBeInTheDocument()
+      expect(screen.getByRole('alert')).toHaveTextContent('output_branches')
+      expect(JSON.parse(localStorage.getItem(auditKey)!)).toMatchObject([
+        { type: 'TOOL_START' }, { type: 'SUPERVISOR_ERROR' },
+      ])
+      act(() => {
+        stream.emit({ ...liveDocument, status: 'completed', output_branches: [], processing_time_ms: 250 })
+        stream.emit({ ...liveBatch, type: 'BATCH_STATUS', completed_documents: 1 })
+      })
+      expect(screen.getByText('250ms')).toBeInTheDocument()
+      expect(screen.getByText('1 / 1')).toBeInTheDocument()
+      act(() => stream.emit({
+        ...liveBatch, type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, partial_documents: 0,
+      }))
+      expect(screen.getByText('Batch Complete')).toBeInTheDocument()
+    })
+
+    it('backs off after repeated snapshot errors and resets after a valid progress snapshot', async () => {
+      await renderRunningBatch()
+      vi.useFakeTimers()
+      for (const [index, delay] of [10, 20, 20].entries()) {
+        const stream = MockEventSource.instances[index]
+        act(() => {
+          stream.emit({ type: 'ERROR', message: 'Batch stream encountered an internal error' })
+          stream.onerror?.()
+          vi.advanceTimersByTime(delay - 1)
+        })
+        expect(MockEventSource.instances).toHaveLength(index + 1)
+        act(() => vi.advanceTimersByTime(1))
+        expect(MockEventSource.instances).toHaveLength(index + 2)
+      }
+      const recovered = MockEventSource.instances[3]
+      act(() => {
+        recovered.emit({ ...liveBatch, type: 'BATCH_STATUS' })
+        recovered.onerror?.()
+        vi.advanceTimersByTime(10)
+      })
+      expect(MockEventSource.instances).toHaveLength(5)
+    })
+
     it('caps repeated reconnect delays and cancels a pending retry on unmount', async () => {
       const page = await renderRunningBatch()
       vi.useFakeTimers()

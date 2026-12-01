@@ -269,6 +269,29 @@ interface BatchOutputBranch {
   } | null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBatchOutputBranch(value: unknown): value is BatchOutputBranch {
+  if (!isRecord(value)) return false;
+
+  const optionalString = (field: unknown) => field === undefined || typeof field === 'string';
+  const output = value.output;
+  if (output != null && !(isRecord(output)
+    && optionalString(output.type)
+    && optionalString(output.extraction_outcome)
+    && optionalString(output.formatter_node_id))) {
+    return false;
+  }
+  return typeof value.source_node_id === 'string'
+    && typeof value.output_node_id === 'string'
+    && (value.status === 'completed' || value.status === 'missing')
+    && optionalString(value.formatter_label)
+    && optionalString(value.source_label)
+    && optionalString(value.failure_reason);
+}
+
 export interface BatchDocument {
   id: string;
   document_id: string;
@@ -575,7 +598,7 @@ const BatchPage: React.FC = () => {
               interruptedCount: requireBatchEventNumber(data.interrupted_documents, 'interrupted_documents', data.type),
             };
             setBatchState(prev => ({ ...prev, ...counts }));
-            break;
+            return true; // Accepted the progress snapshot that starts each subscription.
           }
 
           case 'DOCUMENT_STATUS': {
@@ -584,6 +607,10 @@ const BatchPage: React.FC = () => {
             const docPosition = requireBatchEventNumber(data.position, 'position', data.type);
             const docTitle = `Document ${docPosition + 1}`; // Default title
             const resultFiles = requireBatchResultFiles(data.result_files, docId);
+            const branches = data.output_branches;
+            if (branches !== undefined && !(Array.isArray(branches) && branches.every(isBatchOutputBranch))) {
+              throw new Error(`DOCUMENT_STATUS event for ${docId} has corrupted output_branches`);
+            }
             const setAside = readBatchSetAside(docStatus, data.review_details, docId);
 
             // Reconnects repeat durable document statuses. Use the same audit ID on replay.
@@ -645,7 +672,7 @@ const BatchPage: React.FC = () => {
                     status: docStatus,
                     result_files: resultFiles,
                     output_status: data.output_status ?? d.output_status,
-                    output_branches: data.output_branches ?? d.output_branches,
+                    output_branches: branches ?? d.output_branches,
                     error_message: data.error_message ?? d.error_message,
                     processing_time_ms: data.processing_time_ms ?? d.processing_time_ms,
                     trace_id: data.trace_id ?? d.trace_id,
@@ -815,6 +842,7 @@ const BatchPage: React.FC = () => {
         });
         setSnackbar({ open: true, message, severity: 'error' });
       }
+      return false;
     });
   }, [activeBatchId, batchState.status, addAuditEvent]);
 

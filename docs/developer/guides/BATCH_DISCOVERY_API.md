@@ -160,8 +160,8 @@ event. Completion, cancellation, and leaving the page release the subscription
 and any scheduled reconnect.
 
 Reconnect delays double from `VITE_BATCH_STREAM_RECONNECT_INITIAL_MS` (1000 ms)
-up to `VITE_BATCH_STREAM_RECONNECT_MAX_MS` (30000 ms). Receiving a message resets
-the delay for the next disconnect.
+up to `VITE_BATCH_STREAM_RECONNECT_MAX_MS` (30000 ms). Accepting a valid
+`BATCH_STATUS` snapshot resets the delay for the next disconnect.
 
 Subscribers are registered before the initial snapshot and removed when the
 response exits, including disconnects during a paused send or a database query.

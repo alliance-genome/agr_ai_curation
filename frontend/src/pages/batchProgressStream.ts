@@ -12,7 +12,7 @@ function reconnectDelay(key: string, defaultMs: number): number {
 /** Every subscription starts with a fresh database snapshot, followed by live events. */
 export function subscribeToBatchProgress(
   batchId: string,
-  onMessage: (event: MessageEvent<string>, stop: () => void) => void,
+  onMessage: (event: MessageEvent<string>, stop: () => void) => boolean,
 ): () => void {
   const initialDelay = reconnectDelay('VITE_BATCH_STREAM_RECONNECT_INITIAL_MS', 1000);
   const maxDelay = reconnectDelay('VITE_BATCH_STREAM_RECONNECT_MAX_MS', 30000);
@@ -40,8 +40,8 @@ export function subscribeToBatchProgress(
   function connect() {
     source = new EventSource(`/api/batches/${batchId}/stream`, { withCredentials: true });
     source.onmessage = (event) => {
-      delay = initialDelay;
-      onMessage(event, stop);
+      const acceptedProgressSnapshot = onMessage(event, stop);
+      if (acceptedProgressSnapshot) delay = initialDelay;
     };
     source.onerror = () => {
       disconnect();
