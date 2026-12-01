@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import BatchPage, { mapBatchDocument, readBatchSetAside, requireBatchResultFiles } from './BatchPage'
 import { DEFAULT_FLOW_LIST_PAGE_SIZE } from '@/services/agentStudioService'
+import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache'
 import { submitFeedback } from '@/services/feedbackService'
 
 const openCurationWorkspaceMock = vi.fn()
@@ -86,6 +87,39 @@ function renderPage() {
   )
 }
 
+const liveBatch = {
+  id: 'batch-live', flow_id: 'flow-1', flow_name: 'Evidence Flow', status: 'running',
+  total_documents: 1, completed_documents: 0, failed_documents: 0, review_pending_documents: 0,
+  review_exhausted_documents: 0, interrupted_documents: 0, created_at: '2026-04-03T00:00:00Z',
+}
+const liveDocument = {
+  type: 'DOCUMENT_STATUS', batch_id: liveBatch.id, batch_document_id: 'batch-doc-1',
+  document_id: 'doc-1', position: 0, status: 'processing', result_files: [],
+}
+
+async function renderRunningBatch() {
+  mockFetch.mockImplementation(async (url: string) => {
+    if (url.startsWith('/api/flows?')) {
+      return jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE })
+    }
+    if (url === '/api/batches') return jsonResponse({ batches: [] })
+    if (url === '/api/batches?status=active') return jsonResponse({ batches: [liveBatch] })
+    if (url === '/api/batches/batch-live') return jsonResponse({
+      ...liveBatch,
+      documents: [{
+        id: 'batch-doc-1', document_id: 'doc-1', document_title: 'Alpha paper',
+        position: 0, status: 'pending', result_files: [],
+      }],
+    })
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+  const page = renderPage()
+  // Flush the resolved discovery/detail requests and the subscription effect.
+  await act(async () => {})
+  expect(MockEventSource.instances).toHaveLength(1)
+  return page
+}
+
 describe('BatchPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -145,6 +179,11 @@ describe('BatchPage', () => {
 
   it.each([
     {
+      label: 'event type',
+      payload: {},
+      message: 'Batch stream event omitted or corrupted the canonical type field',
+    },
+    {
       label: 'document result manifest',
       payload: {
         type: 'DOCUMENT_STATUS',
@@ -166,6 +205,11 @@ describe('BatchPage', () => {
       message: 'BATCH_STATUS event omitted or corrupted the canonical completed_documents field',
     },
     {
+      label: 'interrupted document counter',
+      payload: { ...liveBatch, type: 'BATCH_STATUS', interrupted_documents: null },
+      message: 'BATCH_STATUS event omitted or corrupted the canonical interrupted_documents field',
+    },
+    {
       label: 'batch completion status',
       payload: {
         type: 'BATCH_COMPLETE',
@@ -179,70 +223,157 @@ describe('BatchPage', () => {
       message: 'BATCH_COMPLETE event omitted or corrupted the canonical status field',
     },
   ])('surfaces a malformed $label from the live batch stream', async ({ payload, message }) => {
-    mockFetch.mockImplementation((input: RequestInfo | URL) => {
-      const url =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url
-
-      if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
-        return Promise.resolve(jsonResponse({
-          flows: [],
-          total: 0,
-          page: 1,
-          page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
-        }))
-      }
-
-      // History may contain only newer terminals; active discovery is independent.
-      if (url === '/api/batches') return Promise.resolve(jsonResponse({ batches: [] }));
-      if (url === '/api/batches?status=active') {
-        return Promise.resolve(jsonResponse({
-          batches: [{
-            id: 'batch-live',
-            flow_id: 'flow-1',
-            flow_name: 'Evidence Flow',
-            status: 'running',
-            total_documents: 1,
-            completed_documents: 0,
-            failed_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
-            created_at: '2026-04-03T00:00:00Z',
-          }],
-        }))
-      }
-
-      if (url === '/api/batches/batch-live') {
-        return Promise.resolve(jsonResponse({
-          id: 'batch-live',
-          flow_id: 'flow-1',
-          status: 'running',
-          total_documents: 1,
-          completed_documents: 0,
-          failed_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
-          documents: [{
-            id: 'batch-doc-1',
-            document_id: 'doc-1',
-            document_title: 'Alpha paper',
-            position: 0,
-            status: 'pending',
-            result_files: [],
-          }],
-        }))
-      }
-
-      return Promise.reject(new Error(`Unexpected fetch: ${url}`))
-    })
-
-    renderPage()
-
-    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
+    await renderRunningBatch()
     const stream = MockEventSource.instances[0]
     stream.emit(payload)
 
     expect(await screen.findByText(message)).toBeInTheDocument()
-    expect(stream.close).toHaveBeenCalled()
+    expect(stream.close).not.toHaveBeenCalled()
+    act(() => stream.emit(liveDocument))
+    expect(await screen.findByText('Processing...')).toBeInTheDocument()
+  })
+
+  describe('stream recovery', () => {
+    const auditKey = buildBatchAuditStorageKey(liveBatch.id)
+    beforeEach(() => {
+      localStorage.removeItem(auditKey)
+      vi.stubEnv('VITE_BATCH_STREAM_RECONNECT_INITIAL_MS', '10')
+      vi.stubEnv('VITE_BATCH_STREAM_RECONNECT_MAX_MS', '20')
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.unstubAllEnvs()
+      localStorage.removeItem(auditKey)
+    })
+
+    it('recovers the current snapshot after a drop and continues through completion', async () => {
+      await renderRunningBatch()
+      vi.useFakeTimers()
+      const first = MockEventSource.instances[0]
+      act(() => first.emit(liveDocument))
+      const stored = localStorage.getItem(auditKey)
+      expect(JSON.parse(stored!)).toHaveLength(1)
+      act(() => first.onerror?.())
+      act(() => vi.advanceTimersByTime(10))
+      expect(MockEventSource.instances).toHaveLength(2)
+      const second = MockEventSource.instances[1]
+      expect(second.url).toBe(first.url)
+
+      act(() => second.emit(liveDocument))
+      expect(localStorage.getItem(auditKey)).toBe(stored)
+      act(() => {
+        second.emit({ ...liveDocument, status: 'completed', processing_time_ms: 250 })
+        second.emit({ ...liveBatch, type: 'BATCH_STATUS', completed_documents: 1 })
+      })
+      expect(screen.getByText('250ms')).toBeInTheDocument()
+      expect(screen.getByText('1 / 1')).toBeInTheDocument()
+      // The batch finishes during a second outage. Its initial snapshot repeats
+      // the completed row before delivering the terminal event.
+      act(() => second.emit({ type: 'ERROR', message: 'Batch stream encountered an internal error' }))
+      const beforeCompletion = localStorage.getItem(auditKey)
+      act(() => second.onerror?.())
+      act(() => vi.advanceTimersByTime(10))
+      const third = MockEventSource.instances[2]
+      act(() => {
+        third.emit({ ...liveBatch, type: 'BATCH_STATUS', completed_documents: 1 })
+        third.emit({ ...liveDocument, status: 'completed', processing_time_ms: 250 })
+      })
+      expect(localStorage.getItem(auditKey)).toBe(beforeCompletion)
+      act(() => third.emit({
+        ...liveBatch, type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, partial_documents: 0,
+      }))
+      expect(screen.getByText('Batch Complete')).toBeInTheDocument()
+      expect(JSON.parse(localStorage.getItem(auditKey)!)).toMatchObject([
+        { type: 'TOOL_START' }, { type: 'TOOL_COMPLETE' },
+        { type: 'SUPERVISOR_ERROR' }, { type: 'SUPERVISOR_COMPLETE' },
+      ])
+      expect(third.close).toHaveBeenCalled()
+      act(() => {
+        third.onerror?.()
+        vi.advanceTimersByTime(100)
+      })
+      expect(MockEventSource.instances).toHaveLength(3)
+    })
+
+    it('reports invalid JSON, accepts the next message and closes an open stream on unmount', async () => {
+      const page = await renderRunningBatch()
+      const stream = MockEventSource.instances[0]
+      act(() => stream.onmessage?.(new MessageEvent('message', { data: '{' })))
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+      expect(JSON.parse(localStorage.getItem(auditKey)!)).toMatchObject([{ type: 'SUPERVISOR_ERROR' }])
+      act(() => stream.emit(liveDocument))
+      expect(screen.getByText('Processing...')).toBeInTheDocument()
+      page.unmount()
+      expect(stream.close).toHaveBeenCalled()
+    })
+
+    it.each([
+      { label: 'null branch', branches: [null] },
+      { label: 'non-list manifest', branches: {} },
+      { label: 'invalid branch output', branches: [{
+        source_node_id: 'extract', output_node_id: 'format', status: 'completed', output: { type: [] },
+      }] },
+    ])('keeps the last valid document after a $label and accepts later progress', async ({ branches }) => {
+      await renderRunningBatch()
+      const stream = MockEventSource.instances[0]
+      act(() => stream.emit(liveDocument))
+      act(() => stream.emit({ ...liveDocument, status: 'completed', output_branches: branches }))
+
+      expect(screen.getByText('Processing...')).toBeInTheDocument()
+      expect(screen.getByRole('alert')).toHaveTextContent('output_branches')
+      expect(JSON.parse(localStorage.getItem(auditKey)!)).toMatchObject([
+        { type: 'TOOL_START' }, { type: 'SUPERVISOR_ERROR' },
+      ])
+      act(() => {
+        stream.emit({ ...liveDocument, status: 'completed', output_branches: [], processing_time_ms: 250 })
+        stream.emit({ ...liveBatch, type: 'BATCH_STATUS', completed_documents: 1 })
+      })
+      expect(screen.getByText('250ms')).toBeInTheDocument()
+      expect(screen.getByText('1 / 1')).toBeInTheDocument()
+      act(() => stream.emit({
+        ...liveBatch, type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, partial_documents: 0,
+      }))
+      expect(screen.getByText('Batch Complete')).toBeInTheDocument()
+    })
+
+    it('backs off after repeated snapshot errors and resets after a valid progress snapshot', async () => {
+      await renderRunningBatch()
+      vi.useFakeTimers()
+      for (const [index, delay] of [10, 20, 20].entries()) {
+        const stream = MockEventSource.instances[index]
+        act(() => {
+          stream.emit({ type: 'ERROR', message: 'Batch stream encountered an internal error' })
+          stream.onerror?.()
+          vi.advanceTimersByTime(delay - 1)
+        })
+        expect(MockEventSource.instances).toHaveLength(index + 1)
+        act(() => vi.advanceTimersByTime(1))
+        expect(MockEventSource.instances).toHaveLength(index + 2)
+      }
+      const recovered = MockEventSource.instances[3]
+      act(() => {
+        recovered.emit({ ...liveBatch, type: 'BATCH_STATUS' })
+        recovered.onerror?.()
+        vi.advanceTimersByTime(10)
+      })
+      expect(MockEventSource.instances).toHaveLength(5)
+    })
+
+    it('caps repeated reconnect delays and cancels a pending retry on unmount', async () => {
+      const page = await renderRunningBatch()
+      vi.useFakeTimers()
+      for (const [index, delay] of [10, 20, 20].entries()) {
+        act(() => MockEventSource.instances[index].onerror?.())
+        act(() => vi.advanceTimersByTime(delay - 1))
+        expect(MockEventSource.instances).toHaveLength(index + 1)
+        act(() => vi.advanceTimersByTime(1))
+        expect(MockEventSource.instances).toHaveLength(index + 2)
+      }
+      act(() => MockEventSource.instances[3].onerror?.())
+      page.unmount()
+      act(() => vi.advanceTimersByTime(100))
+      expect(MockEventSource.instances).toHaveLength(4)
+    })
   })
 
   it('requests flows through the shared page-size contract', async () => {
@@ -307,63 +438,7 @@ describe('BatchPage', () => {
   })
 
   it('hydrates a completed row from the live snapshot and opens its exact review session', async () => {
-    mockFetch.mockImplementation((input: RequestInfo | URL) => {
-      const url =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url
-
-      if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
-        return Promise.resolve(jsonResponse({
-          flows: [],
-          total: 0,
-          page: 1,
-          page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
-        }))
-      }
-
-      if ((url === '/api/batches' || url === '/api/batches?status=active')) {
-        return Promise.resolve(jsonResponse({
-          batches: [{
-            id: 'batch-live',
-            flow_id: 'flow-1',
-            flow_name: 'Evidence Flow',
-            status: 'running',
-            total_documents: 1,
-            completed_documents: 0,
-            failed_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
-            created_at: '2026-04-03T00:00:00Z',
-          }],
-        }))
-      }
-
-      if (url === '/api/batches/batch-live') {
-        return Promise.resolve(jsonResponse({
-          id: 'batch-live',
-          flow_id: 'flow-1',
-          status: 'running',
-          total_documents: 1,
-          completed_documents: 0,
-          failed_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
-          documents: [{
-            id: 'batch-doc-1',
-            document_id: 'doc-1',
-            document_title: 'Alpha paper',
-            position: 0,
-            status: 'pending',
-            result_files: [],
-          }],
-        }))
-      }
-
-      return Promise.reject(new Error(`Unexpected fetch: ${url}`))
-    })
-
-    renderPage()
-
-    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
+    await renderRunningBatch()
     MockEventSource.instances[0].emit({
       type: 'DOCUMENT_STATUS',
       batch_id: 'batch-live',
