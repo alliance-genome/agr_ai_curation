@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
-import importlib.metadata
 import io
 import json
 import mimetypes
@@ -365,47 +364,50 @@ def parse_openai_agents_lockfile_pin(lockfile_path: Path) -> str:
     return pins[0]
 
 
-def installed_openai_agents_version() -> str:
-    return importlib.metadata.version(OPENAI_AGENTS_DISTRIBUTION)
+def require_matching_sdk_pin(installed_version: str, lockfile_version: str) -> None:
+    require(
+        installed_version == lockfile_version,
+        f"Installed openai-agents version {installed_version!r} does not match lockfile pin {lockfile_version!r}",
+    )
 
 
 def check_sdk_version_pin(
     *,
+    base_url: str,
+    headers: Dict[str, str],
     checks: list[Dict[str, Any]],
     repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    root = repo_root or resolve_repo_root()
-    lockfile_path = root / OPENAI_AGENTS_LOCKFILE_RELATIVE_PATH
-
-    try:
-        expected_version = parse_openai_agents_lockfile_pin(lockfile_path)
-        installed_version = installed_openai_agents_version()
-    except Exception as exc:
-        payload = {
-            "distribution": OPENAI_AGENTS_DISTRIBUTION,
-            "lockfile_path": str(lockfile_path),
-            "error": str(exc),
-        }
-        append_check(checks, step="sdk_version_pin", ok=False, status_code=0, payload=payload)
-        raise SmokeFailure(f"OpenAI Agents SDK pin check failed: {exc}") from exc
-
-    # packages/alliance/requirements/runtime.txt is a known secondary unpinned
-    # source; the backend lockfile is the authoritative drift guard for images.
+    lockfile_path = (repo_root or resolve_repo_root()) / OPENAI_AGENTS_LOCKFILE_RELATIVE_PATH
+    path = "/api/admin/health/openai-agents"
     payload = {
         "distribution": OPENAI_AGENTS_DISTRIBUTION,
-        "installed_version": installed_version,
-        "lockfile_version": expected_version,
         "lockfile_path": str(lockfile_path),
+        "version_source": path,
     }
-    ok = installed_version == expected_version
-    append_check(checks, step="sdk_version_pin", ok=ok, status_code=0, payload=payload)
-    require(
-        ok,
-        (
-            f"Installed openai-agents version {installed_version!r} does not match "
-            f"lockfile pin {expected_version!r} in {lockfile_path}"
-        ),
-    )
+    status_code = 0
+    try:
+        expected_version = parse_openai_agents_lockfile_pin(lockfile_path)
+        payload["lockfile_version"] = expected_version
+        try:
+            response = http_request("GET", f"{base_url}{path}", headers=headers)
+        except Exception as exc:
+            # HTTP client errors can include rejected authentication header values.
+            raise SmokeFailure(f"GET {path} failed ({type(exc).__name__})") from None
+        status_code = response.status_code
+        require(status_code == 200, f"GET {path} returned HTTP {status_code}")
+        body = response.json_body
+        installed_version = body.get("sdk_version") if isinstance(body, dict) else None
+        if not isinstance(installed_version, str) or not installed_version.strip():
+            raise SmokeFailure(f"GET {path} must return a nonempty sdk_version string")
+        payload["installed_version"] = installed_version
+        require_matching_sdk_pin(installed_version, expected_version)
+    except Exception as exc:
+        payload["error"] = str(exc)
+        append_check(checks, step="sdk_version_pin", ok=False, status_code=status_code, payload=payload)
+        raise SmokeFailure(f"OpenAI Agents SDK pin check failed: {exc}") from exc
+
+    append_check(checks, step="sdk_version_pin", ok=True, status_code=status_code, payload=payload)
     return payload
 
 
@@ -2919,8 +2921,10 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
 
     try:
         if not args.skip_sdk_pin_check:
-            print_step("Checking installed OpenAI Agents SDK against lockfile pin")
-            evidence["preflight"]["sdk_version_pin"] = check_sdk_version_pin(checks=checks)
+            print_step("Checking the backend OpenAI Agents SDK against the lockfile pin")
+            evidence["preflight"]["sdk_version_pin"] = check_sdk_version_pin(
+                base_url=base_url, headers=headers, checks=checks,
+            )
 
         if args.skip_user_info and not args.allow_dev_mode_fallback:
             raise SmokeFailure(
@@ -3717,7 +3721,7 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-sdk-pin-check",
         action="store_true",
-        help="Skip the installed openai-agents vs backend lockfile pin preflight",
+        help="Skip the backend openai-agents version check against the lockfile pin",
     )
     parser.add_argument("--skip-user-info", action="store_true", help="Skip /api/users/me preflight")
     parser.add_argument("--skip-chat", action="store_true", help="Skip the chat smoke stage")
