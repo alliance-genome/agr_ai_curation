@@ -5,19 +5,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
-from src.lib.observability.sentry import hash_sentry_identifier
+from src.lib.observability.sentry import exception_chain_already_captured, hash_sentry_identifier
 import logging
 import re
+import shutil
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 from fastapi import BackgroundTasks
+from starlette.background import BackgroundTask
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from src.config import get_pdf_storage_path
@@ -80,6 +85,7 @@ from src.lib.document_sources.registry import (
 from src.lib.openai_agents.config import (
     get_document_max_files_per_paper,
     get_document_source_import_batch_limit,
+    get_document_source_import_concurrency,
 )
 from src.lib.pdf_jobs import service as pdf_job_service
 from src.lib.pdf_jobs.upload_execution_service import (
@@ -785,6 +791,67 @@ async def decide_reference_import(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _DownloadedPDF:
+    file: BinaryIO
+    checksum: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedImport:
+    normalized: NormalizedSourceIdentifier
+    decision: ReferenceImportDecision
+    provenance: Mapping[str, Any]
+    supplements: SupplementPlan | None
+    download: _DownloadedPDF | IdentifierImportItemResult
+
+
+async def _cancel_preparations(
+    tasks: Sequence[asyncio.Task[_PreparedImport | IdentifierImportItemResult]],
+    primary: BaseException,
+) -> None:
+    """Drain peers and report server errors that the request handler will never see."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+    seen = {id(primary)}
+    for exc in outcomes:
+        if not isinstance(exc, Exception) or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, (IdentifierImportValidationError, SupplementSelectionError)):
+            continue
+        if exception_chain_already_captured(exc):
+            continue
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Concurrent identifier import preparation failed"),
+                component="identifier_import",
+                operation="source_import_peer_preparation_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Could not report concurrent import preparation failure", extra={"sentry_skip_event": True},
+            )
+
+
+async def _run_import_jobs(jobs: Sequence[BackgroundTask], concurrency: int) -> None:
+    """Drain every observed job, including peers of a job that raises."""
+    slots = asyncio.Semaphore(concurrency)
+
+    async def run(job: Callable[[], Awaitable[None]]) -> None:
+        async with slots:
+            await job()
+
+    outcomes = await asyncio.gather(*(run(job) for job in jobs), return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            raise outcome
+
+
 class IdentifierImportService:
     """Orchestrate provider identifier import into local PDF-backed documents."""
 
@@ -857,7 +924,7 @@ class IdentifierImportService:
         if not curator_token:
             return _batch_document_source_token_unavailable(raw_identifiers)
 
-        results: list[IdentifierImportItemResult] = []
+        concurrency = get_document_source_import_concurrency()
         normalization_provider: DocumentSourceProvider | None = None
         try:
             normalization_provider = self._provider_factory()
@@ -881,44 +948,86 @@ class IdentifierImportService:
                 duplicate_count=0,
                 error_count=len(raw_identifiers),
             )
-        try:
-            for raw_identifier in raw_identifiers:
-                normalized = normalize_source_identifier(
-                    raw_identifier,
-                    provider=normalization_provider,
-                )
-                if not normalized.is_valid:
-                    results.append(
-                        IdentifierImportItemResult(
-                            identifier=raw_identifier,
+        slots = asyncio.Semaphore(concurrency)
+        # Each dispatch registers with the same request heartbeat. Collect its
+        # observed tasks by route so ready Markdown gets the first execution slots.
+        dispatch_tasks = BackgroundTasks()
+        ready_jobs: list[BackgroundTask] = []
+        waiting_jobs: list[BackgroundTask] = []
+
+        duplicate_lock = asyncio.Lock()
+        results: list[IdentifierImportItemResult] = []
+
+        with ExitStack() as staging:
+            def stage_pdf(content: bytes) -> _DownloadedPDF:
+                # As for supplement imports, use an anonymous file on the PDF volume.
+                # Waiting for an earlier paper consumes no download slot or PDF buffer.
+                storage = self._storage_path_provider() / str(user["sub"])
+                storage.mkdir(parents=True, exist_ok=True)
+                file = staging.enter_context(tempfile.TemporaryFile(dir=storage))
+                file.write(content)
+                file.seek(0)
+                return _DownloadedPDF(file, hashlib.sha256(content).hexdigest())
+
+            async def prepare(raw: str) -> IdentifierImportItemResult | _PreparedImport:
+                async with slots:
+                    normalized = normalize_source_identifier(raw, provider=normalization_provider)
+                    if not normalized.is_valid:
+                        return IdentifierImportItemResult(
+                            identifier=raw,
                             normalized_identifier=None,
                             status="error",
                             error_code="invalid_identifier",
                             message=normalized.error or "Invalid identifier",
                         )
+                    return await self._prepare_identifier(
+                        normalized=normalized, user_sub=str(user["sub"]), db_user=db_user,
+                        document_source_context=document_source_context, curator_token=curator_token,
+                        chosen=chosen_by_identifier.get(raw, ()), login_expires_at=login_expires_at,
+                        duplicate_lock=duplicate_lock, stage_pdf=stage_pdf,
                     )
-                    continue
 
-                result = await self._import_one_identifier(
-                    background_tasks=background_tasks,
-                    normalized=normalized,
-                    user=user,
-                    db_user=db_user,
-                    document_source_context=document_source_context,
-                    chosen=chosen_by_identifier.get(raw_identifier, ()),
-                    login_expires_at=login_expires_at,
+            tasks = [asyncio.create_task(prepare(raw)) for raw in raw_identifiers]
+            imported = 0
+            try:
+                # Commit in input order: aliases and identical PDFs still belong
+                # to the first successful identifier, even if its download was last.
+                for task in tasks:
+                    item = await task
+                    if isinstance(item, _PreparedImport):
+                        async with slots, duplicate_lock:
+                            result = await self._finish_import(
+                                item, background_tasks=dispatch_tasks, user=user, db_user=db_user,
+                                curator_token=curator_token, bearer_kind=document_source_context.bearer_kind,
+                                login_expires_at=login_expires_at, recheck_duplicate=bool(imported),
+                            )
+                        selected = item.decision.selected
+                        markdown_ready = selected is not None and selected.converted_artifact is not None
+                        route_jobs = ready_jobs if markdown_ready else waiting_jobs
+                        route_jobs.extend(dispatch_tasks.tasks)
+                        dispatch_tasks.tasks.clear()
+                    else:
+                        result = item
+                    results.append(result)
+                    if result.status == "imported":
+                        imported += 1
+            except BaseException as primary:
+                await drain_shielded(_cancel_preparations(tasks, primary))
+                raise
+            finally:
+                await _close_provider(
+                    normalization_provider,
+                    operation="source_import_normalization_provider_close_failed",
                 )
-                results.append(result)
-        finally:
-            await _close_provider(
-                normalization_provider,
-                operation="source_import_normalization_provider_close_failed",
-            )
+
+        jobs = ready_jobs + waiting_jobs
+        if jobs:
+            background_tasks.add_task(_run_import_jobs, jobs, concurrency)
 
         return IdentifierImportBatchResult(
             results=tuple(results),
             requested_count=len(raw_identifiers),
-            imported_count=sum(1 for result in results if result.status == "imported"),
+            imported_count=imported,
             duplicate_count=sum(1 for result in results if result.status == "duplicate"),
             error_count=sum(1 for result in results if result.status == "error"),
         )
@@ -1038,22 +1147,11 @@ class IdentifierImportService:
                 return self._error_result_from_decision(normalized, decision)
 
             source_provenance = _build_reference_source_provenance(decision)
-            existing_source_document = await self._find_active_source_duplicate(
-                user_id=db_user.id,
-                user_sub=user_sub,
-                source_provider=decision.provider,
-                source_provenance=source_provenance,
+            duplicate = await self._source_duplicate_result(
+                normalized, decision, source_provenance, db_user.id, user_sub,
             )
-            if existing_source_document:
-                return IdentifierImportItemResult(
-                    identifier=normalized.original,
-                    normalized_identifier=normalized.normalized,
-                    status="duplicate",
-                    message="This provider document has already been imported.",
-                    existing_document_id=str(existing_source_document.id),
-                    filename=getattr(existing_source_document, "filename", None),
-                    source_provenance=source_provenance,
-                )
+            if duplicate:
+                return duplicate
 
             filename = _safe_pdf_filename(
                 decision.selected.source_artifact.display_name
@@ -1096,29 +1194,22 @@ class IdentifierImportService:
                 operation="source_resolve_provider_close_failed",
             )
 
-    async def _import_one_identifier(
+    async def _prepare_identifier(
         self,
         *,
-        background_tasks: BackgroundTasks,
         normalized: NormalizedSourceIdentifier,
-        user: Mapping[str, Any],
-        db_user: Any,
+        user_sub: str,
+        curator_token: str,
+        db_user: ProvisionedUser,
         document_source_context: DocumentSourceRequestContext,
-        chosen: tuple[Any, ...] = (),
-        login_expires_at: float | None = None,
-    ) -> IdentifierImportItemResult:
+        duplicate_lock: asyncio.Lock,
+        stage_pdf: Callable[[bytes], _DownloadedPDF],
+        chosen: tuple[Any, ...],
+        login_expires_at: float | None,
+    ) -> IdentifierImportItemResult | _PreparedImport:
         assert normalized.normalized is not None
-        curator_token = (document_source_context.curator_token or "").strip()
         provider: DocumentSourceProvider | None = None
         try:
-            if not curator_token:
-                return IdentifierImportItemResult(
-                    identifier=normalized.original,
-                    normalized_identifier=normalized.normalized,
-                    status="error",
-                    error_code="document_source_curator_token_unavailable",
-                    message="Document-source import requires a curator bearer token.",
-                )
             provider = self._provider_factory()
             decision = await self._reference_import_selector(
                 provider=provider,
@@ -1159,43 +1250,65 @@ class IdentifierImportService:
                 )
 
             source_provenance = _build_reference_source_provenance(decision)
-            existing_source_document = await self._find_active_source_duplicate(
-                user_id=db_user.id,
-                user_sub=str(user["sub"]),
-                source_provider=decision.provider,
-                source_provenance=source_provenance,
-            )
-            if existing_source_document:
-                return IdentifierImportItemResult(
-                    identifier=normalized.original,
-                    normalized_identifier=normalized.normalized,
-                    status="duplicate",
-                    message="This provider document has already been imported.",
-                    existing_document_id=str(existing_source_document.id),
-                    filename=getattr(existing_source_document, "filename", None),
-                    source_provenance=source_provenance,
+            async with duplicate_lock:
+                duplicate = await self._source_duplicate_result(
+                    normalized, decision, source_provenance, db_user.id, user_sub,
                 )
+            if duplicate:
+                return duplicate
 
-            source_pdf_bytes = await provider.download_artifact(
-                decision.selected.source_artifact.artifact_id,
-                request_bearer_token=curator_token,
-            )
-            _validate_source_pdf_bytes(source_pdf_bytes)
+            assert decision.selected is not None
+            try:
+                content = await provider.download_artifact(
+                    decision.selected.source_artifact.artifact_id, request_bearer_token=curator_token,
+                )
+                _validate_source_pdf_bytes(content)
+                download = stage_pdf(content)
+            except DocumentSourceError as exc:
+                # Keep the per-paper error without retaining a download traceback or PDF bytes.
+                download = self._source_import_error(normalized, document_source_context.bearer_kind, exc)
+            return _PreparedImport(normalized, decision, source_provenance, plan, download)
+        except DocumentSourceError as exc:
+            return self._source_import_error(normalized, document_source_context.bearer_kind, exc)
+        finally:
+            await _close_provider(provider, operation="source_import_provider_close_failed")
+
+    async def _finish_import(
+        self,
+        item: _PreparedImport,
+        *,
+        background_tasks: BackgroundTasks,
+        user: Mapping[str, Any],
+        db_user: ProvisionedUser,
+        curator_token: str,
+        bearer_kind: ProviderBearerKind,
+        login_expires_at: float | None,
+        recheck_duplicate: bool,
+    ) -> IdentifierImportItemResult:
+        try:
+            if recheck_duplicate:
+                duplicate = await self._source_duplicate_result(
+                    item.normalized, item.decision, item.provenance, db_user.id, str(user["sub"]),
+                )
+                if duplicate:
+                    return duplicate
+            if isinstance(item.download, IdentifierImportItemResult):
+                return item.download
             return await self._persist_pdf_backed_import(
-                background_tasks=background_tasks,
-                normalized=normalized,
-                user=user,
-                db_user=db_user,
-                source_pdf_bytes=source_pdf_bytes,
-                decision=decision,
-                source_provenance=source_provenance,
-                curator_token=curator_token,
-                bearer_kind=document_source_context.bearer_kind,
-                wait_for_conversion=decision.waits_for_conversion,
-                supplements=plan,
+                background_tasks=background_tasks, normalized=item.normalized, user=user, db_user=db_user,
+                pdf=item.download, decision=item.decision, source_provenance=item.provenance,
+                curator_token=curator_token, bearer_kind=bearer_kind,
+                wait_for_conversion=item.decision.waits_for_conversion, supplements=item.supplements,
                 login_expires_at=login_expires_at,
             )
-        except DocumentSourceAccessDenied as exc:
+        except DocumentSourceError as exc:
+            return self._source_import_error(item.normalized, bearer_kind, exc)
+
+    @staticmethod
+    def _source_import_error(
+        normalized: NormalizedSourceIdentifier, bearer_kind: ProviderBearerKind, exc: DocumentSourceError,
+    ) -> IdentifierImportItemResult:
+        if isinstance(exc, DocumentSourceAccessDenied):
             logger.warning(
                 "Document-source PDF access denied for %s: %s",
                 normalized.normalized,
@@ -1209,33 +1322,27 @@ class IdentifierImportService:
                 error_code="document_source_access_denied",
                 message="Access to the document-source PDF was denied.",
             )
-        except (DocumentSourceConfigError, DocumentSourceError) as exc:
-            if isinstance(exc, DocumentSourceLoginExpired):
-                _report_service_login_expired(
-                    exc,
-                    "source_import_failed",
-                    bearer_kind=document_source_context.bearer_kind,
-                )
-            else:
-                _report_source_failure(exc, "source_import_failed")
-            logger.warning(
-                "Document-source identifier import failed for %s: %s",
-                normalized.normalized,
+        if isinstance(exc, DocumentSourceLoginExpired):
+            _report_service_login_expired(
                 exc,
-                extra={"sentry_skip_event": True},
+                "source_import_failed",
+                bearer_kind=bearer_kind,
             )
-            return IdentifierImportItemResult(
-                identifier=normalized.original,
-                normalized_identifier=normalized.normalized,
-                status="error",
-                error_code="document_source_unavailable",
-                message="Document-source lookup is unavailable.",
-            )
-        finally:
-            await _close_provider(
-                provider,
-                operation="source_import_provider_close_failed",
-            )
+        else:
+            _report_source_failure(exc, "source_import_failed")
+        logger.warning(
+            "Document-source identifier import failed for %s: %s",
+            normalized.normalized,
+            exc,
+            extra={"sentry_skip_event": True},
+        )
+        return IdentifierImportItemResult(
+            identifier=normalized.original,
+            normalized_identifier=normalized.normalized,
+            status="error",
+            error_code="document_source_unavailable",
+            message="Document-source lookup is unavailable.",
+        )
 
     async def _persist_pdf_backed_import(
         self,
@@ -1244,7 +1351,7 @@ class IdentifierImportService:
         normalized: NormalizedSourceIdentifier,
         user: Mapping[str, Any],
         db_user: Any,
-        source_pdf_bytes: bytes,
+        pdf: _DownloadedPDF,
         decision: ReferenceImportDecision,
         source_provenance: Mapping[str, Any],
         curator_token: str,
@@ -1264,15 +1371,12 @@ class IdentifierImportService:
             or reference_title
             or f"{normalized.normalized.replace(':', '_')}.pdf"
         )
-        saved_path = _write_source_pdf(
-            base_storage=base_storage,
-            user_sub=user_sub,
-            document_id=document_id,
-            filename=filename,
-            content=source_pdf_bytes,
-        )
+        doc_dir = ensure_writable_directory(base_storage / user_sub / document_id)
+        saved_path = doc_dir / filename
+        with pdf.file, saved_path.open("wb") as destination:
+            shutil.copyfileobj(pdf.file, destination)
         file_size_bytes = saved_path.stat().st_size
-        raw_checksum = hashlib.sha256(source_pdf_bytes).hexdigest()
+        raw_checksum = pdf.checksum
         scoped_file_hash = hashlib.sha256(f"{db_user.id}:{raw_checksum}".encode()).hexdigest()
         created_weaviate_document = False
 
@@ -1495,32 +1599,34 @@ class IdentifierImportService:
             source_provenance=source_provenance,
         )
 
-    async def _find_active_source_duplicate(
-        self,
-        *,
-        user_id: int,
-        user_sub: str,
-        source_provider: str,
-        source_provenance: Mapping[str, Any],
-    ) -> Any | None:
+    async def _source_duplicate_result(
+        self, normalized: NormalizedSourceIdentifier, decision: ReferenceImportDecision,
+        source_provenance: Mapping[str, Any], user_id: int, user_sub: str,
+    ) -> IdentifierImportItemResult | None:
         duplicate_session = self._session_factory()
         try:
-            existing_source_document = self._find_existing_source_document(
+            existing = self._find_existing_source_document(
                 duplicate_session,
                 user_id=user_id,
-                source_provider=source_provider,
+                source_provider=decision.provider,
                 reference_id=source_provenance.get("reference_id"),
                 reference_curie=source_provenance.get("reference_curie"),
                 converted_artifact_id=source_provenance.get("converted_artifact_id"),
                 source_md5=source_provenance.get("source_md5"),
             )
-            if existing_source_document:
-                existing_source_document = await self._resolve_phantom_duplicate(
+            if existing:
+                existing = await self._resolve_phantom_duplicate(
                     duplicate_session,
-                    existing_source_document,
+                    existing,
                     user_sub=user_sub,
                 )
-            return existing_source_document
+            if existing is None:
+                return None
+            return IdentifierImportItemResult(
+                identifier=normalized.original, normalized_identifier=normalized.normalized, status="duplicate",
+                message="This provider document has already been imported.", existing_document_id=str(existing.id),
+                filename=getattr(existing, "filename", None), source_provenance=source_provenance,
+            )
         finally:
             duplicate_session.close()
 
@@ -2112,20 +2218,6 @@ def _safe_pdf_filename(value: str | None) -> str:
     if not filename.lower().endswith(".pdf"):
         filename = f"{filename}.pdf"
     return filename[:255]
-
-
-def _write_source_pdf(
-    *,
-    base_storage: Path,
-    user_sub: str,
-    document_id: str,
-    filename: str,
-    content: bytes,
-) -> Path:
-    doc_dir = ensure_writable_directory(base_storage / user_sub / document_id)
-    saved_path = doc_dir / filename
-    saved_path.write_bytes(content)
-    return saved_path
 
 
 def _cleanup_saved_pdf(

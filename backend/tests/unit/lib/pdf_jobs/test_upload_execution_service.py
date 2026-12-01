@@ -3735,6 +3735,7 @@ async def test_a_request_with_one_import_keeps_nothing_alive(monkeypatch):
     )
 
     await background_tasks()
+    await background_tasks()  # Replaying the dispatched task also has no queued peers.
 
     assert touched == []
 
@@ -3813,7 +3814,7 @@ def _forget(service):
     import gc
 
     gc.collect()
-    return dict(service._queues_by_job)
+    return dict(service._queues_by_request)
 
 
 @pytest.mark.asyncio
@@ -3830,11 +3831,10 @@ async def test_queue_bookkeeping_is_dropped_when_the_first_task_raises(monkeypat
             background_tasks=background_tasks, request=_queued_request(job_id)
         )
 
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(RuntimeError):
         await background_tasks()  # Starlette skips job-2 and job-3
-    del raised, background_tasks
-
-    assert _forget(service) == {}
+    # Even a retained request traceback must not keep a service registration.
+    assert not service._queues_by_request
 
 
 @pytest.mark.asyncio
