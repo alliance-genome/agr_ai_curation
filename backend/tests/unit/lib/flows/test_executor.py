@@ -8389,8 +8389,13 @@ async def test_expected_review_stop_emits_typed_terminal_without_error_report(mo
     supervisor = MagicMock(name='Configured supervisor')
     supervisor._flow_unavailable_steps = []
     state = _make_flow_execution_state(ordered_tool_names=['ask_gene_specialist'])
-    state['pending_review'] = SimpleNamespace(record=SimpleNamespace(extraction_result_id='saved-record') if saved else None, step_id='saved-step',
-                                             reference=lambda record: {'episode_id': 'saved-episode'})
+    record = SimpleNamespace(
+        extraction_result_id='saved-record', adapter_key='fixture', agent_key='extract',
+        candidate_count=1, trace_id=None,
+    ) if saved else None
+    state['pending_review'] = SimpleNamespace(
+        record=record, step_id='saved-step', reference=lambda record: {'episode_id': 'saved-episode'},
+    )
     supervisor._flow_execution_state = state
     monkeypatch.setattr('src.lib.flows.executor.create_flow_supervisor', lambda **kw: supervisor)
     monkeypatch.setattr('src.lib.flows.executor.build_flow_prompt', lambda *a, **kw: 'Run saved flow')

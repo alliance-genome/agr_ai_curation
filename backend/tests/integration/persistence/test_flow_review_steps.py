@@ -33,17 +33,21 @@ def test_concurrent_claim_never_resubmits_and_contract_is_immutable(scope):
 
 
 def test_saved_extraction_remains_pending_until_actual_decisions(planned):
+    from src.lib.domain_envelopes.persistence import DomainEnvelopeCheckpointRequest
+
     item = planned
     step = flow_steps.claim(item.scope, run_id=uuid4().hex, node_id="extract", contract={"extractor": "saved"})
     bound = flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, scope_id=item.scope_id)
     assert bound["state"] == "review_pending"
     assert flow_steps.bind(item.scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, scope_id=item.scope_id) == bound
+    checkpoint = DomainEnvelopeCheckpointRequest(project_key="fixture", envelope=item.plan.envelope,
+                                                expected_revision=0, source_extraction_result_id=uuid4())
     with pytest.raises(admission.ReviewStopped, match="flow_review_pending"):
-        flow_steps.finish(item.scope, step["step_id"], outcome={"message": "All good"})
+        flow_steps.finish(item.scope, step["step_id"], checkpoint=checkpoint)
     stopped = flow_steps.stop(item.scope, step["step_id"], reason="review_pending")
     assert stopped["artifact_id"] == item.aid and stopped["episode_id"] == item.ep
     with pytest.raises(store.HistoryConflict, match="cannot complete"):
-        flow_steps.finish(item.scope, step["step_id"], outcome={})
+        flow_steps.finish(item.scope, step["step_id"], checkpoint=checkpoint)
 
 
 @pytest.mark.asyncio

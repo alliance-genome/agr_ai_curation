@@ -616,10 +616,8 @@ async def _run_streaming_specialist_tool(
 ) -> str:
     """Run a specialist through the streaming event wrapper."""
 
-    # Reuse the supervisor run's RunConfig (which carries the per-request warm
-    # websocket provider) so the nested specialist run shares the same authenticated
-    # WebSocket connection instead of opening a new one. The SDK threads the parent
-    # run's RunConfig via the tool context in openai-agents 0.17+.
+    # The SDK passes the parent RunConfig via the tool context. The specialist
+    # selects its provider once its invocation's tool surface has been compiled.
     effective_run_config = getattr(ctx, "run_config", None) or run_config
     input_rejection = _specialist_query_input_rejection(query, input_validation)
     if input_rejection is not None:
@@ -640,20 +638,6 @@ async def _run_streaming_specialist_tool(
             if validated_handoff_callback is not None:
                 validated_handoff_callback(handoff)
 
-        run_config_for_specialist = effective_run_config
-        isolated_resources = None
-        close_isolated_resources = None
-        if isolate_run_config:
-            from src.lib.openai_agents.runner import (
-                build_isolated_openai_run_config as _build_isolated_openai_run_config,
-                close_owned_openai_resources as _close_owned_openai_resources,
-            )
-
-            run_config_for_specialist, isolated_resources = (
-                _build_isolated_openai_run_config(effective_run_config)
-            )
-            close_isolated_resources = _close_owned_openai_resources
-
         try:
             specialist_input = _build_specialist_input(
                 query=query,
@@ -663,7 +647,8 @@ async def _run_streaming_specialist_tool(
                 agent=agent,
                 input_text=specialist_input,
                 specialist_name=specialist_name,
-                run_config=run_config_for_specialist,
+                run_config=effective_run_config,
+                isolate_run_config=isolate_run_config,
                 tool_name=tool_name,  # Pass tool_name for batching nudge tracking
                 inline_chat_persistence=inline_chat_persistence,
                 validated_handoff_callback=(
@@ -678,13 +663,6 @@ async def _run_streaming_specialist_tool(
         except SpecialistOutputError as exc:
             exc.tool_name = tool_name
             raise
-        finally:
-            if isolated_resources is not None and close_isolated_resources is not None:
-                await close_isolated_resources(
-                    isolated_resources,
-                    trace_id=get_current_trace_id(),
-                    user_id=get_current_user_id(),
-                )
 
     # In standard chat the supervisor is built fresh per turn with a ledger
     # closed over here (NOT a tool argument, so the model-visible schema stays
@@ -901,8 +879,7 @@ def _create_streaming_tool(
             so flows do not leave shadow CHAT rows alongside their own FLOW-source rows.
         isolate_run_config: When True, clone the parent RunConfig onto a fresh OpenAI
             provider for this invocation and close it after the specialist stream drains.
-            Flow steps use this so each step owns its WebSocket lifecycle, while chat
-            keeps warm provider reuse across a single turn.
+            Flow steps require isolation even when all their tools are eager.
         input_validation: Optional package-owned validation rules applied to the
             supervisor delegation before any nested specialist work starts.
         propagate_errors: When True, disable the Agents SDK's default conversion of

@@ -1,5 +1,6 @@
 import type { BatchSummary, BatchListResponse } from '../types/batch';
-import React, { useState, useEffect } from 'react';
+import { subscribeToBatchProgress } from './batchProgressStream';
+import React, { useCallback, useRef, useState, useEffect } from 'react';
 import {
   Box,
   Paper,
@@ -268,6 +269,29 @@ interface BatchOutputBranch {
   } | null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBatchOutputBranch(value: unknown): value is BatchOutputBranch {
+  if (!isRecord(value)) return false;
+
+  const optionalString = (field: unknown) => field === undefined || typeof field === 'string';
+  const output = value.output;
+  if (output != null && !(isRecord(output)
+    && optionalString(output.type)
+    && optionalString(output.extraction_outcome)
+    && optionalString(output.formatter_node_id))) {
+    return false;
+  }
+  return typeof value.source_node_id === 'string'
+    && typeof value.output_node_id === 'string'
+    && (value.status === 'completed' || value.status === 'missing')
+    && optionalString(value.formatter_label)
+    && optionalString(value.source_label)
+    && optionalString(value.failure_reason);
+}
+
 export interface BatchDocument {
   id: string;
   document_id: string;
@@ -385,13 +409,11 @@ const BatchPage: React.FC = () => {
   // Audit events - with localStorage persistence
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
 
-  // Helper to save audit events to localStorage
-  const saveAuditEventsToStorage = (batchId: string, events: AuditEvent[]) => {
-    safeSetJson(() => window.localStorage, buildBatchAuditStorageKey(batchId), events, {
-      owner: 'batch',
-      workflowCritical: true,
-    });
-  };
+  const auditEventsRef = useRef<AuditEvent[]>([]);
+  const replaceAuditEvents = useCallback((events: AuditEvent[]) => {
+    auditEventsRef.current = events;
+    setAuditEvents(events);
+  }, []);
 
   // Helper to load audit events from localStorage
   const loadAuditEventsFromStorage = (batchId: string): AuditEvent[] => {
@@ -533,52 +555,27 @@ const BatchPage: React.FC = () => {
     }
   };
 
-  // Track active batch ID and EventSource for SSE
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
-  const [eventSource, setEventSource] = useState<EventSource | null>(null);
 
-  // Cleanup EventSource on unmount
+  const addAuditEvent = useCallback((event: Omit<AuditEvent, 'id'>, snapshotId?: string) => {
+    const previous = auditEventsRef.current;
+    if (snapshotId && previous.some(entry => entry.id === snapshotId)) return;
+    const updated = [...previous, { ...event, id: snapshotId ?? generateAuditEventId('batch-audit') }];
+    replaceAuditEvents(updated);
+    safeSetJson(() => window.localStorage, buildBatchAuditStorageKey(event.sessionId), updated, {
+      owner: 'batch',
+      workflowCritical: true,
+    });
+  }, [replaceAuditEvents]);
+
   useEffect(() => {
-    return () => {
-      if (eventSource) {
-        eventSource.close();
-      }
-    };
-  }, [eventSource]);
+    if (batchState.status !== 'running' || !activeBatchId) return;
+    const batchId = activeBatchId;
 
-  // Helper to add an audit event
-  // Add audit event and persist to localStorage
-  const addAuditEvent = (event: Omit<AuditEvent, 'id'>, batchId?: string) => {
-    const newEvent: AuditEvent = {
-      ...event,
-      id: generateAuditEventId('batch-audit'),
-    };
-    setAuditEvents(prev => {
-      const updated = [...prev, newEvent];
-      // Persist to localStorage if we have a batch ID
-      const storageKey = batchId || activeBatchId;
-      if (storageKey) {
-        saveAuditEventsToStorage(storageKey, updated);
-      }
-      return updated;
-    });
-  };
-
-  // Connect to SSE stream for batch progress
-  const connectToSSE = (batchId: string) => {
-    // CR-6: Close existing connection before opening a new one to prevent memory leaks
-    if (eventSource) {
-      eventSource.close();
-      setEventSource(null);
-    }
-
-    const es = new EventSource(`/api/batches/${batchId}/stream`, {
-      withCredentials: true,
-    });
-
-    es.onmessage = (event) => {
+    return subscribeToBatchProgress(batchId, (event, stop) => {
       try {
         const data = JSON.parse(event.data) as BatchStreamEvent;
+        requireBatchEventString(data?.type, 'type', 'Batch stream');
 
         // Handle batch-specific events (from DB polling)
         switch (data.type) {
@@ -593,15 +590,15 @@ const BatchPage: React.FC = () => {
               'failed_documents',
               data.type,
             );
-            setBatchState(prev => ({
-              ...prev,
+            const counts = {
               completedCount: completedDocuments,
               failedCount: failedDocuments,
-              reviewPendingCount: requireBatchEventNumber(data.review_pending_documents, "review_pending_documents", data.type),
-              reviewExhaustedCount: requireBatchEventNumber(data.review_exhausted_documents, "review_exhausted_documents", data.type),
-              interruptedCount: requireBatchEventNumber(data.interrupted_documents, "interrupted_documents", data.type),
-            }));
-            break;
+              reviewPendingCount: requireBatchEventNumber(data.review_pending_documents, 'review_pending_documents', data.type),
+              reviewExhaustedCount: requireBatchEventNumber(data.review_exhausted_documents, 'review_exhausted_documents', data.type),
+              interruptedCount: requireBatchEventNumber(data.interrupted_documents, 'interrupted_documents', data.type),
+            };
+            setBatchState(prev => ({ ...prev, ...counts }));
+            return true; // Accepted the progress snapshot that starts each subscription.
           }
 
           case 'DOCUMENT_STATUS': {
@@ -610,10 +607,15 @@ const BatchPage: React.FC = () => {
             const docPosition = requireBatchEventNumber(data.position, 'position', data.type);
             const docTitle = `Document ${docPosition + 1}`; // Default title
             const resultFiles = requireBatchResultFiles(data.result_files, docId);
+            const branches = data.output_branches;
+            if (branches !== undefined && !(Array.isArray(branches) && branches.every(isBatchOutputBranch))) {
+              throw new Error(`DOCUMENT_STATUS event for ${docId} has corrupted output_branches`);
+            }
             const setAside = readBatchSetAside(docStatus, data.review_details, docId);
 
-            // CR-7: Add audit events outside state setter to avoid stale closure issues
-            // State setter callbacks should be pure functions
+            // Reconnects repeat durable document statuses. Use the same audit ID on replay.
+            const batchDocId = requireBatchEventString(data.batch_document_id, 'batch_document_id', data.type);
+            const statusAuditId = `batch-document:${batchDocId}:${docStatus}`;
             if (docStatus === 'processing') {
               addAuditEvent({
                 type: 'TOOL_START',
@@ -624,7 +626,7 @@ const BatchPage: React.FC = () => {
                   friendlyName: `Processing: ${docTitle}`,
                   agent: 'Batch Processor',
                 },
-              });
+              }, statusAuditId);
             } else if (docStatus === 'completed') {
               addAuditEvent({
                 type: 'TOOL_COMPLETE',
@@ -636,14 +638,14 @@ const BatchPage: React.FC = () => {
                   success: true,
                   agent: 'Batch Processor',
                 },
-              });
+              }, statusAuditId);
               if (setAside) {
                 addAuditEvent({
                   type: 'DOMAIN_WARNING',
                   timestamp: new Date(),
                   sessionId: batchId,
                   details: { message: setAsideAuditMessage(docTitle, setAside) },
-                });
+                }, `${statusAuditId}:set-aside`);
               }
             } else if (docStatus === 'failed') {
               addAuditEvent({
@@ -657,7 +659,7 @@ const BatchPage: React.FC = () => {
                   error: requireBatchEventString(data.error_message, 'error_message', data.type),
                   agent: 'Batch Processor',
                 },
-              });
+              }, statusAuditId);
             }
 
             // Update document state separately
@@ -670,7 +672,7 @@ const BatchPage: React.FC = () => {
                     status: docStatus,
                     result_files: resultFiles,
                     output_status: data.output_status ?? d.output_status,
-                    output_branches: data.output_branches ?? d.output_branches,
+                    output_branches: branches ?? d.output_branches,
                     error_message: data.error_message ?? d.error_message,
                     processing_time_ms: data.processing_time_ms ?? d.processing_time_ms,
                     trace_id: data.trace_id ?? d.trace_id,
@@ -731,8 +733,7 @@ const BatchPage: React.FC = () => {
               failedCount: failedDocs,
               reviewPendingCount: reviewPending, reviewExhaustedCount: reviewExhausted, interruptedCount: interrupted,
             }));
-            es.close();
-            setEventSource(null);
+            stop();
             // Show toast notification
             if (status === 'cancelled') {
               setSnackbar({
@@ -778,8 +779,8 @@ const BatchPage: React.FC = () => {
               },
             });
             console.error('Batch stream error:', errorMessage);
-            es.close();
-            setEventSource(null);
+            // A server-side stream failure can also end with a transport EOF.
+            // Keep observing so the normal reconnect restores the batch snapshot.
             break;
           }
 
@@ -840,21 +841,12 @@ const BatchPage: React.FC = () => {
           },
         });
         setSnackbar({ open: true, message, severity: 'error' });
-        es.close();
-        setEventSource(null);
       }
-    };
+      return false;
+    });
+  }, [activeBatchId, batchState.status, addAuditEvent]);
 
-    es.onerror = (error) => {
-      console.error('SSE connection error:', error);
-      es.close();
-      setEventSource(null);
-    };
-
-    setEventSource(es);
-  };
-
-  // Auto-resume running batch on mount (must be after connectToSSE is defined)
+  // Auto-resume running batch on mount
   useEffect(() => {
     // Only auto-resume once, and only if we're not already viewing a batch
     if (hasAutoResumed || loadingRecentBatches || activeBatchId || batchState.status !== 'setup') {
@@ -876,7 +868,7 @@ const BatchPage: React.FC = () => {
 
           setActiveBatchId(runningBatch.id);
           setBatchState({
-            status: 'running',
+            status: batch.status === 'pending' ? 'running' : batch.status,
             documents: batch.documents.map(mapBatchDocument),
             selectedFlowId: batch.flow_id,
             flowValidation: null,
@@ -889,13 +881,7 @@ const BatchPage: React.FC = () => {
           });
 
           // Load saved audit events from localStorage
-          const savedEvents = loadAuditEventsFromStorage(runningBatch.id);
-          if (savedEvents.length > 0) {
-            setAuditEvents(savedEvents);
-          }
-
-          // Connect to SSE for live updates
-          connectToSSE(runningBatch.id);
+          replaceAuditEvents(loadAuditEventsFromStorage(runningBatch.id));
         } catch (error) {
           console.error('Failed to auto-resume batch:', error);
         }
@@ -910,6 +896,7 @@ const BatchPage: React.FC = () => {
       return;
     }
 
+    setActiveBatchId(null);
     setBatchState(prev => ({ ...prev, status: 'running' }));
 
     try {
@@ -941,6 +928,7 @@ const BatchPage: React.FC = () => {
       // Store batch ID and connect to SSE for real-time updates
       setActiveBatchId(batch.id);
 
+      replaceAuditEvents([]);
       // Add initial audit event for batch start
       addAuditEvent({
         type: 'SUPERVISOR_START',
@@ -950,9 +938,6 @@ const BatchPage: React.FC = () => {
           message: `Starting batch processing: ${selectedDocumentIds.length} documents`,
         },
       });
-
-      connectToSSE(batch.id);
-
     } catch (error) {
       console.error('Failed to start batch:', error);
       setBatchState(prev => ({ ...prev, status: 'setup' }));
@@ -1144,8 +1129,7 @@ const BatchPage: React.FC = () => {
 
       // Update batch state with the loaded batch
       setBatchState({
-        status: batch.status === 'running' ? 'running' :
-                batch.status === 'cancelled' ? 'cancelled' : 'completed',
+        status: batch.status === 'pending' ? 'running' : batch.status,
         documents: batch.documents.map(mapBatchDocument),
         selectedFlowId: batch.flow_id,
         flowValidation: null,
@@ -1158,13 +1142,7 @@ const BatchPage: React.FC = () => {
       });
 
       // Load saved audit events from localStorage
-      const savedEvents = loadAuditEventsFromStorage(batchId);
-      setAuditEvents(savedEvents);
-
-      // If the batch is still running, connect to SSE
-      if (batch.status === 'running' || batch.status === 'pending') {
-        connectToSSE(batchId);
-      }
+      replaceAuditEvents(loadAuditEventsFromStorage(batchId));
     } catch (error) {
       console.error('Error loading batch:', error);
       setSnackbar({
@@ -1766,7 +1744,7 @@ const BatchPage: React.FC = () => {
                 durableReconciliationVersion={0}
                 initialEvents={auditEvents}
                 onClear={() => {
-                  setAuditEvents([]);
+                  replaceAuditEvents([]);
                   if (activeBatchId) {
                     clearAuditEventsFromStorage(activeBatchId);
                   }

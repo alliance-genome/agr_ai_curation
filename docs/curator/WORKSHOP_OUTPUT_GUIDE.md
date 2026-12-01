@@ -32,7 +32,8 @@ with each record. None of them is added unless you choose it.
   file is still written. Records that were set aside are in your file only when
   your output includes Review status; otherwise they are left out, and the run
   tells you how many were left out. You can always read them, with the
-  reviewer's reason, from the run's set-aside records view.
+  reviewer's reason, from the run's set-aside records view. If a set-aside
+  answer added another record, the batch row counts both records.
 - **Review reason**: why the reviewer, or you, accepted the record, in their own
   words. When a validator checked some of the record's values, the reviewer
   accepts each checked value on its own, and each reason is shown after the name

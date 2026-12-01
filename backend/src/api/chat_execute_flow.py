@@ -999,6 +999,7 @@ async def execute_flow_endpoint(
         transcript_rows: List[ExecuteFlowTranscriptRow] = []
         run_started_event: Optional[Dict[str, Any]] = None
         user_stop = False
+        incomplete_review: dict[str, Any] = {}
 
         set_sentry_transaction_identifiers(
             session_id=current_session_id,
@@ -1019,6 +1020,7 @@ async def execute_flow_endpoint(
                 active_groups=active_groups,
                 flow_run_id=prepared_turn.flow_run_id,
                 cost_run_id=current_turn_id,
+                on_incomplete_review=incomplete_review.update,
                 trace_context=(
                     {"trace_id": prepared_turn.resume_trace_id}
                     if prepared_turn.resume_trace_id
@@ -1339,12 +1341,28 @@ async def execute_flow_endpoint(
                 message=run_error_message,
                 error_type="FlowCancelled" if user_stop else type(exc).__name__,
             )
+            terminal_events = [run_error_event] if user_stop else [supervisor_error_event, run_error_event]
+            if incomplete_review:
+                extraction_result_refs = incomplete_review["extraction_result_refs"]
+                adapter_keys = incomplete_review["adapter_keys"]
+                terminal_events.append(
+                    _stream_event_payload(
+                        "FLOW_FINISHED",
+                        session_id=current_session_id,
+                        turn_id=current_turn_id,
+                        trace_id=trace_id,
+                        **incomplete_review,
+                        status="failed",
+                        output_status="partial" if outcome.retained_file_events() else "none",
+                        failure_reason=run_error_message,
+                    )
+                )
             outcome.replace_with_failure(
                 run_error_message,
                 failure_type=type(exc).__name__,
                 phase="event_generator",
                 provider=failure_provider,
-                terminal_events=([run_error_event] if user_stop else [supervisor_error_event, run_error_event]),
+                terminal_events=terminal_events,
             )
             await executable_run_manager.set_outcome_status(run_id, "failed")
 

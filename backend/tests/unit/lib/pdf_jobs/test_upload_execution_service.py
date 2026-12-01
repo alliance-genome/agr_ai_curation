@@ -4606,6 +4606,10 @@ async def test_overlapping_replay_for_same_job_id_cannot_clobber_ingesting_markd
     failed_events = []
     entered_selection = asyncio.Event()
     allow_selection_finish = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    timeout_seconds = 0.08
+    monkeypatch.setattr(loop, "time", lambda: now)
     selected_artifact = SourceArtifact(
         provider="abc_literature",
         artifact_id="md-1",
@@ -4633,15 +4637,17 @@ async def test_overlapping_replay_for_same_job_id_cannot_clobber_ingesting_markd
         await allow_selection_finish.wait()
         return selected_artifact, ()
 
-    async def _hang_during_ingestion(self, request, *, skip_replay_guard=False):
-        del self, request, skip_replay_guard
-        await asyncio.sleep(10)
+    async def _expire_during_ingestion(self, request, *, skip_replay_guard=False):
+        nonlocal now
+        # Only expire the worker's wait_for deadline after replay and selection finish.
+        now += timeout_seconds
+        await loop.create_future()
 
     service = UploadExecutionService(
         pipeline_tracker=_Tracker(),
         document_source_provider_factory=lambda: _Provider(),
     )
-    monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: 0.08)
+    monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: timeout_seconds)
     monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
     monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", _get_job_by_id)
     monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_kwargs: None)
@@ -4652,7 +4658,7 @@ async def test_overlapping_replay_for_same_job_id_cannot_clobber_ingesting_markd
         _select_then_wait,
     )
     monkeypatch.setattr(UploadExecutionService, "_sync_provider_conversion_sql_selection", AsyncMock(return_value=None))
-    monkeypatch.setattr(UploadExecutionService, "_execute_provider_markdown_unbounded", _hang_during_ingestion)
+    monkeypatch.setattr(UploadExecutionService, "_execute_provider_markdown_unbounded", _expire_during_ingestion)
     monkeypatch.setattr(service_module.pdf_job_service, "mark_failed", lambda **kwargs: failed_events.append(kwargs))
     monkeypatch.setattr(service_module, "update_document_status_detailed", AsyncMock(return_value={"success": True}))
     monkeypatch.setattr(UploadExecutionService, "_sync_provider_conversion_sql_failure", AsyncMock(return_value=None))

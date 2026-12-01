@@ -448,47 +448,41 @@ def test_specialist_input_does_not_duplicate_embedded_long_request():
 
 
 @pytest.mark.asyncio
-async def test_flow_streaming_tool_uses_isolated_run_config_and_closes(monkeypatch):
-    supervisor = _supervisor_module()
-    from src.lib.openai_agents import runner
+@pytest.mark.parametrize("stream_fails", [False, True], ids=["success", "error"])
+async def test_flow_streaming_tool_owns_provider_until_stream_finishes(monkeypatch, stream_fails):
+    from unittest.mock import MagicMock
 
-    parent_config = runner.RunConfig(
-        model_provider=object(),
-        tracing_disabled=True,
-        trace_include_sensitive_data=True,
-    )
-    child_config = runner.RunConfig(
-        model_provider=object(),
-        tracing_disabled=True,
-        trace_include_sensitive_data=True,
-    )
+    from agents import Agent
+    from src.lib.openai_agents import runner, streaming_tools
+
+    supervisor = _supervisor_module()
+    parent_config = runner.RunConfig(model_provider=object(), tracing_disabled=True)
+    child_config = runner.RunConfig(model_provider=object(), tracing_disabled=True)
     resources = object()
     calls = []
-    captured = {}
 
-    def _build_isolated(parent):
+    def build_isolated(parent):
         calls.append(("build", parent))
         return child_config, resources
 
-    async def _close_isolated(close_resources, **kwargs):
-        calls.append(("close", close_resources, kwargs))
+    async def close_isolated(owned, **context):
+        calls.append(("close", owned, context))
 
-    async def _run_specialist_with_events(**kwargs):
-        captured.update(kwargs)
-        return "flow step output"
+    def run_streamed(agent, *, input, max_turns, run_config):
+        calls.append(("stream", input, run_config.model_provider))
+        result = MagicMock(final_output="flow step output", new_items=[])
+        if stream_fails:
+            result.stream_events.return_value.__aiter__.side_effect = RuntimeError("specialist failed")
+        return result
 
-    monkeypatch.setattr(runner, "build_isolated_openai_run_config", _build_isolated)
-    monkeypatch.setattr(runner, "close_owned_openai_resources", _close_isolated)
-    monkeypatch.setattr(
-        supervisor,
-        "run_specialist_with_events",
-        _run_specialist_with_events,
-    )
-    monkeypatch.setattr(supervisor, "get_current_trace_id", lambda: "trace-1")
-    monkeypatch.setattr(supervisor, "get_current_user_id", lambda: "user-1")
+    monkeypatch.setattr(runner, "build_isolated_openai_run_config", build_isolated)
+    monkeypatch.setattr(runner, "close_owned_openai_resources", close_isolated)
+    monkeypatch.setattr(streaming_tools.Runner, "run_streamed", run_streamed)
+    monkeypatch.setattr(streaming_tools, "get_current_trace_id", lambda: "trace-1")
+    monkeypatch.setattr(streaming_tools, "get_current_user_id", lambda: "user-1")
 
     tool = supervisor._create_streaming_tool(
-        agent=SimpleNamespace(name="Flow Specialist"),
+        agent=Agent(name="Flow Specialist", instructions="Extract.", tools=[]),
         tool_name="run_flow_specialist",
         tool_description="Run flow specialist",
         specialist_name="Flow Specialist",
@@ -496,84 +490,18 @@ async def test_flow_streaming_tool_uses_isolated_run_config_and_closes(monkeypat
         isolate_run_config=True,
         propagate_errors=True,
     )
+    arguments = json.dumps({"query": "extract this"})
+    invoke = tool.on_invoke_tool(tool_context(tool.name, arguments, run_config=parent_config), arguments)
+    if stream_fails:
+        with pytest.raises(RuntimeError, match="specialist failed"):
+            await invoke
+    else:
+        assert await invoke == "flow step output"
 
-    output = await tool.on_invoke_tool(
-        tool_context("run_flow_specialist", run_config=parent_config),
-        json.dumps({"query": "extract this"}),
-    )
-
-    assert output == "flow step output"
-    # Flow node queries remain authoritative and are not wrapped in the chat-only
-    # user-request contract.
-    assert captured["input_text"] == "extract this"
-    assert captured["run_config"] is child_config
-    assert captured["inline_chat_persistence"] is False
     assert calls == [
         ("build", parent_config),
-        (
-            "close",
-            resources,
-            {"trace_id": "trace-1", "user_id": "user-1"},
-        ),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_flow_streaming_tool_closes_isolated_provider_after_error(monkeypatch):
-    supervisor = _supervisor_module()
-    from src.lib.openai_agents import runner
-
-    parent_config = runner.RunConfig(
-        model_provider=object(),
-        tracing_disabled=True,
-        trace_include_sensitive_data=True,
-    )
-    child_config = runner.RunConfig(
-        model_provider=object(),
-        tracing_disabled=True,
-        trace_include_sensitive_data=True,
-    )
-    resources = object()
-    close_calls = []
-
-    def _build_isolated(parent):
-        assert parent is parent_config
-        return child_config, resources
-
-    async def _close_isolated(close_resources, **kwargs):
-        close_calls.append((close_resources, kwargs))
-
-    async def _run_specialist_with_events(**_kwargs):
-        raise RuntimeError("specialist failed")
-
-    monkeypatch.setattr(runner, "build_isolated_openai_run_config", _build_isolated)
-    monkeypatch.setattr(runner, "close_owned_openai_resources", _close_isolated)
-    monkeypatch.setattr(
-        supervisor,
-        "run_specialist_with_events",
-        _run_specialist_with_events,
-    )
-    monkeypatch.setattr(supervisor, "get_current_trace_id", lambda: "trace-1")
-    monkeypatch.setattr(supervisor, "get_current_user_id", lambda: "user-1")
-
-    tool = supervisor._create_streaming_tool(
-        agent=SimpleNamespace(name="Flow Specialist"),
-        tool_name="run_flow_specialist",
-        tool_description="Run flow specialist",
-        specialist_name="Flow Specialist",
-        inline_chat_persistence=False,
-        isolate_run_config=True,
-        propagate_errors=True,
-    )
-
-    with pytest.raises(RuntimeError, match="specialist failed"):
-        await tool.on_invoke_tool(
-            tool_context("run_flow_specialist", run_config=parent_config),
-            json.dumps({"query": "extract this"}),
-        )
-
-    assert close_calls == [
-        (resources, {"trace_id": "trace-1", "user_id": "user-1"}),
+        ("stream", "extract this", child_config.model_provider),
+        ("close", resources, {"trace_id": "trace-1", "user_id": "user-1"}),
     ]
 
 
