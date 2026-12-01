@@ -1387,7 +1387,10 @@ async def test_chat_endpoint_releases_turn_claim_after_flow_context_failure(monk
     )
 
     async def _execute_flow(**_kwargs):
-        yield {"type": "CHAT_OUTPUT_READY", "details": {"output": "flow answer"}}
+        yield {"type": "CHAT_OUTPUT_READY", "details": {
+            "output": "flow answer", "formatter_node_id": "table", "flow_run_id": "flow-run-context",
+            "document_id": None, "set_aside": {"included": 0, "left_out": 1, "included_keys": []},
+        }}
         yield {
             "type": "FLOW_FINISHED",
             "data": {"status": "completed", "extraction_result_refs": []},
@@ -1427,6 +1430,10 @@ async def test_chat_endpoint_releases_turn_claim_after_flow_context_failure(monk
     assert context_attempts == 2
     assert result.response == "flow answer"
     assert result.session_id == "session-flow-context"
+    assert repository.append_calls[-1]["payload_json"]["set_aside_notices"] == [{
+        "content_end_utf16": len(result.response), "formatter_node_id": "table", "flow_run_id": "flow-run-context",
+        "document_id": None, "set_aside": {"included": 0, "left_out": 1},
+    }]
     assert claim_key not in chat._LOCAL_NON_STREAM_TURN_OWNERS
 
 
@@ -2741,6 +2748,10 @@ def test_serialize_session_raises_when_chat_kind_is_missing():
 
 
 def test_serialize_message_omits_internal_flow_summary_payload_keys():
+    notices = [{
+        "content_end_utf16": 5, "formatter_node_id": "chat", "flow_run_id": "run", "document_id": None,
+        "set_aside": {"included": 0, "left_out": 2},
+    }]
     record = ChatMessageRecord(
         message_id=uuid4(),
         session_id="session-flow-detail",
@@ -2748,10 +2759,11 @@ def test_serialize_message_omits_internal_flow_summary_payload_keys():
         turn_id="turn-flow-1",
         role="flow",
         message_type=chat.FLOW_SUMMARY_MESSAGE_TYPE,
-        content="Selected TP53 for highest evidence confidence.",
+        content="Table",
         payload_json={
             "flow_id": "flow-1",
             "status": "completed",
+            "set_aside_notices": notices,
             chat.FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY: "Flow refs: flow_run_id=flow-run-1",
             chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: [{"type": "FLOW_FINISHED"}],
         },
@@ -2764,6 +2776,7 @@ def test_serialize_message_omits_internal_flow_summary_payload_keys():
     assert payload.payload_json == {
         "flow_id": "flow-1",
         "status": "completed",
+        "set_aside_notices": notices,
     }
 
 
@@ -2800,6 +2813,39 @@ def test_serialize_message_projects_each_chat_table_set_aside_receipt(role, mess
         {"content_end_utf16": 49, "formatter_node_id": "old", "flow_run_id": "run", "document_id": "doc",
          "set_aside": legacy},
     ]}
+
+
+@pytest.mark.asyncio
+async def test_session_history_returns_saved_assistant_table_notice(monkeypatch):
+    session = _session_record(session_id="session-table", title="Review")
+    repository = FakeChatHistoryRepository(sessions=[session])
+    db = SimpleNamespace(commit=lambda: None, rollback=lambda: None, close=lambda: None)
+    _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _db: repository)
+    _patch_chat_impl(monkeypatch, "SessionLocal", lambda: db)
+    receipt = {"included": 1, "left_out": 2, "included_keys": ["included-key"]}
+    notice = {
+        "formatter_node_id": "chat-out", "flow_run_id": "run", "document_id": "doc",
+        "set_aside": receipt,
+    }
+    saved = chat_common._persist_completed_chat_stream_turn(
+        session_id=session.session_id, user_id=session.user_auth_sub, turn_id="turn",
+        user_message="Show the table", assistant_message="Table", trace_id=None,
+        extraction_candidates=[], document_id="doc",
+        flow_terminal_events=[{"type": "CHAT_OUTPUT_READY", "details": {
+            **notice, "output": "Table", "source_node_ids": ["private-node"],
+        }}],
+    )
+    expected = [{**notice, "content_end_utf16": 5}]
+    assert saved.payload_json["set_aside_notices"] == [{
+        **notice, "content_end_utf16": 5, "set_aside": {"included": 1, "left_out": 2},
+    }]
+
+    history = await chat.get_session_history(
+        session.session_id, message_limit=50, message_cursor=None, db=db, user={"sub": session.user_auth_sub},
+    )
+    message, = history.messages
+    assert message.content == "Table"
+    assert message.payload_json == {"set_aside_notices": expected}
 
 
 @pytest.mark.asyncio
