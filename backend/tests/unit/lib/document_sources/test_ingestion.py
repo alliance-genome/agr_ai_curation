@@ -1049,7 +1049,16 @@ async def test_finalize_new_paper_writes_summed_ready_pieces_then_completes(monk
 
 
 @pytest.mark.asyncio
-async def test_slow_text_clean_up_does_not_block_the_event_loop(monkeypatch):
+async def test_import_and_frozen_preparation_share_one_responsive_cleanup_worker(
+    monkeypatch, tmp_path, record_testsuite_property,
+):
+    import asyncio
+    import threading
+    from contextlib import nullcontext
+
+    from src.lib.benchmarks import document_preparation as preparation
+    from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
+    from src.lib.observability.cost_context import cost_scope
     from tests.event_loop_responsiveness_support import (
         MAX_LOOP_STALL_SECONDS,
         busy_cpu,
@@ -1059,7 +1068,13 @@ async def test_slow_text_clean_up_does_not_block_the_event_loop(monkeypatch):
     markdown = "# Results\n\nText.\n"
     elements = [{"type": "NarrativeText", "text": "Text.", "metadata": {}}]
 
+    import_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    threads = {}
+
     def slow_clean_up(text, figure_metadata):
+        threads["import"] = threading.get_ident()
+        loop.call_soon_threadsafe(import_started.set)
         assert text == markdown
         busy_cpu()
         return elements, []
@@ -1075,18 +1090,59 @@ async def test_slow_text_clean_up_does_not_block_the_event_loop(monkeypatch):
     monkeypatch.setattr(ingestion, "index_owned_document_elements", index)
     monkeypatch.setattr(ingestion, "finalize_new_paper", AsyncMock())
 
-    result, longest_stall = await run_and_measure_longest_loop_stall(
-        ingest_provider_markdown_document(
-            ProviderMarkdownIngestionRequest(
-                document_id="doc-1", user_id="user-1", document_owner_user_id=42,
-                markdown=markdown, source_provenance=_source_provenance(markdown=markdown),
-            ),
-            weaviate_client=object(),
-        )
-    )
+    content = markdown.encode()
+    decode = preparation.decode_frozen_document
 
+    def slow_decode(*args, **kwargs):
+        threads["benchmark"] = threading.get_ident()
+        busy_cpu()
+        return decode(*args, **kwargs)
+
+    def owner_session():
+        threads["owner_sql"] = threading.get_ident()
+        session = Mock()
+        session.get.side_effect = [SimpleNamespace(is_active=True, auth_sub="user-1"), None]
+        return nullcontext(session)
+
+    monkeypatch.setattr(preparation, "decode_frozen_document", slow_decode)
+    monkeypatch.setattr(preparation, "SessionLocal", owner_session)
+    monkeypatch.setattr(preparation, "get_pdf_storage_path", lambda: str(tmp_path))
+    monkeypatch.setattr(preparation, "_insert_document", Mock(return_value=uuid.uuid4()))
+    monkeypatch.setattr(preparation, "create_document", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr(preparation, "_sync_sql_document_status", AsyncMock())
+    monkeypatch.setattr(preparation, "index_owned_document_elements", AsyncMock(return_value=1))
+    monkeypatch.setattr(preparation, "finalize_new_paper", AsyncMock())
+
+    async def prepare_during_import():
+        await asyncio.wait_for(import_started.wait(), timeout=5)
+        return await preparation.prepare_frozen_document(
+            document_id=uuid.uuid4(), content=content, content_type="text/markdown",
+            snapshot_digest=f"sha256:{hashlib.sha256(content).hexdigest()}",
+            curator=BenchmarkCuratorContext(
+                subject="user-1", auth_provider="oidc", db_user_id=42, active_groups=(),
+            ),
+            weaviate_client=object(), stage_checkpoint=AsyncMock(),
+        )
+
+    request = ProviderMarkdownIngestionRequest(
+        document_id="doc-1", user_id="user-1", document_owner_user_id=42,
+        markdown=markdown, source_provenance=_source_provenance(markdown=markdown),
+    )
+    # Supply the import's cost context so timing excludes its unrelated SQL lookup.
+    with cost_scope({"run_id": "test-run", "activity": "background"}):
+        work = asyncio.gather(
+            ingest_provider_markdown_document(request, weaviate_client=object()),
+            prepare_during_import(),
+        )
+        (result, receipt), longest_stall = await run_and_measure_longest_loop_stall(work)
+
+    assert threads["benchmark"] == threads["import"] != threading.get_ident()
+    assert threads["owner_sql"] not in (threads["benchmark"], threading.get_ident())
+    assert receipt.chunk_count == 1
+    record_testsuite_property("longest_loop_stall_seconds", longest_stall)
     assert longest_stall < MAX_LOOP_STALL_SECONDS
     assert result.element_count == 1
+    assert index.await_args is not None
     assert index.await_args.args[0] == elements
 
 

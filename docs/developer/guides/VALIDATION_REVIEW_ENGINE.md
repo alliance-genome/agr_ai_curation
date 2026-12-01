@@ -666,10 +666,15 @@ without a curator-round ancestor share one round. Within a round, new operation 
 turns, reconnects, reviewer runs, machine renewals and provider recovery do not
 replenish the follow-up. Each review packet record carries `follow_up_available`
 from `extraction_scheduling.followup_available`, the same structural conditions the
-request enforces. The targeted follow-up
-protocol stays at version 2, the text pinned in saved extractor contracts, so older
-extractions keep their follow-ups. The scope rule (a record must be shown in the
-paper to answer the question) lives in the review protocol instead.
+request enforces. The targeted follow-up protocol stays at version 2. Direct chat
+saves the configured extractor contract, including builder completion guidance.
+The runner binds tools and adds the on-demand tool note to a separate copy for
+the provider. After a restart or in a workspace round, the catalog uses the
+curator's current authenticated groups for access checks and group prompt selection.
+Catalog agents render group rules in group ID order so the same memberships
+produce the same instructions. The rebuilt extractor must match the full saved
+contract to run. The scope rule (a record must be shown in the paper to answer
+the question) lives in the review protocol instead.
 Validation remains two total scientific attempts per target/binding lineage,
 subject to the same shared 16 document/64 batch extra-attempt pools.
 

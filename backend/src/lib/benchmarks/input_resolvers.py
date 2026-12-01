@@ -343,6 +343,8 @@ class BenchmarkInputResolverCatalog:
         self, selection: BenchmarkSourcePreparationRequest, *,
         request_context: BenchmarkSourceRequestContext,
     ) -> MaterializedBenchmarkInput:
+        from src.lib.pipeline.text_cleanup import run_text_cleanup
+
         resolver = self._selection_resolver(selection, request_context)
         if not isinstance(resolver, PreparableBenchmarkSource):
             raise BenchmarkSourceError("unsupported_operation", "Source preparation is not supported")
@@ -368,8 +370,10 @@ class BenchmarkInputResolverCatalog:
             verified = self._verify_materialized(pins, result)
             try:
                 await asyncio.wait_for(
-                    asyncio.to_thread(decode_frozen_document, verified.content.encode("utf-8"),
-                                      content_type=verified.metadata.content_type),
+                    run_text_cleanup(
+                        decode_frozen_document, verified.content.encode("utf-8"),
+                        content_type=verified.metadata.content_type, log_id=verified.digest,
+                    ),
                     timeout=self._timeout_seconds,
                 )
                 return verified

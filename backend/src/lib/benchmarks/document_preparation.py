@@ -46,6 +46,7 @@ from src.models.sql.pdf_document import (
 )
 from src.models.sql.user import User
 from src.models.strategy import ChunkingStrategy
+from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
 
 
@@ -147,9 +148,10 @@ async def prepare_frozen_document(
     preparation pipeline. This function must run under the caller's durable
     preparation accounting, not a comparison-arm routing override.
     """
-    checksum, elements, page_count = await asyncio.to_thread(
-        _validate_frozen_input, document_id, content, content_type, snapshot_digest, curator,
+    checksum, elements, page_count = await run_text_cleanup(
+        _validate_frozen_input, content, content_type, snapshot_digest, log_id=str(document_id),
     )
+    await asyncio.to_thread(_check_preparation_owner, document_id, curator)
     root = Path(get_pdf_storage_path())
     await stage_checkpoint("artifacts")
     source_path, processed_path, processed_digest = await asyncio.to_thread(
@@ -219,8 +221,7 @@ async def prepare_frozen_document(
 
 
 def _validate_frozen_input(
-    document_id: UUID, content: bytes, content_type: str, snapshot_digest: str,
-    curator: BenchmarkCuratorContext,
+    content: bytes, content_type: str, snapshot_digest: str,
 ) -> tuple[str, list[dict[str, Any]], int]:
     checksum = hashlib.sha256(content).hexdigest()
     if snapshot_digest != f"sha256:{checksum}":
@@ -228,14 +229,16 @@ def _validate_frozen_input(
     elements = decode_frozen_document(content, content_type=content_type)
     pages = [element.get("metadata", {}).get("page_number") for element in elements]
     page_count = max((page for page in pages if type(page) is int and page > 0), default=1)
+    return checksum, elements, page_count
+
+
+def _check_preparation_owner(document_id: UUID, curator: BenchmarkCuratorContext) -> None:
     with SessionLocal() as session:
         user = session.get(User, curator.db_user_id)
         if user is None or user.is_active is not True or user.auth_sub != curator.subject:
             raise PermissionError("Frozen document requires its active curator owner")
         if session.get(PDFDocument, document_id) is not None:
             raise ValueError("Prepared document identity already exists; do not replay preparation")
-
-    return checksum, elements, page_count
 
 
 def _insert_document(

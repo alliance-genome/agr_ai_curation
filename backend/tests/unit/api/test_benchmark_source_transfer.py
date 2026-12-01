@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -93,6 +94,37 @@ def test_upload_preserves_exact_bytes_and_server_generated_provenance(transfer, 
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_upload_decodes_on_cleanup_worker_and_owns_sql_on_a_separate_thread(transfer, monkeypatch):
+    client, _ = transfer
+    threads = {}
+    decode = api.decode_frozen_document
+
+    def track_decode(*args, **kwargs):
+        threads["decode"] = threading.current_thread()
+        return decode(*args, **kwargs)
+
+    class TrackedSession(Session):
+        def __init__(self):
+            threads["open"] = threading.current_thread()
+
+        def commit(self):
+            threads["commit"] = threading.current_thread()
+
+        def __exit__(self, *args):
+            threads["close"] = threading.current_thread()
+
+    monkeypatch.setattr(api, "decode_frozen_document", track_decode)
+    monkeypatch.setattr(api, "SessionLocal", TrackedSession)
+    response = client.post("/api/v1/benchmarks/sources/snapshots", content=b"paper", headers={
+        "Content-Type": "text/markdown", "X-Benchmark-Content-Digest": digest(b"paper"),
+    })
+
+    assert response.status_code == 200
+    assert threads["decode"].name.startswith("text-cleanup")
+    assert threads["open"] is threads["commit"] is threads["close"]
+    assert threads["open"] is not threads["decode"]
+
+
 @pytest.mark.parametrize("media,content,status", [
     ("text/html", b"<p>paper</p>", 415),
     ("text/plain; charset=latin1", b"paper", 415),
@@ -175,8 +207,9 @@ def test_storage_failures_report_only_sanitized_errors(
     monkeypatch.setattr(api, "configured_benchmark_snapshot_store", broken)
     with pytest.raises(HTTPException) as caught:
         if operation == "upload":
-            api._freeze_uploaded_content(b"synthetic paper", BenchmarkSnapshotUploadMetadata(
-                content_type="text/plain", digest=digest(b"synthetic paper")), "owner", "client")
+            source = api._validate_uploaded_content(b"synthetic paper", BenchmarkSnapshotUploadMetadata(
+                content_type="text/plain", digest=digest(b"synthetic paper")))
+            api._freeze_uploaded_content(source, "owner", "client")
         else:
             api._read_snapshot_content(uuid4(), "owner", 4096)
     assert caught.value.status_code == 503

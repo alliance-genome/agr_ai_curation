@@ -969,11 +969,14 @@ def _serialize_session(
     )
 
 
-def _history_table_notices(record: ChatMessageRecord) -> list[dict[str, Any]]:
-    """Expose each table's receipt at its position in the visible flow response."""
+def _history_table_notices(
+    terminal_events: Sequence[dict[str, Any]], *, include_record_keys: bool,
+) -> list[dict[str, Any]]:
+    """Project table notices, including viewer membership only in the response."""
+    receipt_fields = ("included", "left_out", "included_keys") if include_record_keys else ("included", "left_out")
     notices = []
     content_end = 0
-    for event in _preferred_flow_replay_events(record):
+    for event in terminal_events:
         if event["type"] != "CHAT_OUTPUT_READY":
             continue
         text = FlowRunOutcome.visible_event_text(event)
@@ -991,11 +994,17 @@ def _history_table_notices(record: ChatMessageRecord) -> list[dict[str, Any]]:
                 "formatter_node_id": details.get("formatter_node_id"),
                 "flow_run_id": details.get("flow_run_id"),
                 "document_id": details.get("document_id"),
-                "set_aside": {
-                    key: receipt[key] for key in ("included", "left_out", "included_keys") if key in receipt
-                },
+                "set_aside": {key: receipt[key] for key in receipt_fields if key in receipt},
             })
     return notices
+
+
+def _flow_transcript_payload(terminal_events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Save the public table notices alongside the private terminal events."""
+    payload: dict[str, Any] = {_FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: list(terminal_events)}
+    if notices := _history_table_notices(terminal_events, include_record_keys=False):
+        payload["set_aside_notices"] = notices
+    return payload
 
 
 def _transcript_evidence_groups(payload: Any):
@@ -1035,7 +1044,7 @@ def _serialize_message(
                 or key == _CHAT_ROUTE_PAYLOAD_KEY
             )
         }
-        if notices := _history_table_notices(record):
+        if notices := _history_table_notices(_preferred_flow_replay_events(record), include_record_keys=True):
             payload_json["set_aside_notices"] = notices
     elif isinstance(record.payload_json, list):
         payload_json = list(record.payload_json)
@@ -1774,7 +1783,7 @@ def _persist_completed_chat_stream_turn(
                     {
                         **({"validation_review": validation_review} if validation_review else {}),
                         **({"terminal_state": failure_state, "terminal_message": failure_message} if failure_message else {}),
-                        **({_FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: list(flow_terminal_events)} if flow_terminal_events else {}),
+                        **(_flow_transcript_payload(flow_terminal_events) if flow_terminal_events else {}),
                     } if failure_message or flow_terminal_events or validation_review else None
                 ),
             )

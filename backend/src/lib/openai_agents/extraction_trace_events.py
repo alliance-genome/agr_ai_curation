@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -165,6 +166,16 @@ def start_extraction_trace_run(
     )
     _current_run.set(run)
     return run
+
+
+@contextmanager
+def use_extraction_trace_run(run: ExtractionTraceRun | None):
+    """Continue recording on an existing run after its originating task exits."""
+    token = _current_run.set(run)
+    try:
+        yield
+    finally:
+        _current_run.reset(token)
 
 
 def clear_extraction_trace_run() -> None:

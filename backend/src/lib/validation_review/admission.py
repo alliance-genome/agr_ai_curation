@@ -1,9 +1,11 @@
 """Trusted scope admission. Lock parent quotas before artifact and episode.
 
-All public operations own short transactions. No model or queue IO occurs here.
+Admission uses short transactions. Flow admission shares the step-binding transaction.
+No model or queue IO occurs here.
 Immutable validation facts retain operation history alongside mutable quota indexes.
 """
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from sqlalchemy import select, func, cast, BigInteger
@@ -179,9 +181,13 @@ def attach_episode(
     renewal_actor_id=None,
     renewal_reason=None,
     curator_round=False,
+    db=None,
 ):
-    """Bind declared obligations before initial work, freezing inherited policy."""
-    with store.SessionLocal.begin() as db:
+    """Bind declared obligations before initial work, freezing inherited policy.
+
+    A supplied session keeps admission and the flow step binding in one transaction.
+    """
+    with (store.SessionLocal.begin() if db is None else nullcontext(db)) as db:
         chain = _scope_chain(db, scope_id, history_scope.owner_id)
         run = chain[-1]
         if (

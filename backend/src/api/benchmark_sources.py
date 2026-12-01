@@ -51,6 +51,7 @@ from src.lib.openai_agents.config import (
     get_benchmark_root,
     get_benchmark_source_timeout_seconds,
 )
+from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.services.benchmark_document_source import LocalDocumentResolver
 from src.models.sql.benchmark import BenchmarkInputSnapshot
 from src.models.sql.database import get_db, SessionLocal
@@ -345,9 +346,9 @@ def _require_saved_byte_transfer(request: Request) -> None:
                               "Saved input transfer does not accept source credentials")
 
 
-def _freeze_uploaded_content(
-    content: bytes, metadata: BenchmarkSnapshotUploadMetadata, owner: str, service: str,
-) -> FrozenBenchmarkInputSnapshot:
+def _validate_uploaded_content(
+    content: bytes, metadata: BenchmarkSnapshotUploadMetadata,
+) -> MaterializedBenchmarkInput:
     digest = f"sha256:{hashlib.sha256(content).hexdigest()}"
     if digest != metadata.digest:
         raise _transfer_error(409, "digest_conflict", "Uploaded input digest does not match")
@@ -366,31 +367,37 @@ def _freeze_uploaded_content(
         provenance = BenchmarkSourceProvenance(
             resolver="uploaded_document", reference=reference, version="1", digest=digest,
         )
-        source = MaterializedBenchmarkInput(
+        return MaterializedBenchmarkInput(
             resolver=provenance.resolver, reference=reference, version="1", digest=digest,
             content=text_content,
             metadata=BenchmarkSourceMetadata(content_type=metadata.content_type,
                                              content_bytes=len(content)),
             provenance=provenance,
         )
-        try:
-            with SessionLocal() as db:
-                repository = BenchmarkSnapshotRepository(db, configured_benchmark_snapshot_store())
-                snapshot = repository.freeze_input(source, owner_subject=owner,
-                                                    service_principal=service)
-                receipt = repository.receipt(snapshot)
-                db.commit()
-                return receipt
-        except (BenchmarkSnapshotError, SQLAlchemyError, OSError) as exc:
-            error_type = type(exc).__name__
-        raise_sanitized_http_exception(
-            logger,
-            status_code=503,
-            detail={"error": "source_unavailable", "message": "Benchmark input could not be stored"},
-            log_message="Uploaded benchmark snapshot could not be stored",
-            exc=sanitized_benchmark_error("snapshot_upload", error_type),
-        )
     raise _transfer_error(422, "invalid_document", "Uploaded input is not a supported document")
+
+
+def _freeze_uploaded_content(
+    source: MaterializedBenchmarkInput, owner: str, service: str,
+) -> FrozenBenchmarkInputSnapshot:
+    try:
+        with SessionLocal() as db:
+            repository = BenchmarkSnapshotRepository(db, configured_benchmark_snapshot_store())
+            snapshot = repository.freeze_input(
+                source, owner_subject=owner, service_principal=service,
+            )
+            receipt = repository.receipt(snapshot)
+            db.commit()
+            return receipt
+    except (BenchmarkSnapshotError, SQLAlchemyError, OSError) as exc:
+        error_type = type(exc).__name__
+    raise_sanitized_http_exception(
+        logger,
+        status_code=503,
+        detail={"error": "source_unavailable", "message": "Benchmark input could not be stored"},
+        log_message="Uploaded benchmark snapshot could not be stored",
+        exc=sanitized_benchmark_error("snapshot_upload", error_type),
+    )
 
 
 @router.post(
@@ -429,8 +436,11 @@ async def upload_benchmark_snapshot(
         except TimeoutError:
             pass
         else:
+            source = await run_text_cleanup(
+                _validate_uploaded_content, bytes(body), metadata, log_id=content_digest,
+            )
             return await asyncio.to_thread(
-                _freeze_uploaded_content, bytes(body), metadata,
+                _freeze_uploaded_content, source,
                 str(principal["sub"]), str(principal["client_id"]),
             )
         raise _transfer_error(408, "source_timeout", "Uploaded input was not received in time")

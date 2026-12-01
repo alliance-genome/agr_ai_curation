@@ -29,7 +29,7 @@ The progress view shows the number processed, each document's status, and an aud
 | Completed | Processing finished; review its results |
 | Failed | Processing encountered an error; read the message for that paper |
 
-Choose **Cancel Batch** to stop the batch. Results already completed remain available. Cancellation can interrupt work in progress; review individual document statuses before deciding which papers to rerun.
+Choose **Cancel Batch** to stop processing. The current document is marked **Interrupted**. On its next cancellation check, the worker stops the active extraction or review, including any validator or extractor follow-up. Remaining documents stay pending. Completed results and any extraction or review history already saved remain available.
 
 ## Review and download results
 

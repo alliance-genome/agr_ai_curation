@@ -204,6 +204,15 @@ def get_batch_worker_lease_seconds() -> int:
     return max(1, _get_env_int_with_fallback("BATCH_WORKER_LEASE_SECONDS", 120))
 
 
+def get_batch_cancel_poll_interval_seconds() -> float:
+    """Time between durable cancellation checks during an active batch document."""
+    name = "BATCH_CANCEL_POLL_INTERVAL_SECONDS"
+    seconds = float(_get_env(name, "1"))
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{name} must be finite and positive")
+    return seconds
+
+
 def get_batch_worker_heartbeat_seconds() -> int:
     """Interval between durable batch worker lease heartbeats."""
     return max(1, _get_env_int_with_fallback("BATCH_WORKER_HEARTBEAT_SECONDS", 30))
@@ -1097,8 +1106,7 @@ def build_default_model_retry():
         max_retries = 3
     if max_retries <= 0:
         return None
-    from importlib.metadata import version
-    from .model_settings_contract import register_retry_policy
+    from .model_settings_contract import installed_openai_agents_version, register_retry_policy
 
     # Bump this declaration's revision for policy behavior changes not already
     # represented below. Keep the original SDK callable and replay capabilities.
@@ -1115,7 +1123,7 @@ def build_default_model_retry():
         ),
         {
             "id": "agr.default_model_retry", "revision": 4,
-            "sdk_version": version("openai-agents"),
+            "sdk_version": installed_openai_agents_version(),
             "any": [
                 "provider_suggested",
                 {"id": "responses_websocket_overload", "revision": 2,

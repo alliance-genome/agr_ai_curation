@@ -4,6 +4,7 @@ Provides endpoints for checking external service and runtime health:
 - GET /api/health/connections - Public minimal status for the curator banner
 - GET /api/admin/health/connections - Admin-only cached health of all configured services
 - GET /api/admin/health/connections/{service_id} - Admin-only single service from that cache
+- GET /api/admin/health/openai-agents - Installed backend SDK version (requires login)
 - GET /api/admin/health/llm-providers - LLM provider and model configuration
 - GET /api/admin/health/packages - Runtime package discovery and compatibility
 
@@ -27,6 +28,7 @@ from pydantic import BaseModel
 
 from src.api.admin.auth import require_admin
 from src.api.auth import get_auth_dependency
+from src.lib.openai_agents.model_settings_contract import installed_openai_agents_version
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin/health", tags=["Admin - Health"])
@@ -72,6 +74,10 @@ class ConnectionsHealthResponse(BaseModel):
     unknown_count: int
     required_healthy: bool
     services: Dict[str, ServiceHealthResponse]
+
+
+class OpenAIAgentsVersionResponse(BaseModel):
+    sdk_version: str
 
 
 class LLMProviderHealthItem(BaseModel):
@@ -343,6 +349,12 @@ async def check_single_connection(
             detail=f"Unknown service: {service_id}",
         )
     return ServiceHealthResponse(**service)
+
+
+@router.get("/openai-agents")
+def get_openai_agents_version(user: dict = get_auth_dependency()) -> OpenAIAgentsVersionResponse:
+    """Report the SDK version installed in this backend."""
+    return OpenAIAgentsVersionResponse(sdk_version=installed_openai_agents_version())
 
 
 @router.get(

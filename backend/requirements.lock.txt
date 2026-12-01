@@ -1,7 +1,6 @@
 # Auto-generated lockfile — DO NOT EDIT MANUALLY
-# Updated: 2026-11-20 from backend/requirements.txt in a clean python:3.11-slim container.
-# Existing dependency versions constrained; only adds markdown-it-py 4.3.0 and its
-# dependency mdurl 0.1.2 (CommonMark parser for the stored-text Markdown clean-up).
+# Updated: 2026-12-01 from backend/requirements.txt in a clean python:3.11-slim container.
+# Existing dependency versions constrained; only upgrades pypdf from 6.14.2 to 6.21.4.
 # Previous refresh (2026-11-20): openai-agents 0.25.0 with openai 3.48.0
 # (HTTPX2 stack httpx2/httpcore2 2.14.0, jiter 0.17.0, truststore 0.10.4, mcp 1.30.0 as in
 # the SDK's own v0.25.0 uv.lock), agr-curation-api-client 0.16.0 (opensearch-py replaces
@@ -134,7 +133,7 @@ Pygments==2.20.0
 PyJSG==0.12.4
 PyJWT==2.15.1
 pyparsing==3.3.2
-pypdf==6.14.2
+pypdf==6.21.4
 PyShEx==0.8.1
 PyShExC==0.9.1
 pystow==0.8.15
