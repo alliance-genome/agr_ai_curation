@@ -166,16 +166,28 @@ _BUILDER_FINALIZATION = {
 }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route_mode", ["agent", "flow", None])
-async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, document_id, db_session, route_mode):
+def _direct_gene_extractor(instructions="Extract genes mentioned in this paper."):
+    from agents import Agent
+    from src.lib.agent_studio import catalog_service
+    from src.lib.observability.cost_context import attach_agent_cost_identity
+
+    tool_context = catalog_service.ToolExecutionContext(database_url="unused")
+    agent = Agent(name="Synthetic direct gene", model="gpt-6.2-astra", instructions=instructions, tools=[
+        catalog_service._resolve_package_tool(name, tool_context)
+        for name in ("stage_gene_mention_evidence", "finalize_gene_extraction", "patch_gene_mention_evidence")
+    ])
+    attach_agent_cost_identity(agent, {"agent_id": "gene_extractor", "agent_role": "extraction"})
+    agent.agent_key = "gene_extractor"
+    agent.curation_metadata = {"launchable": True, "adapter_key": "gene"}
+    return agent
+
+
+async def _run_direct_chat_builder(monkeypatch, document_id, route_mode):
     """Actual package stage/finalize -> runner -> committed SQL -> chat ref, no provider."""
     import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from agents import Agent
     from agents.tool_context import ToolContext
-    from src.api import chat_common
     from src.lib.agent_studio import catalog_service
     from src.lib.openai_agents import runner, extraction_builder_workspace as builder
     from src.lib.openai_agents.tools import evidence_workspace
@@ -198,15 +210,7 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
             yield event
 
     monkeypatch.setattr(runner, "_run_agent_with_tracing", with_resources)
-    tool_context = catalog_service.ToolExecutionContext(database_url="unused")
-    agent = Agent(name="Synthetic direct gene", model="gpt-6-astra", tools=[
-        catalog_service._resolve_package_tool(name, tool_context)
-        for name in ("stage_gene_mention_evidence", "finalize_gene_extraction")
-    ])
-    from src.lib.observability.cost_context import attach_agent_cost_identity
-    attach_agent_cost_identity(agent, {"agent_id": "gene_extractor", "agent_role": "extractor"})
-    agent.agent_key = "gene_extractor"
-    agent.curation_metadata = {"launchable": True, "adapter_key": "gene"}
+    agent = _direct_gene_extractor()
     captured = {}
     # This provider-free persistence fixture must also work in CI without secrets.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -246,14 +250,17 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
                 "verified_quote": "The synthetic gene was measured.",
                 "chunk_id": "synthetic-chunk", "page": 1, "section": "Results",
             })
-            arguments = [
-                {"pending_ref_id": "pending:gene:1", "mention": "synthetic gene",
+            calls = [
+                ("stage_gene_mention_evidence", {"pending_ref_id": "pending:gene:1", "mention": "synthetic gene",
                  "rationale": "The synthetic gene was measured in the paper's experiment.",
                  "evidence_record_ids": ["evidence-1"], "confidence": "high",
-                 "identity_resolution_notes": ["Synthetic unresolved identity"]},
-                {"candidate_ids": ["gene-candidate-1"]},
+                 "identity_resolution_notes": ["Synthetic unresolved identity"]}),
+                ("finalize_gene_extraction", {"candidate_ids": ["gene-candidate-1"]}),
             ]
-            for tool, args in zip(self.agent.tools, arguments):
+            tools = {tool.name: tool for tool in self.agent.tools}
+            captured["deferred_tools"] = self.agent.tool_surface.deferred_names
+            for name, args in calls:
+                tool = tools[name]
                 output = await tool.on_invoke_tool(ToolContext(
                     context=None, tool_name=tool.name, tool_call_id="synthetic-call",
                     tool_arguments=json.dumps(args)), json.dumps(args))
@@ -313,6 +320,16 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
                 assert metadata["execution_context"]["executed_query"] == "Extract the synthetic paper"
         events.append(event)
     assert events[-1]["type"] == "RUN_FINISHED"
+    return events, captured, session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_mode", ["agent", "flow", None])
+async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, document_id, route_mode):
+    import json
+    from src.api import chat_common
+
+    events, captured, session_id = await _run_direct_chat_builder(monkeypatch, document_id, route_mode)
     internal = [event for event in events if event["type"] == "INTERNAL_EXTRACTION_RESULT"]
     if route_mode != "agent":
         assert not internal
@@ -334,9 +351,9 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
         action="explanation", result_ref="extraction-result:" + str(persisted_ref.extraction_result_id),
     ))
     assert explanation_result["status"] == "ok"
-    assert explanation_result["value"] == Result.final_output
+    assert explanation_result["value"] == captured["pending_payload"]["specialist_explanation"]
     manifest = build_extraction_manifest_page(captured["pending_payload"])
-    assert Result.final_output in render_extraction_manifest_page(manifest)
+    assert captured["pending_payload"]["specialist_explanation"] in render_extraction_manifest_page(manifest)
     # The actual persistence primitive's stable identity is reusable, not another row.
     again = persist_inline_validated_extraction_result(
         payload_json=captured["pending_payload"],
@@ -362,6 +379,59 @@ async def test_direct_chat_real_builder_persists_before_completion(monkeypatch, 
     assert preview.extraction_result_count == 1
     assert preview.preparable_candidate_count == 0
     assert events[-1]["data"]["validation_review"]["pending_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_prompt", [False, True], ids=["same-config", "changed-config"])
+async def test_direct_chat_followup_rebuilds_configured_extractor(monkeypatch, document_id, changed_prompt):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from src.lib.agent_studio import catalog_service
+    from src.lib.validation_history import store
+    from src.lib.validation_review.admission import ReviewStopped
+    from src.lib.validation_review.decisions import ReviewContext
+    from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+    from src.schemas.domain_envelope import DomainEnvelope
+    from tests.integration.persistence.test_review_followup_rounds import curator_round, packet_flag
+    from tests.integration.persistence.test_selected_value_authority import review
+
+    _, captured, _ = await _run_direct_chat_builder(monkeypatch, document_id, "agent")
+    assert "patch_gene_mention_evidence" in captured["deferred_tools"]
+    envelope = DomainEnvelope.model_validate(captured["pending_payload"])
+    history = envelope.metadata["validation_history"]
+    scope = store.HistoryScope("test_pdf_owner_inline_extraction", document_id, history["session_id"])
+    artifact = history["artifact_id"]
+    entry = envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+
+    def rebuild(key, **kwargs):
+        assert key == "gene_extractor"
+        if changed_prompt:
+            return _direct_gene_extractor("Edited extraction policy.")
+        return _direct_gene_extractor()
+
+    monkeypatch.setattr(catalog_service, "get_agent_by_id", rebuild)
+    episode = curator_round(scope, artifact, envelope.metadata["review_episode_id"], entry)
+    if not changed_prompt:
+        assert packet_flag(scope, episode)
+    selection, = review(scope, artifact, episode, entry, None, action="defer")
+    decision_id = store.read_fact(scope, artifact, selection)["parent_id"]
+
+    provider = AsyncMock(return_value=SimpleNamespace(final_output={"entries": [{
+        "entry_id": entry, "outcome": "no_new_information", "assessment": "No further evidence.",
+        "remaining_uncertainty": "Gene identity is unresolved.", "evidence_record_ids": [], "proposed_values": [],
+    }]}))
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_with_owned_openai_resources", provider)
+    adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), artifact,
+        authenticated_groups=(), checkpoint_provider=lambda: SimpleNamespace(envelope=envelope))
+    request = adapter.request(operation_id="followup", parent_decision_id=decision_id,
+                              entry_ids=[entry], instructions="Re-check this gene mention.")
+    if changed_prompt:
+        with pytest.raises(ReviewStopped, match="configured_extractor_changed"):
+            await request
+        provider.assert_not_awaited()
+    else:
+        assert (await request)["state"] == "completed"
+        provider.assert_awaited_once()
 
 
 def _persist(
