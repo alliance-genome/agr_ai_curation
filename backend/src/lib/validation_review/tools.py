@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from time import perf_counter
+from types import SimpleNamespace
 
 from agr_ai_curation_runtime.function_tools import function_tool
 
@@ -131,7 +132,7 @@ def _recoverable_tool(function, *, lines):
 
 def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_receipt=None,
                  execute_work=None, advance_work=None, prepare_inputs=None,
-                 request_extraction=None, select_source=None, assess_source=None):
+                 extractor=None, select_source=None, assess_source=None):
     """Context and checkpoint loader come from authenticated runtime, never JSON."""
     recoverable = partial(_recoverable_tool,
                           lines=ReviewLines(None if context is None else context.episode_id))
@@ -161,7 +162,7 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         """
         result = await asyncio.to_thread(
             reads.review_packet, context.history_scope, context.episode_id,
-            packet_id=packet_id, page=page,
+            packet_id=packet_id, page=page, check_followup=extractor.check_followup if extractor is not None else None,
         )
         if packet_id is None:
             # Shadow observer only: it never raises, waits or changes this result.
@@ -422,8 +423,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         source or validation. Read it and separately select supported fields and
         item relationships, or retain a truthful no-new-information assessment.
         """
-        assert request_extraction is not None  # Tool is exposed only with its bound callback.
-        return await request_extraction(operation_id=operation_id, parent_decision_id=parent_decision_id,
+        assert extractor is not None  # Tool is exposed only with its bound adapter.
+        return await extractor.request(operation_id=operation_id, parent_decision_id=parent_decision_id,
             entry_ids=entry_ids, instructions=instructions)
 
     @function_tool(failure_error_function=None)
@@ -499,18 +500,19 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         request_validation_reconsideration,
         get_validation_review_status,
     ]
-    if all(callback is not None for callback in (request_extraction, select_source, assess_source)):
+    if all(capability is not None for capability in (extractor, select_source, assess_source)):
         result.extend([request_targeted_extraction, select_extraction_contribution,
                        decide_record_retirement, validate_selected_extraction_source])
-    elif any(callback is not None for callback in (request_extraction, select_source, assess_source)):
+    elif any(capability is not None for capability in (extractor, select_source, assess_source)):
         raise ValueError("Targeted extraction, source selection and assessment must be wired together")
     return result
 
 
 def runtime_tool_contract():
     """Freeze the real reviewer tool schemas without invoking any tool or model."""
-    async def unavailable(**arguments):
+    def unavailable(**arguments):
         raise RuntimeError("Contract inspection cannot execute work")
     return [{"name": tool.name, "description": tool.description, "parameters": tool.params_json_schema}
             for tool in create_tools(None, checkpoint_provider=lambda: None,
-                request_extraction=unavailable, select_source=unavailable, assess_source=unavailable)]
+                extractor=SimpleNamespace(request=unavailable, check_followup=unavailable),
+                select_source=unavailable, assess_source=unavailable)]

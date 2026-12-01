@@ -118,7 +118,7 @@ def _review(scope, tmp_path, monkeypatch, *, referrer=False):
 def _tool(item, name):
     """The reviewer's real bound tool, with source changes routed through the real adapter."""
     tools = create_tools(item.context, checkpoint_provider=item.checkpoint,
-        request_extraction=AsyncMock(), assess_source=AsyncMock(),
+        extractor=AsyncMock(), assess_source=AsyncMock(),
         select_source=lambda **arguments: item.adapter.select_source(item.context, item.checkpoint, **arguments))
     return next(tool for tool in tools if tool.name == name)
 

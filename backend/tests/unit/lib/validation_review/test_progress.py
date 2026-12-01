@@ -122,7 +122,7 @@ async def test_real_review_result_streams_before_reviewer_finishes(monkeypatch):
     adapter = SimpleNamespace(initial=AsyncMock(), advance=AsyncMock(), execute=None,
         prepare_inputs=None, refresh_inputs=None)
     monkeypatch.setattr(chat, "ValidatorAdapter", lambda *a, **kw: adapter)
-    monkeypatch.setattr(review, "extractor_adapter", lambda *a: SimpleNamespace(request=None, receipt=saved_receipt))
+    monkeypatch.setattr(review, "extractor_adapter", lambda *a: SimpleNamespace(request=None, check_followup=None, receipt=saved_receipt))
     phases = []
     monkeypatch.setattr(chat.reviewer, "create_supervisor_phase",
                         lambda *a, **kw: phases.append(kw) or SimpleNamespace(tools=[]))
@@ -481,7 +481,7 @@ async def test_recheck_lines_through_the_real_review_tool(events, outcome, finis
 
     context = ReviewContext(HistoryScope("owner", "00000000-0000-0000-0000-000000000001", "session"),
                             "episode", "reviewer")
-    tool = next(t for t in create_tools(context, checkpoint_provider=Mock(), request_extraction=request_extraction,
+    tool = next(t for t in create_tools(context, checkpoint_provider=Mock(), extractor=Mock(request=request_extraction),
                                         select_source=unused, assess_source=unused)
                 if t.name == "request_targeted_extraction")
     arguments = json.dumps({"operation_id": "recheck", "parent_decision_id": "decision",

@@ -516,7 +516,7 @@ IDENTITY_RECORD = ("This record is an identity value, which accepting does not r
                    "so send it without unresolved_fields.")
 
 
-def _build_packet(db, scope, ep, episode_id):
+def _build_packet(db, scope, ep, episode_id, check_followup):
     from collections import Counter
     from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
     from src.lib.validation_history.assessments import identity_record, record_specs
@@ -544,8 +544,7 @@ def _build_packet(db, scope, ep, episode_id):
     from .extraction_scheduling import followup_available
 
     # Whether a targeted re-check is still open for each record in this round.
-    followups = followup_available(db, ep, artifact.provenance,
-                                   [target for target in grouped if target is not None])
+    followups = followup_available(db, ep, [target for target in grouped if target is not None], check_followup)
 
     def record_key(target_id):
         if target_id is None:
@@ -752,9 +751,9 @@ def _build_packet(db, scope, ep, episode_id):
     }
 
 
-def _pin_packet(db, scope, ep, episode_id):
+def _pin_packet(db, scope, ep, episode_id, check_followup):
     """The same live state pins the same packet; any change pins a new one."""
-    body = _build_packet(db, scope, ep, episode_id)
+    body = _build_packet(db, scope, ep, episode_id, check_followup)
     operation_id = "review-decision-packet:" + ep.id + ":" + store.canonical(body)[0]
     existing = db.scalar(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.operation_id == operation_id))
@@ -822,7 +821,7 @@ def _packet_pages(body, packet_id, limit):
     return header, view, pages
 
 
-def review_packet(scope, episode_id, *, packet_id=None, page=None):
+def review_packet(scope, episode_id, *, packet_id=None, page=None, check_followup=None):
     """Pin all outstanding work once; later pages read the same immutable packet."""
     from .observations import record_read
 
@@ -831,7 +830,7 @@ def review_packet(scope, episode_id, *, packet_id=None, page=None):
     with store.SessionLocal.begin() as db:
         ep, _ = lock_episode(db, scope, episode_id, require_open=False)
         if packet_id is None:
-            fact = _pin_packet(db, scope, ep, episode_id)
+            fact = _pin_packet(db, scope, ep, episode_id, check_followup)
         else:
             fact = store._fact(db, ep.artifact_id, packet_id, kind=PACKET_KIND)
             if fact.parent_id != ep.id:

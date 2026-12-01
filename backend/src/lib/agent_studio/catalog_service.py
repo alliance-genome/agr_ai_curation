@@ -2510,6 +2510,10 @@ class AgentRuntimeUnavailable(RuntimeError):
     """The configured agent cannot be retrieved because its runtime store failed."""
 
 
+class SavedToolUnavailable(ValueError):
+    """Current tool policy denies execution of a tool in the saved revision."""
+
+
 def _get_db_agent_row(agent_id: str, kwargs: Dict[str, Any]) -> Optional[Any]:
     """Look up an active agent row by key from the unified agents table."""
     from sqlalchemy.exc import OperationalError, TimeoutError as DatabaseTimeoutError
@@ -2632,7 +2636,7 @@ def _get_pinned_agent_by_id(agent_id: str, *, _benchmark_slot: str | None = None
             ).scalars().all()
             executable = {policy.tool_key for policy in policies if policy.allow_execute}
             if set(selected_tools) - executable:
-                raise ValueError("A saved tool is no longer available for execution")
+                raise SavedToolUnavailable("A saved tool is no longer available for execution")
         resolved_profile = None
         if saved.output_contract.generic_profile_ref is not None:
             from src.lib.agent_studio.execution_revision_service import get_execution_profile_revision

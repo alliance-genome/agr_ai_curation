@@ -3,7 +3,10 @@ import asyncio
 
 from src.lib.validation_history import store
 from src.lib.validation_history import projection, selections
-from . import admission, extraction_scheduling, extraction_execution
+from . import admission, extraction_scheduling, extraction_execution, extractor_phase
+
+
+_UNCHECKED = object()
 
 
 def followup_blocker(agent_key, contract) -> str | None:
@@ -19,6 +22,7 @@ def followup_blocker(agent_key, contract) -> str | None:
 
 class ExtractorAdapter:
     def __init__(self, context, artifact_id, *, authenticated_groups, checkpoint_provider, source_agent=None):
+        self._checked_blocker = _UNCHECKED
         self.context = context
         self.source_agent = source_agent
         self.artifact_id = artifact_id
@@ -31,7 +35,7 @@ class ExtractorAdapter:
                         "contract": provenance.get("extractor_contract")}
 
     def resolve_agent(self, receipt):
-        from src.lib.agent_studio.catalog_service import get_agent_by_id
+        from src.lib.agent_studio.catalog_service import SavedToolUnavailable, get_agent_by_id
         if receipt != self.receipt or not receipt["agent_key"] or not receipt["contract"]:
             raise admission.ReviewStopped("saved_extractor_contract_unavailable")
         if self.source_agent is not None:
@@ -51,15 +55,33 @@ class ExtractorAdapter:
         pin = receipt["execution_receipt"]
         if pin is not None:
             kwargs.update(execution_revision_id=pin["agent_revision_id"], execution_receipt=pin)
-        agent = get_agent_by_id(receipt["agent_key"], **kwargs)
+        try:
+            agent = get_agent_by_id(receipt["agent_key"], **kwargs)
+        except SavedToolUnavailable as exc:
+            raise admission.ReviewStopped("configured_extractor_changed") from exc
         from src.lib.openai_agents.streaming_tools import _with_builder_finalization_guidance, is_builder_materializer_agent
         return _with_builder_finalization_guidance(agent) if is_builder_materializer_agent(agent) else agent
 
+    def check_followup(self) -> bool:
+        """Refresh this review's offer once for all records sharing its extraction."""
+        pinned = self.receipt["contract"]
+        blocker = followup_blocker(self.receipt["agent_key"], pinned)
+        if blocker is None:
+            try:
+                extractor_phase.require_matching_contract(self.resolve_agent(self.receipt), pinned)
+            except admission.ReviewStopped as stop:
+                blocker = stop.reason
+        self._checked_blocker = blocker
+        return blocker is None
+
     async def request(self, *, operation_id, parent_decision_id, entry_ids, instructions):
         def prepare():
-            blocker = followup_blocker(self.receipt["agent_key"], self.receipt["contract"])
-            if blocker is not None:
-                raise admission.ReviewStopped(blocker)
+            # A reviewer can request directly without first reading a packet.
+            # After an offer, execution reauthorizes and checks the contract again.
+            if self._checked_blocker is _UNCHECKED:
+                self.check_followup()
+            if self._checked_blocker is not None:
+                raise admission.ReviewStopped(self._checked_blocker)
             checkpoint = self.checkpoint_provider()
             with store.SessionLocal.begin() as db:
                 source = projection.source_envelope_in_transaction(

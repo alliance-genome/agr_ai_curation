@@ -251,7 +251,7 @@ async def test_followup_tools_bind_runtime_authority_and_forward_exact_selection
                             "episode", "reviewer")
     extraction, selection, assessment = AsyncMock(), AsyncMock(), AsyncMock(return_value={"state": "completed"})
     tools = {tool.name: tool for tool in create_tools(context, checkpoint_provider=Mock(),
-        request_extraction=extraction, select_source=selection, assess_source=assessment)}
+        extractor=Mock(request=extraction), select_source=selection, assess_source=assessment)}
     assert len(tools) == 13
     for tool in tools.values():
         assert not {"actor_id", "episode_id", "validator_agent", "receipt", "scope_id", "extractor_agent"}.intersection(
@@ -271,7 +271,7 @@ async def test_followup_tools_bind_runtime_authority_and_forward_exact_selection
     selection.assert_awaited_once_with(operation_id="retire", contribution_ref=retirement["contribution"],
         retirement_decision="approve", expected_source_sha="current", reason="Outside scope")
     with pytest.raises(ValueError, match="must be wired together"):
-        create_tools(context, checkpoint_provider=Mock(), request_extraction=extraction, select_source=selection)
+        create_tools(context, checkpoint_provider=Mock(), extractor=Mock(request=extraction), select_source=selection)
 
 
 def test_review_usage_summary_remains_visible_without_exposing_nested_secrets():
@@ -356,7 +356,7 @@ async def test_source_prerequisite_retry_is_recoverable_at_bound_tool_boundary()
         {"state": "completed"},
     ])
     tools = {tool.name: tool for tool in create_tools(context, checkpoint_provider=Mock(),
-        request_extraction=AsyncMock(), select_source=AsyncMock(), assess_source=assessment)}
+        extractor=AsyncMock(), select_source=AsyncMock(), assess_source=assessment)}
     tool = tools["validate_selected_extraction_source"]
     arguments = {"operation_id": "retry", "selection_id": "selection",
                  "target_ids": ["dependent"], "instructions": "Assess selected source"}
@@ -558,7 +558,7 @@ async def test_a_save_with_retire_goes_through_the_bound_source_boundary():
                             "episode", "reviewer")
     selection = AsyncMock(return_value={"ready": True, "applied": []})
     checkpoint = Mock(side_effect=AssertionError("the source boundary loads its own checkpoint"))
-    tool = next(t for t in create_tools(context, checkpoint_provider=checkpoint, request_extraction=AsyncMock(),
+    tool = next(t for t in create_tools(context, checkpoint_provider=checkpoint, extractor=AsyncMock(),
                                         select_source=selection, assess_source=AsyncMock())
                 if t.name == "record_validation_review")
     decisions = [{"handle": "D1", "action": "retire", "reason": "A control, not asked for.", "evidence": ["E2"],
@@ -619,7 +619,7 @@ async def test_follow_up_results_name_records_with_no_follow_up_left():
     partial = {"state": "completed", "work_id": "w", "contributions": [{"fact_id": "f", "sha256": "s"}],
                "exhausted": ["a"], "exhausted_note": "decide them now"}
     extraction = AsyncMock(side_effect=[spent, partial])
-    tool = next(t for t in create_tools(context, checkpoint_provider=Mock(), request_extraction=extraction,
+    tool = next(t for t in create_tools(context, checkpoint_provider=Mock(), extractor=Mock(request=extraction),
                                         select_source=AsyncMock(), assess_source=AsyncMock())
                 if t.name == "request_targeted_extraction")
     arguments = {"operation_id": "op", "parent_decision_id": "decision", "entry_ids": ["a", "b", "c"],
@@ -688,7 +688,7 @@ async def test_refused_selection_names_each_structure_issue_and_logs_no_values(m
                             "episode", "reviewer")
     selection = AsyncMock(side_effect=ProfileConformanceError(issues))
     tools = {tool.name: tool for tool in create_tools(context, checkpoint_provider=Mock(),
-        request_extraction=AsyncMock(), select_source=selection, assess_source=AsyncMock())}
+        extractor=AsyncMock(), select_source=selection, assess_source=AsyncMock())}
     tool = tools["select_extraction_contribution"]
     encoded = json.dumps({"operation_id": "pick", "contribution": {"fact_id": "f", "sha256": "s"},
                           "field_paths": ["attributes.field_0"], "evidence_ids": [],
@@ -727,7 +727,7 @@ async def test_refusal_log_names_undeclared_paths_without_their_written_keys(cap
     selection = AsyncMock(side_effect=StructuralRefusal(
         "These proposed fields are not selectable: attributes.details (output_structure_conformance)", issues))
     tools = {tool.name: tool for tool in create_tools(context, checkpoint_provider=Mock(),
-        request_extraction=AsyncMock(), select_source=selection, assess_source=AsyncMock())}
+        extractor=AsyncMock(), select_source=selection, assess_source=AsyncMock())}
     tool = tools["select_extraction_contribution"]
     encoded = json.dumps({"operation_id": "pick", "contribution": {"fact_id": "f", "sha256": "s"},
                           "field_paths": ["attributes.details"], "evidence_ids": [],

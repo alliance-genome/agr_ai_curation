@@ -76,7 +76,7 @@ def _record_handles(packet):
 def _save_tool(item):
     """The real bound tool, with retirement routed through the real adapter."""
     tools = create_tools(item.context, checkpoint_provider=item.checkpoint,
-        request_extraction=AsyncMock(), assess_source=AsyncMock(),
+        extractor=AsyncMock(), assess_source=AsyncMock(),
         select_source=lambda **arguments: item.adapter.select_source(item.context, item.checkpoint, **arguments))
     return next(tool for tool in tools if tool.name == "record_validation_review")
 
