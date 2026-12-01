@@ -382,9 +382,9 @@ describe('AppContent global notifications', () => {
     expect(screen.queryByText(`What's New: v${POPUP_CHANGELOG_ENTRY!.version}`)).not.toBeInTheDocument();
   });
 
-  it('uses the v0.11.7 release notes for the changelog popup', () => {
-    expect(POPUP_CHANGELOG_ENTRY?.id).toBe('2026-11-09-v0.11.7');
-    expect(POPUP_CHANGELOG_ENTRY?.version).toBe('0.11.7');
+  it('uses the v0.12.0 release notes for the changelog popup', () => {
+    expect(POPUP_CHANGELOG_ENTRY?.id).toBe('2026-11-30-v0.12.0');
+    expect(POPUP_CHANGELOG_ENTRY?.version).toBe('0.12.0');
   });
 
   it('seeds existing PDF terminal jobs and only toasts new terminal updates on subsequent polls', async () => {
