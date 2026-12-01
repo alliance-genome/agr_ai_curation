@@ -700,6 +700,11 @@ fallback is accepted. Stored proposals and scientific values keep their canonica
 shape. The encoding instructions live in the output schema, leaving the saved
 extractor's pinned follow-up protocol unchanged.
 
+If a follow-up records evidence and proposes no changes, the curator still sees
+the current record with its existing evidence. Removing the whole record requires
+an explicit retirement decision. If a failure or interruption prevents automatic
+handoff, opening the saved result in the workspace still shows the record.
+
 Contributions are immutable proposals. The supervisor explicitly selects fields
 and evidence before they affect current values. Collections require explicit
 retain/revise/merge/split/add/retire relationships from the extractor. The runtime
