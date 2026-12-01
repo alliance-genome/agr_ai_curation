@@ -1,6 +1,6 @@
 # ALL-1595 backend dependency audit
 
-On 2026-12-01, pip-audit 2.10.1 reported 51 distinct advisories across 12 packages in the starting lock (`6f7574d`). The refreshed lock and rebuilt production backend each report seven distinct advisories across four packages. The scanner repeats four rows in the image output below.
+On 2026-12-01, pip-audit 2.10.1 reported 51 distinct advisories across 12 packages in the starting lock (`6f7574d`). The refreshed lock and rebuilt production backend each report four distinct advisories across three held packages. The scanner lists the ecdsa advisory twice.
 
 ## Changed pins
 
@@ -9,7 +9,7 @@ On 2026-12-01, pip-audit 2.10.1 reported 51 distinct advisories across 12 packag
 | aiohttp | 3.14.1 | 3.14.5 | Security fixes for the PDFX HTTP client. |
 | Authlib | 1.7.2 | 1.9.10 | Security fixes in the Weaviate client's dependency. |
 | pyasn1 | 0.6.3 | 0.6.5 | Security fixes. |
-| cryptography | 48.0.0 | 48.0.1 | Latest 48.x patch. Three advisories require a later major release. |
+| cryptography | 48.0.0 | 50.0.2 | Clears GHSA-537c-gmf6-5ccf, CVE-2026-69247, CVE-2026-69248 and CVE-2026-69249. Chris approved the 50.x upgrade in ALL-1595. |
 | anyio | 4.13.0 | 4.16.0 | Security fixes. |
 | joserfc | 1.7.1 | 1.8.0 | Security fixes. |
 | multidict | 6.7.1 | 6.9.1 | Security fix on the 6.x line. |
@@ -34,31 +34,23 @@ The prior OpenAI Agents and API client upgrade supplied fixed versions of Starle
 
 | Package | Advisory | Reason |
 | --- | --- | --- |
-| cryptography | CVE-2026-69247 | Fixed in 50.0.0. The ticket excludes major upgrades. |
-| cryptography | CVE-2026-69248, CVE-2026-69249 | Fixed in 49.0.0. The ticket excludes major upgrades. |
 | opentelemetry-api | CVE-2026-114603, CVE-2026-126360 | Fixed in 1.45.1 and 1.45.2 respectively. The Langfuse SDK ticket owns these pins. |
 | python-jose | CVE-2026-85394 | PyPI lists no fix. The API client requires agr-cognito-py, which depends on python-jose. |
 | ecdsa | CVE-2024-23342 | PyPI lists no fix. python-jose depends on ecdsa. |
 
 ## Production image audit output
 
-The image was built with `backend/Dockerfile.prod`. Its backend environment passed `pip check`. A separate pip-audit installation inspected the image with `PIPAPI_PYTHON_LOCATION=/opt/venv/bin/python pip-audit --path /opt/venv/lib/python3.11/site-packages --aliases --desc=off`. It exited with code 1 for known vulnerabilities. The two skipped packages are built from this repository and have no PyPI records. The separate exact-lock audit covered all 189 pins without skips.
+The audited image was built with `docker build -f backend/Dockerfile.prod .` (image ID `sha256:a7959effb9eda789cea2aa25576a43ce6b36d9f9b8d4ba7b0258196d1405517c`). The backend passed `pip check`, and the hashed Alliance environment also installed cryptography 50.0.2. A separate pip-audit installation inspected the image with `PIPAPI_PYTHON_LOCATION=/opt/venv/bin/python pip-audit --path /opt/venv/lib/python3.11/site-packages --aliases --desc=off`. It exited with code 1 for known vulnerabilities. The two skipped packages are built from this repository and have no PyPI records. Running `pip-audit --disable-pip --no-deps -r backend/requirements.lock.txt --aliases --desc=off` covered all 189 pins and reported the same findings.
 
 ```text
-Found 11 known vulnerabilities in 4 packages
+Found 5 known vulnerabilities in 3 packages
 Name              Version ID              Fix Versions Aliases
 ----------------- ------- --------------- ------------ -----------------------------------
-cryptography      48.0.1  PYSEC-2026-3554 49.0.0       GHSA-m2h6-j472-rp4c, CVE-2026-69248
-cryptography      48.0.1  PYSEC-2026-3552 50.0.0       CVE-2026-69247, GHSA-g6cj-pr64-35w5
-cryptography      48.0.1  PYSEC-2026-3553 49.0.0       CVE-2026-69249, GHSA-jwv3-5hgf-82ww
-cryptography      48.0.1  PYSEC-2026-3552 50.0.0       CVE-2026-69247, GHSA-g6cj-pr64-35w5
-cryptography      48.0.1  PYSEC-2026-3553 49.0.0       CVE-2026-69249, GHSA-jwv3-5hgf-82ww
-cryptography      48.0.1  PYSEC-2026-3554 49.0.0       GHSA-m2h6-j472-rp4c, CVE-2026-69248
 ecdsa             0.19.2  PYSEC-2026-1325              CVE-2024-23342, GHSA-wj6h-64fc-37mp
 ecdsa             0.19.2  PYSEC-2026-1325              CVE-2024-23342, GHSA-wj6h-64fc-37mp
 opentelemetry-api 1.42.1  CVE-2026-114603 1.45.1       GHSA-xcq7-p3pf-p88h
 opentelemetry-api 1.42.1  CVE-2026-126360 1.45.2       GHSA-mf5v-w3w3-f6cg
-python-jose       3.5.0   PYSEC-2026-4298              CVE-2026-85394, GHSA-3qf3-8w2g-rqmx
+python-jose       3.5.0   PYSEC-2026-4298              GHSA-3qf3-8w2g-rqmx, CVE-2026-85394
 
 Name             Skip Reason
 ---------------- -------------------------------------------------------------------------------
