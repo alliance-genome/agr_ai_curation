@@ -1044,6 +1044,9 @@ def test_execute_flow_endpoint_persists_full_rendered_chat_table_once(monkeypatc
             "output_length": len(table),
             "formatter_node_id": "chat",
             "source_node_ids": ["extract"],
+            "flow_run_id": "flow-run-large-chat",
+            "document_id": None,
+            "set_aside": {"included": 0, "left_out": 2, "included_keys": []},
         },
     }
 
@@ -1083,6 +1086,13 @@ def test_execute_flow_endpoint_persists_full_rendered_chat_table_once(monkeypatc
     assert len(replayed) == 1
     assert replayed[0]["details"]["output"] == table
     assert summary_message.payload_json["final_user_output"] == table
+    assert summary_message.payload_json["set_aside_notices"] == [{
+        "content_end_utf16": len(table),
+        "formatter_node_id": "chat",
+        "flow_run_id": "flow-run-large-chat",
+        "document_id": None,
+        "set_aside": {"included": 0, "left_out": 2},
+    }]
     history_message = summary_message.payload_json[chat.FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY]
     assert rows[-1] not in history_message
     assert len(history_message) < len(table) // 4

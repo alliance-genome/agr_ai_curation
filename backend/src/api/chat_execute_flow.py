@@ -464,11 +464,11 @@ def _build_execute_flow_summary_row(
             [],
         ),
         FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY: assistant_message,
-        _FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: [
+        **_flow_transcript_payload([
             dict(event)
             for event in terminal_events
             if isinstance(event, dict) and isinstance(event.get("type"), str)
-        ],
+        ]),
     }
     if isinstance(run_started_event, dict) and isinstance(run_started_event.get("type"), str):
         payload_json[_FLOW_TRANSCRIPT_REPLAY_RUN_STARTED_KEY] = dict(run_started_event)

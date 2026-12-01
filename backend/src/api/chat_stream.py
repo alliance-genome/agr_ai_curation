@@ -462,7 +462,7 @@ async def chat_endpoint(
                         turn_id=turn_id,
                         trace_id=trace_id,
                         payload_json=(
-                            {**({_FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: flow_terminal_events} if flow_terminal_events else {}),
+                            {**(_flow_transcript_payload(flow_terminal_events) if flow_terminal_events else {}),
                              **({"validation_review": validation_review} if validation_review else {})}
                             if flow_terminal_events or validation_review else None
                         ),

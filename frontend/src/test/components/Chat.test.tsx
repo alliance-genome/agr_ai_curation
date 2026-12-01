@@ -608,6 +608,23 @@ describe('Chat persistence', () => {
     }
   })
 
+  it('restores an assistant table notice without a View button when the document ID is null', async () => {
+    const messages = buildRestorableChatMessages([{
+      message_id: 'assistant', session_id: 'session-1', chat_kind: 'assistant_chat',
+      role: 'assistant', message_type: 'text', turn_id: 'turn', created_at: '2026-11-23T10:00:00Z',
+      content: 'Table',
+      payload_json: { set_aside_notices: [{
+        content_end_utf16: 5, formatter_node_id: 'chat', flow_run_id: 'run', document_id: null,
+        set_aside: { included: 0, left_out: 2 },
+      }] },
+    }])
+    renderChat({ sessionId: 'session-1', restoredTranscript: { sessionId: 'session-1', messages } })
+
+    const table = (await screen.findByText('Table')).parentElement!
+    expect(within(table).getByText('2 records set aside by review, not in this table')).toBeVisible()
+    expect(within(table).queryByRole('button', { name: 'View set-aside records for this table' })).toBeNull()
+  })
+
   it('does not delete stored messages when session id mismatches', () => {
     localStorage.setItem(chatStorageKeys.sessionId, 'session-2')
     localStorage.setItem(
