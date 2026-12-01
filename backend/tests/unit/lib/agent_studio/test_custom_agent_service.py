@@ -2,6 +2,7 @@
 
 import uuid
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -80,11 +81,12 @@ def test_normalize_editable_group_prompt_overrides_rejects_locked_prompt_markers
         })
 
 
-def test_normalize_custom_overlay_removes_exact_parent_layers(monkeypatch):
+def test_normalize_custom_overlay_removes_only_protected_parent_layers(monkeypatch):
     import src.lib.agent_studio.custom_agent_service as service
 
     layers = (
         SimpleNamespace(kind="core_static", content="LOCKED CORE"),
+        SimpleNamespace(kind="core_generated", content="GENERATED CONTRACT"),
         SimpleNamespace(kind="base_prompt", content="PARENT BASE"),
     )
     monkeypatch.setattr(
@@ -95,12 +97,12 @@ def test_normalize_custom_overlay_removes_exact_parent_layers(monkeypatch):
 
     result = normalize_custom_overlay_for_parent(
         "gene",
-        "LOCKED CORE\n\nPARENT BASE\n\nKeep curator guidance.",
+        "LOCKED CORE\n\nPARENT BASE\n\nGENERATED CONTRACT\n\n    Indented example.",
     )
 
     assert result.status == "deduplicated"
-    assert result.content == "Keep curator guidance."
-    assert result.removed_layer_kinds == ["core_static", "base_prompt"]
+    assert result.content == "PARENT BASE\n\n    Indented example."
+    assert result.removed_layer_kinds == ["core_static", "core_generated"]
 
 
 def test_normalize_custom_overlay_flags_ambiguous_locked_copy(monkeypatch):
@@ -191,7 +193,11 @@ def test_custom_main_prompt_leaves_full_main_prompt_unchanged(monkeypatch):
     ) == "Full editable base prompt.\n\n## Custom instructions\nKeep this."
 
 
-def test_custom_main_prompt_deduplicates_legacy_copied_locked_layers(monkeypatch):
+@pytest.mark.parametrize(("editable_text", "expected"), [
+    ("PARENT BASE\n\nKeep curator guidance.", "PARENT BASE\n\nKeep curator guidance."),
+    ("Keep curator guidance.", "PARENT BASE\n\n## Custom instructions\nKeep curator guidance."),
+])
+def test_custom_main_prompt_deduplicates_legacy_copied_locked_layers(monkeypatch, editable_text, expected):
     import src.lib.agent_studio.custom_agent_service as service
 
     layers = (
@@ -206,14 +212,10 @@ def test_custom_main_prompt_deduplicates_legacy_copied_locked_layers(monkeypatch
 
     result = custom_main_prompt_for_parent(
         "gene_expression",
-        "Platform Runtime Contract\nDo not edit.\n\nPARENT BASE\n\nKeep curator guidance.",
+        f"Platform Runtime Contract\nDo not edit.\n\n{editable_text}",
     )
 
-    assert result == (
-        "PARENT BASE\n\n"
-        "## Custom instructions\n"
-        "Keep curator guidance."
-    )
+    assert result == expected
 
 
 def test_custom_main_prompt_rejects_ambiguous_locked_prompt_copy(monkeypatch):
@@ -268,8 +270,8 @@ def test_get_custom_agent_group_prompt_falls_back_to_cached_rules(monkeypatch):
     assert content == "cached wb rules"
 
 
-@pytest.mark.parametrize("system_clone", [False, True])
-def test_create_custom_agent_creates_unified_custom_agent(monkeypatch, system_clone):
+@pytest.fixture
+def template_save(monkeypatch):
     import src.lib.agent_studio.custom_agent_service as service
 
     class FakeQuery:
@@ -295,7 +297,7 @@ def test_create_custom_agent_creates_unified_custom_agent(monkeypatch, system_cl
         lambda _db, _agent_id, **_kwargs: SimpleNamespace(
             agent_key="gene_validation",
             instructions="base system prompt",
-            model_id="gpt-5.5",
+            model_id="gpt-6.2-sol",
             model_temperature=0.1,
             model_reasoning="medium",
             tool_ids=["agr_curation_query"],
@@ -313,12 +315,12 @@ def test_create_custom_agent_creates_unified_custom_agent(monkeypatch, system_cl
         lambda _model_id: SimpleNamespace(model_id=_model_id),
     )
 
-    base = "Stage the retained candidates, then call finalize_gene_extraction."
+    base = "Stage the retained candidates.  \nKeep each citation.\n\n\nThen finalize."
     monkeypatch.setattr(service, "build_agent_prompt_layers", lambda *_args, **_kwargs: SimpleNamespace(
         layers=[SimpleNamespace(kind="core_static", content="Locked runtime contract"),
                 SimpleNamespace(kind="base_prompt", content=base)],
     ))
-    from src.lib.agent_studio.execution_snapshot import capture_execution_snapshot, saved_runtime_prompt_bundle
+    from src.lib.agent_studio.execution_snapshot import capture_execution_snapshot
     from src.schemas.agent_execution_revision import AgentOutputContract
     from src.lib.prompts import cache
     monkeypatch.setattr(cache, "get_all_active_prompts", lambda: {})
@@ -331,10 +333,19 @@ def test_create_custom_agent_creates_unified_custom_agent(monkeypatch, system_cl
     ))
     monkeypatch.setattr(service, "get_agent_by_key", lambda *_args, **_kwargs:
                         service._resolve_system_template_agent(None, "gene_validation"))
+    return FakeDB(), base, snapshots
+
+
+@pytest.mark.parametrize("system_clone", [False, True])
+def test_create_custom_agent_creates_unified_custom_agent(template_save, monkeypatch, system_clone):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.agent_studio.execution_snapshot import saved_runtime_prompt_bundle
+
+    db, base, snapshots = template_save
     custom = (
-        service.clone_visible_agent_for_user(FakeDB(), 7, "gene_validation", name="My Agent")
+        service.clone_visible_agent_for_user(db, 7, "gene_validation", name="My Agent")
         if system_clone else service.create_custom_agent(
-            db=FakeDB(), user_id=7, template_source="gene_validation", name="My Agent",
+            db=db, user_id=7, template_source="gene_validation", name="My Agent",
             output_schema_key="   ", output_schema_key_provided=True,
         )
     )
@@ -344,9 +355,69 @@ def test_create_custom_agent_creates_unified_custom_agent(monkeypatch, system_cl
     assert custom.agent_key.startswith("ca_")
     assert custom.instructions == base
     assert custom.output_schema_key is None
-    base = "Changed template after save"
-    assert "Stage the retained candidates" in saved_runtime_prompt_bundle(snapshots[0]).render()
-    assert base not in saved_runtime_prompt_bundle(snapshots[0]).render()
+    monkeypatch.setattr(service, "build_agent_prompt_layers", lambda *_args, **_kwargs: pytest.fail("live lookup"))
+    assert base in saved_runtime_prompt_bundle(snapshots[0]).render()
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize("suffix", ["", "\n\nKeep the curator's added rule."], ids=["parent-only", "parent-plus-rule"])
+def test_saved_main_prompt_matches_workshop_and_runtime(template_save, operation, suffix):
+    from src.lib.agent_studio import custom_agent_service as service
+    from src.lib.agent_studio.execution_snapshot import saved_runtime_prompt_bundle
+
+    db, base, snapshots = template_save
+    prompt = base + suffix
+    custom = service.create_custom_agent(
+        db, 7, "My Agent", template_source="gene_validation",
+        custom_prompt=prompt if operation == "create" else "Previous draft",
+    )
+    if operation == "update":
+        service.update_custom_agent(db, custom, custom_prompt=prompt)
+
+    assert custom.instructions == prompt
+    workshop = service.custom_agent_to_dict(custom)
+    assert workshop["custom_prompt"] == prompt
+    assert workshop["custom_prompt_overlay_status"] == "clean"
+    saved = snapshots[-1]
+    assert saved.instructions == prompt
+    runtime_layers = saved_runtime_prompt_bundle(saved).layers
+    assert [layer.content for layer in runtime_layers if layer.kind == "base_prompt"] == [prompt]
+
+
+@pytest.mark.parametrize("suffix", ["", "\n\nKeep the added rule."], ids=["parent-only", "parent-plus-rule"])
+def test_clone_and_restore_saved_main_prompt(template_save, monkeypatch, suffix):
+    from src.lib.agent_studio import custom_agent_service as service, execution_revision_service as revisions
+    from src.lib.agent_studio.execution_snapshot import saved_runtime_prompt_bundle
+
+    db, base, snapshots = template_save
+    prompt = base + suffix
+    source = service.create_custom_agent(db, 7, "Source", template_source="gene_validation", custom_prompt=prompt)
+    source.execution_revision_id = uuid.uuid4()
+    saved = snapshots[-1]
+    monkeypatch.setattr(revisions, "get_execution_revision", lambda *_args, **_kwargs: (None, saved))
+    append = Mock()
+    monkeypatch.setattr(revisions, "append_execution_revision", append)
+
+    clone = service.clone_saved_custom_agent(db, 7, source, name="Copy")
+    assert service.custom_agent_to_dict(clone)["custom_prompt"] == clone.instructions == prompt
+    cloned = append.call_args.args[2]
+    assert cloned.instructions == prompt
+    assert prompt in saved_runtime_prompt_bundle(cloned).render()
+
+    append.reset_mock()
+    previous_revision_id = source.execution_revision_id
+    source.instructions = "Later edit"
+    source.execution_revision_id = uuid.uuid4()
+    restore_db = Mock()
+    restore_db.execute.return_value.scalar_one_or_none.return_value = source
+    revisions.restore_execution_revision(
+        restore_db, source.id, previous_revision_id, user_id=7,
+        expected_revision_id=source.execution_revision_id, active_group_ids=[],
+    )
+    assert service.custom_agent_to_dict(source)["custom_prompt"] == source.instructions == prompt
+    restored = append.call_args.args[2]
+    assert restored.instructions == prompt
+    assert prompt in saved_runtime_prompt_bundle(restored).render()
 
 
 @pytest.mark.parametrize("unavailable", [False, True])

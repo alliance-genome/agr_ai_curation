@@ -152,7 +152,7 @@ def custom_main_prompt_for_parent(
         if not prompt:
             return _parent_base_prompt_for_agent(parent_agent_key)
         base_prompt = _parent_base_prompt_for_agent(parent_agent_key)
-        if not base_prompt:
+        if not base_prompt or base_prompt in prompt:
             return prompt
         return f"{base_prompt}\n\n## Custom instructions\n{prompt}".strip()
     if not _looks_like_legacy_curator_overlay(prompt):
@@ -229,13 +229,7 @@ def normalize_custom_overlay_for_parent(
     *,
     group_id: str | List[str] | None = None,
 ) -> CustomOverlayNormalization:
-    """Remove copied parent/core layers from custom prompts when exact and safe.
-
-    Custom agents store curator-authored overlay instructions in `instructions`.
-    Older rows and clone flows may contain a copy of the system/base prompt there.
-    Exact parent layer copies are removed from the overlay so final prompt assembly
-    cannot duplicate locked contracts; ambiguous partial copies are flagged.
-    """
+    """Keep the full editable main prompt and remove exact copies of protected layers."""
 
     original = str(custom_prompt or "")
     content = original
@@ -267,15 +261,19 @@ def normalize_custom_overlay_for_parent(
         )
 
     for layer in bundle.layers:
-        if layer.kind in {"curator_overlay", "runtime_context"}:
+        if layer.kind in {"base_prompt", "curator_overlay", "runtime_context"}:
             continue
         layer_content = str(layer.content or "").strip()
         if not layer_content or layer_content not in content:
             continue
-        content = content.replace(layer_content, "\n\n")
+        # Normalize the gaps left by removal, preserving formatting inside the
+        # editable text (including Markdown line breaks in the parent prompt).
+        content = "\n\n".join(
+            part.strip("\r\n") for part in content.split(layer_content) if part.strip()
+        )
         removed_layer_kinds.append(layer.kind)
 
-    normalized_content = _collapse_prompt_whitespace(content)
+    normalized_content = content.strip()
     if locked_prompt_marker_in(normalized_content):
         return CustomOverlayNormalization(
             content=normalized_content,
