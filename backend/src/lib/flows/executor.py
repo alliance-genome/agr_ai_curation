@@ -81,7 +81,7 @@ from src.lib.flows.chat_output_delivery import (
     chat_output_delivery_scope,
     current_chat_output_delivery,
 )
-from src.lib.flows.outcome import FORMATTER_OUTPUT_FAILURE_REPORTED
+from src.lib.flows.outcome import FORMATTER_OUTPUT_FAILURE_REPORTED, REVIEW_STOP_STATUSES
 from src.lib.flows.output_projection import (
     FlowOutputArtifactBundle,
     build_flow_output_artifact_bundle,
@@ -4255,6 +4255,7 @@ async def execute_flow(
     benchmark_routes: Mapping[str, Any] | None = None,
     review_parent_scope_id: str | None = None,
     on_file_queued: Callable[[dict[str, Any]], None] | None = None,
+    on_incomplete_review: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[dict, None]:
     """Execute a curation flow using the shared streaming infrastructure.
 
@@ -4278,6 +4279,7 @@ async def execute_flow(
         chat_route_target_id: Optional server-resolved flow identity
         inspection_context: Server-authorized prior refs for preferred-flow inspection
         on_file_queued: Receives download details for interruption recovery before terminal delivery
+        on_incomplete_review: Receives saved review scope when the runner exits, including on cancellation.
 
     Yields:
         dict: Streaming events - FLOW_STARTED, then all regular chat events
@@ -4439,6 +4441,23 @@ async def execute_flow(
         if str(step.get("tool_name") or "").strip()
     }
     attempted_flow_tool_names: set[str] = set()
+
+    def terminal_source_data() -> dict[str, Any]:
+        refs = list(flow_execution_state.get("persisted_extraction_results") or [])
+        return {
+            "flow_id": str(flow.id),
+            "flow_name": flow.name,
+            "flow_run_id": flow_run_id,
+            "document_id": document_id,
+            "origin_session_id": session_id,
+            "total_evidence_records": len(evidence_registry.records()),
+            "extraction_result_refs": refs,
+            "extraction_result_ids": [
+                ref["extraction_result_id"]
+                for ref in refs
+                if isinstance(ref, Mapping) and ref.get("extraction_result_id")
+            ],
+        }
 
     def _missing_consumed_tool_completions() -> list[str]:
         return [
@@ -4836,20 +4855,42 @@ async def execute_flow(
         # External cancellation or an early client disconnect can close this
         # generator while it is suspended at a yielded event. Always close the
         # nested runner so its provider teardown cannot be bypassed.
-        await runner_stream.aclose()
+        try:
+            await runner_stream.aclose()
+        finally:
+            # A review persists its first pass before its tool can complete.
+            # Keep the source scope even when Stop closes the generator or
+            # the provider fails during teardown.
+            pending_review = flow_execution_state.get("pending_review")
+            record = pending_review.record if pending_review is not None else None
+            incomplete_review = {}
+            if record is not None or flow_status in REVIEW_STOP_STATUSES:
+                if record is not None:
+                    _merge_persisted_flow_extraction_results(flow_execution_state, [record])
+                refs = flow_execution_state.get("persisted_extraction_results", [])
+                incomplete_review = {
+                    "adapter_keys": _unique_non_empty_scope_values([ref["adapter_key"] for ref in refs]),
+                    "review_details": {
+                        "step_id": pending_review.step_id if pending_review is not None else None,
+                        "result_ref": f"extraction-result:{record.extraction_result_id}" if record is not None else None,
+                        "episode_id": pending_review.reference(record)["episode_id"] if record is not None else None,
+                    },
+                }
+                if record is not None and on_incomplete_review is not None:
+                    on_incomplete_review({**terminal_source_data(), **incomplete_review})
 
-    if flow_status in {"review_pending", "review_exhausted", "interrupted"}:
-        pending_review = flow_execution_state.get("pending_review")
-        record = pending_review.record if pending_review is not None else None
-        yield {"type": "FLOW_FINISHED", "timestamp": _now_iso(), "data": {
-            "flow_id": str(flow.id), "flow_name": flow.name, "flow_run_id": flow_run_id, "document_id": document_id,
-            "origin_session_id": session_id, "status": flow_status, "output_status": "none",
-            "total_evidence_records": len(flow_execution_state["evidence_registry"].records()),
-            "extraction_result_ids": [str(record.extraction_result_id)] if record is not None else [],
-            "review_reason": failure_reason,
-            "review_details": {"step_id": pending_review.step_id if pending_review is not None else None,
-                "result_ref": "extraction-result:" + str(record.extraction_result_id) if record is not None else None,
-                "episode_id": pending_review.reference(record)["episode_id"] if pending_review is not None and record is not None else None}}}
+    if flow_status in REVIEW_STOP_STATUSES:
+        yield {
+            "type": "FLOW_FINISHED",
+            "timestamp": _now_iso(),
+            "data": {
+                **terminal_source_data(),
+                **incomplete_review,
+                "status": flow_status,
+                "output_status": "none",
+                "review_reason": failure_reason,
+            },
+        }
         return
     raise_if_provider_budget_exhausted()
     inspected_result_refs = sorted(
@@ -5264,11 +5305,7 @@ async def execute_flow(
         "type": "FLOW_FINISHED",
         "timestamp": _now_iso(),
         "data": {
-            "flow_id": str(flow.id),
-            "flow_name": flow.name,
-            "flow_run_id": flow_run_id,
-            "document_id": document_id,
-            "origin_session_id": session_id,
+            **terminal_source_data(),
             "status": flow_status,
             "output_status": output_status,
             "output_count": len(produced_output_events),
@@ -5281,20 +5318,11 @@ async def execute_flow(
             ],
             "output_branches": output_branches,
             "failure_reason": failure_reason,
-            "total_evidence_records": len(evidence_registry.records()),
             "step_evidence_counts": _build_step_evidence_counts(completed_steps),
             "adapter_keys": _build_completed_step_adapter_keys(completed_steps),
             "extraction_handoff_audits": _build_flow_extraction_handoff_audits(
                 completed_steps
             ),
-            "extraction_result_refs": list(
-                flow_execution_state.get("persisted_extraction_results") or []
-            ),
-            "extraction_result_ids": [
-                ref.get("extraction_result_id")
-                for ref in flow_execution_state.get("persisted_extraction_results") or []
-                if isinstance(ref, Mapping) and ref.get("extraction_result_id")
-            ],
             "review_session_ids": list(
                 (flow_execution_state.get("curation_handoff") or {}).get(
                     "review_session_ids"
@@ -5302,6 +5330,7 @@ async def execute_flow(
                 or []
             ),
             "set_aside": _build_set_aside_summary(completed_steps, produced_output_events),
+            **(incomplete_review if flow_status == "failed" else {}),
         }
     }
 

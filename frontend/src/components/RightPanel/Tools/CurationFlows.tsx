@@ -73,6 +73,9 @@ export function mapFlowFinishedEvent(
     originSessionId: typeof event.origin_session_id === 'string' && event.origin_session_id.length > 0
       ? event.origin_session_id
       : null,
+    pendingReviewResultRef: typeof event.review_details?.result_ref === 'string'
+      ? event.review_details.result_ref
+      : null,
     reviewSessionIds: Array.isArray(event.review_session_ids)
       ? event.review_session_ids.filter((value): value is string => typeof value === 'string')
       : [],

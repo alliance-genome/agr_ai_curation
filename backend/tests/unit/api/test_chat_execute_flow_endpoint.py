@@ -3684,3 +3684,89 @@ def test_execute_flow_persists_review_stop_without_reporting_server_failure(monk
                  if message.message_type == chat.FLOW_SUMMARY_MESSAGE_TYPE]
     assert len(summaries) == 1
     assert summaries[0].payload_json["status"] == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["review_stop", "provider_exception", "user_stop", "runner_error"])
+async def test_incomplete_review_publishes_saved_source_to_flow_card(monkeypatch, failure):
+    from src.lib.flows import executor
+    from src.lib.validation_review.admission import ReviewStopped
+    from tests.unit.lib.flows.test_executor import (
+        _agent_node,
+        _make_flow,
+        _make_flow_execution_state,
+        _task_input_node,
+    )
+
+    flow = _make_flow([_task_input_node(), _agent_node("extract", "fixture")])
+    flow.user_id = 7
+    flow.visibility = "private"
+    flow.is_active = True
+    flow.execution_count = 0
+    document_id = uuid4()
+    request = chat.ExecuteFlowRequest(flow_id=flow.id, session_id="saved-source", document_id=document_id)
+    monkeypatch.setattr(chat, "exclude_benchmark_document", lambda *_: None)
+    calls = _patch_stream_dependencies(monkeypatch, cancel_requested=False)
+    reports = []
+    monkeypatch.setattr(chat, "report_runtime_exception", lambda exc, **kw: reports.append(exc))
+    monkeypatch.setattr(
+        executor.DocumentContext,
+        "fetch",
+        AsyncMock(return_value=SimpleNamespace(section_count=lambda: 1)),
+    )
+    state = _make_flow_execution_state(ordered_tool_names=["extract"])
+    supervisor = SimpleNamespace(_flow_execution_state=state, _flow_unavailable_steps=[])
+    monkeypatch.setattr(executor, "create_flow_supervisor", lambda **kw: supervisor)
+    monkeypatch.setattr(executor, "build_flow_prompt", lambda *args: "Run the fixture.")
+
+    record = SimpleNamespace(
+        extraction_result_id="first-pass",
+        adapter_key="fixture",
+        agent_key="extract",
+        candidate_count=1,
+        trace_id=None,
+    )
+
+    async def run(**kwargs):
+        state["pending_review"] = SimpleNamespace(
+            record=record,
+            step_id="extract",
+            reference=lambda _: {"episode_id": "episode"},
+        )
+        if failure == "user_stop":
+            _patch_chat_impl(monkeypatch, "check_cancel_signal", AsyncMock(return_value=True))
+            yield {"type": "TOOL_START", "details": {"toolName": "extract"}}
+        elif failure == "provider_exception":
+            raise _sdk_wrapped_provider_error("server_error", "server_error")
+        elif failure == "runner_error":
+            yield {"type": "RUN_ERROR", "data": {"message": "Review failed."}}
+        else:
+            raise ReviewStopped("cancelled")
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", run)
+    response = await chat.execute_flow_endpoint(
+        request=request,
+        db=_DummyDB(flow),
+        user={"sub": "auth-sub", "cognito:groups": []},
+    )
+    events = await _consume_stream(response)
+    (finished,) = [event for event in events if event["type"] == "FLOW_FINISHED"]
+    assert finished["status"] == ("interrupted" if failure == "review_stop" else "failed")
+    assert finished.get("review_reason") or finished["failure_reason"]
+    assert finished["document_id"] == str(document_id)
+    assert finished["origin_session_id"] == request.session_id
+    assert finished["adapter_keys"] == ["fixture"]
+    assert finished["extraction_result_ids"] == ["first-pass"]
+    (ref,) = finished["extraction_result_refs"]
+    assert ref["result_ref"] == finished["review_details"]["result_ref"] == "extraction-result:first-pass"
+    assert ref["candidate_count"] == 1
+    assert not any(event["type"] == "CURATION_HANDOFF_READY" for event in events)
+    assert len(reports) == int(failure in {"provider_exception", "runner_error"})
+    (summary,) = [
+        msg.payload_json
+        for msg in calls["repository"].messages[("auth-sub", request.session_id)]
+        if msg.message_type == chat.FLOW_SUMMARY_MESSAGE_TYPE
+    ]
+    assert _PROVIDER_REFUSAL_SENTINEL not in json.dumps(events)
+    assert finished in summary[chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY]
+    assert summary["flow_run_id"] == finished["flow_run_id"]
