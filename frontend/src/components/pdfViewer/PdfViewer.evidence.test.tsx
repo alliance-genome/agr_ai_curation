@@ -26,8 +26,8 @@ import {
   showPaperFilesInViewer,
   onPDFViewerEvidenceAnchorSelected,
 } from './pdfEvents'
-import type { PdfJsEvent, PdfJsFindRequest } from './pdfJsTypes'
-import { joinPdfJsTextContentItems } from './pdfEvidenceNavigation'
+import type { PdfJsEvent, PdfJsFindRequest, PdfJsPageView } from './pdfJsTypes'
+import { joinPdfJsTextContentItems, waitForTextLayerMatch } from './pdfEvidenceNavigation'
 import { MAIN_FILE_ID, singleMainPdfFile } from './viewerFilesFixtures'
 import {
   buildNormalizedTextSourceMap,
@@ -568,13 +568,8 @@ const installMockPdfViewer = ({
   }
 
   let currentPageNumber = 1
-  const pageViews = new Map<number, {
-    div: HTMLElement
+  const pageViews = new Map<number, PdfJsPageView & {
     viewport: { convertToViewportRectangle: (coords: number[]) => number[] }
-    textLayer: {
-      textDivs: Array<HTMLElement | Text>
-      textContentItemsStr: string[]
-    }
   }>()
   const textLayers = new Map<number, HTMLElement>()
   const textNodeLayouts = new WeakMap<Text, { rect: DOMRect; charWidth: number }>()
@@ -693,8 +688,10 @@ const installMockPdfViewer = ({
         convertToViewportRectangle: (coords: number[]) => coords,
       },
       textLayer: {
-        textDivs: pageTextDivs.get(page.pageNumber) ?? [],
-        textContentItemsStr: pageTextContentItems.get(page.pageNumber) ?? [],
+        highlighter: {
+          textDivs: pageTextDivs.get(page.pageNumber) ?? [],
+          textContentItemsStr: pageTextContentItems.get(page.pageNumber) ?? [],
+        },
       },
     })
   })
@@ -818,6 +815,7 @@ const installMockPdfViewer = ({
 
   return {
     iframe,
+    iframeDocument,
     eventBus,
     pdfViewer,
     appendTextSegment,
@@ -987,6 +985,28 @@ describe('PdfViewer evidence navigation', () => {
         { ...glyph, str: 'Second line', hasEOL: false },
       ],
     })).toBe('First line\nSecond line')
+  })
+
+  it('uses PDF.js match offsets for rectangles before a native highlight appears', async () => {
+    render(<iframe title="PDF Viewer" />)
+    const firstLine = 'Previous results: '
+    const query = 'Results'
+    const { iframe, iframeDocument, findController } = installMockPdfViewer({
+      pages: [{ pageNumber: 1, textSegments: [firstLine, query] }],
+      onFind: vi.fn(),
+    })
+    // PDF.js selected the capitalized occurrence on the second line.
+    findController.pageMatches[0] = [firstLine.length]
+    findController.pageMatchesLength[0] = [query.length]
+    expect(getNativeSelectedHighlights(iframe)).toHaveLength(0)
+
+    const match = await waitForTextLayerMatch(iframeDocument, 1, query, 0, 0, {
+      pdfApp: iframe.contentWindow?.PDFViewerApplication,
+    })
+    expect(match).toEqual({
+      matchedPage: 1,
+      rects: [{ left: 32, top: 76, width: 60, height: 20 }],
+    })
   })
 
   it('builds quote and section candidates with deterministic fallbacks', () => {

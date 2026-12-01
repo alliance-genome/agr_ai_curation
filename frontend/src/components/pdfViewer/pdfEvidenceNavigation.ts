@@ -551,23 +551,16 @@ const getPdfJsTextLayerBuilder = (
 } | null => {
   const pageView = pdfApp?.pdfViewer?.getPageView?.(pageNumber - 1)
   const pageContainer = pageView?.div
-  const textLayer = pageView?.textLayer
+  const highlighter = pageView?.textLayer?.highlighter
 
-  if (
-    !pageContainer
-    || !textLayer
-    || !Array.isArray(textLayer.textDivs)
-    || !Array.isArray(textLayer.textContentItemsStr)
-    || textLayer.textDivs.length === 0
-    || textLayer.textContentItemsStr.length === 0
-  ) {
+  if (!pageContainer || !highlighter?.textDivs?.length || !highlighter.textContentItemsStr?.length) {
     return null
   }
 
   return {
     pageContainer,
-    textContentItemsStr: textLayer.textContentItemsStr,
-    textDivs: textLayer.textDivs,
+    textContentItemsStr: highlighter.textContentItemsStr,
+    textDivs: highlighter.textDivs,
   }
 }
 

@@ -36,11 +36,13 @@ interface PdfJsEventBus {
   dispatch(name: 'findbarclose', payload: { source: string }): void
 }
 
-interface PdfJsPageView {
+export interface PdfJsPageView {
   div: HTMLElement
   textLayer?: {
-    textDivs: Array<HTMLElement | Text>
-    textContentItemsStr: string[]
+    highlighter: {
+      textDivs: Array<HTMLElement | Text> | null
+      textContentItemsStr: string[] | null
+    } | null
   } | null
 }
 
