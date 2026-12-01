@@ -321,8 +321,9 @@ async def cancel_batch(
 ) -> BatchResponse:
     """Cancel a running batch.
 
-    Stops processing after the current document completes.
-    Already-completed documents retain their results.
+    Marks the active document interrupted and skips the remaining documents.
+    The worker cancels in-flight work when it observes the committed cancellation.
+    Completed results and previously saved extraction and review history are retained.
 
     Args:
         batch_id: UUID of the batch to cancel

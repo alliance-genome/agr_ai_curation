@@ -34,9 +34,11 @@ from src.lib.observability.background_tasks import report_background_task_except
 from src.lib.flows.outcome import FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from src.lib.openai_agents.config import (
+    get_batch_cancel_poll_interval_seconds,
     get_batch_worker_heartbeat_seconds,
     get_batch_worker_lease_seconds,
 )
+from .cancellation import DocumentCancellation, current_document
 from .events import get_batch_broadcaster
 from .service import BatchService
 from .status import require_batch_document_status_transition
@@ -425,16 +427,14 @@ def _process_single_document(
         # Batches read the paper's main file only (supplements in batches: KANBAN-2133).
         # asyncio.run copies this context into the flow's task.
         with reading_scope(ReadingScope.MAIN_FILE_ONLY):
-            result_files, review_session_ids, output_status, output_branches, set_aside = asyncio.run(
-                _execute_flow_for_document(
-                    flow=flow,
-                    document_id=str(batch_doc.document_id),
-                    document_name=document_name,
-                    cognito_sub=cognito_sub,
-                    batch_id=str(batch.id),
-                    db_user_id=batch.user_id,
-                    active_groups=batch.active_group_ids,
-                )
+            result_files, review_session_ids, output_status, output_branches, set_aside = _run_batch_flow(
+                flow=flow,
+                document_id=str(batch_doc.document_id),
+                document_name=document_name,
+                cognito_sub=cognito_sub,
+                batch_id=batch.id,
+                db_user_id=batch.user_id,
+                active_groups=batch.active_group_ids,
             )
 
         if (
@@ -532,6 +532,54 @@ def _process_single_document(
             },
         )
         raise
+
+
+def _run_batch_flow(*, batch_id: UUID, document_id: str, cognito_sub: str, **flow_inputs):
+    try:
+        return asyncio.run(_run_document_until_cancelled(
+            batch_id=batch_id, document_id=document_id, cognito_sub=cognito_sub, **flow_inputs,
+        ))
+    except BatchCancelled:
+        # asyncio.run has now joined the loop and its executor. Even a step
+        # claim that was committing in a thread when cancelled is visible here.
+        from src.lib.validation_review import flow_steps
+        flow_steps.interrupt_batch_document(run_id=str(batch_id), document_id=document_id, owner_id=cognito_sub)
+        raise
+
+
+async def _run_document_until_cancelled(*, batch_id: UUID, **flow_inputs):
+    """Watch the committed batch row even while a provider is silent."""
+    interval = get_batch_cancel_poll_interval_seconds()
+
+    def cancelled():
+        with get_db_session() as db:
+            return BatchService(db).is_batch_cancelled(batch_id)
+
+    document = DocumentCancellation()
+    token = current_document.set(document)
+    try:
+        flow_task = asyncio.create_task(_execute_flow_for_document(batch_id=str(batch_id), **flow_inputs))
+    finally:
+        current_document.reset(token)
+
+    try:
+        while True:
+            done, _ = await asyncio.wait((flow_task,), timeout=interval)
+            if done:
+                break
+            if await asyncio.to_thread(cancelled):
+                raise BatchCancelled(f"Batch {batch_id} was cancelled")
+    except BaseException as error:
+        document.stop()
+        if not flow_task.done():
+            flow_task.cancel()
+        await asyncio.gather(flow_task, return_exceptions=True)
+        failure = None if flow_task.cancelled() else flow_task.exception()
+        if not isinstance(failure, BatchReviewOutcome) and not getattr(failure, "sentry_already_reported", False):
+            from src.lib.validation_review.audit import report_discarded_task_failure
+            report_discarded_task_failure(flow_task, error)
+        raise
+    return flow_task.result()
 
 
 async def _execute_flow_for_document(

@@ -733,8 +733,11 @@ async def test_a_page_without_a_packet_id_is_reported_and_never_raised(captured,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch_stop", [False, True])
 async def test_cancelling_a_check_mid_call_closes_the_client_and_lets_nothing_escape(
-        decisions, captured, monkeypatch, caplog):
+        decisions, captured, monkeypatch, caplog, batch_stop):
+    from src.lib.batch.cancellation import DocumentCancellation, current_document
+
     caplog.set_level(logging.INFO, logger=quick_check.__name__)
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "shadow")
     monkeypatch.setattr(quick_check, "_load_packet", lambda *args: _packet())
@@ -747,11 +750,19 @@ async def test_cancelling_a_check_mid_call_closes_the_client_and_lets_nothing_es
     loop_errors = []
     asyncio.get_running_loop().set_exception_handler(lambda loop, context: loop_errors.append(context))
     with quick_check.review_scope(QUESTION, _source()):
-        quick_check.packet_pinned(_context(), PAGE)
+        document = DocumentCancellation() if batch_stop else None
+        token = current_document.set(document)
+        try:
+            quick_check.packet_pinned(_context(), PAGE)
+        finally:
+            current_document.reset(token)
         await asyncio.wait_for(_until(lambda: len(decisions.requests) == 2), timeout=5)
         [task] = list(quick_check._RUNNING)
-        task.cancel()
-        results = await asyncio.gather(task, return_exceptions=True)
+        if document is None:
+            task.cancel()
+        else:
+            document.stop()
+        results = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
     await asyncio.sleep(0)
     assert isinstance(results[0], asyncio.CancelledError)
     assert not quick_check._RUNNING

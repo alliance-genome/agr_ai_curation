@@ -130,3 +130,48 @@ def stop(scope, step_id, *, interrupted=False, reason):
         row.state = "interrupted" if interrupted else "failed"
         row.outcome = {"reason": reason}
         return snapshot(row)
+
+
+def interrupt_batch_document(*, run_id, document_id, owner_id):
+    """Close outstanding mechanical work after a cancelled document's workers exit."""
+    from src.models.sql.validation_review import ValidationReviewReservation, ValidationReviewWork
+    from . import work
+    from .audit import report_operational_failure
+
+    try:
+        with store.SessionLocal() as db:
+            steps = db.execute(select(
+                FlowReviewStep.id, FlowReviewStep.session_id, FlowReviewStep.episode_id,
+            ).where(
+                FlowReviewStep.run_id == run_id, FlowReviewStep.document_id == document_id,
+                FlowReviewStep.owner_id == owner_id,
+                FlowReviewStep.state.in_(("started", "review_pending", "interrupted")),
+            )).all()
+        for step_id, session_id, episode_id in steps:
+            scope = store.HistoryScope(owner_id, document_id, session_id)
+            stop(scope, step_id, interrupted=True, reason="batch_cancelled")
+            if episode_id is None:
+                continue
+            with store.SessionLocal() as db:
+                bound_scope, _ = _bound_episode(db, scope, step_id)
+            try:
+                admission.cancel(bound_scope, episode_id, actor_id=owner_id, reason="Batch cancelled")
+            except admission.ReviewStopped:
+                pass  # Preserve an already terminal episode.
+            with store.SessionLocal() as db:
+                active_work = db.scalars(select(ValidationReviewWork.id).where(
+                    ValidationReviewWork.episode_id == episode_id,
+                    ValidationReviewWork.state.in_(("queued", "claimed", "submitted")),
+                )).all()
+                pending_usage = db.scalars(select(ValidationReviewReservation.id).where(
+                    ValidationReviewReservation.episode_id == episode_id,
+                    ValidationReviewReservation.operation_id.like("provider:%"),
+                    ValidationReviewReservation.state == "reserved",
+                )).all()
+            for reservation_id in pending_usage:
+                admission.reconcile(bound_scope, episode_id, reservation_id, actual=None)
+            for work_id in active_work:
+                work.recover(bound_scope, work_id)
+    except Exception as error:
+        report_operational_failure(error, operation="interrupt_batch_review")
+        raise

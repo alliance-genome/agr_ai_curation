@@ -181,7 +181,8 @@ def packet_pinned(context, page):
         if packet_id in scope.checked:
             return
         scope.checked.add(packet_id)
-        task = asyncio.get_running_loop().create_task(_observe(context, packet_id, scope))
+        from src.lib.batch.cancellation import run_document_child
+        task = asyncio.get_running_loop().create_task(run_document_child(_observe, context, packet_id, scope))
         _RUNNING.add(task)
         task.add_done_callback(_RUNNING.discard)
     except Exception as error:

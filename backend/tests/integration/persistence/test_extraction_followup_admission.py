@@ -168,6 +168,93 @@ async def test_executor_uses_shared_budget_without_reviewer_tool_charge_and_neve
         assert db.get(ValidationReviewWork, work_id).state == ("uncertain" if cancel else "completed")
 
 
+def test_batch_cancel_interrupts_review_followup_and_keeps_history(planned, monkeypatch):
+    import asyncio
+    from uuid import UUID
+
+    from agents import Agent
+    from src.lib.batch import processor
+    from src.lib.batch.service import BatchService
+    from src.lib.validation_review import extraction_execution, extractor_phase, flow_steps
+    from src.lib.validation_review.flow import FlowReview
+    from src.lib.validation_review.provider import register_provider_call
+    from src.models.sql.batch import Batch, BatchDocumentStatus, BatchStatus
+    from src.models.sql.curation_flow import CurationFlow
+    from src.models.sql.pdf_document import PDFDocument
+    from src.models.sql.validation_review import FlowReviewStep, ValidationReviewEpisode, ValidationReviewReservation
+
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.1")
+    item = planned
+    baseline = store.read_baseline(item.scope, item.aid)
+    agent = Agent(name="Saved extractor", model="gpt-test", instructions="Saved policy")
+    args = request_args(item)
+    args["receipt"]["contract"] = extractor_phase.contract(agent, max_turns=17)
+    work_id = extraction_scheduling.request(ReviewContext(item.scope, item.ep, "supervisor"), **args)
+    # Another validator claimed a delivery but has not submitted a provider request.
+    with store.SessionLocal.begin() as db:
+        unsent = work.enqueue_in_transaction(db, item.scope, item.ep, operation_id="unsent",
+                                             payload={"requests": []}, charges={"initial_tokens": 0})
+    assert work.claim(item.scope, unsent) is not None
+    paper_id = UUID(item.scope.document_id)
+    with store.SessionLocal() as db:
+        user_id = db.get(PDFDocument, paper_id).user_id
+        flow = CurationFlow(user_id=user_id, name="Cancellation test", flow_definition={})
+        db.add(flow)
+        db.flush()
+        batch_id = BatchService(db).create_batch(user_id, flow.id, [paper_id], []).id
+    calls = []
+    reservations = []
+
+    def cancel_from_api_worker():
+        with store.SessionLocal() as db:
+            assert BatchService(db).cancel_batch(batch_id, user_id).status == BatchStatus.CANCELLED
+
+    async def fake_model():
+        reservation = await register_provider_call(operation="responses", model="gpt-test")
+        reservations.append(reservation[1])
+        calls.append("model")
+        if len(calls) > 1:
+            return
+        try:
+            await asyncio.to_thread(cancel_from_api_worker)
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            calls.append("cancelled")
+            raise
+
+    async def fake_followup(*_, **kwargs):
+        await fake_model()
+        calls.append("tool")
+        await fake_model()
+        return {"entries": []}
+
+    async def review_flow(*, user_id, document_id, session_id, flow_run_id, **kwargs):
+        scope = store.HistoryScope(user_id, document_id, session_id)
+        step = flow_steps.claim(scope, run_id=flow_run_id, node_id="extract", contract={})
+        flow_steps.bind(scope, step["step_id"], artifact_id=item.aid, episode_id=item.ep, history_scope=item.scope)
+        review = FlowReview(user_id, document_id, session_id, flow_run_id, None, (), "review", step_provenance={})
+        await review.until_stop(extraction_execution.execute(item.scope, work_id, resolve_agent=lambda _: agent))
+        yield {"type": "FLOW_FINISHED", "data": {"status": "completed"}}
+
+    monkeypatch.setattr(extractor_phase, "invoke", fake_followup)
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", review_flow)
+    processor.process_batch_task(batch_id)
+    assert calls == ["model", "cancelled"]
+    assert store.read_baseline(item.scope, item.aid) == baseline
+    with store.SessionLocal() as db:
+        decision = store._fact(db, item.aid, args["parent_decision_id"], kind="decision")
+        assert store._content(db, decision)["entries"][0]["action"] == "defer"
+        assert db.get(ValidationReviewWork, work_id).state == "uncertain"
+        assert db.get(ValidationReviewWork, unsent).state == "cancelled"
+        assert db.get(ValidationReviewReservation, reservations[0]).state == "uncertain"
+        assert db.get(ValidationReviewEpisode, item.ep).state == "cancelled"
+        assert db.scalar(select(FlowReviewStep.state).where(FlowReviewStep.run_id == str(batch_id))) == "interrupted"
+        batch = db.get(Batch, batch_id)
+        assert batch.status == BatchStatus.CANCELLED and batch.lease_owner is None
+        assert batch.interrupted_documents == 1
+        assert batch.documents[0].status == BatchDocumentStatus.INTERRUPTED
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', [False, True])
 @pytest.mark.parametrize('planned', ['evidence'], indirect=True)

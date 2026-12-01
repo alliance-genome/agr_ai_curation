@@ -1339,3 +1339,75 @@ def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch
     assert batch_doc.result_files == [result_file]
     assert batch_doc.review_details == {"set_aside": SET_ASIDE_SUMMARY}
     assert batch.completed_documents == 1
+
+
+def test_cancel_stops_validator_in_its_own_loop_and_fences_later_work(monkeypatch):
+    from threading import Event
+    from src.lib.openai_agents import runner
+    from src.lib.batch.cancellation import run_document_child
+
+    started, closed = Event(), Event()
+    late_call = Mock()
+
+    async def fake_model(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
+        finally:
+            closed.set()
+
+    async def run_document(**kwargs):
+        try:
+            await asyncio.to_thread(runner.run_agent_sync_with_owned_openai_resources,
+                                    SimpleNamespace(model=object()), input="validate", max_turns=2)
+        finally:
+            # The document's children inherit its stop even if scheduled during cleanup.
+            with pytest.raises(asyncio.CancelledError):
+                await run_document_child(late_call)
+
+    monkeypatch.setattr(runner.Runner, "run", fake_model)
+    monkeypatch.setattr(processor, "_execute_flow_for_document", run_document)
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: started.is_set())
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
+    with pytest.raises(processor.BatchCancelled):
+        asyncio.run(processor._run_document_until_cancelled(batch_id=uuid4()))
+    assert closed.is_set()
+    late_call.assert_not_called()
+
+
+def test_batch_review_cleanup_reports_sanitized_failure(monkeypatch):
+    from src.lib.validation_review import flow_steps
+
+    secret = "fake-sensitive-database-parameters"
+    monkeypatch.setattr(flow_steps.store, "SessionLocal", Mock(side_effect=RuntimeError(secret)))
+    capture = Mock(return_value=True)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
+    with pytest.raises(RuntimeError, match=secret):
+        flow_steps.interrupt_batch_document(run_id="batch", document_id="doc", owner_id="owner")
+    capture.assert_called_once()
+    (safe,), details = capture.call_args
+    assert details == {"component": "validation_review", "operation": "interrupt_batch_review"}
+    assert secret not in str(safe)
+    assert safe.__context__ is safe.__cause__ is None
+
+
+def test_failed_flow_cleanup_is_reported_without_replacing_cancellation(monkeypatch):
+    secret = "fake private failure during provider teardown"
+    capture = Mock(return_value=True)
+
+    async def failing_cleanup(**kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError(secret)
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", failing_cleanup)
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: True)
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
+    with pytest.raises(processor.BatchCancelled):
+        asyncio.run(processor._run_document_until_cancelled(batch_id=uuid4()))
+    capture.assert_called_once()
+    (safe,), _ = capture.call_args
+    assert secret not in str(safe)
+    assert safe.__context__ is safe.__cause__ is None

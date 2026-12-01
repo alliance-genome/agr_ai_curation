@@ -44,7 +44,7 @@ class TestBatchService:
     def test_is_batch_cancelled_returns_false_for_nonexistent(self):
         """Is batch cancelled returns False for non-existent batch."""
         mock_db = Mock()
-        mock_db.query.return_value.filter.return_value.first.return_value = None
+        mock_db.scalar.return_value = None
         service = BatchService(mock_db)
 
         result = service.is_batch_cancelled(uuid4())

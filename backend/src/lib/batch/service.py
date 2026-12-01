@@ -163,8 +163,8 @@ class BatchService:
 
     def is_batch_cancelled(self, batch_id: UUID) -> bool:
         """Check if batch has been cancelled."""
-        batch = self.db.query(Batch).filter(Batch.id == batch_id).first()
-        return batch is not None and batch.status == BatchStatus.CANCELLED
+        status = self.db.scalar(select(Batch.status).where(Batch.id == batch_id))
+        return status == BatchStatus.CANCELLED
 
     def claim_recoverable_batch(
         self,

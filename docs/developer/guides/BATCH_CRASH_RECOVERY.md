@@ -8,6 +8,9 @@ simultaneous startup scans are safe because only one owner can claim a row.
 The lease owner heartbeats while flow execution is active. Its duration and
 heartbeat interval are configured by `BATCH_WORKER_LEASE_SECONDS` and
 `BATCH_WORKER_HEARTBEAT_SECONDS`. Cancellation and completion clear the lease.
+During a document run the worker also checks the committed batch status every
+`BATCH_CANCEL_POLL_INTERVAL_SECONDS` (default 1 second). Cancellation interrupts
+the running flow and its worker-thread validators, and the worker waits for cleanup.
 Startup recovery processes at most `BATCH_RECOVERY_MAX_CONCURRENCY` batches at
 once so a large stale backlog cannot create unbounded flow execution load.
 An expired owner cannot heartbeat, persist a document result, update counters,
