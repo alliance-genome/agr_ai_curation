@@ -789,6 +789,7 @@ def _make_flow_execution_state(*completed_steps, ordered_tool_names=None):
     )
     return {
         "ordered_tool_names": ordered,
+        "next_tool_index": len(completed_steps),
         "completed_steps": list(completed_steps),
         "evidence_registry": registry,
         "inspected_result_refs": set(),
@@ -921,6 +922,12 @@ async def test_flow_preserves_finalized_empty_and_sibling_output(monkeypatch, mi
     supervisor = MagicMock()
     supervisor._flow_unavailable_steps = []
     supervisor._flow_execution_state = _make_flow_execution_state(*steps)
+    # No typed output has been delivered here (including empty-only branches).
+    # The SDK must still ask for the answer used by the emitter below.
+    last_result = SimpleNamespace(tool=SimpleNamespace(name=steps[-1]["tool_name"]))
+    assert not executor._finish_after_output_delivery(
+        supervisor._flow_execution_state, [], None, [last_result],
+    ).is_final_output
     monkeypatch.setattr(executor, "create_flow_supervisor", lambda **kwargs: supervisor)
     monkeypatch.setattr(executor, "build_flow_prompt", lambda *args, **kwargs: "run")
     requests = []
@@ -4520,6 +4527,7 @@ class TestCreateFlowSupervisorNoTools:
 
         assert json.loads(rejected)["error_code"] == "unauthorized_bound_ref"
         assert json.loads(accepted)["status"] == "ok"
+        assert not supervisor.tool_use_behavior(None, [SimpleNamespace(tool=inspect_tool, output=accepted)]).is_final_output
         assert inspection_calls == [
             {
                 "action": "summary",
@@ -7924,10 +7932,90 @@ def test_flow_chat_step_takes_rendered_output_from_delivery_scope_not_tool_resul
 
     completed_step = execution_state["completed_steps"][1]
     assert completed_step["agent_id"] == "chat_output_formatter"
+    terminal = executor._finish_after_output_delivery(
+        execution_state, [], None, [SimpleNamespace(tool=tools[1], output=result)],
+    )
+    assert terminal.is_final_output and terminal.final_output == result
     assert completed_step["projected_chat_output"] == table
     assert "unc-54" not in result
     assert "unc-54" not in completed_step["output"]
     assert json.loads(completed_step["output"])["delivered"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,expected_turns", [
+    ("saved", 2), ("direct", 2), ("undelivered", 3), ("failed", 3), ("wrong_node", 3),
+    ("partial", 4), ("multiple", 3), ("no_output", 2),
+])
+async def test_supervisor_model_turns_after_step_completion(monkeypatch, mode, expected_turns):
+    from agents import Runner
+    from src.lib.openai_agents.streaming_tools import add_specialist_event, set_live_event_list
+    from tests.unit.lib.flows.test_formatter_completion_stop_flow import _ScriptedStreamingFormatterModel
+
+    executor = _executor_module()
+    nodes = [_task_input_node(), _agent_node("source", "gene")]
+    outputs = []
+    if mode != "no_output":
+        outputs.append("file")
+        nodes.append(_agent_node("file", "csv_formatter"))
+        if mode == "direct":
+            nodes[-1]["data"]["export_execution_mode"] = "direct"
+    if mode in {"multiple", "partial"}:
+        outputs.append("second")
+        nodes.append(_agent_node("second", "json_formatter"))
+    flow = (_make_output_attachment_flow(nodes, source_node_id="source", output_node_id=outputs)
+            if outputs else _make_flow(nodes))
+
+    save = json.dumps({"status": "ok", "file_id": "saved", "filename": "data.csv",
+                       "download_url": "/api/files/saved/download",
+                       "formatter_node_id": "different" if mode == "wrong_node" else "file"})
+
+    def file_tool(*, tool_name, tool_description, **kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def export(query: str, output_filename_descriptor: str = "") -> str:
+            # Only a direct export's return value comes from the finalizer.
+            if mode in {"direct", "undelivered"}:
+                return save
+            receipt = save
+            if kwargs["agent_id"] == "json_formatter":
+                receipt = json.dumps({**json.loads(save), "formatter_node_id": "second"})
+            if mode == "failed" or (mode == "partial" and kwargs["agent_id"] == "csv_formatter"):
+                receipt = json.dumps({"status": "failed", "saved_file": False})
+            add_specialist_event({"type": "TOOL_COMPLETE", "details": {"toolName": "finalize_and_save"},
+                                  "internal": {"tool_output": receipt}})
+            return receipt
+        return export
+
+    def source_tool(*, tool_name, tool_description, **kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def analyze(query: str) -> str:
+            return "Analysis complete"
+        return analyze
+
+    monkeypatch.setattr(executor, "_make_flow_runtime_formatter_tool", file_tool)
+    monkeypatch.setattr(executor, "_create_streaming_tool", source_tool)
+    monkeypatch.setattr(executor, "get_agent_by_id", lambda *_a, **_kw: MagicMock(spec=Agent))
+    monkeypatch.setattr(executor, "_flow_step_candidate_expected_sources", lambda **_kw: [])
+    monkeypatch.setattr(executor, "get_agent_config", lambda _: SimpleNamespace(
+        model="gpt-6.1-sol", temperature=0.0, reasoning=None))
+    model = _ScriptedStreamingFormatterModel([])
+    monkeypatch.setattr(executor, "get_model_for_agent", lambda *a, **kw: model)
+    supervisor = create_flow_supervisor(flow)
+    state = supervisor._flow_execution_state
+    model.steps = [(name, {"query": "run"}) for name in state["ordered_tool_names"]]
+    events = []
+    set_live_event_list(events)
+    try:
+        run = Runner.run_streamed(supervisor, "Run", run_config=SDKRunConfig(tracing_disabled=True))
+        items = [event.item async for event in run.stream_events() if event.type == "run_item_stream_event"]
+    finally:
+        set_live_event_list(None)
+    assert len(model.requests) == expected_turns
+    assert sum(item.type == "tool_call_output_item" for item in items) == len(model.steps)
+    if mode in {"saved", "direct", "multiple"}:
+        assert json.loads(run.final_output)["formatter_node_id"] == outputs[-1]
+    else:
+        assert run.final_output == "Output ready."
 
 
 class TestFlowStepProgressEvents:

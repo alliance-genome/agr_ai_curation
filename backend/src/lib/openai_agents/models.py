@@ -106,6 +106,15 @@ _FILE_READY_EVENT_DETAIL_FIELDS = (
 )
 
 
+def missing_file_download_fields(file_info: Any) -> list[str]:
+    """Identify incomplete download metadata in a formatter save receipt."""
+    return [
+        key for key in ("file_id", "filename", "download_url")
+        if not isinstance(file_info, dict) or not isinstance(file_info.get(key), str)
+        or not file_info[key].strip()
+    ]
+
+
 def file_ready_event_details(file_info: Mapping[str, Any]) -> dict[str, Any]:
     """Project safe FileInfo fields into the shared FILE_READY contract."""
 

@@ -6,7 +6,8 @@ Supports two trace formats:
 1. Old format (CrewAI): TOOL type observations
 2. New format (OpenAI Agents SDK): GENERATION observations where output.type == "function_call"
    - Tool calls appear in output field with type="function_call"
-   - Tool results appear in input arrays as type="function_call_output" with matching call_id
+   - Flow step TOOL spans carry tool_call_id, including the terminal result.
+   - Subsequent generations also carry function_call_output items with matching call_id.
 """
 import ast
 import io
@@ -586,7 +587,15 @@ class ToolCallAnalyzer:
         input arrays as type="function_call_output" with a matching call_id.
         """
         outputs = {}
+        step_outputs = {}
         for obs in observations:
+            # A terminal flow step has a TOOL observation but no subsequent
+            # supervisor generation carrying its function_call_output.
+            if obs.get("type") == "TOOL":
+                call_id = (obs.get("metadata") or {}).get("tool_call_id")
+                result = obs.get("output")
+                if call_id and result is not None:
+                    step_outputs[call_id] = result if isinstance(result, str) else json.dumps(result)
             input_data = obs.get("input", [])
             if isinstance(input_data, list):
                 for msg in input_data:
@@ -597,10 +606,12 @@ class ToolCallAnalyzer:
                         output = msg.get("output", "")
                         if call_id and call_id not in outputs:
                             outputs[call_id] = output
-        return outputs
+        return step_outputs | outputs
 
     @staticmethod
-    def _extract_function_calls_from_generation(observation: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _extract_function_calls_from_generation(
+        observation: Dict[str, Any], linked_step_ids: set[str],
+    ) -> List[Dict[str, Any]]:
         """Return function calls recorded on a GENERATION observation.
 
         Older traces recorded function calls in ``output`` while Langfuse v4
@@ -609,7 +620,7 @@ class ToolCallAnalyzer:
         function_calls: List[Dict[str, Any]] = []
         seen_keys: set[str] = set()
 
-        def _append_candidates(candidate_data: Any) -> None:
+        def _append_candidates(candidate_data: Any, *, linked_only: bool = False) -> None:
             if isinstance(candidate_data, dict):
                 candidates = [candidate_data]
             elif isinstance(candidate_data, list):
@@ -619,6 +630,8 @@ class ToolCallAnalyzer:
 
             for candidate in candidates:
                 if candidate.get("type") != "function_call":
+                    continue
+                if linked_only and candidate.get("call_id") not in linked_step_ids:
                     continue
                 call_key = str(
                     candidate.get("call_id")
@@ -630,7 +643,12 @@ class ToolCallAnalyzer:
                 seen_keys.add(call_key)
                 function_calls.append(candidate)
 
-        _append_candidates(observation.get("output"))
+        output = observation.get("output")
+        if isinstance(output, dict) and output.get("object") == "response":
+            # Only ordered steps link a wrapped model request to its execution.
+            _append_candidates(output.get("output"), linked_only=True)
+        else:
+            _append_candidates(output)
         _append_candidates(observation.get("input"))
         return function_calls
 
@@ -700,6 +718,11 @@ class ToolCallAnalyzer:
         # Key: observation_id, Value: Generation Observation
         generations_by_id = {}
         seen_function_call_keys = set()
+        linked_step_ids = {
+            call_id for obs in observations if obs.get("type") == "TOOL"
+            if (call_id := (obs.get("metadata") or {}).get("tool_call_id"))
+        }
+        step_requests = {}
 
         # Key: parentObservationId, Value: Generation Observation (most recent sibling)
         last_sibling_generation = {}
@@ -716,7 +739,7 @@ class ToolCallAnalyzer:
                 if parent_id:
                     last_sibling_generation[parent_id] = obs
 
-                for fc_data in ToolCallAnalyzer._extract_function_calls_from_generation(obs):
+                for fc_data in ToolCallAnalyzer._extract_function_calls_from_generation(obs, linked_step_ids):
                     # Extract tool call from GENERATION with function_call output
                     start_time = obs.get("startTime") or obs.get("start_time")
                     end_time = obs.get("endTime") or obs.get("end_time")
@@ -749,6 +772,14 @@ class ToolCallAnalyzer:
 
                     # Get model from the generation
                     model = obs.get("model", "N/A")
+
+                    call_id = fc_data.get("call_id")
+                    if call_id in linked_step_ids:
+                        step_requests[call_id] = {
+                            "model": model, "name": tool_name, "input": arguments,
+                            "url": url, "method": method,
+                        }
+                        continue
 
                     # Calculate duration
                     duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
@@ -843,7 +874,7 @@ class ToolCallAnalyzer:
                 # Calculate duration
                 duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
 
-                tool_calls.append({
+                tool_call = {
                     "time": start_time,
                     "duration": duration,
                     "model": model,
@@ -856,13 +887,14 @@ class ToolCallAnalyzer:
                     "status_code": output_data.get("status_code") if isinstance(output_data, dict) else "N/A",
                     "input": input_data,
                     "output": output_data
-                })
+                }
+                call_id = (obs.get("metadata") or {}).get("tool_call_id")
+                if call_id:
+                    tool_call["call_id"] = call_id
+                tool_calls.append(tool_call)
 
         # Sort by time
         tool_calls.sort(key=lambda x: str(x["time"] or ""))
-
-        # Get unique tool names
-        unique_tools = sorted(set(call["name"] for call in tool_calls if call["name"]))
 
         # Extract tool outputs from function_call_output entries
         tool_outputs = ToolCallAnalyzer._extract_tool_outputs(observations)
@@ -870,6 +902,8 @@ class ToolCallAnalyzer:
         # Add tool_result to each call by matching call_id
         for tc in tool_calls:
             call_id = tc.get("call_id")
+            if call_id in step_requests:
+                tc.update(step_requests[call_id])
             if call_id and call_id in tool_outputs:
                 output_text = tool_outputs[call_id]
 
@@ -916,6 +950,7 @@ class ToolCallAnalyzer:
 
         # Detect duplicates
         duplicates_info = ToolCallAnalyzer._detect_duplicates(tool_calls)
+        unique_tools = sorted(set(call["name"] for call in tool_calls if call["name"]))
 
         section_answers = {code: 0 for code in SECTION_ANSWER_CODES}
         for call in tool_calls:

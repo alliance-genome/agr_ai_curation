@@ -67,6 +67,12 @@ There are two measurement points and no per-call-site instrumentation.
 | Input-token preflight | Same final native boundary | `runtime.context_capacity` counters/latency and failure outcome; no generation or invented billed usage | HTTP for HTTP/WS runs | exact wire counting and count-failure tests |
 | Benchmark model routing | `lib/openai_agents/benchmark_routing.py` `BenchmarkTelemetryModel` | SDK-resolution `MeasuredModel` wraps this delegating adapter; no second measurement inside its delegate | Inherits selected model | `test_benchmark_adapter_composes_with_measurement_once` |
 
+For a saved flow, the last supervisor request can end with a step tool call.
+Once all steps have completed and every configured file or chat output has been
+delivered, the SDK ends the run at the tool result. TraceReview links the result
+to the call by its ID. Inspection-only follow-ups and flows that display the
+supervisor's answer still have a closing model request.
+
 Embedding requests are not model-context requests and are out of scope.
 
 ## OpenAI client construction sites

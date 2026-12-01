@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -37,6 +38,9 @@ from uuid import UUID, uuid4
 from agr_ai_curation_runtime.document_errors import raise_if_document_read_failed
 
 from agents import Agent, RunContextWrapper
+from agents.agent import ToolsToFinalOutputResult
+from agents.tool import FunctionToolResult
+from opentelemetry import trace
 from agr_ai_curation_runtime.function_tools import function_tool
 from sqlalchemy.orm import Session
 from src.lib.curation_workspace.execution_provenance import capture_source_document
@@ -127,7 +131,8 @@ from src.lib.openai_agents.config import (
     get_flow_step_output_preview_chars,
     resolve_model_provider,
 )
-from src.lib.openai_agents.evidence_summary import _EvidenceRegistry
+from src.lib.openai_agents.evidence_summary import _EvidenceRegistry, coerce_tool_event_dict
+from src.lib.openai_agents.models import missing_file_download_fields
 from src.lib.openai_agents.event_types import INTERNAL_EXTRACTION_RESULT_EVENT_TYPE
 from src.lib.openai_agents.result_inspection_tool import make_result_inspection_tool, INSPECTION_GUIDANCE
 from src.lib.openai_agents.export_details_tool import make_export_details_tool
@@ -2506,22 +2511,19 @@ def get_all_agent_tools(
                 if formatter_format is not None
                 else None
             )
-            formatter_failure_reported = _formatter_failure_reported(
-                result_text,
-                (
-                    _internal_specialist_tool_output_since(
-                        internal_event_cursor,
-                        tool_name="finalize_and_save",
+            save_result = None
+            if formatter_format is not None:
+                # Direct exports call the finalizer inline. AI exports record its
+                # actual result separately from the formatter's model response.
+                save_result = (
+                    result if node_data.get("export_execution_mode") == "direct"
+                    else _internal_specialist_tool_output_since(
+                        internal_event_cursor, tool_name="finalize_and_save",
                     )
-                    if formatter_format is not None
-                    else None
-                ),
-            )
-            if formatter_failure_reported and formatter_failure_output is None and formatter_format is not None:
-                formatter_failure_output = _internal_specialist_tool_output_since(
-                    internal_event_cursor,
-                    tool_name="finalize_and_save",
                 )
+            formatter_failure_reported = _formatter_failure_reported(result_text, save_result)
+            if formatter_failure_reported and formatter_failure_output is None:
+                formatter_failure_output = save_result
             candidate_started_at = time.monotonic()
             candidate, step_evidence_metadata = (
                 build_extraction_envelope_candidate_with_evidence(
@@ -2702,6 +2704,13 @@ def get_all_agent_tools(
                 **validation_group_metadata,
                 **step_evidence,
             }
+            if output_source_node_ids:
+                file_receipt = coerce_tool_event_dict(save_result)
+                completed_step["output_delivered"] = projected_chat_output is not None or (
+                    file_receipt is not None and file_receipt.get("status") == "ok"
+                    and file_receipt.get("formatter_node_id") == node_id
+                    and not missing_file_download_fields(file_receipt)
+                )
             if extraction_handoff_audit is not None:
                 completed_step["extraction_handoff_audit"] = extraction_handoff_audit
             if inspectable_candidate and candidate is not None:
@@ -2865,6 +2874,11 @@ def get_all_agent_tools(
             failure_error_function=None,
         )
         async def _ordered_tool(ctx: RunContextWrapper[Any], query: str) -> str:
+            # Link the SDK tool span to its call even when no later generation
+            # repeats the result in its input (terminal output delivery).
+            call_id = getattr(ctx, "tool_call_id", None)
+            if call_id:
+                trace.get_current_span().set_attribute("langfuse.observation.metadata.tool_call_id", call_id)
             claim_token = object()
             async with execution_state["step_claim_lock"]:
                 next_idx = execution_state["next_tool_index"]
@@ -2936,9 +2950,7 @@ def get_all_agent_tools(
                 from src.lib.benchmarks.stage_measurements import measure_flow_node
                 from src.lib.openai_agents.provider_usage import provider_parent_for_tool_call
 
-                async with measure_flow_node(node_id, parent_invocation_sequence=provider_parent_for_tool_call(
-                    getattr(ctx, "tool_call_id", None),
-                )):
+                async with measure_flow_node(node_id, parent_invocation_sequence=provider_parent_for_tool_call(call_id)):
                     return await _run_claimed_ordered_tool(ctx, query, next_idx)
             except BaseException as error:
                 pending = execution_state.get("pending_review")
@@ -3538,6 +3550,26 @@ def build_flow_prompt(
     return "\n".join(prompt_parts)
 
 
+def _finish_after_output_delivery(
+    execution_state: Mapping[str, Any],
+    unavailable_steps: list[dict[str, Any]],
+    _context: RunContextWrapper[Any],
+    results: list[FunctionToolResult],
+) -> ToolsToFinalOutputResult:
+    """End the SDK run only when typed outputs replace the supervisor answer."""
+    ordered = execution_state["ordered_tool_names"]
+    if unavailable_steps or not ordered or execution_state["next_tool_index"] != len(ordered):
+        return ToolsToFinalOutputResult(is_final_output=False)
+
+    steps = execution_state["completed_steps"]
+    deliveries = [step["output_delivered"] for step in steps if "output_delivered" in step]
+    if deliveries and all(deliveries) and not _flow_expected_extraction_handoff_failures(steps):
+        for result in results:
+            if result.tool.name == ordered[-1]:
+                return ToolsToFinalOutputResult(is_final_output=True, final_output=result.output)
+    return ToolsToFinalOutputResult(is_final_output=False)
+
+
 def create_flow_supervisor(
     flow: CurationFlow,
     document_id: Optional[str] = None,
@@ -3761,6 +3793,7 @@ Preferred-flow follow-up inspection context:
         tools=tools,
         model=model,
         model_settings=model_settings,
+        tool_use_behavior=partial(_finish_after_output_delivery, execution_state, unavailable_steps),
     )
     setattr(supervisor, "_flow_unavailable_steps", unavailable_steps)
     # ALL-1280: runtime key for the tool loading policy; the surface is

@@ -88,7 +88,7 @@ from .evidence_summary import (
 from .event_types import (
     INTERNAL_EXTRACTION_RESULT_EVENT_TYPE as _INTERNAL_EXTRACTION_RESULT_EVENT_TYPE,
 )
-from .models import file_ready_event_details
+from .models import file_ready_event_details, missing_file_download_fields
 from .extraction_manifest import (
     ExtractionManifestError,
     build_and_render_extraction_manifest,
@@ -4671,9 +4671,7 @@ def _formatter_saved_file_handoff(output: Any) -> Optional[Dict[str, Any]]:
         file_info = payload.get("finalized_file")
     else:
         return None
-    required = ("file_id", "filename", "download_url")
-    missing = [key for key in required if not isinstance(file_info, dict)
-               or not isinstance(file_info.get(key), str) or not file_info[key].strip()]
+    missing = missing_file_download_fields(file_info)
     if missing:
         return {"status": "handoff_error", "saved_file": True,
                 "message": "Save succeeded, but its download metadata is incomplete. Do not invent a URL or report a failed save.",
