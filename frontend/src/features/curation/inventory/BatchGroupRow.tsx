@@ -170,7 +170,7 @@ export default function BatchGroupRow({
             <Alert
               action={
                 <Button color="inherit" onClick={() => void sessionsQuery.refetch()} size="small">
-                  Retry
+                  Try again
                 </Button>
               }
               severity="error"

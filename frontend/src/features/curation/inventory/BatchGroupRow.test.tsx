@@ -225,6 +225,22 @@ describe('BatchGroupRow', () => {
     expect(fetchCalls[1][1]?.headers).toBeInstanceOf(Headers)
   })
 
+  it('offers Try again when loading an expanded batch fails', async () => {
+    const user = userEvent.setup()
+    const response = singlePageGroupedResponse(buildSession('session-1', 'Batch alpha'))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn()
+        .mockRejectedValueOnce(new Error('Batch unavailable'))
+        .mockResolvedValueOnce(new Response(JSON.stringify(response)))
+    )
+
+    renderBatchGroupRow()
+    await user.click(screen.getByText('Flow run flow-alpha'))
+    await user.click(await screen.findByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Batch alpha')).toBeInTheDocument()
+  })
+
   it('resets grouped pagination when the filter scope changes', async () => {
     const user = userEvent.setup()
 

@@ -70,7 +70,7 @@ describe('AgentToolsTable', () => {
     expect(screen.getByTitle(longName)).toBeInTheDocument()
   })
 
-  it('shows an explicit error with Retry when the inventory failed and does not claim missing docs', () => {
+  it('shows an explicit error with a Try again button when the inventory failed and does not claim missing docs', () => {
     const onRetryInventory = vi.fn()
     render(
       <AgentToolsTable
@@ -84,7 +84,7 @@ describe('AgentToolsTable', () => {
 
     const alert = screen.getByRole('alert')
     expect(alert).toHaveTextContent('Tool descriptions could not be loaded. Failed to fetch tools: 500')
-    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }))
     expect(onRetryInventory).toHaveBeenCalledTimes(1)
 
     fireEvent.click(screen.getByRole('button', { name: 'Show all tools' }))

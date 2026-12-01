@@ -982,7 +982,7 @@ function CurationWorkspacePage() {
           severity="error"
           action={(
             <Button color="inherit" onClick={() => void workspaceQuery.refetch()}>
-              Retry
+              Try again
             </Button>
           )}
         >
