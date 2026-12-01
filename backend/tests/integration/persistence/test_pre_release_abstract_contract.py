@@ -105,7 +105,7 @@ async def test_review_saved_with_an_abstract_contract_loads_and_its_recheck_stop
     async def unused(**arguments):
         raise AssertionError("not called")
     tool = next(tool for tool in create_tools(context, checkpoint_provider=checkpoint,
-                                              request_extraction=adapter.request,
+                                              extractor=adapter,
                                               select_source=unused, assess_source=unused)
                 if tool.name == "request_targeted_extraction")
     arguments = json.dumps({"operation_id": "pre-release-recheck", "parent_decision_id": parent_id,

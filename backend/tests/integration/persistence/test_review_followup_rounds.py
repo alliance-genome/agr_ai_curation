@@ -2,12 +2,14 @@
 from uuid import uuid4
 
 import pytest
+from agents import Agent
 
 from src.lib.validation_history import selections, store
 from src.lib.validation_review import admission, continuation, extraction_scheduling, reads, specialist_context
 from src.lib.validation_review.audit import append_fact
 from src.lib.validation_review.decisions import ReviewContext
-from src.lib.validation_review.extractor_phase import TARGETED_EXTRACTION_PROTOCOL, TargetedFollowupTransport
+from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+from src.lib.validation_review.extractor_phase import contract
 from src.models.sql.validation_review import ValidationReviewEpisode
 from tests.integration.persistence.test_chat_review_adapter import planned as planned
 from tests.integration.persistence.test_extraction_followup_admission import request_args
@@ -17,15 +19,22 @@ from tests.integration.persistence.test_selected_value_authority import review
 from tests.integration.persistence.test_validation_history import scope as scope, migrated as migrated
 
 
-CONFIGURED = {"agent_key": "fixture_extractor", "extractor_contract": {
-    "followup_protocol": TARGETED_EXTRACTION_PROTOCOL,
-    "followup_transport_schema": TargetedFollowupTransport.model_json_schema(),
-}}
+def source_agent():
+    return Agent(name="Fixture extractor", model="fixture", instructions="Extract the records.")
+
+
+def provenance():
+    return {"agent_key": "fixture_extractor", "extractor_contract": contract(source_agent(), max_turns=3)}
+
+
+def extractor(scope, aid, ep):
+    return ExtractorAdapter(ReviewContext(scope, ep, "supervisor"), aid, authenticated_groups=(),
+                            source_agent=source_agent(), checkpoint_provider=lambda: None)
 
 
 def extraction_only_record(scope):
     """One extraction-only record whose saved extractor supports a targeted follow-up."""
-    aid, _, record, *_ = setup_record(scope, provenance=CONFIGURED)
+    aid, _, record, *_ = setup_record(scope, provenance=provenance())
     ep = selections.start_episode(scope, aid, episode={
         "episode_id": uuid4().hex, "reason": "record review",
         "obligations": [{"target_id": record, "mode": "extraction_only"}],
@@ -43,19 +52,57 @@ def used_followup(aid, ep, record):
                     body={"entry_ids": [record], "identity": uuid4().hex})
 
 
-def packet_flag(scope, ep):
-    record, = [item for item in reads.review_packet(scope, ep)["records"] if item["record"] is not None]
+def packet_flag(adapter):
+    context = adapter.context
+    page = reads.review_packet(context.history_scope, context.episode_id, check_followup=adapter.check_followup)
+    record, = [item for item in page["records"] if item["record"] is not None]
     return record["follow_up_available"]
+
+
+@pytest.mark.asyncio
+async def test_fresh_packet_checks_one_source_agent_for_all_records(scope, monkeypatch):
+    import json
+    from unittest.mock import AsyncMock, Mock
+    from agents.tool_context import ToolContext
+    from src.lib.validation_review.tools import create_tools
+    from tests.integration.persistence.test_review_grouped_sources import _build, _object
+
+    _, aid, ep, _, _ = _build(scope, [_object(1, []), _object(2, [])], [], provenance=provenance())
+    adapter = extractor(scope, aid, ep)
+    resolve = Mock(wraps=adapter.resolve_agent)
+    monkeypatch.setattr(adapter, "resolve_agent", resolve)
+
+    tools = create_tools(adapter.context, checkpoint_provider=adapter.checkpoint_provider, extractor=adapter,
+                         select_source=AsyncMock(), assess_source=AsyncMock())
+    read_packet = next(tool for tool in tools if tool.name == "read_review_packet")
+
+    async def read(**arguments):
+        encoded = json.dumps(arguments)
+        context = ToolContext(context=None, tool_name=read_packet.name, tool_call_id="read", tool_arguments=encoded)
+        return await read_packet.on_invoke_tool(context, encoded)
+
+    matching = await read()
+    assert [record["follow_up_available"] for record in matching["records"]] == [True, True]
+    resolve.assert_called_once_with(adapter.receipt)
+
+    adapter.source_agent.instructions = "Changed instructions."
+    pinned = await read(packet_id=matching["packet_id"])
+    assert pinned == matching
+    resolve.assert_called_once()
+    changed = await read()
+    assert changed["packet_id"] != matching["packet_id"]
+    assert [record["follow_up_available"] for record in changed["records"]] == [False, False]
+    assert resolve.call_count == 2
 
 
 def test_rejected_record_with_its_recheck_used_stops_with_an_honest_cause(scope):
     aid, ep, record = extraction_only_record(scope)
     context = ReviewContext(scope, ep, "supervisor")
-    assert packet_flag(scope, ep) is True
+    assert packet_flag(extractor(scope, aid, ep)) is True
     used_followup(aid, ep, record)
-    assert packet_flag(scope, ep) is False
+    assert packet_flag(extractor(scope, aid, ep)) is False
     review(scope, aid, ep, record, "baseline", action="reject")
-    view = continuation.inspect(context, EXTRACTION_TOOLS)
+    view = continuation.inspect(context, EXTRACTION_TOOLS, extractor(scope, aid, ep).check_followup)
     assert view["eligible"] == set()
     assert view["causes"] == [{"target_id": record, "code": "reviewer_left_pending", "decision": "reject"}]
     assert view["pending"] == [{"record_target_id": record, "why": "not_accepted", "recheck_left": False}]
@@ -64,12 +111,18 @@ def test_rejected_record_with_its_recheck_used_stops_with_an_honest_cause(scope)
     assert outcome["reason"] == "reviewer_left_pending"
 
 
-def test_rejected_record_with_a_recheck_left_stays_eligible(scope):
+@pytest.mark.parametrize("changed", [False, True])
+def test_rejected_record_stays_eligible_only_when_its_recheck_can_run(scope, changed):
     aid, ep, record = extraction_only_record(scope)
     review(scope, aid, ep, record, "baseline", action="reject")
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), EXTRACTION_TOOLS)
-    assert view["eligible"] == {record} and view["causes"] == []
-    assert view["pending"] == [{"record_target_id": record, "why": "not_accepted", "recheck_left": True}]
+    adapter = extractor(scope, aid, ep)
+    if changed:
+        adapter.source_agent.instructions = "Changed extraction instructions."
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
+    assert view["eligible"] == (set() if changed else {record})
+    assert view["causes"] == ([{"target_id": record, "code": "reviewer_left_pending", "decision": "reject"}]
+                              if changed else [])
+    assert view["pending"] == [{"record_target_id": record, "why": "not_accepted", "recheck_left": not changed}]
 
 
 def test_new_input_after_the_decision_is_read_in_another_run(scope):
@@ -79,7 +132,8 @@ def test_new_input_after_the_decision_is_read_in_another_run(scope):
     with store.SessionLocal.begin() as db:
         append_fact(db, aid, operation_id="late-contribution:" + uuid4().hex, kind="extraction_contribution",
                     target_id=record, parent_id=ep, body={"entry_id": record, "late": True})
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), EXTRACTION_TOOLS)
+    adapter = extractor(scope, aid, ep)
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
     assert view["eligible"] == {record}
 
 
@@ -92,7 +146,8 @@ def test_a_decision_from_an_earlier_episode_does_not_settle_this_one(scope):
         "obligations": [{"target_id": record, "mode": "extraction_only"}]})
     sid = admission.create_scope(scope, operation_id=uuid4().hex, kind="document_run", targets=1, episodes=1)
     admission.attach_episode(scope, artifact_id=aid, episode_id=later, scope_id=sid)
-    view = continuation.inspect(ReviewContext(scope, later, "supervisor"), EXTRACTION_TOOLS)
+    adapter = extractor(scope, aid, later)
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
     assert view["eligible"] == {record}
     assert view["pending"][0]["why"] == "not_decided"
 
@@ -101,9 +156,10 @@ def test_a_decision_from_an_earlier_episode_does_not_settle_this_one(scope):
 def test_followup_flag_and_eligibility_follow_what_the_request_allows(scope, baseline):
     # A validator-contributed record has no extraction baseline; the request refuses it.
     origin = None if baseline else {"kind": "validator_contribution", "completion_id": "x"}
-    aid, ep, record, _, binding, *_ = setup_record(scope, provenance=CONFIGURED, origin=origin)
-    assert packet_flag(scope, ep) is baseline
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), {"request_targeted_extraction"})
+    aid, ep, record, _, binding, *_ = setup_record(scope, provenance=provenance(), origin=origin)
+    assert packet_flag(extractor(scope, aid, ep)) is baseline
+    adapter = extractor(scope, aid, ep)
+    view = continuation.inspect(adapter.context, {"request_targeted_extraction"}, adapter.check_followup)
     assert (binding in view["eligible"]) is baseline
     with store.SessionLocal() as db:
         if baseline:
@@ -121,7 +177,8 @@ def test_an_operational_stop_is_not_reported_as_records_the_reviewer_left(scope)
     used_followup(aid, ep, record)
     review(scope, aid, ep, record, "baseline", action="reject")
     admission.cancel(scope, ep, actor_id=scope.owner_id, reason="curator stop")
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), EXTRACTION_TOOLS)
+    adapter = extractor(scope, aid, ep)
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
     outcome = continuation.terminal(view, [], None)
     assert outcome["reason"] == "cancelled" and outcome["pending"] == []
     context = SimpleNamespace(review_notes=lambda **kwargs: [{"outcome": outcome}])
@@ -138,7 +195,8 @@ def test_a_curator_decision_in_this_round_stops_reviewer_runs(scope):
             actor={"type": "curator", "id": scope.owner_id},
             entries=[{"target_id": record, "expected_version": store._current(db, aid, record)["version"],
                       "action": "reject", "subject": "baseline", "reason": "Curator judgment"}])
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), EXTRACTION_TOOLS)
+    adapter = extractor(scope, aid, ep)
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
     assert view["eligible"] == set()
     assert view["causes"] == [{"target_id": record, "code": "curator_authority_required"}]
     assert view["pending"] == [{"record_target_id": record, "why": "curator_decision", "recheck_left": False}]
@@ -152,7 +210,7 @@ def test_an_envelope_level_unit_is_pending_for_the_extraction_as_a_whole(scope):
     # An unconstrained envelope binding sits directly under the envelope root, outside any record.
     aid = store.capture_baseline(scope, producer_id=uuid4().hex, subject_kind="extracted",
                                  typed={"original": "x"}, normalized={"extracted_objects": [], "metadata": {}},
-                                 provenance=CONFIGURED)
+                                 provenance=provenance())
     root = store.register_target(scope, aid, identity="envelope",
                                  original={"envelope_id": "env", "baseline_target": True})
     binding = store.register_target(scope, aid, identity="envelope-binding:fixture",
@@ -161,7 +219,8 @@ def test_an_envelope_level_unit_is_pending_for_the_extraction_as_a_whole(scope):
     sid = admission.create_scope(scope, operation_id=uuid4().hex, kind="document_run", targets=1, episodes=1)
     admission.attach_episode(scope, artifact_id=aid, episode_id=ep, scope_id=sid)
     answer(scope, aid, binding)
-    view = continuation.inspect(ReviewContext(scope, ep, "supervisor"), EXTRACTION_TOOLS)
+    adapter = extractor(scope, aid, ep)
+    view = continuation.inspect(adapter.context, EXTRACTION_TOOLS, adapter.check_followup)
     assert [item["record_target_id"] for item in view["pending"]] == [None]
     saved = []
     context = SimpleNamespace(
@@ -199,12 +258,65 @@ def curator_round(scope, aid, predecessor, record):
 def test_packet_flag_reopens_in_a_curator_round_and_closes_after_its_recheck(scope):
     aid, ep, record = extraction_only_record(scope)
     used_followup(aid, ep, record)
-    assert packet_flag(scope, ep) is False
+    assert packet_flag(extractor(scope, aid, ep)) is False
     renewed = curator_round(scope, aid, ep, record)
-    assert packet_flag(scope, renewed) is True
+    assert packet_flag(extractor(scope, aid, renewed)) is True
     used_followup(aid, renewed, record)
-    assert packet_flag(scope, renewed) is False
-    assert packet_flag(scope, ep) is False
+    assert packet_flag(extractor(scope, aid, renewed)) is False
+    assert packet_flag(extractor(scope, aid, ep)) is False
+
+
+@pytest.mark.asyncio
+async def test_curator_round_keeps_saved_evidence_after_tool_revocation(scope, monkeypatch):
+    from contextlib import nullcontext
+    from sqlalchemy import select
+    from src.lib.agent_studio import catalog_service, custom_agent_service
+    from src.lib.agent_studio.custom_profile_validators import runtime_validator_user_id
+    from src.lib.openai_agents import langfuse_client
+    from src.models.sql import database
+    from src.models.sql.tool_policy import ToolPolicy
+    from src.models.sql.validation_history import ValidationFact
+
+    owner = runtime_validator_user_id(scope.owner_id)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-not-a-credential")
+    monkeypatch.setattr(langfuse_client, "log_agent_config", lambda **kwargs: None)
+    # Keep the policy change local to the catalog transaction.
+    with store.SessionLocal() as db:
+        monkeypatch.setattr(database, "SessionLocal", lambda: nullcontext(db))
+        head = custom_agent_service.create_custom_agent(
+            db, owner, "Paper extractor", custom_prompt="Extract records.", model_id="gpt-6.1-sol",
+            include_group_rules=False, tool_ids=["read_chunk"],
+        )
+        agent = catalog_service.get_agent_by_id(
+            head.agent_key, db_user_id=owner, user_id=scope.owner_id, document_id=scope.document_id,
+            authenticated_groups=[], active_groups=[],
+        )
+        aid, ep, target, *_ = setup_record(scope, provenance={
+            "agent_key": head.agent_key, "execution_receipt": agent.execution_receipt,
+            "extractor_contract": contract(agent, max_turns=3),
+        })
+        episode = curator_round(scope, aid, ep, target)
+        adapter = ExtractorAdapter(ReviewContext(scope, episode, "supervisor"), aid,
+                                   authenticated_groups=(), checkpoint_provider=lambda: None)
+        assert packet_flag(adapter) is True
+
+        db.get(ToolPolicy, "read_chunk").allow_execute = False
+        db.flush()
+        packet = reads.review_packet(scope, episode, check_followup=adapter.check_followup)
+        record, = packet["records"]
+        assert record["target_id"] == target
+        assert record["follow_up_available"] is False
+        citation, = record["evidence"]
+        assert packet["evidence"][citation]["quote"] == "β source"
+        selection, = review(scope, aid, episode, target, "baseline", action="defer")
+        decision = store.read_fact(scope, aid, selection)["parent_id"]
+        with pytest.raises(admission.ReviewStopped, match="configured_extractor_changed"):
+            await adapter.request(operation_id="recheck", parent_decision_id=decision,
+                                  entry_ids=[target], instructions="Check the paper again.")
+        assert db.scalar(select(ValidationFact.id).where(
+            ValidationFact.parent_id == episode, ValidationFact.kind == "extraction_followup_request")) is None
+        assert extraction_scheduling.attempt_counts(
+            db, db.get(ValidationReviewEpisode, episode), [target]) == {target: 1}
 
 
 def later_episode(item, *, predecessor, curator_round):

@@ -12,14 +12,16 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from src.lib.agent_studio import generic_profile_service
+from src.lib.agent_studio import generic_profile_service, tool_policy_service
 from src.models.sql.agent import Agent
 from .test_generic_profile_persistence import profile_db  # noqa: F401
 
 
 @pytest.fixture
-def execution_db(profile_db, request):  # noqa: F811 - pytest injects the imported shared fixture
+def execution_db(profile_db, request, monkeypatch):  # noqa: F811 - pytest injects the imported shared fixture
     db, _ = profile_db
+    # Keep policies loaded from this private schema in a fixture-local cache.
+    monkeypatch.setattr(tool_policy_service, "_tool_policy_service", None)
     # Build the pre-migration unified-agent columns, without its new head field.
     metadata = sa.MetaData()
     sa.Table("users", metadata, autoload_with=db.connection())
@@ -77,7 +79,6 @@ def execution_db(profile_db, request):  # noqa: F811 - pytest injects the import
 @pytest.fixture
 def builder_policies(execution_db, monkeypatch):
     from src.lib.agent_studio.profile_builder_contract import profile_builder_tool_ids
-    from src.lib.agent_studio import tool_policy_service
     from src.models.sql.tool_policy import ToolPolicy
 
     db, *_ = execution_db
@@ -89,7 +90,6 @@ def builder_policies(execution_db, monkeypatch):
     db.add_all(policies)
     db.flush()
     monkeypatch.setenv("TOOL_POLICY_CACHE_TTL_SECONDS", "0")
-    monkeypatch.setattr(tool_policy_service, "_tool_policy_service", None)
     return policies
 
 

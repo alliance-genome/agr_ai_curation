@@ -319,7 +319,9 @@ def test_v0120_studio_readiness_updates_cover_writers_stopped_review_and_documen
     review = _alliance_guide("review_history")
     assert "(section, page where the file has page numbers, file name, figure or table" in review
     assert "Each validator check receives only quotes tagged to its own claimed fields" in review
-    assert 'stops with configured_extractor_changed ("re-check did not run")' in review
+    assert "configured_extractor_changed" in review
+    assert "the record shows no re-check available" in review
+    assert "only a new extraction of the paper can be re-checked" in review
     assert "match_parts" not in review
 
     validator_inputs = _alliance_guide("validator_inputs")

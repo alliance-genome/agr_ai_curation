@@ -691,7 +691,7 @@ async def _execute(operation_id, lease_token, trace_id):
                 prepare_inputs=lambda: adapter.prepare_inputs(current_checkpoint),
                 refresh_inputs=adapter.refresh_inputs,
                 rebind_receipt=adapter.rebind_receipt,
-                request_extraction=extractor.request,
+                extractor=extractor,
                 select_source=lambda **kw: adapter.select_source(
                     context, current_checkpoint, **kw
                 ),
@@ -700,6 +700,7 @@ async def _execute(operation_id, lease_token, trace_id):
             outcome = await reviewer.run(
                 context,
                 agent,
+                check_followup=extractor.check_followup,
                 input=json.dumps(
                     {
                         "instruction": "Review this saved workspace round. Read its origin, exact saved history relevant to the requested targets and any curator request/guidance. Review the answers and record explicit decisions. Preserve later curator edits.",

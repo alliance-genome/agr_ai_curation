@@ -7,6 +7,7 @@ from pydantic_core import to_jsonable_python
 from src.lib.openai_agents.model_settings_contract import ModelSettingsContractError, model_settings_contract
 from src.lib.validation_history import store
 from src.schemas.validation_followup import TargetedFollowupTransport
+from .admission import ReviewStopped
 from .protocol import TARGETED_EXTRACTION_PROTOCOL
 from .specialist_context import create_history_reader
 
@@ -51,6 +52,11 @@ def contract(agent, *, max_turns):
         "followup_protocol": TARGETED_EXTRACTION_PROTOCOL,
         "followup_transport_schema": TargetedFollowupTransport.model_json_schema(),
     })
+
+
+def require_matching_contract(agent, pinned):
+    if contract(agent, max_turns=pinned["max_turns"]) != pinned:
+        raise ReviewStopped("configured_extractor_changed")
 
 
 def create_phase(agent, *, scope, artifact_id, packet, packet_bytes, evidence_records):

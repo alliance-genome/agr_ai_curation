@@ -328,6 +328,24 @@ def test_resumed_extractor_reconstructs_original_context_and_reauthorizes(monkey
     assert len(calls) == 1
 
 
+def test_followup_offer_propagates_unexpected_catalog_failure(monkeypatch):
+    from unittest.mock import Mock
+    from src.lib.validation_review.decisions import ReviewContext
+    from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+
+    context = ReviewContext(HistoryScope("7", "00000000-0000-0000-0000-000000000001", "session"),
+                            "episode", "supervisor")
+    agent = Agent(name="Extractor", model="test", instructions="Extract.")
+    monkeypatch.setattr("src.lib.validation_history.store.read_baseline", lambda *args: {"provenance": {
+        "agent_key": "saved", "extractor_contract": extractor_phase.contract(agent, max_turns=2)}})
+    failure = ValueError("Unexpected catalog failure")
+    monkeypatch.setattr("src.lib.agent_studio.catalog_service.get_agent_by_id", Mock(side_effect=failure))
+    adapter = ExtractorAdapter(context, "artifact", authenticated_groups=(), checkpoint_provider=lambda: None)
+    with pytest.raises(ValueError) as raised:
+        adapter.check_followup()
+    assert raised.value is failure
+
+
 @pytest.mark.asyncio
 async def test_old_contract_stops_before_admission_and_provider(monkeypatch):
     from unittest.mock import Mock, AsyncMock
@@ -349,3 +367,25 @@ async def test_old_contract_stops_before_admission_and_provider(monkeypatch):
     checkpoint.assert_not_called()
     schedule.assert_not_called()
     execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_changed_source_agent_cannot_request_without_reading_a_packet(monkeypatch):
+    from unittest.mock import Mock
+    from src.lib.validation_review.admission import ReviewStopped
+    from src.lib.validation_review.decisions import ReviewContext
+    from src.lib.validation_review.extractor_adapter import ExtractorAdapter
+
+    context = ReviewContext(HistoryScope("owner", "00000000-0000-0000-0000-000000000001", "session"), "episode", "supervisor")
+    agent = Agent(name="Extractor", model="test", instructions="Original instructions.")
+    pinned = extractor_phase.contract(agent, max_turns=2)
+    monkeypatch.setattr("src.lib.validation_history.store.read_baseline", lambda *args: {"provenance": {
+        "agent_key": "extractor", "extractor_contract": pinned}})
+    checkpoint = Mock()
+    adapter = ExtractorAdapter(context, "artifact", authenticated_groups=(),
+                               checkpoint_provider=checkpoint, source_agent=agent)
+    agent.instructions = "Changed instructions."
+    with pytest.raises(ReviewStopped, match="configured_extractor_changed"):
+        await adapter.request(operation_id="recheck", parent_decision_id="decision",
+                              entry_ids=["record"], instructions="Check again")
+    checkpoint.assert_not_called()

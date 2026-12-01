@@ -4,7 +4,7 @@ from copy import deepcopy
 
 from src.lib.validation_history import store
 from src.models.sql.validation_review import ValidationReviewWork as Work
-from . import admission, work, extractor_phase, extraction_results
+from . import work, extractor_phase, extraction_results
 from .execution import _while_owned
 from .provider import ExecutionBudget, budget_scope, guarded_await
 
@@ -48,8 +48,7 @@ async def execute(scope, work_id, *, resolve_agent):
         await work.submit_owned(scope, work_id, claim["lease_token"], execution=budget.execution)
         agent = await asyncio.to_thread(resolve_agent, payload["receipt"])
         pinned = payload["receipt"]["contract"]
-        if extractor_phase.contract(agent, max_turns=pinned["max_turns"]) != pinned:
-            raise admission.ReviewStopped("configured_extractor_changed")
+        extractor_phase.require_matching_contract(agent, pinned)
         result = await extractor_phase.invoke(agent, scope=scope, artifact_id=artifact_id,
             packet=payload["specialist_input"], packet_bytes=policy["packet_bytes"],
             max_turns=pinned["max_turns"], evidence_records=evidence)

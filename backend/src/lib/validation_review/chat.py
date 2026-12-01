@@ -485,7 +485,7 @@ class ChatReview:
                     advance_work=lambda: adapter.advance(checkpoint),
                     prepare_inputs=lambda: adapter.prepare_inputs(checkpoint),
                     refresh_inputs=adapter.refresh_inputs,
-                    request_extraction=extractor.request,
+                    extractor=extractor,
                     select_source=lambda **arguments: adapter.select_source(context, checkpoint, **arguments),
                     assess_source=lambda **arguments: adapter.assess_source(context, **arguments),
                 )
@@ -508,6 +508,7 @@ class ChatReview:
                     progress["outcome"] = await reviewer.run(
                         context,
                         agent,
+                        check_followup=extractor.check_followup,
                         input=json.dumps(
                             {
                                 "user_request": question,
