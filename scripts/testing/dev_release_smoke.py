@@ -389,7 +389,11 @@ def check_sdk_version_pin(
     try:
         expected_version = parse_openai_agents_lockfile_pin(lockfile_path)
         payload["lockfile_version"] = expected_version
-        response = http_request("GET", f"{base_url}{path}", headers=headers)
+        try:
+            response = http_request("GET", f"{base_url}{path}", headers=headers)
+        except Exception as exc:
+            # HTTP client errors can include rejected authentication header values.
+            raise SmokeFailure(f"GET {path} failed ({type(exc).__name__})") from None
         status_code = response.status_code
         require(status_code == 200, f"GET {path} returned HTTP {status_code}")
         body = response.json_body

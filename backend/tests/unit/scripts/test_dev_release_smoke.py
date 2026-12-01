@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import traceback
 
 import pytest
 
@@ -409,6 +410,35 @@ def test_check_sdk_version_pin_uses_backend_metadata(monkeypatch, tmp_path, stat
         assert payload["installed_version"] == body["sdk_version"]
     assert "private response text" not in str(payload)
     assert "test-key" not in str(payload)
+
+
+def test_check_sdk_version_pin_sanitizes_request_failure(monkeypatch, tmp_path):
+    smoke = _load_smoke_module()
+    _write_openai_agents_lockfile(tmp_path, "0.17.4")
+    credential = "synthetic-credential-marker"
+    checks = []
+
+    def reject_header(method, url, *, headers):
+        raise ValueError(f"Invalid header value: {headers['X-API-Key']!r}")
+
+    monkeypatch.setattr(smoke, "http_request", reject_header)
+    with pytest.raises(smoke.SmokeFailure) as failure:
+        smoke.check_sdk_version_pin(
+            base_url="http://backend.test",
+            headers={"X-API-Key": credential},
+            checks=checks,
+            repo_root=tmp_path,
+        )
+
+    [check] = checks
+    assert check["ok"] is False
+    assert check["status_code"] == 0
+    assert credential not in json.dumps(check)
+    assert credential not in "".join(traceback.format_exception(failure.value))
+    error = check["payload"]["error"]
+    assert "/api/admin/health/openai-agents" in error
+    assert "ValueError" in error
+    assert error in str(failure.value)
 
 
 def test_batch_plumbing_flow_projects_canonical_object_rows():
