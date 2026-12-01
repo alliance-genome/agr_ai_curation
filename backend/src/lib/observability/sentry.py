@@ -176,11 +176,11 @@ def application_owned_terminal_failure_capture(*, sdk_exceptions: bool = False):
         _TERMINAL_FAILURE_CAPTURE_OWNED.reset(token)
 
 
-def terminal_failure_capture_owned() -> bool:
+def terminal_failure_capture_owned(*, sdk_exceptions: bool = False) -> bool:
     """Return whether the active run has an application-owned Sentry capture."""
 
     owner = _TERMINAL_FAILURE_CAPTURE_OWNED.get()
-    return owner is not None and owner.active
+    return owner is not None and owner.active and (not sdk_exceptions or owner.sdk_exceptions)
 
 
 _OPENAI_AGENTS_PROPAGATION_FILTER = _OpenAIAgentsPropagationFilter()
@@ -1881,8 +1881,7 @@ def _is_owned_sdk_capture(event: Mapping[str, Any], hint: Mapping[str, Any] | No
     exc_info = (hint or {}).get("exc_info")
     if not isinstance(exc_info, tuple) or len(exc_info) < 2 or not isinstance(exc_info[1], Exception):
         return False
-    owner = _TERMINAL_FAILURE_CAPTURE_OWNED.get()
-    if owner is not None and owner.active and owner.sdk_exceptions:
+    if terminal_failure_capture_owned(sdk_exceptions=True):
         return True
     # Import only on this SDK path. An early-startup/import failure must retain
     # the original event, never make before_send raise and lose that failure.

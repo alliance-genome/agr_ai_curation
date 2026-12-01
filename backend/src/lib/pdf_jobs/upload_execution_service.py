@@ -1233,6 +1233,7 @@ class UploadExecutionService:
                     },
                     filename=request.filename,
                     provider_figure_metadata=figure_metadata_entries,
+                    caller_reports_figure_failure=True,
                 ),
                 weaviate_client=connection,
             )
