@@ -923,7 +923,7 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   loki:
-    image: grafana/loki@sha256:be31579ac047e9f78b81e48f3b69d3af709e7299b431d5aa78bcda43382f9511
+    image: grafana/loki@sha256:2ec89e3d043b0d2a869f3db6747a417869cb9ee28b32904615bedc0f4bca87d8
     restart: always
     labels:
       log_env: "${LOG_ENV:-production}"
