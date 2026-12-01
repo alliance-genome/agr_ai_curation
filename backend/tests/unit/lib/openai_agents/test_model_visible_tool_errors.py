@@ -57,22 +57,22 @@ CASES = [
      _PREFIX + "Invalid JSON input for tool strict_tool: 1 validation error for strict_tool_args\n"
      "count\n  Input should be a valid integer, unable to parse string as an integer "
      "[type=int_parsing, input_value='not-a-number', input_type=str]\n"
-     "    For further information visit https://errors.pydantic.dev/2.13/v/int_parsing"),
+     "    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing"),
     (strict_tool, '{"entity": "a"}',
      _PREFIX + "Invalid JSON input for tool strict_tool: 1 validation error for strict_tool_args\n"
      "count\n  Field required [type=missing, input_value={'entity': 'a'}, input_type=dict]\n"
-     "    For further information visit https://errors.pydantic.dev/2.13/v/missing"),
+     "    For further information visit https://errors.pydantic.dev/2.14/v/missing"),
     (strict_tool, '{"entity": "a", ',
      _PREFIX + "Invalid JSON input for tool strict_tool"),
     (nonstrict_tool, '{"entity": "a", "selections": [{"chunk_index": 1, "span_index": "x"}]}',
      _PREFIX + "Invalid JSON input for tool nonstrict_tool: 1 validation error for nonstrict_tool_args\n"
      "selections.0.span_index\n  Input should be a valid integer, unable to parse string as an "
      "integer [type=int_parsing, input_value='x', input_type=str]\n"
-     "    For further information visit https://errors.pydantic.dev/2.13/v/int_parsing"),
+     "    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing"),
     (nonstrict_tool, '{"selections": []}',
      _PREFIX + "Invalid JSON input for tool nonstrict_tool: 1 validation error for nonstrict_tool_args\n"
      "entity\n  Field required [type=missing, input_value={'selections': []}, input_type=dict]\n"
-     "    For further information visit https://errors.pydantic.dev/2.13/v/missing"),
+     "    For further information visit https://errors.pydantic.dev/2.14/v/missing"),
     (raising_tool, '{"entity": "gene-x"}',
      _PREFIX + "lookup failed for gene-x: detail visible to model"),
     (raising_nonstrict_tool, '{"entity": "gene-x"}', _PREFIX + "runtime problem detail"),

@@ -118,12 +118,12 @@ async def test_multiple_native_compactions_preserve_exact_retrieval_and_do_not_r
     config = run_config_with_history(RunConfig(tracing_disabled=True), history)
     from sentry_sdk.integrations.openai_agents.patches.runner import _create_run_wrapper, _create_run_streamed_wrapper
     if streamed:
-        run = _create_run_streamed_wrapper(Runner.run_streamed) if sentry_wrapped else Runner.run_streamed
+        run = _create_run_streamed_wrapper(Runner.run_streamed, use_run_hooks=True) if sentry_wrapped else Runner.run_streamed
         result = run(agent, "Extract and validate all objects.", run_config=config)
         async for _ in result.stream_events():
             pass
     else:
-        run = _create_run_wrapper(Runner.run) if sentry_wrapped else Runner.run
+        run = _create_run_wrapper(Runner.run, use_run_hooks=True) if sentry_wrapped else Runner.run
         result = await run(agent, "Extract and validate all objects.", run_config=config)
     assert result.final_output == "done"
     assert mutations == ["B"]

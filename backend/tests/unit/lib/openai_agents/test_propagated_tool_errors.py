@@ -20,16 +20,16 @@ from tests.unit.lib.openai_agents.test_model_visible_tool_errors import Scripted
 
 CASES = [
     ('get_recorded_evidence', '{"evidence_record_id": "e1", "detail_cursor": "not-a-number"}',
-     "Invalid JSON input for tool get_recorded_evidence: 1 validation error for get_recorded_evidence_args\ndetail_cursor\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='not-a-number', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.13/v/int_parsing",
+     "Invalid JSON input for tool get_recorded_evidence: 1 validation error for get_recorded_evidence_args\ndetail_cursor\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='not-a-number', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing",
      True),
     ('get_recorded_evidence', '{"detail_path": "x"}',
-     "Invalid JSON input for tool get_recorded_evidence: 1 validation error for get_recorded_evidence_args\nevidence_record_id\n  Field required [type=missing, input_value={'detail_path': 'x'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.13/v/missing",
+     "Invalid JSON input for tool get_recorded_evidence: 1 validation error for get_recorded_evidence_args\nevidence_record_id\n  Field required [type=missing, input_value={'detail_path': 'x'}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/missing",
      True),
     ('get_recorded_evidence', '{"evidence_record_id": ',
      'Invalid JSON input for tool get_recorded_evidence',
      False),
     ('read_review_packet', '{"page": "x"}',
-     "Invalid JSON input for tool read_review_packet: 1 validation error for read_review_packet_args\npage\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.13/v/int_parsing",
+     "Invalid JSON input for tool read_review_packet: 1 validation error for read_review_packet_args\npage\n  Input should be a valid integer, unable to parse string as an integer [type=int_parsing, input_value='x', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.14/v/int_parsing",
      True),
 ]
 
