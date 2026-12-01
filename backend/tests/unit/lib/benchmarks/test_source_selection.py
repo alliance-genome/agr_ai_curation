@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import threading
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import Annotated, cast
@@ -31,7 +32,9 @@ class Resolver:
     reference_schema = RootModel[str]
     delegated_authorization = DelegatedAuthorizationCapability.REQUIRED
 
-    def __init__(self):
+    def __init__(self, content=CONTENT, content_type="application/json"):
+        self.content = content
+        self.content_type = content_type
         self.calls = []
         self.change = {}
 
@@ -51,11 +54,11 @@ class Resolver:
 
     async def prepare(self, reference, *, max_bytes, request_context):
         self.calls.append((reference, request_context, max_bytes))
-        digest = "sha256:" + hashlib.sha256(CONTENT.encode()).hexdigest()
+        digest = "sha256:" + hashlib.sha256(self.content.encode()).hexdigest()
         source = {
             "resolver": self.resolver_id, "reference": reference, "version": "v1",
-            "digest": digest, "content": CONTENT,
-            "metadata": {"content_type": "application/json", "content_bytes": len(CONTENT.encode())},
+            "digest": digest, "content": self.content,
+            "metadata": {"content_type": self.content_type, "content_bytes": len(self.content.encode())},
             "provenance": {"resolver": self.resolver_id, "reference": reference,
                            "version": "v1", "digest": digest},
         }
@@ -88,12 +91,24 @@ async def test_discovery_navigates_paper_then_artifact_without_preparation(monke
 
 
 @pytest.mark.asyncio
-async def test_prepare_derives_and_verifies_exact_returned_pins():
-    resolver, catalog, context = setup()
+async def test_prepare_derives_and_verifies_exact_returned_pins(monkeypatch):
+    from src.lib.benchmarks import input_resolvers
+
+    decode = input_resolvers.decode_frozen_document
+    decode_threads = []
+
+    def track_decode(*args, **kwargs):
+        decode_threads.append(threading.current_thread().name)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(input_resolvers, "decode_frozen_document", track_decode)
+    markdown = "# Results\n\nSynthetic α paper.\r\n"
+    resolver, catalog, context = setup(Resolver(markdown, "text/markdown"))
     source = await catalog.prepare(BenchmarkSourcePreparationRequest(resolver="test_source", reference="artifact-1"),
                                    request_context=context)
-    assert source.content == CONTENT
-    assert source.digest == "sha256:" + hashlib.sha256(CONTENT.encode()).hexdigest()
+    assert len(decode_threads) == 1 and decode_threads[0].startswith("text-cleanup")
+    assert source.content == markdown
+    assert source.digest == "sha256:" + hashlib.sha256(markdown.encode()).hexdigest()
     assert source.provenance.reference == "artifact-1"
     assert resolver.calls == [("artifact-1", context, 4096)]
 

@@ -7,6 +7,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import signal
 from time import monotonic
 from typing import Any, Callable
 from uuid import UUID, uuid4
@@ -49,6 +50,7 @@ from src.models.sql.benchmark import (
     BenchmarkJob,
 )
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded
+from src.lib.pipeline.text_cleanup import shutdown_text_cleanup, start_text_cleanup
 from src.models.sql.database import SessionLocal
 
 
@@ -668,11 +670,7 @@ def shutdown_worker_runtime() -> None:
         report_langfuse_failure("flush_failed", exc)
 
 
-async def _main() -> None:
-    if not (get_benchmark_worker_enabled() and get_benchmark_execution_enabled()):
-        logger.info("Benchmark worker is disabled by deployment gates")
-        return
-    initialize_worker_runtime()
+async def _run_claim_loops() -> None:
     tasks: list[asyncio.Task[None]] = []
     try:
         workers = [BenchmarkWorker() for _ in range(get_benchmark_worker_concurrency())]
@@ -684,12 +682,48 @@ async def _main() -> None:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _main() -> None:
+    if not (get_benchmark_worker_enabled() and get_benchmark_execution_enabled()):
+        logger.info("Benchmark worker is disabled by deployment gates")
+        return
+    initialize_worker_runtime()
+    try:
+        start_text_cleanup()
+        try:
+            await _run_claim_loops()
+        finally:
+            await asyncio.to_thread(shutdown_text_cleanup)
+    finally:
         shutdown_worker_runtime()
+
+
+async def _run_until_terminated() -> None:
+    """Let container shutdown cancel claim loops and drain the clean-up executor."""
+    loop = asyncio.get_running_loop()
+    worker = asyncio.create_task(_main())
+    stopping = False
+
+    def terminate() -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            worker.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, terminate)
+    try:
+        await worker
+    except asyncio.CancelledError:
+        if not stopping:
+            raise
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(_main())
+    asyncio.run(_run_until_terminated())
 
 
 if __name__ == "__main__":

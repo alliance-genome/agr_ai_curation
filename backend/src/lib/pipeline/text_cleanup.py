@@ -51,6 +51,11 @@ def _executor() -> ThreadPoolExecutor:
         return _pool
 
 
+def start_text_cleanup() -> None:
+    """Initialize this process's executor. Its thread starts on the first submission."""
+    _executor()
+
+
 async def run_text_cleanup(
     build: Callable[..., T], /, *args: Any, log_id: str, **kwargs: Any
 ) -> T:

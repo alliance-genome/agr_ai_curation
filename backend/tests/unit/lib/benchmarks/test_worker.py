@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import signal
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -240,15 +242,23 @@ async def test_main_disabled_gates_skip_all_startup_and_worker_construction(
 
 @pytest.mark.asyncio
 async def test_main_initializes_once_before_all_claim_loops(monkeypatch, startup_runtime):
+    from src.lib.pipeline import text_cleanup
+
+    cleanup_threads = []
     state = startup_runtime
 
     async def run(_self):
         assert state.calls[:7] == ["sentry", "open", "prompts", "close", "groups", "search_index", "tracing"]
+        assert text_cleanup._pool is not None
+        cleanup_threads.append(await text_cleanup.run_text_cleanup(threading.current_thread, log_id="test-worker"))
         state.calls.append("claim")
 
     monkeypatch.setattr(BenchmarkWorker, "run_forever", run)
     await state.worker._main()
     assert state.calls == ["sentry", "open", "prompts", "close", "groups", "search_index", "tracing", "claim", "claim", "flush"]
+    assert cleanup_threads[0] is cleanup_threads[1]
+    assert not cleanup_threads[0].is_alive()
+    assert text_cleanup._pool is None
     state.prompts.assert_called_once_with(state.session)
     state.session.commit.assert_not_called()
 
@@ -426,7 +436,7 @@ async def test_optional_tracing_never_blocks_claim_loops(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["failure", "cancel"])
+@pytest.mark.parametrize("stop", ["failure", "cancel", "sigterm"])
 async def test_main_stops_siblings_before_best_effort_flush(
     monkeypatch, startup_runtime, stop, caplog,
 ):
@@ -459,12 +469,28 @@ async def test_main_stops_siblings_before_best_effort_flush(
     monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
     state.flush.side_effect = failing_flush
     monkeypatch.setattr(BenchmarkWorker, "run_forever", run)
-    task = asyncio.create_task(state.worker._main())
-    if stop == "cancel":
+    loop = asyncio.get_running_loop()
+    register = MagicMock()
+    remove = MagicMock()
+    if stop == "sigterm":
+        monkeypatch.setattr(loop, "add_signal_handler", register)
+        monkeypatch.setattr(loop, "remove_signal_handler", remove)
+        task = asyncio.create_task(state.worker._run_until_terminated())
         await started.wait()
-        task.cancel()
-    with pytest.raises(ValueError if stop == "failure" else asyncio.CancelledError):
+        assert register.call_args is not None
+        sig, terminate = register.call_args.args
+        assert sig == signal.SIGTERM
+        terminate()
+        terminate()
         await task
+        remove.assert_called_once_with(signal.SIGTERM)
+    else:
+        task = asyncio.create_task(state.worker._main())
+        if stop == "cancel":
+            await started.wait()
+            task.cancel()
+        with pytest.raises(ValueError if stop == "failure" else asyncio.CancelledError):
+            await task
     assert state.calls[-2:] == ["stopped", "flush"]
     assert "private tracing connection" not in caplog.text
     assert "synthetic-private" not in caplog.text

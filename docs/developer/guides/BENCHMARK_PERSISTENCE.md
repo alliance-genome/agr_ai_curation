@@ -269,6 +269,12 @@ data. Reuse rechecks authorization and returns the completed receipt without
 repeating indexing. Real PostgreSQL tests verify a separate connection sees
 the start before vector creation, and that revoked authorization blocks reuse.
 
+Benchmark source preparation, snapshot upload, and frozen-document preparation
+queue text clean-up on the same single executor used by imports in each backend
+process. The standalone benchmark worker initializes its own executor before
+claiming work. On shutdown it stops the claim loops, drops queued clean-ups,
+and waits for any running clean-up to finish.
+
 Preparation SQL transactions, snapshot reads, artifact work, and shared ingestion
 SQL run in worker threads. Each session is created, used, and closed in the same
 thread. The coordinator commits the start and releases the job lock before
