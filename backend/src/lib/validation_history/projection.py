@@ -360,28 +360,35 @@ def read_current_projection_with_reasons(scope, reference, *, reasons=True):
     One read under the projection's own lock: reasons and record states come
     from the same manifest snapshot as the values. Returns
     ``(projection, manifest, reasons, pending, set_aside)``: ``pending`` are the
-    records a manifest blocker reaches (``pending_records_in_transaction``);
-    ``set_aside`` are those a finished flow run's set-aside fact still covers
-    (``selections.set_aside_in_transaction``, ALL-1561), empty everywhere else.
-    ``reasons=False`` skips the reason read when the caller's output cannot
-    show it.
+    records a manifest blocker reaches and the objects its selected answer
+    contributed. ``set_aside`` are the pending records covered by the finished
+    run's set-aside fact, including those contributions.
     """
     with store.SessionLocal.begin() as db:
         projection, manifest = read_published_projection_in_transaction(db, scope, reference, current=True)
-        artifact_id = reference["artifact_id"]
-        records = {obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
-                   for obj in projection.extracted_objects if "validation_history" in obj.metadata}
-        covered = selections.set_aside_in_transaction(db, artifact_id, manifest)
-        blocked_units = {blocker["target_id"] for blocker in manifest["blockers"]}
-        contributed = contributed_records(projection, manifest, blocked_units)
-        pending = pending_records_in_transaction(db, artifact_id, manifest, records) | contributed
-        set_aside = (pending.intersection(covered["record_target_ids"]) | contributed) if covered else set()
-        set_aside_units = blocked_units if covered else set()
-        return projection, manifest, (
-            standing_decision_reasons_in_transaction(db, artifact_id, manifest, records,
-                                                     set_aside_units=set_aside_units)
-            if reasons else {}
-        ), pending, set_aside
+        covered = selections.set_aside_in_transaction(db, reference["artifact_id"], manifest)
+        record_reasons, pending, set_aside = projected_review_records_in_transaction(
+            db, projection, manifest, covered, reasons=reasons)
+        return projection, manifest, record_reasons, pending, set_aside
+
+
+def projected_review_records_in_transaction(db, projection, manifest, covered, *, reasons):
+    """Return review reasons, pending target IDs and set-aside target IDs for this projection.
+
+    At flow completion, ``covered`` is the disposition the step will record.
+    Later reads supply the saved fact while it still covers the current manifest.
+    """
+    artifact_id = projection.metadata["validation_history"]["artifact_id"]
+    records = {obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
+               for obj in projection.extracted_objects if "validation_history" in obj.metadata}
+    blocked_units = {blocker["target_id"] for blocker in manifest["blockers"]}
+    contributed = contributed_records(projection, manifest, blocked_units)
+    pending = pending_records_in_transaction(db, artifact_id, manifest, records) | contributed
+    set_aside = (pending.intersection(covered["record_target_ids"]) | contributed) if covered else set()
+    record_reasons = standing_decision_reasons_in_transaction(
+        db, artifact_id, manifest, records, set_aside_units=blocked_units if covered else set()
+    ) if reasons else {}
+    return record_reasons, pending, set_aside
 
 
 def contributed_records(projection, manifest, unit_target_ids):

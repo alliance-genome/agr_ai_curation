@@ -7,7 +7,7 @@ import asyncio
 from dataclasses import dataclass, field
 from src.schemas.curation_workspace import CurationExtractionResultRecord as ExtractionRecord
 
-from src.lib.validation_history import runtime, store
+from src.lib.validation_history import projection, runtime, selections, store
 from . import admission, flow_plan, flow_steps
 from .chat import ChatReview
 from .validator_adapter import ValidatorAdapter, save_plan
@@ -152,17 +152,24 @@ class FlowReview(ChatReview):
             from src.lib.curation_workspace.models import CurationExtractionResultRecord
             from src.lib.curation_workspace.extraction_results import _record_to_schema
             with store.SessionLocal.begin() as db:
+                set_aside_ids = []
+                if set_aside is not None:
+                    manifest = selections.manifest_in_transaction(
+                        db, context.history_scope, ref["artifact_id"], episode_id=ref["episode_id"])
+                    _, _, targets = projection.projected_review_records_in_transaction(
+                        db, checkpoint.envelope, manifest, set_aside, reasons=False)
+                    set_aside_ids = sorted(targets)
                 row = db.get(CurationExtractionResultRecord, UUID(str(result_id)))
                 row.extraction_metadata = {**row.extraction_metadata, "inspection_checkpoint": {
                     "envelope_id": checkpoint.envelope.envelope_id, "revision": checkpoint.expected_revision}}
                 db.flush()
-                return _record_to_schema(row)
-        self.record = await asyncio.to_thread(retain_checkpoint)
+                return _record_to_schema(row), set_aside_ids
+        self.record, set_aside_ids = await asyncio.to_thread(retain_checkpoint)
         result = {"extraction_result_id": str(self.record.extraction_result_id),
                   "episode_id": ref["episode_id"], "checkpoint_revision": checkpoint.expected_revision,
-                  "set_aside_record_target_ids": set_aside["record_target_ids"] if set_aside else []}
-        await asyncio.to_thread(flow_steps.finish,
+                  "set_aside_record_target_ids": set_aside_ids}
+        finished = await asyncio.to_thread(flow_steps.finish,
             store.HistoryScope(self.owner_id, self.document_id, self.session_id), self.step_id,
             outcome=result, set_aside=set_aside)
-        self.set_aside_record_target_ids = result["set_aside_record_target_ids"]
+        self.set_aside_record_target_ids = finished["outcome"]["set_aside_record_target_ids"]
         return checkpoint.envelope

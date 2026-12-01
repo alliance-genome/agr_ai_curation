@@ -118,6 +118,9 @@ def finish(scope, step_id, *, outcome, set_aside=None):
                       "unit_versions": {
                           blocker["target_id"]: store._current(db, ep.artifact_id, blocker["target_id"])["version"]
                           for blocker in manifest["blockers"]}})
+        elif set_aside is not None:
+            # The last pending records were resolved before the step acquired its lock.
+            outcome = {**outcome, "set_aside_record_target_ids": []}
         row.state, row.outcome = "completed", store.canonical(outcome)[1]
         return snapshot(row)
 
