@@ -216,10 +216,9 @@ def _request_ws_keepalive_options() -> dict[str, float | None]:
 def _build_request_openai_provider(openai_client: AsyncOpenAI) -> OpenAIProvider:
     """Build the per-request OpenAIProvider, enabling the Responses WebSocket transport.
 
-    A single ``OpenAIProvider`` caches one warm WebSocket connection on its resolved
-    model, so reusing this provider's ``RunConfig`` across the supervisor run and its
-    nested specialist runs keeps the entire request on one authenticated WebSocket
-    connection instead of reconnecting per call. Keepalive settings are env-tunable
+    A single ``OpenAIProvider`` caches a warm WebSocket on its resolved model.
+    Eager chat specialists can reuse the supervisor's provider. Grouped-tool
+    specialists and flow steps own theirs. Keepalive settings are env-tunable
     so long reasoning turns are not dropped. When the websocket transport is disabled
     (``OPENAI_RESPONSES_WEBSOCKET_ENABLED=false`` or a non-OpenAI/non-Responses provider),
     this falls back to the plain HTTP-transport provider.
@@ -578,10 +577,8 @@ def build_isolated_openai_run_config(
 ) -> tuple[Any, OwnedOpenAIResources]:
     """Create a child RunConfig with its own OpenAI provider/websocket lifecycle.
 
-    Chat turns intentionally reuse one warm provider across the supervisor and nested
-    specialist runs. Multi-step flows need a tighter owner for each step so closing the
-    supervisor's provider cannot race an SDK streaming task that still belongs to a
-    child step.
+    Grouped-tool specialists need an uncontested connection for resends. Flow steps
+    also own their provider so parent teardown cannot race a child's streaming task.
     """
 
     resources = _build_owned_openai_resources()

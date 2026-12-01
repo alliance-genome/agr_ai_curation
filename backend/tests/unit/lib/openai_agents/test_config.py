@@ -2617,6 +2617,99 @@ _NAMESPACED_FRAME_TOOLS = [
 
 
 @pytest.mark.asyncio
+async def test_concurrent_grouped_chat_specialists_each_get_a_fresh_connection(monkeypatch):
+    import asyncio
+
+    from agents import Agent, OpenAIProvider, RunConfig, function_tool
+    from agents.models.openai_responses import OpenAIResponsesWSModel
+    from openai import AsyncOpenAI
+
+    from src.lib.config.tool_loading_loader import ToolLoadingPolicy
+    from src.lib.openai_agents import runner, tool_surface
+    from src.lib.openai_agents.agents import supervisor_agent
+    from tests.sdk_tool_context_support import tool_context
+
+    class NamespaceRefusingSocket(_RecordedWebSocket):
+        async def send(self, frame):
+            await super().send(frame)
+            grouped = any(tool["type"] == "namespace" for tool in self.sent[-1].get("tools", []))
+            if grouped and len(self.sent) > 1:
+                event = _TOOL_NAMESPACE_REFUSED
+            else:
+                message = {
+                    "type": "message", "id": "msg_test", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "complete", "annotations": []}],
+                }
+                event = {
+                    "type": "response.completed", "sequence_number": 0,
+                    "response": {**_RESENT_RESPONSE, "output": [message]},
+                }
+            self.frames.append(json.dumps(event))
+            await asyncio.sleep(0)  # Let sibling calls run while the request is in flight.
+
+    sockets = []
+
+    async def connect(self, ws_url, headers, *, connect_timeout):
+        socket = NamespaceRefusingSocket([])
+        sockets.append(socket)
+        return socket
+
+    def resources():
+        def count_tokens(request):
+            assert request.url.path.endswith("/responses/input_tokens")
+            return httpx2.Response(200, json={"input_tokens": 10, "object": "response.input_tokens"})
+
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(count_tokens))
+        client = AsyncOpenAI(api_key="test", http_client=http)
+        provider = OpenAIProvider(openai_client=client, use_responses_websocket=True)
+        return runner.OwnedOpenAIResources(client=client, provider=provider)
+
+    monkeypatch.setattr(OpenAIResponsesWSModel, "_open_websocket_connection", connect)
+    monkeypatch.setattr(runner, "_build_owned_openai_resources", resources)
+    monkeypatch.setattr(tool_surface, "resolve_tool_loading_policy",
+                        lambda *_: ToolLoadingPolicy(mode="deferred"))
+    monkeypatch.setattr(tool_surface, "declarative_namespace_resolver",
+                        lambda: {"lookup": ("references", "Reference lookups.")}.get)
+    _zero_model_retry_delay(monkeypatch)
+
+    @function_tool
+    def lookup() -> str:
+        """Look up a reference."""
+        return "found"
+
+    ledger = supervisor_agent.SupervisorCallLedger(max_total_calls=3, max_calls_per_tool=1)
+    parent = resources()
+    parent_config = RunConfig(model_provider=parent.provider, tracing_disabled=True)
+
+    async def invoke(name, tools):
+        agent = Agent(
+            name=name, instructions="Answer the query.", model="gpt-6.2-sol", tools=tools,
+            model_settings=ModelSettings(retry=build_default_model_retry()),
+        )
+        tool = supervisor_agent._create_streaming_tool(
+            agent, name, name, name, ledger=ledger, propagate_errors=True,
+        )
+        arguments = json.dumps({"query": "test query"})
+        ctx = tool_context(name, arguments, run_config=parent_config)
+        return await tool.on_invoke_tool(ctx, arguments)
+
+    try:
+        assert await invoke("eager", []) == "complete"
+        assert await asyncio.gather(invoke("first", [lookup]), invoke("second", [lookup])) == [
+            "complete", "complete",
+        ]
+        assert len(sockets) == 3
+        assert [len(socket.sent) for socket in sockets] == [1, 1, 1]
+        assert [socket.closed for socket in sockets] == [False, True, True]
+        for socket in sockets[1:]:
+            frame, = socket.sent
+            assert any(tool["type"] == "namespace" for tool in frame["tools"])
+            assert "store" not in frame
+    finally:
+        await runner.close_owned_openai_resources(parent)
+
+
+@pytest.mark.asyncio
 async def test_a_tool_namespace_refusal_on_a_warm_connection_is_resent_on_a_new_connection(monkeypatch):
     """The refusal happens on a reused connection; the resend must not reuse it."""
     from agents.run_internal.model_retry import stream_response_with_retry
