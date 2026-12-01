@@ -6,7 +6,8 @@ Supports two trace formats:
 1. Old format (CrewAI): TOOL type observations
 2. New format (OpenAI Agents SDK): GENERATION observations where output.type == "function_call"
    - Tool calls appear in output field with type="function_call"
-   - Tool results appear in input arrays as type="function_call_output" with matching call_id
+   - Flow step TOOL spans carry tool_call_id, including the terminal result.
+   - Subsequent generations also carry function_call_output items with matching call_id.
 """
 import ast
 import io
@@ -586,7 +587,15 @@ class ToolCallAnalyzer:
         input arrays as type="function_call_output" with a matching call_id.
         """
         outputs = {}
+        step_outputs = {}
         for obs in observations:
+            # A terminal flow step has a TOOL observation but no subsequent
+            # supervisor generation carrying its function_call_output.
+            if obs.get("type") == "TOOL":
+                call_id = (obs.get("metadata") or {}).get("tool_call_id")
+                result = obs.get("output")
+                if call_id and result is not None:
+                    step_outputs[call_id] = result if isinstance(result, str) else json.dumps(result)
             input_data = obs.get("input", [])
             if isinstance(input_data, list):
                 for msg in input_data:
@@ -597,7 +606,7 @@ class ToolCallAnalyzer:
                         output = msg.get("output", "")
                         if call_id and call_id not in outputs:
                             outputs[call_id] = output
-        return outputs
+        return step_outputs | outputs
 
     @staticmethod
     def _extract_function_calls_from_generation(observation: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -630,7 +639,10 @@ class ToolCallAnalyzer:
                 seen_keys.add(call_key)
                 function_calls.append(candidate)
 
-        _append_candidates(observation.get("output"))
+        output = observation.get("output")
+        if isinstance(output, dict) and output.get("object") == "response":
+            output = output.get("output")
+        _append_candidates(output)
         _append_candidates(observation.get("input"))
         return function_calls
 
@@ -700,6 +712,7 @@ class ToolCallAnalyzer:
         # Key: observation_id, Value: Generation Observation
         generations_by_id = {}
         seen_function_call_keys = set()
+        linked_step_calls = {}
 
         # Key: parentObservationId, Value: Generation Observation (most recent sibling)
         last_sibling_generation = {}
@@ -843,7 +856,7 @@ class ToolCallAnalyzer:
                 # Calculate duration
                 duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
 
-                tool_calls.append({
+                tool_call = {
                     "time": start_time,
                     "duration": duration,
                     "model": model,
@@ -856,7 +869,15 @@ class ToolCallAnalyzer:
                     "status_code": output_data.get("status_code") if isinstance(output_data, dict) else "N/A",
                     "input": input_data,
                     "output": output_data
-                })
+                }
+                call_id = (obs.get("metadata") or {}).get("tool_call_id")
+                if call_id:
+                    linked_step_calls[call_id] = {**tool_call, "call_id": call_id}
+                else:
+                    tool_calls.append(tool_call)
+
+        tool_calls.extend(call for key, call in linked_step_calls.items()
+                          if key not in seen_function_call_keys)
 
         # Sort by time
         tool_calls.sort(key=lambda x: str(x["time"] or ""))

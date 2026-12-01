@@ -70,3 +70,22 @@ def test_export_detail_json_survives_trace_review(monkeypatch):
     result = analyzer.extract_tool_calls(observations)['tool_calls'][0]['tool_result']
     assert result['parse_status'] == 'full'
     assert result['parsed'] == {'json_data': payload}
+
+
+def test_terminal_flow_call_keeps_its_result_without_another_generation(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[5]))
+    analyzer = importlib.import_module("trace_review.backend.src.analyzers.tool_calls").ToolCallAnalyzer
+    call = {"type": "function_call", "name": "ask_export", "arguments": '{"query":"export"}',
+            "call_id": "last-step"}
+    receipt = {"status": "ok", "saved_file": True}
+    observations = [
+        {"id": "gen", "type": "GENERATION", "output": {"object": "response", "output": [call]}},
+        {"id": "step", "type": "TOOL", "name": call["name"],
+         "metadata": {"tool_call_id": call["call_id"]}, "output": receipt},
+    ]
+    calls = analyzer.extract_tool_calls(observations)["tool_calls"]
+    [terminal] = calls
+    assert terminal["call_id"] == "last-step"
+    assert terminal["name"] == call["name"]
+    assert terminal["input"] == {"query": "export"}
+    assert terminal["tool_result"]["parsed"] == {"json_data": receipt}
