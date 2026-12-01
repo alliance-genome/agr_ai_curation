@@ -107,7 +107,7 @@ For custom output, Setup includes a read-only details table. Choose **Add detail
 
 ### Prompt
 
-The prompt view separates locked instruction layers from **Your prompt**, which you can edit. The built-in and output-structure instructions supply rules the agent must follow. Your prompt supplies task guidance. **Reset to template** restores the template text for the editable prompt.
+The prompt view separates locked instruction layers from **Your prompt**, which you can edit. The built-in and output-structure instructions supply rules the agent must follow. When you copy an agent, you can keep the template text in **Your prompt** and add a rule below it. The saved revision runs with both. **Reset to template** restores the template text for the editable prompt.
 
 Use **Group-specific instructions** for conventions that apply to a particular curator group. You can edit a group's text or reset it to the template. **Add group instructions at runtime** controls whether those instructions are included when the agent runs.
 
