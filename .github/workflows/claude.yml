@@ -18,37 +18,40 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      review-sha: ${{ steps.verify.outputs.result }}
+      review-sha: ${{ steps.verify.outputs.review-sha }}
+      pr-head-sha: ${{ steps.verify.outputs.pr-head-sha }}
     steps:
       - name: Verify repository permission and PR source
         id: verify
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
-          result-encoding: string
           script: |
             const repo = context.repo;
             const actors = new Set([context.actor, process.env.GITHUB_TRIGGERING_ACTOR]);
             for (const username of actors) {
-              if (!username) return '';
+              if (!username) return;
               const {data} = await github.rest.repos.getCollaboratorPermissionLevel({...repo, username});
               if (!['admin', 'write', 'maintain'].includes(data.permission)) {
                 core.notice('Review skipped because the requester lacks write access.');
-                return '';
+                return;
               }
             }
             const pr = context.eventName === 'pull_request' ? context.payload.pull_request :
               (await github.rest.pulls.get({...repo, pull_number: context.issue.number})).data;
             if (pr.state !== 'open' || pr.head.repo?.id !== context.payload.repository.id) {
               core.notice('Privileged reviews require an open PR from this repository.');
-              return '';
+              return;
             }
-            // PR events provide a merge SHA. For comments, pin the current PR head.
-            const sha = context.eventName === 'pull_request' ? context.sha : pr.head.sha;
-            if (!/^[0-9a-f]{40}$/.test(sha)) {
+            // PR events provide a merge SHA for checkout while pr.head.sha identifies the
+            // exact PR head commit being reviewed. For comments, both pin the current PR head.
+            const reviewSha = (context.eventName === 'pull_request' ? (context.sha || '') : (pr.head?.sha || '')).toLowerCase();
+            const prHeadSha = (pr.head?.sha || '').toLowerCase();
+            if (!/^[0-9a-f]{40}$/.test(reviewSha) || !/^[0-9a-f]{40}$/.test(prHeadSha)) {
               core.setFailed('GitHub did not provide a valid commit for this PR.');
-              return '';
+              return;
             }
-            return sha;
+            core.setOutput('review-sha', reviewSha);
+            core.setOutput('pr-head-sha', prHeadSha);
 
   claude-review:
     # Prevent duplicate runs on the same PR — only one review at a time
@@ -56,7 +59,7 @@ jobs:
       group: claude-review-${{ github.event.issue.number || github.event.pull_request.number }}
       cancel-in-progress: false
     needs: authorize
-    if: needs.authorize.outputs.review-sha != ''
+    if: needs.authorize.outputs.review-sha != '' && needs.authorize.outputs.pr-head-sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -71,6 +74,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ needs.authorize.outputs.review-sha }}
+
+      - name: Prepare Claude review output files
+        run: rm -f "${{ runner.temp }}/claude-review-body.md" "${{ runner.temp }}/claude-reply-body.md"
 
       # Install Claude Code ourselves instead of using the version bundled with the
       # action, which can lag behind new models (e.g. claude-opus-5-5 needs >= 2.1.280).
@@ -113,11 +119,11 @@ jobs:
             If the changes look correct, say so briefly. Do NOT invent issues.
             Do NOT emit optional suggestions, follow-ups, trivial cleanup, or stylistic preferences.
 
-            IMPORTANT: You MUST post your review as a GitHub PR comment using:
-            gh pr comment {2} --body "YOUR_REVIEW_HERE"
-
-            Do NOT just output text - you must use the gh command to post your review to the PR.
-            ', github.base_ref, github.repository, github.event.pull_request.number) || '' }}
+            IMPORTANT: Write your complete review Markdown to `{3}/claude-review-body.md`
+            (for example: `cat <<''EOF'' > "{3}/claude-review-body.md"`).
+            Do NOT write `{3}/claude-reply-body.md` and do NOT run `gh pr comment` directly — the
+            workflow publishes `{3}/claude-review-body.md` with the reviewed head marker.
+            ', github.base_ref, github.repository, github.event.pull_request.number, runner.temp) || '' }}
             ${{ github.event_name == 'issue_comment' && format('
             REPO: {0}
             PR NUMBER: {1}
@@ -141,14 +147,21 @@ jobs:
             Report only current actionable corrections that must be made before merge. Do not repeat
             resolved findings or emit optional suggestions, follow-ups, or stylistic preferences.
 
-            IMPORTANT: You MUST post your response as a GitHub PR comment using:
-            gh pr comment {1} --body "YOUR_RESPONSE_HERE"
-
-            Do NOT just output text - you must use the gh command to post your response to the PR.
+            IMPORTANT: Choose the output file based on whether you performed a completed PR review:
+            - If you performed a completed PR review or re-review of the changes, write your complete
+              review Markdown to `{4}/claude-review-body.md`
+              (for example: `cat <<''EOF'' > "{4}/claude-review-body.md"`).
+              The workflow publishes that file with the reviewed head marker.
+            - Otherwise (for general questions or non-review assistance where you did NOT perform a
+              completed code review or re-review), write your complete response Markdown to
+              `{4}/claude-reply-body.md`
+              (for example: `cat <<''EOF'' > "{4}/claude-reply-body.md"`).
+              The workflow publishes that file WITHOUT the reviewed head marker.
+            Write ONLY ONE of those two files, and do NOT run `gh pr comment` directly.
 
             Triggering request from {2}:
             {3}
-            ', github.repository, github.event.issue.number, github.event.comment.user.login, github.event.comment.body) || '' }}
+            ', github.repository, github.event.issue.number, github.event.comment.user.login, github.event.comment.body, runner.temp) || '' }}
 
           # CLI arguments (v1 format)
           #
@@ -177,7 +190,7 @@ jobs:
             --max-turns 60
             --max-budget-usd 5.00
             --permission-mode bypassPermissions
-            --disallowedTools "WebFetch,WebSearch,Edit,Write,NotebookEdit,Bash(curl:*),Bash(wget:*),Bash(nc:*),Bash(ssh:*),Bash(scp:*),Bash(rsync:*),Bash(gh pr close:*),Bash(gh pr edit:*),Bash(gh pr review:*),Bash(gh api:*),Bash(env),Bash(printenv:*),Bash(sudo:*)"
+            --disallowedTools "WebFetch,WebSearch,Edit,Write,NotebookEdit,Bash(curl:*),Bash(wget:*),Bash(nc:*),Bash(ssh:*),Bash(scp:*),Bash(rsync:*),Bash(gh pr close:*),Bash(gh pr comment:*),Bash(gh pr edit:*),Bash(gh pr review:*),Bash(gh issue comment:*),Bash(gh api:*),Bash(env),Bash(printenv:*),Bash(sudo:*)"
             --append-system-prompt "You are reviewing a pull request for the AI Curation application - a full-stack platform
             for AI-assisted scientific literature curation built with FastAPI (Python) backend and
             React (TypeScript) frontend.
@@ -240,4 +253,121 @@ jobs:
             ---
             **Need help?** Comment `@claude` followed by your request.
 
-            CRITICAL: You MUST post your review to the PR using gh pr comment. Do not just output text."
+            CRITICAL: Write a completed PR review or re-review to `${{ runner.temp }}/claude-review-body.md`. For general non-review @claude assistance on an issue_comment, write your response to `${{ runner.temp }}/claude-reply-body.md`. Write only one of those files; do not post directly with gh pr comment and do not only print text."
+
+      - name: Publish marked Claude review
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ needs.authorize.outputs.pr-head-sha }}
+          CLAUDE_REVIEW_OUTPUT_FILE: ${{ runner.temp }}/claude-review-body.md
+          CLAUDE_REPLY_OUTPUT_FILE: ${{ runner.temp }}/claude-reply-body.md
+        with:
+          script: |
+            const fs = require('node:fs');
+            const MAX_COMMENT_CHARS = 65536;
+            const MAX_FILE_BYTES = 65536;
+
+            const readSafeRegularFile = (filePath, label) => {
+              if (!filePath) {
+                throw new Error(`Missing output path for ${label}.`);
+              }
+              let fd;
+              try {
+                fd = fs.openSync(
+                  filePath,
+                  fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+                );
+              } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                  return { exists: false, content: '' };
+                }
+                throw new Error(`Refusing to read ${label} (${err.code || err.message}).`);
+              }
+              try {
+                const stat = fs.fstatSync(fd);
+                if (!stat.isFile()) {
+                  throw new Error(`Refusing to read non-regular ${label}.`);
+                }
+                if (stat.size > MAX_FILE_BYTES) {
+                  throw new Error(`${label} exceeds ${MAX_FILE_BYTES} bytes.`);
+                }
+                const chunks = [];
+                let total = 0;
+                const buf = Buffer.allocUnsafe(8192);
+                while (true) {
+                  const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+                  if (bytesRead === 0) break;
+                  total += bytesRead;
+                  if (total > MAX_FILE_BYTES) {
+                    throw new Error(`${label} exceeds ${MAX_FILE_BYTES} bytes.`);
+                  }
+                  chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+                }
+                return { exists: true, content: Buffer.concat(chunks, total).toString('utf8') };
+              } finally {
+                fs.closeSync(fd);
+              }
+            };
+
+            const eventName = process.env.EVENT_NAME || '';
+            const prHeadSha = (process.env.PR_HEAD_SHA || '').toLowerCase();
+            if (!/^[0-9a-f]{40}$/.test(prHeadSha)) {
+              core.setFailed(`Invalid PR_HEAD_SHA: ${prHeadSha}`);
+              return;
+            }
+            const issue_number = context.payload.pull_request?.number ?? context.payload.issue?.number;
+            if (!issue_number) {
+              core.setFailed('Could not determine PR number for reviewed-head comment publication.');
+              return;
+            }
+
+            let reviewFile;
+            let replyFile;
+            try {
+              reviewFile = readSafeRegularFile(process.env.CLAUDE_REVIEW_OUTPUT_FILE || '', 'review output file');
+              replyFile = readSafeRegularFile(process.env.CLAUDE_REPLY_OUTPUT_FILE || '', 'reply output file');
+            } catch (err) {
+              core.setFailed(err.message);
+              return;
+            }
+
+            if (reviewFile.exists && replyFile.exists) {
+              core.setFailed('Claude wrote both review and non-review reply output files; refusing ambiguous publication.');
+              return;
+            }
+            if (eventName === 'pull_request') {
+              if (replyFile.exists) {
+                core.setFailed('pull_request review must write claude-review-body.md, not claude-reply-body.md.');
+                return;
+              }
+              if (!reviewFile.exists) {
+                core.setFailed('Claude Code Review completed without writing claude-review-body.md.');
+                return;
+              }
+            } else if (!reviewFile.exists && !replyFile.exists) {
+              core.setFailed('Claude Code Review completed without writing claude-review-body.md or claude-reply-body.md.');
+              return;
+            }
+
+            const isMarkedReview = reviewFile.exists;
+            const rawBody = isMarkedReview ? reviewFile.content : replyFile.content;
+            const existingMarkerRe = /<!--\s*claude-review-head:[^>]*-->/gi;
+            const stripped = rawBody
+              .replace(existingMarkerRe, '')
+              .replace(/^(?:[ \t]*\r?\n)+/, '');
+            if (!stripped.trim()) {
+              core.setFailed('Claude Code Review wrote an empty response body.');
+              return;
+            }
+            const marker = `<!-- claude-review-head:${prHeadSha} -->`;
+            const body = isMarkedReview ? `${marker}\n${stripped}` : stripped;
+            if (body.length > MAX_COMMENT_CHARS) {
+              core.setFailed(`Published comment body exceeds ${MAX_COMMENT_CHARS} characters.`);
+              return;
+            }
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number,
+              body,
+            });
