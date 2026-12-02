@@ -23,6 +23,10 @@ class OIDCProviderResponseError(ValueError):
     """An identity provider returned an unusable protocol response."""
 
 
+class OIDCRefreshRejectedError(ValueError):
+    """The identity provider permanently rejected a refresh token (e.g., invalid_grant)."""
+
+
 def _response_object(response: httpx.Response) -> Dict[str, Any]:
     try:
         payload = response.json()
@@ -194,6 +198,87 @@ class OIDCAuthProvider(AuthProvider):
             refresh_token=payload.get("refresh_token"),
             expires_in=payload.get("expires_in"),
         )
+
+    def _build_token_client_auth(self, data: Dict[str, str]) -> Dict[str, str]:
+        headers: Dict[str, str] = {"Content-Type": "application/x-www-form-urlencoded"}
+        if self.client_secret:
+            credentials = f"{self.client_id}:{self.client_secret}"
+            credentials_b64 = base64.b64encode(credentials.encode("utf-8")).decode("utf-8")
+            headers["Authorization"] = f"Basic {credentials_b64}"
+        else:
+            data["client_id"] = self.client_id
+        return headers
+
+    async def refresh_tokens(self, refresh_token: str) -> TokenSet:
+        discovery = await self._discover_async()
+        token_endpoint = discovery.get("token_endpoint")
+        if not token_endpoint:
+            raise OIDCProviderResponseError("OIDC discovery missing token_endpoint")
+
+        data = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }
+        headers = self._build_token_client_auth(data)
+
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            response = await client.post(
+                token_endpoint,
+                data=data,
+                headers=headers,
+            )
+
+        if response.status_code in (400, 401):
+            error_code = ""
+            try:
+                err_payload = response.json()
+                if isinstance(err_payload, dict):
+                    error_code = str(err_payload.get("error", "")).strip().lower()
+            except ValueError:
+                error_code = ""
+            if error_code in ("invalid_grant", "invalid_token"):
+                raise OIDCRefreshRejectedError(f"Refresh token rejected: {error_code}")
+            response.raise_for_status()
+
+        response.raise_for_status()
+        payload = _response_object(response)
+
+        id_token = payload.get("id_token")
+        if not isinstance(id_token, str) or not id_token:
+            raise OIDCProviderResponseError("OIDC refresh response missing id_token or invalid type")
+
+        return TokenSet(
+            id_token=id_token,
+            access_token=payload.get("access_token"),
+            refresh_token=payload.get("refresh_token"),
+            expires_in=payload.get("expires_in"),
+        )
+
+    async def revoke_token(self, refresh_token: str) -> None:
+        if not refresh_token:
+            return
+        discovery = await self._discover_async()
+        revocation_endpoint = discovery.get("revocation_endpoint")
+        if not revocation_endpoint:
+            token_endpoint = discovery.get("token_endpoint")
+            if isinstance(token_endpoint, str) and token_endpoint.endswith("/oauth2/token"):
+                revocation_endpoint = token_endpoint[: -len("/token")] + "/revoke"
+        if not revocation_endpoint:
+            return
+
+        data = {
+            "token": refresh_token,
+            "token_type_hint": "refresh_token",
+        }
+        headers = self._build_token_client_auth(data)
+
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            response = await client.post(
+                revocation_endpoint,
+                data=data,
+                headers=headers,
+            )
+        response.raise_for_status()
 
     async def validate_token(self, token: str) -> Dict[str, Any]:
         discovery = await self._discover_async()

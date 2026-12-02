@@ -1295,6 +1295,8 @@ def test_tracereview_shares_provider_configuration_and_has_its_own_callback(comp
         "OIDC_SCOPES", "OIDC_GROUP_CLAIM", "OIDC_LOGOUT_URL", "OIDC_LOGOUT_REDIRECT_PARAM",
         "AUTH_PROVIDER_TIMEOUT_SECONDS", "AUTH_JWKS_TIMEOUT_SECONDS", "AUTH_JWKS_CACHE_TTL_SECONDS",
         "AUTH_OAUTH_COOKIE_MAX_AGE_SECONDS", "AUTH_SESSION_COOKIE_MAX_AGE_SECONDS",
+        "AUTH_REFRESH_COOKIE_KEYS", "AUTH_REFRESH_COOKIE_KEY",
+        "AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS", "AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS",
     ):
         assert review[name] == backend[name], name
     assert review["OIDC_REDIRECT_URI"] == "${TRACE_REVIEW_OIDC_REDIRECT_URI:-http://localhost:3001/api/auth/callback}"

@@ -92,7 +92,11 @@ def _extract_curator_token(
     if request is None:
         return None
     if _claims_allow_cookie_token(user_claims):
-        token = request.cookies.get("auth_token") or request.cookies.get("cognito_token")
+        token = (
+            getattr(getattr(request, "state", None), "refreshed_id_token", None)
+            or request.cookies.get("auth_token")
+            or request.cookies.get("cognito_token")
+        )
         if token:
             return token
     return None

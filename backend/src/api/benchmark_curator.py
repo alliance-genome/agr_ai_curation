@@ -125,15 +125,16 @@ async def verify_benchmark_human(
     audience is not implicitly trusted. No development/API-key bypass applies.
     The caller owns the separate current-account check; this helper never writes.
     """
-    cookie = request.cookies.get("auth_token") or request.cookies.get("cognito_token")
+    raw_cookie = request.cookies.get("auth_token") or request.cookies.get("cognito_token")
+    refreshed_token = getattr(getattr(request, "state", None), "refreshed_id_token", None)
     if curator_authorization is not None:
-        if cookie or len(curator_authorization.encode("utf-8")) > get_benchmark_curator_auth_max_bytes():
+        if raw_cookie or len(curator_authorization.encode("utf-8")) > get_benchmark_curator_auth_max_bytes():
             raise _failure(401, "invalid_curator_authorization")
         scheme, separator, token = curator_authorization.partition(" ")
         if scheme != "Bearer" or not separator or not token or any(c.isspace() for c in token):
             raise _failure(401, "invalid_curator_authorization")
     else:
-        token = cookie
+        token = refreshed_token or raw_cookie
     if not token or len(token.encode("utf-8")) > get_benchmark_curator_auth_max_bytes():
         raise _failure(401, "curator_authorization_required")
 
@@ -146,7 +147,7 @@ async def verify_benchmark_human(
     except Exception as exc:
         _unavailable(exc, "curator_token_validation")
     finally:
-        del token, cookie, curator_authorization
+        del token, raw_cookie, refreshed_token, curator_authorization
 
     client_id = orchestration.get("client_id")
     is_service = (

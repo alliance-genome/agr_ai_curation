@@ -77,6 +77,14 @@ class AuthProvider(ABC):
     async def handle_callback(self, code: str, code_verifier: str) -> TokenSet:
         """Exchange auth code for provider tokens."""
 
+    async def refresh_tokens(self, refresh_token: str) -> TokenSet:
+        """Exchange a refresh token for a fresh token set if supported."""
+        raise NotImplementedError(f"{self.provider_name} does not support token refresh")
+
+    async def revoke_token(self, refresh_token: str) -> None:
+        """Best-effort revocation of a refresh token on logout."""
+        return None
+
     @abstractmethod
     async def validate_token(self, token: str) -> Dict[str, Any]:
         """Validate token and return token claims."""

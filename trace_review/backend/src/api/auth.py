@@ -10,10 +10,14 @@ from auth_runtime.base import AuthProvider
 
 from auth_runtime.service import TRUSTED_CALLER_EMAIL_HEADER, TRUSTED_CALLER_SUB_HEADER
 from auth_runtime.browser import (
+    REFRESH_COOKIE_NAME,
     authenticate_callback,
+    clear_session_cookies,
     create_pkce,
+    decrypt_refresh_token,
     set_oauth_cookies,
     set_session_cookie,
+    validate_or_refresh_browser_session,
 )
 from auth_runtime.factory import create_auth_provider
 from jwt.exceptions import (
@@ -23,7 +27,7 @@ from jwt.exceptions import (
 )
 from fastapi import APIRouter, HTTPException, Request, Response, Depends
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.security import SecurityScopes
 
 from ..config import is_dev_mode, get_secure_cookies, get_frontend_url
@@ -61,11 +65,15 @@ async def _get_user_from_cookie_impl(
         return internal_user
     provider = _get_provider_or_503()
     token = request.cookies.get("auth_token")
-    if not token and not is_dev_mode():
+    has_refresh = bool(request.cookies.get(REFRESH_COOKIE_NAME))
+    if not token and not has_refresh and not is_dev_mode():
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        claims = await provider.validate_token(token or "dev-token")
-        principal = provider.extract_principal(claims)
+        if is_dev_mode():
+            claims = await provider.validate_token(token or "dev-token")
+            principal = provider.extract_principal(claims)
+        else:
+            claims, principal = await validate_or_refresh_browser_session(request, provider)
         if not principal.subject:
             raise InvalidTokenError("Authenticated principal missing subject")
     except PyJWKClientConnectionError:
@@ -184,24 +192,46 @@ async def callback(
             status_code=401, detail="Authenticated principal missing subject"
         )
     redirect = RedirectResponse(url=get_frontend_url(), status_code=302)
-    set_session_cookie(redirect, tokens.id_token, secure=get_secure_cookies())
+    set_session_cookie(
+        redirect,
+        tokens.id_token,
+        secure=get_secure_cookies(),
+        refresh_token=getattr(tokens, "refresh_token", None),
+        clear_missing_refresh=True,
+    )
     return redirect
 
 
 @router.get("/logout")
-async def logout(request: Request) -> RedirectResponse:
-    provider = _get_provider_or_503()
+async def logout(request: Request) -> Response:
+    try:
+        provider = _get_provider_or_503()
+    except HTTPException as exc:
+        error_response = JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
+        clear_session_cookies(error_response, secure=get_secure_cookies())
+        return error_response
+    refresh_token = decrypt_refresh_token(request.cookies.get(REFRESH_COOKIE_NAME))
+    if refresh_token:
+        try:
+            await provider.revoke_token(refresh_token)
+        except Exception as exc:
+            report_failure("auth_logout")
+            logger.warning("Best-effort refresh token revocation failed: %s", type(exc).__name__)
     try:
         url = await run_in_threadpool(provider.get_logout_url, get_frontend_url())
     except Exception:
         report_failure("auth_logout")
-        raise HTTPException(
-            status_code=503, detail="Authentication provider unavailable"
-        ) from None
+        error_response = JSONResponse(
+            status_code=503,
+            content={"detail": "Authentication provider unavailable"},
+        )
+        clear_session_cookies(error_response, secure=get_secure_cookies())
+        return error_response
     redirect = RedirectResponse(url=url or get_frontend_url(), status_code=302)
-    redirect.delete_cookie(
-        key="auth_token", secure=get_secure_cookies(), samesite="lax"
-    )
+    clear_session_cookies(redirect, secure=get_secure_cookies())
     return redirect
 
 

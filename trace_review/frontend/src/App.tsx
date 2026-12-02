@@ -127,7 +127,7 @@ class TraceReviewAppErrorBoundary extends Component<
  * This component is only rendered when user is authenticated
  */
 function ProtectedContent({ themeMode, onThemeModeChange }: ProtectedContentProps) {
-  const { isAuthenticated, isLoading, login } = useAuth();
+  const { isAuthenticated, isLoading, authUnavailable, retryAuth, login } = useAuth();
   const [traceId, setTraceId] = useState('');
   const [source, setSource] = useState<'remote' | 'local'>('remote');
   const [currentTraceId, setCurrentTraceId] = useState<string | null>(null);
@@ -138,12 +138,12 @@ function ProtectedContent({ themeMode, onThemeModeChange }: ProtectedContentProp
   const [cacheStatus, setCacheStatus] = useState<'hit' | 'miss' | 'transient' | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
 
-  // Redirect to login if not authenticated
+  // Redirect to login if not authenticated (unless auth provider is transiently unavailable)
   useEffect(() => {
-    if (!isLoading && !isAuthenticated) {
+    if (!isLoading && !isAuthenticated && !authUnavailable) {
       login();
     }
-  }, [isLoading, isAuthenticated, login]);
+  }, [isLoading, isAuthenticated, authUnavailable, login]);
 
   // Auto-load trace from URL query parameter (?trace_id=XXX&source=local)
   useEffect(() => {
@@ -209,6 +209,31 @@ function ProtectedContent({ themeMode, onThemeModeChange }: ProtectedContentProp
         }}
       >
         <CircularProgress />
+      </Box>
+    );
+  }
+
+  if (!isAuthenticated && authUnavailable) {
+    return (
+      <Box
+        sx={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'center',
+          alignItems: 'center',
+          gap: 2,
+          minHeight: '100vh',
+          p: 3,
+          bgcolor: 'background.default',
+          color: 'text.primary',
+        }}
+      >
+        <Alert severity="warning">
+          Authentication service is temporarily unavailable. Please try again.
+        </Alert>
+        <Button variant="contained" onClick={() => { void retryAuth(); }}>
+          Retry
+        </Button>
       </Box>
     );
   }

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from auth_runtime.base import TokenSet
 from fastapi import HTTPException, Response
 from jwt.exceptions import PyJWKClientConnectionError
 
@@ -120,7 +121,8 @@ async def test_browser_provider_login_callback_cookie_and_logout(provider, monke
     )
     state = params["state"][0]
     verifier = cookies[1].split(";", 1)[0].split("=", 1)[1]
-    exchange = AsyncMock(return_value=SimpleNamespace(id_token=token))
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-trace-review-refresh-key")
+    exchange = AsyncMock(return_value=TokenSet(id_token=token, refresh_token="refresh-123"))
     monkeypatch.setattr(p, "handle_callback", exchange)
     result = await auth.callback(
         request(cookies={"oauth_state": state, "oauth_code_verifier": verifier}),
@@ -139,6 +141,12 @@ async def test_browser_provider_login_callback_cookie_and_logout(provider, monke
         and "Max-Age=456" in value
         for value in session
     )
+    assert any(
+        value.startswith("auth_refresh=")
+        and "HttpOnly" in value
+        and "Secure" in value
+        for value in session
+    )
     user = await auth._get_user_from_cookie_impl(request(cookies={"auth_token": token}))
     assert user["sub"] == "curator"
     assert user["groups"] == ["curators"]
@@ -147,7 +155,11 @@ async def test_browser_provider_login_callback_cookie_and_logout(provider, monke
     assert (
         "logout_uri" if kind == "cognito" else "post_logout_redirect_uri"
     ) in parse_qs(urlparse(logout.headers["location"]).query)
-    assert "Max-Age=0" in logout.headers["set-cookie"]
+    logout_cookies = [
+        value.decode() for key, value in logout.raw_headers if key == b"set-cookie"
+    ]
+    assert any(value.startswith("auth_token=") and "Max-Age=0" in value for value in logout_cookies)
+    assert any(value.startswith("auth_refresh=") and "Max-Age=0" in value for value in logout_cookies)
 
 
 @pytest.mark.asyncio
@@ -279,7 +291,7 @@ def test_feedback_artifacts_forward_only_canonical_identity(monkeypatch):
 async def test_missing_subject_never_creates_browser_session(provider, monkeypatch):
     p, token, _ = provider
     monkeypatch.setattr(
-        p, "handle_callback", AsyncMock(return_value=SimpleNamespace(id_token=token))
+        p, "handle_callback", AsyncMock(return_value=TokenSet(id_token=token))
     )
     monkeypatch.setattr(
         p, "validate_token", AsyncMock(return_value={"email": "curator@example.org"})

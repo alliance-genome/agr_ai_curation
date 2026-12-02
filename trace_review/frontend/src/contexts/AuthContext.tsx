@@ -16,6 +16,8 @@ interface AuthState {
   isAuthenticated: boolean;
   user: CognitoUser | null;
   isLoading: boolean;
+  authUnavailable: boolean;
+  retryAuth: () => Promise<void>;
   login: () => void;
   logout: () => Promise<void>;
 }
@@ -65,6 +67,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     devMode ? { sub: 'dev-user-123', email: 'dev@localhost', name: 'Dev User' } : null
   );
   const [isLoading, setIsLoading] = useState<boolean>(!devMode); // Skip loading in dev mode
+  const [authUnavailable, setAuthUnavailable] = useState<boolean>(false);
 
   /**
    * Check authentication status by fetching user info from backend
@@ -95,22 +98,23 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
           name: userData.name || undefined,
         });
         setIsAuthenticated(true);
+        setAuthUnavailable(false);
 
         console.log('[AuthContext] User authenticated:', userData.sub);
       } else if (response.status === 401) {
         // Not authenticated - clear state
         setUser(null);
         setIsAuthenticated(false);
+        setAuthUnavailable(false);
 
         console.log('[AuthContext] User not authenticated');
       } else {
-        throw new Error(`Unexpected status: ${response.status}`);
+        setAuthUnavailable(true);
+        console.warn('[AuthContext] Transient auth check failure; preserving current session state:', response.status);
       }
     } catch (error) {
-      console.error('[AuthContext] Failed to check auth status:', error);
-
-      setUser(null);
-      setIsAuthenticated(false);
+      setAuthUnavailable(true);
+      console.error('[AuthContext] Failed to check auth status; preserving current session state:', error);
     } finally {
       setIsLoading(false);
     }
@@ -193,6 +197,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     isAuthenticated,
     user,
     isLoading,
+    authUnavailable,
+    retryAuth: checkAuthStatus,
     login,
     logout,
   };

@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse
 from .logging_config import configure_logging, create_request_context_middleware
 from .services.cache_manager import CacheManager
 from .services.trace_extractor import TraceExtractor
-from .config import get_trace_review_preflight_diagnostics, validate_trace_source
+from auth_runtime.browser import install_session_refresh_middleware
+from .config import get_secure_cookies, get_trace_review_preflight_diagnostics, validate_trace_source
 
 from .observability import initialize_sentry, close_sentry
 
@@ -156,6 +157,7 @@ app.add_middleware(
 
 # Request correlation middleware - adds request_id to all log lines.
 create_request_context_middleware(app)
+install_session_refresh_middleware(app, get_secure_cookies_fn=get_secure_cookies)
 
 
 @app.get("/")
