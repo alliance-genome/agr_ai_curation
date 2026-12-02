@@ -90,6 +90,10 @@ write_test_env() {
       'VITE_PDF_PROGRESS_TIMEOUT_MS=7200000' \
       'VITE_PDF_PROGRESS_POLL_INTERVAL_MS=2000' \
       'VITE_BENCHMARK_PORTAL_URL=https://benchmark.example.org' \
+      'AUTH_REFRESH_COOKIE_KEYS=primary-key,previous-key' \
+      'AUTH_REFRESH_COOKIE_KEY=single-override-key' \
+      'AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS=1209600' \
+      'AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS=900' \
       'ADMIN_EMAILS=prod-file@example.org'
   } >"${env_file}"
 
@@ -164,8 +168,8 @@ host_overrides=(
   TOOL_PAGE_DEFAULT_LIMIT=7
   TOOL_PAGE_MAX_LIMIT=25
 )
-unset "${host_overrides[@]%%=*}"
-grep -Ev -e "${operational_settings}" -e '^(ADMIN_EMAILS=|AGR_PREBUILT_PACKAGE_ENVS_DIR=|MAX_PARALLEL_VALIDATORS=|OPENAI_RESPONSES_INPUT_ITEM_ID_RETRIES=|WORKSPACE_REVIEW_CONCURRENCY=|VALIDATION_REVIEW_|EXTRACTION_FANOUT_|VALIDATION_HISTORY_PAGE_SIZE=|VITE_(BATCH_STREAM_RECONNECT_|CHAT_STREAM_RECOVERY_|PDF_PROGRESS_|BENCHMARK_PORTAL_URL=)|BATCH_STREAM_POLL_INTERVAL_SECONDS=|PDF_JOB_RECOVERY_|PDF_EXTRACTION_QUEUE_TIMEOUT_SECONDS=|PDF_EXTRACTION_STATUS_REQUEST_TIMEOUT_SECONDS=|DOCUMENT_TABLE_HEADER_|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_MAX_PDF_BYTES=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=|DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS=|DOCUMENT_SOURCE_DEAD_WAIT_POLLS=|DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS=|DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS=|DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS=|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT=|DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS=|DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS=)' "${env_file}" >"${default_env_file}"
+unset "${host_overrides[@]%%=*}" AUTH_REFRESH_COOKIE_KEYS AUTH_REFRESH_COOKIE_KEY AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS
+grep -Ev -e "${operational_settings}" -e '^(ADMIN_EMAILS=|AGR_PREBUILT_PACKAGE_ENVS_DIR=|AUTH_REFRESH_COOKIE_|AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS=|MAX_PARALLEL_VALIDATORS=|OPENAI_RESPONSES_INPUT_ITEM_ID_RETRIES=|WORKSPACE_REVIEW_CONCURRENCY=|VALIDATION_REVIEW_|EXTRACTION_FANOUT_|VALIDATION_HISTORY_PAGE_SIZE=|VITE_(BATCH_STREAM_RECONNECT_|CHAT_STREAM_RECOVERY_|PDF_PROGRESS_|BENCHMARK_PORTAL_URL=)|BATCH_STREAM_POLL_INTERVAL_SECONDS=|PDF_JOB_RECOVERY_|PDF_EXTRACTION_QUEUE_TIMEOUT_SECONDS=|PDF_EXTRACTION_STATUS_REQUEST_TIMEOUT_SECONDS=|DOCUMENT_TABLE_HEADER_|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_MAX_PDF_BYTES=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=|DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS=|DOCUMENT_SOURCE_DEAD_WAIT_POLLS=|DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS=|DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS=|DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS=|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT=|DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS=|DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS=)' "${env_file}" >"${default_env_file}"
 printf '%s\n' '{"schema_version":1,"vite_dev_mode":false,"git_sha":"abcdef1"}' \
   >"${frontend_build_metadata_file}"
 printf '%s\n' '{"schema_version":1,"vite_dev_mode":true,"git_sha":"abcdef1"}' \
@@ -615,6 +619,36 @@ for index, path in enumerate(sys.argv[2:]):
         for service in ("backend", "benchmark_worker"):
             actual = services[service]["environment"].get(key)
             assert str(actual) == expected, f"{path}: {service}.{key}: {actual!r} != {expected}"
+PY
+
+# Exercise every auth refresh cookie setting in backend, trace_review_backend, and standalone TraceReview compose.
+standalone_tr_default="${temp_dir}/standalone-tr-default.json"
+standalone_tr_override="${temp_dir}/standalone-tr-override.json"
+docker compose --env-file "${default_env_file}" -f "${repo_root}/trace_review/docker-compose.yml" \
+  config --format json >"${standalone_tr_default}"
+docker compose --env-file "${env_file}" -f "${repo_root}/trace_review/docker-compose.yml" \
+  config --format json >"${standalone_tr_override}"
+python3 - "${default_rendered_file}" "${development_rendered_file}" "${standalone_tr_default}" \
+  "${rendered_file}" "${development_override_file}" "${standalone_tr_override}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+settings = [
+    ("AUTH_REFRESH_COOKIE_KEYS", "", "primary-key,previous-key"),
+    ("AUTH_REFRESH_COOKIE_KEY", "", "single-override-key"),
+    ("AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS", "2592000", "1209600"),
+    ("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "1800", "900"),
+]
+for index, path in enumerate(sys.argv[1:]):
+    services = json.loads(Path(path).read_text())["services"]
+    is_standalone = index in (2, 5)
+    target_services = ("backend",) if is_standalone else ("backend", "trace_review_backend")
+    for key, default, override in settings:
+        expected = default if index < 3 else override
+        for service in target_services:
+            actual = services[service]["environment"].get(key)
+            assert str(actual) == expected, f"{path}: {service}.{key}: {actual!r} != {expected!r}"
 PY
 
 python3 - "${repo_root}" <<'PY'

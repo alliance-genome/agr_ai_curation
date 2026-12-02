@@ -596,3 +596,39 @@ async def test_malformed_token_response_is_reported_at_callback(monkeypatch, id_
     assert caught.value.status_code == 400
     assert report.call_count == 1
     assert report.call_args.kwargs["context"]["error_type"] == "OIDCProviderResponseError"
+
+
+@pytest.mark.asyncio
+async def test_logout_reports_provider_failures_without_leaking_tokens_and_clears_cookies(monkeypatch):
+    from unittest.mock import Mock
+    from auth_runtime.browser import REFRESH_COOKIE_NAME, encrypt_refresh_token
+
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-logout-report-key")
+    encrypted_refresh = encrypt_refresh_token("sensitive-refresh-secret")
+    assert encrypted_refresh is not None
+
+    class _FailingProvider:
+        async def revoke_token(self, _token):
+            raise RuntimeError("sensitive-revoke-error")
+
+        def get_logout_url(self, _redirect_uri):
+            raise RuntimeError("sensitive-logout-url-error")
+
+    async def _direct_threadpool(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    report = Mock()
+    monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _FailingProvider())
+    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
+    monkeypatch.setattr(auth_api, "report_runtime_exception", report)
+
+    res = await auth_api.logout(_request(cookies={REFRESH_COOKIE_NAME: encrypted_refresh}))
+    assert res.status_code == 200
+    set_cookies = [v.decode() for k, v in res.raw_headers if k == b"set-cookie"]
+    _assert_logout_cookie_expired(set_cookies, "auth_token")
+    _assert_logout_cookie_expired(set_cookies, REFRESH_COOKIE_NAME)
+
+    operations = [call.kwargs["operation"] for call in report.call_args_list]
+    assert operations == ["auth_logout_revoke", "auth_logout"]
+    for call in report.call_args_list:
+        assert "sensitive-" not in str(call)

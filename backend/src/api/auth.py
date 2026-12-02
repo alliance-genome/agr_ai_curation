@@ -420,6 +420,7 @@ async def _revoke_refresh_cookie_best_effort(request: Request, provider: AuthPro
     try:
         await provider.revoke_token(refresh_token)
     except Exception as exc:
+        _report_auth_failure("auth_logout_revoke", exc)
         logger.warning("Best-effort refresh token revocation failed: %s", type(exc).__name__)
 
 
@@ -434,6 +435,7 @@ async def logout(
     try:
         logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
     except Exception as exc:
+        _report_auth_failure("auth_logout", exc)
         logger.warning("Provider logout URL lookup failed during logout: %s", type(exc).__name__)
         logout_url = None
     logout_response = JSONResponse(
@@ -456,6 +458,7 @@ async def logout_redirect(request: Request) -> RedirectResponse:
     try:
         logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
     except Exception as exc:
+        _report_auth_failure("auth_logout", exc)
         logger.warning("Provider logout URL lookup failed during logout redirect: %s", type(exc).__name__)
         logout_url = None
     app_root_url = _build_app_root_url(request)

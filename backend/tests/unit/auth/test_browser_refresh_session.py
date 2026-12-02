@@ -223,14 +223,10 @@ def test_dedicated_key_ring_excludes_provider_secret_and_enforces_ttl(monkeypatc
     monkeypatch.delenv("AUTH_REFRESH_COOKIE_KEYS", raising=False)
     monkeypatch.delenv("AUTH_REFRESH_COOKIE_KEY", raising=False)
     monkeypatch.setenv("COGNITO_CLIENT_SECRET", "provider-secret-only")
-    encrypted_with_provider = encrypt_refresh_token("refresh-via-provider")
-    assert encrypted_with_provider is not None
-    assert decrypt_refresh_token(encrypted_with_provider) == "refresh-via-provider"
+    # Provider secrets are never used as a silent fallback encryption key.
+    assert encrypt_refresh_token("refresh-via-provider") is None
 
-    # Once a dedicated key ring is configured, provider secrets are no longer accepted.
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEYS", "dedicated-primary")
-    assert decrypt_refresh_token(encrypted_with_provider) is None
-
     encrypted_with_dedicated = encrypt_refresh_token("refresh-via-dedicated")
     assert encrypted_with_dedicated is not None
     assert decrypt_refresh_token(encrypted_with_dedicated) == "refresh-via-dedicated"
@@ -238,13 +234,18 @@ def test_dedicated_key_ring_excludes_provider_secret_and_enforces_ttl(monkeypatc
     # Server-side TTL rejects cookies older than AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS.
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS", "60")
     from cryptography.fernet import Fernet
-    from auth_runtime.browser import _derive_fernet_key
+    from auth_runtime.browser import _derive_fernet_key, get_refresh_cookie_max_age_seconds
 
     expired_cookie = Fernet(_derive_fernet_key("dedicated-primary")).encrypt_at_time(
         b"expired-refresh",
         current_time=int(time.time()) - 120,
     ).decode("ascii")
     assert decrypt_refresh_token(expired_cookie) is None
+
+    # Invalid integer env values fail loudly instead of silently masking misconfiguration.
+    monkeypatch.setenv("AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS", "not-an-int")
+    with pytest.raises(ValueError, match="AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS must be an integer"):
+        get_refresh_cookie_max_age_seconds()
 
 
 def test_login_callback_clears_stale_refresh_cookie_when_omitted(monkeypatch):
@@ -339,3 +340,22 @@ async def test_auth_subrequest_skips_refresh_and_revoke_checks_status(monkeypatc
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: mock_client)
     with pytest.raises(httpx.HTTPStatusError):
         await provider.revoke_token("rt-123")
+
+
+def test_middleware_clears_session_cookies_on_logout_503():
+    app = FastAPI()
+    install_session_refresh_middleware(app, get_secure_cookies_fn=lambda: True)
+
+    @app.get("/logout-fail")
+    async def logout_fail(request: Request):
+        request.state._clear_auth_session = True
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=503, detail="Authentication provider unavailable")
+
+    client = TestClient(app)
+    res = client.get("/logout-fail")
+    assert res.status_code == 503
+    set_cookies = res.headers.get_list("set-cookie")
+    assert any(c.startswith(f"{SESSION_COOKIE_NAME}=") and "Max-Age=0" in c for c in set_cookies)
+    assert any(c.startswith(f"{REFRESH_COOKIE_NAME}=") and "Max-Age=0" in c for c in set_cookies)

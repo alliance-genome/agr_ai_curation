@@ -1315,6 +1315,31 @@ def test_standalone_tracereview_forwards_auth_settings_from_environment():
     assert environment["OIDC_CLIENT_ID"] == "${OIDC_CLIENT_ID:-}"
     assert environment["OIDC_REDIRECT_URI"] == "${OIDC_REDIRECT_URI:-http://localhost:${TRACE_REVIEW_FRONTEND_HOST_PORT:-3001}/api/auth/callback}"
     assert environment["COGNITO_REDIRECT_URI"] == "${COGNITO_REDIRECT_URI:-http://localhost:${TRACE_REVIEW_FRONTEND_HOST_PORT:-3001}/api/auth/callback}"
+    assert environment["AUTH_REFRESH_COOKIE_KEYS"] == "${AUTH_REFRESH_COOKIE_KEYS:-}"
+    assert environment["AUTH_REFRESH_COOKIE_KEY"] == "${AUTH_REFRESH_COOKIE_KEY:-}"
+    assert environment["AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS"] == "${AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS:-2592000}"
+    assert environment["AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS"] == "${AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS:-1800}"
+
+
+@pytest.mark.parametrize("name,default", [
+    ("AUTH_REFRESH_COOKIE_KEYS", ""),
+    ("AUTH_REFRESH_COOKIE_KEY", ""),
+    ("AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS", "2592000"),
+    ("AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS", "1800"),
+])
+def test_auth_refresh_settings_have_deployment_parity(name, default):
+    expected = "${" + name + ":-" + default + "}"
+    prod = _load_compose()["services"]
+    dev = _load_dev_compose()["services"]
+    standalone_path = WORKSPACE_ROOT / "trace_review/docker-compose.yml"
+    if not standalone_path.exists():
+        standalone_path = Path("/app/trace_review/docker-compose.yml")
+    standalone = _list_environment(yaml.safe_load(standalone_path.read_text())["services"]["backend"]["environment"])
+    for service in ("backend", "trace_review_backend"):
+        assert prod[service]["environment"][name] == expected, f"prod.{service}.{name}"
+        assert _list_environment(dev[service]["environment"])[name] == expected, f"dev.{service}.{name}"
+    assert standalone[name] == expected, f"standalone.{name}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[name] == default
 
 
 def test_optional_capacity_override_accepts_effective_compose_empty_default(monkeypatch):

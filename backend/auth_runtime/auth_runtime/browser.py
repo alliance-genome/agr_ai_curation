@@ -37,10 +37,10 @@ def _parse_int_env(name: str, default: int, *, minimum: int) -> int:
     if not raw:
         return max(minimum, default)
     try:
-        return max(minimum, int(raw))
-    except ValueError:
-        logger.warning("Invalid integer value for %s; falling back to default %s", name, default)
-        return max(minimum, default)
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    return max(minimum, parsed)
 
 
 def create_pkce() -> tuple[str, str, str]:
@@ -102,9 +102,10 @@ def _derive_fernet_key(raw_secret: str) -> bytes:
 def _get_refresh_cipher() -> MultiFernet | None:
     """Build a rotation-capable MultiFernet cipher for the browser refresh cookie.
 
-    When dedicated AUTH_REFRESH_COOKIE_KEYS / AUTH_REFRESH_COOKIE_KEY env vars are set,
-    uses ONLY that key ring (primary key first for rotation). Otherwise falls back to
-    deriving a key from OIDC_CLIENT_SECRET or COGNITO_CLIENT_SECRET.
+    Reads ONLY the dedicated AUTH_REFRESH_COOKIE_KEYS (comma-separated, primary first)
+    and AUTH_REFRESH_COOKIE_KEY env vars. Never derives keys from provider client secrets
+    so main backend and TraceReview cannot diverge or silently wipe each other's cookie.
+    When neither dedicated setting is configured, refresh cookies are disabled.
     """
     dedicated_keys: list[str] = []
     multi = os.getenv("AUTH_REFRESH_COOKIE_KEYS", "").strip()
@@ -115,19 +116,10 @@ def _get_refresh_cipher() -> MultiFernet | None:
     if single and single not in dedicated_keys:
         dedicated_keys.append(single)
 
-    if dedicated_keys:
-        return MultiFernet([Fernet(_derive_fernet_key(k)) for k in dedicated_keys])
-
-    fallback_keys: list[str] = []
-    for env_name in ("OIDC_CLIENT_SECRET", "COGNITO_CLIENT_SECRET"):
-        val = os.getenv(env_name, "").strip()
-        if val and val not in fallback_keys:
-            fallback_keys.append(val)
-
-    if not fallback_keys:
+    if not dedicated_keys:
         return None
 
-    return MultiFernet([Fernet(_derive_fernet_key(k)) for k in fallback_keys])
+    return MultiFernet([Fernet(_derive_fernet_key(k)) for k in dedicated_keys])
 
 
 def encrypt_refresh_token(refresh_token: str) -> str | None:
@@ -318,11 +310,14 @@ def install_session_refresh_middleware(
     async def _session_refresh_cookie_middleware(request: Any, call_next: Any):
         response = await call_next(request)
         secure = bool(get_secure_cookies_fn())
+        clear_session = getattr(request.state, "_clear_auth_session", False)
         refreshed_token = getattr(request.state, "_refreshed_auth_token", None)
         rotated_refresh = getattr(request.state, "_refreshed_auth_refresh", None)
         clear_refresh = getattr(request.state, "_clear_auth_refresh", False)
 
-        if refreshed_token:
+        if clear_session:
+            clear_session_cookies(response, secure=secure)
+        elif refreshed_token:
             max_age = get_session_max_age_fn() if get_session_max_age_fn else None
             set_session_cookie(
                 response,

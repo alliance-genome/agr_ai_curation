@@ -27,7 +27,7 @@ from jwt.exceptions import (
 )
 from fastapi import APIRouter, HTTPException, Request, Response, Depends
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 from fastapi.security import SecurityScopes
 
 from ..config import is_dev_mode, get_secure_cookies, get_frontend_url
@@ -203,16 +203,10 @@ async def callback(
 
 
 @router.get("/logout")
-async def logout(request: Request) -> Response:
-    try:
-        provider = _get_provider_or_503()
-    except HTTPException as exc:
-        error_response = JSONResponse(
-            status_code=exc.status_code,
-            content={"detail": exc.detail},
-        )
-        clear_session_cookies(error_response, secure=get_secure_cookies())
-        return error_response
+async def logout(request: Request) -> RedirectResponse:
+    if hasattr(request, "state"):
+        request.state._clear_auth_session = True
+    provider = _get_provider_or_503()
     refresh_token = decrypt_refresh_token(request.cookies.get(REFRESH_COOKIE_NAME))
     if refresh_token:
         try:
@@ -224,12 +218,9 @@ async def logout(request: Request) -> Response:
         url = await run_in_threadpool(provider.get_logout_url, get_frontend_url())
     except Exception:
         report_failure("auth_logout")
-        error_response = JSONResponse(
-            status_code=503,
-            content={"detail": "Authentication provider unavailable"},
-        )
-        clear_session_cookies(error_response, secure=get_secure_cookies())
-        return error_response
+        raise HTTPException(
+            status_code=503, detail="Authentication provider unavailable"
+        ) from None
     redirect = RedirectResponse(url=url or get_frontend_url(), status_code=302)
     clear_session_cookies(redirect, secure=get_secure_cookies())
     return redirect
