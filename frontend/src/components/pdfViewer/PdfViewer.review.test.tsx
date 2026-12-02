@@ -522,7 +522,7 @@ describe('P9b review fixes', () => {
       const pageChangingCall = app.eventBus.on.mock.calls.find(([event]) => event === 'pagechanging')
       expect(pageChangingCall).toBeDefined()
       act(() => {
-        ;(pageChangingCall![1] as (event: { pageNumber: number }) => void)({ pageNumber: 2 })
+        (pageChangingCall![1] as (event: { pageNumber: number }) => void)({ pageNumber: 2 })
       })
 
       const stored = JSON.parse(window.localStorage.getItem(storageKey) || 'null')

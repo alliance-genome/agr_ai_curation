@@ -6,6 +6,7 @@ import {
   FormControl,
   InputLabel,
   Select,
+  type SelectChangeEvent,
   MenuItem,
   Checkbox,
   ListItemText,
@@ -55,8 +56,9 @@ const InlineFilterBar: React.FC<InlineFilterBarProps> = ({
     onFilterChange({ ...filters, searchTerm: event.target.value || undefined });
   };
 
-  const handleStatusChange = (event: any) => {
-    const value = event.target.value as string[];
+  const handleStatusChange = (event: SelectChangeEvent<string[]>) => {
+    const selected = event.target.value;
+    const value = typeof selected === 'string' ? selected.split(',').filter(Boolean) : selected;
     onFilterChange({
       ...filters,
       embeddingStatus: value.length > 0 ? value : undefined,

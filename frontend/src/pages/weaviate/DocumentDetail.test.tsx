@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '../../test/test-utils';
+import type { ComponentProps } from 'react';
+import type DocumentDetailsDialog from '../../components/weaviate/DocumentDetailsDialog';
 import DocumentDetail from './DocumentDetail';
 
 const mockNavigate = vi.fn();
@@ -14,17 +16,14 @@ vi.mock('react-router-dom', async () => {
   };
 });
 
-let lastDialogProps: any;
+type DialogProps = ComponentProps<typeof DocumentDetailsDialog>;
 const originalFetch = global.fetch;
 
-const mockDialog = vi.fn((props: any) => {
-  lastDialogProps = props;
-  return <div data-testid="document-details-dialog" />;
-});
+const mockDialog = vi.fn((_props: DialogProps) => <div data-testid="document-details-dialog" />);
 
 vi.mock('../../components/weaviate/DocumentDetailsDialog', () => ({
   __esModule: true,
-  default: (props: any) => mockDialog(props),
+  default: (props: DialogProps) => mockDialog(props),
 }));
 
 const mockFetch = vi.fn();
@@ -34,7 +33,6 @@ describe('DocumentDetail page', () => {
     mockParams.id = 'doc-123';
     mockNavigate.mockReset();
     mockDialog.mockReset();
-    lastDialogProps = null;
     mockFetch.mockReset();
     mockFetch.mockResolvedValue({
       ok: true,
@@ -52,15 +50,15 @@ describe('DocumentDetail page', () => {
     render(<DocumentDetail />);
 
     expect(screen.getByTestId('document-details-dialog')).toBeInTheDocument();
-    expect(lastDialogProps.documentId).toBe('doc-123');
-    expect(lastDialogProps.open).toBe(true);
+    expect(mockDialog.mock.lastCall![0].documentId).toBe('doc-123');
+    expect(mockDialog.mock.lastCall![0].open).toBe(true);
   });
 
   it('navigates back when dialog close handler is triggered', () => {
     render(<DocumentDetail />);
 
-    expect(lastDialogProps).toBeTruthy();
-    lastDialogProps.onClose();
+    expect(mockDialog.mock.lastCall![0]).toBeTruthy();
+    mockDialog.mock.lastCall![0].onClose();
 
     expect(mockNavigate).toHaveBeenCalledWith('/weaviate/documents');
   });
@@ -68,7 +66,7 @@ describe('DocumentDetail page', () => {
   it('calls delete endpoint when delete handler is invoked', async () => {
     render(<DocumentDetail />);
 
-    await lastDialogProps.onDelete('doc-123');
+    await mockDialog.mock.lastCall![0].onDelete!('doc-123');
 
     expect(mockFetch).toHaveBeenCalledWith('/api/weaviate/documents/doc-123', {
       credentials: 'include',
@@ -80,7 +78,7 @@ describe('DocumentDetail page', () => {
   it('calls re-embed endpoint when reembed handler is invoked', async () => {
     render(<DocumentDetail />);
 
-    await lastDialogProps.onReembed('doc-123');
+    await mockDialog.mock.lastCall![0].onReembed!('doc-123');
 
     expect(mockFetch).toHaveBeenCalledWith('/api/weaviate/documents/doc-123/reembed', {
       credentials: 'include',

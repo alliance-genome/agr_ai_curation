@@ -77,8 +77,8 @@ import {
   type ViewerDocument,
   type ViewerState,
   type ViewerStatus,
-  type ViewerTelemetry,
 } from './pdfViewerTypes'
+import type { PdfJsApplication, PdfJsEvent } from './pdfJsTypes'
 import { usePdfViewerUpload } from './usePdfViewerUpload'
 import { fetchViewerFiles, fileDisplayLabel, isPdfFile, type ViewerFile } from './viewerFiles'
 import {
@@ -125,6 +125,11 @@ const MAIN_FILE_UNREACHABLE_MESSAGE = 'Unable to reach the PDF document. Please 
 /** Approved by Chris (23 Nov 2026): a supplement's PDF that cannot be reached (no re-upload offered). */
 export const SUPPLEMENT_UNREACHABLE_MESSAGE = 'This supplement could not be loaded.'
 
+interface NativeHighlightElement extends HTMLElement {
+  __pdfEvidenceClickHandler?: EventListener
+  __pdfEvidenceKeydownHandler?: EventListener
+}
+
 export function PdfViewer({
   activeDocumentOwnerToken,
   storageUserId = null,
@@ -135,11 +140,11 @@ export function PdfViewer({
 }: PdfViewerProps) {
   const theme = useTheme()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
-  const pdfAppRef = useRef<any>(null)
+  const pdfAppRef = useRef<PdfJsApplication | null>(null)
   const cleanupRefs = useRef<(() => void)[]>([])
   const toolbarSearchQueryRef = useRef('')
   const viewerStateRef = useRef<ViewerState>({ ...DEFAULT_STATE })
-  const loadStartRef = useRef<number | null>(null)
+  const loadPendingRef = useRef(false)
   const handledNavigationKeyRef = useRef<string | null>(null)
   const navigationRequestIdRef = useRef(0)
   // The pdf.js page-text corpus of each PDF file, keyed by file; never shared across files.
@@ -154,10 +159,6 @@ export function PdfViewer({
   activeDocumentRef.current = activeDocument
   const [error, setError] = useState<string | null>(null)
   const [retryKey, setRetryKey] = useState(0)
-  const [_telemetry, setTelemetry] = useState<ViewerTelemetry>({
-    lastLoadMs: null,
-    slowLoad: false,
-  })
   const [overlayRenderKey, setOverlayRenderKey] = useState(0)
   const [navigationResult, setNavigationResult] = useState<PdfViewerNavigationResult | null>(null)
   const [evidenceHighlight, setEvidenceHighlight] = useState<EvidenceTextLayerHighlight | null>(null)
@@ -302,12 +303,12 @@ export function PdfViewer({
     return created
   }, [])
 
-  const getNativeEvidencePageText = useCallback((pdfApp: any, pageNumber: number): string | null => {
+  const getNativeEvidencePageText = useCallback((pdfApp: PdfJsApplication, pageNumber: number): string | null => {
     const pageContents = pdfApp?.findController?._pageContents?.[pageNumber - 1]
     return typeof pageContents === 'string' ? pageContents : null
   }, [])
 
-  const getNativeEvidencePageCorpus = useCallback((pdfApp: any): PdfEvidenceFuzzyMatchPage[] | null => {
+  const getNativeEvidencePageCorpus = useCallback((pdfApp: PdfJsApplication): PdfEvidenceFuzzyMatchPage[] | null => {
     const pageCount = pdfApp?.pdfDocument?.numPages
       ?? pdfApp?.pdfViewer?.pdfDocument?.numPages
       ?? activeFilePageCount
@@ -334,7 +335,7 @@ export function PdfViewer({
   }, [activeFilePageCount, getNativeEvidencePageText])
 
   const extractEvidencePageText = useCallback(async (
-    pdfApp: any,
+    pdfApp: PdfJsApplication,
     pageNumber: number,
   ): Promise<PdfEvidenceFuzzyMatchPage> => {
     const nativePageText = getNativeEvidencePageText(pdfApp, pageNumber)
@@ -358,7 +359,7 @@ export function PdfViewer({
     }
   }, [])
 
-  const ensureEvidencePageTextCorpus = useCallback(async (pdfApp: any): Promise<PdfEvidenceFuzzyMatchPage[]> => {
+  const ensureEvidencePageTextCorpus = useCallback(async (pdfApp: PdfJsApplication): Promise<PdfEvidenceFuzzyMatchPage[]> => {
     const cacheKey = evidencePageTextCacheKey
     if (cacheKey === null) {
       throw new Error('No PDF file is active for evidence page text extraction.')
@@ -482,8 +483,8 @@ export function PdfViewer({
       attemptedQueries,
       mode: command.mode,
     }
-    const iframeWindow = iframeRef.current?.contentWindow as any
-    const iframeDoc = iframeWindow?.document as Document | undefined
+    const iframeWindow = iframeRef.current?.contentWindow
+    const iframeDoc = iframeWindow?.document
     const pdfApp = pdfAppRef.current ?? iframeWindow?.PDFViewerApplication ?? null
 
     if (pdfApp && pdfAppRef.current !== pdfApp) {
@@ -939,11 +940,11 @@ export function PdfViewer({
   )
 
   const attachPdfEventListeners = useCallback(
-    (pdfApp: any) => {
+    (pdfApp: PdfJsApplication) => {
       const eventBus = pdfApp?.eventBus
       if (!eventBus) return
 
-      const onTextLayerRendered = (event: any) => {
+      const onTextLayerRendered = (event: PdfJsEvent) => {
         const iframeDoc = iframeRef.current?.contentWindow?.document
         if (!iframeDoc) return
         const pageDiv = iframeDoc.querySelector<HTMLElement>(`.page[data-page-number="${event.pageNumber}"]`)
@@ -993,38 +994,31 @@ export function PdfViewer({
           })
         }
         signalLoadComplete()
-        if (loadStartRef.current !== null) {
-          const duration = performance.now() - loadStartRef.current
-          setTelemetry({
-            lastLoadMs: duration,
-            slowLoad: duration > 3000,
-          })
-          loadStartRef.current = null
-        }
+        loadPendingRef.current = false
         void ensureEvidencePageTextCorpus(pdfApp).catch((corpusError) => {
           console.warn('Unable to warm raw PDF.js evidence page text corpus', corpusError)
         })
         setOverlayRenderKey((prev) => prev + 1)
       }
 
-      const onPageChanging = (event: any) => {
-        if (typeof event.pageNumber === 'number') {
-          updateViewerState({ currentPage: event.pageNumber })
+      const onPageChanging = ({ pageNumber }: PdfJsEvent) => {
+        if (typeof pageNumber === 'number') {
+          updateViewerState({ currentPage: pageNumber })
           setViewerUiState((current) => ({
             ...current,
-            currentPage: event.pageNumber,
+            currentPage: pageNumber,
           }))
           setOverlayRenderKey((prev) => prev + 1)
         }
       }
 
-      const onTextLayerMatchesUpdated = (event: any) => {
+      const onTextLayerMatchesUpdated = (event: PdfJsEvent) => {
         if (typeof event?.pageIndex === 'number' || typeof event?.pageNumber === 'number') {
           setOverlayRenderKey((prev) => prev + 1)
         }
       }
 
-      const onScaleChanging = (event: any) => {
+      const onScaleChanging = (event: PdfJsEvent) => {
         if (typeof event.scale === 'number') {
           // event.scale is a decimal like 1.0 for 100%, 1.5 for 150%, etc.
           // Clamp to reasonable values (10% to 500%) to prevent extreme zoom bugs
@@ -1038,13 +1032,13 @@ export function PdfViewer({
         }
       }
 
-      const onFindMatchesCount = (event: any) => {
+      const onFindMatchesCount = (event: PdfJsEvent) => {
         if (event?.source !== pdfApp?.findController) {
           return
         }
         const activeSearchQuery = toolbarSearchQueryRef.current.trim()
-        const controllerQuery = typeof event?.source?.state?.query === 'string'
-          ? event.source.state.query.trim()
+        const controllerQuery = typeof pdfApp.findController?.state?.query === 'string'
+          ? pdfApp.findController.state.query.trim()
           : ''
         if (!activeSearchQuery || controllerQuery !== activeSearchQuery) {
           return
@@ -1056,7 +1050,7 @@ export function PdfViewer({
         }))
       }
 
-      const onFindControlState = (event: any) => {
+      const onFindControlState = (event: PdfJsEvent) => {
         if (event?.source !== pdfApp?.findController) {
           return
         }
@@ -1097,7 +1091,7 @@ export function PdfViewer({
         onDocumentLoaded()
       }
 
-      const viewerContainer = pdfApp?.appConfig?.viewerContainer as HTMLElement | undefined
+      const viewerContainer = pdfApp?.appConfig?.viewerContainer
       if (viewerContainer) {
         const onScroll = () => {
           updateViewerState({ scrollPosition: viewerContainer.scrollTop })
@@ -1129,15 +1123,15 @@ export function PdfViewer({
       cleanupRefs.current = []
     }
 
-    const iframeWindow = iframeRef.current?.contentWindow as any
+    const iframeWindow = iframeRef.current?.contentWindow
     const iframeDoc = iframeWindow?.document
     if (!iframeWindow || !iframeDoc) return
 
     const handshakeTimeout = window.setTimeout(() => {
-      if (loadStartRef.current !== null) {
+      if (loadPendingRef.current) {
         setStatus('error')
         setError('Timed out waiting for the PDF viewer to initialise.')
-        loadStartRef.current = null
+        loadPendingRef.current = false
         signalLoadError('Timed out waiting for the PDF viewer to initialise.')
       }
     }, 8000)
@@ -1176,7 +1170,7 @@ export function PdfViewer({
     console.debug('[PDF DEBUG] beginDocumentLoad invoked', document)
     const showsPdf = isPdfFile(activeViewerFile(document))
     // A text file has no PDF to load: its pane loads its own text.
-    loadStartRef.current = showsPdf ? performance.now() : null
+    loadPendingRef.current = showsPdf
     handledNavigationKeyRef.current = null
     navigationRequestIdRef.current += 1
     textNavigationRequestIdRef.current += 1
@@ -1195,10 +1189,6 @@ export function PdfViewer({
       searchTotal: null,
       searchNotFound: false,
     }))
-    setTelemetry({
-      lastLoadMs: null,
-      slowLoad: false,
-    })
     viewerSessionStorageUserIdRef.current = storageUserId
     setActiveDocument(document)
     setEvidenceHighlight(null)
@@ -1289,10 +1279,6 @@ export function PdfViewer({
       searchTotal: null,
       searchNotFound: false,
     })
-    setTelemetry({
-      lastLoadMs: null,
-      slowLoad: false,
-    })
     setEvidenceHighlight(null)
     commitNavigationResult(null)
   }, [commitNavigationResult, storageUserId])
@@ -1340,7 +1326,7 @@ export function PdfViewer({
           error,
         })
         resetViewerToIdle(error instanceof Error ? error.message : String(error))
-        loadStartRef.current = null
+        loadPendingRef.current = false
         // A refused new paper is a failed document load Home is waiting on.
         documentLoadSignalPendingRef.current = true
         signalLoadError(error instanceof Error ? error.message : String(error))
@@ -1553,14 +1539,14 @@ export function PdfViewer({
       })
       setStatus('error')
       setError('Failed to load the PDF viewer frame.')
-      loadStartRef.current = null
+      loadPendingRef.current = false
       signalLoadErrorRef.current('Failed to load the PDF viewer frame.')
     }
 
     iframe.addEventListener('load', handleLoad)
     iframe.addEventListener('error', handleError)
 
-    if (frameKey && (iframe.contentWindow as any)?.PDFViewerApplication?.eventBus) {
+    if (frameKey && iframe.contentWindow?.PDFViewerApplication?.eventBus) {
       // Recover when the iframe finished loading before this effect reattached listeners.
       initialisePdfApplicationRef.current()
     }
@@ -1590,10 +1576,6 @@ export function PdfViewer({
       idleResetErrorRef.current = null
       setStatus(nextIdleError ? 'error' : 'idle')
       setError(nextIdleError)
-      setTelemetry({
-        lastLoadMs: null,
-        slowLoad: false,
-      })
       setEvidenceHighlight(null)
       commitNavigationResult(null)
     }
@@ -1824,7 +1806,7 @@ export function PdfViewer({
 
   useEffect(() => {
     const iframeDoc = iframeRef.current?.contentWindow?.document
-    const pdfApp = pdfAppRef.current ?? (iframeRef.current?.contentWindow as any)?.PDFViewerApplication ?? null
+    const pdfApp = pdfAppRef.current ?? iframeRef.current?.contentWindow?.PDFViewerApplication ?? null
 
     if (
       !iframeDoc
@@ -1888,7 +1870,7 @@ export function PdfViewer({
   useEffect(() => {
     const iframeDoc = iframeRef.current?.contentWindow?.document
     const cleanupNativeHighlights = () => {
-      iframeDoc?.querySelectorAll<HTMLElement>('[data-pdf-evidence-native-highlight="true"]')
+      iframeDoc?.querySelectorAll<NativeHighlightElement>('[data-pdf-evidence-native-highlight="true"]')
         .forEach((node) => {
           delete node.dataset.pdfEvidenceNativeHighlight
           delete node.dataset.anchorId
@@ -1898,15 +1880,15 @@ export function PdfViewer({
           node.removeAttribute('role')
           node.removeAttribute('tabindex')
           node.style.cursor = ''
-          const clickHandler = (node as any).__pdfEvidenceClickHandler as EventListener | undefined
-          const keydownHandler = (node as any).__pdfEvidenceKeydownHandler as EventListener | undefined
+          const clickHandler = node.__pdfEvidenceClickHandler
+          const keydownHandler = node.__pdfEvidenceKeydownHandler
           if (clickHandler) {
             node.removeEventListener('click', clickHandler)
-            delete (node as any).__pdfEvidenceClickHandler
+            delete node.__pdfEvidenceClickHandler
           }
           if (keydownHandler) {
             node.removeEventListener('keydown', keydownHandler)
-            delete (node as any).__pdfEvidenceKeydownHandler
+            delete node.__pdfEvidenceKeydownHandler
           }
         })
     }
@@ -1926,7 +1908,7 @@ export function PdfViewer({
 
     const textLayer = getPageTextLayer(iframeDoc, evidenceHighlight.pageNumber)
     const selectedHighlights = Array.from(
-      textLayer?.querySelectorAll<HTMLElement>('.highlight.selected') ?? [],
+      textLayer?.querySelectorAll<NativeHighlightElement>('.highlight.selected') ?? [],
     )
     if (selectedHighlights.length === 0) {
       return cleanupNativeHighlights
@@ -1949,7 +1931,7 @@ export function PdfViewer({
       node.style.cursor = 'pointer'
 
       node.addEventListener('click', handleAnchorSelection)
-      ;(node as any).__pdfEvidenceClickHandler = handleAnchorSelection
+      node.__pdfEvidenceClickHandler = handleAnchorSelection
 
       if (node !== primaryHighlightNode) {
         return
@@ -1970,7 +1952,7 @@ export function PdfViewer({
       }
 
       node.addEventListener('keydown', handleKeyDown)
-      ;(node as any).__pdfEvidenceKeydownHandler = handleKeyDown
+      node.__pdfEvidenceKeydownHandler = handleKeyDown
     })
 
     return cleanupNativeHighlights
@@ -2100,13 +2082,13 @@ export function PdfViewer({
         if (!response.ok) {
           throw new Error(`Unexpected status ${response.status}`)
         }
-      } catch (fetchError) {
+      } catch {
         if (!cancelled) {
           // A supplement cannot be re-uploaded by the curator; its pane says only that it could not be reached.
           const message = activeFileIsMainRef.current ? MAIN_FILE_UNREACHABLE_MESSAGE : SUPPLEMENT_UNREACHABLE_MESSAGE
           setStatus('error')
           setError(message)
-          loadStartRef.current = null
+          loadPendingRef.current = false
           signalLoadErrorRef.current(message)
         }
       } finally {
@@ -2134,7 +2116,7 @@ export function PdfViewer({
   }, [activeDocument, beginDocumentLoad])
 
   const getPdfApplication = useCallback(() => {
-    return pdfAppRef.current ?? (iframeRef.current?.contentWindow as any)?.PDFViewerApplication ?? null
+    return pdfAppRef.current ?? iframeRef.current?.contentWindow?.PDFViewerApplication ?? null
   }, [])
 
   const handlePreviousPage = useCallback(() => {

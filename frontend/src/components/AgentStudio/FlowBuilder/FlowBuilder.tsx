@@ -242,8 +242,7 @@ const flowStateDefinition = (state: FlowState): FlowDefinition => ({
 
 // Compare curator-owned state, not validation groups rebuilt from attachments/edges.
 // Keep identity, positions and unapplied node-panel edits in the conflict guard.
-const flowEditKey = (state: FlowState): string => {
-  const { isDirty: _isDirty, nodes, ...rest } = state
+const flowEditKey = ({ isDirty: _isDirty, nodes, ...rest }: FlowState): string => {
   return canonicalAuthoringJson({
     ...rest,
     nodes: nodes.map(({ validation_groups: _groups, ...node }) => node),

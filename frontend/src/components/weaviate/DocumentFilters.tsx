@@ -51,8 +51,8 @@ const DocumentFilters: React.FC<DocumentFiltersProps> = ({
     { value: 'partial', label: 'Partial', color: 'warning' as const },
   ];
 
-  const handleSearchChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const newFilters = { ...localFilters, searchTerm: event.target.value };
+  const handleSearchChange = (searchTerm: string) => {
+    const newFilters = { ...localFilters, searchTerm };
     setLocalFilters(newFilters);
     onFilterChange?.(newFilters);
   };
@@ -147,7 +147,7 @@ const DocumentFilters: React.FC<DocumentFiltersProps> = ({
           variant="outlined"
           placeholder="Search by filename..."
           value={localFilters.searchTerm || ''}
-          onChange={handleSearchChange}
+          onChange={(event) => handleSearchChange(event.target.value)}
           sx={{ mb: 2 }}
           slotProps={{
             input: {
@@ -161,7 +161,7 @@ const DocumentFilters: React.FC<DocumentFiltersProps> = ({
                   <IconButton
                     size="small"
                     onClick={() =>
-                      handleSearchChange({ target: { value: '' } } as any)
+                      handleSearchChange('')
                     }
                   >
                     <Clear />
@@ -335,7 +335,7 @@ const DocumentFilters: React.FC<DocumentFiltersProps> = ({
                 <Chip
                   label={`Search: ${localFilters.searchTerm}`}
                   onDelete={() =>
-                    handleSearchChange({ target: { value: '' } } as any)
+                    handleSearchChange('')
                   }
                   size="small"
                 />

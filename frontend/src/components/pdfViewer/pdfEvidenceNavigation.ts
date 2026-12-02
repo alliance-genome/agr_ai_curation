@@ -1,3 +1,5 @@
+import type { TextContent } from 'pdfjs-dist/types/src/display/api'
+import type { PdfJsApplication, PdfJsEvent } from './pdfJsTypes'
 import { alpha, type Theme } from '@mui/material/styles'
 import {
   buildNormalizedTextSourceMap,
@@ -274,7 +276,7 @@ export const publishEvidenceSpikeResult = (result: PdfEvidenceSpikeResult) => {
   )
 }
 
-export const getSelectedEvidenceSpikePage = (pdfApp: any): number | null => {
+export const getSelectedEvidenceSpikePage = (pdfApp?: PdfJsApplication): number | null => {
   const pageIdx = pdfApp?.findController?.selected?.pageIdx
   if (typeof pageIdx === 'number' && pageIdx >= 0) {
     return pageIdx + 1
@@ -286,25 +288,20 @@ export const getSelectedEvidenceSpikePage = (pdfApp: any): number | null => {
     : null
 }
 
-const getSelectedEvidenceSpikeMatchedPage = (pdfApp: any): number | null => {
+const getSelectedEvidenceSpikeMatchedPage = (pdfApp: PdfJsApplication): number | null => {
   const pageIdx = pdfApp?.findController?.selected?.pageIdx
   return typeof pageIdx === 'number' && pageIdx >= 0
     ? pageIdx + 1
     : null
 }
 
-const getSelectedEvidenceSpikeMatchIndex = (pdfApp: any): number | null => {
+const getSelectedEvidenceSpikeMatchIndex = (pdfApp?: PdfJsApplication): number | null => {
   const matchIdx = pdfApp?.findController?.selected?.matchIdx
   return typeof matchIdx === 'number' && matchIdx >= 0 ? matchIdx : null
 }
 
 export const joinPdfJsTextContentItems = (
-  textContent: {
-    items?: Array<{
-      str?: string
-      hasEOL?: boolean
-    }>
-  } | null | undefined,
+  textContent: TextContent | null | undefined,
 ): string => {
   if (!Array.isArray(textContent?.items)) {
     return ''
@@ -312,8 +309,9 @@ export const joinPdfJsTextContentItems = (
 
   const parts: string[] = []
   textContent.items.forEach((item) => {
-    parts.push(item?.str ?? '')
-    if (item?.hasEOL) {
+    if (!item || !('str' in item)) return
+    parts.push(item.str)
+    if (item.hasEOL) {
       parts.push('\n')
     }
   })
@@ -321,7 +319,7 @@ export const joinPdfJsTextContentItems = (
 }
 
 export const createPdfJsQuoteSearchAdapter = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   options?: {
     getPageText?: (pageNumber: number) => string | null
   },
@@ -392,7 +390,7 @@ export const createPdfJsQuoteSearchAdapter = (
   }
 }
 
-export const setEvidenceSpikePage = (pdfApp: any, pageNumber: number): boolean => {
+export const setEvidenceSpikePage = (pdfApp: PdfJsApplication, pageNumber: number): boolean => {
   const normalizedPage = Math.max(1, Math.floor(pageNumber))
 
   try {
@@ -411,7 +409,7 @@ export const setEvidenceSpikePage = (pdfApp: any, pageNumber: number): boolean =
   return false
 }
 
-export const clearPdfJsFindHighlights = (pdfApp: any): void => {
+export const clearPdfJsFindHighlights = (pdfApp: PdfJsApplication): void => {
   try {
     pdfApp?.eventBus?.dispatch?.('findbarclose', {
       source: 'pdf-evidence-navigation',
@@ -422,7 +420,7 @@ export const clearPdfJsFindHighlights = (pdfApp: any): void => {
 }
 
 export const maybeClearPdfJsFindHighlights = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   options?: {
     preserveNativeHighlight?: boolean
     reason?: string
@@ -544,7 +542,7 @@ export const getPageTextLayer = (iframeDoc: Document, pageNumber: number): HTMLE
 }
 
 const getPdfJsTextLayerBuilder = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication | undefined,
   pageNumber: number,
 ): {
   pageContainer: HTMLElement
@@ -553,23 +551,16 @@ const getPdfJsTextLayerBuilder = (
 } | null => {
   const pageView = pdfApp?.pdfViewer?.getPageView?.(pageNumber - 1)
   const pageContainer = pageView?.div
-  const textLayer = pageView?.textLayer
+  const highlighter = pageView?.textLayer?.highlighter
 
-  if (
-    !pageContainer
-    || !textLayer
-    || !Array.isArray(textLayer.textDivs)
-    || !Array.isArray(textLayer.textContentItemsStr)
-    || textLayer.textDivs.length === 0
-    || textLayer.textContentItemsStr.length === 0
-  ) {
+  if (!pageContainer || !highlighter?.textDivs?.length || !highlighter.textContentItemsStr?.length) {
     return null
   }
 
   return {
     pageContainer,
-    textContentItemsStr: textLayer.textContentItemsStr,
-    textDivs: textLayer.textDivs,
+    textContentItemsStr: highlighter.textContentItemsStr,
+    textDivs: highlighter.textDivs,
   }
 }
 
@@ -726,7 +717,7 @@ const buildRectsFromPdfJsTextDivOffsets = (
 }
 
 const findPdfJsMappedMatchRects = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication | undefined,
   pageNumber: number,
   pageMatchIndex: number | null = null,
 ): EvidenceTextLayerRect[] => {
@@ -843,7 +834,7 @@ const buildTextLayerSegments = (textLayer: HTMLElement): {
 
 const buildPageTextDebugSnapshot = (
   iframeDoc: Document,
-  pdfApp: any,
+  pdfApp: PdfJsApplication | undefined,
   pageNumber: number,
 ): {
   source: 'pdfjs-page-contents' | 'pdfjs-text-layer-builder' | 'dom-text-layer' | 'unavailable'
@@ -891,7 +882,7 @@ const buildPageTextDebugSnapshot = (
 }
 
 const buildFindControllerDebugSnapshot = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication | undefined,
   pageNumber: number,
 ): Record<string, unknown> => {
   const pageMatches = pdfApp?.findController?.pageMatches?.[pageNumber - 1]
@@ -1006,7 +997,7 @@ const buildTextMatchRangeDebugSnapshot = (
 const buildTextLayerStructureDebugSnapshot = (
   iframeDoc: Document,
   pageNumber: number,
-  pdfApp?: any,
+  pdfApp?: PdfJsApplication,
 ): Record<string, unknown> => {
   const pageContainer = getPageContainer(iframeDoc, pageNumber)
   const textLayer = getPageTextLayer(iframeDoc, pageNumber)
@@ -1093,7 +1084,7 @@ const doesPdfJsOccurrenceMatchTarget = (
 }
 
 const resolveNativePdfJsMatchCounts = (
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   occurrence: PdfJsQuoteMatchOccurrence | null,
   fallback?: {
     currentMatch?: number
@@ -1133,7 +1124,7 @@ const resolveNativePdfJsMatchCounts = (
 const waitForVisibleNativePdfJsSelection = async (
   iframeDoc: Document,
   pageNumber: number,
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   timeoutMs: number = PDF_NATIVE_SELECTION_TIMEOUT_MS,
 ): Promise<EvidenceTextLayerRect[]> => {
   const immediateRects = findPdfJsSelectedHighlightRects(iframeDoc, pageNumber)
@@ -1180,7 +1171,7 @@ const waitForVisibleNativePdfJsSelection = async (
       }, 0)
     }
 
-    const handleAttempt = (event: any) => {
+    const handleAttempt = (event: PdfJsEvent) => {
       const eventPageNumber = typeof event?.pageNumber === 'number'
         ? event.pageNumber
         : (
@@ -1204,7 +1195,7 @@ const waitForVisibleNativePdfJsSelection = async (
 
 export const synchronizeNativePdfJsQuoteHighlight = async (
   iframeDoc: Document,
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   target: NativePdfJsQuoteTarget,
   options?: {
     assertCurrentRequest?: () => void
@@ -1604,7 +1595,7 @@ const getTextLayerRangeOverlapCoverage = (
 
 export function verifyNativePdfJsOccurrenceMatchesTarget(
   iframeDoc: Document,
-  pdfApp: any,
+  pdfApp: PdfJsApplication,
   occurrence: PdfJsQuoteMatchOccurrence | null,
   target: NativePdfJsQuoteTarget,
   options?: {
@@ -1774,7 +1765,7 @@ export const findExpandedEvidenceQueryFromPageText = (
   return bestMatch
 }
 
-const getEvidenceTextLayerCandidatePages = (pageNumber: number, pdfApp: any): number[] => {
+const getEvidenceTextLayerCandidatePages = (pageNumber: number, pdfApp?: PdfJsApplication): number[] => {
   const liveSelectedPage = getSelectedEvidenceSpikePage(pdfApp)
   return liveSelectedPage !== null && liveSelectedPage !== pageNumber
     ? [pageNumber, liveSelectedPage]
@@ -1787,7 +1778,7 @@ const tryResolveTextLayerMatch = (
   query: string,
   pageMatchIndex: number | null = null,
   options?: {
-    pdfApp?: any
+    pdfApp?: PdfJsApplication
   },
 ): EvidenceTextLayerMatchResult | null => {
   for (const candidatePage of getEvidenceTextLayerCandidatePages(pageNumber, options?.pdfApp)) {
@@ -1864,7 +1855,7 @@ export const waitForTextLayerMatch = async (
   pageMatchIndex: number | null = null,
   timeoutMs: number = PDF_TEXT_LAYER_MATCH_TIMEOUT_MS,
   options?: {
-    pdfApp?: any
+    pdfApp?: PdfJsApplication
   },
 ): Promise<EvidenceTextLayerMatchResult> => {
   const startedAt = Date.now()
@@ -1977,7 +1968,7 @@ export const waitForTextLayerMatch = async (
       }, 0)
     }
 
-    const handleTextLayerRendered = (event: any) => {
+    const handleTextLayerRendered = (event: PdfJsEvent) => {
       const eventPageNumber = typeof event?.pageNumber === 'number' ? event.pageNumber : null
       if (
         eventPageNumber !== null
@@ -1991,7 +1982,7 @@ export const waitForTextLayerMatch = async (
       })
     }
 
-    const handleTextLayerMatchesUpdated = (event: any) => {
+    const handleTextLayerMatchesUpdated = (event: PdfJsEvent) => {
       if (event?.source && event.source !== options?.pdfApp?.findController) {
         return
       }
@@ -2014,7 +2005,7 @@ export const waitForTextLayerMatch = async (
       })
     }
 
-    const handlePageRendered = (event: any) => {
+    const handlePageRendered = (event: PdfJsEvent) => {
       const eventPageNumber = typeof event?.pageNumber === 'number' ? event.pageNumber : null
       if (
         eventPageNumber !== null
@@ -2260,7 +2251,7 @@ const isSuccessfulEvidenceSpikeFindState = (state: number | null | undefined): b
   return state === PDFJS_FIND_STATE_FOUND || state === PDFJS_FIND_STATE_WRAPPED
 }
 
-const waitForEvidenceSpikeFindResult = (pdfApp: any, query: string): Promise<PdfEvidenceSpikeFindOutcome> => {
+const waitForEvidenceSpikeFindResult = (pdfApp: PdfJsApplication, query: string): Promise<PdfEvidenceSpikeFindOutcome> => {
   const eventBus = pdfApp?.eventBus
 
   if (!eventBus?.on || !eventBus?.off) {
@@ -2326,7 +2317,7 @@ const waitForEvidenceSpikeFindResult = (pdfApp: any, query: string): Promise<Pdf
       resolve(finalOutcome)
     }
 
-    const handleCount = (event: any) => {
+    const handleCount = (event: PdfJsEvent) => {
       if (event?.source !== pdfApp?.findController) {
         return
       }
@@ -2345,7 +2336,7 @@ const waitForEvidenceSpikeFindResult = (pdfApp: any, query: string): Promise<Pdf
       }
     }
 
-    const handleState = (event: any) => {
+    const handleState = (event: PdfJsEvent) => {
       if (event?.source !== pdfApp?.findController || event?.rawQuery !== query) {
         return
       }
@@ -2424,7 +2415,7 @@ const waitForEvidenceSpikeFindResult = (pdfApp: any, query: string): Promise<Pdf
   })
 }
 
-export const dispatchEvidenceSpikeFind = async (pdfApp: any, candidate: PdfEvidenceSpikeCandidate) => {
+export const dispatchEvidenceSpikeFind = async (pdfApp: PdfJsApplication, candidate: PdfEvidenceSpikeCandidate) => {
   logPdfEvidenceDebug('Dispatching PDF.js find request', {
     query: candidate.query,
     reason: candidate.reason,

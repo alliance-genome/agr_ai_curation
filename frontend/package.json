@@ -34,7 +34,8 @@
     "test:stable": "vitest run --pool=forks --no-file-parallelism --maxWorkers=1 --sequence.hooks=list --sequence.setupFiles=list",
     "test:coverage": "vitest run --coverage",
     "lint": "eslint src --ext .ts,.tsx",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit",
+    "type-check:config": "tsc -p tsconfig.node.json"
   },
   "overrides": {
     "react-is": "^18.3.1"

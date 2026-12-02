@@ -73,7 +73,7 @@ export interface AuditEvent {
  * Discriminated union of event details based on type
  * Maps to OpenAI Agents SDK events and supervisor flow mechanics
  */
-export type AuditEventDetails =
+export type AuditEventDetails = AuditStatusDetails & (
   | SupervisorStartDetails
   | SupervisorDispatchDetails
   | CrewStartDetails
@@ -101,6 +101,12 @@ export type AuditEventDetails =
   | FlowStepTimingDetails
   | FlowValidationGroupTimingDetails
   | FileReadyDetails
+)
+
+export interface AuditStatusDetails {
+  fatal?: boolean
+  severity?: string
+}
 
 export interface SupervisorStartDetails {
   message: string // e.g., "Processing user query"
@@ -131,7 +137,7 @@ export interface ToolStartDetails {
   toolName: string                // Technical tool name (e.g., "sql_query_tool", "SerperDevTool")
   friendlyName?: string           // User-friendly name from backend dispatch dictionary (e.g., "Searching database...")
   agent?: string                  // Which agent is using this tool
-  toolArgs?: Record<string, any>  // Tool inputs from agent tool call
+  toolArgs?: Record<string, unknown>  // Tool inputs from agent tool call
                                   // SQL example: {query: "SELECT * FROM ontology_terms WHERE term_id = 'DOID:10652'"}
                                   // API example: {url: "https://api.example.com/endpoint", method: "GET", params: {...}}
 }
@@ -180,7 +186,9 @@ export interface SpecialistRetrySuccessDetails {
   message: string       // User-friendly message
 }
 
-export interface SpecialistErrorDetails {
+export interface SpecialistErrorDetails extends AuditStatusDetails {
+  reason?: string
+  code?: string
   specialist: string    // Which specialist failed
   output_type: string   // Expected output type
   error: string         // Technical error message
@@ -317,5 +325,5 @@ export interface AuditEventSSE {
   timestamp: string // ISO 8601 format
   session_id: string
   turn_id?: string
-  details: Record<string, any>
+  details: AuditEventDetails
 }

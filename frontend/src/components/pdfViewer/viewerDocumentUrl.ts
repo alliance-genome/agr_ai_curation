@@ -18,7 +18,7 @@ export function normalizePdfViewerDocumentUrl(
   try {
     baseOrigin = new URL(origin)
     resolvedUrl = new URL(input, baseOrigin)
-  } catch (_error) {
+  } catch {
     throw new Error('This file\'s address is not valid.')
   }
 

@@ -33,7 +33,7 @@ const EmbeddingsSettings: React.FC = () => {
   const [provider, setProvider] = useState('openai');
   const [model, setModel] = useState('text-embedding-ada-002');
   const [batchSize, setBatchSize] = useState('100');
-  const [availableModels, setAvailableModels] = useState<any[]>([]);
+  const [availableModels, setAvailableModels] = useState<NonNullable<SettingsData['available_models']>>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -101,7 +101,7 @@ const EmbeddingsSettings: React.FC = () => {
 
   const getModelDimensions = (provider: string, modelName: string): number => {
     const providerModels = availableModels.find(p => p.provider === provider);
-    const modelInfo = providerModels?.models.find((m: any) => m.name === modelName);
+    const modelInfo = providerModels?.models.find((m) => m.name === modelName);
     return modelInfo?.dimensions || 1536;
   };
 
@@ -170,7 +170,7 @@ const EmbeddingsSettings: React.FC = () => {
             label="Embedding Model"
             onChange={(e) => setModel(e.target.value)}
           >
-            {getModelsForProvider(provider).map((m: any) => (
+            {getModelsForProvider(provider).map((m) => (
               <MenuItem key={m.name} value={m.name}>
                 {m.name} ({m.dimensions} dimensions)
               </MenuItem>

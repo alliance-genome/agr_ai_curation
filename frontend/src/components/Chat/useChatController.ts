@@ -382,12 +382,11 @@ export function useChatController({
         rescueState: 'failed',
       }))
     } finally {
-      if (sessionStateVersionRef.current !== rescueSessionVersion) {
-        return
-      }
-      delete assistantBuffersRef.current[turnId]
-      if (activeTurnIdRef.current === turnId) {
-        activeTurnIdRef.current = null
+      if (sessionStateVersionRef.current === rescueSessionVersion) {
+        delete assistantBuffersRef.current[turnId]
+        if (activeTurnIdRef.current === turnId) {
+          activeTurnIdRef.current = null
+        }
       }
     }
   }, [getAssistantTurnContent])

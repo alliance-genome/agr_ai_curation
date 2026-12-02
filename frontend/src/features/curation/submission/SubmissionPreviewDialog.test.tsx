@@ -296,7 +296,7 @@ describe('SubmissionPreviewDialog', () => {
         buildResponse({
           mode: 'export',
           readyCandidateIds: ['candidate-ready', 'candidate-pending'],
-          payloadText: '{\"candidate_count\":1}',
+          payloadText: '{"candidate_count":1}',
           filename: 'submission-export.json',
         }),
       )

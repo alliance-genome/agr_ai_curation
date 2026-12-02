@@ -2,6 +2,7 @@ import { ThemeProvider } from '@mui/material/styles'
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
+import type { SSEEvent } from '../hooks/useChatStream'
 import theme from '@/theme'
 import AuditPanel from './AuditPanel'
 
@@ -9,7 +10,7 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ user: { uid: 'user-1' } }),
 }))
 
-function renderAuditPanel(isStreaming: boolean, sseEvents: any[] = []) {
+function renderAuditPanel(isStreaming: boolean, sseEvents: SSEEvent[] = []) {
   return render(
     <ThemeProvider theme={theme}>
       <AuditPanel

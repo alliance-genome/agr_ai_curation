@@ -57,7 +57,7 @@ vi.mock('./pages/weaviate/settings/DatabaseSettings', () => ({ default: () => <d
 vi.mock('./pages/weaviate/settings/SchemaSettings', () => ({ default: () => <div>Schema</div> }));
 vi.mock('./pages/weaviate/settings/ChunkingSettings', () => ({ default: () => <div>Chunking</div> }));
 vi.mock('./pages/HomePage', () => ({
-  default: () => {
+  default: function MockHomePage() {
     const location = useLocation();
     return <div data-testid="home-page">Home{location.search}</div>;
   },
