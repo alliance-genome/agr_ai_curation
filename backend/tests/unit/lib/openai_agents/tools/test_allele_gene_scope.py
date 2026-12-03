@@ -80,14 +80,20 @@ def test_unestablished_scope_never_runs_allele_search(context, case, status, met
     query, db = context
     db.search_entities.return_value = [match("MGI:1", "Rosa26")]
     db.get_gene.side_effect = lambda identifier: record(identifier, "NCBITaxon:10090")
-    if case == "missing": db.search_entities.return_value = []
-    if case == "partial": db.search_entities.return_value = [match("MGI:1", "Rosa26-like", "starts_with")]
-    if case == "ambiguous": db.search_entities.return_value += [match("MGI:2", "Rosa26")]
-    if case == "capped": db.search_entities.return_value *= 3
+    if case == "missing":
+        db.search_entities.return_value = []
+    if case == "partial":
+        db.search_entities.return_value = [match("MGI:1", "Rosa26-like", "starts_with")]
+    if case == "ambiguous":
+        db.search_entities.return_value += [match("MGI:2", "Rosa26")]
+    if case == "capped":
+        db.search_entities.return_value *= 3
     if case == "inactive":
-        inactive = record("MGI:1", "NCBITaxon:10090"); inactive.obsolete = True
+        inactive = record("MGI:1", "NCBITaxon:10090")
+        inactive.obsolete = True
         db.get_gene.side_effect = lambda _: inactive
-    if case == "missing_detail": db.get_gene.side_effect = lambda _: None
+    if case == "missing_detail":
+        db.get_gene.side_effect = lambda _: None
     args = {"allele_symbol": "DTR"} if method == "search_alleles" else {"allele_symbols": ["DTR"]}
     result = query(method=method, gene_symbol="Rosa26", data_provider=None if case == "no_species" else "MGI",
                    discovery_limit=2, **args)
