@@ -1,35 +1,34 @@
 # Runtime speed experiments
 
-These controls support independent comparisons of package-tool startup,
-validator completion, and fixed-field exports. They are disabled by default
-until repeated measurements and correctness review establish which changes to
-retain. Keep model, reasoning, input, prompt revision and source schema fixed.
+Compare validator concurrency and fixed-field exports with the model, reasoning,
+input, prompt revision and source schema held constant.
 
 | Experiment | Control | Candidate |
 |---|---|---|
-| Isolated package worker reuse | `PACKAGE_RUNNER_REUSE_WORKERS=false` | `true`, with `PACKAGE_RUNNER_WORKER_COUNT` sized for the host |
-| Validator completion | `VALIDATOR_STOP_AFTER_ACCEPTED_FINALIZATION=false` | `true` |
 | Validator concurrency | Existing `MAX_PARALLEL_VALIDATORS` | Compare explicit values with the other controls held constant |
 | Fixed-field file exports | `FLOW_SELECTED_FIELDS_DIRECT_EXPORT=false` | `true` |
 
-Worker reuse retains imports and initialized clients in isolated package Python
-processes. Each worker handles one request at a time in a fresh Context; tool
-factories are recreated for every request. The pool is bounded across package
-environments. Package identity, environment fingerprint and inherited environment
-changes prevent reuse of a mismatched worker. Restart the runtime after changing
+The package runner retains imports and initialized clients in isolated Python
+processes. Each worker handles one request at a time in a fresh context and
+recreates tool factories for every request. The pool holds up to
+`PACKAGE_RUNNER_WORKER_COUNT` workers across package environments (default 2).
+Package identity, environment fingerprint and inherited environment changes
+prevent reuse of a mismatched worker. Restart the runtime after changing
 package source code. Calls that time out, crash, exceed the response byte limit,
 or return malformed protocol data discard the worker without replaying the
 request. The timeout includes waiting for an available worker, after environment
-preparation. Shutdown releases retained workers.
+preparation. The tool span records the time from requesting a worker until
+acquisition finishes in `worker_pool_wait_ms`, including cold process creation
+and time spent waiting for capacity. Acquisition timeouts also record a wait.
+Shutdown releases retained workers.
 
-Async tool invocations still own separate event loops. A package that caches an
-async client tied to one loop must be reviewed before enabling worker reuse;
-retaining that client across calls would outlive its loop.
+Each async tool invocation owns its event loop. Package tools must release
+loop-bound async clients before the invocation ends.
 
 Accepted-finalizer completion uses the Agents SDK terminal-result callback.
 Rejected finalizations still return feedback to the model for repair. The accepted
 typed result becomes the SDK output, retaining output guardrails, usage and provider
-cleanup. Both individual and batch validator runs support this control.
+cleanup. This applies to both individual and batch validator runs.
 
 Direct exports apply only when a file node explicitly selects `export_execution_mode: direct` and has a `selected_fields`
 projection plan. Runtime agent construction still checks access and resolves

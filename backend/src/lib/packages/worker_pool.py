@@ -9,7 +9,28 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .runner_protocol import decode_response
+from .runner_protocol import (
+    RunnerErrorResponse,
+    RunnerProtocolError,
+    RunnerSuccessResponse,
+    decode_response,
+)
+
+
+@dataclass(frozen=True)
+class WorkerReply:
+    response: RunnerSuccessResponse | RunnerErrorResponse
+    stdout: str
+    stderr: str
+
+
+class InvalidWorkerResponse(ValueError):
+    """A complete reply that failed protocol decoding."""
+
+    def __init__(self, error: RunnerProtocolError, stdout: str, stderr: str) -> None:
+        super().__init__(str(error))
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 @dataclass(eq=False)
@@ -48,25 +69,41 @@ class PackageWorkerPool:
                     worker.close()
             self._workers = [w for w in self._workers if w.busy]
             self._condition.notify_all()
+            self._condition.wait_for(lambda: not self._workers)
 
     def execute(
         self, *, key: tuple[str, ...], command: list[str], payload: str, timeout: float,
-    ) -> subprocess.CompletedProcess:
-        deadline = time.monotonic() + timeout
-        worker = self._acquire(key, command, deadline, timeout)
+    ) -> WorkerReply:
+        from opentelemetry import trace
+
+        started = time.monotonic()
+        deadline = started + timeout
+        worker = None
         healthy = False
         try:
+            try:
+                worker = self._acquire(key, command, deadline, timeout)
+            finally:
+                wait_ms = (time.monotonic() - started) * 1000
+                # asyncio.to_thread carries the invoking tool span into this thread.
+                trace.get_current_span().set_attribute(
+                    "langfuse.observation.metadata.worker_pool_wait_ms", wait_ms,
+                )
             stdout, stderr = self._exchange(worker, payload, deadline, timeout)
-            decode_response(stdout)
+            try:
+                response = decode_response(stdout)
+            except RunnerProtocolError as exc:
+                raise InvalidWorkerResponse(exc, stdout, stderr) from exc
             healthy = True
-            return subprocess.CompletedProcess(command, 0, stdout, stderr)
+            return WorkerReply(response, stdout, stderr)
         finally:
-            with self._condition:
-                worker.busy = False
-                if not healthy or self._closed or worker.process.poll() is not None:
-                    worker.close()
-                    self._workers.remove(worker)
-                self._condition.notify_all()
+            if worker is not None:
+                with self._condition:
+                    worker.busy = False
+                    if not healthy or self._closed or worker.process.poll() is not None:
+                        worker.close()
+                        self._workers.remove(worker)
+                    self._condition.notify_all()
 
     def _acquire(self, key, command, deadline, timeout) -> _Worker:
         with self._condition:

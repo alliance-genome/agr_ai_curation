@@ -563,19 +563,24 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await review_worker.stop()
-        await app.state.connections_health_monitor.close()
-        from src.lib.document_sources.supplement_wait import stop_supplement_stages
+        from src.lib.agent_studio.catalog_service import close_package_tool_runner
 
-        # Supplement waits end with the process; their jobs stay active for the
-        # stale sweep, and their papers (already completed) stay usable.
-        await stop_supplement_stages()
-        await stop_pdf_job_recovery()
-        await stop_submission_attempt_cleanup()
-        from src.lib.pipeline.text_cleanup import shutdown_text_cleanup
+        try:
+            await review_worker.stop()
+            await app.state.connections_health_monitor.close()
+            from src.lib.document_sources.supplement_wait import stop_supplement_stages
 
-        # Waits for a running text clean-up without blocking the loop.
-        await asyncio.to_thread(shutdown_text_cleanup)
+            # Supplement waits end with the process; their jobs stay active for the
+            # stale sweep, and their papers (already completed) stay usable.
+            await stop_supplement_stages()
+            await stop_pdf_job_recovery()
+            await stop_submission_attempt_cleanup()
+            from src.lib.pipeline.text_cleanup import shutdown_text_cleanup
+
+            # Waits for a running text clean-up without blocking the loop.
+            await asyncio.to_thread(shutdown_text_cleanup)
+        finally:
+            await asyncio.to_thread(close_package_tool_runner)
         logger.info("Shutting down Weaviate Control Panel API...")
         try:
             await connection.close()

@@ -19,6 +19,9 @@ from src.lib.openai_agents.config import (
     get_document_table_header_min_filled_fraction,
     get_langfuse_timeout,
     get_max_parallel_validators,
+    get_package_runner_response_max_bytes,
+    get_package_runner_timeout_seconds,
+    get_package_runner_worker_count,
     get_pdf_max_file_size_bytes,
     get_pdf_upload_max_page_count,
     get_tool_page_default_limit,
@@ -69,6 +72,11 @@ def _load_compose() -> dict:
     return yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
 
 
+def test_production_backend_pid_limit():
+    assert _load_compose()["services"]["backend"]["pids_limit"] == "${PRODUCTION_BACKEND_PIDS_LIMIT:-256}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)["PRODUCTION_BACKEND_PIDS_LIMIT"] == "256"
+
+
 @pytest.mark.parametrize("configured,expected", [(None, 500), ("73", 73)])
 def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configured, expected):
     key = "BATCH_ZIP_METADATA_CHUNK_SIZE"
@@ -88,6 +96,9 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
     [
         ("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", 20000, 12000,
          get_agent_context_capacity_headroom_tokens, ("backend", "benchmark_worker")),
+        ("PACKAGE_RUNNER_WORKER_COUNT", 2, 3, get_package_runner_worker_count, ("backend", "benchmark_worker")),
+        ("PACKAGE_RUNNER_TIMEOUT_SECONDS", 120, 90, get_package_runner_timeout_seconds, ("backend", "benchmark_worker")),
+        ("PACKAGE_RUNNER_RESPONSE_MAX_BYTES", 8388608, 65536, get_package_runner_response_max_bytes, ("backend", "benchmark_worker")),
         ("LANGFUSE_TIMEOUT", 5, 13, get_langfuse_timeout, ("backend", "benchmark_worker")),
         ("WEAVIATE_CHUNK_FETCH_PAGE_SIZE", 250, 60,
          get_weaviate_chunk_fetch_page_size, ("backend", "benchmark_worker")),

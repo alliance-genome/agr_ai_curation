@@ -3376,16 +3376,6 @@ def get_flow_selected_fields_direct_export() -> bool:
     return _get_env_bool("FLOW_SELECTED_FIELDS_DIRECT_EXPORT", False)
 
 
-def get_validator_stop_after_accepted_finalization() -> bool:
-    """Benchmark accepted-finalizer completion without another model response."""
-    return _get_env_bool("VALIDATOR_STOP_AFTER_ACCEPTED_FINALIZATION", False)
-
-
-def get_package_runner_reuse_workers() -> bool:
-    """Opt into persistent isolated workers; disabled pending benchmark review."""
-    return _get_env_bool("PACKAGE_RUNNER_REUSE_WORKERS", False)
-
-
 def get_package_runner_worker_count() -> int:
     """Maximum persistent processes per runner across all package environments."""
     return max(1, _get_env_int_with_fallback("PACKAGE_RUNNER_WORKER_COUNT", 2))
@@ -3397,14 +3387,7 @@ def get_package_runner_response_max_bytes() -> int:
 
 
 def get_package_runner_timeout_seconds() -> float:
-    """Subprocess timeout for an isolated package tool call (PACKAGE_RUNNER_TIMEOUT_SECONDS).
-
-    Wall-clock budget for one package tool subprocess; on expiry the call fails
-    with a timeout error. Higher = tolerate slower tools; lower = fail faster.
-    Default 120. Package tools run in isolated Python processes; concurrent
-    validator/resolver calls on the production-sized runtime can spend close to
-    a minute importing the package and completing their database query.
-    """
+    """Wall-clock budget for worker acquisition and execution of one package tool call."""
     return max(1.0, _get_env_float_with_fallback("PACKAGE_RUNNER_TIMEOUT_SECONDS", 120.0))
 
 
