@@ -1096,7 +1096,9 @@ describe('AgentStudioPage', () => {
     send('Current question')
     await screen.findByText('Current answer')
     await waitFor(() => expect(screen.getByPlaceholderText('Ask about prompts...')).toBeEnabled())
-    expect(screen.getByTestId('location-search')).toHaveTextContent('session_id=minted-live')
+    await waitFor(() => {
+      expect(screen.getByTestId('location-search')).toHaveTextContent('session_id=minted-live')
+    })
     first.unmount()
     classified = true
     render(<MemoryRouter initialEntries={['/agent-studio?session_id=minted-live']}><AgentStudioPage /></MemoryRouter>)

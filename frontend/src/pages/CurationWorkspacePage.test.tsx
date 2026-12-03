@@ -1372,6 +1372,10 @@ describe('CurationWorkspacePage', () => {
     })
     expect(evidenceListenerAdds()).toHaveLength(1)
     expect(evidenceListenerRemovals()).toHaveLength(0)
+    expect(screen.getByTestId('horizontal-grid-context-candidate-pending')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
 
     rendered.unmount()
 

@@ -56,6 +56,7 @@ import {
   useCurationWorkspaceHydration,
 } from '@/features/curation/workspace/CurationWorkspaceContext'
 import { CurationWorkspaceRuntimeProvider } from '@/features/curation/workspace/CurationWorkspaceRuntimeProvider'
+import { resolveHydratedCandidateId } from '@/features/curation/workspace/useSessionHydration'
 import DocumentReferenceControl from '@/features/curation/workspace/DocumentReferenceControl'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
 import { fetchDocumentSourceProviderConfiguration } from '@/services/weaviate'
@@ -780,8 +781,6 @@ function CurationWorkspacePage() {
     sessionId: string
     candidateId?: string
   }>()
-  const [selection, setSelection] = useState<{ sessionId: string; candidateId: string | null } | null>(null)
-  const activeCandidateId = selection && selection.sessionId === sessionId ? selection.candidateId : null
   const workspaceSessionId = typeof sessionId === 'string' && sessionId.length > 0
     ? sessionId
     : null
@@ -804,6 +803,10 @@ function CurationWorkspacePage() {
   })
 
   const workspace = workspaceQuery.data ?? null
+  const activeCandidateId = useMemo(
+    () => workspace && resolveHydratedCandidateId(workspace, candidateId),
+    [workspace, candidateId],
+  )
 
   const setActiveCandidate = useCallback(
     (nextCandidateId: string | null, options?: { replace?: boolean }) => {
@@ -811,7 +814,6 @@ function CurationWorkspacePage() {
         return
       }
 
-      setSelection({ sessionId, candidateId: nextCandidateId })
       navigate(
         nextCandidateId
           ? `/curation/${sessionId}/${nextCandidateId}`
@@ -952,7 +954,7 @@ function CurationWorkspacePage() {
 
   return (
     <CurationWorkspaceProvider value={contextValue}>
-      <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId}>
+      <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId ?? null}>
         <CurationWorkspacePageContent queueNavigationState={queueNavigationState} loadingWorkspace={workspaceQuery.isFetching} />
       </CurationWorkspaceRuntimeProvider>
     </CurationWorkspaceProvider>

@@ -184,19 +184,18 @@ export function useSessionHydration(
   }, [workspace.session.session_id])
 
   useEffect(() => {
-    if (
-      hydratedSessionId === workspace.session.session_id &&
-      activeCandidateId === resolvedCandidateId
-    ) {
+    const shouldReplaceRoute =
+      options.routeCandidateId !== undefined && options.routeCandidateId !== resolvedCandidateId
+    const needsSelection = activeCandidateId !== resolvedCandidateId || shouldReplaceRoute
+    if (hydratedSessionId === workspace.session.session_id && !needsSelection) {
       return
     }
 
     const persistedCandidateId =
       workspace.session.current_candidate_id ?? workspace.active_candidate_id ?? null
-    const shouldReplaceRoute =
-      options.routeCandidateId !== undefined && options.routeCandidateId !== resolvedCandidateId
-
-    setActiveCandidate(resolvedCandidateId, { replace: shouldReplaceRoute })
+    if (needsSelection) {
+      setActiveCandidate(resolvedCandidateId, { replace: shouldReplaceRoute })
+    }
     setHydratedSessionId(workspace.session.session_id)
 
     if (persistedCandidateId === resolvedCandidateId) {
