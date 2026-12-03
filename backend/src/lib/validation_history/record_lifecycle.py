@@ -29,21 +29,47 @@ def active_records(db, artifact_id):
     return [record for record in records(db, artifact_id) if record["active"]]
 
 
+def retirement_member(fact, body, target_id):
+    """Read the saved snapshot and reason of one member of a retirement action."""
+    if target_id == fact.target_id:
+        return {"entry": body["entry"], "reason": body["identity"]["reason"]}
+    return body["related_records"][target_id]
+
+
 def retired_records(db, artifact_id):
+    inactive = [record for record in records(db, artifact_id) if not record["active"]
+                and store._current(db, artifact_id, record["target_id"]).get("action") == "retire"]
+    pending = {record["target_id"] for record in inactive}
+    actions = {}
+    if pending:
+        for fact in db.scalars(select(ValidationFact).where(
+                ValidationFact.artifact_id == artifact_id,
+                ValidationFact.kind.in_(("record_retirement_decision", "record_restoration")))
+                .order_by(ValidationFact.sequence.desc())):
+            body = store._shared_content(db, fact)
+            if fact.kind == "record_restoration":
+                # A later lifecycle action outside review can remove a restored record.
+                # Its earlier retirement no longer authorizes another family restore.
+                pending.discard(fact.target_id)
+                pending.difference_update(body.get("restored_target_ids", ()))
+                if not pending:
+                    break
+                continue
+            affected = pending.intersection((fact.target_id, *body.get("related_records", ())))
+            if affected and body["identity"]["decision"] not in RETIRING_DECISIONS:
+                raise store.HistoryConflict("Retired record has no approving disposition")
+            actions.update(dict.fromkeys(affected, fact))
+            pending -= affected
+            if not pending:
+                break
     result = []
-    for record in records(db, artifact_id):
-        if record["active"]:
-            continue
-        fact = db.scalar(select(ValidationFact).where(
-            ValidationFact.artifact_id == artifact_id, ValidationFact.target_id == record["target_id"],
-            ValidationFact.kind == "record_retirement_decision").order_by(ValidationFact.sequence.desc()).limit(1))
+    for record in inactive:
+        fact = actions.get(record["target_id"])
         if fact is None:
             continue  # Other lifecycle actions are not recorded retirements.
-        body = store._content(db, fact)
-        if body["identity"]["decision"] not in RETIRING_DECISIONS:
-            raise store.HistoryConflict("Retired record has no approving disposition")
-        proposal = None  # The review actor or curator retired it directly; no extractor recommendation exists.
-        if body["identity"]["decision"] == "approve":
+        body = store._shared_content(db, fact)
+        proposal = None
+        if fact.target_id == record["target_id"] and body["identity"]["decision"] == "approve":
             found = store._fact(db, artifact_id, fact.parent_id, kind="extraction_contribution")
             proposal = {"fact_id": found.id, "sha256": found.body_sha}
         actor = body["identity"].get("actor")

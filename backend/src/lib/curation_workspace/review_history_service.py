@@ -168,7 +168,22 @@ def history_page(db, candidate_id, *, owner_id, after=0):
             or candidate.object_id in body.get("object_ids", [])
             or bool(set(body.get("entry_ids", ())) & targets)
         )
-        if fact.kind == "completion":
+        reason = body.get("reason")
+        affected = []
+        if fact.kind == "record_retirement_decision":
+            reason = body["identity"]["reason"]
+            related = body.get("related_records", {})
+            affected = [fact.target_id, *related]
+            for target, member in related.items():
+                if target in targets:
+                    visible = True
+                    reason = member["reason"]
+                    break
+        elif fact.kind == "record_restoration":
+            reason = body["identity"]["reason"]
+            affected = body.get("restored_target_ids", [])
+            visible = visible or bool(targets.intersection(affected))
+        elif fact.kind == "completion":
             visible = store._fact(db, artifact_id, fact.parent_id).target_id in targets
         elif fact.kind == "curator_revalidation_release":
             released_overlays = select(ValidationFact.id).where(
@@ -191,7 +206,8 @@ def history_page(db, candidate_id, *, owner_id, after=0):
                 "sha256": fact.body_sha,
                 "created_at": fact.created_at.isoformat(),
                 "actor": body["identity"]["actor"] if fact.kind in {"record_retirement_decision", "record_restoration"} else body.get("actor"),
-                "reason": body["identity"]["reason"] if fact.kind in {"record_retirement_decision", "record_restoration"} else body.get("reason"),
+                "reason": reason,
+                **({"affected_target_ids": affected} if len(affected) > 1 else {}),
                 "state": body.get("state"),
                 "decisions": decisions,
                 "choices": choices,

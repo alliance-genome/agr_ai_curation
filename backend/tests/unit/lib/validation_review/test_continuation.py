@@ -154,6 +154,10 @@ def test_removal_message_names_each_removed_record_with_its_saved_reason():
         "Discussion imaging legend (Fig. 7). Use here is not established); white (A marker, not a "
         "transgenic stock). 1 record is current.")
     assert "extractor_recommendation" not in message and "_" not in message
+    quote = {"label": "Figure 2", "reason": "Supporting record Figure 2 was removed with white.", "supporting_for": ["r3"]}
+    message = continuation.removal_message([white, quote], {"accepted": 1, "pending": 0})
+    assert "1 record that doesn't answer the question: white" in message
+    assert "Supporting record Figure 2 was removed with white." in message
     # Only one final period is formatting; the rest of a long reason is quoted whole.
     long = {**white, "reason": "Step one. " * 80 + "Excluded."}
     assert ("(" + "Step one. " * 80 + "Excluded). 3 records") in continuation.removal_message(

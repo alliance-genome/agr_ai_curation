@@ -360,10 +360,13 @@ publication as an approved extractor recommendation; surviving validator inputs 
 change are returned as `affected_bindings` with the `selection_id` to pass to
 `validate_selected_extraction_source`.
 
-Each retired record gets a `record_retirement_decision` fact whose identity has
+Each retirement save gets one `record_retirement_decision` fact whose identity has
 `decision: "retire"`, the actor, the reason and the source digest; the body has
 `origin: "review"`, the cited packet evidence, the previous obligations and the exact
-entry, and its parent is the review episode. Extractor-recommended retirements have
+entry of its first named record. The fact belongs to the review episode.
+`related_records` holds the other affected entries and their reasons. Each additional
+reviewer decision keeps its own evidence, and each automatic removal names its
+parents in `supporting_for`. Extractor-recommended retirements have
 `decision: "approve"` (or `"decline"`) and `origin: "extractor_recommendation"`, with
 the contribution as parent. The retire decisions, source update, coverage revision and
 publication run in the same transaction as the save's other decisions, so a conflict
@@ -392,9 +395,14 @@ publishes.
 A record another current record still refers to (its `object_refs`, or the objects
 its `field_refs` name) is retired only together with it: a retire or an approval
 that would leave such a reference is refused with a recoverable conflict naming the
-referring record by its workspace label and target ID. Retiring both in one save
-succeeds; nothing is retired automatically. Restoring a record that refers to a
-record still retired is refused the same way, naming the record to restore first.
+referring record. The reviewer sees its workspace label and target ID. A curator
+using Remove record sees its label. Direct curator removal, reviewer retirement
+and approval of an extractor recommendation each remove reachable metadata-only
+supporting records that no surviving record references. A batch evaluates all named parents together.
+The save response maps automatically removed targets to their parents in
+`supporting_records`. Restoration follows the saved `supporting_links` within
+that retirement action. A reference outside the restored family that still
+points to a removed record produces a conflict naming the record to restore first.
 
 If the built source or what a save publishes still fails `DomainEnvelope`
 validation, that is a system error, not a review conflict: the save applies

@@ -445,7 +445,7 @@ class ValidatorAdapter:
                 def retire(records, *, operation_id, expected_source_sha):
                     return retire_in_transaction(db, context, operation_id=operation_id, records=records,
                         expected_source_sha=expected_source_sha, source_envelope=source,
-                        rebuild_inputs=rebuild, publish=publish)
+                        rebuild_inputs=rebuild, publish=publish, groups=self.context.authenticated_groups)
                 return decisions.record_packet_review_in_transaction(db, context,
                     checkpoint=lambda: current[0], retire=retire, **arguments)
             if "restore_target_id" in arguments:
@@ -455,11 +455,11 @@ class ValidatorAdapter:
             if "retire_target_id" in arguments:
                 from .record_retirement import curator_retire_in_transaction
                 return curator_retire_in_transaction(db, context, source_envelope=source,
-                    rebuild_inputs=rebuild, publish=publish, **arguments)
+                    rebuild_inputs=rebuild, publish=publish, groups=self.context.authenticated_groups, **arguments)
             if "retirement_decision" in arguments:
                 from .record_retirement import decide_in_transaction
-                return decide_in_transaction(db, context, source_envelope=source,
-                    rebuild_inputs=rebuild, publish=publish, **arguments)
+                return decide_in_transaction(db, context, source_envelope=source, rebuild_inputs=rebuild,
+                    publish=publish, groups=self.context.authenticated_groups, **arguments)
             return source_selection.select_in_transaction(db, context, source_envelope=source,
                 rebuild_inputs=rebuild, publish=publish, **arguments)
 

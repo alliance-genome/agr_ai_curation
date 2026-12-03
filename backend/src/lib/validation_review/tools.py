@@ -277,6 +277,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         exclude a record that does not answer the question, use action retire on
         any of its handles with a reason (and any E handles that show it); it
         leaves current results, stays in history, and a curator can restore it.
+        Exclusive supporting records leave with their parent. The save lists them
+        in supporting_records. Shared supporting records stay current.
         Retire is packet-only. Send all retirements from a packet in one save; a
         retirement changes the packet's source. Retire a record before deciding
         validator answers whose inputs include it; read a fresh packet after the
@@ -456,8 +458,9 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
 
         To retire a record yourself, use action retire in record_validation_review.
         Read its exact contribution, evidence and uncertainty first. Approval omits
-        the record from current results without deleting original data or history;
-        decline preserves current values and readiness. Curator authority is protected.
+        the record and its exclusive supporting records from current results.
+        The response identifies those supporting records in supporting_records.
+        Decline preserves current values and readiness. Curator authority is protected.
         Use the current source_state_sha256 from read_review_packet,
         get_outstanding_validation_reviews or the latest retirement response, never from
         get_validation_review_packet. A field or nested-item

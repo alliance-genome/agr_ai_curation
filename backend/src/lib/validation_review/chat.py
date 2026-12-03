@@ -649,6 +649,7 @@ class ChatReview:
             outcome["retired"] = [{"record_target_id": item["record_target_id"],
                                    "label": labels[item["record_target_id"]], "reason": item["reason"],
                                    "retired_by": item["retired_by"],
+                                   **({"supporting_for": item["supporting_for"]} if "supporting_for" in item else {}),
                                    "new_this_turn": item["record_target_id"] not in listed}
                                   for item in retired]
         with store.SessionLocal.begin() as db:

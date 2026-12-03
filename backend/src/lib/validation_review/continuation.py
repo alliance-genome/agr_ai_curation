@@ -477,9 +477,15 @@ def removal_message(retired, counts):
         reason = reason.rstrip()
         return reason[:-1] if reason.endswith(".") else reason
 
-    parts = [f"{item['label']} ({quoted(item['reason'])})" for item in retired]
-    noun = "record that doesn't" if len(retired) == 1 else "records that don't"
+    direct = [item for item in retired if "supporting_for" not in item]
+    messages = []
+    if direct:
+        parts = [f"{item['label']} ({quoted(item['reason'])})" for item in direct]
+        noun = "record that doesn't" if len(direct) == 1 else "records that don't"
+        messages.append(f"Review removed {len(direct)} {noun} answer the question: " + "; ".join(parts) + ".")
+    for item in retired:
+        if "supporting_for" in item:
+            messages.append(item["reason"])
     current = counts["accepted"] + counts["pending"]
     remaining = "1 record is current" if current == 1 else f"{current} records are current"
-    return (f"Review removed {len(retired)} {noun} answer the question: " + "; ".join(parts)
-            + f". {remaining}.")
+    return " ".join([*messages, remaining + "."])

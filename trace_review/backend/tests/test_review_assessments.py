@@ -115,6 +115,7 @@ def test_packet_save_shows_reviewer_retirements_and_what_still_blocks_readiness(
         {"decision_unit_id": "record-1", "action": "retire", "handle": "D1", "target_id": "record-1",
          "retirement_id": "retirement-fact"},
         {"decision_unit_id": "record-2", "action": "reject", "handle": "D2", "target_id": "record-2"}]}
+    result["supporting_records"] = {"quote": ["record-1"]}
     save, = ToolCallAnalyzer.extract_tool_calls([
         {"id": "call", "type": "GENERATION", "output": [{"type": "function_call", "name": "record_validation_review",
             "call_id": "s", "arguments": json.dumps(arguments)}]},
@@ -126,5 +127,6 @@ def test_packet_save_shows_reviewer_retirements_and_what_still_blocks_readiness(
                                                  "action": "retire"}
     assert decisions["retired_records"] == [{"handle": "D1", "target_id": "record-1",
                                              "retirement_id": "retirement-fact"}]
+    assert decisions["supporting_records"] == {"quote": ["record-1"]}
     assert decisions["blocking"] == blocking
     assert "leaves an extraction-only record pending" in decisions["note"]
