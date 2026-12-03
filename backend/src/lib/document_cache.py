@@ -15,18 +15,21 @@ invalidation, preventing obsolete work from repopulating the cache. Leases
 are removed on completion/cancellation; no per-document tombstones accumulate.
 A missing (None) hierarchy is cached with the same TTL as a found one.
 
-An entry records the readable files it was built from (their fingerprint); a
-lookup for a different readable set misses, so a batch run (main file only)
-and a chat run on the same paper never share a hierarchy, and a file that
-became ready is seen at once.
+An entry records the explicit selection and the readable file ranges used to
+build the outline. Changing either makes the next lookup miss.
 """
+
+from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
-from typing import Dict, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Any, Optional, Tuple
 import time
 import logging
+
+if TYPE_CHECKING:
+    from .document_files.readable import ReadableFingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,7 @@ logger = logging.getLogger(__name__)
 class CachedDocumentMetadata:
     """Cached document hierarchy, for one set of readable files."""
     hierarchy: Optional[Dict[str, Any]]
-    readable_fingerprint: Tuple[Tuple[str, int, int], ...]
+    readable_fingerprint: ReadableFingerprint
     fetched_at: float
 
 
@@ -51,7 +54,7 @@ _pending_fills: Dict[Tuple[str, str], set] = {}
 def get_cached_metadata(
     user_id: str,
     document_id: str,
-    readable_fingerprint: Tuple[Tuple[str, int, int], ...],
+    readable_fingerprint: ReadableFingerprint,
 ) -> Optional[CachedDocumentMetadata]:
     """
     Get cached document metadata if available, not expired and built from the same readable files.
@@ -91,7 +94,7 @@ def set_cached_metadata(
     user_id: str,
     document_id: str,
     hierarchy: Optional[Dict[str, Any]],
-    readable_fingerprint: Tuple[Tuple[str, int, int], ...],
+    readable_fingerprint: ReadableFingerprint,
 ) -> None:
     """
     Cache document metadata for subsequent requests.
@@ -137,7 +140,7 @@ def invalidate_cache(user_id: str, document_id: str) -> None:
 def metadata_cache_fill(
     user_id: str,
     document_id: str,
-    readable_fingerprint: Tuple[Tuple[str, int, int], ...],
+    readable_fingerprint: ReadableFingerprint,
 ):
     """Register a revocable fill; never hold the lock while fetching."""
     key = (user_id, document_id)

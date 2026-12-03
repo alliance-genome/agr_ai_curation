@@ -394,10 +394,11 @@ def _verify_source_generation(binding: SourceBinding) -> None:
     with SessionLocal() as db:
         if _generation(db, binding.document_id, binding.user_id) != binding.generation:
             raise DocumentReferenceError("Document changed while reading or verifying source")
-        now_readable = set(readable_files_in_session(db, binding.document_id, binding.user_id).fingerprint)
+        readable = readable_files_in_session(db, binding.document_id, binding.user_id)
+        now_readable = {file.fingerprint for file in readable.files}
     gone = [
         file for file in binding.readable.files
-        if (file.file_id, file.chunk_index_start, file.chunk_index_end) not in now_readable
+        if file.fingerprint not in now_readable
     ]
     if not gone:
         return

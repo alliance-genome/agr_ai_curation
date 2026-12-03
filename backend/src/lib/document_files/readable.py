@@ -2,8 +2,8 @@
 
 A paper's pieces in the search index are numbered across all its files; each
 file owns the range ``chunk_index_start..chunk_index_end``. A run reads only
-the ranges of its readable files: the paper's ready files, or only its ready
-main file when the run's reading scope says so (batches). Files being added,
+the ranges of its readable files: all ready files, the ready main file, or
+the ready files selected by ID for that paper. Files being added,
 failed files and removed files are never readable.
 
 Every read function takes a ``ReadableFiles`` value and keeps to its ranges.
@@ -16,7 +16,7 @@ import enum
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 from sqlalchemy import select
@@ -41,22 +41,36 @@ class ReadingScope(enum.Enum):
     MAIN_FILE_ONLY = "main_file_only"
 
 
-# Chat and single-paper flows read every ready file; batch runs set MAIN_FILE_ONLY.
-_READING_SCOPE: ContextVar[ReadingScope] = ContextVar(
+@dataclass(frozen=True, slots=True)
+class SelectedFilesScope:
+    """An explicit selection of PDFDocumentFile primary keys for one paper."""
+
+    document_id: str
+    file_ids: frozenset[str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document_id", str(UUID(self.document_id)))
+        object.__setattr__(self, "file_ids", frozenset(str(UUID(value)) for value in self.file_ids))
+
+
+ReadableFingerprint = tuple[SelectedFilesScope | None, tuple[tuple[str, int, int], ...]]
+
+
+_READING_SCOPE: ContextVar[ReadingScope | SelectedFilesScope] = ContextVar(
     "document_reading_scope", default=ReadingScope.ALL_READY_FILES,
 )
 
 
-def current_reading_scope() -> ReadingScope:
+def current_reading_scope() -> ReadingScope | SelectedFilesScope:
     return _READING_SCOPE.get()
 
 
 @contextmanager
-def reading_scope(scope: ReadingScope) -> Iterator[None]:
+def reading_scope(scope: ReadingScope | SelectedFilesScope) -> Iterator[None]:
     """Run the enclosed agent work under ``scope``."""
 
-    if not isinstance(scope, ReadingScope):
-        raise TypeError("reading_scope needs a ReadingScope")
+    if not isinstance(scope, (ReadingScope, SelectedFilesScope)):
+        raise TypeError("reading_scope needs a ReadingScope or SelectedFilesScope")
     token = _READING_SCOPE.set(scope)
     try:
         yield
@@ -167,6 +181,7 @@ class ReadableFiles:
     # (``supplement_wait_active``). Read per run like files_being_added; never in
     # main-file-only scope; not part of the fingerprint.
     supplements_converting: bool = False
+    selection: SelectedFilesScope | None = None
 
     def contains(self, chunk_index: int) -> bool:
         return self.file_for(chunk_index) is not None
@@ -180,10 +195,10 @@ class ReadableFiles:
         return None
 
     @property
-    def fingerprint(self) -> tuple[tuple[str, int, int], ...]:
-        """Identity of the readable set, for caches built from it."""
+    def fingerprint(self) -> ReadableFingerprint:
+        """Cache identity includes selected IDs even before their files are ready."""
 
-        return tuple(file.fingerprint for file in self.files)
+        return self.selection, tuple(file.fingerprint for file in self.files)
 
     def labelled(self) -> tuple[tuple[str, ReadableFile], ...]:
         """Each readable file with the name the model sees and passes back as ``file``, in tab order."""
@@ -201,7 +216,7 @@ class ReadableFiles:
 
         if file not in self.files:
             raise ReadableFilesError("The file is not one of this paper's readable files")
-        return ReadableFiles(self.document_id, (file,), self.files_being_added, self.supplements_converting)
+        return replace(self, files=(file,))
 
     def ranges_text(self) -> str:
         """The readable ranges as the model is told them.
@@ -223,7 +238,7 @@ def readable_files_in_session(
     document_id: str,
     owner_auth_sub: str,
     *,
-    scope: ReadingScope | None = None,
+    scope: ReadingScope | SelectedFilesScope | None = None,
 ) -> ReadableFiles:
     """Resolve the owner's paper's readable files inside the caller's transaction."""
 
@@ -236,19 +251,25 @@ def readable_files_in_session(
     )
     if owned is None:
         raise ReadableFilesError(f"Document {document_id} is not a paper of this user")
+    selection = scope if isinstance(scope, SelectedFilesScope) else None
+    if selection is not None and (selection.document_id != str(paper_id) or not selection.file_ids):
+        return ReadableFiles(str(document_id), (), selection=selection)
     # Every file of the paper, so labels are numbered the same way whatever is ready.
     rows = session.execute(
         select(PDFDocumentFile).where(PDFDocumentFile.document_id == paper_id)
         .order_by(PDFDocumentFile.tab_order)
     ).scalars().all()
     labels = file_labels([row.display_name for row in rows])
-    in_scope = [
-        (row, label) for row, label in zip(rows, labels)
-        if scope is not ReadingScope.MAIN_FILE_ONLY or row.role == FILE_ROLE_MAIN
-    ]
     files = []
-    for row, label in in_scope:
+    being_added = 0
+    for row, label in zip(rows, labels):
+        if scope is ReadingScope.MAIN_FILE_ONLY and row.role != FILE_ROLE_MAIN:
+            continue
+        if selection is not None and str(row.id) not in selection.file_ids:
+            continue
         if row.status != FILE_STATUS_READY:
+            if selection is None and row.status == FILE_STATUS_PENDING:
+                being_added += 1
             continue
         start, end = require_chunk_range(row)
         files.append(ReadableFile(
@@ -257,14 +278,13 @@ def readable_files_in_session(
             file_pages_trusted(row.display_mode, row.source_markdown_path),
             row.source_provider_converted_artifact_id, row.source_converted_artifact_sha256,
         ))
-    being_added = sum(1 for row, _label in in_scope if row.status == FILE_STATUS_PENDING)
     converting = False
-    if scope is not ReadingScope.MAIN_FILE_ONLY:
+    if scope is ReadingScope.ALL_READY_FILES:
         from src.lib.pdf_jobs.service import supplement_wait_active
 
         converting = supplement_wait_active(session, paper_id)
     # Keep the caller's spelling: read functions compare it with the documentId they filter on.
-    return ReadableFiles(str(document_id), tuple(files), being_added, converting)
+    return ReadableFiles(str(document_id), tuple(files), being_added, converting, selection)
 
 
 @contextmanager
@@ -298,6 +318,7 @@ __all__ = [
     "ReadableFiles",
     "ReadableFilesError",
     "ReadingScope",
+    "SelectedFilesScope",
     "current_reading_scope",
     "file_pages_trusted",
     "lock_readable_files",

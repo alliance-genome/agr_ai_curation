@@ -8,6 +8,7 @@ import pytest
 
 from src.lib import document_cache
 from src.lib.document_context import DocumentContext
+from src.lib.document_files.readable import SelectedFilesScope, reading_scope, resolve_readable_files
 from tests.readable_files_support import files, single_file
 
 ONE_FILE = single_file("doc").fingerprint
@@ -296,3 +297,27 @@ async def test_an_abc_wait_reaches_each_run_and_is_never_cached(retrieval, reada
     assert done.hierarchy["supplements_converting"] is False
     retrieval.assert_awaited_once()  # same readable files: the cached outline is reused
     assert "supplements_converting" not in document_cache._cache[("user", "doc")].hierarchy
+
+
+@pytest.mark.asyncio
+async def test_explicit_selection_keys_the_outline_even_for_unready_ids(paper_file_rows, retrieval, monkeypatch):
+    monkeypatch.setattr("src.lib.document_files.readable.resolve_readable_files", resolve_readable_files)
+    main, supplement, pending = paper_file_rows
+    document_id = str(main.document_id)
+    retrieval.side_effect = lambda _doc, _user, *, readable: {
+        "sections": [{"name": file.label} for file in readable.files]
+    }
+    for ids, expected, count in [
+        ({main.id}, ["figures.pdf"], 1),
+        ({supplement.id}, ["figures.pdf (2)"], 2),
+        ({supplement.id, pending.id}, ["figures.pdf (2)"], 3),
+        ({pending.id, supplement.id}, ["figures.pdf (2)"], 3),
+        (set(), None, 4),
+    ]:
+        with reading_scope(SelectedFilesScope(document_id, frozenset(map(str, ids)))):
+            context = await DocumentContext.fetch(document_id, "owner")
+        assert context.sections == expected
+        assert retrieval.await_count == count
+        assert context.hierarchy is not None
+        assert context.hierarchy["files_being_added"] == 0
+        assert context.hierarchy["supplements_converting"] is False

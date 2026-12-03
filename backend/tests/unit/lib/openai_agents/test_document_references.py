@@ -202,7 +202,7 @@ async def test_public_sdk_discovery_read_record_and_model_projection_preserve_ca
     assert "source_fragments" in items[1]["output"]
 
 
-def _section_reading_setup(store, scope, monkeypatch, section_chunks, readable=None):
+def _section_reading_setup(store, scope, monkeypatch, section_chunks, readable=None, *, document_id="doc-a"):
     """Real source scope, store and tools; the Weaviate fetches return ``section_chunks``.
 
     ``readable`` holds what each tool call's binding may read (one file by default).
@@ -216,7 +216,7 @@ def _section_reading_setup(store, scope, monkeypatch, section_chunks, readable=N
     monkeypatch.setattr(refs, "get_current_session_id", lambda: "chat-a")
     current = {"readable": readable}
     monkeypatch.setattr(refs, "_load_source_binding",
-                        lambda *args: binding(store, scope, readable=current["readable"]))
+                        lambda *args: binding(store, scope, doc=document_id, readable=current["readable"]))
     monkeypatch.setattr(refs, "_verify_source_generation", lambda value: None)
 
     async def by_chunk_index(*, chunk_index, readable, **_kwargs):
@@ -225,8 +225,8 @@ def _section_reading_setup(store, scope, monkeypatch, section_chunks, readable=N
     async def by_chunk_id(*, chunk_id, **_kwargs):
         return next((chunk for chunk in section_chunks if chunk["id"] == chunk_id), None)
 
-    async def section_fetch(**_kwargs):
-        return [dict(chunk) for chunk in section_chunks]
+    async def section_fetch(*, readable, **_kwargs):
+        return [dict(chunk) for chunk in section_chunks if readable.contains(chunk["chunk_index"])]
 
     monkeypatch.setattr(refs, "get_chunk_by_index", by_chunk_index)
     monkeypatch.setattr(weaviate_search, "get_chunk_by_index", by_chunk_index)
@@ -235,7 +235,7 @@ def _section_reading_setup(store, scope, monkeypatch, section_chunks, readable=N
     monkeypatch.setattr(weaviate_search, "get_chunks_by_subsection", section_fetch)
     monkeypatch.setattr(record_evidence, "get_chunk_by_id", by_chunk_id)
     monkeypatch.setattr("src.lib.context.get_current_user_id", lambda: "alice")
-    context = {"document_id": "doc-a", "user_id": "alice"}
+    context = {"document_id": document_id, "user_id": "alice"}
     return {
         "read_section": documents.create_read_section_tool(context),
         "read_subsection": documents.create_read_subsection_tool(context),
@@ -1563,3 +1563,70 @@ async def test_a_failed_files_read_write_saves_no_evidence(store, scope, monkeyp
 
     assert workspace == [accepted] and existing == accepted
     assert [invocation for invocation, _ in _files_read_rows(store)] == ["inv-a", "inv-b"]
+
+
+@pytest.mark.asyncio
+async def test_selected_supplement_limits_reads_and_new_citations_but_preserves_saved_evidence(
+    store, scope, monkeypatch, paper_file_rows,
+):
+    from copy import deepcopy
+
+    from agr_ai_curation_alliance.tools import weaviate_search
+    from src.lib.document_files.readable import SelectedFilesScope, reading_scope, resolve_readable_files
+    from src.lib.openai_agents.tools import evidence_workspace
+
+    main, supplement, _ = paper_file_rows
+    document_id = str(main.document_id)
+    chunks = [
+        {**_section_chunk(i, text), "document_id": document_id}
+        for i, text in [(0, "Original main passage."), (2, "Selected supplement passage.")]
+    ]
+    tools = _section_reading_setup(store, scope, monkeypatch, chunks, document_id=document_id)
+
+    def bind(doc, user, *_args):
+        return binding(store, scope, doc=doc, readable=resolve_readable_files(doc, user))
+
+    async def search_chunks(*, readable, **_kwargs):
+        return [chunk for chunk in chunks if readable.contains(chunk["chunk_index"])]
+
+    monkeypatch.setattr(refs, "_load_source_binding", bind)
+    monkeypatch.setattr(refs, "resolve_readable_files", resolve_readable_files)
+    monkeypatch.setattr(weaviate_search, "hybrid_search_chunks", search_chunks)
+    monkeypatch.setattr("src.lib.weaviate_client.chunks.get_chunk_by_id", AsyncMock(return_value=chunks[0]))
+    search = weaviate_search.create_search_tool(document_id, "alice")
+
+    def select_file(row):
+        return reading_scope(SelectedFilesScope(document_id, frozenset({str(row.id)})))
+
+    original_selection = {"entity": "example", "selections": [{"chunk_index": 0, "span_index": 0}]}
+    with select_file(main):
+        await _invoke(tools["read_chunk"], {"chunk_index": 0})
+        saved = await _invoke(tools["record_evidence"], original_selection)
+    assert saved["status"] == "verified"
+    original = deepcopy(saved)
+    get_saved = evidence_workspace.create_get_recorded_evidence_tool(document_id, "alice", workspace_records=[saved])
+
+    with select_file(supplement):
+        found = await _invoke(search, {"query": "passage"})
+        assert [hit.chunk_index for hit in found.hits] == [2]
+        refused = await _invoke(tools["read_chunk"], {"chunk_index": 0})
+        assert refused.chunk is None and refused.error_code == "invalid_result_cursor"
+
+        section = await _invoke(tools["read_section"], {"section_name": "Results"})
+        subsection = await _invoke(tools["read_subsection"], {"parent_section": "Results", "subsection": "Expression"})
+        for view in (section.section, subsection.subsection):
+            assert [p.chunk_index for p in view.passages] == [2]
+
+        refused = await _invoke(tools["record_evidence"], original_selection)
+        assert refused["error_code"] == "unreadable_document_selection" and refused["saved"] is False
+        accepted = await _invoke(tools["record_evidence"], {"entity": "example", "selections": [
+            {"chunk_index": 2, "span_index": 0},
+        ]})
+        assert accepted["file_id"] == str(supplement.id)
+
+        historical = (await _invoke(get_saved, {"evidence_record_id": saved["evidence_record_id"]}))["record"]
+        assert historical["verified_quote"] == "Original main passage."
+        assert historical["file_readable"] is False and "file" not in historical
+        assert historical["source_reference_status"] == "source_unavailable"
+        assert historical["selections"] == []
+    assert saved == original
