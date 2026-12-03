@@ -490,6 +490,7 @@ def test_compose_model_defaults_match_supported_runtime_roles():
         "FIGURE_LOCATOR_LLM_REASONING": "${FIGURE_LOCATOR_LLM_REASONING:-low}",
         "FIGURE_LOCATOR_RESOLUTION_MAX_TURNS": "${FIGURE_LOCATOR_RESOLUTION_MAX_TURNS:-10}",
         "FIGURE_LOCATOR_RESOLUTION_BATCH_MAX_CHARS": "${FIGURE_LOCATOR_RESOLUTION_BATCH_MAX_CHARS:-60000}",
+        "FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY": "${FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY:-4}",
     }
     assert {key: dev_env[key] for key in expected_backend_defaults} == (
         expected_backend_defaults

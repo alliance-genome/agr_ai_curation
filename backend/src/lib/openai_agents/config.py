@@ -2938,6 +2938,11 @@ def get_figure_locator_resolution_contract_retries() -> int:
     return max(0, _get_env_int_with_fallback("FIGURE_LOCATOR_RESOLUTION_CONTRACT_RETRIES", 2))
 
 
+def get_figure_locator_resolution_max_concurrency() -> int:
+    """Maximum concurrent figure locator classifier calls per process."""
+    return _get_positive_env_int("FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY", 4)
+
+
 def get_figure_locator_resolution_batch_max_chars() -> int:
     """Maximum prompt chars in one figure-locator classifier batch.
 

@@ -113,7 +113,7 @@ def test_minimal_cancelled_receipt_uses_observed_job_timestamps():
     started_at = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     completed_at = started_at + timedelta(seconds=4.25)
 
-    stored = receipt_module.minimal_terminal_receipt(
+    stored = receipt_module.terminal_receipt(
         started_at=started_at,
         completed_at=completed_at,
         outcome="cancelled",

@@ -319,7 +319,8 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
     async def _resolve_hierarchy(elements):
         return elements, None
 
-    async def _resolve_figure_locators(chunks, **_kwargs):
+    async def _resolve_figure_locators(chunks, *, record_batch_count, **_kwargs):
+        record_batch_count(0)
         return chunks
 
     async def _chunk_document(elements, strategy, document_id):
@@ -584,10 +585,24 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
     assert progress_updates[0]["stage"] == ProcessingStage.UPLOAD.value
     assert progress_updates[0]["status"] == PdfJobStatus.RUNNING.value
     assert progress_updates[1]["stage"] == ProcessingStage.PARSING.value
+    receipt = completed_events[0]["metadata"]["pdf_processing_receipt"]
+    assert receipt["outcome"] == "running"  # The durable job write finalizes the total.
+    stages = receipt["stages"]
+    assert stages["external_request"] == {"status": "not_started"}
+    assert stages["figure_locator"]["batch_count"] == 0
+    previous_end = receipt["started_at"]
+    for stage_name in ("hierarchy", "chunking", "figure_locator", "embedding_storage"):
+        stage = stages[stage_name]
+        assert stage["status"] == "completed"
+        assert previous_end <= stage["started_at"] <= stage["completed_at"]
+        assert stage["duration_ms"] >= 0
+        previous_end = stage["completed_at"]
+    assert stages["total"] == {"status": "not_started"}
     assert completed_events == [
         {
             "job_id": "job-provider-flow",
             "message": "Processing completed",
+            "metadata": {"pdf_processing_receipt": receipt},
         }
     ]
     assert failed_events == []

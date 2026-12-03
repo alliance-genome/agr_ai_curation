@@ -30,7 +30,7 @@ from src.lib.openai_agents.config import (
 )
 from src.lib.pipeline.processing_receipt import (
     PDF_PROCESSING_RECEIPT_KEY,
-    minimal_terminal_receipt,
+    terminal_receipt,
 )
 from src.models.sql.database import SessionLocal
 from src.models.sql.pdf_document import (
@@ -164,9 +164,13 @@ def _store_terminal_metadata(
     current_metadata = dict(job.metadata_json or {})
     if metadata:
         current_metadata.update(metadata)
-    if not isinstance(current_metadata.get(PDF_PROCESSING_RECEIPT_KEY), dict):
+    receipt = current_metadata.get(PDF_PROCESSING_RECEIPT_KEY)
+    # Local ingestion supplies observed stages. The job owns its total, including
+    # time spent waiting for conversion and downloading the provider artifacts.
+    if not isinstance(receipt, dict) or receipt.get("outcome") == "running":
         started_at = job.started_at or job.created_at or completed_at
-        current_metadata[PDF_PROCESSING_RECEIPT_KEY] = minimal_terminal_receipt(
+        current_metadata[PDF_PROCESSING_RECEIPT_KEY] = terminal_receipt(
+            observed=receipt if isinstance(receipt, dict) else None,
             started_at=_as_utc(started_at),
             completed_at=_as_utc(completed_at),
             outcome=outcome,

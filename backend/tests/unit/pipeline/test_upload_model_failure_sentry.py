@@ -81,7 +81,15 @@ async def _run_markdown_upload(patch, document_id, job_id, private_text):
         patch.setattr(ingestion, name, AsyncMock())
 
     await service.execute_provider_markdown(request)
-    mark_failed.assert_called_once_with(job_id=job_id, message=failure_message, stage="failed")
+    receipt = mark_failed.call_args.kwargs["metadata"]["pdf_processing_receipt"]
+    mark_failed.assert_called_once_with(
+        job_id=job_id, message=failure_message, stage="failed",
+        metadata={"pdf_processing_receipt": receipt},
+    )
+    assert receipt["stages"]["total"]["status"] == "not_started"  # Set by the terminal job write.
+    assert receipt["stages"]["figure_locator"]["status"] == "failed"
+    assert receipt["stages"]["figure_locator"]["batch_count"] == 1
+    assert receipt["stages"]["embedding_storage"]["status"] == "not_started"
 
 
 async def _exercise_upload(upload_case, patch):

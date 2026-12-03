@@ -27,6 +27,20 @@ The local document `processing_status` follows the same terminal semantics:
 successful provider import completes the local document; conversion, download,
 or ingestion failure marks it failed.
 
+Once converted Markdown ingestion begins, the terminal job metadata includes
+timings in `pdf_processing_receipt.stages` for `hierarchy`, `chunking`,
+`figure_locator` and `embedding_storage`. Each measured stage records its
+outcome, UTC boundaries and duration in milliseconds. The figure stage also
+records `batch_count` once batching completes. This counts planned batches
+once each, including on a later classifier failure. Zero means there were no
+candidates. The total runs from the durable job start to its terminal update,
+including conversion waits, artifact downloads and local ingestion.
+
+Figure-reference calls share `FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY` slots
+per process (default 4). `FIGURE_LOCATOR_RESOLUTION_BATCH_MAX_CHARS` controls
+the prompt budget per batch (default 60,000). Vector storage starts after
+hierarchy, chunking and all figure batches finish.
+
 ## Papers and Files
 
 Every import or upload creates one paper (`pdf_documents`) and its main file

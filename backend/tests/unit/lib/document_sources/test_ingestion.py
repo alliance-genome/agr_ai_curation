@@ -6,7 +6,7 @@ import json
 import hashlib
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -290,12 +290,16 @@ async def test_shared_indexing_reports_hierarchy_failure_and_continues(
     client = object()
     strategy = ChunkingStrategy.get_research_strategy()
 
+    receipt = ingestion.PDFProcessingReceipt(document_id="doc-1")
     result = await ingestion.index_owned_document_elements(
         elements, document_id="doc-1", file_id=FILE_ID, user_id="owner-1", owner_user_id=42,
-        weaviate_client=client, strategy=strategy, sectioning=ingestion.model_sections("doc-1"),
+        weaviate_client=client, strategy=strategy, sectioning=ingestion.model_sections("doc-1", receipt=receipt), receipt=receipt,
     )
 
     assert result == 2
+    assert receipt.to_dict()["stages"]["hierarchy"]["status"] == (
+        "failed" if failure_stage == "resolution" else "completed"
+    )
     # The per-file part never touches the paper's status.
     paper_status.assert_not_awaited()
     steps.reserve.assert_called_once_with("doc-1", FILE_ID, 2)
@@ -305,7 +309,9 @@ async def test_shared_indexing_reports_hierarchy_failure_and_continues(
     chunk.assert_awaited_once_with(
         elements if failure_stage == "resolution" else resolved, strategy, "doc-1",
     )
-    figures.assert_awaited_once_with(chunks, provider_figure_metadata=())
+    figures.assert_awaited_once_with(
+        chunks, provider_figure_metadata=(), record_batch_count=receipt.record_figure_locator_batch_count,
+    )
     store.assert_awaited_once_with(chunks, "doc-1", client, "owner-1", chunk_range=(0, 1))
     reporter.assert_called_once()
     reported = reporter.call_args.args[0]
@@ -397,7 +403,7 @@ async def test_ingest_provider_markdown_document_runs_pipeline(monkeypatch):
     store_mock.assert_awaited_once()
     figure_locator_mock.assert_awaited_once_with(
         [{"chunk_index": 0, "content": "Results", "metadata": {}}],
-        provider_figure_metadata=(),
+        provider_figure_metadata=(), record_batch_count=ANY,
     )
     persist_mock.assert_awaited_once()
     persisted_call = persist_mock.await_args_list[-1]
@@ -768,6 +774,7 @@ async def test_ingest_provider_markdown_document_indexes_provider_figure_metadat
     )
 
     assert result.processing_result.success is True
+    assert result.processing_result.observability_receipt["stages"]["figure_locator"]["batch_count"] == 1
     assert saved_markdown["markdown"] == "# Results\n\nNative result text.\n"
     persisted = ingestion._persist_ingestion_metadata.await_args.kwargs
     assert persisted["source_provenance"]["converted_artifact_sha256"] == hashlib.sha256(
