@@ -4,7 +4,9 @@ A topic-tag review waits for one explicit acceptance of the extraction itself.
 PDF extractor records take the same Accept path, and export still needs a published review.
 """
 
-from datetime import datetime, timezone
+import csv
+import io
+import json
 from pathlib import Path
 import sys
 from unittest.mock import AsyncMock
@@ -26,7 +28,7 @@ from src.lib.validation_history import runtime, selections, store
 from src.lib.validation_history.projection import latest_publication_reference
 from src.lib.validation_review import admission, decisions
 from src.lib.validation_review.validator_adapter import ValidatorAdapter, save_plan
-from src.schemas.curation_workspace import CurationExtractionResultRecord
+from src.schemas.domain_envelope import DomainEnvelope
 from tests.cancellation_test_support import install_cancel_reader
 from tests.integration.persistence.test_validation_history import (
     migrated as migrated,
@@ -41,53 +43,21 @@ if str(ALLIANCE_PYTHON_SRC) not in sys.path:
 from agr_ai_curation_alliance.tools import topic_entity_tag_builder_tools as tools  # noqa: E402
 
 
-@pytest.mark.asyncio
-async def test_review_of_a_proposal_without_validators_reaches_a_ready_state(
-    scope, migrated, monkeypatch
-):
-    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
-    workspace = ExtractionBuilderWorkspace(
-        run_id=f"topic-tag-{uuid4()}", agent_id="gene_expression_topic_tag"
-    )
-    monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
-    monkeypatch.setattr(tools, "get_current_active_groups", lambda: ("WB",))
-    monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
-    monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
-    staged = tools._stage_topic_entity_tag_impl(negated=True, rationale="No expression data.")
-    assert tools._finalize_topic_entity_tag_extraction_impl([staged.data["candidate_id"]]).status == "ok"
-    record = CurationExtractionResultRecord.model_validate(
-        {
-            "extraction_result_id": str(uuid4()),
-            "document_id": scope.document_id,
-            "adapter_key": "topic_entity_tag",
-            "agent_key": "gene_expression_topic_tag",
-            "source_kind": "flow",
-            "candidate_count": 1,
-            "payload_json": workspace.finalization.payload,
-            "created_at": datetime.now(timezone.utc),
-            "metadata": {},
-        }
-    )
-    envelope = domain_envelope_from_extraction_result(record, stored=False)
-    envelope = runtime.capture_extraction(
-        scope=scope,
-        producer_id=uuid4().hex,
-        typed=envelope.model_dump(mode="json"),
-        envelope=envelope,
-        provenance={},
-    )
+async def _publish_reviewed_extraction(scope, envelope, row, scope_id, *, predecessor=None):
     pack = resolve_curation_domain_pack_by_id(envelope.domain_pack_id)
     context = ValidatorRuntimeContext(
-        user_id=scope.owner_id, document_id=scope.document_id, authenticated_groups=("WB",)
+        user_id=scope.owner_id, document_id=scope.document_id, authenticated_groups=("WB",),
+        review_episode_key=uuid4().hex,
     )
     plan = prepare_validator_dispatch(envelope, pack, runtime_context=context)
     plan_ref = save_plan(plan, context=context)
     artifact_id = plan.history_binding.artifact_id
     episode_id = plan.envelope.metadata["review_episode_id"]
-    scope_id = admission.create_scope(
-        scope, operation_id=uuid4().hex, kind="discovered_document_run", targets=0, episodes=0
+    admission.attach_episode(
+        scope, artifact_id=artifact_id, episode_id=episode_id, scope_id=scope_id,
+        predecessor_id=predecessor, renewal_actor_id=scope.owner_id if predecessor else None,
+        renewal_reason="Review the edited tag" if predecessor else None,
     )
-    admission.attach_episode(scope, artifact_id=artifact_id, episode_id=episode_id, scope_id=scope_id)
     adapter = ValidatorAdapter(scope, artifact_id, episode_id, plan_ref, authenticated_groups=("WB",))
 
     assert adapter.plan["initial_requests"] == []
@@ -102,14 +72,16 @@ async def test_review_of_a_proposal_without_validators_reaches_a_ready_state(
     response = decisions.record_decisions(
         decisions.ReviewContext(scope, episode_id, "supervisor"),
         checkpoint_request=DomainEnvelopeCheckpointRequest(
-            project_key="fixture",
+            project_key=row.project_key,
             envelope=plan.envelope,
-            expected_revision=0,
+            expected_revision=row.revision,
+            flow_run_id=row.flow_run_id,
+            session_id=row.session_id,
             document_id=scope.document_id,
             adapter_key="topic_entity_tag",
-            source_extraction_result_id=uuid4(),
+            source_extraction_result_id=row.source_extraction_result_id,
         ),
-        operation_id="accept-extraction",
+        operation_id=uuid4().hex,
         entries=[
             {
                 "target_id": unit["target_id"],
@@ -125,10 +97,11 @@ async def test_review_of_a_proposal_without_validators_reaches_a_ready_state(
     assert response["ready"] is True
     assert admission.status(scope, episode_id)["ready"] is True
     assert latest_publication_reference(scope, artifact_id) is not None
+    return episode_id
 
 
 @pytest.mark.asyncio
-async def test_negated_proposal_opens_as_a_curation_session_and_can_be_signed_off(
+async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
     scope, migrated, monkeypatch
 ):
     from sqlalchemy import select
@@ -136,15 +109,23 @@ async def test_negated_proposal_opens_as_a_curation_session_and_can_be_signed_of
     from src.lib.curation_workspace.bootstrap_service import run_flow_curation_handoff
     from src.lib.curation_workspace.extraction_results import persist_extraction_result
     from src.lib.curation_workspace.models import CurationCandidate
-    from src.lib.curation_workspace.session_mutation_service import decide_candidate
+    from src.lib.curation_workspace.session_mutation_service import (
+        create_manual_candidate, decide_candidate, patch_envelope_field,
+    )
+    from src.lib.curation_workspace.session_submission_service import submission_preview
     from src.models.sql.database import SessionLocal
     from src.schemas.curation_workspace import (
         CurationCandidateAction,
         CurationCandidateDecisionRequest,
+        CurationEnvelopeFieldPatchRequest,
+        CurationManualCandidateCreateRequest,
         CurationExtractionPersistenceRequest,
         CurationExtractionSourceKind,
+        CurationSubmissionPreviewRequest,
+        SubmissionMode,
     )
 
+    install_cancel_reader(monkeypatch, AsyncMock(return_value=False))
     workspace = ExtractionBuilderWorkspace(
         run_id=f"topic-tag-{uuid4()}", agent_id="gene_expression_topic_tag"
     )
@@ -197,6 +178,44 @@ async def test_negated_proposal_opens_as_a_curation_session_and_can_be_signed_of
         workspace_payload = get_session_workspace(db, session_id, owner_sub=scope.owner_id)
         assert workspace_payload.workspace.candidates[0].has_active_validators is False
 
+        formats = workspace_payload.workspace.session.workspace_download_formats
+        assert list(formats.values()) == ["JSON", "TSV"]
+
+        def export(target):
+            return submission_preview(
+                db, session_id,
+                CurationSubmissionPreviewRequest(
+                    session_id=str(session_id), mode=SubmissionMode.EXPORT, target_key=target,
+                ),
+                actor_claims={"sub": scope.owner_id},
+            ).submission
+
+        row = candidates[0].domain_envelope
+        db.commit()
+        envelope = domain_envelope_from_extraction_result(record, stored=False)
+        envelope = runtime.capture_extraction(
+            scope=scope,
+            producer_id=uuid4().hex,
+            typed=envelope.model_dump(mode="json"),
+            envelope=envelope,
+            provenance={},
+        )
+        scope_id = admission.create_scope(
+            scope, operation_id=uuid4().hex, kind="discovered_document_run", targets=0, episodes=0
+        )
+        original_episode = await _publish_reviewed_extraction(scope, envelope, row, scope_id)
+        db.expire_all()
+        assert export("review_export_bundle").payload is None  # still pending in workspace
+        note = 'Curator note with a tab\tand a newline\n"quoted"'
+        edit = patch_envelope_field(
+            db, session_id,
+            CurationEnvelopeFieldPatchRequest(
+                session_id=str(session_id), envelope_id=row.envelope_id, expected_revision=row.revision,
+                object_id=candidates[0].object_id, field_path="note", value=note,
+            ),
+            {"sub": scope.owner_id},
+        )
+        assert edit.accepted
         decision = decide_candidate(
             db,
             candidates[0].id,
@@ -207,6 +226,44 @@ async def test_negated_proposal_opens_as_a_curation_session_and_can_be_signed_of
             ),
             {"sub": scope.owner_id},
         )
+        # A curator edit invalidates the prior publication. Confirm the edited source.
+        assert export("review_export_bundle").payload is None
+        db.commit()
+        envelope = DomainEnvelope.model_validate(row.envelope_json)
+        await _publish_reviewed_extraction(scope, envelope, row, scope_id, predecessor=original_episode)
+        db.expire_all()
+        for label in ("Pending tag", "Rejected tag"):
+            record = create_manual_candidate(
+                db, session_id,
+                CurationManualCandidateCreateRequest(
+                    session_id=str(session_id), adapter_key="topic_entity_tag",
+                    display_label=label, draft=decision.candidate.draft,
+                ),
+                actor_claims={"sub": scope.owner_id},
+            ).candidate
+            if label == "Rejected tag":
+                decide_candidate(
+                    db, record.candidate_id,
+                    CurationCandidateDecisionRequest(
+                        session_id=str(session_id), candidate_id=record.candidate_id,
+                        action=CurationCandidateAction.REJECT,
+                    ),
+                    {"sub": scope.owner_id},
+                )
+        bundle = export("review_export_bundle")
+        assert [item.ready for item in bundle.readiness] == [True], [item.blocking_reasons for item in bundle.readiness]
+        assert bundle.payload.candidate_ids == [decision.candidate.candidate_id]
+        assert "Pending tag" not in bundle.payload.payload_text
+        assert "Rejected tag" not in bundle.payload.payload_text
+        tag = json.loads(bundle.payload.payload_text)["domain_envelope_candidates"][0]["payload"]
+        assert tag["note"] == note
+        assert tag["negated"] is True
+        assert tag["rationale"] == "No expression data."
+        tsv = export("topic_entity_tag_tsv").payload
+        assert list(csv.reader(io.StringIO(tsv.payload_text), dialect="excel-tab")) == [
+            ["topic", "mod", "negated", "note", "rationale", "evidence"],
+            [tag["topic"], "WB", "true", note, tag["rationale"], "[]"],
+        ]
         db.rollback()
 
     assert decision.candidate.status.value == "accepted"

@@ -1173,6 +1173,50 @@ describe('CurationWorkspacePage', () => {
     expect(serviceMocks.fetchBenchmarkDestinations).toHaveBeenCalledTimes(1)
   })
 
+  it('downloads the format advertised by the adapter and reports blocked reviews', async () => {
+    const workspace = buildWorkspace()
+    workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    const createObjectURL = vi.fn(() => 'blob:accepted-tags')
+    const revokeObjectURL = vi.fn()
+    const downloads: string[] = []
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL
+      static revokeObjectURL = revokeObjectURL
+    })
+    try {
+      serviceMocks.fetchSubmissionPreview.mockResolvedValueOnce({
+        submission: {
+          readiness: [{ ready: true, blocking_reasons: [] }],
+          payload: { payload_text: 'accepted tag', filename: 'accepted.tsv', content_type: 'text/tab-separated-values' },
+        },
+      }).mockResolvedValueOnce({
+        submission: { readiness: [{ ready: false, blocking_reasons: ['The selection changed.'] }], payload: null },
+      })
+      renderPage('/curation/session-1')
+      await userEvent.click(await screen.findByRole('button', { name: 'Download TSV' }))
+      expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledWith({
+        session_id: 'session-1', mode: 'export', target_key: 'table', include_payload: true,
+        expected_envelope_revisions: {},
+      })
+      expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'text/tab-separated-values' }))
+      expect(downloads).toEqual(['accepted.tsv'])
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:accepted-tags')
+
+      await userEvent.click(screen.getByRole('button', { name: 'Download JSON' }))
+      expect(serviceMocks.fetchSubmissionPreview).toHaveBeenLastCalledWith(expect.objectContaining({ target_key: 'bundle' }))
+      expect(await screen.findByText('The selection changed.')).toBeInTheDocument()
+      expect(click).toHaveBeenCalledTimes(1)
+      expect(serviceMocks.executeCurationSubmission).not.toHaveBeenCalled()
+    } finally {
+      click.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('shows a work-in-progress message instead of loading submission preview', async () => {
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(buildWorkspace())
 

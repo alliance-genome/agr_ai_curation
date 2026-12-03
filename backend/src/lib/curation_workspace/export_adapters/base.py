@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from src.schemas.domain_envelope import DefinitionState
 from src.schemas.curation_workspace import (
     CurationExportPayloadContext,
     CurationSubmissionReadinessBlocker,
@@ -29,6 +30,8 @@ class ExportBundleArtifact:
 class DeterministicExportAdapter(ABC):
     """Base class for deterministic export adapters that satisfy the submission contract."""
 
+    workspace_download_formats: Mapping[str, str] = {}
+    export_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,)
     adapter_key: str
     supported_submission_modes: Sequence[SubmissionMode]
     supported_target_keys: Sequence[SubmissionTargetKey]

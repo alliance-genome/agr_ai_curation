@@ -21,6 +21,7 @@ import {
   Typography,
 } from '@mui/material'
 
+import { downloadFile } from './downloadFile'
 import { fetchSubmissionPreview } from '@/features/curation/services/curationWorkspaceService'
 import type {
   CurationCandidate,
@@ -128,26 +129,6 @@ function formatSubmitError(error: unknown): string {
   } catch {
     return String(error)
   }
-}
-
-function downloadPayload(response: CurationSubmissionPreviewResponse) {
-  const payload = response.submission.payload
-  if (!payload) {
-    return
-  }
-
-  const payloadBody = payload.payload_text
-    ?? JSON.stringify(payload.payload_json ?? {}, null, 2)
-  const blob = new Blob([payloadBody], {
-    type: payload.content_type ?? 'application/json',
-  })
-  const url = window.URL.createObjectURL(blob)
-  const link = document.createElement('a')
-
-  link.href = url
-  link.download = payload.filename ?? `curation-${response.submission.session_id}.json`
-  link.click()
-  window.URL.revokeObjectURL(url)
 }
 
 function hasExpectedEnvelopeRevisions(expectedEnvelopeRevisions: Record<string, number>): boolean {
@@ -403,8 +384,12 @@ export default function SubmissionPreviewDialog({
     }
 
     if (mode === 'export') {
-      if (response && canDownload) {
-        downloadPayload(response)
+      if (response && exportPayload && canDownload) {
+        downloadFile(
+          exportPayload.payload_text ?? JSON.stringify(exportPayload.payload_json ?? {}, null, 2),
+          exportPayload.content_type ?? 'application/json',
+          exportPayload.filename ?? `curation-${response.submission.session_id}.json`,
+        )
       }
       return
     }

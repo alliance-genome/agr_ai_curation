@@ -569,11 +569,13 @@ def test_pack_pins_the_abc_and_atp_contract():
     )
 
 
-def test_no_export_or_abc_submission_path_is_registered():
+def test_topic_tag_registers_both_downloads_and_no_submission_transport():
     assert curation_adapters._STRUCTURED_ADAPTER_DOMAIN_PACKS[TOPIC_ENTITY_TAG_ADAPTER_KEY] == (
         TOPIC_ENTITY_TAG_DOMAIN_PACK_ID
     )
-    assert curation_adapters._export_adapter_for(TOPIC_ENTITY_TAG_ADAPTER_KEY) is None
+    adapter = curation_adapters._export_adapter_for(TOPIC_ENTITY_TAG_ADAPTER_KEY)
+    assert tuple(adapter.workspace_download_formats.values()) == ("JSON", "TSV")
+    assert adapter.supported_target_keys == tuple(adapter.workspace_download_formats)
     assert curation_adapters._submission_transport_adapters_for(TOPIC_ENTITY_TAG_ADAPTER_KEY) == ()
 
 
@@ -587,9 +589,8 @@ def test_agent_declares_builder_tools_and_curation_routing_without_lookups():
         "domain_pack_id": TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
         "launchable": True,
     }
-    # Disabled for 0.12.0 (ALL-1754); revert these three flags when re-enabling in 0.13.0.
-    assert agent["frontend"]["show_in_palette"] is False
-    assert agent["supervisor_routing"]["enabled"] is False
+    assert agent["frontend"]["show_in_palette"] is True
+    assert agent["supervisor_routing"]["enabled"] is True
     assert "access" not in agent
     assert {"stage_topic_entity_tag", "finalize_topic_entity_tag_extraction"} <= set(agent["tools"])
     assert "agr_literature_reference_lookup" not in agent["tools"]

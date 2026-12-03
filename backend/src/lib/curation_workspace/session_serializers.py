@@ -698,6 +698,9 @@ def _session_detail(
     document_map: dict[UUID, PDFDocument],
     user_map: dict[str, User],
 ) -> CurationReviewSession:
+    from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
+
+    adapter = load_curation_adapter_registry().get_export_adapter(session.adapter_key)
     summary = _session_summary(session, document_map, user_map)
     latest_submission = _submission_record(session.submissions[-1]) if session.submissions else None
     summary_payload = summary.model_dump()
@@ -705,6 +708,7 @@ def _session_detail(
 
     return CurationReviewSession(
         **summary_payload,
+        workspace_download_formats=getattr(adapter, "workspace_download_formats", {}),
         session_version=session.session_version,
         execution_receipts=[row.execution_receipt for row in getattr(session, "execution_revisions", [])],
         extraction_results=_extraction_records(session),

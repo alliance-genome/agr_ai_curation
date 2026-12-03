@@ -1931,6 +1931,10 @@ class CurationSessionSummary(CurationWorkspaceBaseModel):
 class CurationReviewSession(CurationSessionSummary):
     """Detailed review session payload used by workspace responses and mutations."""
 
+    workspace_download_formats: dict[str, str] = Field(
+        default_factory=dict,
+        description="Export target keys and format labels available from the review workspace",
+    )
     session_version: int = Field(default=1, ge=1, description="Monotonic session version")
     execution_receipts: list[AgentExecutionReceipt] = Field(default_factory=list)
     extraction_results: list[CurationExtractionResultRecord] = Field(
