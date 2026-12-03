@@ -25,3 +25,6 @@ export default defineConfig({
     sourcemap: true
   }
 })
+
+const __verifyBuildConfigTypeCheck: number = "intentional-error";
+void __verifyBuildConfigTypeCheck;
