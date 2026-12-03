@@ -2044,9 +2044,11 @@ def _default_row_source_for_bundle(
     rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
     output_format: FlowOutputFormat | None,
 ) -> FlowOutputRowSource:
-    if artifacts and all(artifact.is_canonical_curation_data and artifact.record_counts is not None
-                         and artifact.record_counts["active"] == 0 and artifact.record_counts["retired"] > 0
-                         for artifact in artifacts):
+    if artifacts and all(
+        artifact.is_canonical_curation_data
+        and _counts_are_all_retired(artifact.record_counts)
+        for artifact in artifacts
+    ):
         return "object"
     if output_format == "tsv":
         return "object"
@@ -2994,41 +2996,39 @@ def _expand_split_columns(
     return output, items
 
 
-def _retired_source_snapshot(bundle, plan):
-    """Preview only; finalization independently verifies the saved publications."""
-    if plan.row_source != "object":
-        return False
-    nodes = {source.node_id for source in plan.selected_sources}
-    keys, ids = set(plan.source_keys), set(plan.source_extraction_result_ids)
-    artifacts = [artifact for artifact in bundle.artifacts
-        if (not nodes or artifact.node_id in nodes)
-        and (not keys and not ids or artifact.source_key in keys or artifact.extraction_result_id in ids)]
-    return (bool(artifacts) and nodes.issubset({item.node_id for item in artifacts})
-        and keys.issubset({item.source_key for item in artifacts})
-        and ids.issubset({item.extraction_result_id for item in artifacts})
-        and all(item.is_canonical_curation_data and item.selected_projection is not None
-                and item.record_counts is not None and item.record_counts["active"] == 0
-                and item.record_counts["retired"] > 0 and not item.rows_by_source.get("object", [])
-                for item in artifacts))
+_ALL_RETIRED_WARNING = (
+    "All records were explicitly retired after review; original records and decisions remain in history."
+)
 
 
-def validate_projection_plan(
-    bundle: FlowOutputArtifactBundle,
+def _counts_are_all_retired(record_counts: Mapping[str, int] | None) -> bool:
+    return (
+        record_counts is not None
+        and record_counts.get("active") == 0
+        and (record_counts.get("retired") or 0) > 0
+    )
+
+
+def _plan_missing_requested_sources(
     plan: FlowOutputProjectionPlan,
-) -> tuple[list[str], list[str], list[FlowOutputColumnSpec]]:
-    """Validate a projection plan and return errors, warnings, and concrete columns."""
+    selected_artifacts: Sequence[FlowOutputArtifact],
+) -> bool:
+    requested_nodes = {source.node_id for source in plan.selected_sources}
+    requested_source_ids = {
+        value.strip() for value in plan.source_extraction_result_ids if value.strip()
+    }
+    requested_source_keys = {
+        value.strip() for value in plan.source_keys if value.strip()
+    }
+    return (
+        not requested_nodes.issubset({artifact.node_id for artifact in selected_artifacts})
+        or not requested_source_keys.issubset({artifact.source_key for artifact in selected_artifacts})
+        or not requested_source_ids.issubset({artifact.extraction_result_id for artifact in selected_artifacts})
+    )
 
+
+def _row_source_plan_errors(plan: FlowOutputProjectionPlan) -> list[str]:
     errors: list[str] = []
-    warnings: list[str] = list(bundle.warnings)
-    if plan.selection_mode == "selected_fields":
-        from src.lib.flows.selected_export import selected_export_errors
-        errors.extend(selected_export_errors(bundle, plan))
-    if _retired_source_snapshot(bundle, plan):
-        if len({column.key for column in plan.columns}) != len(plan.columns):
-            errors.append("Projection column keys must be unique")
-        return errors, warnings, list(plan.columns)
-    all_rows = bundle.rows_for_source(plan.row_source)
-    rows = _rows_for_plan(bundle, plan)
     if plan.format == "tsv" and plan.row_source == "artifact":
         errors.append(
             "Artifact-summary rows cannot be used for curation TSV exports; "
@@ -3038,6 +3038,77 @@ def validate_projection_plan(
         errors.append("row_strategy is only supported with row_source='object'.")
     if (plan.source_extraction_result_ids or plan.source_keys) and plan.row_source != "object":
         errors.append("source selection is only supported with row_source='object'.")
+    if plan.max_rows is not None and (plan.max_rows < 1 or plan.max_rows > MAX_PROJECTION_ROWS):
+        errors.append(f"max_rows must be between 1 and {MAX_PROJECTION_ROWS}.")
+    if plan.group_by and plan.format in {"csv", "tsv"}:
+        errors.append(
+            f"group_by is not supported for {plan.format.upper()} projections; "
+            "use sort/group columns in a flat export or choose JSON/chat output."
+        )
+    if plan.group_by and plan.format == "json" and plan.json_shape != "grouped":
+        errors.append("JSON projection group_by requires json_shape='grouped'.")
+    if plan.json_shape == "grouped" and not plan.group_by:
+        errors.append("json_shape='grouped' requires at least one group_by field.")
+    return errors
+
+
+def _all_retired_projection_result(
+    plan: FlowOutputProjectionPlan,
+    columns: Sequence[FlowOutputColumnSpec],
+    warnings: Sequence[str],
+) -> FlowOutputProjectionResult:
+    return FlowOutputProjectionResult(
+        format=plan.format,
+        row_source=plan.row_source,
+        columns=list(columns),
+        rows=[],
+        total_count=0,
+        empty_reason="all_records_retired",
+        warnings=[*warnings, _ALL_RETIRED_WARNING],
+    )
+
+
+def _retired_source_snapshot(
+    bundle: FlowOutputArtifactBundle,
+    plan: FlowOutputProjectionPlan,
+) -> bool:
+    """Preview only; finalization independently verifies the saved publications."""
+    artifacts = _plan_artifacts(bundle, plan)
+    if not artifacts or _plan_missing_requested_sources(plan, artifacts):
+        return False
+    return all(
+        artifact.is_canonical_curation_data
+        and artifact.selected_projection is not None
+        and _counts_are_all_retired(artifact.record_counts)
+        and not artifact.rows_by_source.get("object", [])
+        for artifact in artifacts
+    )
+
+
+def validate_projection_plan(
+    bundle: FlowOutputArtifactBundle,
+    plan: FlowOutputProjectionPlan,
+    *,
+    _allow_retired_snapshot: bool = True,
+) -> tuple[list[str], list[str], list[FlowOutputColumnSpec]]:
+    """Validate a projection plan and return errors, warnings, and concrete columns."""
+
+    errors: list[str] = []
+    warnings: list[str] = list(bundle.warnings)
+    if plan.selection_mode == "selected_fields":
+        from src.lib.flows.selected_export import selected_export_errors
+        errors.extend(selected_export_errors(bundle, plan))
+    elif plan.selected_sources:
+        available_nodes = {artifact.node_id for artifact in bundle.artifacts}
+        if not {source.node_id for source in plan.selected_sources}.issubset(available_nodes):
+            errors.append("Requested source is unavailable; an absent source is not an empty result")
+    errors.extend(_row_source_plan_errors(plan))
+    if _allow_retired_snapshot and _retired_source_snapshot(bundle, plan):
+        if len({column.key for column in plan.columns}) != len(plan.columns):
+            errors.append("Projection column keys must be unique")
+        return errors, warnings, list(plan.columns)
+    all_rows = bundle.rows_for_source(plan.row_source)
+    rows = _rows_for_plan(bundle, plan)
     requested_source_ids = {
         source_id.strip()
         for source_id in plan.source_extraction_result_ids
@@ -3095,9 +3166,6 @@ def validate_projection_plan(
         warnings.append(
             "Projected one literal-only row because no upstream flow artifacts were available."
         )
-
-    if plan.max_rows is not None and (plan.max_rows < 1 or plan.max_rows > MAX_PROJECTION_ROWS):
-        errors.append(f"max_rows must be between 1 and {MAX_PROJECTION_ROWS}.")
 
     available_refs = _field_refs_for_rows(rows) if rows else bundle.field_refs_for_source(plan.row_source)
     if plan.selection_mode == "selected_fields":
@@ -3216,15 +3284,6 @@ def validate_projection_plan(
             context="Group by",
         )
     errors.extend(_override_errors(bundle, plan, rows, columns))
-    if plan.group_by and plan.format in {"csv", "tsv"}:
-        errors.append(
-            f"group_by is not supported for {plan.format.upper()} projections; "
-            "use sort/group columns in a flat export or choose JSON/chat output."
-        )
-    if plan.group_by and plan.format == "json" and plan.json_shape != "grouped":
-        errors.append("JSON projection group_by requires json_shape='grouped'.")
-    if plan.json_shape == "grouped" and not plan.group_by:
-        errors.append("json_shape='grouped' requires at least one group_by field.")
 
     return errors, warnings, columns
 
@@ -3620,20 +3679,23 @@ def apply_projection_plan(
     plan: FlowOutputProjectionPlan,
     *, preview_limit: int | None = None,
     render_display: bool = True,
+    _allow_retired_snapshot: bool = True,
 ) -> FlowOutputProjectionResult:
     """Project rows; non-JSON cells become display text (``value_display``).
 
     JSON output always keeps the raw structured values. Inspection tools pass
     ``render_display=False`` to see the stored values.
     """
-    errors, warnings, columns = validate_projection_plan(bundle, plan)
+    errors, warnings, columns = validate_projection_plan(
+        bundle,
+        plan,
+        _allow_retired_snapshot=_allow_retired_snapshot,
+    )
     if errors:
         raise ValueError("; ".join(errors))
 
-    if _retired_source_snapshot(bundle, plan):
-        return FlowOutputProjectionResult(format=plan.format, row_source=plan.row_source,
-            columns=columns, rows=[], total_count=0, empty_reason="all_records_retired",
-            warnings=[*warnings, "All records were explicitly retired; original records and decisions remain in history."])
+    if _allow_retired_snapshot and _retired_source_snapshot(bundle, plan):
+        return _all_retired_projection_result(plan, columns, warnings)
     rows = _rows_for_plan(bundle, plan)
     set_aside_keys, left_out, set_aside_kept = _set_aside_rows(bundle, plan)
     all_set_aside = False
@@ -3982,30 +4044,34 @@ def finalize_output_projection(
         )
         verified_counts.append(verified_envelope.metadata.get("record_counts"))
         verified_empty.append(not verified_envelope.extracted_objects)
-    all_retired = (len(verified_counts) == len(selected_artifacts)
-        and bool(verified_counts) and all(verified_empty) and all(
-            counts is not None and counts["active"] == 0 and counts["retired"] > 0
-            for counts in verified_counts))
+    all_retired = (
+        len(verified_counts) == len(selected_artifacts)
+        and bool(verified_counts)
+        and all(verified_empty)
+        and all(_counts_are_all_retired(counts) for counts in verified_counts)
+    )
     if all_retired:
+        errors: list[str] = []
         if plan.selection_mode == "selected_fields":
             from src.lib.flows.selected_export import selected_export_errors
-            errors = selected_export_errors(bundle, plan)
-            if errors:
-                raise ValueError("; ".join(errors))
+            errors.extend(selected_export_errors(bundle, plan))
+        errors.extend(_row_source_plan_errors(plan))
         if len({column.key for column in plan.columns}) != len(plan.columns):
-            raise ValueError("Projection column keys must be unique")
-        requested_nodes = {source.node_id for source in plan.selected_sources}
-        if (not requested_nodes.issubset({artifact.node_id for artifact in selected_artifacts})
-                or not set(plan.source_keys).issubset({artifact.source_key for artifact in selected_artifacts})
-                or not set(plan.source_extraction_result_ids).issubset({artifact.extraction_result_id for artifact in selected_artifacts})):
+            errors.append("Projection column keys must be unique")
+        if errors:
+            raise ValueError("; ".join(errors))
+        if _plan_missing_requested_sources(plan, selected_artifacts):
             raise ValueError("Requested source is unavailable; an absent source is not an empty result")
         # There are intentionally no row-derived fields to discover or resolve.
         # Preserve requested headers without inventing a record or source value.
-        result = FlowOutputProjectionResult(format=plan.format, row_source=plan.row_source,
-            columns=plan.columns, rows=[], total_count=0, empty_reason="all_records_retired",
-            warnings=["All records were explicitly retired after review; original records and decisions remain in history."])
+        result = _all_retired_projection_result(plan, plan.columns, bundle.warnings)
     else:
-        result = apply_projection_plan(bundle, plan, render_display=True)
+        result = apply_projection_plan(
+            bundle,
+            plan,
+            render_display=True,
+            _allow_retired_snapshot=False,
+        )
     result.selection_manifests = [
         dict(artifact.selected_projection) for artifact in selected_artifacts
         if artifact.selected_projection is not None

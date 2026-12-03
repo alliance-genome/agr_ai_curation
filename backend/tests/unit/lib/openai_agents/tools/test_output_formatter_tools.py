@@ -1566,6 +1566,89 @@ async def test_all_retired_source_saves_an_explicit_empty_file(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_all_retired_evidence_preview_and_finalize_agree(monkeypatch):
+    from src.lib.flows.output_projection import FlowOutputArtifact, FlowOutputArtifactBundle
+    counts = {"active": 0, "retired": 2, "pending": 0}
+    bundle = FlowOutputArtifactBundle(
+        flow_name="retired",
+        authorization_user_id="owner",
+        default_row_source="object",
+        artifacts=[
+            FlowOutputArtifact(
+                node_id="source",
+                source_key="source",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "publication"},
+                record_counts=counts,
+                rows_by_source={
+                    "object": [],
+                    "evidence": [
+                        {
+                            "artifact.source_key": "source",
+                            "evidence.evidence_record_id": "ev-1",
+                            "evidence.quote": "Retained quote",
+                        }
+                    ],
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "src.lib.validation_history.projection.read_published_projection",
+        lambda *args, **kwargs: (
+            SimpleNamespace(metadata={"record_counts": counts}, extracted_objects=[]),
+            {"ready": True},
+        ),
+    )
+    saved = []
+
+    async def save(output_format, projection, filename_hint, formatter_agent_id):
+        saved.append(projection)
+        return {
+            "file_id": "empty-evidence",
+            "filename": "empty-evidence.csv",
+            "format": "csv",
+            "size_bytes": 6,
+            "download_url": "/download/empty-evidence",
+        }
+
+    tools = build_output_formatter_tools(
+        bundle=bundle,
+        output_format="csv",
+        formatter_agent_id="csv_formatter",
+        save_projected_output=save,
+    )
+    plan_json = json.dumps(
+        {
+            "format": "csv",
+            "row_source": "evidence",
+            "columns": [{"key": "quote", "header": "Quote", "field_ref": "evidence.quote"}],
+        }
+    )
+
+    preview = await _invoke(_tool_by_name(tools, "preview_output_projection"), {"plan_json": plan_json})
+    assert preview["status"] == "ok"
+    assert preview["preview"]["status"] == "ok"
+    assert preview["preview"]["preview_rows"] == []
+    assert preview["preview"]["total_count"] == 0
+    assert [column["header"] for column in preview["preview"]["columns"]] == ["Quote"]
+    assert any("retired" in warning.lower() for warning in preview["preview"]["warnings"])
+
+    result = await _invoke(
+        _tool_by_name(tools, "finalize_and_save"),
+        {"plan_json": plan_json, "filename_hint": "empty-evidence"},
+    )
+    assert result["status"] == "ok"
+    assert result["projection_summary"]["empty_reason"] == "all_records_retired"
+    assert len(saved) == 1
+    assert saved[0].rows == []
+    assert saved[0].total_count == 0
+    assert saved[0].columns[0].header == "Quote"
+    assert saved[0].empty_reason == "all_records_retired"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("output_format", ["csv", "tsv", "json"])
 async def test_evidence_requirement_defaults_repairs_and_rendered_files(output_format, published_formatter_sources):
     from src.lib.openai_agents.tools.file_output_tools import _projection_content_for_file_type
