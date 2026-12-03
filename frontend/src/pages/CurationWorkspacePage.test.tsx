@@ -753,6 +753,7 @@ describe('CurationWorkspacePage', () => {
 
   it.each(['pending', 'failed'])('keeps a %s draft edit when a stale workspace regains focus', async (status) => {
     const workspace = buildWorkspace()
+    workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
     workspace.session.current_candidate_id = 'candidate-pending'
     workspace.active_candidate_id = 'candidate-pending'
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
@@ -765,6 +766,8 @@ describe('CurationWorkspacePage', () => {
 
     const { queryClient } = renderPage('/curation/session-1/candidate-pending')
     const row = await screen.findByRole('row', { name: /Pending candidate/i })
+    const tsv = screen.getByRole('button', { name: 'Download TSV' })
+    const json = screen.getByRole('button', { name: 'Download JSON' })
     fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
     fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
@@ -772,6 +775,8 @@ describe('CurationWorkspacePage', () => {
     if (status === 'failed') {
       await screen.findAllByText(/Your draft changes remain local/)
     }
+    expect(tsv).toBeDisabled()
+    expect(json).toBeDisabled()
 
     const key = ['curation-workspace', 'session-1']
     const draftValue = () => queryClient.getQueryData<CurationWorkspace>(key)?.candidates[1].draft.fields[0].value
@@ -1176,6 +1181,10 @@ describe('CurationWorkspacePage', () => {
   it('downloads the format advertised by the adapter and reports blocked reviews', async () => {
     const workspace = buildWorkspace()
     workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
+    // A saved manual edit keeps dirty=true when its value differs from its seed.
+    const savedField = workspace.candidates[1].draft.fields[0]
+    savedField.value = 'APOE2'
+    savedField.dirty = true
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
     const createObjectURL = vi.fn(() => 'blob:accepted-tags')
     const revokeObjectURL = vi.fn()
@@ -1197,7 +1206,9 @@ describe('CurationWorkspacePage', () => {
         submission: { readiness: [{ ready: false, blocking_reasons: ['The selection changed.'] }], payload: null },
       })
       renderPage('/curation/session-1')
-      await userEvent.click(await screen.findByRole('button', { name: 'Download TSV' }))
+      const tsvButton = await screen.findByRole('button', { name: 'Download TSV' })
+      expect(tsvButton).toBeEnabled()
+      await userEvent.click(tsvButton)
       expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledWith({
         session_id: 'session-1', mode: 'export', target_key: 'table', include_payload: true,
         expected_envelope_revisions: {},
@@ -1642,6 +1653,7 @@ describe('CurationWorkspacePage', () => {
 
   it('submits the selected-candidate toolbar Accept action through the workspace decision service', async () => {
     const workspace = buildWorkspace()
+    workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
     workspace.candidates[1] = {
       ...workspace.candidates[1],
       validation: {
@@ -1689,7 +1701,8 @@ describe('CurationWorkspacePage', () => {
         metadata: {},
       },
     }
-    serviceMocks.submitCurationCandidateDecision.mockResolvedValue(decision)
+    const pendingDecision = createDeferredPromise<typeof decision>()
+    serviceMocks.submitCurationCandidateDecision.mockReturnValue(pendingDecision.promise)
     const savedPendingCandidate = {
       ...workspace.candidates[1],
       draft: {
@@ -1698,7 +1711,7 @@ describe('CurationWorkspacePage', () => {
         fields: workspace.candidates[1].draft.fields.map((field) => ({
           ...field,
           value: 'APOE2',
-          dirty: false,
+          dirty: true,
         })),
       },
     }
@@ -1725,6 +1738,8 @@ describe('CurationWorkspacePage', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Edit/ })).not.toBeInTheDocument()
     })
+    const download = screen.getByRole('button', { name: 'Download JSON' })
+    expect(download).toBeEnabled()
     fireEvent.click(screen.getByRole('button', { name: 'Accept Pending candidate' }))
 
     await waitFor(() => {
@@ -1739,6 +1754,9 @@ describe('CurationWorkspacePage', () => {
         '/curation/session-1/candidate-pending',
       )
     })
+    expect(download).toBeDisabled()
+    await act(async () => pendingDecision.resolve(decision))
+    expect(download).toBeEnabled()
     expect(queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])?.action_log)
       .toEqual([saveLog, decision.action_log_entry])
     expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)

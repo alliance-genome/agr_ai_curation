@@ -41,6 +41,13 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
         export_context = export_context.model_copy(deep=True)
         evidence_by_envelope = _select_tag_evidence(export_context)
         if target_key == DEFAULT_JSON_BUNDLE_TARGET_KEY:
+            for candidate in export_context.domain_envelope_candidates:
+                # These display fields describe the row at materialization. The
+                # published object supplies the values and evidence links now.
+                candidate.pop("display_label", None)
+                candidate.pop("secondary_label", None)
+                if "metadata" in candidate:
+                    candidate["metadata"].pop("candidate_metadata", None)
             return super().build_export_bundle(
                 mode=mode, target_key=target_key, export_context=export_context
             )

@@ -637,7 +637,7 @@ function CurationWorkspacePageContent({
                       sessionId={workspace.session.session_id}
                       formats={workspace.session.workspace_download_formats}
                       candidates={candidates}
-                      disabled={hasUnsavedEnvelopeChanges || decisionPending}
+                      disabled={autosave.hasPendingEdits || decisionPending}
                     />
                   )}
                   <Button

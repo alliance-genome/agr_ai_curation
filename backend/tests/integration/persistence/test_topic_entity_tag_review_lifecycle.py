@@ -255,7 +255,16 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
         assert bundle.payload.candidate_ids == [decision.candidate.candidate_id]
         assert "Pending tag" not in bundle.payload.payload_text
         assert "Rejected tag" not in bundle.payload.payload_text
-        tag = json.loads(bundle.payload.payload_text)["domain_envelope_candidates"][0]["payload"]
+        exported = json.loads(bundle.payload.payload_text)
+        candidate, = exported["domain_envelope_candidates"]
+        snapshot, = exported["domain_envelopes"]
+        published_object, = snapshot["extracted_objects"]
+        assert candidate["projection_ref"]["envelope_revision"] == snapshot["envelope_revision"] == row.revision
+        assert "candidate_metadata" not in candidate["metadata"]
+        assert "display_label" not in candidate
+        assert "secondary_label" not in candidate
+        assert candidate["payload"] == candidate["object"]["payload"] == published_object["payload"]
+        tag = candidate["payload"]
         assert tag["note"] == note
         assert tag["negated"] is True
         assert tag["rationale"] == "No expression data."
