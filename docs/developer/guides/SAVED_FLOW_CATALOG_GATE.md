@@ -37,6 +37,10 @@ and that the current catalog omits it. The saved-flow regression in
 with that ID reports “no longer available.” Curators can choose an available
 agent for the step in Flow Builder.
 
+On upgrade, revision `f1649a1b2c3d` deactivates active custom agents that use
+the retired `DiseaseValidationResult` schema. It preserves their execution
+revisions and saved flows. Startup sync deactivates the retired system agent.
+
 ## Changing the catalog
 
 1. Keep historical fixtures unchanged. Do not regenerate an old baseline to
