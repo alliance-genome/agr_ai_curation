@@ -867,5 +867,55 @@ describe('DocumentDetailsDialog', () => {
       });
       expect(onDelete).not.toHaveBeenCalled();
     });
+
+    it('scrolls and focuses the Files section when opened with focusSection="files" and cached details', async () => {
+      const scrollIntoViewMock = vi.fn();
+      const originalScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      const cachedSummary = {
+        ...providerDocument.document,
+        embeddingStatus: 'completed',
+        vectorCount: 10,
+      };
+
+      try {
+        const view = render(
+          <DocumentDetailsDialog
+            open={false}
+            documentId="doc-provider"
+            documentSummary={cachedSummary}
+            focusSection={null}
+            onClose={vi.fn()}
+          />,
+        );
+
+        view.rerender(
+          <DocumentDetailsDialog
+            open={true}
+            documentId="doc-provider"
+            documentSummary={cachedSummary}
+            focusSection="files"
+            onClose={vi.fn()}
+          />,
+        );
+
+        const filesSection = await screen.findByTestId('document-details-files-section');
+        await waitFor(() => {
+          expect(filesSection).toHaveFocus();
+        });
+        expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'nearest' });
+      } finally {
+        Element.prototype.scrollIntoView = originalScrollIntoView;
+      }
+    });
   });
 });

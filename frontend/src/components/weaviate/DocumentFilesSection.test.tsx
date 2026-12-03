@@ -29,6 +29,7 @@ import removalCheckFixture from '@/test/fixtures/supplements/removal_check.json'
 import supplementAddMetadataFixture from '@/test/fixtures/supplements/supplement_add_metadata.json'
 import supplementWaitMetadataFixture from '@/test/fixtures/supplements/supplement_wait_metadata.json'
 
+import DocumentDownloadDialog from './DocumentDownloadDialog'
 import DocumentFilesSection, {
   PAPER_SOURCE_FILES_STALE_MS,
   clearPendingAddJobIds,
@@ -4448,6 +4449,178 @@ describe('DocumentFilesSection (Library Remove)', () => {
       await waitFor(() => {
         expect(screen.queryByText('Could not download made-up-paper.pdf.')).not.toBeInTheDocument()
       })
+    })
+
+    it('parses RFC 5987 language-tagged filenames, falls back to quoted escaped filenames, and removes the hidden anchor if click throws', async () => {
+      const user = userEvent.setup()
+      const createObjectUrlSpy = vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:cd-test')
+      const revokeObjectUrlSpy = vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => undefined)
+      const downloadedNames: string[] = []
+      let shouldThrowOnClick = false
+      const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        downloadedNames.push(this.download)
+        if (shouldThrowOnClick) {
+          throw new Error('click blocked')
+        }
+      })
+
+      let headerValue = 'attachment; filename*=UTF-8\'en\'Table%20S1.md'
+      stubApi({
+        onDownloadFile: () =>
+          new Response('# Table S1\n', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/markdown; charset=utf-8',
+              'Content-Disposition': headerValue,
+            },
+          }),
+      })
+
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+      const mdButton = await screen.findByRole('button', { name: 'Download .md for Table_S1.xlsx' })
+      await user.click(mdButton)
+      await waitFor(() => expect(downloadedNames).toEqual(['Table S1.md']))
+
+      // Malformed RFC 5987 falls through to quoted filename with escaped quotes.
+      headerValue = 'attachment; filename*=UTF-8\'\'%E0%A4%A; filename="Table \\"S1\\".md"'
+      await user.click(mdButton)
+      await waitFor(() => expect(downloadedNames).toEqual(['Table S1.md', 'Table "S1".md']))
+
+      // Hidden anchor is still removed and object URL revoked even if anchor.click() throws.
+      shouldThrowOnClick = true
+      await user.click(mdButton)
+      expect(await screen.findByText('Could not download Table_S1.xlsx.')).toBeInTheDocument()
+      expect(document.body.querySelectorAll('a[download]')).toHaveLength(0)
+      expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(3)
+
+      anchorClickSpy.mockRestore()
+      revokeObjectUrlSpy.mockRestore()
+      createObjectUrlSpy.mockRestore()
+    })
+
+    it('completes a pending post-removal viewer refresh when Row Download Dialog populates the shared paper-files cache', async () => {
+      const user = userEvent.setup()
+      const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+      const unsubscribe = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+      const sharedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      let filesGetCount = 0
+
+      const postRemovalPayload: ViewerFilesPayload = {
+        document_id: DOCUMENT_ID,
+        files: [
+          FOUR_FILES_PAYLOAD.files[0]!,
+          FOUR_FILES_PAYLOAD.files[2]!,
+          FOUR_FILES_PAYLOAD.files[3]!,
+        ],
+      }
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          const method = (init?.method ?? 'GET').toUpperCase()
+          if (url === PAPER_FILES_URL && method === 'GET') {
+            filesGetCount += 1
+            if (filesGetCount === 1) {
+              return jsonResponse(FOUR_FILES_PAYLOAD)
+            }
+            // Fail both direct post-removal GET and immediate recovery GET so pending marker stays set.
+            if (filesGetCount <= 3) {
+              return jsonResponse({ detail: 'temporary outage' }, 503)
+            }
+            return jsonResponse(postRemovalPayload)
+          }
+          if (url === SOURCE_FILES_URL && method === 'GET') {
+            return jsonResponse(fileListingFixture)
+          }
+          if (url.startsWith(ACTIVE_JOBS_URL_PREFIX) && method === 'GET') {
+            return jsonResponse({ jobs: [], total: 0, limit: 50, offset: 0 })
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/files/${TEXT_SUPPLEMENT_FILE_ID}/removal-check` && method === 'GET') {
+            return jsonResponse(removalCheckFor('removable_plain', { file_id: TEXT_SUPPLEMENT_FILE_ID }))
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/files/${TEXT_SUPPLEMENT_FILE_ID}` && method === 'DELETE') {
+            return jsonResponse({
+              document_id: DOCUMENT_ID,
+              file_id: TEXT_SUPPLEMENT_FILE_ID,
+              removed: true,
+              cleanup_finished: true,
+              ready_file_count: 2,
+            })
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/download-info` && method === 'GET') {
+            return jsonResponse({
+              pdf_available: true,
+              pdf_size: 1024,
+              pdfx_json_available: false,
+              pdfx_json_size: null,
+              processed_json_available: true,
+              processed_json_size: 128,
+              source_markdown_available: false,
+              source_markdown_size: null,
+              viewer_mode: 'local_pdf',
+              filename: 'made-up-paper.pdf',
+            })
+          }
+          throw new Error(`Unexpected fetch: ${method} ${url}`)
+        }),
+      )
+
+      try {
+        const view = render(
+          <QueryClientProvider client={sharedClient}>
+            <DocumentFilesSection
+              documentId={DOCUMENT_ID}
+              providerLabel={PROVIDER}
+              providerShortLabel={PROVIDER_SHORT}
+              processingStatus="completed"
+              open
+              pollIntervalMs={20}
+            />
+          </QueryClientProvider>,
+        )
+
+        const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+        await waitFor(() => expect(removeButton).toBeEnabled())
+        await user.click(removeButton)
+        const confirmDialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+        await user.click(within(confirmDialog).getByRole('button', { name: 'Remove file' }))
+
+        await waitFor(() => {
+          expect(filesGetCount).toBe(3)
+          expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(true)
+        })
+        expect(viewerEvents).toHaveLength(0)
+
+        // Close Details and open Row Download Dialog on the same shared QueryClient.
+        view.rerender(
+          <QueryClientProvider client={sharedClient}>
+            <DocumentDownloadDialog
+              open
+              documentId={DOCUMENT_ID}
+              onClose={vi.fn()}
+              onOpenFilesInDetails={vi.fn()}
+            />
+          </QueryClientProvider>,
+        )
+
+        expect(await screen.findByText('This paper also has 1 supplemental file.')).toBeInTheDocument()
+        await waitFor(() => {
+          expect(viewerEvents).toHaveLength(1)
+          expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+        })
+        expect(viewerEvents[0]).toMatchObject({
+          documentId: DOCUMENT_ID,
+          refreshOnlyIfOpen: true,
+        })
+        expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+        ])
+      } finally {
+        unsubscribe()
+      }
     })
   })
 })

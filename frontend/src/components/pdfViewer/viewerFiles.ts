@@ -76,6 +76,7 @@ export class ViewerFilesContractError extends Error {
 const ROLES: readonly ViewerFileRole[] = ['main', 'supplement']
 const DISPLAY_MODES: readonly ViewerFileDisplayMode[] = ['local_pdf', 'provider_pdf_proxy', 'text']
 const STATUSES: readonly ViewerFileStatus[] = ['pending', 'ready', 'failed']
+const PAPER_FILE_DOWNLOAD_PATH_PATTERN = /^\/api\/weaviate\/documents\/[^/?#]+\/files\/[^/?#]+\/download$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -176,8 +177,14 @@ export function parseViewerFile(value: unknown): ViewerFile {
   if (file.content_url !== null && (!pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready PDF file has a content URL')
   }
-  if (file.download_url !== null && (!isDownloadableDisplayMode(file.display_mode) || file.status !== 'ready')) {
-    throw new ViewerFilesContractError('Only a ready local PDF or text file has a download URL')
+  const downloadable = isDownloadableDisplayMode(file.display_mode) && file.status === 'ready'
+  if (downloadable ? file.download_url === null : file.download_url !== null) {
+    throw new ViewerFilesContractError(
+      'Only a ready local PDF or text file has a download URL, and it always has one',
+    )
+  }
+  if (file.download_url !== null && !PAPER_FILE_DOWNLOAD_PATH_PATTERN.test(file.download_url)) {
+    throw new ViewerFilesContractError('Viewer file field "download_url" must be a paper file download path')
   }
   if (file.text_url !== null && (pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready text file has a text URL')

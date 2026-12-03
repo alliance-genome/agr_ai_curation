@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -23,8 +23,7 @@ import {
   Article,
 } from '@mui/icons-material';
 import { useQuery } from '@tanstack/react-query';
-import { fetchViewerFiles } from '@/components/pdfViewer/viewerFiles';
-import { paperFilesQueryKey } from './DocumentFilesSection';
+import { fetchPaperFilesForQuery, paperFilesQueryKey } from './DocumentFilesSection';
 import {
   LIBRARY_DOWNLOAD_TEXT,
   supplementalFilesDownloadNoticeText,
@@ -54,11 +53,14 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
 }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [artifactDownloadError, setArtifactDownloadError] = useState<string | null>(null);
   const [downloadableFiles, setDownloadableFiles] = useState<DownloadableFile[]>([]);
+  const openGenerationRef = useRef(0);
+  const artifactDownloadControllersRef = useRef<Set<AbortController>>(new Set());
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(documentId ?? ''),
-    queryFn: ({ signal }) => fetchViewerFiles(documentId!, signal),
+    queryFn: ({ signal }) => fetchPaperFilesForQuery(documentId!, signal),
     enabled: open && Boolean(documentId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -73,6 +75,14 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
   );
 
   useEffect(() => {
+    openGenerationRef.current += 1;
+    const controllers = artifactDownloadControllersRef.current;
+    for (const activeController of controllers) {
+      activeController.abort();
+    }
+    controllers.clear();
+    setArtifactDownloadError(null);
+
     if (!open || !documentId) {
       setLoading(false);
       setError(null);
@@ -163,17 +173,30 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
 
     return () => {
       controller.abort();
+      openGenerationRef.current += 1;
+      for (const activeController of controllers) {
+        activeController.abort();
+      }
+      controllers.clear();
     };
   }, [open, documentId]);
 
   const handleDownload = async (fileType: string) => {
-    if (!documentId) return;
+    if (!open || !documentId) return;
+
+    const openGeneration = openGenerationRef.current;
+    const controller = new AbortController();
+    artifactDownloadControllersRef.current.add(controller);
+    setArtifactDownloadError(null);
 
     try {
       const response = await fetch(
         `/api/weaviate/documents/${documentId}/download/${fileType}`,
-        { method: 'GET' }
+        { method: 'GET', credentials: 'same-origin', signal: controller.signal }
       );
+      if (controller.signal.aborted || openGenerationRef.current !== openGeneration) {
+        return;
+      }
 
       if (!response.ok) {
         throw new Error(`Failed to download ${fileType}`);
@@ -192,17 +215,35 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
 
       // Create blob and download
       const blob = await response.blob();
+      if (controller.signal.aborted || openGenerationRef.current !== openGeneration) {
+        return;
+      }
       const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.style.display = 'none';
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
+      let a: HTMLAnchorElement | null = null;
+      try {
+        a = document.createElement('a');
+        a.style.display = 'none';
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+      } finally {
+        a?.remove();
+        window.URL.revokeObjectURL(url);
+      }
     } catch (err) {
-      setError(`Failed to download ${fileType}: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      if (
+        controller.signal.aborted
+        || openGenerationRef.current !== openGeneration
+        || (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setArtifactDownloadError(
+        `Failed to download ${fileType}: ${err instanceof Error ? err.message : 'Unknown error'}`,
+      );
+    } finally {
+      artifactDownloadControllersRef.current.delete(controller);
     }
   };
 
@@ -236,6 +277,15 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
           </Alert>
         ) : (
           <>
+            {artifactDownloadError && (
+              <Alert
+                severity="error"
+                onClose={() => setArtifactDownloadError(null)}
+                sx={{ mb: 2 }}
+              >
+                {artifactDownloadError}
+              </Alert>
+            )}
             <Typography
               variant="body2"
               sx={{
@@ -287,27 +337,27 @@ const DocumentDownloadDialog: React.FC<DocumentDownloadDialogProps> = ({
                 </ListItem>
               ))}
             </List>
-            {readySupplementCount > 0 && (
-              <Alert
-                severity="info"
-                sx={{ mt: 2, alignItems: 'center' }}
-                action={
-                  onOpenFilesInDetails && documentId ? (
-                    <Button
-                      size="small"
-                      color="inherit"
-                      onClick={() => onOpenFilesInDetails(documentId)}
-                      sx={{ whiteSpace: 'nowrap' }}
-                    >
-                      {LIBRARY_DOWNLOAD_TEXT.openFilesInDetailsButton}
-                    </Button>
-                  ) : undefined
-                }
-              >
-                {supplementalFilesDownloadNoticeText(readySupplementCount)}
-              </Alert>
-            )}
           </>
+        )}
+        {readySupplementCount > 0 && (
+          <Alert
+            severity="info"
+            sx={{ mt: 2, alignItems: 'center' }}
+            action={
+              onOpenFilesInDetails && documentId ? (
+                <Button
+                  size="small"
+                  color="inherit"
+                  onClick={() => onOpenFilesInDetails(documentId)}
+                  sx={{ whiteSpace: 'nowrap' }}
+                >
+                  {LIBRARY_DOWNLOAD_TEXT.openFilesInDetailsButton}
+                </Button>
+              ) : undefined
+            }
+          >
+            {supplementalFilesDownloadNoticeText(readySupplementCount)}
+          </Alert>
         )}
       </DialogContent>
       <DialogActions>

@@ -118,7 +118,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const [deleting, setDeleting] = React.useState(false);
   const deleteInFlightRef = React.useRef(false);
   const deleteConfirmConsumedRef = React.useRef(true);
-  const filesSectionRef = React.useRef<HTMLDivElement | null>(null);
+  const [filesSectionNode, setFilesSectionNode] = React.useState<HTMLDivElement | null>(null);
   const focusedFilesForDocRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
@@ -160,21 +160,38 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const fetchErrorMessage = error instanceof Error ? error.message : null;
   const isInitialLoading = !details && (isLoading || isFetching);
 
+  const focusFilesSection = React.useCallback((force = false) => {
+    if (!open || focusSection !== 'files' || !documentId || !details || !filesSectionNode) {
+      return;
+    }
+    if (!force && focusedFilesForDocRef.current === documentId) {
+      return;
+    }
+    focusedFilesForDocRef.current = documentId;
+    filesSectionNode.scrollIntoView?.({ block: 'nearest' });
+    filesSectionNode.focus?.({ preventScroll: true });
+  }, [open, focusSection, documentId, details, filesSectionNode]);
+
   React.useEffect(() => {
     if (!open || focusSection !== 'files') {
       focusedFilesForDocRef.current = null;
       return;
     }
-    if (!documentId || !details || !filesSectionRef.current) {
-      return;
+    focusFilesSection(false);
+  }, [open, focusSection, focusFilesSection]);
+
+  const handleDialogEntered = React.useCallback(() => {
+    if (
+      open
+      && focusSection === 'files'
+      && documentId
+      && details
+      && filesSectionNode
+      && !filesSectionNode.contains(document.activeElement)
+    ) {
+      focusFilesSection(true);
     }
-    if (focusedFilesForDocRef.current === documentId) {
-      return;
-    }
-    focusedFilesForDocRef.current = documentId;
-    filesSectionRef.current.scrollIntoView?.({ block: 'nearest' });
-    filesSectionRef.current.focus?.({ preventScroll: true });
-  }, [open, focusSection, documentId, details]);
+  }, [open, focusSection, documentId, details, filesSectionNode, focusFilesSection]);
 
   const handleManualRefresh = React.useCallback(() => {
     if (!documentId) {
@@ -320,6 +337,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
         onClose={deleting ? undefined : onClose}
         fullWidth
         maxWidth="md"
+        slotProps={{ transition: { onEntered: handleDialogEntered } }}
       >
         <DialogTitle sx={{ pb: 1 }}>
           <Box
@@ -401,7 +419,12 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
               </Grid>
               {documentId && (
                 <Grid size={12}>
-                  <Box ref={filesSectionRef} tabIndex={-1} sx={{ outline: 'none' }}>
+                  <Box
+                    ref={setFilesSectionNode}
+                    data-testid="document-details-files-section"
+                    tabIndex={-1}
+                    sx={{ outline: 'none' }}
+                  >
                     <DocumentFilesSection
                       documentId={documentId}
                       providerLabel={listedProviderLabel(sourceProvenance)}

@@ -74,7 +74,7 @@ describe('parseViewerFilesPayload', () => {
     expect(() => parseViewerFile(pendingPdf)).toThrow(ViewerFilesContractError)
   })
 
-  it('rejects a download URL on a non-ready or proxied file', () => {
+  it('rejects a download URL on a non-ready or proxied file, a missing download URL on a ready downloadable file, or an unexpected path', () => {
     const pendingWithDownload = {
       ...FOUR_FILES_PAYLOAD.files[3],
       download_url: '/api/weaviate/documents/d/files/f/download',
@@ -83,9 +83,24 @@ describe('parseViewerFilesPayload', () => {
       ...FOUR_FILES_PAYLOAD.files[0],
       display_mode: 'provider_pdf_proxy',
     }
+    const readyLocalPdfMissingDownload = {
+      ...FOUR_FILES_PAYLOAD.files[0],
+      download_url: null,
+    }
+    const readyTextMissingDownload = {
+      ...FOUR_FILES_PAYLOAD.files[1],
+      download_url: null,
+    }
+    const badDownloadPath = {
+      ...FOUR_FILES_PAYLOAD.files[0],
+      download_url: '/api/other/route',
+    }
 
     expect(() => parseViewerFile(pendingWithDownload)).toThrow(ViewerFilesContractError)
     expect(() => parseViewerFile(proxiedWithDownload)).toThrow(ViewerFilesContractError)
+    expect(() => parseViewerFile(readyLocalPdfMissingDownload)).toThrow(ViewerFilesContractError)
+    expect(() => parseViewerFile(readyTextMissingDownload)).toThrow(ViewerFilesContractError)
+    expect(() => parseViewerFile(badDownloadPath)).toThrow(ViewerFilesContractError)
   })
 
   it('accepts a ready proxied PDF with null download_url', () => {

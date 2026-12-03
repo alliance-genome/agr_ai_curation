@@ -255,6 +255,30 @@ function consumePendingViewerRefresh(documentId: string, expectedGeneration: num
   return true
 }
 
+/**
+ * Recovery-aware queryFn for `paperFilesQueryKey(documentId)` shared across Library dialogs.
+ * Reuses any in-flight unmount-surviving post-removal recovery request and publishes pending
+ * `refreshOnlyIfOpen` viewer refreshes so no caller shadows a pending viewer update.
+ */
+export async function fetchPaperFilesForQuery(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<ViewerFilesPayload> {
+  const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
+  if (
+    activeRecovery
+    && latestViewerRefreshGenerationByDocument.get(documentId) === activeRecovery.generation
+  ) {
+    return await activeRecovery.promise
+  }
+  const expectedGeneration = latestViewerRefreshGenerationByDocument.get(documentId) ?? 0
+  const payload = await fetchViewerFiles(documentId, signal)
+  if (consumePendingViewerRefresh(documentId, expectedGeneration)) {
+    showPaperFilesInViewer(documentId, payload.files, { refreshOnlyIfOpen: true })
+  }
+  return payload
+}
+
 /** Whether a document currently has a TTL-bounded pending viewer refresh marker (for tests). */
 export function hasPendingViewerRefresh(documentId: string): boolean {
   pruneStalePendingViewerRefreshes()
@@ -408,22 +432,22 @@ function parseAttachmentFilename(headerValue: string | null): string | null {
   if (!headerValue) {
     return null
   }
-  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(headerValue)
+  const utf8Match = /filename\*=UTF-8'[^']*'([^;]+)/i.exec(headerValue)
   if (utf8Match?.[1]) {
-    let decoded = utf8Match[1].trim()
     try {
-      decoded = decodeURIComponent(decoded)
+      const decoded = decodeURIComponent(utf8Match[1].trim())
+      const base = basenameOnly(decoded)
+      if (base.length > 0) {
+        return base
+      }
     } catch {
-      // Keep raw RFC 5987 value if percent-decoding fails.
-    }
-    const base = basenameOnly(decoded)
-    if (base.length > 0) {
-      return base
+      // Fall through to quoted/plain filename= parameter when RFC 5987 decoding fails.
     }
   }
-  const quotedMatch = /filename="([^"]+)"/i.exec(headerValue)
+  const quotedMatch = /filename="((?:\\.|[^"\\])+)"/i.exec(headerValue)
   if (quotedMatch?.[1]) {
-    const base = basenameOnly(quotedMatch[1])
+    const unescaped = quotedMatch[1].replace(/\\(.)/g, '$1')
+    const base = basenameOnly(unescaped)
     if (base.length > 0) {
       return base
     }
@@ -474,7 +498,17 @@ function PaperFileRow({
 
   return (
     <Box component="li" sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 0.5 }}>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0, flex: 1 }}>
+      <Box
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          columnGap: 1,
+          rowGap: 0.5,
+          minWidth: 0,
+          flex: 1,
+        }}
+      >
         <Typography
           variant="body2"
           noWrap
@@ -482,6 +516,7 @@ function PaperFileRow({
           sx={{
             fontWeight: 600,
             minWidth: 0,
+            maxWidth: '100%',
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
@@ -489,14 +524,16 @@ function PaperFileRow({
         >
           {displayName}
         </Typography>
-        <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
-        <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
-        <Chip
-          size="small"
-          label={STATE_TEXT[file.status]}
-          color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
-          sx={{ flexShrink: 0 }}
-        />
+        <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 0.75 }}>
+          <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
+          <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
+          <Chip
+            size="small"
+            label={STATE_TEXT[file.status]}
+            color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
+            sx={{ flexShrink: 0 }}
+          />
+        </Box>
       </Box>
       {hasActions ? (
         <Box
@@ -1690,21 +1727,7 @@ export default function DocumentFilesSection({
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(documentId),
-    queryFn: async ({ signal }) => {
-      const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
-      if (
-        activeRecovery
-        && latestViewerRefreshGenerationByDocument.get(documentId) === activeRecovery.generation
-      ) {
-        return await activeRecovery.promise
-      }
-      const expectedGeneration = latestViewerRefreshGenerationByDocument.get(documentId) ?? 0
-      const payload = await fetchViewerFiles(documentId, signal)
-      if (consumePendingViewerRefresh(documentId, expectedGeneration)) {
-        showPaperFilesInViewer(documentId, payload.files, { refreshOnlyIfOpen: true })
-      }
-      return payload
-    },
+    queryFn: ({ signal }) => fetchPaperFilesForQuery(documentId, signal),
     enabled: open,
     retry: false,
     refetchOnWindowFocus: false,
@@ -2113,10 +2136,15 @@ export default function DocumentFilesSection({
     }
 
     const displayName = fileDisplayLabel(file)
+    const expectedDownloadPath = `/api/weaviate/documents/${documentId}/files/${file.file_id}/download`
     let safeDownloadUrl: string
     try {
       safeDownloadUrl = normalizePdfViewerDocumentUrl(file.download_url, window.location.origin)
     } catch {
+      setDownloadError(downloadFileFailedText(displayName))
+      return
+    }
+    if (safeDownloadUrl !== expectedDownloadPath) {
       setDownloadError(downloadFileFailedText(displayName))
       return
     }
@@ -2169,15 +2197,16 @@ export default function DocumentFilesSection({
         parseAttachmentFilename(response.headers.get('Content-Disposition'))
         ?? fallbackDownloadFilename(file)
       const objectUrl = window.URL.createObjectURL(blob)
+      let anchor: HTMLAnchorElement | null = null
       try {
-        const anchor = document.createElement('a')
+        anchor = document.createElement('a')
         anchor.style.display = 'none'
         anchor.href = objectUrl
         anchor.download = filename
         document.body.appendChild(anchor)
         anchor.click()
-        document.body.removeChild(anchor)
       } finally {
+        anchor?.remove()
         window.URL.revokeObjectURL(objectUrl)
       }
     } catch (error) {
