@@ -1449,11 +1449,10 @@ def test_tmem67_gene_expression_e2e_repairs_exports_and_records_submission_histo
     assert patch_payload["accepted"] is True
     assert patch_payload["previous_revision"] == expected_envelope_revision
     assert patch_payload["envelope_revision"] == repaired_envelope_revision
-    assert (
-        patch_payload["candidate"]["projection_ref"]["envelope_revision"]
-        == repaired_envelope_revision
-    )
-    assert patch_payload["candidate"]["normalized_payload"] == {}
+    repaired_candidate = _candidate_for_object_type(patch_payload, GENE_EXPRESSION_OBJECT_TYPE)
+    assert repaired_candidate["candidate_id"] == candidate_id
+    assert repaired_candidate["projection_ref"]["envelope_revision"] == repaired_envelope_revision
+    assert repaired_candidate["normalized_payload"] == {}
     assert patch_payload["history_event_ids"]
 
     # A source edit invalidates affected ancestry; it does not silently rerun
