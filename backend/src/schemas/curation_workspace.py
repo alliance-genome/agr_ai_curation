@@ -25,6 +25,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from src.schemas.domain_envelope import DomainEnvelopeStatus, validate_field_path_syntax
+from src.schemas.domain_validator import CandidateSearchSummary
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
 from src.schemas.viewer_files import ViewerFileRef
 
@@ -128,6 +129,9 @@ class ValidationCandidateMatch(BaseModel):
 
     model_config = ConfigDict(extra='forbid')
 
+    scientific_assessment: dict[str, Any] | None = Field(
+        default=None, description="Validator disposition, explanation and supporting evidence references",
+    )
     label: Optional[str] = Field(
         default=None,
         description="Display label for the candidate match, when the validator gave one",
@@ -167,6 +171,9 @@ class FieldValidationResult(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     status: FieldValidationStatus = Field(description="Field validation outcome")
+    candidate_searches: dict[str, CandidateSearchSummary] = Field(
+        default_factory=dict, description="Candidate search accounting keyed by validator request ID",
+    )
     resolver: Optional[str] = Field(
         default=None,
         description="Resolver key or service name that produced the validation result",

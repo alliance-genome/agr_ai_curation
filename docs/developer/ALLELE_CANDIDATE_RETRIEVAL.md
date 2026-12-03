@@ -1,6 +1,6 @@
 # Bounded allele candidate retrieval
 
-`agr-curation-api-client==0.15.1` owns the rich database search and detail queries.
+`agr-curation-api-client==0.16.0` owns the rich database search and detail queries.
 The Alliance tool uses the same retrieval path for single and bulk allele searches,
 and the rich detail API for `get_allele_by_id`. Existing exact-symbol lookup remains
 available. A search candidate is not a confirmed paper identity, even when unique.
@@ -11,7 +11,11 @@ structured impact such as `conditional_ready` as `allele_functional_impact`.
 Gene relationships and taxon constrain eligibility; attribution and impact rank
 eligible candidates before the discovery cutoff. No source-specific identifier is
 special-cased. Missing facts remain unknown. If literal discovery returns nothing without a gene scope, the
-existing bounded trigram search remains available; failures are not empty results.
+bounded trigram search reports both its retrieval method and any unsupported
+attribution or impact hints in coverage and the lookup message. An exact synonym
+or record ID alone cannot identify the line used in a paper. When source clues
+remain unexplained, a validator can continue with a verified gene alone, or
+combine it with source-backed literal design text and ranking hints.
 
 The default discovery budget is 200, while the default display is 20. Both can be
 tuned separately (see `AGR_ALLELE_*` settings in `.env.example`). Discovery bounds
@@ -22,11 +26,18 @@ canonical tracking projections retain only compact identity/match metadata.
 
 `coverage` describes discovered and displayed counts, their respective caps, and
 missing detail rows. A capped count is never an exact database total. Bulk response
-caps update each affected input's coverage. Validators are instructed to copy the
-provider coverage into their saved lookup attempts and explain meaningful limits;
-materialization preserves this metadata for review. This records the validator's
-reported evidence, not a guarantee that an LLM inspected every candidate. No new
-model calls or compulsory full pagination are introduced.
+caps update each affected input's coverage. The runtime saves the provider's coverage for each
+lookup. Its allele result also includes a request-level `search_summary`.
+Discovered and displayed counts include repeat observations across calls.
+Assessed counts explicit assessments of record references. Retained and
+resolved count distinct identifiers. A cap, a failed search or an unassessed
+row leaves the search incomplete even when independent evidence resolves the
+identity. All assessed candidates keep their dispositions and explanations,
+including exclusions. Only selected or plausible records enter `allele_candidates`.
+
+The result schema change requires a new authenticated validation and review
+round to replay an older allele recipe. Previously published snapshots remain
+readable under the validation history contract.
 
 Regression coverage includes literal FlyBase notation, single/bulk parity, explicit
 scope and separate clues, candidate uncertainty, compact projections, source outage

@@ -99,14 +99,19 @@ def capture_lookup(contract, tool_name, arguments, payload):
     if status not in outcomes:
         raise ValueError(f"Unsupported lookup outcome from {tool_name}: {status}")
     outcome = outcomes[status]
-    failed = outcome in {"error", "blocked"}
-    entries = [] if failed else source_record_entries(tool_name, payload)
+    method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
+    data = payload.get("data")
+    grouped = isinstance(data, dict) and isinstance(data.get("items"), list)
+    allele_groups = grouped and method == "search_alleles_bulk" and contract.result_schema.__name__ == "AlleleResultEnvelope"
+    # Partial allele retrieval can return authoritative rows along with a transient failure.
+    partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
+    has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles
+    entries = source_record_entries(tool_name, payload) if has_records else []
     count = payload.get("returned_count", len(entries))
     if type(count) is not int or count < len(entries):
         raise ValueError("Lookup returned_count must be a nonnegative count of returned records")
     if count == 0 and outcome == "success":
         outcome = "not_found"
-    method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
     coverage = deepcopy(payload.get("coverage"))
     if tool_name == "go_api_call":
         coverage = {key: deepcopy(payload[key]) for key in (
@@ -117,13 +122,21 @@ def capture_lookup(contract, tool_name, arguments, payload):
                                      message=payload.get("message"))
     # Bulk groups carry their original input. Partition those groups before
     # assigning record references, while preserving the concrete call's count.
-    data = payload.get("data")
-    if isinstance(data, dict) and isinstance(data.get("items"), list):
+    if grouped:
         inputs = set(_strings(contract.request.selected_inputs))
         matching = [index for index, item in enumerate(data["items"]) if item.get("input") in inputs]
         if not matching:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
+        if allele_groups:
+            # The batch's outer count and outcome describe all requests. Keep the
+            # provider coverage and rows for this request, including partial failures.
+            items = [data["items"][index] for index in matching]
+            attempt.coverage = {"items": [
+                {"input": item["input"], "outcome": outcomes[item["lookup_status"]],
+                 "coverage": deepcopy(item.get("coverage")), "returned_count": len(item["results"])}
+                for item in items
+            ]}
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
     schema = contract.result_schema
     component = schema.__name__ == "ExperimentalConditionValidationResult"

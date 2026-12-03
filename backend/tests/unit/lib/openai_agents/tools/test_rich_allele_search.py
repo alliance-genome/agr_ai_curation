@@ -284,10 +284,10 @@ def test_no_match_and_fuzzy_failure_distinct(context, monkeypatch):
         raise TimeoutError("fixture")
 
     monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", failure)
-    assert (
-        query(method="search_alleles", allele_symbol="absent").lookup_status
-        == "transient"
-    )
+    failed = query(method="search_alleles", allele_symbol="absent", allele_attribution="fixture lab")
+    assert failed.lookup_status == "transient"
+    assert failed.coverage["unsupported_hints"] == ["allele_attribution"]
+    assert failed.coverage["retrieval_method"] == "fuzzy_trigram"
     assert (
         query(
             method="search_alleles", allele_symbol="absent", gene_id="MGI:103070"
@@ -395,7 +395,122 @@ def test_client_rank_order_and_capped_hint_evidence_survive_wrapper(context, met
     assert [row["curie"] for row in rows] == ["MGI:7584221", "MGI:1"]
     assert rows[0]["annotations_capped"] == ["functional_impacts"]
     assert "structured_functional_impact" in rows[0]["match_reasons"]
-    assert item["coverage"] == db.result["coverage"]
-    assert item["lookup_attempts"][0]["coverage"] == db.result["coverage"]
+    assert item["coverage"] == {**db.result["coverage"], "retrieval_method": "literal", "unsupported_hints": []}
+    assert item["lookup_attempts"][0]["coverage"] == item["coverage"]
     assert item["lookup_status"] == "ambiguous"
     assert calls[0][1]["discovery_limit"] == 25
+
+
+def test_synonym_hit_and_gene_only_continuation_retain_distinct_plausible_alleles(context, monkeypatch):
+    from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+    from src.lib.config.schema_discovery import resolve_output_schema
+
+    query, db, calls = context
+    db.result = response(0)
+    identifiers = ["MGI:3772576", "MGI:7450805", *(f"MGI:fixture{i}" for i in range(89))]
+    fuzzy = [{"entity_curie": identifier, "entity": "Rosa26 LSL", "match_type": "fuzzy_synonym"}
+             for identifier in identifiers]
+    details: dict[str, dict] = {identifier: {"curie": identifier, "symbol": f"fixture-{i}"}
+                                for i, identifier in enumerate(identifiers)}
+    fuzzy[0]["entity"] = "Rosa26-LSL-DTR"
+    details[identifiers[0]].update(synonyms=["Rosa26-LSL-DTR"], name="targeted mutation 1, Ari Waisman")
+    details[identifiers[1]].update(symbol="fixture-Dusp7", name="fixture mutation, Shanghai Model Organisms Center")
+    monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", lambda *args, **kwargs: fuzzy)
+    monkeypatch.setattr(tool, "_fetch_allele_details_bulk", lambda *_: (details, {}))
+    runtime = build_compact_validator_runtime(None, result_schema=resolve_output_schema("AlleleResultEnvelope"))
+    request_id, contract = next(iter(runtime.contracts.items()))
+
+    def search(call_id, **clues):
+        args = dict(method="search_alleles", data_provider="MGI", allele_attribution="Shanghai Model Organisms Center",
+                    allele_functional_impact="conditional_ready", discovery_limit=100, limit=20, **clues)
+        result = query(**args)
+        assert result.lookup_status == "ambiguous"
+        assert all(row["identity_status"] == "unconfirmed" for row in result.data)
+        assert all(row["projection_status"] == "candidate" for row in result.result_projections)
+        payload = result.model_dump(mode="json")
+        lookup = runtime.adapter(contract, "agr_curation_query", args, payload)
+        refs = runtime.workspace.record_lookup(request_id, call_id=call_id, attempt=lookup.attempt,
+                                               records=lookup.records, source_payload=payload)
+        return result, refs
+
+    first, refs = search("literal-miss", allele_symbol="Rosa26 LSL-DTR")
+    assert first.coverage["retrieval_method"] == "fuzzy_trigram"
+    assert first.coverage["unsupported_hints"] == ["allele_attribution", "allele_functional_impact"]
+    assert all(key in first.message for key in first.coverage["unsupported_hints"])
+    assert first.coverage["display_capped"]
+    assert first.coverage["discovered_count"] == 91 and len(refs) == 20
+
+    assessments = [{"record_ref": refs[0], "disposition": "plausible",
+                    "explanation": "The synonym fits. Distribution by the paper's supplier is unknown."}]
+
+    def assemble():
+        return runtime.assemble({"request_id": request_id, "status": "unresolved", "candidates": assessments,
+                                 "explanation": "No stock or catalog link distinguishes the line used."})
+
+    assert assemble().search_summary.model_dump() == {
+        "discovered_count": 91, "displayed_count": 20, "assessed_count": 1,
+        "retained_count": 1, "resolved_count": 0, "search_incomplete": True,
+    }
+    db.result = response()
+    db.result["candidates"][0].update(
+        curie="MGI:7623921", symbol="fixture-scoped-allele", synonyms=["SA-LSL-DTR-IRES-tdTomato"],
+        name="fixture mutation, Shanghai Model Organisms Center",
+        genes=[{"curie": "MGI:104735", "relation": "is_allele_of"}],
+    )
+    follow_up, scoped_refs = search("gene-continuation", gene_id="MGI:104735")
+    assert calls[-1][0] == ""
+    assert calls[-1][1]["gene_identifier"] == "MGI:104735"
+    assert calls[-1][1]["attribution_hint"] == "Shanghai Model Organisms Center"
+    assert calls[-1][1]["functional_impact_hint"] == "conditional_ready"
+    assert follow_up.coverage["retrieval_method"] == "gene_scoped"
+    assert follow_up.coverage["unsupported_hints"] == []
+    assessments.extend([
+        {"record_ref": refs[1], "disposition": "excluded", "explanation": "Different construct."},
+        {"record_ref": scoped_refs[0], "disposition": "plausible",
+         "explanation": "The design and attribution fit. Distribution remains unknown."},
+    ])
+    result = assemble()
+    assert result.status == "unresolved"
+    assert result.search_summary.model_dump() == {
+        "discovered_count": 92, "displayed_count": 21, "assessed_count": 3,
+        "retained_count": 2, "resolved_count": 0, "search_incomplete": True,
+    }
+    assert [row.allele_id for row in result.allele_candidates] == ["MGI:3772576", "MGI:7623921"]
+    assert [row.details["scientific_assessment"]["explanation"] for row in result.candidates] == [
+        a["explanation"] for a in assessments
+    ]
+    assert result.lookup_attempts[0].coverage == first.coverage
+    assert result.lookup_attempts[1].coverage == follow_up.coverage
+
+    from src.lib.validation_history.result_schema import capture_result_schema, restore_result_schema
+
+    replay = restore_result_schema(result.model_dump(mode="json"), capture_result_schema(result), request=contract.request)
+    assert replay == result
+
+
+def test_partial_fuzzy_detail_failure_preserves_registered_rows(context, monkeypatch):
+    from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+    from src.lib.config.schema_discovery import resolve_output_schema
+
+    query, db, _ = context
+    db.result = response(0)
+    monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", lambda *args, **kwargs: [
+        {"entity_curie": curie, "entity": "fixture", "match_type": "fuzzy_synonym"} for curie in ("MGI:1", "MGI:2")
+    ])
+    monkeypatch.setattr(tool, "_fetch_allele_details_bulk", lambda *_: (
+        {"MGI:1": {"curie": "MGI:1", "symbol": "fixture"}}, {"MGI:2": [{"lookup_status": "transient"}]},
+    ))
+    args = {"method": "search_alleles", "allele_symbol": "fixture", "allele_functional_impact": "conditional_ready"}
+    result = query(**args)
+    assert result.lookup_status == "transient"
+    assert result.status == "error"
+    from src.lib.observability.tool_results import classify_tool_result
+
+    assert classify_tool_result(result).operational_code == "lookup_dependency_failure"
+    assert result.coverage["discovered_count"] == 2 and result.coverage["detail_missing_count"] == 1
+    assert result.coverage["unsupported_hints"] == ["allele_functional_impact"]
+    runtime = build_compact_validator_runtime(None, result_schema=resolve_output_schema("AlleleResultEnvelope"))
+    contract = next(iter(runtime.contracts.values()))
+    capture = runtime.adapter(contract, "agr_curation_query", args, result.model_dump(mode="json"))
+    assert capture.attempt.outcome == "error"
+    assert [record.candidate.value for record in capture.records] == ["MGI:1"]

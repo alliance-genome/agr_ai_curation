@@ -100,6 +100,18 @@ tools:
             type: string
             required: false
             description: Allele symbol to search for.
+          - name: allele_attribution
+            type: string
+            required: false
+            description: Full-name attribution clue for allele candidate ranking.
+          - name: allele_functional_impact
+            type: string
+            required: false
+            description: Structured functional-impact clue for allele candidate ranking.
+          - name: discovery_limit
+            type: integer
+            required: false
+            description: Maximum allele candidates to discover before the display limit.
           - name: allele_symbols
             type: array[string]
             required: false
@@ -208,9 +220,9 @@ tools:
             gene_id: WB:WBGene00000898
         search_alleles:
           name: Search Alleles
-          description: Find alleles whose symbol contains the text you give.
-          required_params: [allele_symbol]
-          optional_params: [data_provider, limit, include_synonyms]
+          description: Search by allele text, a database-backed gene scope (gene_id or gene_symbol), or both. Attribution and impact rank literal and gene-scoped results. Fuzzy matches report unsupported hints.
+          required_params: []
+          optional_params: [allele_symbol, gene_id, gene_symbol, allele_attribution, allele_functional_impact, discovery_limit, data_provider, limit, include_synonyms]
           example:
             method: search_alleles
             allele_symbol: tm1
@@ -479,6 +491,15 @@ tools:
               allele_symbol:
                 type: string
                 description: Allele symbol to search
+              allele_attribution:
+                type: string
+                description: Full-name attribution clue for allele candidate ranking.
+              allele_functional_impact:
+                type: string
+                description: Structured functional-impact clue for allele candidate ranking.
+              discovery_limit:
+                type: integer
+                description: Maximum allele candidates to discover before the display limit.
               allele_symbols:
                 type: array
                 items:

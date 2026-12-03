@@ -30,3 +30,15 @@ def test_a_validated_entity_carries_its_identifier():
 ])
 def test_a_candidate_of_an_unresolved_lookup_is_not_an_identifier(status):
     assert _entity_db_identifier(_field(status)) is None
+
+
+def test_validated_entity_uses_the_selected_assessment():
+    from src.schemas.curation_workspace import ValidationCandidateMatch
+
+    field = _field(FieldValidationStatus.VALIDATED)
+    assert field.validation_result is not None
+    matches = field.validation_result.candidate_matches
+    matches[0].scientific_assessment = {"disposition": "excluded", "explanation": "Different record."}
+    assert _entity_db_identifier(field) is None
+    matches.append(ValidationCandidateMatch(identifier="ID:2", scientific_assessment={"disposition": "selected"}))
+    assert _entity_db_identifier(field) == "ID:2"

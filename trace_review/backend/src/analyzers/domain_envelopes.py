@@ -612,6 +612,8 @@ class DomainEnvelopeTraceAnalyzer:
                     "target": _short_value(result.get("target")),
                     "source_envelope_revision": _short_value(snapshot.get("source_envelope_revision")),
                     "recorded_order": _short_value(snapshot.get("recorded_order")),
+                    **({"search_summary": _short_value(result["search_summary"])}
+                       if isinstance(result.get("search_summary"), Mapping) else {}),
                     "output_complete": snapshot.get("output_complete", not bool(result["output_issues"]) if isinstance(result.get("output_issues"), list) else None),
                     "original_available": snapshot.get("schema_version", 1) == 1,
                     "body_availability": "external" if snapshot.get("schema_version") == 2 else "inline",

@@ -3194,7 +3194,11 @@ def _validation_result_finding_projection(
     candidates = payload.get("candidates")
     if isinstance(candidates, list):
         compact["candidate_count"] = len(candidates)
-    return _compact_validation_detail_value(compact)
+    projection = _compact_validation_detail_value(compact)
+    if "search_summary" in payload:
+        # These fixed-size counts and their request identity are structural fields.
+        projection.update(request_id=result.request_id, search_summary=payload["search_summary"])
+    return projection
 
 
 def _compact_candidate_payload(candidate: Mapping[str, Any]) -> dict[str, Any]:
@@ -3203,10 +3207,14 @@ def _compact_candidate_payload(candidate: Mapping[str, Any]) -> dict[str, Any]:
         for key in ("value", "label", "object_type", "score", "matched_fields")
         if key in candidate
     }
+    projection = _compact_validation_detail_value(compact)
     details = candidate.get("details")
     if isinstance(details, Mapping):
-        compact["details"] = _compact_validation_detail_value(details)
-    return _compact_validation_detail_value(compact)
+        projection["details"] = _compact_validation_detail_value(details)
+        if "scientific_assessment" in details:
+            # Preserve the judgment in full alongside the bounded provider-record preview.
+            projection["details"]["scientific_assessment"] = details["scientific_assessment"]
+    return projection
 
 
 def _compact_resolved_object_payload(item: Mapping[str, Any]) -> dict[str, Any]:

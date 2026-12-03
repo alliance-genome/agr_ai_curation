@@ -12,7 +12,7 @@ from src.lib.lookup_status import (
     LOOKUP_STATUS_TRANSIENT,
 )
 from src.lib.domain_packs.value_presence import missing_resolved_value
-from src.schemas.domain_validator import DomainValidatorResultBase
+from src.schemas.domain_validator import CandidateSearchSummary, DomainValidatorResultBase
 
 
 LOOKUP_OUTCOME_TO_STATUS = {
@@ -106,6 +106,10 @@ def validator_failure_classification(
     if outcomes == {"not_found"}:
         return "not_found"
     if "success" in outcomes:
+        summary = getattr(result, "search_summary", None)
+        if isinstance(summary, CandidateSearchSummary) and (summary.retained_count or summary.search_incomplete):
+            # A successful ID lookup can leave plausible or unassessed records.
+            return "unresolved"
         # A lookup found something, and the validator judged no candidate fits.
         return "rejected_candidates"
     raise error_type(

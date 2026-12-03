@@ -1319,13 +1319,23 @@ def _rich_allele_search(
         coverage["gene_scope"] = gene_scope
     # Retain existing fuzzy discovery only when literal search found nothing.
     # An explicit gene scope must not escape to unrelated fuzzy candidates.
+    retrieval_method = "gene_scoped" if gene else "literal"
     if not rows and not gene and not coverage.get("detail_missing_count"):
-        matches = _search_alleles_fuzzy_via_db(db, search_pattern=symbol,
-            taxon_curie=taxon, include_synonyms=include_synonyms, limit=discovery_limit + 1)
+        retrieval_method = "fuzzy_trigram"
+        try:
+            matches = _search_alleles_fuzzy_via_db(db, search_pattern=symbol,
+                taxon_curie=taxon, include_synonyms=include_synonyms, limit=discovery_limit + 1)
+        except Exception as exc:
+            result = _err("Fuzzy allele search failed", method="search_alleles", attempted_query=query,
+                          failure_classification=LOOKUP_STATUS_TRANSIENT, error=exc)
+            result.coverage = {"retrieval_method": retrieval_method, "source_failed": True}
+            for attempt in result.lookup_attempts or []:
+                attempt["coverage"] = result.coverage
+            return _report_unsupported_allele_hints(result, attribution, impact)
         discovered = matches[:discovery_limit]
         details, failures = _fetch_allele_details_bulk(db, [m["entity_curie"] for m in discovered])
         if any(f.get("lookup_status") == LOOKUP_STATUS_TRANSIENT for errors in failures.values() for f in errors):
-            raise RuntimeError("Allele candidate detail retrieval failed")
+            coverage["source_failed"] = True
         rows = []
         for match in discovered:
             detail = details.get(match["entity_curie"])
@@ -1340,13 +1350,17 @@ def _rich_allele_search(
             detail_missing_count=len(discovered) - len(rows))
         rows = rows[:limit]
     rows, invalid_curies = _validate_curie_list(rows)
+    coverage["retrieval_method"] = retrieval_method
+    coverage["unsupported_hints"] = []
     message = (
+        f"Retrieval method: {retrieval_method}. "
         f"Discovered {coverage['discovered_count']} candidate(s) within discovery budget {discovery_limit}; "
         f"returned {len(rows)}. Discovery capped: {coverage['discovery_capped']}; "
         f"display capped: {coverage['display_capped']}; missing details: {coverage.get('detail_missing_count', 0)}. "
         "Counts are not an exact database total. Ranking and missing annotations do not confirm or exclude "
-        "paper identity. Retain plausible candidates; if coverage is capped, refine separate gene/attribution/"
-        "functional-impact clues or increase discovery_limit within its configured maximum. "
+        "paper identity. When coverage is capped or clues remain unexplained, a paper-supported gene_id "
+        "or gene_symbol can scope a continuation with no allele_symbol, or with literal design text. "
+        "The gene-scoped query supports attribution and functional-impact ranking. "
         "Search results already include database record details: use the returned full name, "
         "synonyms, genes, taxon, attribution and structured annotations for comparison. "
         "Do not reread an already returned record solely to confirm its ID or repeat facts "
@@ -1356,13 +1370,19 @@ def _rich_allele_search(
         "An ID read confirms database existence, not identity with the source mention. "
         "Preserve unresolved supplier, gene, taxon and allele-design questions."
     )
+    if coverage.get("source_failed"):
+        message += " Detail retrieval failed for part or all of the fuzzy candidate pool."
     lightweight = [{key: row.get(key) for key in ("curie", "symbol", "taxon", "match_type")} for row in rows]
     payload = _lookup_response_payload(method="search_alleles", data=lightweight, count=len(rows),
         attempted_query=query, message=message)
     payload["data"] = rows
     payload["coverage"] = coverage
     payload["warnings"] = [f"invalid_curie_prefixes:{invalid_curies}"] if invalid_curies else None
-    if rows or coverage.get("detail_missing_count"):
+    if coverage.get("source_failed"):
+        # Keep any hydrated rows and report the source failure to the tool runtime.
+        payload["lookup_status"] = LOOKUP_STATUS_TRANSIENT
+        payload["failure_classification"] = LOOKUP_STATUS_TRANSIENT
+    elif rows or coverage.get("detail_missing_count"):
         payload["lookup_status"] = LOOKUP_STATUS_AMBIGUOUS
         payload["failure_classification"] = LOOKUP_STATUS_AMBIGUOUS
     for projection in payload.get("result_projections") or []:
@@ -1374,7 +1394,28 @@ def _rich_allele_search(
         attempt.pop("resolved_label", None)
         if attempt.get("target_projection"):
             attempt["target_projection"]["projection_status"] = "candidate"
-    return _ok(**payload)
+    result = _ok(**payload)
+    if coverage.get("source_failed"):
+        result.status = "error"
+    if retrieval_method == "fuzzy_trigram":
+        _report_unsupported_allele_hints(result, attribution, impact)
+    return result
+
+
+def _report_unsupported_allele_hints(result, attribution, impact):
+    supplied = {key: value for key, value in (
+        ("allele_attribution", attribution), ("allele_functional_impact", impact)
+    ) if value}
+    if supplied:
+        note = f"Unsupported hints for this attempt: {', '.join(supplied)}."
+        result.coverage = {**(result.coverage or {}), "unsupported_hints": list(supplied)}
+        result.message = " ".join(filter(None, (result.message, note)))
+        result.explanation = " ".join(filter(None, (result.explanation, note)))
+        for attempt in result.lookup_attempts or []:
+            attempt["attempted_query"].update(supplied)
+            attempt["coverage"] = {**(attempt.get("coverage") or {}), "unsupported_hints": list(supplied)}
+            attempt["explanation"] = " ".join(filter(None, (attempt.get("explanation"), note)))
+    return result
 
 
 def _search_alleles_fuzzy_via_db(
@@ -1649,7 +1690,7 @@ def agr_curation_query(
     definition. Every row is a candidate, not a confirmed match.
 
     search_alleles separates bounded discovery from display. Supply paper-supported
-    gene_id or gene_symbol for database-backed gene scope (exact stored aliases are
+    gene_id or gene_symbol with or without allele_symbol for database-backed gene scope (exact stored aliases are
     resolved within the supplied species/provider; ambiguous scope is not an allele
     no-match), allele_attribution for a
     full-name clue, and allele_functional_impact for a structured term such as
@@ -2663,7 +2704,7 @@ def agr_curation_query(
             if invalid_curie_count > 0:
                 warnings.append(f"invalid_curie_prefixes:{invalid_curie_count}")
 
-            return _lookup_response(
+            result = _lookup_response(
                 method=method,
                 data=validated_data,
                 count=len(validated_data),
@@ -2676,6 +2717,14 @@ def agr_curation_query(
                 exact_lookup=True,
                 attempts=lookup_attempts,
             )
+            result.coverage = {
+                "discovered_count": len(seen_curies),
+                "returned_count": len(validated_data),
+                "display_capped": len(alleles_data) > len(validated_data),
+                "detail_missing_count": len(seen_curies) - len(alleles_data),
+                "source_failed": any(a["lookup_status"] == LOOKUP_STATUS_TRANSIENT for a in lookup_attempts),
+            }
+            return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
         # BOUNDED ALLELE SEARCH: shared rich discovery for single and bulk calls.
         elif method in {"search_alleles", "search_alleles_bulk"}:
@@ -2697,9 +2746,9 @@ def agr_curation_query(
                 limit_value, _ = _normalize_limit(_positive_env_int("AGR_ALLELE_DISPLAY_LIMIT", 20))
                 warnings = [w for w in warnings if not w.startswith("default_limit_applied:")]
             if method == "search_alleles":
-                if not allele_symbol:
-                    return _err("search_alleles requires allele_symbol", method=method)
-                result = _rich_allele_search(db, symbol=allele_symbol, taxon=taxon,
+                if not (allele_symbol and allele_symbol.strip()) and not (gene_id or gene_symbol):
+                    return _err("search_alleles requires allele_symbol, gene_id or gene_symbol", method=method)
+                result = _rich_allele_search(db, symbol=allele_symbol or "", taxon=taxon,
                     gene=gene_id or gene_symbol, attribution=allele_attribution,
                     impact=allele_functional_impact, include_synonyms=include_synonyms,
                     limit=limit_value, discovery_limit=budget)
@@ -2775,13 +2824,14 @@ def agr_curation_query(
                     message="Identifier matches multiple allele records; retain candidates without choosing an identity.")
                 for projection in result.result_projections or []:
                     projection["projection_status"] = "candidate"
-                return result
+                return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
             row = details[0] if details else None
             if row:
                 _validate_curie_in_result(row)
-            return _lookup_response(method=method, data=row, count=1 if row else 0,
+            result = _lookup_response(method=method, data=row, count=1 if row else 0,
                 message=None if row else "Allele not found",
                 attempted_query=_attempt_query(method, allele_id=allele_id), exact_lookup=True)
+            return _report_unsupported_allele_hints(result, allele_attribution, allele_functional_impact)
 
         # GET SPECIES
         elif method == "get_species":

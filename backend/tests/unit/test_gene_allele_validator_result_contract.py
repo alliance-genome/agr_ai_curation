@@ -443,3 +443,52 @@ def test_validator_prompt_finalization_uses_active_submission_contract(agent_nam
     if agent_name == "rgd_go_evidence_policy":
         assert "`decision:" not in prompt
     assert "do not reconstruct the full result or author lookup_attempts" in prompt
+
+
+@pytest.mark.parametrize("mention,profile,discovery_capped", [("H2-Ab1 f/f", False, True), ("2D2", True, False)])
+def test_allele_contract_preserves_supported_resolution_and_partial_assessment(mention, profile, discovery_capped):
+    from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+    from src.lib.domain_packs.compact_runtime import compact_finalization_instruction
+    from src.schemas.domain_validator import DomainValidationRequest
+
+    request = DomainValidationRequest(
+        request_id="test", validator_binding_id="identity",
+        validator_agent={"package_id": "agr.alliance", "agent_id": "allele_validation"},
+        target={"domain_pack_id": "test"}, selected_inputs={"mention": mention},
+        evidence=[{"evidence_record_id": "control-source", "quote": f"Our {mention} line carries allele MGI:fixture1."}],
+        expected_result_fields={"curie": "allele_id"},
+    )
+    runtime = build_compact_validator_runtime(
+        [request], result_schema=_schemas()["AlleleResultEnvelope"], profile_request_ids=["test"] if profile else [],
+    )
+    instruction = compact_finalization_instruction(runtime, tool_name="finalize_validator_result")
+    assert "exact synonym, a direct ID lookup, or a capped search" in instruction
+    assert "independent discriminating source evidence" in instruction
+
+    # The sibling input has a failed search. Only the two records for this mention
+    # belong in the request-level coverage, and only one received an assessment.
+    rows = [{"curie": "MGI:fixture1", "symbol": mention}, {"curie": "MGI:fixture2", "symbol": "other"}]
+    payload = {"lookup_status": "transient", "data": {"items": [
+        {"input": "unrelated", "lookup_status": "transient", "results": []},
+        {"input": mention, "lookup_status": "ambiguous", "results": rows,
+         "coverage": {"discovered_count": 2, "display_capped": False, "discovery_capped": discovery_capped}},
+    ]}}
+    lookup = runtime.adapter(runtime.contracts["test"], "agr_curation_query", {"method": "search_alleles_bulk"}, payload)
+    refs = runtime.workspace.record_lookup("test", call_id="bulk", attempt=lookup.attempt, records=lookup.records)
+    decision = {
+        "request_id": "test", "status": "resolved", "explanation": "Independent source evidence identifies this line.",
+        "candidates": [{"record_ref": refs[0], "disposition": "selected", "explanation": "The source gives its official ID.",
+                        "evidence_record_ids": ["control-source"]}],
+        "slots": {"curie": {"kind": "record", "record_ref": refs[0], "field": "curie"}},
+    }
+    result = runtime.assemble(decision)
+    assert result.status == "resolved" and result.resolved_values["curie"] == "MGI:fixture1"
+    assert result.search_summary.model_dump() == {
+        "discovered_count": 2, "displayed_count": 2, "assessed_count": 1,
+        "retained_count": 1, "resolved_count": 1, "search_incomplete": True,
+    }
+    decision["candidates"].append({"record_ref": refs[1], "disposition": "excluded", "explanation": "Different line."})
+    fully_assessed = runtime.assemble(decision)
+    assert fully_assessed.search_summary.search_incomplete is discovery_capped
+    assert fully_assessed.search_summary.assessed_count == 2
+    assert fully_assessed.search_summary.resolved_count == 1

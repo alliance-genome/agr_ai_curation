@@ -118,3 +118,14 @@ def test_partial_fill_does_not_hide_a_unique_exact_scope(context):
     assert result.coverage["gene_scope"]["status"] == "resolved"
     assert result.coverage["gene_scope"]["discovery_capped"] is False
     db.search_allele_candidates.assert_called_once()
+
+
+def test_gene_only_search_resolves_a_stored_alias_before_discovery(context):
+    query, db = context
+    db.search_entities.return_value = [match("MGI:104735", "Rosa26")]
+    db.get_gene.return_value = record("MGI:104735", "NCBITaxon:10090")
+    result = query(method="search_alleles", gene_symbol="Rosa26", data_provider="MGI")
+    assert result.coverage["gene_scope"]["canonical_id"] == "MGI:104735"
+    assert result.coverage["retrieval_method"] == "gene_scoped"
+    assert db.search_allele_candidates.call_args.args == ("",)
+    assert db.search_allele_candidates.call_args.kwargs["gene_identifier"] == "MGI:104735"

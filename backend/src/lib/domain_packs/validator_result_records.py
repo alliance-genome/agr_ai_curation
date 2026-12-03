@@ -53,7 +53,8 @@ def retain_validator_original(
         "recorded_order": history["sequence"],
         "original_available": history["execution_state"] in {"completed", "incomplete"},
         "result": {name: value for name, value in result.model_dump(mode="json").items()
-                   if name in {"status", "request_id", "validator_binding_id", "target"}},
+                   if name in {"status", "request_id", "validator_binding_id", "target"}
+                   or (name == "search_summary" and value is not None)},
         "output_complete": not bool(result.output_issues),
         "follow_up_question_count": len(result.unresolved_questions),
     }

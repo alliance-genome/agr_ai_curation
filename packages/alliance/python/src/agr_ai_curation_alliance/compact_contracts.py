@@ -15,6 +15,58 @@ _SCIENTIFIC = {
     "GOTermResultEnvelope": ("query_summary",),
 }
 
+_DOMAIN_CONTRACTS = {
+    "GOTermResultEnvelope": {
+        "not_found_inputs": "GO not_found_inputs are JSON pointers into that request's selected_inputs, not copied terms."
+    },
+    "AlleleResultEnvelope": {
+        "identity": "An exact synonym, a direct ID lookup, or a capped search alone cannot establish uniqueness "
+                    "or paper-to-record identity. Resolve a paper mention only with independent discriminating "
+                    "source evidence. Creator attribution does not establish supplier distribution.",
+        "candidate_search": "When a synonym leaves source clues unexplained or discovery/display is capped, "
+                            "continue with a paper-supported gene_id or gene_symbol, alone or with literal design "
+                            "text and separate ranking hints. Do not invent synonyms. If further assessment is "
+                            "bounded, explain why. Give the evidence for retaining or excluding assessed records. "
+                            "Retain plausible alternatives and return unresolved when identity remains uncertain.",
+    },
+}
+
+
+def _allele_search_summary(attempts, candidates, status):
+    """Count row observations across calls without claiming a distinct database total."""
+    discovered = displayed = 0
+    incomplete = not attempts
+    for attempt in attempts:
+        coverage = attempt.coverage or {}
+        groups = coverage.get("items") if attempt.method == "search_alleles_bulk" else None
+        if groups is None:
+            groups = [{"coverage": coverage, "outcome": attempt.outcome, "returned_count": attempt.result_count}]
+        for group in groups:
+            facts = group["coverage"] or {}
+            returned = group["returned_count"]
+            discovered += facts.get("discovered_count", returned)
+            displayed += returned
+            if (group["outcome"] in {"error", "blocked", "conflict"}
+                    or (attempt.method in {"search_alleles", "search_alleles_bulk"} and "discovered_count" not in facts)
+                    or facts.get("allele_search_performed") is False
+                    or facts.get("discovery_capped") or facts.get("display_capped")
+                    or facts.get("detail_missing_count") or facts.get("source_failed")):
+                incomplete = True
+    retained = set()
+    selected = set()
+    for candidate in candidates:
+        disposition = candidate.details["scientific_assessment"]["disposition"]
+        if disposition != "excluded":
+            retained.add(candidate.value)
+        if disposition == "selected":
+            selected.add(candidate.value)
+    return {
+        "discovered_count": discovered, "displayed_count": displayed, "assessed_count": len(candidates),
+        "retained_count": len(retained), "resolved_count": len(selected) if status == "resolved" else 0,
+        "search_incomplete": incomplete or len(candidates) < discovered,
+    }
+
+
 _SLOT_FIELDS = {
     "GeneResultEnvelope": {
         "gene_id": ("gene_id", "curie", "primary_external_id"),
@@ -74,7 +126,14 @@ def simple_decision_contract(request, result_schema, *, profile_mapped=False, sc
                 )
                 if not confirmed_empty_collection:
                     raise ValueError("Resolved identity decisions require a selected authoritative record")
-        if name == "OntologyTermValidationResult" and "terms" in request.expected_result_fields:
+        if name == "AlleleResultEnvelope":
+            candidates = payload["candidates"]
+            additions["search_summary"] = _allele_search_summary(attempts, candidates, decision.status)
+            additions["allele_candidates"] = [
+                row for row, assessment in zip(payload.get("allele_candidates", []), decision.candidates, strict=True)
+                if assessment.disposition != "excluded"
+            ]
+        elif name == "OntologyTermValidationResult" and "terms" in request.expected_result_fields:
             values = deepcopy(payload["resolved_values"])
             if selected:
                 values["terms"] = [{"curie": record.candidate.value,
@@ -169,9 +228,7 @@ def simple_decision_contract(request, result_schema, *, profile_mapped=False, sc
         scientific_slots=scientific_slots or {}, decision_schema=decision_schema,
         record_slot_fields=_SLOT_FIELDS.get(name, {}),
         selected_result_fields=frozenset({"results", "annotations", "orthologs"}),
-        domain_contract=({"not_found_inputs":
-            "GO not_found_inputs are JSON pointers into that request's selected_inputs, not copied terms."}
-            if name == "GOTermResultEnvelope" else {}),
+        domain_contract=_DOMAIN_CONTRACTS.get(name, {}),
         assemble_domain=assemble_domain,
     )
 

@@ -1019,7 +1019,15 @@ def _entity_db_identifier(entity_field: CurationDraftFieldSchema) -> str | None:
     ):
         return None
 
-    identifier = validation_result.candidate_matches[0].identifier
+    matches = validation_result.candidate_matches
+    if any(match.scientific_assessment is not None for match in matches):
+        selected = {match.identifier for match in matches
+                    if match.scientific_assessment and match.scientific_assessment.get("disposition") == "selected"}
+        if len(selected) != 1:
+            return None
+        identifier = selected.pop()
+    else:
+        identifier = matches[0].identifier
     if not isinstance(identifier, str) or not identifier.strip():
         return None
 
