@@ -159,6 +159,7 @@ unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTE
 # The defaults render must omit these settings from both interpolation sources.
 operational_settings='^(DOCUMENT_SOURCE_IMPORT_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT)='
 host_overrides=(
+  SENTRY_ALLOW_INSECURE_DSN=true
   DOCUMENT_SOURCE_IMPORT_CONCURRENCY=4
   BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.25
   AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=12000
@@ -315,7 +316,10 @@ config = json.load(open(sys.argv[1], encoding="utf-8"))
 services = config["services"]
 backend_env = services["backend"]["environment"]
 override_services = json.load(open(sys.argv[2], encoding="utf-8"))["services"]
-envfile_only_backend_env = json.load(open(sys.argv[3], encoding="utf-8"))["services"]["backend"]["environment"]
+envfile_only_services = json.load(open(sys.argv[3], encoding="utf-8"))["services"]
+envfile_only_backend_env = envfile_only_services["backend"]["environment"]
+assert envfile_only_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "false"
+assert override_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "true"
 for service in ("backend", "benchmark_worker"):
     assert str(services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "8"
     assert str(override_services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "2"
@@ -440,7 +444,10 @@ from pathlib import Path
 import sys
 
 config = json.load(open(sys.argv[1], encoding="utf-8"))
-prod_admin_override_env = json.load(open(sys.argv[3], encoding="utf-8"))["services"]["backend"]["environment"]
+override_services = json.load(open(sys.argv[3], encoding="utf-8"))["services"]
+prod_admin_override_env = override_services["backend"]["environment"]
+assert config["services"]["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "false"
+assert override_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "true"
 backend_env = config["services"]["backend"]["environment"]
 assert backend_env["ADMIN_EMAILS"] == "prod-file@example.org"
 assert prod_admin_override_env["ADMIN_EMAILS"] == "prod-override@example.org"
@@ -626,7 +633,7 @@ standalone_tr_default="${temp_dir}/standalone-tr-default.json"
 standalone_tr_override="${temp_dir}/standalone-tr-override.json"
 docker compose --env-file "${default_env_file}" -f "${repo_root}/trace_review/docker-compose.yml" \
   config --format json >"${standalone_tr_default}"
-docker compose --env-file "${env_file}" -f "${repo_root}/trace_review/docker-compose.yml" \
+SENTRY_ALLOW_INSECURE_DSN=true docker compose --env-file "${env_file}" -f "${repo_root}/trace_review/docker-compose.yml" \
   config --format json >"${standalone_tr_override}"
 python3 - "${default_rendered_file}" "${development_rendered_file}" "${standalone_tr_default}" \
   "${rendered_file}" "${development_override_file}" "${standalone_tr_override}" <<'PY'
@@ -643,6 +650,8 @@ settings = [
 for index, path in enumerate(sys.argv[1:]):
     services = json.loads(Path(path).read_text())["services"]
     is_standalone = index in (2, 5)
+    if is_standalone:
+        assert services["backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == ("false" if index == 2 else "true")
     target_services = ("backend",) if is_standalone else ("backend", "trace_review_backend")
     for key, default, override in settings:
         expected = default if index < 3 else override

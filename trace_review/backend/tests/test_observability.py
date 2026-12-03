@@ -2,6 +2,8 @@
 import asyncio
 import hashlib
 import json
+import logging
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -24,18 +26,47 @@ def reporter(monkeypatch):
     return client
 
 
-def test_unconfigured_and_failed_initialization_are_nonmasking(monkeypatch):
-    factory = Mock(side_effect=RuntimeError("secret-dsn"))
-    monkeypatch.setattr(sentry_sdk, "Client", factory)
+def test_unconfigured_startup_skips_sdk(monkeypatch, caplog):
     monkeypatch.delenv("TRACE_REVIEW_SENTRY_DSN", raising=False)
+    monkeypatch.setitem(sys.modules, "sentry_sdk", None)
+    with caplog.at_level(logging.INFO, logger=observability.__name__):
+        observability.initialize_sentry()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dsn,failure", [
+    ("http://private-key@example.invalid/1", "scheme"),
+    ("https://private-key@[invalid/1", "malformed"),
+    ("https://private-key@example.invalid/1", "import"),
+    ("https://private-key@example.invalid/1", "client"),
+])
+async def test_configured_sentry_failure_aborts_startup(monkeypatch, caplog, dsn, failure):
+    monkeypatch.setenv("TRACE_REVIEW_SENTRY_DSN", dsn)
+    monkeypatch.delenv("SENTRY_ALLOW_INSECURE_DSN", raising=False)
+    if failure == "import":
+        monkeypatch.setitem(sys.modules, "sentry_sdk", None)
+    elif failure == "client":
+        monkeypatch.setattr(sentry_sdk, "Client", Mock(side_effect=ValueError(f"Rejected option for {dsn}")))
+
+    with pytest.raises(RuntimeError, match="TraceReview Sentry") as caught:
+        async with main.lifespan(SimpleNamespace(state=SimpleNamespace())):
+            pytest.fail("Startup continued after configured Sentry failed")
+
+    assert "private-key" not in str(caught.value) + caplog.text
+    assert caught.value.__context__ is None
+
+
+def test_http_dsn_requires_explicit_opt_in(monkeypatch):
+    dsn = "http://key@example.invalid/1"
+    monkeypatch.setenv("TRACE_REVIEW_SENTRY_DSN", dsn)
+    monkeypatch.setenv("SENTRY_ALLOW_INSECURE_DSN", "true")
+    factory = Mock()
+    monkeypatch.setattr(sentry_sdk, "Client", factory)
+    monkeypatch.setattr(observability, "_client", None)
     observability.initialize_sentry()
-    factory.assert_not_called()
-    monkeypatch.setenv("TRACE_REVIEW_SENTRY_DSN", "http://key@host/1")
-    observability.initialize_sentry()
-    factory.assert_not_called()
-    monkeypatch.setenv("TRACE_REVIEW_SENTRY_DSN", "https://key@host/1")
-    observability.initialize_sentry()
-    factory.assert_called_once()
+    assert factory.call_args.kwargs["dsn"] == dsn
+    assert observability._client is factory.return_value
 
 
 @pytest.mark.parametrize("operation", [

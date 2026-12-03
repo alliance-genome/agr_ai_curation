@@ -1723,10 +1723,9 @@ def get_sentry_log_event_level() -> int | None:
     level = levels.get(raw.upper())
     if level is None:
         logger.warning(
-            "Invalid log event level for SENTRY_LOG_EVENT_LEVEL: %s; expected "
+            "Invalid log event level for SENTRY_LOG_EVENT_LEVEL; expected "
             "blank or one of WARNING, ERROR, CRITICAL. Log-event promotion "
-            "remains disabled.",
-            raw,
+            "remains disabled."
         )
     return level
 

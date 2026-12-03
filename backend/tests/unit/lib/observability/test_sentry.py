@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -162,13 +163,14 @@ def test_get_sentry_settings_parses_env(monkeypatch):
 
 
 def test_get_sentry_settings_rejects_invalid_log_event_level(monkeypatch, caplog):
-    monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "verbose")
+    monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "private-log-setting")
 
     with caplog.at_level(logging.WARNING):
         settings = sentry.get_sentry_settings()
 
     assert settings.log_event_level is None
     assert "Log-event promotion remains disabled" in caplog.text
+    assert "private-log-setting" not in caplog.text
 
 
 def test_before_send_redacts_sensitive_and_document_content(monkeypatch):
@@ -1669,7 +1671,8 @@ def test_before_send_transaction_can_opt_into_gen_ai_content(monkeypatch):
     assert data["gen_ai.tool.input"]["api_key"] == "[Filtered]"
 
 
-def test_initialize_sentry_skips_without_dsn(monkeypatch):
+def test_initialize_sentry_skips_without_dsn(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=sentry.__name__)
     imported = []
 
     def fake_import(name: str):
@@ -1680,15 +1683,27 @@ def test_initialize_sentry_skips_without_dsn(monkeypatch):
 
     assert sentry.initialize_sentry_if_configured() is False
     assert imported == []
+    assert not caplog.records
 
 
-def test_initialize_sentry_refuses_http_dsn_by_default(monkeypatch):
-    monkeypatch.setenv("SENTRY_DSN", "http://public@example.invalid/1")
+@pytest.mark.parametrize("dsn", [
+    "http://private-key@example.invalid/1",
+    "https://private-key@[invalid/1",
+    "https://private-key@example.invalid/invalid-project",
+])
+def test_initialize_sentry_rejects_unsafe_or_invalid_dsn(monkeypatch, caplog, dsn):
+    monkeypatch.setenv("SENTRY_DSN", dsn)
 
-    assert sentry.initialize_sentry_if_configured() is False
+    with pytest.raises(RuntimeError, match="Sentry") as caught:
+        sentry.initialize_sentry_if_configured()
+
+    assert "private-key" not in str(caught.value) + caplog.text
+    assert caught.value.__context__ is None
+    assert not sentry._INITIALIZED
 
 
-def test_initialize_sentry_calls_sdk_with_safe_options(monkeypatch):
+def test_initialize_sentry_calls_sdk_with_safe_options(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=sentry.__name__)
     calls = {}
 
     class FakeSentrySdk:
@@ -1734,6 +1749,7 @@ def test_initialize_sentry_calls_sdk_with_safe_options(monkeypatch):
 
     assert sentry.initialize_sentry_if_configured() is True
 
+    assert "release-1" not in caplog.text
     init = calls["init"]
     assert init["dsn"] == "https://public@example.invalid/1"
     assert init["environment"] == "dev"
@@ -1932,7 +1948,7 @@ def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
 
     def fake_import(name: str):
         if name == "sentry_sdk.integrations.openai_agents":
-            raise ImportError("missing optional integration")
+            raise ImportError("private-optional-sdk-error")
         return fake_modules[name]
 
     monkeypatch.setattr(sentry.importlib, "import_module", fake_import)
@@ -1944,42 +1960,41 @@ def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
     assert sentry.initialize_sentry_if_configured() is True
     assert len(calls["init"]["integrations"]) == 3
     assert "Optional Sentry integration" in caplog.text
+    assert "private-optional-sdk-error" not in caplog.text
 
 
-def test_initialize_sentry_sdk_init_failure_is_non_fatal(monkeypatch):
-    class FakeSentrySdk:
-        def init(self, **kwargs):
-            raise ValueError("bad dsn")
+@pytest.mark.parametrize("failing_call", ["init", "set_tag"])
+def test_initialize_sentry_sdk_failure_aborts_startup(monkeypatch, caplog, failing_call):
+    import sentry_sdk
+    from main import create_app
 
-        def set_tag(self, key, value):
-            raise AssertionError("tags should not be set after init failure")
+    dsn = "https://private-key@example.invalid/1"
+    monkeypatch.setenv("SENTRY_DSN", dsn)
+    monkeypatch.setattr(sentry_sdk, "init", Mock())
+    monkeypatch.setattr(sentry_sdk, "set_tag", Mock())
+    getattr(sentry_sdk, failing_call).side_effect = ValueError(f"Rejected option for {dsn}")
 
-    class FakeIntegration:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+    with pytest.raises(RuntimeError, match="Sentry SDK initialization failed") as caught:
+        create_app()
 
-    fake_modules = {
-        "sentry_sdk": FakeSentrySdk(),
-        "sentry_sdk.integrations.fastapi": SimpleNamespace(FastApiIntegration=FakeIntegration),
-        "sentry_sdk.integrations.logging": SimpleNamespace(LoggingIntegration=FakeIntegration),
-        "sentry_sdk.integrations.starlette": SimpleNamespace(StarletteIntegration=FakeIntegration),
-    }
-    monkeypatch.setattr(sentry.importlib, "import_module", lambda name: fake_modules[name])
-    monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
-
-    assert sentry.initialize_sentry_if_configured() is False
+    assert "private-key" not in str(caught.value) + caplog.text
+    assert caught.value.__context__ is None
+    assert not sentry._INITIALIZED
 
 
-def test_initialize_sentry_import_failure_is_non_fatal(monkeypatch):
-    def _broken_import(name: str):
-        if name == "sentry_sdk":
-            raise RuntimeError("broken sentry import")
-        raise ImportError(name)
+def test_initialize_sentry_import_failure_aborts_startup(monkeypatch, caplog):
+    def broken_import(name: str):
+        raise ImportError("private-import-error")
 
-    monkeypatch.setattr(sentry.importlib, "import_module", _broken_import)
-    monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
+    monkeypatch.setattr(sentry.importlib, "import_module", broken_import)
+    monkeypatch.setenv("SENTRY_DSN", "https://private-key@example.invalid/1")
 
-    assert sentry.initialize_sentry_if_configured() is False
+    with pytest.raises(RuntimeError, match="Sentry SDK initialization failed") as caught:
+        sentry.initialize_sentry_if_configured()
+
+    assert "private-" not in str(caught.value) + caplog.text
+    assert caught.value.__context__ is None
+    assert not sentry._INITIALIZED
 
 
 def test_initialize_sentry_allows_http_only_with_explicit_flag(monkeypatch):
