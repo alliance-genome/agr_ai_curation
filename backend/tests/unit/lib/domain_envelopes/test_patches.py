@@ -18,7 +18,12 @@ from src.lib.domain_packs.resolvable_values import CURATOR_OVERRIDE_METADATA_KEY
 from src.schemas.domain_envelope import (
     CuratableObjectEnvelope,
     DomainEnvelope,
+    FieldRef,
     HistoryEventKind,
+    ObjectRef,
+    ValidationFinding,
+    ValidationFindingSeverity,
+    ValidationFindingStatus,
 )
 from src.schemas.domain_pack_metadata import DomainPackMetadata
 from src.schemas.generic_extraction_profile import GenericProfileContract
@@ -408,3 +413,108 @@ def test_per_element_profile_curator_patch_uses_declared_array_paths():
         actor_id="curator", actor_display_name="Curator", profile=context.profile)
     assert result.accepted, result.errors
     assert result.envelope.extracted_objects[0].payload["attributes"]["records"][0]["resolved_id"] == "EX:CURATOR"
+
+
+def test_apply_curator_field_patch_collection_restore_requires_and_settles_unresolved_descendant(
+    tmp_path: Path,
+):
+    metadata = DomainPackMetadata.model_validate({
+        "pack_id": "fixture.collection_restore",
+        "display_name": "Fixture Collection Restore Pack",
+        "version": "0.1.0",
+        "metadata_api_version": "1.0.0",
+        "status": "active",
+        "object_definitions": [
+            {
+                "object_type": "GeneAssertion",
+                "display_name": "Gene assertion",
+                "fields": [
+                    {
+                        "field_path": "items",
+                        "field_type": "array",
+                        "metadata": {"editable": True},
+                    }
+                ],
+            }
+        ],
+    })
+    pack = LoadedDomainPack(
+        pack_id=metadata.pack_id,
+        display_name=metadata.display_name,
+        version=metadata.version,
+        pack_path=tmp_path,
+        metadata_path=tmp_path / "domain_pack.yaml",
+        metadata=metadata,
+    )
+    envelope = DomainEnvelope(
+        envelope_id="env-1",
+        domain_pack_id=metadata.pack_id,
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_type="GeneAssertion",
+                object_id="gene-1",
+                payload={"items": ["Ada Lovelace", "Grace Hopper"]},
+            )
+        ],
+        validation_findings=[
+            ValidationFinding(
+                finding_id="assessment-1",
+                severity=ValidationFindingSeverity.WARNING,
+                code="validation_review.assessment_unresolved",
+                message="Attribution uncertain",
+                field_ref=FieldRef(
+                    object_ref=ObjectRef(object_id="gene-1", object_type="GeneAssertion"),
+                    field_path="items[0]",
+                ),
+            )
+        ],
+    )
+
+    rejected = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            patch_id="curator-field-patch:restore-unconfirmed",
+            envelope_id="env-1",
+            expected_revision=1,
+            object_id="gene-1",
+            field_path="items",
+            before=["Ada Lovelace", "Grace Hopper"],
+            value=["Ada Lovelace"],
+            reason="Restore extracted value.",
+            confirm_unresolved=False,
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert rejected.status is EnvelopeFieldPatchStatus.REJECTED
+    assert rejected.accepted is False
+    assert "Confirm the listed uncertainties before changing this collection's size" in rejected.errors[0]
+    assert rejected.envelope.extracted_objects[0].payload["items"] == ["Ada Lovelace", "Grace Hopper"]
+    assert rejected.envelope.validation_findings[0].status is ValidationFindingStatus.OPEN
+
+    accepted = apply_curator_field_patch(
+        envelope,
+        pack,
+        EnvelopeFieldPatch(
+            patch_id="curator-field-patch:restore-confirmed",
+            envelope_id="env-1",
+            expected_revision=1,
+            object_id="gene-1",
+            field_path="items",
+            before=["Ada Lovelace", "Grace Hopper"],
+            value=["Ada Lovelace"],
+            reason="Restore extracted value.",
+            confirm_unresolved=True,
+        ),
+        current_revision=1,
+        actor_id="curator-1",
+        actor_display_name="Curator",
+    )
+    assert accepted.accepted is True
+    assert accepted.status is EnvelopeFieldPatchStatus.ACCEPTED
+    assert accepted.envelope.extracted_objects[0].payload["items"] == ["Ada Lovelace"]
+    assert accepted.envelope.validation_findings[0].status is ValidationFindingStatus.RESOLVED
+    assert accepted.envelope.history[-1].details["confirm_unresolved"] is True
+    assert accepted.envelope.history[-1].details["settled_assessment_ids"] == ["assessment-1"]

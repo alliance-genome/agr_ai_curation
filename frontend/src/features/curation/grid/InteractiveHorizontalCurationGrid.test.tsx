@@ -736,6 +736,49 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(autosave.flush).toHaveBeenCalledTimes(1)
   })
 
+  it('preserves confirm_unresolved when restoring the extracted value on a dirty uncertain collection', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const summary = resolvedSummary()
+    summary.status = 'unresolved'
+    summary.open_finding_count = 1
+    summary.findings = [{
+      finding_id: 'assessment',
+      envelope_id: 'envelope-1',
+      object_id: 'object-1',
+      field_path: 'citation.authors[0]',
+      envelope_revision: 3,
+      severity: 'warning',
+      finding_status: 'open',
+      summary_status: 'unresolved',
+      code: 'validation_review.assessment_unresolved',
+      message: 'Attribution uncertain',
+      details: {},
+    }]
+    const candidate = buildCandidate({ validation_summary_projections: [summary] })
+    renderGrid({ autosave, workspace: buildWorkspace(candidate) })
+
+    await user.click(screen.getByRole('button', { name: /^Edit Authors:/ }))
+    expect(screen.getByText('citation.authors[0]: Attribution uncertain')).toBeInTheDocument()
+    const authors = screen.getByLabelText('Authors')
+    expect(authors).toHaveValue('Ada Lovelace\nGrace Hopper')
+
+    await user.click(screen.getByRole('button', { name: 'Restore extracted value' }))
+    expect(autosave.queueFieldChange).not.toHaveBeenCalled()
+    expect(authors).toHaveValue('Ada Lovelace')
+    const saveAndConfirm = screen.getByRole('button', { name: 'Save and confirm' })
+    expect(saveAndConfirm).toBeInTheDocument()
+
+    await user.click(saveAndConfirm)
+    expect(autosave.queueFieldChange).toHaveBeenCalledWith({
+      field_key: 'authors',
+      revert_to_seed: true,
+      confirm_unresolved: true,
+    })
+    expect(autosave.flush).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
   it('uses the adapter FieldRow renderer and saves or restores only after confirmation', async () => {
     const user = userEvent.setup()
     const autosave = createAutosave({ warning: 'Draft version conflict; edits remain local.' })

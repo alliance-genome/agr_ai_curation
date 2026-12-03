@@ -25,7 +25,7 @@ export interface HorizontalGridFieldEditorDialogProps {
   unresolvedAssessments: DomainEnvelopeValidationFindingProjection[]
   isSaving: boolean
   onClose: () => void
-  onRevert: () => Promise<boolean>
+  onRevert: (confirmUnresolved: boolean) => Promise<boolean>
   onSave: (value: unknown, confirmUnresolved: boolean) => Promise<boolean>
   open: boolean
 }
@@ -196,7 +196,7 @@ export default function HorizontalGridFieldEditorDialog({
         <Button
           disabled={isSaving || !field}
           onClick={() => {
-            void (revertToSeed ? onRevert() : onSave(draftValue, hasUnresolvedAssessment))
+            void (revertToSeed ? onRevert(hasUnresolvedAssessment) : onSave(draftValue, hasUnresolvedAssessment))
           }}
           sx={(theme) => ({
             border: `1px solid ${theme.palette.mode === 'dark' ? '#0b7d72' : '#076b65'}`,
