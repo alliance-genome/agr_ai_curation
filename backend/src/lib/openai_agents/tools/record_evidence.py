@@ -1309,6 +1309,11 @@ def create_record_evidence_tool(
         try:
             span_ids = await resolve_selections(selections)
         except UnreadableDocumentSelectionError as exc:
+            guidance = (
+                f"This document has chunks {exc.readable.ranges_text()}. "
+                "Read a passage from them and call record_evidence again."
+                if exc.readable.files else "The current file selection has no readable files."
+            )
             return _log_record_evidence_result(
                 {
                     "status": "needs_source_read",
@@ -1317,8 +1322,7 @@ def create_record_evidence_tool(
                     "selection": exc.selection.model_dump(),
                     "message": (
                         f"Nothing was saved. chunk_index {exc.selection.chunk_index} is not part of "
-                        f"a file you can read now. This document has chunks {exc.readable.ranges_text()}. "
-                        "Read a passage from them and call record_evidence again."
+                        f"a file you can read now. {guidance}"
                     ),
                 },
                 document_id=document_id,

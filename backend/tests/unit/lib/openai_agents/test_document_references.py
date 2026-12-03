@@ -1060,6 +1060,45 @@ async def test_selection_result_through_flow_boundary_and_sentry(store, scope, m
 THREE_FILES = files("doc-a", ("paper.pdf", 0, 11), ("Table S1.xlsx", 12, 13), ("Data S2.docx", 20, 21))
 
 
+@pytest.fixture
+async def tools_after_deselecting_all_files(store, scope, monkeypatch, paper_file_rows):
+    from src.lib.document_files.readable import SelectedFilesScope, reading_scope, resolve_readable_files
+
+    main, *_ = paper_file_rows
+    document_id = str(main.document_id)
+    chunk = {**_section_chunk(0, "Main passage."), "document_id": document_id}
+    tools = _section_reading_setup(store, scope, monkeypatch, [chunk], document_id=document_id)
+    with reading_scope(SelectedFilesScope(document_id, frozenset({str(main.id)}))):
+        tools["readable"]["readable"] = resolve_readable_files(document_id, "alice")
+        issued = await _invoke(tools["read_chunk"], {"chunk_index": 0})
+        assert issued.chunk.chunk_index == 0
+    with reading_scope(SelectedFilesScope(document_id, frozenset())):
+        tools["readable"]["readable"] = resolve_readable_files(document_id, "alice")
+        return tools
+
+
+@pytest.mark.asyncio
+async def test_read_chunk_after_deselecting_all_files(tools_after_deselecting_all_files):
+    result = await _invoke(tools_after_deselecting_all_files["read_chunk"], {"chunk_index": 0})
+    assert result.chunk is None
+    assert result.error_code == "invalid_result_cursor"
+    assert "no readable files" in result.summary
+
+
+@pytest.mark.asyncio
+async def test_record_evidence_after_deselecting_all_files(tools_after_deselecting_all_files):
+    record = tools_after_deselecting_all_files["record_evidence"]
+    selection = {"chunk_index": 0, "span_index": 0}
+    refused = await _invoke(record, {"entity": "example", "selections": [selection]})
+    assert refused["error_code"] == "unreadable_document_selection"
+    assert refused["status"] == "needs_source_read" and refused["saved"] is False
+    assert refused["selection"] == selection
+    assert "no readable files" in refused["message"]
+
+    unissued = await _invoke(record, {"entity": "example", "selections": [{"chunk_index": 1, "span_index": 0}]})
+    assert unissued["error_code"] == "unissued_document_selection"
+
+
 @pytest.mark.asyncio
 async def test_read_chunk_outside_the_readable_files_gets_their_ranges_with_names(store, scope, monkeypatch):
     tools = _section_reading_setup(store, scope, monkeypatch, [_section_chunk(10, "Main text.")],

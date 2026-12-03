@@ -480,6 +480,12 @@ def create_read_chunk_tool(document_id: str, user_id: str, tracker: Optional["To
         )
 
         readable = current_readable_files()
+        if not readable.files and readable.selection is not None:
+            return ChunkReadResult(
+                summary="The current file selection has no readable files.",
+                chunk=None,
+                error_code="invalid_result_cursor",
+            )
         if readable.files and not readable.contains(chunk_index):
             # An index in no readable file (negative, past the end, or in a file that is
             # being added or was removed) is a request error the model can correct.

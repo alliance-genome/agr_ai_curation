@@ -307,9 +307,9 @@ class SourceBinding:
             if selection.span_index not in issued:
                 raise UnissuedDocumentSelectionError(selection, "Read the selected span window before recording evidence")
             # Only a piece that was read can have stopped being readable since (its
-            # file removed or no longer ready); a piece never read stays "unissued".
-            if not self.readable.files:
-                # A completed paper always has a ready file; nothing to offer the model.
+            # file deselected, removed or no longer ready); a piece never read stays "unissued".
+            if not self.readable.files and self.readable.selection is None:
+                # With an enum scope, a completed paper is expected to have a readable file.
                 raise DocumentReferenceError("Document has no readable file")
             if not self.readable.contains(selection.chunk_index):
                 raise UnreadableDocumentSelectionError(selection, self.readable)

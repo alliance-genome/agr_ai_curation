@@ -69,8 +69,9 @@ selections suppress pending-file and supplement-conversion notices.
   gap left by a pending or removed file) returns `invalid_result_cursor` with
   the readable ranges, for example "this document has chunks 0 to 41" for a
   one-file paper and "0 to 41 (paper.pdf), 42 to 60 (Table S1.xlsx)" for
-  several. A missing piece inside a readable range is still a terminal
-  `DocumentReadError`.
+  several. An explicit selection with zero readable files returns
+  `invalid_result_cursor` with a message explaining that no files are readable.
+  A missing piece inside a readable range is still a terminal `DocumentReadError`.
 - A piece loaded by its storage id is checked against the ranges before use:
   `record_evidence`'s internal span-ID path treats it as a source failure, and
   history projection marks it `source_unavailable`.
@@ -132,10 +133,11 @@ selection. The agent must explicitly read the relevant passage with `read_chunk`
 does not fetch the missing selection, replay the tool, or save partial evidence.
 Mixed issued/unissued selections cannot alter an existing evidence record.
 
-A selection the scope has read and issued, whose `chunk_index` is no longer part of a
-readable file (its file was removed or is no longer ready since the read), returns `status:
-needs_source_read`, `error_code: unreadable_document_selection`, `saved: false`,
-the selection, and the readable ranges. Nothing is looked up or saved. Like an
+If a previously issued span's file was deselected, removed, or lost its ready
+status, `record_evidence` returns `status: needs_source_read`,
+`error_code: unreadable_document_selection`, `saved: false`, the rejected
+selection, and the readable ranges. When an explicit selection leaves no readable
+files, the message says so. Nothing is looked up or saved. Like an
 unissued selection, it is unsuccessful in tool telemetry without a Sentry event.
 The issued check runs first: a selection never read gets the unissued answer
 above whatever its piece number, so one-file papers answer exactly as before.
