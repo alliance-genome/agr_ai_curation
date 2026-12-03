@@ -51,12 +51,16 @@ class _FakeFailingRunResult:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["close", "cancel", "complete", "error", "socket_failure",
-                                         "socket_on_close", "socket_on_cancel"])
-async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, caplog, termination):
+                                         "socket_on_close", "socket_on_cancel", "failure_before_close"])
+async def test_nested_runner_drains_real_sdk_before_provider_close(
+    monkeypatch, caplog, sentry_error_events, termination,
+):
     from agents import Agent, RunContextWrapper
     from agents.result import RunResultStreaming, QueueCompleteSentinel
     from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
 
+    failure_ready = asyncio.Event()
     lifecycle = []
     started = asyncio.Event()
     release = asyncio.Event()
@@ -90,8 +94,8 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
                 await result._event_queue.put(_raw_response_stream_event(_FakeTextDelta("hello")))
                 started.set()
                 await release.wait()
-                if termination == "socket_failure":
-                    raise ConnectionClosedError(None, None)
+                if termination in {"socket_failure", "failure_before_close"}:
+                    raise ConnectionClosedError(Close(1011, "fake-private-socket-detail"), None)
                 if termination == "error":
                     failure = RuntimeError("fixture tool failure")
                     result._stored_exception = failure
@@ -106,6 +110,8 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
                 await asyncio.sleep(0)
                 lifecycle.append("sdk_run_closed")
                 result.is_complete = True
+                # Wake the disconnecting consumer before the SDK reader.
+                failure_ready.set()
                 result._event_queue.put_nowait(QueueCompleteSentinel())
 
         result.run_loop_task = asyncio.create_task(run_loop())
@@ -155,7 +161,15 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
                 await stream.aclose()
             else:
                 release.set()
-                if termination == "error":
+                if termination == "failure_before_close":
+                    await failure_ready.wait()
+                    assert created_results[0].run_loop_task.done()
+                    assert not stream_closed.is_set()
+                    await stream.aclose()
+                    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+                    assert len(sentry_error_events) == 1
+                    assert "fake-private-socket-detail" not in str(sentry_error_events)
+                elif termination == "error":
                     with pytest.raises(RuntimeError, match="fixture tool failure"):
                         await _collect_events(stream)
                 elif termination == "socket_failure":
@@ -163,6 +177,7 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
                         await _collect_events(stream)
                     assert any(record.name == runner.__name__ and record.levelno >= logging.ERROR
                                for record in caplog.records)
+                    assert [event["logger"] for event in sentry_error_events] == [runner.__name__]
                 else:
                     await _collect_events(stream)
         assert lifecycle.index("sdk_run_closed") < lifecycle.index("sdk_stream_closed")
@@ -170,6 +185,7 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
         assert lifecycle[-1] == "client_closed"
         if termination in {"close", "cancel", "socket_on_close", "socket_on_cancel"}:
             assert "sdk_cancel" in lifecycle
+            assert not sentry_error_events
             assert "tool_work" not in lifecycle
             assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
         # The SDK must retrieve even a completed run-loop exception.

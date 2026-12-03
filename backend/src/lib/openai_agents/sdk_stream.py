@@ -1,4 +1,4 @@
-"""Ownership of SDK event streams consumed by specialist and planner runs."""
+"""Teardown of owned SDK event streams."""
 
 import asyncio
 import logging
@@ -8,6 +8,17 @@ from agents import RunResultStreaming, StreamEvent
 from websockets.exceptions import ConnectionClosedError
 
 logger = logging.getLogger(__name__)
+
+
+def log_websocket_close_during_stop(result: RunResultStreaming) -> None:
+    # SDK cancel() requests task cancellation only for a pending run. This
+    # count stays zero if the run had already failed when its reader stopped.
+    task = result.run_loop_task
+    if task is not None and task.cancelling():
+        logger.debug("WebSocket closed while stopping the SDK run")
+    else:
+        # The consumer is leaving, so it cannot report the undelivered failure.
+        logger.error("SDK WebSocket connection failed before the stream stopped")
 
 
 async def owned_sdk_events(result: RunResultStreaming) -> AsyncGenerator[StreamEvent, None]:
@@ -29,5 +40,5 @@ async def owned_sdk_events(result: RunResultStreaming) -> AsyncGenerator[StreamE
             async for _ in drain:
                 pass
         except ConnectionClosedError:
-            logger.debug("WebSocket closed while stopping the SDK run")
+            log_websocket_close_during_stop(result)
         raise

@@ -958,20 +958,18 @@ async def test_streamed_turn_exhaustion_retains_incomplete_validator_judgment(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["specialist", "retry", "wanted_failure"])
-async def test_specialist_websocket_close_ownership(monkeypatch, caplog, path):
+@pytest.mark.parametrize("path", ["specialist", "retry", "wanted_failure", "failure_before_cancel"])
+async def test_specialist_websocket_close_ownership(monkeypatch, caplog, sentry_error_events, path):
     import logging
-    import sentry_sdk
-    from sentry_sdk.integrations.logging import LoggingIntegration
-    from sentry_sdk.transport import Transport
-    from src.lib.observability.sentry import before_send
     from agents import Agent, RunContextWrapper
     from agents.result import QueueCompleteSentinel, RunResultStreaming
     from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
     from src.lib.openai_agents import runner
 
     started = asyncio.Event()
     release = asyncio.Event()
+    failure_ready = asyncio.Event()
     sdk_result = RunResultStreaming(
         input="fixture", new_items=[], raw_responses=[], final_output=None,
         input_guardrail_results=[], output_guardrail_results=[],
@@ -990,8 +988,9 @@ async def test_specialist_websocket_close_ownership(monkeypatch, caplog, path):
             await asyncio.sleep(0)
         order.append("recv finished")
         sdk_result.is_complete = True
+        failure_ready.set()
         sdk_result._event_queue.put_nowait(QueueCompleteSentinel())
-        raise ConnectionClosedError(None, None)
+        raise ConnectionClosedError(Close(1011, "fake-private-socket-detail"), None)
 
     results = iter([_FakeRunResult(), sdk_result] if path == "retry" else [sdk_result])
 
@@ -1010,43 +1009,39 @@ async def test_specialist_websocket_close_ownership(monkeypatch, caplog, path):
     monkeypatch.setattr(streaming_tools.Runner, "run_streamed", start_sdk)
     agent = SimpleNamespace(name="Specialist", model="gpt-4o", instructions="", tools=[], output_type=_Envelope)
 
-    sentry_events = []
-
-    class MemoryTransport(Transport):
-        def capture_envelope(self, envelope):
-            sentry_events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
-
-    with sentry_sdk.Client(
-        dsn="http://public@example.invalid/1", transport=MemoryTransport, before_send=before_send,
-        default_integrations=False, integrations=[LoggingIntegration(event_level=logging.ERROR)],
-    ) as client, sentry_sdk.isolation_scope() as scope:
-        scope.set_client(client)
-        task = asyncio.create_task(streaming_tools.run_specialist_with_events(
-            agent=agent, input_text="fixture", specialist_name=agent.name, max_turns=3, isolate_run_config=True,
-        ))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            if path == "wanted_failure":
-                release.set()
-                with pytest.raises(ConnectionClosedError):
-                    await task
-                assert any(record.levelno >= logging.ERROR and not getattr(record, "sentry_skip_event", False)
-                           for record in caplog.records)
-            else:
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-                assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
-            assert order == ["recv finished", "provider closed"]
-            assert sdk_result.run_loop_task.done()
-            assert not sdk_result.run_loop_task._log_traceback, "SDK run-loop exception was never retrieved"
-        finally:
+    task = asyncio.create_task(streaming_tools.run_specialist_with_events(
+        agent=agent, input_text="fixture", specialist_name=agent.name, max_turns=3, isolate_run_config=True,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if path == "wanted_failure":
             release.set()
-            await asyncio.gather(task, return_exceptions=True)
-            if sdk_result.run_loop_task is not None:
-                await asyncio.gather(sdk_result.run_loop_task, return_exceptions=True)
-        client.flush()
-    if path == "wanted_failure":
-        assert any(event.get("logger") == streaming_tools.__name__ for event in sentry_events)
-    else:
-        assert not sentry_events
+            with pytest.raises(ConnectionClosedError):
+                await task
+        else:
+            if path == "failure_before_cancel":
+                # The run fails and wakes us before its reader can deliver the error.
+                release.set()
+                await failure_ready.wait()
+                assert sdk_result.run_loop_task.done()
+                assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert order == ["recv finished", "provider closed"]
+        assert sdk_result.run_loop_task.done()
+        assert not sdk_result.run_loop_task._log_traceback, "SDK run-loop exception was never retrieved"
+        errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+        if path in {"wanted_failure", "failure_before_cancel"}:
+            assert len(errors) == len(sentry_error_events) == 1
+            assert "fake-private-socket-detail" not in str(sentry_error_events)
+            if path == "wanted_failure":
+                assert sentry_error_events[0]["logger"] == streaming_tools.__name__
+        else:
+            assert not errors
+            assert not sentry_error_events
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if sdk_result.run_loop_task is not None:
+            await asyncio.gather(sdk_result.run_loop_task, return_exceptions=True)
