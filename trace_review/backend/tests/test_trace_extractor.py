@@ -5,6 +5,9 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import httpx
+from langfuse.api.client import LangfuseAPI
+
 from src.services.trace_extractor import (
     OBSERVATION_FIELDS,
     SESSION_OBSERVATION_FIELDS,
@@ -27,18 +30,43 @@ class TraceExtractorTests(unittest.TestCase):
 
     def test_scores_use_v3_cursor_pages_without_legacy_reads(self):
         extractor = self._make_extractor()
-        extractor.client.api.scores.get_many.side_effect = RuntimeError("v2 unavailable in events_only mode")
-        extractor.client.api.scores_v3.get_many_v3.side_effect = [
-            SimpleNamespace(data=[{"id": "score-1", "value": "supported"}], meta=SimpleNamespace(cursor="page-2")),
-            SimpleNamespace(data=[{"id": "score-2", "value": True}], meta=SimpleNamespace(cursor=None)),
-        ]
-        self.assertEqual(extractor.get_scores("trace-1"), [
-            {"id": "score-1", "value": "supported"}, {"id": "score-2", "value": True},
+        urls = []
+        score = {
+            "projectId": "project-1",
+            "name": "quality",
+            "source": "API",
+            "environment": "test",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }
+        pages = iter([
+            {
+                "data": [dict(score, id="score-1", dataType="CATEGORICAL", value="supported")],
+                "meta": {"limit": 1, "cursor": "page-2"},
+            },
+            {
+                "data": [dict(score, id="score-2", dataType="BOOLEAN", value=True)],
+                "meta": {"limit": 1},
+            },
         ])
-        calls = extractor.client.api.scores_v3.get_many_v3.call_args_list
-        self.assertEqual([call.kwargs["cursor"] for call in calls], [None, "page-2"])
-        self.assertTrue(all(call.kwargs["trace_id"] == "trace-1" for call in calls))
-        extractor.client.api.scores.get_many.assert_not_called()
+
+        def serve_page(request: httpx.Request) -> httpx.Response:
+            urls.append(request.url)
+            return httpx.Response(200, json=next(pages))
+
+        with httpx.Client(transport=httpx.MockTransport(serve_page)) as client:
+            extractor.client.api = LangfuseAPI(base_url=extractor.host, httpx_client=client)
+            scores = extractor.get_scores("trace-1")
+
+        self.assertEqual([score["id"] for score in scores], ["score-1", "score-2"])
+        self.assertEqual(scores[0]["value"], "supported")
+        self.assertIs(scores[1]["value"], True)
+        self.assertEqual([url.params.get("cursor") for url in urls], [None, "page-2"])
+        for url in urls:
+            self.assertEqual(url.path, "/api/public/v3/scores")
+            self.assertEqual(url.params["traceId"], "trace-1")
+            self.assertEqual(url.params["fields"], "details,subject")
 
     def test_scores_reject_repeated_cursor_without_partial_success(self):
         extractor = self._make_extractor()
@@ -93,7 +121,6 @@ class TraceExtractorTests(unittest.TestCase):
         extractor.client.api = Mock()
         extractor.client.api.trace = Mock()
         extractor.client.api.observations = Mock()
-        extractor.client.api.scores = Mock()
         return extractor
 
     def test_extract_complete_trace_reconstructs_context_and_accounting_from_v2(self):
