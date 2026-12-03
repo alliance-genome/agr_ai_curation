@@ -17,6 +17,7 @@ from agents.tool_context import ToolContext
 
 from src.lib.domain_packs.validator_dispatch import ValidatorRuntimeContext
 from src.lib.validation_history import runtime, selections, store
+from src.lib.validation_history.record_lifecycle import retired_records
 from src.lib.validation_review import admission, extraction_results, extraction_scheduling, reads, work
 from src.lib.validation_review.decisions import ReviewContext
 from src.lib.validation_review.record_retirement import retire_in_transaction
@@ -48,7 +49,7 @@ def _removal_line(labels, current):
     return f"Review removed {len(labels)} {noun} answer the question: {parts}. {current} records are current."
 
 
-async def _chat_review(scope, monkeypatch, count):
+async def _chat_review(scope, monkeypatch, count, *, support_for: int | None = None):
     """A real chat review of generic extraction-only records VT0..VTn, as chat saves them."""
     from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
     from src.lib.observability.cost_context import attach_agent_cost_identity
@@ -58,8 +59,14 @@ async def _chat_review(scope, monkeypatch, count):
     monkeypatch.setattr("src.lib.agent_studio.catalog_service.resolve_tools", lambda *args: [])
     monkeypatch.setattr("src.lib.prompts.assembly.get_all_active_prompts", lambda: {})
     pack = resolve_curation_domain_pack_by_id("generic")
+    objects = [_object(index, [f"e{index}"]) for index in range(count)]
+    if support_for is not None:
+        support = _object(count, [])
+        support.object_role = "metadata_only"
+        objects[support_for].object_refs.append(support.to_object_ref())
+        objects.append(support)
     envelope = DomainEnvelope(envelope_id=uuid4().hex, domain_pack_id="generic",
-        extracted_objects=[_object(index, [f"e{index}"]) for index in range(count)],
+        extracted_objects=objects,
         metadata={"evidence_records": [_evidence(f"e{index}", f"{QUOTE} {index}") for index in range(count)]})
     envelope = runtime.capture_extraction(scope=scope, producer_id=uuid4().hex, envelope=envelope,
                                           typed=envelope.model_dump(mode="json"), provenance={})
@@ -194,18 +201,31 @@ async def test_reviewer_retirement_reaches_the_supervisor_summary_and_the_chat_n
 
 @pytest.mark.asyncio
 async def test_an_approved_extractor_recommendation_is_named_in_the_summary_and_the_chat(scope, monkeypatch):
-    chat = await _chat_review(scope, monkeypatch, count=3)
+    chat = await _chat_review(scope, monkeypatch, count=3, support_for=1)
     contribution = _recommend_retirement(chat, "VT1")
+    parent, support = _target(chat, "VT1"), _target(chat, "VT3")
     _reviewer(chat, monkeypatch, {"VT0": "accept", "VT2": "accept"}, approve=("VT1", contribution))
     await chat.resume()
     outcome = _outcome(chat)
     assert outcome["review"]["ready"] is True
-    assert outcome["review_counts"] == {"accepted": 2, "pending": 0, "retired_in_this_review": 1}
-    assert outcome["retired"] == [{"record_target_id": _target(chat, "VT1"), "label": "VT1",
+    record, = chat.records()
+    with store.SessionLocal() as db:
+        listed = {item["target_id"]: item for item in retired_records(db, chat.reference(record)["artifact_id"])}
+    assert set(listed) == {parent, support}
+    assert listed[parent]["proposal"] == contribution
+    assert listed[support]["proposal"] is None
+    assert listed[support]["retirement"] == listed[parent]["retirement"]
+    support_reason = "Supporting record VT3 was removed with VT1."
+    assert outcome["review_counts"] == {"accepted": 2, "pending": 0, "retired_in_this_review": 2}
+    assert outcome["retired"] == [{"record_target_id": parent, "label": "VT1",
                                    "reason": _reason("VT1"), "retired_by": "extractor_recommendation",
-                                   "new_this_turn": True}]
+                                   "new_this_turn": True},
+                                  {"record_target_id": support, "label": "VT3",
+                                   "reason": support_reason, "retired_by": "extractor_recommendation",
+                                   "supporting_for": [parent], "new_this_turn": True}]
     assert chat.render_review_notes(current_turn_only=True) == (
-        f"\n\nReviewer's notes:\n{OUTPUT}\n\n" + _removal_line(["VT1"], 2))
+        f"\n\nReviewer's notes:\n{OUTPUT}\n\nReview removed 1 record that doesn't answer the question: "
+        f"VT1 ({_reason('VT1').removesuffix('.')}). {support_reason} 2 records are current.")
 
 
 @pytest.mark.asyncio

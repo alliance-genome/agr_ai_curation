@@ -112,6 +112,11 @@ def _pinned_packet(db, context, packet_id):
     return store._content(db, fact)
 
 
+def _record_targets(packet):
+    """Map record handles to their targets. Envelope-wide items have neither."""
+    return {item["record"]: item["target_id"] for item in packet["records"] if item["record"] is not None}
+
+
 def _expand(packet, decided):
     """Expand handles from the immutable packet into exact entries and retirements.
 
@@ -121,7 +126,7 @@ def _expand(packet, decided):
     retire handles of one record become one retirement.
     """
     handles = packet["handles"]
-    roots = {item["record"]: item["target_id"] for item in packet["records"] if item["record"] is not None}
+    roots = _record_targets(packet)
     entries, retiring = [], {}
     for decision in decided:
         pinned = handles.get(decision.handle)
@@ -282,7 +287,7 @@ def record_packet_review_in_transaction(db, context, *, checkpoint, retire, oper
         retired = {"retirement_ids": {}, "affected_bindings": [], "supporting_records": {}}
         if retirements:
             retired = retire(retirements, operation_id=key, expected_source_sha=packet["source_state_sha256"])
-            record_ids = {record["record"]: record["target_id"] for record in packet["records"]}
+            record_ids = _record_targets(packet)
             for handle, entry in zip(handles, entries, strict=True):
                 target = record_ids.get(packet["handles"][handle]["record"])
                 if entry["action"] != "retire" and target in retired["supporting_records"]:

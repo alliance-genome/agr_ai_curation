@@ -402,13 +402,28 @@ async def test_restoring_a_named_support_in_a_batch_only_restores_its_own_descen
 
 
 @pytest.mark.asyncio
-async def test_one_packet_cannot_accept_a_support_and_retire_its_parent(scope, tmp_path, monkeypatch):
+async def test_family_retirement_in_a_packet_with_an_envelope_wide_item(scope, tmp_path, monkeypatch):
     item = _review(scope, tmp_path, monkeypatch, support=True)
     await item.adapter.initial()
+    build_packet = reads._build_packet
+
+    def mixed_packet(*args):
+        packet = build_packet(*args)
+        envelope_target = item.plan.envelope.metadata["validation_history"]["target_id"]
+        packet["records"].append({"record": None, "review": [
+            {"review": "waiting", "target_id": envelope_target, "codes": ["episode_review_pending"]}]})
+        packet["index"].append({"evidence": [], "reads": []})
+        return packet
+
+    monkeypatch.setattr(reads, "_build_packet", mixed_packet)
     digest = _digest(item)
     refused = await _decide(item, {"B": "retire", "evidence": "accept"}, "mixed-family")
     assert refused["state"] == "conflict" and "supporting record is removed with its parent" in refused["message"]
     assert _digest(item) == digest
+    saved = await _decide(item, {"B": "retire"}, "retire-family")
+    assert saved["supporting_records"] == {
+        item.roots[name]: [item.roots["B"]] for name in ("mention", "evidence")}
+    _assert_published_source_is_valid(item)
 
 
 @pytest.mark.asyncio

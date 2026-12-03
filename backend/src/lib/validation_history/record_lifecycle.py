@@ -68,8 +68,8 @@ def retired_records(db, artifact_id):
         if fact is None:
             continue  # Other lifecycle actions are not recorded retirements.
         body = store._shared_content(db, fact)
-        proposal = None  # The review actor retired it itself; no extractor recommendation exists.
-        if body["identity"]["decision"] == "approve":
+        proposal = None
+        if fact.target_id == record["target_id"] and body["identity"]["decision"] == "approve":
             found = store._fact(db, artifact_id, fact.parent_id, kind="extraction_contribution")
             proposal = {"fact_id": found.id, "sha256": found.body_sha}
         actor = body["identity"].get("actor")

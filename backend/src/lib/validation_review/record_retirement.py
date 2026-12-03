@@ -69,8 +69,8 @@ def retired_in_review(db, artifact_id, episode_id):
         fact = store._fact(db, artifact_id, record["retirement"]["fact_id"], kind="record_retirement_decision")
         body = store._shared_content(db, fact)
         round_id = fact.parent_id
-        if record["proposal"] is not None:
-            contribution = store._fact(db, artifact_id, record["proposal"]["fact_id"], kind="extraction_contribution")
+        if body["identity"]["decision"] == "approve":
+            contribution = store._fact(db, artifact_id, fact.parent_id, kind="extraction_contribution")
             round_id = store._fact(db, artifact_id, contribution.parent_id,
                                    kind="extraction_followup_request").parent_id
         if round_id == episode_id:
