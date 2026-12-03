@@ -596,9 +596,11 @@ the review ended at a handled stop. The summary and its original notes remain
 available in the session. Each resumed chat result is reviewed against its own question.
 `ChatReview.review_request` reads the stored user message of the result's
 `chat_review.operation_turn_id`, and a missing message (or chat) refuses the review
-with a history conflict instead of guessing. The supervisor handoff names each
-outcome's `question` the same way. A flow step reviews only its own record against
-its own resolved step query (`FlowReview.review_request`).
+with a history conflict instead of guessing. The supervisor handoff includes that
+message as each outcome's `extraction_question`. For a follow-up about the same
+data, the supervisor reuses the saved results and review history. For a question
+about different data, it calls the appropriate extractor. A flow step reviews
+only its own record against its own resolved step query (`FlowReview.review_request`).
 
 Direct extractor follow-ups first use the resolved supervisor to interpret the
 curator's intent. Continuing saved review does not invoke extraction. Only an

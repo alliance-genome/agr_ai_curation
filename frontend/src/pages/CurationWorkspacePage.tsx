@@ -392,18 +392,19 @@ function CurationWorkspacePageContent({
 
   const refreshWorkspace = useCallback(async (preferredActiveCandidateId: string | null) => {
     const nextWorkspace = await readWorkspace(workspace.session.session_id)
-    setWorkspace(
-      updateWorkspaceActiveCandidate(
-        nextWorkspace,
-        preferredActiveCandidateId
-          ?? nextWorkspace.active_candidate_id
-          ?? nextWorkspace.session.current_candidate_id
-          ?? null,
-      ),
+    const nextActiveCandidateId = resolveHydratedCandidateId(
+      nextWorkspace,
+      preferredActiveCandidateId,
     )
+    setWorkspace(
+      updateWorkspaceActiveCandidate(nextWorkspace, nextActiveCandidateId),
+    )
+    if (preferredActiveCandidateId && nextActiveCandidateId !== preferredActiveCandidateId) {
+      setActiveCandidate(nextActiveCandidateId, { replace: true })
+    }
 
     await refreshCurationWorkspaceEnvelopeReviewRows(queryClient, nextWorkspace)
-  }, [queryClient, setWorkspace, workspace.session.session_id])
+  }, [queryClient, setActiveCandidate, setWorkspace, workspace.session.session_id])
 
   const refreshAfterReview = useCallback(async () => {
     if (!await autosave.flush()) throw new Error('Save your current edits before refreshing the completed validation.')

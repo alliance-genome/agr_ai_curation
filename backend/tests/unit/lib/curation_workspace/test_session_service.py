@@ -4230,6 +4230,7 @@ def test_waive_validation_finding_accepts_projected_id_for_idless_finding(
 ):
     # This test supplies a synthetic publication and has no durable ledger.
     monkeypatch.setattr("src.lib.curation_workspace.record_retirement_service.listing", lambda *args: [])
+    monkeypatch.setattr("src.lib.curation_workspace.record_retirement_service.retirable_listing", lambda *args: [])
     seeded = _create_domain_envelope_submission_session(
         db_session,
         tmp_path=tmp_path,
@@ -5915,9 +5916,10 @@ def test_envelope_candidate_without_its_envelope_row_gets_no_fingerprint(
 
     # The non-envelope fallback refuses a candidate whose envelope row is gone: no
     # fingerprint is computed over a partial payload, with or without search text.
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(serializer_module.CurationCandidateEnvelopeMissingError) as exc:
         _intent_fingerprint(db_session, session_row, candidate, domain_context)
-    assert exc.value.status_code == 500
+    assert exc.value.candidate_id == candidate.id
+    assert exc.value.code == context.blockers[0].code
 
 
 def test_persisted_submission_payload_holds_no_served_search_text(

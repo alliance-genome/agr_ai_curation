@@ -89,7 +89,7 @@ async def test_a_later_turn_reviews_an_earlier_result_against_that_results_own_q
     await later.resume()
     assert [item["user_request"] for item in inputs] == [TRANSGENIC], "not the later turn's allele question"
     outcome, = later.supervisor_handoff()["review_outcomes"]
-    assert outcome["question"] == TRANSGENIC, "the supervisor sees which question a resumed outcome answered"
+    assert outcome["extraction_question"] == TRANSGENIC, "the supervisor sees which question a resumed outcome answered"
     # The first summary belongs to the recovery turn. A third turn still finds it by episode.
     saved = later.review_notes()
     third = _later_turn(later, "Another question")
@@ -100,7 +100,16 @@ async def test_a_later_turn_reviews_an_earlier_result_against_that_results_own_q
     await _receive(third, scope)
     await third.resume()
     assert [item["user_request"] for item in inputs] == [TRANSGENIC, third.user_request]
-    assert third.review_notes(current_turn_only=True)[0]["episode_id"] != saved[0]["episode_id"]
+    current, = third.review_notes(current_turn_only=True)
+    assert current["episode_id"] != outcome["episode_id"]
+    questions = {
+        entry["episode_id"]: entry["extraction_question"]
+        for entry in third.supervisor_handoff()["review_outcomes"]
+    }
+    assert questions == {
+        outcome["episode_id"]: TRANSGENIC,
+        current["episode_id"]: third.user_request,
+    }
 
 
 @pytest.mark.asyncio
@@ -109,7 +118,7 @@ async def test_a_review_in_its_own_turn_is_asked_that_turns_question(scope, monk
     inputs = _reviewer_inputs(monkeypatch)
     await chat.resume()
     assert [item["user_request"] for item in inputs] == [TRANSGENIC] == [chat.user_request]
-    assert chat.supervisor_handoff()["review_outcomes"][0]["question"] == TRANSGENIC
+    assert chat.supervisor_handoff()["review_outcomes"][0]["extraction_question"] == TRANSGENIC
 
 
 @pytest.mark.asyncio
@@ -144,7 +153,7 @@ async def test_a_chat_deleted_while_its_turn_runs_is_still_reviewed_against_its_
     inputs = _reviewer_inputs(monkeypatch)
     await later.resume()
     assert [item["user_request"] for item in inputs] == [TRANSGENIC]
-    assert later.supervisor_handoff()["review_outcomes"][0]["question"] == TRANSGENIC
+    assert later.supervisor_handoff()["review_outcomes"][0]["extraction_question"] == TRANSGENIC
     with SessionLocal() as db:
         repository = ChatHistoryRepository(db)
         record, = chat.records()
@@ -174,7 +183,7 @@ async def test_the_handoff_asks_only_for_the_questions_of_results_it_names(scope
     await later.resume()
     assert [item["user_request"] for item in inputs] == [ALLELES], "only the unfinished later result is reviewed"
     outcome, = later.supervisor_handoff()["review_outcomes"]
-    assert outcome["question"] == ALLELES
+    assert outcome["extraction_question"] == ALLELES
     with pytest.raises(store.HistoryConflict, match="question that produced this saved result"):
         later.review_request(record)
 

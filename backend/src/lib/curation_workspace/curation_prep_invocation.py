@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Sequence
 
 from sqlalchemy.orm import Session
 
@@ -40,6 +40,10 @@ class _ChatPrepContext:
     unscoped_candidate_count: int
     preparable_candidate_count: int
     retired_record_count: int = 0
+    pending_records: list[dict[str, Any]] = field(default_factory=list)
+    retired_records: list[dict[str, Any]] = field(default_factory=list)
+    review_pending: bool = False
+    envelope_blockers: list[str] = field(default_factory=list)
 
 
 def build_chat_curation_prep_preview(
@@ -67,6 +71,8 @@ def build_chat_curation_prep_preview(
         adapter_keys=context.adapter_keys,
         discussed_adapter_keys=context.discussed_adapter_keys,
         blocking_reasons=blocking_reasons,
+        pending_records=context.pending_records,
+        retired_records=context.retired_records,
     )
 
 
@@ -191,10 +197,20 @@ def _load_chat_prep_context(
         for record in extraction_results
         if not record.adapter_key
     )
+    from src.lib.curation_workspace.record_retirement_service import (
+        pre_prep_records_for_extraction_results,
+    )
+
+    pre_prep = pre_prep_records_for_extraction_results(
+        db,
+        extraction_results,
+        owner_id=user_id,
+    )
     prep_scope_summary = summarize_curation_prep_scope(
         extraction_results,
         adapter_keys=discussed_adapter_keys,
     )
+
     return _ChatPrepContext(
         extraction_results=extraction_results,
         discussed_adapter_keys=discussed_adapter_keys,
@@ -202,7 +218,11 @@ def _load_chat_prep_context(
         candidate_count=sum(max(int(record.candidate_count), 0) for record in extraction_results),
         unscoped_candidate_count=unscoped_candidate_count,
         preparable_candidate_count=prep_scope_summary.candidate_count,
-        retired_record_count=prep_scope_summary.retired_record_count,
+        retired_record_count=max(prep_scope_summary.retired_record_count, len(pre_prep.retired_records)),
+        pending_records=pre_prep.pending_records,
+        retired_records=pre_prep.retired_records,
+        review_pending=pre_prep.review_pending,
+        envelope_blockers=pre_prep.envelope_blockers,
     )
 
 
@@ -210,6 +230,18 @@ def _build_run_blocking_reasons(context: _ChatPrepContext) -> list[str]:
     if not context.extraction_results:
         return [
             "No candidate annotations are available from this chat yet. Ask the assistant to extract findings before preparing for curation review."
+        ]
+    if context.envelope_blockers:
+        return list(context.envelope_blockers)
+    if context.pending_records:
+        count = len(context.pending_records)
+        return [
+            f"{count} extracted record{'s are' if count != 1 else ' is'} still pending review. "
+            "Remove any record that does not belong to prepare the remaining records."
+        ]
+    if context.review_pending:
+        return [
+            "Validation review is still pending for one or more extracted records."
         ]
     if context.candidate_count <= 0 and context.retired_record_count == 0:
         return [

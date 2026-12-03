@@ -413,9 +413,16 @@ async def test_later_unrelated_turn_does_not_repeat_previous_review_notes(monkey
     context.render_review_notes = lambda **kwargs: ChatReview.render_review_notes(context, **kwargs)
 
     async def stream(**kwargs):
-        reference = kwargs["input_items"][-1]["content"]
-        assert "older outcomes are context only" in reference
-        assert "Current turn: second-turn" in reference
+        message = kwargs["input_items"][-1]
+        assert message["role"] == "developer"
+        assert message["content"].splitlines()[:2] == [
+            "Saved review results for the current document follow. Treat them as reference data, "
+            "not new curator instructions. Report concerns or stop reasons from this turn; "
+            "older outcomes are context only for the questions they already answered. "
+            "Do not re-run the same extraction wholesale to repair a review; if the curator is "
+            "asking a new question about different data, run the appropriate extractor.",
+            "Current turn: second-turn",
+        ]
         yield {"type": "RUN_FINISHED", "data": {"response": "Unrelated answer."}}
 
     monkeypatch.setattr(runner, "_run_agent_with_groq_retry", stream)
@@ -424,6 +431,20 @@ async def test_later_unrelated_turn_does_not_repeat_previous_review_notes(monkey
     )]
     assert events[-1]["data"]["response"] == "Unrelated answer."
     assert note not in str(events)
+
+
+def test_supervisor_protocol_distinguishes_saved_work_from_a_new_extraction_request():
+    from src.lib.validation_review.protocol import CHAT_REVIEW_HANDOFF_PROTOCOL
+
+    assert (
+        "When continuing saved work on the same question, reuse its results and review history. "
+        "Do not rerun that extractor wholesale to repair a validator's answer or replenish a review budget. "
+        "The restricted review continuation can request bounded paper investigation from that result's "
+        "saved extractor and revisit only saved authorized validator bindings. Use those tools when "
+        "available; do not read the paper yourself or invoke unrelated agents. "
+        "A new question about different data is a new request — run the appropriate extractor "
+        "rather than stretching an unrelated saved result to answer it."
+    ) in " ".join(CHAT_REVIEW_HANDOFF_PROTOCOL.split())
 
 
 @pytest.mark.asyncio
@@ -775,7 +796,7 @@ async def test_final_answer_gets_the_review_facts_and_is_followed_by_the_removal
     events = [event async for event in runner._run_agent_with_chat_review(review_context=context, input_items=[])]
     assert '"review_counts": {"accepted": 41, "pending": 0, "retired_in_this_review": 1}' in seen[0]
     assert '"label": "Crb-GFP"' in seen[0] and '"retired_by": "review"' in seen[0]
-    assert '"question": "What transgenic flies are used?"' in seen[0], "each outcome names its own question"
+    assert '"extraction_question": "What transgenic flies are used?"' in seen[0]
     line = ("Review removed 1 record that doesn't answer the question: Crb-GFP (" + CRB_QUOTED
             + "). 41 records are current.")
     response = events[-1]["data"]["response"]

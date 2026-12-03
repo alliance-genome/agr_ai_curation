@@ -334,6 +334,17 @@ def _domain_envelope_projection_ref(
     )
 
 
+class CurationCandidateEnvelopeMissingError(Exception):
+    code = "domain_envelope.not_found"
+
+    def __init__(self, candidate_id: UUID) -> None:
+        super().__init__(
+            "This record's prepared details are missing and cannot be opened or updated. "
+            "Refresh the page; if this persists, please report it via Curator Feedback."
+        )
+        self.candidate_id = candidate_id
+
+
 def _candidate_domain_envelope(candidate: CurationCandidate) -> DomainEnvelope | None:
     projection_ref = _domain_envelope_projection_ref(candidate)
     if projection_ref is None:
@@ -341,10 +352,7 @@ def _candidate_domain_envelope(candidate: CurationCandidate) -> DomainEnvelope |
 
     envelope_row = candidate.domain_envelope
     if envelope_row is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Curation candidate {candidate.id} is missing its domain envelope row",
-        )
+        raise CurationCandidateEnvelopeMissingError(candidate.id)
     return DomainEnvelope.model_validate(envelope_row.envelope_json)
 
 
@@ -1143,6 +1151,7 @@ def _candidate_payload(candidate: CurationCandidate, *, display_pages: bool = Tr
 
 
 __all__ = [
+    "CurationCandidateEnvelopeMissingError",
     "build_action_log_entry",
     "build_envelope_field_patch_response",
     "build_evidence_record",

@@ -1,5 +1,12 @@
 export const RESULT_QUOTES_REMOVED_FILE_ERROR_CODE = 'result_quotes_removed_file' as const
 
+function refusalCode(detail: Record<string, unknown>): string | null {
+  if (typeof detail.error === 'string' && detail.error) {
+    return detail.error
+  }
+  return typeof detail.code === 'string' && detail.code ? detail.code : null
+}
+
 function extractCurationApiErrorFromPayload(payload: unknown): string {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return 'Request failed'
@@ -10,7 +17,11 @@ function extractCurationApiErrorFromPayload(payload: unknown): string {
     return detail
   }
   if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
-    const findings = (detail as Record<string, unknown>).findings
+    const refusal = detail as Record<string, unknown>
+    if (refusalCode(refusal) && typeof refusal.message === 'string' && refusal.message) {
+      return refusal.message
+    }
+    const { findings } = refusal
     if (Array.isArray(findings)) {
       const finding = findings.find((item) => (
         item
@@ -43,8 +54,7 @@ function extractCurationApiErrorCodeFromPayload(payload: unknown): string | null
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
     return null
   }
-  const code = (detail as Record<string, unknown>).error
-  return typeof code === 'string' && code ? code : null
+  return refusalCode(detail as Record<string, unknown>)
 }
 
 export async function readCurationApiError(response: Response): Promise<string> {
@@ -56,9 +66,7 @@ export async function readCurationApiError(response: Response): Promise<string> 
 }
 
 /**
- * A refusal's machine code (`detail.error`), or null when it has none. Lets one screen
- * handle one refusal by its code with its own signed-off text; the server's message
- * is never shown this way (KANBAN-2159 tracks codes to messages across the screens).
+ * A refusal's machine code, for screens with specific handling for that refusal.
  */
 export async function readCurationApiErrorCode(response: Response): Promise<string | null> {
   try {
@@ -69,7 +77,7 @@ export async function readCurationApiErrorCode(response: Response): Promise<stri
   }
 }
 
-/** Read both the error message and optional structured `detail.error` code in a single JSON parse. */
+/** Read both the error message and optional refusal code in a single JSON parse. */
 export async function readCurationApiErrorWithCode(
   response: Response,
 ): Promise<{ message: string; code: string | null }> {

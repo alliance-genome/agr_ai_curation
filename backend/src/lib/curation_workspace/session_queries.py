@@ -635,8 +635,9 @@ def get_session_workspace(
     document_map, user_map = _session_context_maps(db, [session])
     candidate_payloads = [_candidate_payload(candidate) for candidate in session.candidates
                           if not candidate.candidate_metadata.get("record_retired", False)]
-    from .record_retirement_service import listing
+    from .record_retirement_service import listing, retirable_listing
     retired = listing(db, session.id)
+    retirable = retirable_listing(db, session.id)
     envelope_revisions = dict.fromkeys(
         (ref.envelope_id, ref.envelope_revision)
         for candidate in candidate_payloads
@@ -651,6 +652,7 @@ def get_session_workspace(
     workspace = CurationWorkspacePayload(
         review_rows=review_rows,
         retired_records=retired,
+        retirable_records=retirable,
         session=_session_detail(db, session, document_map, user_map),
         entity_tags=[
             tag for candidate in candidate_payloads if (tag := _entity_tag_payload(candidate)) is not None

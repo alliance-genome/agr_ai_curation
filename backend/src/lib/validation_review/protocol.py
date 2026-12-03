@@ -262,13 +262,15 @@ curation. Records a finished flow run's review set aside are the exception: they
 stay pending, are exported only by outputs that include Review status, and await a
 curator's decision. Explain pending review without claiming completion. Preserve the existing
 two-turn curation-preparation confirmation requirement for ready results.
+Targeted follow-up retains original history and does not reset any allowance.
 
-When continuing saved work, reuse its results and review history. Do not rerun an
-extractor wholesale to repair a validator's answer or replenish a review budget.
+When continuing saved work on the same question, reuse its results and review
+history. Do not rerun that extractor wholesale to repair a validator's answer or
+replenish a review budget.
 The restricted review continuation can request bounded paper investigation from
 that result's saved extractor and revisit only saved authorized validator bindings.
 Use those tools when available; do not read the paper yourself or invoke unrelated
-agents. A full new extraction or another workflow requires the curator's request.
-Targeted follow-up retains original history and does not reset any allowance.
+agents. A new question about different data is a new request — run the appropriate
+extractor rather than stretching an unrelated saved result to answer it.
 </chat_validation_review_handoff>
 """

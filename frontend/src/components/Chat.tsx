@@ -106,6 +106,7 @@ function Chat(props: ChatProps) {
         error={controller.prepDialogError}
         onClose={controller.handleClosePrepDialog}
         onConfirm={controller.handleConfirmPrep}
+        onRefreshPreview={controller.handleRefreshPrepPreview}
       />
     </div>
   )

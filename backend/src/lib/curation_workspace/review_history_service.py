@@ -62,6 +62,7 @@ def history_page(db, candidate_id, *, owner_id, after=0):
         "review_episode_abandoned",
         "extraction_source_selection",
         "record_retirement_decision",
+        "record_restoration",
         "curator_revalidation_release",
     )
     rows = list(
@@ -189,8 +190,8 @@ def history_page(db, candidate_id, *, owner_id, after=0):
                 "parent_id": fact.parent_id,
                 "sha256": fact.body_sha,
                 "created_at": fact.created_at.isoformat(),
-                "actor": body["identity"]["actor"] if fact.kind == "record_retirement_decision" else body.get("actor"),
-                "reason": body["identity"]["reason"] if fact.kind == "record_retirement_decision" else body.get("reason"),
+                "actor": body["identity"]["actor"] if fact.kind in {"record_retirement_decision", "record_restoration"} else body.get("actor"),
+                "reason": body["identity"]["reason"] if fact.kind in {"record_retirement_decision", "record_restoration"} else body.get("reason"),
                 "state": body.get("state"),
                 "decisions": decisions,
                 "choices": choices,

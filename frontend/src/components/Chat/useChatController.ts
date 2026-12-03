@@ -1410,6 +1410,15 @@ export function useChatController({
     setIsLoadingPrepPreview(false)
   }
 
+  const handleRefreshPrepPreview = useCallback(async () => {
+    if (!propSessionId) {
+      return
+    }
+    setPrepDialogError(null)
+    const preview = await fetchCurationPrepPreview(propSessionId)
+    setPrepPreview(preview)
+  }, [propSessionId])
+
   const handleConfirmPrep = useCallback(async () => {
     if (!propSessionId || !prepPreview) {
       setPrepDialogError('Curation scope is not available yet.')
@@ -1879,6 +1888,7 @@ export function useChatController({
     handleKeyPress,
     handleOpenCurationWorkspace,
     handleOpenPrepDialog,
+    handleRefreshPrepPreview,
     handleRefineSubmit,
     handleResetConversation,
     handleReviewAndCurateOpened,
