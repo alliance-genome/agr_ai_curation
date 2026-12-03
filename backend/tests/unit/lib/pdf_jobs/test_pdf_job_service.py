@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from src.lib.pdf_jobs import service as service_module
-from src.lib.pipeline.processing_receipt import PDF_PROCESSING_RECEIPT_KEY
+from src.lib.pipeline.processing_receipt import PDF_PROCESSING_RECEIPT_KEY, PDFProcessingReceipt
 from src.models.sql.pdf_document import PDFDocument
 from src.models.sql.pdf_processing_job import PdfJobStatus, PdfProcessingJob
 from tests.pdf_document_test_support import new_paper
@@ -333,6 +333,37 @@ def test_explicit_terminal_finalizers_reconcile_document(
     )
     assert receipt["stages"]["total"]["status"] == receipt["outcome"]
     assert session.commit_calls == 1
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_job_finalizes_observed_provider_stages_at_its_durable_boundaries(monkeypatch, outcome):
+    job = _build_job(status=PdfJobStatus.RUNNING.value)
+    session = _FakeSession(job)
+    monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
+    observed = PDFProcessingReceipt(document_id=str(job.document_id))
+    observed.record_figure_locator_batch_count(2)
+    observed.record_stage(
+        "figure_locator", status="failed", started_at=job.started_at,
+        completed_at=job.started_at + timedelta(seconds=1), duration_ms=1000,
+    )
+    kwargs = {
+        "job_id": job.id,
+        "metadata": {PDF_PROCESSING_RECEIPT_KEY: observed.to_dict()},
+        "reconcile_document": False,
+    }
+    if outcome == "failed":
+        result = service_module.mark_failed(message="Import timed out", **kwargs)
+    else:
+        result = service_module.mark_cancelled(reason="Cancelled by curator", **kwargs)
+
+    receipt = result.metadata[PDF_PROCESSING_RECEIPT_KEY]
+    assert receipt["outcome"] == outcome
+    assert receipt["started_at"] == job.started_at.isoformat()
+    assert receipt["completed_at"] == job.completed_at.isoformat()
+    assert receipt["stages"]["total"]["duration_ms"] == round(
+        (job.completed_at - job.started_at).total_seconds() * 1000, 1
+    )
+    assert receipt["stages"]["figure_locator"] == observed.to_dict()["stages"]["figure_locator"]
 
 
 def test_mark_completed_atomically_preserves_detailed_receipt_in_api_metadata(monkeypatch):

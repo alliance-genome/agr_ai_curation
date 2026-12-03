@@ -570,6 +570,58 @@ async def test_exhausted_batch_cancels_and_drains_siblings(contract_runner, cont
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native", "compatible"])
+async def test_fatal_batch_waits_for_sibling_already_closing_its_client(monkeypatch, native):
+    from src.lib.openai_agents import runner
+
+    monkeypatch.setenv("FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY", "2")
+    chunks = [_chunk(f"chunk-{i}", f"Figure {i}") for i in range(2)]
+    monkeypatch.setattr(locator, "_batch_candidates", lambda candidates, **kw: [[c] for c in candidates])
+    closing = asyncio.Event()
+    release_close = asyncio.Event()
+    closed = asyncio.Event()
+    failure = RuntimeError("classifier failed")
+
+    if native:
+        model = "test-model"
+
+        def resources():
+            client = AsyncMock()
+            provider = SimpleNamespace(client=client, aclose=AsyncMock())
+            return runner.OwnedOpenAIResources(client=client, provider=provider)
+
+        monkeypatch.setattr(runner, "_build_owned_openai_resources", resources)
+    else:
+        source = MagicMock()
+        source.copy.side_effect = lambda **kwargs: AsyncMock()
+        model = runner.OpenAIChatCompletionsModel(model="test-model", openai_client=source)
+        monkeypatch.setattr(runner, "DefaultAsyncHttpx2Client", MagicMock())
+
+    monkeypatch.setattr("src.lib.openai_agents.config.get_model_for_agent", lambda _: model)
+
+    async def finish_close():
+        closing.set()
+        await release_close.wait()
+        closed.set()
+
+    async def run(agent, prompt, *, run_config, **kwargs):
+        if "Figure 0" in prompt:
+            await closing.wait()
+            # The worker requests sibling cancellation before its done callbacks run.
+            asyncio.current_task().add_done_callback(lambda _: release_close.set())
+            raise failure
+        client = run_config.model_provider.client if native else agent.model._get_client()
+        client.close.side_effect = finish_close
+        return _batch_result(["c0"])
+
+    monkeypatch.setattr(runner.Runner, "run", run)
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(locator.resolve_figure_locators(chunks), timeout=5)
+    assert raised.value is failure
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
 async def test_no_candidates_records_zero_batches(monkeypatch):
     classifier = AsyncMock()
     monkeypatch.setattr(locator, "_call_figure_locator_classifier", classifier)

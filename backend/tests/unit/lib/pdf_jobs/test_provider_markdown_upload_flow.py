@@ -586,7 +586,7 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
     assert progress_updates[0]["status"] == PdfJobStatus.RUNNING.value
     assert progress_updates[1]["stage"] == ProcessingStage.PARSING.value
     receipt = completed_events[0]["metadata"]["pdf_processing_receipt"]
-    assert receipt["outcome"] == "completed"
+    assert receipt["outcome"] == "running"  # The durable job write finalizes the total.
     stages = receipt["stages"]
     assert stages["external_request"] == {"status": "not_started"}
     assert stages["figure_locator"]["batch_count"] == 0
@@ -597,7 +597,7 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
         assert previous_end <= stage["started_at"] <= stage["completed_at"]
         assert stage["duration_ms"] >= 0
         previous_end = stage["completed_at"]
-    assert previous_end <= receipt["completed_at"]
+    assert stages["total"] == {"status": "not_started"}
     assert completed_events == [
         {
             "job_id": "job-provider-flow",

@@ -86,7 +86,7 @@ async def _run_markdown_upload(patch, document_id, job_id, private_text):
         job_id=job_id, message=failure_message, stage="failed",
         metadata={"pdf_processing_receipt": receipt},
     )
-    assert receipt["outcome"] == "failed"
+    assert receipt["stages"]["total"]["status"] == "not_started"  # Set by the terminal job write.
     assert receipt["stages"]["figure_locator"]["status"] == "failed"
     assert receipt["stages"]["figure_locator"]["batch_count"] == 1
     assert receipt["stages"]["embedding_storage"]["status"] == "not_started"

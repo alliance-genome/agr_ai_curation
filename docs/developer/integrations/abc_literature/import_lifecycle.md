@@ -33,7 +33,8 @@ timings in `pdf_processing_receipt.stages` for `hierarchy`, `chunking`,
 outcome, UTC boundaries and duration in milliseconds. The figure stage also
 records `batch_count` once batching completes. This counts planned batches
 once each, including on a later classifier failure. Zero means there were no
-candidates. The receipt's total starts at local ingestion, after download.
+candidates. The total runs from the durable job start to its terminal update,
+including conversion waits, artifact downloads and local ingestion.
 
 Figure-reference calls share `FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY` slots
 per process (default 4). `FIGURE_LOCATOR_RESOLUTION_BATCH_MAX_CHARS` controls

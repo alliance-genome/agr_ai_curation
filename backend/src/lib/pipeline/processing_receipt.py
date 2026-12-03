@@ -168,46 +168,45 @@ class PDFProcessingReceipt:
                 )
 
     def finalize(self, outcome: str) -> dict[str, Any]:
-        completed_at = _utc_now()
-        duration_ms = (time.monotonic() - self._started_monotonic) * 1000
-        self.record_stage(
-            "total",
-            status=outcome,
+        """Return a terminal snapshot for this pipeline's own measurement interval."""
+        return terminal_receipt(
+            observed=self.to_dict(),
             started_at=self._started_at,
-            completed_at=completed_at,
-            duration_ms=duration_ms,
+            completed_at=_utc_now(),
+            outcome=outcome,
+            duration_ms=(time.monotonic() - self._started_monotonic) * 1000,
         )
-        self._receipt["completed_at"] = _isoformat(completed_at)
-        self._receipt["outcome"] = outcome
-        return self.to_dict()
 
     def to_dict(self) -> dict[str, Any]:
         return deepcopy(self._receipt)
 
 
-def minimal_terminal_receipt(
+def terminal_receipt(
     *,
     started_at: datetime,
     completed_at: datetime,
     outcome: str,
+    observed: dict[str, Any] | None = None,
+    duration_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Build a receipt for terminal paths that ended before pipeline instrumentation."""
-    duration_ms = max(0.0, (completed_at - started_at).total_seconds() * 1000)
-    receipt: dict[str, Any] = {
-        "schema_version": PDF_PROCESSING_RECEIPT_VERSION,
-        "started_at": _isoformat(started_at),
-        "completed_at": _isoformat(completed_at),
-        "outcome": outcome,
-        "selection": {},
-        "stages": {
-            stage: {"status": "not_started"}
-            for stage in PDF_PROCESSING_STAGES
-        },
-    }
-    receipt["stages"]["total"] = {
+    """Combine observed stages with the terminal interval measured by their owner."""
+    if duration_ms is None:
+        duration_ms = (completed_at - started_at).total_seconds() * 1000
+    total = {
         "status": outcome,
         "started_at": _isoformat(started_at),
         "completed_at": _isoformat(completed_at),
-        "duration_ms": round(duration_ms, 1),
+        "duration_ms": round(max(0.0, duration_ms), 1),
     }
-    return receipt
+    stages = (
+        observed["stages"] if observed is not None
+        else {stage: {"status": "not_started"} for stage in PDF_PROCESSING_STAGES}
+    )
+    return {
+        "schema_version": PDF_PROCESSING_RECEIPT_VERSION,
+        "started_at": total["started_at"],
+        "completed_at": total["completed_at"],
+        "outcome": outcome,
+        "selection": observed["selection"] if observed is not None else {},
+        "stages": {**stages, "total": total},
+    }

@@ -46,6 +46,7 @@ from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosedError
 
 from langfuse import propagate_attributes
+from src.lib.document_cleanup import drain_shielded
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 
 from .langfuse_client import (
@@ -613,7 +614,7 @@ async def owned_openai_run_config(
     try:
         yield run_config
     finally:
-        await close_owned_openai_resources(resources)
+        await drain_shielded(close_owned_openai_resources(resources))
 
 
 def _uses_openai_http_model(model: Any) -> bool:
@@ -635,7 +636,7 @@ async def _owned_compatible_agent(agent: Agent) -> AsyncIterator[Agent]:
     try:
         client = source_client.copy(http_client=transport)
     except BaseException:
-        await transport.aclose()
+        await drain_shielded(transport.aclose())
         raise
     try:
         # Shallow copies retain model subclasses, provider policy and dynamic
@@ -650,7 +651,7 @@ async def _owned_compatible_agent(agent: Agent) -> AsyncIterator[Agent]:
         owned_agent.model = owned_model
         yield owned_agent
     finally:
-        await client.close()
+        await drain_shielded(client.close())
 
 
 @costed_call

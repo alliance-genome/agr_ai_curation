@@ -6,6 +6,7 @@ import inspect
 import logging
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, get_type_hints
@@ -43,6 +44,7 @@ from src.lib.pdf_jobs.upload_execution_service import (
     UploadExecutionRequest,
     UploadExecutionService,
 )
+from src.lib.pipeline import processing_receipt
 from src.lib.pipeline.orchestrator import ProcessingResult
 from src.lib.pipeline.tracker import PipelineTracker
 from src.models.document import ProcessingStatus
@@ -2249,7 +2251,7 @@ async def test_execute_provider_markdown_times_out_and_marks_failed(monkeypatch,
         ("doc-provider", "Provider Markdown import exceeded 0.01 seconds")
     ]
     receipt = failed_events[0]["metadata"]["pdf_processing_receipt"]
-    assert receipt["outcome"] == "failed"
+    assert receipt["stages"]["total"]["status"] == "not_started"  # Set by the terminal job write.
     assert receipt["stages"]["figure_locator"]["batch_count"] == 3
     assert receipt["stages"]["figure_locator"]["status"] == "failed"
     assert receipt["stages"]["embedding_storage"]["status"] == "not_started"
@@ -3430,10 +3432,20 @@ async def test_main_import_that_abc_converts_in_eleven_minutes_completes(monkeyp
     clock = _VirtualClock()
     provider = _ProviderReadyAt(clock, ready_at=11 * 60)
     outcomes = _record_job_outcomes(monkeypatch)
+    started_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def now():
+        return started_at + timedelta(seconds=clock.now)
+
+    monkeypatch.setattr(processing_receipt, "_utc_now", now)
+    monkeypatch.setattr(processing_receipt, "time", SimpleNamespace(monotonic=clock.time))
     ingested = []
 
     async def _ingest(request, *, weaviate_client):
         del weaviate_client
+        with request.receipt.observe_stage("figure_locator"):
+            request.receipt.record_figure_locator_batch_count(2)
+            clock.now += 1
         ingested.append(request.document_id)
 
     monkeypatch.setattr(service_module, "asyncio", clock)
@@ -3450,6 +3462,21 @@ async def test_main_import_that_abc_converts_in_eleven_minutes_completes(monkeyp
     assert outcomes["completed"] == [
         {"job_id": "job-conversion", "message": "Processing completed", "metadata": {"pdf_processing_receipt": ANY}}
     ]
+    # Apply the same terminal metadata write as mark_completed under its row lock.
+    job = SimpleNamespace(started_at=started_at, metadata_json={})
+    service_module.pdf_job_service._store_terminal_metadata(
+        job, metadata=outcomes["completed"][0]["metadata"], outcome="completed", completed_at=now(),
+    )
+    receipt = job.metadata_json["pdf_processing_receipt"]
+    assert receipt["outcome"] == "completed"
+    assert receipt["started_at"] == started_at.isoformat()
+    assert receipt["completed_at"] == now().isoformat()
+    assert receipt["stages"]["total"] == {
+        "status": "completed", "duration_ms": 661_000,
+        "started_at": started_at.isoformat(), "completed_at": now().isoformat(),
+    }
+    assert receipt["stages"]["figure_locator"]["duration_ms"] == 1000
+    assert receipt["stages"]["figure_locator"]["batch_count"] == 2
     assert ingested == ["doc-conversion"]
     # KANBAN-2191 / ALL-1725: one on-demand request (this import had not sent one),
     # then a listing read every 30 s until the main text is listed at 11 minutes.

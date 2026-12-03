@@ -723,7 +723,7 @@ class UploadExecutionService:
                 request,
                 message=str(timeout_error),
                 stage=ProcessingStage.FAILED.value,
-                observability_receipt=state.receipt.finalize("failed") if state.receipt else None,
+                observability_receipt=state.receipt.to_dict() if state.receipt else None,
             )
         finally:
             _PROVIDER_EXECUTION_STATE.reset(state_token)
@@ -795,7 +795,7 @@ class UploadExecutionService:
                 request,
                 message=str(timeout_error),
                 stage=ProcessingStage.FAILED.value,
-                observability_receipt=state.receipt.finalize("failed") if state.receipt else None,
+                observability_receipt=state.receipt.to_dict() if state.receipt else None,
             )
         finally:
             _PROVIDER_EXECUTION_STATE.reset(state_token)
@@ -1267,7 +1267,7 @@ class UploadExecutionService:
             await self._complete_main_paper(
                 request,
                 message="Processing completed",
-                observability_receipt=receipt.finalize("completed"),
+                observability_receipt=receipt.to_dict(),
                 conversion_requested=request.conversion_requested,
                 last_answer=request.last_conversion_answer,
             )
@@ -1305,7 +1305,7 @@ class UploadExecutionService:
                 await self._mark_cancelled_and_sync_tracker(
                     request,
                     reason=str(exc),
-                    observability_receipt=receipt.finalize("cancelled") if receipt else None,
+                    observability_receipt=receipt.to_dict() if receipt else None,
                 )
             else:
                 await self._sync_provider_markdown_sql_failure(request, exc)
@@ -1313,7 +1313,7 @@ class UploadExecutionService:
                     request,
                     message=str(exc),
                     stage=ProcessingStage.FAILED.value,
-                    observability_receipt=receipt.finalize("failed") if receipt else None,
+                    observability_receipt=receipt.to_dict() if receipt else None,
                     supplement_failure_reason=(
                         FileReason.LOGIN_EXPIRED.value
                         if isinstance(exc, DocumentSourceLoginExpired)
