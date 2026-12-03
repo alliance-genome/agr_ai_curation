@@ -178,6 +178,11 @@ def test_standalone_template_documents_langfuse_timeout():
     assert _load_env_assignments(ENV_TEMPLATE_PATH)["LANGFUSE_TIMEOUT"] == "5"
 
 
+def test_query_freshness_default_in_installation_templates():
+    for template in (ENV_TEMPLATE_PATH, ENV_EXAMPLE_PATH):
+        assert _load_env_assignments(template)["VITE_QUERY_STALE_TIME_MS"] == "30000"
+
+
 @pytest.mark.parametrize("compose_path,backend_name,worker_name", [
     (DEV_COMPOSE_PATH, "backend", "benchmark_worker"),
     (COMPOSE_PATH, "backend", "benchmark_worker"),
