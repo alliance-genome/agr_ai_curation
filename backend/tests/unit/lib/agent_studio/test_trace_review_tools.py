@@ -620,13 +620,13 @@ async def test_get_tool_calls_summary_forwards_optional_filters(monkeypatch):
         "856df16f1752cb53ee43dcb2f5ecfd16",
         page=2,
         page_size=5,
-        tool_name="agr_curation_query",
+        tool_name="curation_db_query",
         agent="gene_validation",
         status="failed",
     )
 
     assert result["status"] == "success"
-    assert capture["params"]["tool_name"] == "agr_curation_query"
+    assert capture["params"]["tool_name"] == "curation_db_query"
     assert capture["params"]["agent"] == "gene_validation"
     assert capture["params"]["status"] == "failed"
 
