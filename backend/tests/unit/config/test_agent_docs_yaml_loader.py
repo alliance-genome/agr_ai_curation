@@ -45,10 +45,10 @@ def test_docs_yaml_populates_documentation(tmp_path):
 def test_docs_yaml_use_when_and_avoid_when_reach_documentation(tmp_path):
     _write_agent_bundle(
         tmp_path,
-        "disease",
+        "ontology_term",
         agent_yaml="""
-            agent_id: disease_validation
-            name: "Disease Validation Agent"
+            agent_id: ontology_term_validation
+            name: "Ontology Term Resolver Agent"
             model_config:
               model: "gpt-5.5"
         """,
@@ -66,7 +66,7 @@ def test_docs_yaml_use_when_and_avoid_when_reach_documentation(tmp_path):
     agents = load_agent_definitions(agents_path=tmp_path, force_reload=True)
     reset_cache()
 
-    doc = agents["disease_validation"].documentation
+    doc = agents["ontology_term_validation"].documentation
     assert doc["use_when"] == ["After any extractor that names a disease."]
     assert doc["avoid_when"] == [
         "For gene to disease associations; use the Gene Specialist."

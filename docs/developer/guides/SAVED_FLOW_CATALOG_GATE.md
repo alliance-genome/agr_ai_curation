@@ -30,6 +30,17 @@ that runs the actual definition repair against fixed before/after fixtures.
 A working retirement declaration without this evidence fails the gate. It is not a live extraction
 or a database upgrade test.
 
+In v0.13.0 the Alliance package retired `disease_validation` (ALL-1649).
+The gate verifies that its historical catalog entry had no attachment choices
+and that the current catalog omits it. The saved-flow regression in
+`test_flow_unavailable_step_reason_codes.py` checks that running a saved step
+with that ID reports “no longer available.” Curators can choose an available
+agent for the step in Flow Builder.
+
+On upgrade, revision `f1649a1b2c3d` deactivates active custom agents that use
+the retired `DiseaseValidationResult` schema. It preserves their execution
+revisions and saved flows. Startup sync deactivates the retired system agent.
+
 ## Changing the catalog
 
 1. Keep historical fixtures unchanged. Do not regenerate an old baseline to

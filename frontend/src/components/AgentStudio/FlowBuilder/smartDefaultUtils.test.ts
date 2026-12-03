@@ -52,7 +52,7 @@ describe('isExtractionAgent', () => {
   it('returns false for validation agents', () => {
     expect(isExtractionAgent('gene_validation')).toBe(false)
     expect(isExtractionAgent('allele_validation')).toBe(false)
-    expect(isExtractionAgent('disease_validation')).toBe(false)
+    expect(isExtractionAgent('ontology_term_validation')).toBe(false)
   })
 
   it('returns false for output agents', () => {

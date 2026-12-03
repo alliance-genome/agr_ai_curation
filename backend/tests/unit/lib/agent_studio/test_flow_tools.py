@@ -388,7 +388,6 @@ def test_flow_templates_bind_outputs_to_canonical_validator_sources(monkeypatch)
     installed_agent_ids = {
         "pdf_extraction",
         "gene_validation",
-        "disease_validation",
         "allele_validation",
         "gene_ontology_lookup",
         "chat_output",
@@ -402,11 +401,6 @@ def test_flow_templates_bind_outputs_to_canonical_validator_sources(monkeypatch)
             "gene_validation": {
                 "category": "Validation",
                 "output_schema_key": "GeneResultEnvelope",
-                "supervisor": {"enabled": True},
-            },
-            "disease_validation": {
-                "category": "Validation",
-                "output_schema_key": "DiseaseValidationResult",
                 "supervisor": {"enabled": True},
             },
             "allele_validation": {

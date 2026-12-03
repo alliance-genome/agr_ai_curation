@@ -30,7 +30,6 @@ def schemas(monkeypatch):
     ("ReferenceValidationResult", {"curie": "PMID:1", "title": "A title", "cross_references": ["DOI:example"]}, "candidate_references", "PMID:1"),
     ("OrthologsResult", {"geneToGeneOrthologyGenerated": {"subjectGene": {"primaryExternalId": "RGD:1"}, "objectGene": {"primaryExternalId": "MGI:2", "symbol": "Abc"}, "confidence": {"name": "high"}, "isBestScore": {"name": "Yes"}, "predictionMethodsMatched": [{"name": "method"}]}}, "orthologs", "MGI:2"),
     ("ChemicalValidationResult", {"chebi_accession": "CHEBI:1", "name": "compound"}, None, "CHEBI:1"),
-    ("DiseaseValidationResult", {"curie": "DOID:1", "name": "disease"}, None, "DOID:1"),
 ])
 def test_provider_record_projection(schemas, schema, record, field, identity):
     from agr_ai_curation_alliance.compact_validation import canonical_record
@@ -391,7 +390,7 @@ def test_all_alliance_validator_schemas_load_the_package_runtime(schemas, monkey
     names = ["GeneResultEnvelope", "AlleleResultEnvelope", "AgmValidationResult",
         "OntologyTermValidationResult", "ControlledVocabularyValidationResult",
         "DataProviderValidationResult", "GOTermResultEnvelope", "GOAnnotationsResult", "ReferenceValidationResult",
-        "OrthologsResult", "ChemicalValidationResult", "DiseaseValidationResult",
+        "OrthologsResult", "ChemicalValidationResult",
         "ExperimentalConditionValidationResult", "RGDGOEvidencePolicyValidationResult"]
     for name in names:
         runtime = runtime_for_schema(None, result_schema=schemas[name], input_text="{}")
@@ -401,22 +400,25 @@ def test_all_alliance_validator_schemas_load_the_package_runtime(schemas, monkey
         assert contract.request.validator_agent.package_id == "agr.alliance"
 
 
-@pytest.mark.parametrize("name,raw,slots,expected", [
-    ("DiseaseValidationResult", {"curie": "DOID:1", "name": "disease", "ontology_type": "DOTerm"},
-     {"label": "name", "ontology_term_type": "ontology_type"}, {"label": "disease", "ontology_term_type": "DOTerm"}),
-    ("ChemicalValidationResult", {"id": 17234, "chebi_accession": "CHEBI:17234", "name": "glucose",
+def test_supported_chemical_slots_copy_actual_provider_fields(schemas):
+    name = "ChemicalValidationResult"
+    raw = {
+        "id": 17234, "chebi_accession": "CHEBI:17234", "name": "glucose",
         "chemical_data": {"formula": "C6H12O6", "charge": 0, "mass": "180.156", "monoisotopic_mass": "180.06339"},
-        "default_structure": {"smiles": "provider-smiles", "standard_inchi": "provider-inchi", "standard_inchi_key": "provider-key"}},
-     {"formula": "formula", "charge": "charge", "mass": "mass", "inchi": "inchi", "smiles": "smiles", "inchikey": "inchikey"},
-     {"formula": "C6H12O6", "charge": 0, "mass": "180.156", "inchi": "provider-inchi", "smiles": "provider-smiles", "inchikey": "provider-key"}),
-])
-def test_supported_disease_and_chemical_slots_copy_actual_provider_fields(schemas, name, raw, slots, expected):
-    contract, workspace = _simple_workspace(schemas, name, expected_result_fields={key: key for key in slots})
+        "default_structure": {
+            "smiles": "provider-smiles", "standard_inchi": "provider-inchi", "standard_inchi_key": "provider-key",
+        },
+    }
+    expected = {
+        "formula": "C6H12O6", "charge": 0, "mass": "180.156",
+        "inchi": "provider-inchi", "smiles": "provider-smiles", "inchikey": "provider-key",
+    }
+    contract, workspace = _simple_workspace(schemas, name, expected_result_fields={key: key for key in expected})
     refs = _capture(workspace, schemas[name], [raw])
     result = workspace.assemble(contract.decision_schema.model_validate({
         "request_id": "test", "status": "resolved", "explanation": "Selected database record.",
-        "candidates": [_assessment(refs[0])], "slots": {key: {"kind": "record", "record_ref": refs[0], "field": field}
-                                                       for key, field in slots.items()},
+        "candidates": [_assessment(refs[0])], "slots": {key: {"kind": "record", "record_ref": refs[0], "field": key}
+                                                       for key in expected},
     }))
     assert result.resolved_values == expected
     assert result.candidates[0].details["source_record"] == raw

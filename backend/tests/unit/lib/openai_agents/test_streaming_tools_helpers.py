@@ -1363,12 +1363,6 @@ def test_lookup_structured_finalization_tool_names_are_enabled():
     )
     assert (
         streaming_tools._structured_specialist_finalization_tool_name(
-            _finalization_config("ask_disease_validation_specialist")
-        )
-        == "finalize_disease_lookup"
-    )
-    assert (
-        streaming_tools._structured_specialist_finalization_tool_name(
             _finalization_config("ask_gene_ontology_specialist")
         )
         == "finalize_go_term_lookup"
@@ -1589,39 +1583,6 @@ def test_gene_finalization_accepts_api_grounded_gene(
     )
 
     assert feedback.accepted_payload is not None
-
-
-def test_disease_finalization_rejects_ungrounded_unresolved_candidate(
-    _repo_package_curation_registry,
-):
-    payload = _validator_result_payload(
-        status="unresolved",
-        agent_id="disease_validation",
-        target_inputs={"disease_name": "invented disease"},
-        expected_fields=["curie"],
-        missing_expected_fields=["curie"],
-        candidates=[
-            {
-                "value": "DOID:INVENTED",
-                "label": "Invented disease",
-                "object_type": "DOTerm",
-                "matched_fields": {"name": "invented disease"},
-                "details": {"curie": "DOID:INVENTED"},
-            }
-        ],
-        lookup_attempts=[],
-    )
-
-    feedback = streaming_tools._structured_specialist_finalization_feedback(
-        payload,
-        expected_output_type=_package_schema("DiseaseValidationResult"),
-        finalization_config=_finalization_config("ask_disease_validation_specialist"),
-        tool_calls=[],
-        live_evidence_records=[],
-    )
-
-    assert feedback.accepted_payload is None
-    assert any(error.get("field") == "tool_calls" for error in feedback.field_errors)
 
 
 def test_go_annotations_finalization_accepts_unresolved_tool_error(

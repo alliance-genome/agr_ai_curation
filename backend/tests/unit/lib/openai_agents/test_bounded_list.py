@@ -120,7 +120,7 @@ def test_substring_match_is_case_insensitive_and_blank_matches_all():
 def test_search_and_paginate_filters_then_pages():
     items = [
         {"id": "gene_extractor", "label": "Gene Specialist"},
-        {"id": "disease_validation", "label": "Disease Validator"},
+        {"id": "ontology_term_validation", "label": "Ontology Term Resolver Agent"},
         {"id": "gene_validation", "label": "Gene Validator"},
     ]
 

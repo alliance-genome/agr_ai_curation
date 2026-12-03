@@ -383,7 +383,7 @@ def test_resolved_flow_agent_entry_rejects_unresolvable_validation_schema(monkey
     assert _executor_module().agent_can_source_output_attachment(entry) is False
 
 
-@pytest.mark.parametrize("retired_alias", ["gene", "allele", "disease", "chemical"])
+@pytest.mark.parametrize("retired_alias", ["gene", "allele", "chemical"])
 def test_flow_executor_rejects_retired_validator_alias(retired_alias, monkeypatch):
     from src.lib.agent_studio.catalog_service import get_active_visible_agent_metadata
 

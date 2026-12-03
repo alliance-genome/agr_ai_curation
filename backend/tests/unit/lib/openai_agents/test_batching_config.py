@@ -38,7 +38,6 @@ class TestGetBatchingConfig:
         expected_tools = [
             "ask_gene_validation_specialist",
             "ask_allele_validation_specialist",
-            "ask_disease_validation_specialist",
             "ask_chemical_validation_specialist",
             "ask_ontology_term_validation_specialist",
             "ask_gene_ontology_specialist",

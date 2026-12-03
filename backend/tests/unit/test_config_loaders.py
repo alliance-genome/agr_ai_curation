@@ -103,7 +103,7 @@ class TestAgentLoader:
         )
 
         agents = load_agent_definitions(ALLIANCE_AGENTS_PATH)
-        for alias in ("gene", "allele", "disease", "chemical"):
+        for alias in ("gene", "allele", "chemical"):
             canonical_id = f"{alias}_validation"
             agent = agents[canonical_id]
             assert agent.folder_name == alias
@@ -286,7 +286,6 @@ class TestAgentLoader:
         assert get_retired_agent_id_replacements() == {
             "gene": "gene_validation",
             "allele": "allele_validation",
-            "disease": "disease_validation",
             "chemical": "chemical_validation",
         }
 

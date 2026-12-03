@@ -431,7 +431,7 @@ def test_mgi_allele_prompt_requires_independent_support_without_disabling_discov
 
 @pytest.mark.parametrize("agent_name", [
     "agm", "allele", "chemical", "controlled_vocabulary", "data_provider",
-    "disease", "experimental_condition", "gene", "gene_ontology", "go_annotations",
+    "experimental_condition", "gene", "gene_ontology", "go_annotations",
     "ontology_term", "orthologs", "reference", "rgd_go_evidence_policy",
 ])
 def test_validator_prompt_finalization_uses_active_submission_contract(agent_name):

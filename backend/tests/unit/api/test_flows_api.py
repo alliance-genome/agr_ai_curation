@@ -573,7 +573,7 @@ def test_flow_definition_validation_uses_authenticated_group_snapshot(monkeypatc
     )
 
 
-@pytest.mark.parametrize("retired_alias", ["gene", "allele", "disease", "chemical"])
+@pytest.mark.parametrize("retired_alias", ["gene", "allele", "chemical"])
 def test_flow_definition_payload_rejects_retired_validator_alias(retired_alias):
     payload = _minimal_flow_definition_payload()
     payload["nodes"][1]["data"]["agent_id"] = retired_alias

@@ -116,7 +116,7 @@ def test_sync_system_agents_upserts_reactivates_and_deactivates(monkeypatch):
         is_active=False,
     )
     stale_agent = SimpleNamespace(
-        agent_key="obsolete_agent",
+        agent_key="disease_validation",
         is_active=True,
         supervisor_enabled=True,
     )
@@ -126,7 +126,7 @@ def test_sync_system_agents_upserts_reactivates_and_deactivates(monkeypatch):
         module,
         "resolve_agent_config_sources",
         lambda _agents_path=None: (
-            SimpleNamespace(folder_name="disease"),
+            SimpleNamespace(folder_name="allele"),
             SimpleNamespace(folder_name="gene"),
         ),
     )
@@ -134,7 +134,7 @@ def test_sync_system_agents_upserts_reactivates_and_deactivates(monkeypatch):
         module,
         "load_agent_definitions",
         lambda _agents_path=None, force_reload=False: {
-            "disease_validation": _agent_definition("disease", "disease_validation"),
+            "allele_validation": _agent_definition("allele", "allele_validation"),
             "gene_validation": _agent_definition(
                 "gene",
                 "gene_validation",
@@ -170,8 +170,8 @@ def test_sync_system_agents_upserts_reactivates_and_deactivates(monkeypatch):
     assert len(db.added) == 1
 
     inserted = db.added[0]
-    assert inserted.agent_key == "disease"
-    assert inserted.instructions == "prompt:disease"
+    assert inserted.agent_key == "allele"
+    assert inserted.instructions == "prompt:allele"
     assert inserted.tool_ids == ["agr_curation_query"]
 
     assert inactive_gene.is_active is True

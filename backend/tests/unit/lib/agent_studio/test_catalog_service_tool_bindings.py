@@ -308,8 +308,8 @@ def test_required_context_for_tool_ids_includes_document_requirements(monkeypatc
 def test_create_db_agent_propagates_tool_resolution_errors(monkeypatch):
     fake_row = SimpleNamespace(
         id="agent-id",
-        agent_key="disease_validation",
-        template_source="disease_validation",
+        agent_key="ontology_term_validation",
+        template_source="ontology_term_validation",
         instructions="do work",
         group_prompt_overrides={},
         group_rules_enabled=False,
@@ -557,7 +557,7 @@ def test_create_db_agent_does_not_require_a_curation_lookup_call(monkeypatch):
     assert [tool.name for tool in built.tools] == ["agr_curation_query"]
 
 
-@pytest.mark.parametrize("retired_alias", ["gene", "allele", "disease", "chemical"])
+@pytest.mark.parametrize("retired_alias", ["gene", "allele", "chemical"])
 def test_create_db_agent_rejects_retired_custom_template_parent(retired_alias):
     fake_row = SimpleNamespace(
         agent_key="ca_stale_template",

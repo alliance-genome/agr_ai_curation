@@ -32,7 +32,6 @@ _IDENTITY_KEYS = {
     "ReferenceValidationResult": ("curie",),
     "OrthologsResult": (*_ENTITY_IDS, "gene_id"),
     "ChemicalValidationResult": ("chebi_id",),
-    "DiseaseValidationResult": ("curie",),
 }
 _LABEL_KEYS = {
     "GeneResultEnvelope": ("symbol",),
@@ -46,7 +45,6 @@ _LABEL_KEYS = {
     "ReferenceValidationResult": ("title",),
     "OrthologsResult": ("symbol",),
     "ChemicalValidationResult": ("name",),
-    "DiseaseValidationResult": ("name",),
 }
 # Keys that mark a single provider record (rather than a collection) in a lookup payload.
 _RECORD_IDENTITY_KEYS = frozenset(key for keys in _IDENTITY_KEYS.values() for key in keys) | {"chebi_accession"}
@@ -73,7 +71,6 @@ _ROWS = {
     "ReferenceValidationResult": ("candidate_references", "Reference", {}),
     "OrthologsResult": ("orthologs", "Gene", {}),
     "ChemicalValidationResult": (None, "Chemical", {}),
-    "DiseaseValidationResult": (None, "Disease", {}),
 }
 
 

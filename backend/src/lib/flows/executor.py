@@ -1939,7 +1939,7 @@ def is_agent_in_flow(flow: CurationFlow, agent_id: str) -> bool:
 
     Args:
         flow: The CurationFlow object containing flow_definition
-        agent_id: The agent ID to check (e.g., "gene_validation", "disease_validation")
+        agent_id: The agent ID to check (e.g., "gene_extractor", "disease_extractor")
 
     Returns:
         True if the agent is in the flow, False otherwise
@@ -1956,7 +1956,7 @@ def get_flow_agent_ids(flow: CurationFlow) -> Set[str]:
         flow: The CurationFlow object containing flow_definition
 
     Returns:
-        Set of agent IDs (e.g., {"gene_validation", "disease_validation"})
+        Set of agent IDs (e.g., {"gene_extractor", "disease_extractor"})
     """
     return {
         agent_id
