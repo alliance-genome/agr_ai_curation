@@ -399,7 +399,12 @@ describe('Weaviate Workflow Integration Tests', () => {
 
       render(<DocumentsPage />);
 
-      const rowDeleteButton = await screen.findByRole('button', { name: 'Delete Locked Library Paper' });
+      // The real page lazy-loads the list before it can expose the row actions.
+      const rowDeleteButton = await screen.findByRole(
+        'button',
+        { name: 'Delete Locked Library Paper' },
+        { timeout: 5000 },
+      );
       await user.click(rowDeleteButton);
 
       let confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
