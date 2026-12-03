@@ -157,8 +157,9 @@ async def test_reviewer_retires_out_of_scope_records_in_the_same_save_and_review
         assert body["identity"]["decision"] == "retire" and body["identity"]["reason"] == sent[1]["reason"]
         assert body["origin"] == "review" and fact.parent_id == item.ep
         assert set(body["evidence"]) == set(evidence) and QUOTE in json.dumps(body["evidence"])
-        assert store._content(db, store._fact(db, item.aid, retired[item.targets[2]]["retirement"]["fact_id"]))[
-            "evidence"] == {}
+        assert retired[item.targets[2]]["retirement"]["fact_id"] == fact.id
+        assert body["related_records"][item.targets[2]]["evidence"] == {}
+        assert body["related_records"][item.targets[2]]["reason"] == sent[2]["reason"]
     replay = await _save(item, packet["packet_id"], sent, operation_id="retire-two")
     assert replay == result, "an exact retry returns the saved outcome without writing again"
     changed = await _save(item, packet["packet_id"], [*sent[:2], _decision(mutant, "accept")], operation_id="retire-two")

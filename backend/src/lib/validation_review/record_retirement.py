@@ -1,11 +1,15 @@
 """Whole-record retirement: an approved extractor recommendation or the review actor's own decision."""
+from dataclasses import dataclass
+from functools import cache
+
 from sqlalchemy import select
 
 from src.lib.validation_history import selections, store
 from src.lib.validation_history.curator_authority import active_overlays, contribution_source
 from src.lib.validation_history.projection import without_records
-from src.lib.validation_history.record_lifecycle import RETIRING_DECISIONS, retired_records
+from src.lib.validation_history.record_lifecycle import retired_records, retirement_member
 from src.models.sql.validation_history import ValidationFact
+from src.schemas.domain_envelope import DomainEnvelope
 from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_inputs
 from .audit import append_fact
@@ -63,16 +67,114 @@ def retired_in_review(db, artifact_id, episode_id):
         if record["retired_by"] == "curator":
             continue
         fact = store._fact(db, artifact_id, record["retirement"]["fact_id"], kind="record_retirement_decision")
-        body = store._content(db, fact)
+        body = store._shared_content(db, fact)
         round_id = fact.parent_id
         if record["proposal"] is not None:
             contribution = store._fact(db, artifact_id, record["proposal"]["fact_id"], kind="extraction_contribution")
             round_id = store._fact(db, artifact_id, contribution.parent_id,
                                    kind="extraction_followup_request").parent_id
         if round_id == episode_id:
-            result.append({"record_target_id": record["target_id"], "reason": body["identity"]["reason"],
-                           "retired_by": RETIRED_BY[body["identity"]["decision"]], "entry": body["entry"]})
+            member = retirement_member(fact, body, record["target_id"])
+            result.append({"record_target_id": record["target_id"], "reason": member["reason"],
+                           "retired_by": RETIRED_BY[body["identity"]["decision"]], "entry": member["entry"],
+                           **({"supporting_for": member["supporting_for"]} if "supporting_for" in member else {})})
     return result
+
+
+def _reference_keys(obj):
+    return [ref.ref_key() for ref in (*obj.object_refs, *(field.object_ref for field in obj.field_refs))]
+
+
+def _reachable(start, edges, allowed):
+    visited = set()
+    pending = list(start)
+    while pending:
+        target = pending.pop()
+        if target not in visited and allowed(target):
+            visited.add(target)
+            pending.extend(edges.get(target, ()))
+    return visited
+
+
+def _exclusive_support(objects, roots, is_supporting):
+    """Reachable supporting records, minus everything a surviving record still needs.
+
+    Subtracting whole reachable sets also handles cycles of supporting records.
+    Explicit retirements are boundaries, including when one parent refers to another.
+    """
+    by_key = {key: target for target, obj in objects.items() for key in obj.ref_keys()}
+    edges = {target: {by_key[key] for key in _reference_keys(obj)} for target, obj in objects.items()}
+
+    root_set = set(roots)
+
+    @cache
+    def supporting(target):
+        return is_supporting(objects[target])
+
+    candidates = _reachable((child for root in roots for child in edges[root]), edges,
+                            lambda target: target not in root_set and supporting(target))
+    survivors = objects.keys() - root_set - candidates
+    shared = _reachable((child for target in survivors for child in edges[target]), edges, candidates.__contains__)
+    exclusive = candidates - shared
+    parents = {target: [] for target in objects if target in exclusive}
+    for root in roots:
+        for target in _reachable(edges[root], edges, exclusive.__contains__):
+            parents[target].append(root)
+    removed = root_set | exclusive
+    # Persist only links inside this action. A supporting record can also have
+    # been named explicitly, and a curator may later restore an intermediate record.
+    links = {}
+    for target in removed:
+        children = sorted(child for child in edges[target] & removed if supporting(child))
+        if children:
+            links[target] = children
+    return parents, links
+
+
+@dataclass
+class FamilyRemoval:
+    envelope: DomainEnvelope
+    supporting: dict
+    links: dict
+    entries: list
+
+    @property
+    def supporting_records(self):
+        return {target: detail["supporting_for"] for target, detail in self.supporting.items()}
+
+
+def _family_removal(db, context, artifact_id, episode, envelope, roots, *, groups, approval):
+    from src.lib.domain_packs.materialization import has_no_review_row
+
+    objects = {obj.metadata["validation_history"]["target_id"]: obj for obj in envelope.extracted_objects}
+    parents, links = _exclusive_support(objects, roots, lambda obj: has_no_review_row(
+        db, envelope, obj, active_group_ids=groups, user_id=context.history_scope.owner_id))
+    removed = set(roots) | parents.keys()
+    updated = without_records(envelope.model_copy(deep=True), removed)
+    _refuse_retiring_referenced(envelope, updated, removed, approval=approval)
+
+    related, entries = {}, []
+    if parents:
+        targets = list(db.scalars(select(ValidationFact).where(
+            ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target")))
+        labels = {target: _record_label(envelope.domain_pack_id, objects[target]) for target in roots}
+        requested = set(episode["review_target_ids"] or ())
+        for target, owners in parents.items():
+            root = store._fact(db, artifact_id, target, kind="target")
+            descendants = _record_targets(targets, target)
+            _require_no_curator_authority(db, artifact_id, root, descendants, envelope)
+            if descendants.intersection(requested):
+                raise store.HistoryConflict(CURATOR_ROUND_REFUSAL)
+            if not approval and not store._has_baseline_subject(db, artifact_id, target):
+                raise store.HistoryConflict("Review cannot retire a supporting record added by a later correction")
+            parent_names = " and ".join(labels[owner] for owner in owners)
+            label = _record_label(envelope.domain_pack_id, objects[target])
+            reason = f"Supporting record {label} was removed with {parent_names}."
+            related[target] = {"entry": objects[target].model_dump(mode="json"),
+                               "supporting_for": owners, "reason": reason}
+            entries.append({"target_id": target, "action": "retire", "reason": reason,
+                            "expected_version": store._current(db, artifact_id, target)["version"]})
+    return FamilyRemoval(updated, related, links, entries)
 
 
 def _unresolved_references(envelope):
@@ -84,7 +186,7 @@ def _unresolved_references(envelope):
     present = {key for obj in envelope.extracted_objects for key in obj.ref_keys()}
     found = []
     for obj in envelope.extracted_objects:
-        keys = [ref.ref_key() for ref in (*obj.object_refs, *(field.object_ref for field in obj.field_refs))]
+        keys = _reference_keys(obj)
         missing = list(dict.fromkeys(key for key in keys if key not in present))
         if missing:
             found.append((obj, missing))
@@ -103,11 +205,7 @@ def _record_label(domain_pack_id, entry):
 
 
 def _refuse_retiring_referenced(source_envelope, updated, retired_ids, *, approval, curator=False):
-    """A record another current record still refers to is retired only together with it.
-
-    Mechanics only: which records belong together stays the reviewer's choice, and
-    nothing is retired automatically.
-    """
+    """Refuse when a surviving record still refers to a member of the removal."""
     retired = {key: obj for obj in source_envelope.extracted_objects
                if obj.metadata["validation_history"]["target_id"] in retired_ids for key in obj.ref_keys()}
     referrers = {}
@@ -144,18 +242,18 @@ def _refuse_retiring_referenced(source_envelope, updated, retired_ids, *, approv
     raise store.HistoryConflict("; ".join(problems))
 
 
-def _refuse_restoring_with_retired_references(db, artifact_id, updated, root_id):
+def _refuse_restoring_with_retired_references(db, artifact_id, updated, restored_ids):
     """A restored record that refers to a record still retired waits for that record's restore."""
     missing = {key for obj, keys in _unresolved_references(updated)
-               if obj.metadata["validation_history"]["target_id"] == root_id for key in keys}
+               if obj.metadata["validation_history"]["target_id"] in restored_ids for key in keys}
     if not missing:
         return
     from src.schemas.domain_envelope import CuratableObjectEnvelope
     labels = []
     for record in retired_records(db, artifact_id):
-        body = store._content(db, store._fact(db, artifact_id, record["retirement"]["fact_id"],
-                                              kind="record_retirement_decision"))
-        entry = CuratableObjectEnvelope.model_validate(body["entry"])
+        fact = store._fact(db, artifact_id, record["retirement"]["fact_id"], kind="record_retirement_decision")
+        member = retirement_member(fact, store._shared_content(db, fact), record["target_id"])
+        entry = CuratableObjectEnvelope.model_validate(member["entry"])
         if missing.intersection(entry.ref_keys()):
             labels.append(f'"{_record_label(updated.domain_pack_id, entry)}"')
     if not labels:
@@ -181,7 +279,7 @@ def _record_targets(targets, root_id):
 
 def decide_in_transaction(db, context, *, operation_id, contribution_ref,
                           retirement_decision, expected_source_sha, reason,
-                          source_envelope, rebuild_inputs, publish):
+                          source_envelope, rebuild_inputs, publish, groups=()):
     """The model owns inclusion judgment; this boundary owns authority and history."""
     ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
     artifact_id = ep.artifact_id
@@ -239,29 +337,31 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
             supplied["payload"], supplied["metadata"]["validation_history"]):
         raise store.HistoryConflict("The entry changed after this retirement proposal")
     state = store._current(db, artifact_id, root.id)
-    updated = None
+    family = None
     if retirement_decision == "approve":
         _require_no_curator_authority(db, artifact_id, root, descendants, source_envelope)
-        updated = without_records(source_envelope.model_copy(deep=True), {root.id})
-        _refuse_retiring_referenced(source_envelope, updated, {root.id}, approval=True)
-    before = rebuild_inputs(db, source_envelope) if retirement_decision == "approve" else None
+        family = _family_removal(
+            db, context, artifact_id, episode, source_envelope, [root.id], groups=groups, approval=True)
+    before = rebuild_inputs(db, source_envelope) if family is not None else None
     fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=root.id, parent_id=contribution.id,
         body={"identity": identity, "origin": "extractor_recommendation", "proposal": contribution_ref,
               "evidence_record_ids": proposal.evidence_record_ids,
-              "previous_obligations": episode["obligations"], "entry": current})
+              "previous_obligations": episode["obligations"], "entry": current,
+              **({"related_records": family.supporting, "supporting_links": family.links} if family is not None else {})})
     publication, changed = None, []
-    if retirement_decision == "approve":
+    if family is not None:
         store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
             operation_id="record-retire:" + operation_id, actor=identity["actor"], entries=[{
                 "target_id": root.id, "expected_version": state["version"],
-                "action": "retire", "reason": reason}])
-        after = rebuild_inputs(db, updated)
+                "action": "retire", "reason": reason}, *family.entries])
+        after = rebuild_inputs(db, family.envelope)
         changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
             before=before, after=after, selection_id=fact.id)
-        publication = publish(db, updated, after, changed, fact.id)
+        publication = publish(db, family.envelope, after, changed, fact.id)
     response = {"decision_id": fact.id, "decision": retirement_decision,
                 "target_id": root.id, "retired": retirement_decision == "approve",
+                "supporting_records": family.supporting_records if family is not None else {},
                 "affected_bindings": changed, "publication": publication,
                 "source_state_sha256": selections.source_state_digest(db, artifact_id)}
     append_fact(db, artifact_id, operation_id="record-retirement-response:" + operation_id,
@@ -271,7 +371,7 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
 
 
 def retire_in_transaction(db, context, *, operation_id, records, expected_source_sha,
-                          source_envelope, rebuild_inputs, publish):
+                          source_envelope, rebuild_inputs, publish, groups=()):
     """The review actor retires whole records it judged not to answer the question.
 
     records: [{"target_id", "expected_version", "reason", "evidence"}]: the record
@@ -313,8 +413,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     permitted = allowed_units(episode)
     requested = set(episode["review_target_ids"] or ())
     before = rebuild_inputs(db, source_envelope)
-    updated = source_envelope.model_copy(deep=True)
-    facts, entries = [], []
+    snapshots, entries = {}, []
     targets = list(db.scalars(select(ValidationFact).where(
         ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target")))
     for record in records:
@@ -343,33 +442,36 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
             raise  # Authorization keeps its own type and never names a record.
         except store.HistoryConflict as error:
             raise store.HistoryConflict(f"{record['target_id']}: {error}") from error
-        facts.append(append_fact(db, artifact_id,
-            operation_id="record-retirement:" + operation_id + ":" + root.id,
-            kind="record_retirement_decision", target_id=root.id, parent_id=ep.id,
-            body={"identity": {"actor": actor, "decision": "retire", "target_id": root.id,
-                               "source_sha": expected_source_sha, "reason": record["reason"]},
-                  "origin": "review", "evidence": record["evidence"],
-                  "previous_obligations": episode["obligations"],
-                  "entry": matches[0].model_dump(mode="json")}))
+        snapshots[root.id] = {"entry": matches[0].model_dump(mode="json"),
+                              "reason": record["reason"], "evidence": record["evidence"]}
         pinned = record["expected_version"]
         entries.append({"target_id": root.id, "action": "retire", "reason": record["reason"],
                         "expected_version": store._current(db, artifact_id, root.id)["version"]
                         if pinned is None else pinned})
-    retired_ids = {fact.target_id for fact in facts}
-    updated = without_records(updated, retired_ids)
-    _refuse_retiring_referenced(source_envelope, updated, retired_ids, approval=False)
+    roots = list(snapshots)
+    family = _family_removal(
+        db, context, artifact_id, episode, source_envelope, roots, groups=groups, approval=False)
+    primary = snapshots.pop(roots[0])
+    fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
+        kind="record_retirement_decision", target_id=roots[0], parent_id=ep.id,
+        body={"identity": {"actor": actor, "decision": "retire", "target_id": roots[0],
+                           "source_sha": expected_source_sha, "reason": primary["reason"]},
+              "origin": "review", "entry": primary["entry"], "evidence": primary["evidence"],
+              "previous_obligations": episode["obligations"], "related_records": {**snapshots, **family.supporting},
+              "supporting_links": family.links})
     store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
-        operation_id="record-retire:" + operation_id, actor=actor, entries=entries)
-    after = rebuild_inputs(db, updated)
+        operation_id="record-retire:" + operation_id, actor=actor, entries=[*entries, *family.entries])
+    after = rebuild_inputs(db, family.envelope)
     # One coverage revision and publication carry the whole batch.
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
-        before=before, after=after, selection_id=facts[0].id)
-    publication = publish(db, updated, after, changed, facts[0].id)
-    response = {"retirement_ids": {fact.target_id: fact.id for fact in facts},
-                "selection_id": facts[0].id, "affected_bindings": changed, "publication": publication,
+        before=before, after=after, selection_id=fact.id)
+    publication = publish(db, family.envelope, after, changed, fact.id)
+    response = {"retirement_ids": {target: fact.id for target in roots},
+                "supporting_records": family.supporting_records,
+                "selection_id": fact.id, "affected_bindings": changed, "publication": publication,
                 "source_state_sha256": selections.source_state_digest(db, artifact_id)}
     append_fact(db, artifact_id, operation_id="record-retirement-response:" + operation_id,
-        kind="record_retirement_response", parent_id=facts[0].id,
+        kind="record_retirement_response", parent_id=fact.id,
         body={"identity": identity, "response": response})
     return response
 
@@ -472,21 +574,24 @@ def restore_in_transaction(db, context, *, operation_id, restore_target_id,
     state = store._current(db, artifact_id, root.id)
     if state["active"] or state["version"] != expected_version:
         raise store.HistoryConflict("Retirement version changed; refresh before restoring")
-    retirement = db.scalar(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id,
-        ValidationFact.target_id == root.id,
-        ValidationFact.kind == "record_retirement_decision").order_by(ValidationFact.sequence.desc()).limit(1))
-    if retirement is None or store._content(db, retirement)["identity"]["decision"] not in RETIRING_DECISIONS:
+    retired = {record["target_id"]: record for record in retired_records(db, artifact_id)}
+    if root.id not in retired:
         raise store.HistoryConflict("Record has no recorded retirement")
-    saved = store._content(db, retirement)
+    retirement = store._fact(db, artifact_id, retired[root.id]["retirement"]["fact_id"])
+    saved = store._shared_content(db, retirement)
+    same_action = {target for target, record in retired.items() if record["retirement"]["fact_id"] == retirement.id}
+    family = _reachable([root.id], saved.get("supporting_links", {}), same_action.__contains__)
+    restored_ids = [target for target in retired if target in family]
     before = rebuild_inputs(db, source_envelope)
-    store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
-        operation_id="record-restore:" + operation_id, actor=identity["actor"], entries=[{
-            "target_id": root.id, "expected_version": expected_version, "action": "restore", "reason": reason}])
     updated = source_envelope.model_copy(deep=True)
-    updated.extracted_objects.append(CuratableObjectEnvelope.model_validate(saved["entry"]))
-    # The saved entry keeps the source's references, so they are checked before replay.
-    _refuse_restoring_with_retired_references(db, artifact_id, updated, root.id)
+    for target in restored_ids:
+        member = retirement_member(retirement, saved, target)
+        updated.extracted_objects.append(CuratableObjectEnvelope.model_validate(member["entry"]))
+    _refuse_restoring_with_retired_references(db, artifact_id, updated, restored_ids)
+    store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
+        operation_id="record-restore:" + operation_id, actor=identity["actor"], entries=[
+            {"target_id": target, "expected_version": retired[target]["version"], "action": "restore", "reason": reason}
+            for target in restored_ids])
     # Source projection replays the latest selected extraction for this stable ID.
     from src.lib.validation_history.projection import source_envelope_in_transaction
     updated = source_envelope_in_transaction(db, context.history_scope, artifact_id, updated)
@@ -495,14 +600,14 @@ def restore_in_transaction(db, context, *, operation_id, restore_target_id,
     # from the saved canonical binding definitions by the trusted publication callback.
     restored = [item for item in saved["previous_obligations"]
                 if item["mode"] != "validation"
-                and root.id in store._target_lineage(db, artifact_id, item["target_id"])]
+                and family.intersection(store._target_lineage(db, artifact_id, item["target_id"]))]
     fact = append_fact(db, artifact_id, operation_id="record-restoration:" + operation_id,
         kind="record_restoration", target_id=root.id, parent_id=retirement.id,
-        body={"identity": identity, "restored_obligations": restored})
+        body={"identity": identity, "restored_obligations": restored, "restored_target_ids": restored_ids})
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
         before=before, after=after, selection_id=fact.id)
     publication = publish(db, updated, after, changed, fact.id)
-    response = {"restoration_id": fact.id, "target_id": root.id, "publication": publication,
+    response = {"restoration_id": fact.id, "target_id": root.id, "restored_target_ids": restored_ids, "publication": publication,
                 "source_state_sha256": selections.source_state_digest(db, artifact_id)}
     if publication["ready"]:
         raise store.HistoryConflict("Restoration must reintroduce pending review coverage")

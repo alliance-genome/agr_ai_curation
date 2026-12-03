@@ -76,7 +76,7 @@ def _answer(request):
                                               "evidence_code_curies": [curie]}}]}
 
 
-def _review(scope, tmp_path, monkeypatch, *, referrer=False):
+def _review(scope, tmp_path, monkeypatch, *, referrer=False, support=False):
     """Records A and B (validated), optionally a link record that refers to B, planned as chat plans them."""
     from src.lib.config.agent_loader import AgentDefinition
 
@@ -85,6 +85,17 @@ def _review(scope, tmp_path, monkeypatch, *, referrer=False):
     objects = [CuratableObjectEnvelope(object_type="Annotation", pending_ref_id=name,
                                        payload={"evidence_code_curies": ["eco:" + name.lower()]})
                for name in ("A", "B")]
+    if support:
+        shared = CuratableObjectEnvelope(object_type="EvidenceQuote", pending_ref_id="shared",
+                                         object_role="metadata_only", payload={"quote": "Shared quote"})
+        evidence = CuratableObjectEnvelope(object_type="EvidenceQuote", object_id="evidence",
+                                           object_role="metadata_only", payload={"quote": "Exclusive quote"})
+        mention = CuratableObjectEnvelope(object_type="Link", pending_ref_id="mention", object_role="metadata_only",
+            payload={"note": "Mention"}, object_refs=[shared.to_object_ref()],
+            field_refs=[FieldRef(object_ref=evidence.to_object_ref(), field_path="quote")])
+        objects[0].object_refs.append(shared.to_object_ref())
+        objects[1].object_refs.append(mention.to_object_ref())
+        objects.extend([mention, evidence, shared])
     if referrer:
         objects.append(CuratableObjectEnvelope(object_type="Link", pending_ref_id="link-B",
             payload={"note": "B is shown in Figure 2"},
@@ -108,7 +119,7 @@ def _review(scope, tmp_path, monkeypatch, *, referrer=False):
     item = SimpleNamespace(plan=plan, adapter=ValidatorAdapter(scope, aid, ep, plan_ref, authenticated_groups=()),
                            aid=aid, ep=ep, scope=scope, pack=pack,
                            context=ReviewContext(scope, ep, "supervisor.validation_review"),
-                           roots={obj.pending_ref_id: obj.metadata["validation_history"]["target_id"]
+                           roots={obj.pending_ref_id or obj.object_id: obj.metadata["validation_history"]["target_id"]
                                   for obj in plan.envelope.extracted_objects})
     item.checkpoint = checkpoint_provider(item)
     _answers(monkeypatch, _answer)
@@ -281,7 +292,7 @@ async def test_a_source_change_after_an_accepted_validated_reference_is_saved(sc
     checkpoint history names it; every one of these saves failed with a dangling
     history[].field_ref.object_ref, and a curator edit after it returned 409.
     """
-    item = _review(scope, tmp_path, monkeypatch)
+    item = _review(scope, tmp_path, monkeypatch, support=True)
     await item.adapter.initial()
     b = item.roots["B"]
     if path == "curator_restore":
@@ -318,6 +329,14 @@ async def test_a_source_change_after_an_accepted_validated_reference_is_saved(sc
     current = item.checkpoint().envelope
     with store.SessionLocal() as db:
         assert store._current(db, item.aid, b)["active"] is (path in {"curator_restore", "select_contribution"})
+    supporting = {item.roots["mention"], item.roots["evidence"]}
+    if path in {"reviewer_retire", "approve_recommendation"}:
+        assert result["supporting_records"] == {target: [b] for target in supporting}
+    if path == "curator_restore":
+        assert set(result["restored_target_ids"]) == {b, *supporting}
+    present = {obj.metadata["validation_history"]["target_id"] for obj in current.extracted_objects}
+    assert item.roots["shared"] in present
+    assert present & supporting == (supporting if b in present else set())
     if path == "select_contribution":
         assert next(obj for obj in current.extracted_objects
                     if obj.metadata["validation_history"]["target_id"] == b).payload["evidence_code_curies"] == ["eco:b2"]
@@ -327,6 +346,88 @@ async def test_a_source_change_after_an_accepted_validated_reference_is_saved(sc
         assert _reference_names(current) == [CURATOR_LABEL], "the curator's edit is applied again"
         assert edit_events <= {event.event_id for event in current.history}, "its history stays with it"
         _edit_reference(item, "Second curator label")  # A later curator edit saves, not 409.
+
+
+@pytest.mark.asyncio
+async def test_one_batch_retires_shared_support_once_and_restores_only_one_parents_family(
+        scope, tmp_path, monkeypatch):
+    from src.lib.validation_history.record_lifecycle import retired_records
+
+    item = _review(scope, tmp_path, monkeypatch, support=True)
+    await item.adapter.initial()
+    roots = item.roots
+    saved = await _decide(item, {"A": "retire", "B": "retire"}, "both-parents")
+    assert saved["supporting_records"] == {roots["mention"]: [roots["B"]], roots["evidence"]: [roots["B"]],
+                                           roots["shared"]: [roots["A"], roots["B"]]}
+    with store.SessionLocal() as db:
+        records = retired_records(db, item.aid)
+        assert {r["target_id"] for r in records} == set(roots.values())
+        assert len({r["retirement"]["fact_id"] for r in records}) == 1
+        version = store._current(db, item.aid, roots["A"])["version"]
+    curator = ReviewContext(item.scope, item.ep, item.scope.owner_id, actor_type="curator")
+    request = dict(operation_id="restore-A", restore_target_id=roots["A"], expected_version=version,
+                   reason="Review A again")
+    restored = await item.adapter.select_source(curator, item.checkpoint, **request)
+    assert set(restored["restored_target_ids"]) == {roots["A"], roots["shared"]}
+    assert await item.adapter.select_source(curator, item.checkpoint, **request) == restored
+    _assert_published_source_is_valid(item)
+    with store.SessionLocal() as db:
+        assert {r["target_id"] for r in retired_records(db, item.aid)} == {
+            roots["B"], roots["mention"], roots["evidence"]}
+
+
+@pytest.mark.asyncio
+async def test_restoring_a_named_support_in_a_batch_only_restores_its_own_descendants(
+        scope, tmp_path, monkeypatch):
+    from src.lib.validation_history.record_lifecycle import retired_records
+
+    item = _review(scope, tmp_path, monkeypatch, support=True)
+    await item.adapter.initial()
+    roots = item.roots
+    saved = await _decide(item, {"B": "retire", "mention": "retire"}, "parent-and-mention")
+    assert saved["supporting_records"] == {roots["evidence"]: [roots["mention"]]}
+    curator = ReviewContext(item.scope, item.ep, scope.owner_id, actor_type="curator")
+    with store.SessionLocal() as db:
+        version = store._current(db, item.aid, roots["mention"])["version"]
+    restored = await item.adapter.select_source(curator, item.checkpoint, operation_id="restore-mention",
+        restore_target_id=roots["mention"], expected_version=version, reason="Review the mention")
+    assert set(restored["restored_target_ids"]) == {roots["mention"], roots["evidence"]}
+    with store.SessionLocal() as db:
+        assert [record["target_id"] for record in retired_records(db, item.aid)] == [roots["B"]]
+        version = store._current(db, item.aid, roots["B"])["version"]
+    restored = await item.adapter.select_source(curator, item.checkpoint, operation_id="restore-parent",
+        restore_target_id=roots["B"], expected_version=version, reason="Review the association")
+    assert restored["restored_target_ids"] == [roots["B"]]
+    _assert_published_source_is_valid(item)
+
+
+@pytest.mark.asyncio
+async def test_one_packet_cannot_accept_a_support_and_retire_its_parent(scope, tmp_path, monkeypatch):
+    item = _review(scope, tmp_path, monkeypatch, support=True)
+    await item.adapter.initial()
+    digest = _digest(item)
+    refused = await _decide(item, {"B": "retire", "evidence": "accept"}, "mixed-family")
+    assert refused["state"] == "conflict" and "supporting record is removed with its parent" in refused["message"]
+    assert _digest(item) == digest
+
+
+@pytest.mark.asyncio
+async def test_a_family_save_respects_a_curators_decision_on_its_support(scope, tmp_path, monkeypatch):
+    item = _review(scope, tmp_path, monkeypatch, support=True)
+    await item.adapter.initial()
+    target = item.roots["evidence"]
+    with store.SessionLocal.begin() as db:
+        store.apply_decisions_in_transaction(db, scope, item.aid, operation_id="curator-reviewed-support",
+            actor={"type": "curator", "id": scope.owner_id}, entries=[{
+                "target_id": target, "expected_version": store._current(db, item.aid, target)["version"],
+                "action": "accept", "subject": "baseline", "reason": "Keep this evidence"}])
+    digest = _digest(item)
+    refused = await _decide(item, {"B": "retire"}, "protected-family")
+    assert refused["state"] == "conflict" and "Curator authority" in refused["message"]
+    assert _digest(item) == digest
+    with store.SessionLocal() as db:
+        assert not db.scalar(select(ValidationFact.id).where(ValidationFact.artifact_id == item.aid,
+                                                             ValidationFact.kind == "record_retirement_decision"))
 
 
 @pytest.mark.asyncio
@@ -554,9 +655,9 @@ def _family(number, curie, quote, note):
     mention = f"allele-mention-{number}"
     evidence = f"evidence-quote-{number}-1"
     return [
-        CuratableObjectEnvelope(object_type="Annotation", pending_ref_id=mention,
+        CuratableObjectEnvelope(object_type="Annotation", pending_ref_id=mention, object_role="metadata_only",
                                 payload={"evidence_code_curies": [curie]}),
-        CuratableObjectEnvelope(object_type="EvidenceQuote", pending_ref_id=evidence, payload={"quote": quote}),
+        CuratableObjectEnvelope(object_type="EvidenceQuote", pending_ref_id=evidence, object_role="metadata_only", payload={"quote": quote}),
         CuratableObjectEnvelope(object_type="Association", pending_ref_id=f"allele-paper-evidence-association-{number}",
             payload={"note": note}, object_refs=[ObjectRef(pending_ref_id=ref) for ref in
                                                  ("paper-reference-1", mention, evidence)]),
@@ -672,7 +773,7 @@ def _production_reviewer(chat, monkeypatch, seen):
                     "operation_id": "retire-white-mention-1", "contribution": contributions[roots[W_MENTION]],
                     "decision": "approve", "expected_source_sha": packet["source_state_sha256"],
                     "reason": "w is the control stock, not an allele examined."})
-                seen["family"] = await save("retire-white-family", {name: "retire" for name in W})
+                seen["family"] = await save("retire-white-family", {W_ASSOCIATION: "retire"})
             else:
                 # v0.11.5: the mention has no handle, so only its quote and association can be retired.
                 seen["family"] = await save("retire-white-evidence-association-1",
@@ -713,10 +814,14 @@ async def test_production_trace_1b937f7b_retires_the_white_family_after_accepted
     # A: retiring the whole w family in one save applies, and review is ready.
     assert seen["family"].get("state") != "conflict", seen["family"]
     assert seen["family"]["ready"] is True
+    assert seen["family"]["supporting_records"] == {roots[name]: [roots[W_ASSOCIATION]] for name in (W_MENTION, W_QUOTE)}
     assert len(calls) == 1, "review ended ready, so continuation started no further run"
     outcome = chat.supervisor_handoff()["review_outcomes"][0]["outcome"]
     assert outcome["review"]["ready"] is True
     assert {item["label"] for item in outcome["retired"]} == set(W)
+    notes = chat.render_review_notes()
+    for label in (W_MENTION, W_QUOTE):
+        assert f"Supporting record {label} was removed with {W_ASSOCIATION}." in notes
     assert outcome["review_counts"] == {"accepted": 4, "pending": 0, "retired_in_this_review": 3}
     assert reports == [], "no system error"
     record, = chat.records()

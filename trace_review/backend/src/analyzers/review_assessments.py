@@ -26,6 +26,8 @@ def annotate_review_assessments(calls):
                        for item in applied if isinstance(item, dict) and item.get("action") == "retire"]
             if retired:
                 call["validation_review_decisions"]["retired_records"] = retired
+        if isinstance(body, dict) and body.get("supporting_records"):
+            call["validation_review_decisions"]["supporting_records"] = body["supporting_records"]
         if isinstance(body, dict) and isinstance(body.get("blocking"), list):
             # What the save reported as still blocking readiness, exactly as returned.
             call["validation_review_decisions"]["blocking"] = body["blocking"]

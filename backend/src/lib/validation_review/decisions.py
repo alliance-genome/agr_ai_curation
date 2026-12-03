@@ -279,9 +279,15 @@ def record_packet_review_in_transaction(db, context, *, checkpoint, retire, oper
     names = _handle_names(packet)
     decisions = [entry for entry in entries if entry["action"] != "retire"]
     with _named_errors(handles, entries):
-        retired = {"retirement_ids": {}, "affected_bindings": []}
+        retired = {"retirement_ids": {}, "affected_bindings": [], "supporting_records": {}}
         if retirements:
             retired = retire(retirements, operation_id=key, expected_source_sha=packet["source_state_sha256"])
+            record_ids = {record["record"]: record["target_id"] for record in packet["records"]}
+            for handle, entry in zip(handles, entries, strict=True):
+                target = record_ids.get(packet["handles"][handle]["record"])
+                if entry["action"] != "retire" and target in retired["supporting_records"]:
+                    raise store.HistoryConflict(f"{handle}: this supporting record is removed with its parent; "
+                                                "send only the parent retirement or keep the parent")
         saved = None
         if decisions:
             saved = record_decisions_in_transaction(db, context, checkpoint_request=checkpoint(),
@@ -306,6 +312,7 @@ def record_packet_review_in_transaction(db, context, *, checkpoint, retire, oper
              "target_id": entry["target_id"], "retirement_id": retired["retirement_ids"][entry["target_id"]]}
             if entry["action"] == "retire" else {**next(applied), "handle": handle, "target_id": entry["target_id"]}
             for handle, entry in zip(handles, entries, strict=True)],
+        **({"supporting_records": retired["supporting_records"]} if retirements else {}),
         **({"decision_id": saved["decision_id"]} if saved is not None else {}),
         # Validator inputs the retirement changed are assessed with this selection_id.
         **({"affected_bindings": retired["affected_bindings"], "selection_id": retired["selection_id"]}
