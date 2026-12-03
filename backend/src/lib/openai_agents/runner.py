@@ -986,8 +986,8 @@ def _safe_reset_run_context_token(
     label: str,
     reset_fn: Any,
     token: Any,
-    trace_id: str,
-    user_id: str,
+    trace_id: str | None,
+    user_id: str | None,
 ) -> None:
     """Reset run-scoped ContextVar tokens without leaking async-generator close errors."""
 
@@ -1158,7 +1158,13 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
         finally:
             await stream.aclose()
     finally:
-        ACTIVE_CHAT_REVIEW.reset(token)
+        _safe_reset_run_context_token(
+            label="chat_validation_review",
+            reset_fn=ACTIVE_CHAT_REVIEW.reset,
+            token=token,
+            trace_id=kwargs.get("trace_id"),
+            user_id=kwargs.get("user_id"),
+        )
 
 
 async def _run_agent_with_groq_retry(

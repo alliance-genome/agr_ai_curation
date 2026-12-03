@@ -1851,3 +1851,34 @@ async def test_chat_awaits_preparation_and_propagates_cancellation(monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.asyncio
+async def test_traced_chat_cross_context_close_completes_without_error_events(monkeypatch, caplog):
+    from unittest.mock import MagicMock
+
+    _patch_common_runtime(monkeypatch, {})
+    langfuse = MagicMock()
+    langfuse.start_as_current_observation.return_value.__enter__.return_value.trace_id = "trace-close"
+    monkeypatch.setattr(runner, "get_langfuse", lambda: langfuse)
+    monkeypatch.setattr(runner, "propagate_attributes", lambda **kwargs: _FakeContextManager())
+    monkeypatch.setattr(runner, "write_stream_event", lambda *args, **kwargs: None)
+
+    async def active_run(**kwargs):
+        yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"delta": "fixture"}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", active_run)
+    stream = runner.run_agent_streamed(
+        context_messages=[{"role": "user", "content": "fixture"}], user_id="fixture",
+    )
+
+    async def read_partial_turn():
+        async for event in stream:
+            if event["type"] == "TEXT_MESSAGE_CONTENT":
+                return
+        pytest.fail("Run ended before its first text event")
+
+    await asyncio.create_task(read_partial_turn())
+    await stream.aclose()
+    assert "Skipped chat_validation_review context reset" in caplog.text
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]

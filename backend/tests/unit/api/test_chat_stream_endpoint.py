@@ -2279,7 +2279,9 @@ def test_preferred_flow_run_error_log_skips_duplicate_sentry_capture(monkeypatch
     assert log_record.sentry_skip_event is True
 
 
-def test_chat_stream_endpoint_emits_turn_interrupted_on_cancel_signal(monkeypatch):
+def test_chat_stream_endpoint_emits_turn_interrupted_on_cancel_signal(monkeypatch, caplog):
+    from src.lib.openai_agents import runner
+
     chat._LOCAL_CANCEL_EVENTS.clear()
     chat._LOCAL_SESSION_OWNERS.clear()
 
@@ -2314,14 +2316,20 @@ def test_chat_stream_endpoint_emits_turn_interrupted_on_cancel_signal(monkeypatc
         return check_calls["count"] > 1
 
     async def _run_agent_streamed(**_kwargs):
-        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-stop"}}
-        yield {"type": "TOOL_COMPLETE", "details": {"toolName": "should-not-arrive"}}
+        owner = asyncio.current_task()
+        try:
+            yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-stop"}}
+            yield {"type": "TOOL_COMPLETE", "details": {"toolName": "should-not-arrive"}}
+        finally:
+            finalize_calls.append(("close", asyncio.current_task() is owner))
 
     _patch_chat_impl(monkeypatch, "register_active_stream", _register_active_stream)
     _patch_chat_impl(monkeypatch, "unregister_active_stream", _unregister_active_stream)
     _patch_chat_impl(monkeypatch, "clear_cancel_signal", _clear_cancel_signal)
     _patch_chat_impl(monkeypatch, "check_cancel_signal", _check_cancel_signal)
-    _patch_chat_impl(monkeypatch, "run_agent_streamed", _run_agent_streamed)
+    monkeypatch.setattr(runner, "_run_agent_with_groq_retry", _run_agent_streamed)
+    _patch_chat_impl(monkeypatch, "run_agent_streamed", lambda **kwargs:
+                     runner._run_agent_with_chat_review(review_context=None, **kwargs))
     _patch_chat_impl(
         monkeypatch,
         "_persist_completed_chat_stream_turn",
@@ -2339,7 +2347,9 @@ def test_chat_stream_endpoint_emits_turn_interrupted_on_cancel_signal(monkeypatc
 
     assert [event["type"] for event in events] == ["RUN_STARTED", "turn_interrupted"]
     assert events[-1]["turn_id"] == "generated-turn"
-    assert finalize_calls == ["finalize"]
+    assert finalize_calls == [("close", True), "finalize"]
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert "session-stop" not in chat._LOCAL_CANCEL_EVENTS
 
 
 @pytest.mark.parametrize("failed_summary", [False, True])
