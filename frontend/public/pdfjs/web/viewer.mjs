@@ -1,16 +1,14 @@
-import "../compat/map_get_or_insert_computed.mjs?v=20260614-tohex-polyfill";
-
 import {
   AnnotationMode,
   GlobalWorkerOptions,
   getDocument,
-} from "../build/pdf.mjs?v=20260614-tohex-polyfill";
+} from "../build/pdf.mjs?v=6.5.438";
 import {
   EventBus,
   PDFFindController,
   PDFLinkService,
   PDFViewer,
-} from "./pdf_viewer.mjs?v=20260614-tohex-polyfill";
+} from "./pdf_viewer.mjs?v=6.5.438";
 
 const SUPPORTED_PROTOCOLS = new Set(["http:", "https:"]);
 
@@ -27,7 +25,7 @@ if (!(loadingNode instanceof HTMLDivElement) || !(errorNode instanceof HTMLDivEl
   throw new Error("The PDF viewer status elements did not render correctly.");
 }
 
-GlobalWorkerOptions.workerSrc = "../build/pdf.worker.compat.mjs?v=20260614-tohex-polyfill";
+GlobalWorkerOptions.workerSrc = "../build/pdf.worker.mjs?v=6.5.438";
 
 const eventBus = new EventBus();
 const linkService = new PDFLinkService({ eventBus });
@@ -117,18 +115,13 @@ const PDFViewerApplication = {
     setErrorState("");
     setLoadingState("");
 
-    if (this.pdfDocument) {
-      await this.pdfDocument.destroy();
-      this.pdfDocument = null;
-    } else if (this.loadingTask) {
-      await this.loadingTask.destroy();
-    }
-
+    const loadingTask = this.loadingTask;
     this.loadingTask = null;
-
+    this.pdfDocument = null;
     this.findController.setDocument(null);
     this.linkService.setDocument(null);
     this.pdfViewer.setDocument(null);
+    await loadingTask?.destroy();
   },
   async open(inputUrl) {
     const documentUrl = toSameOriginDocumentUrl(inputUrl);
@@ -155,15 +148,13 @@ const PDFViewerApplication = {
       this.pdfViewer.setDocument(pdfDocument);
       this.findController.setDocument(pdfDocument);
       this.eventBus.dispatch("documentloaded", { source: this });
-      this.loadingTask = null;
       setLoadingState("");
       return pdfDocument;
     } catch (error) {
-      this.loadingTask = null;
-      this.pdfDocument = null;
-      this.findController.setDocument(null);
-      this.linkService.setDocument(null);
-      this.pdfViewer.setDocument(null);
+      if (this.loadingTask !== loadingTask) {
+        throw error;
+      }
+      await this.close();
       console.error("Failed to load PDF document.", error);
       setLoadingState("");
       setErrorState(toDisplayErrorMessage(error));

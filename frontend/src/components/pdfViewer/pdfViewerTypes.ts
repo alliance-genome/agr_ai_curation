@@ -2,7 +2,7 @@ import type { EvidenceNavigationCommand } from '@/features/curation/evidence'
 import type { PdfViewerNavigationResult } from './pdfEvidenceNavigation'
 import type { ViewerFile } from './viewerFiles'
 
-export const VIEWER_BASE_PATH = '/pdfjs/web/viewer.html?v=20260614-tohex-polyfill'
+export const VIEWER_BASE_PATH = '/pdfjs/web/viewer.html?v=6.5.438'
 
 /** The paper in the viewer: its files with a tab, and the one shown. */
 export interface ViewerDocument {

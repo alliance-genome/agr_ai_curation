@@ -14,6 +14,7 @@ NGINX_INPUTS = {
     "frontend/Dockerfile.dockerignore",
     "frontend/.dockerignore",
     "frontend/nginx.conf",
+    "frontend/nginx.cost.conf",
     "scripts/testing/frontend_nginx_pdf_limit_contract.sh",
     "scripts/testing/ci_image_scope.py",
     "scripts/tests/test_ci_image_scope.py",
