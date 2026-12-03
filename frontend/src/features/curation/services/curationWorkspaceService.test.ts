@@ -338,11 +338,10 @@ describe('curationWorkspaceService envelope review rows', () => {
             object_id: 'gene-1',
             envelope_revision: 3,
           },
-          candidate: null,
+          candidates: [],
           session: null,
           action_log_entry: null,
           history_event_ids: ['history-1'],
-          projection_candidate_ids: ['candidate-gene'],
         }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },

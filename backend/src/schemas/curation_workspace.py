@@ -2375,9 +2375,8 @@ class CurationEnvelopeFieldPatchResponse(CurationWorkspaceBaseModel):
     projection_ref: DomainEnvelopeProjectionRef = Field(
         description="Current envelope/object projection after the patch",
     )
-    candidate: Optional[CurationCandidate] = Field(
-        default=None,
-        description="Updated workspace candidate projection when one exists",
+    candidates: list[CurationCandidate] = Field(
+        description="Updated visible candidate projections for the entire patched envelope",
     )
     session: Optional[CurationReviewSession] = Field(
         default=None,
@@ -2390,10 +2389,6 @@ class CurationEnvelopeFieldPatchResponse(CurationWorkspaceBaseModel):
     history_event_ids: list[str] = Field(
         default_factory=list,
         description="Envelope history events appended by the accepted patch",
-    )
-    projection_candidate_ids: list[str] = Field(
-        default_factory=list,
-        description="Workspace candidates regenerated from the patched object",
     )
 
 

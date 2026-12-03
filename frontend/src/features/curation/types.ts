@@ -883,11 +883,10 @@ export interface CurationEnvelopeFieldPatchResponse {
   before?: unknown | null
   value?: unknown | null
   projection_ref: DomainEnvelopeProjectionRef
-  candidate?: CurationCandidate | null
+  candidates: CurationCandidate[]
   session?: CurationReviewSession | null
   action_log_entry?: CurationActionLogEntry | null
   history_event_ids: string[]
-  projection_candidate_ids: string[]
 }
 
 export interface CurationValidationFindingWaiveRequest {

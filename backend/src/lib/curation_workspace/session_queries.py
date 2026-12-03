@@ -778,30 +778,6 @@ def load_domain_envelope_row_for_patch(
     ).first()
 
 
-def load_projection_candidates_for_patch(
-    db: Session,
-    *,
-    session_id: str | UUID,
-    envelope_id: str,
-    object_id: str,
-) -> list[CurationCandidate]:
-    """Return workspace candidates that project the patched envelope object."""
-
-    normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
-    return list(
-        db.scalars(
-            select(CurationCandidate)
-            .where(CurationCandidate.session_id == normalized_session_id)
-            .where(CurationCandidate.envelope_id == envelope_id)
-            .where(CurationCandidate.object_id == object_id)
-            .options(*CANDIDATE_DETAIL_LOAD_OPTIONS)
-            .order_by(CurationCandidate.order.asc(), CurationCandidate.id.asc())
-        )
-        .unique()
-        .all()
-    )
-
-
 def load_envelope_candidates_for_patch(
     db: Session,
     *,

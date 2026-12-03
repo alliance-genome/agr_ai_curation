@@ -36,7 +36,6 @@ import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
   executeCurationSubmission,
-  fetchCurationWorkspace,
   submitCurationCandidateDecision,
 } from '@/features/curation/services/curationWorkspaceService'
 import AddManualObjectDialog, {
@@ -45,6 +44,7 @@ import AddManualObjectDialog, {
 import BenchmarkSnapshotDialog from '@/features/curation/workspace/BenchmarkSnapshotDialog'
 import type {
   CurationCandidate,
+  CurationBulkAcceptResponse,
   DomainEnvelopeValidationFindingProjection,
   CurationSubmissionPreviewResponse,
   CurationWorkspace,
@@ -85,6 +85,12 @@ import {
   mergeSubmissionExecutionIntoWorkspace,
   updateWorkspaceActiveCandidate,
 } from '@/features/curation/workspace/workspaceState'
+
+import {
+  readWorkspace,
+  recordConfirmedWorkspaceUpdate,
+  withConfirmedWorkspaceUpdates,
+} from '@/features/curation/workspace/workspaceReads'
 
 const WORKSPACE_STALE_TIME_MS = 60_000
 // Temporary curator-facing WIP gate. Set true to restore the existing SubmissionPreviewDialog path.
@@ -159,7 +165,9 @@ function selectEntityTemplateCandidate(
 
 function CurationWorkspacePageContent({
   queueNavigationState,
+  loadingWorkspace,
 }: {
+  loadingWorkspace: boolean
   queueNavigationState: ReturnType<typeof readCurationQueueNavigationState>
 }) {
   const {
@@ -236,13 +244,9 @@ function CurationWorkspacePageContent({
   const envelopeRowsQuery = useQuery({
     queryKey: envelopeRowsQueryOptions.queryKey,
     queryFn: envelopeRowsQueryOptions.queryFn,
-    initialData: () => envelopeRowsQueryOptions.requests.every((request) =>
-      workspace.review_rows.some((rows) => rows.envelope_id === request.envelope_id
-        && rows.envelope_revision === request.envelope_revision))
-      ? workspace.review_rows
-      : undefined,
-    enabled: hasEnvelopeObjectRows,
-    staleTime: WORKSPACE_STALE_TIME_MS,
+    initialData: envelopeRowsQueryOptions.initialData,
+    enabled: hasEnvelopeObjectRows && !loadingWorkspace,
+    staleTime: Infinity,
   })
   const envelopeObjectRows = useMemo(
     () => buildWorkspaceEnvelopeObjectReviewRows({
@@ -386,7 +390,7 @@ function CurationWorkspacePageContent({
   ])
 
   const refreshWorkspace = useCallback(async (preferredActiveCandidateId: string | null) => {
-    const nextWorkspace = await fetchCurationWorkspace(workspace.session.session_id)
+    const nextWorkspace = await readWorkspace(workspace.session.session_id)
     setWorkspace(
       updateWorkspaceActiveCandidate(
         nextWorkspace,
@@ -412,6 +416,12 @@ function CurationWorkspacePageContent({
   })
   const backgroundReviewError = useWorkspaceReviewCompletion(workspace.session.session_id, refreshAfterReview)
 
+  const applyConfirmedDecision = (response: CurationBulkAcceptResponse) => {
+    const apply = (current: CurationWorkspace) => mergeDecisionsIntoWorkspace(current, response)
+    recordConfirmedWorkspaceUpdate(response.session.session_id, apply)
+    setWorkspace(apply)
+  }
+
   const handleDecision = async (candidateId: string, action: 'accept' | 'reject') => {
     setTableError(null)
     setDecisionPending(true)
@@ -425,12 +435,12 @@ function CurationWorkspacePageContent({
         action,
         advance_queue: false,
       })
-      setWorkspace((current) => mergeDecisionsIntoWorkspace(current, {
+      applyConfirmedDecision({
         candidates: [response.candidate],
         entity_tags: response.entity_tag ? [response.entity_tag] : [],
         session: response.session,
         action_log: [response.action_log_entry],
-      }))
+      })
     } catch (error) {
       setTableError(error instanceof Error ? error.message : `Unable to ${action} this entity.`)
     } finally {
@@ -439,19 +449,31 @@ function CurationWorkspacePageContent({
   }
 
   const handleAcceptAllValidated = async () => {
-    const selected = candidates.filter(isValidatedPendingCandidate)
-    if (!selected.length) return
+    const selectedIds = new Set(candidates.filter(isValidatedPendingCandidate).map((item) => item.candidate_id))
+    if (!selectedIds.size) return
     setTableError(null)
     setDecisionPending(true)
     try {
-      if (!await autosave.flush()) {
-        throw new Error('Unable to save the current draft before updating these entities.')
+      // Advance the clicked records' conflict tokens only for our own confirmed writes.
+      const confirmed = await withConfirmedWorkspaceUpdates(workspace.session.session_id, async () => {
+        if (!await autosave.flush()) {
+          throw new Error('Unable to save the current draft before updating these entities.')
+        }
+        return workspace
+      })
+      const current = queryClient.getQueryData<CurationWorkspace>(['curation-workspace', workspace.session.session_id])
+      const eligibleIds = new Set(current?.candidates.filter(isValidatedPendingCandidate).map((item) => item.candidate_id))
+      for (const id of selectedIds) {
+        if (!eligibleIds.has(id)) {
+          throw new Error(`The selected record ${id} changed. Review the validated records before accepting them.`)
+        }
       }
+      const selected = confirmed.candidates.filter((candidate) => selectedIds.has(candidate.candidate_id))
       const response = await bulkAcceptCurationCandidates(
         workspace.session.session_id,
         Object.fromEntries(selected.map((candidate) => [candidate.candidate_id, candidate.updated_at])),
       )
-      setWorkspace((current) => mergeDecisionsIntoWorkspace(current, response))
+      applyConfirmedDecision(response)
     } catch (error) {
       setTableError(error instanceof Error ? error.message : 'Unable to accept all validated entities.')
     } finally {
@@ -758,7 +780,8 @@ function CurationWorkspacePage() {
     sessionId: string
     candidateId?: string
   }>()
-  const [activeCandidateId, setActiveCandidateId] = useState<string | null>(null)
+  const [selection, setSelection] = useState<{ sessionId: string; candidateId: string | null } | null>(null)
+  const activeCandidateId = selection && selection.sessionId === sessionId ? selection.candidateId : null
   const workspaceSessionId = typeof sessionId === 'string' && sessionId.length > 0
     ? sessionId
     : null
@@ -771,9 +794,9 @@ function CurationWorkspacePage() {
         throw new Error('Missing curation session identifier.')
       }
 
-      const loaded = await fetchCurationWorkspace(workspaceSessionId)
-      const { queryKey } = curationWorkspaceEnvelopeReviewRowsQueryOptions(loaded)
-      queryClient.setQueryData(queryKey, loaded.review_rows)
+      const loaded = await readWorkspace(workspaceSessionId)
+      const { queryKey, initialData } = curationWorkspaceEnvelopeReviewRowsQueryOptions(loaded)
+      if (initialData) queryClient.setQueryData(queryKey, initialData)
       return loaded
     },
     enabled: workspaceSessionId !== null,
@@ -788,7 +811,7 @@ function CurationWorkspacePage() {
         return
       }
 
-      setActiveCandidateId(nextCandidateId)
+      setSelection({ sessionId, candidateId: nextCandidateId })
       navigate(
         nextCandidateId
           ? `/curation/${sessionId}/${nextCandidateId}`
@@ -806,9 +829,6 @@ function CurationWorkspacePage() {
     () => findCandidate(workspace?.candidates ?? [], activeCandidateId),
     [activeCandidateId, workspace?.candidates],
   )
-  useEffect(() => {
-    setActiveCandidateId(null)
-  }, [workspaceSessionId])
 
   const setWorkspace = useCallback(
     (
@@ -933,7 +953,7 @@ function CurationWorkspacePage() {
   return (
     <CurationWorkspaceProvider value={contextValue}>
       <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId}>
-        <CurationWorkspacePageContent queueNavigationState={queueNavigationState} />
+        <CurationWorkspacePageContent queueNavigationState={queueNavigationState} loadingWorkspace={workspaceQuery.isFetching} />
       </CurationWorkspaceRuntimeProvider>
     </CurationWorkspaceProvider>
   )

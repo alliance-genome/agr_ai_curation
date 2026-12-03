@@ -66,7 +66,6 @@ from src.lib.curation_workspace.session_queries import (
     get_session_detail,
     load_envelope_candidates_for_patch,
     load_domain_envelope_row_for_patch,
-    load_projection_candidates_for_patch,
 )
 from src.lib.curation_workspace.session_serializers import (
     _action_log_entry,
@@ -1164,10 +1163,8 @@ def patch_envelope_field(
         )
 
     now = datetime.now(timezone.utc)
-    projection_candidate_ids: list[str] = []
     projection_candidates: list[CurationCandidate] = []
     for candidate in envelope_candidates:
-        projection_candidate_ids.append(str(candidate.id))
         if candidate.object_id == request.object_id:
             projection_candidates.append(candidate)
             _refresh_candidate_projection_from_envelope(
@@ -1204,12 +1201,6 @@ def patch_envelope_field(
     db.add(session_row)
     db.flush()
 
-    refreshed_candidates = load_projection_candidates_for_patch(
-        db,
-        session_id=normalized_session_id,
-        envelope_id=request.envelope_id,
-        object_id=request.object_id,
-    )
     refreshed_sessions = _load_sessions_by_ids(
         db, [normalized_session_id], detailed=True, owner_sub=actor_user_id(actor_claims)
     )
@@ -1232,9 +1223,8 @@ def patch_envelope_field(
         operation=request.operation,
         before=patch_result.before,
         value=patch_result.after,
-        projection_candidate_ids=projection_candidate_ids,
+        candidates=envelope_candidates,
         history_event_ids=patch_result.history_event_ids,
-        candidate=refreshed_candidates[0] if refreshed_candidates else None,
         session=refreshed_session,
         action_log_entry=action_log_row,
         document_map=document_map,

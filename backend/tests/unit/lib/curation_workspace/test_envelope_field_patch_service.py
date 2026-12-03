@@ -486,14 +486,14 @@ def test_patch_envelope_field_refreshes_projection_without_legacy_payload(
     assert response.previous_revision == 1
     assert response.envelope_revision == 2
     assert response.projection_ref.envelope_revision == 2
-    assert response.candidate is not None
-    assert response.candidate.projection_ref is not None
-    assert response.candidate.projection_ref.envelope_revision == 2
-    assert response.candidate.normalized_payload == {}
-    assert response.candidate.draft.fields[0].value == "abc-2"
-    assert response.candidate.draft.fields[0].seed_value == "abc-2"
-    assert response.candidate.draft.fields[0].dirty is False
-    assert response.candidate.draft.fields[0].stale_validation is True
+    updated, = response.candidates
+    assert updated.projection_ref is not None
+    assert updated.projection_ref.envelope_revision == 2
+    assert updated.normalized_payload == {}
+    assert updated.draft.fields[0].value == "abc-2"
+    assert updated.draft.fields[0].seed_value == "abc-2"
+    assert updated.draft.fields[0].dirty is False
+    assert updated.draft.fields[0].stale_validation is True
     assert response.action_log_entry is not None
     assert response.action_log_entry.metadata["accepted"] is True
 
@@ -661,6 +661,10 @@ def test_patch_refreshes_every_candidate_linked_to_owned_envelope(db_session, lo
         created_at=candidate.created_at,
         updated_at=candidate.updated_at,
     )
+    sibling.draft = CurationDraft(
+        id=uuid4(), adapter_key=candidate.adapter_key, version=1, fields=[],
+        created_at=candidate.created_at, updated_at=candidate.updated_at,
+    )
     db_session.add(sibling)
     db_session.flush()
 
@@ -671,6 +675,9 @@ def test_patch_refreshes_every_candidate_linked_to_owned_envelope(db_session, lo
         {"sub": "curator-1"},
     )
 
+    assert {row.candidate_id: row.updated_at for row in response.candidates} == {
+        str(row.id): row.updated_at for row in (candidate, sibling)
+    }
     assert response.envelope_revision == 2
     assert db_session.get(CurationCandidate, candidate.id).envelope_revision == 2
     assert db_session.get(CurationCandidate, sibling.id).envelope_revision == 2
@@ -685,7 +692,7 @@ def test_failure_after_checkpoint_rolls_back_envelope_projection_and_audit(
 
     monkeypatch.setattr(
         module,
-        "load_projection_candidates_for_patch",
+        "build_envelope_field_patch_response",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             RuntimeError("fault after checkpoint")
         ),

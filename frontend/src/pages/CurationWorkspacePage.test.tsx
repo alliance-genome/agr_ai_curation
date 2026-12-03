@@ -1,4 +1,3 @@
-vi.mock('@/features/curation/workspace/useWorkspaceReviewCompletion', () => ({ useWorkspaceReviewCompletion: () => null }))
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -11,6 +10,7 @@ import type {
   DomainEnvelopeReviewRowsResponse,
 } from '@/features/curation/types'
 import { dispatchPDFViewerEvidenceAnchorSelected } from '@/components/pdfViewer/pdfEvents'
+import { curationWorkspaceEnvelopeReviewRowsQueryOptions } from '@/features/curation/workspace/envelopeReviewRowsQuery'
 import { PDF_TO_FORM_HIGHLIGHT_CLASSNAME } from '@/features/curation/workspace/usePdfToFormLinking'
 import theme from '@/theme'
 import CurationWorkspacePage from './CurationWorkspacePage'
@@ -75,6 +75,11 @@ vi.mock('@/features/curation/services/curationWorkspaceService', () => ({
   submitCurationCandidateDecision: serviceMocks.submitCurationCandidateDecision,
   updateCurationSession: serviceMocks.updateCurationSession,
   waiveCurationValidationFinding: serviceMocks.waiveCurationValidationFinding,
+}))
+
+const reviewCompletion = vi.hoisted(() => vi.fn((_sessionId: string, _refresh: () => Promise<void>) => null))
+vi.mock('@/features/curation/workspace/useWorkspaceReviewCompletion', () => ({
+  useWorkspaceReviewCompletion: reviewCompletion,
 }))
 
 const documentSourceMock = vi.hoisted(() => ({
@@ -533,8 +538,8 @@ function LocationProbe() {
   )
 }
 
-function renderPage(initialEntry: string | { pathname: string; state?: unknown }) {
-  const queryClient = new QueryClient({
+function createQueryClient() {
+  return new QueryClient({
     defaultOptions: {
       queries: {
         retry: false,
@@ -542,7 +547,9 @@ function renderPage(initialEntry: string | { pathname: string; state?: unknown }
       },
     },
   })
+}
 
+function renderPage(initialEntry: string | { pathname: string; state?: unknown }, queryClient = createQueryClient()) {
   const view = render(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider theme={theme}>
@@ -737,6 +744,80 @@ describe('CurationWorkspacePage', () => {
     expect(screen.queryByRole('button', { name: 'Waive finding' })).not.toBeInTheDocument()
     expect(serviceMocks.waiveCurationValidationFinding).not.toHaveBeenCalled()
   })
+
+  it('reopens a stale cached workspace with a single GET including its rows', async () => {
+    const workspace = buildEnvelopeWorkspace()
+    const client = createQueryClient()
+    const stale = { updatedAt: Date.now() - 61_000 }
+    client.setQueryData(['curation-workspace', 'session-1'], workspace, stale)
+    const { queryKey } = curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace)
+    client.setQueryData(queryKey, workspace.review_rows, stale)
+    const read = createDeferredPromise<CurationWorkspace>()
+    serviceMocks.fetchCurationWorkspace.mockReturnValue(read.promise)
+
+    renderPage('/curation/session-1', client)
+    const reject = await screen.findByRole('button', { name: 'Reject Legacy candidate label' })
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
+    const saved = { ...workspace.candidates[0], status: 'rejected' }
+    const session = { ...workspace.session, session_version: workspace.session.session_version + 1 }
+    const action = { action_id: 'rejected-on-reopen', action_type: 'candidate_rejected' }
+    serviceMocks.submitCurationCandidateDecision.mockResolvedValue({ candidate: saved, session, action_log_entry: action })
+    fireEvent.click(reject)
+    const cachedStatus = () => client.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])?.candidates[0].status
+    await waitFor(() => expect(cachedStatus()).toBe('rejected'))
+    await act(async () => read.resolve(workspace))
+    expect(cachedStatus()).toBe('rejected')
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.submitCurationCandidateDecision).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.updateCurationSession).not.toHaveBeenCalled()
+    expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
+  })
+
+  it.each(['decision first', 'refresh first'] as const)(
+    'preserves background review and a confirmed decision regardless of reply order (%s)',
+    async (order) => {
+      const workspace = buildEnvelopeWorkspace()
+      const candidate = workspace.candidates[0]
+      const read = createDeferredPromise<CurationWorkspace>()
+      const decision = createDeferredPromise<unknown>()
+      serviceMocks.fetchCurationWorkspace.mockResolvedValueOnce(workspace).mockReturnValueOnce(read.promise)
+      serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows.mockResolvedValue(workspace.review_rows)
+      serviceMocks.submitCurationCandidateDecision.mockReturnValue(decision.promise)
+      const { queryClient } = renderPage('/curation/session-1')
+      const button = await screen.findByRole('button', { name: 'Reject Legacy candidate label' })
+      let refreshed: Promise<void>
+      await act(async () => {
+        refreshed = reviewCompletion.mock.lastCall![1]()
+      })
+      expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
+      fireEvent.click(button)
+      await waitFor(() => expect(serviceMocks.submitCurationCandidateDecision).toHaveBeenCalledTimes(1))
+
+      const cached = () => queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
+      const saved = { ...candidate, status: 'rejected' as const }
+      const session = { ...workspace.session, session_version: 3 }
+      const log = {
+        action_id: 'confirmed-reject', session_id: session.session_id, candidate_id: candidate.candidate_id,
+        action_type: 'candidate_rejected' as const, actor_type: 'user' as const, occurred_at: candidate.updated_at,
+        changed_field_keys: [], evidence_anchor_ids: [], metadata: {},
+      }
+      const review = { ...workspace, validation_summary_projections: [], session: { ...session, session_version: 2 } }
+      const reloaded = { ...review, candidates: [saved], session, action_log: [log] }
+      const confirm = () => act(async () => decision.resolve({ candidate: saved, session, action_log_entry: log }))
+      if (order === 'decision first') {
+        await confirm()
+        expect(cached()?.candidates[0].status).toBe('rejected')
+        await act(async () => { read.resolve({ ...review, action_log: [log] }); await refreshed })
+      } else {
+        await act(async () => { read.resolve(reloaded); await refreshed })
+        await confirm()
+      }
+      expect(cached()).toEqual(reloaded)
+      expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
+      expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('shows a waived envelope blocker when its override policy does not allow waiver', async () => {
     const workspace = buildEnvelopeWorkspace()
@@ -1377,11 +1458,10 @@ describe('CurationWorkspacePage', () => {
       before: 'BRCA1',
       value: 'BRCA2',
       projection_ref: patchedCandidate.projection_ref,
-      candidate: patchedCandidate,
+      candidates: [patchedCandidate],
       session: envelopeWorkspace.session,
       action_log_entry: null,
       history_event_ids: ['history-1'],
-      projection_candidate_ids: ['candidate-accepted'],
     })
 
     renderPage('/curation/session-1/candidate-accepted')
@@ -1494,7 +1574,7 @@ describe('CurationWorkspacePage', () => {
       },
       action_log_entry: null,
     })
-    serviceMocks.submitCurationCandidateDecision.mockResolvedValue({
+    const decision = {
       candidate: {
         ...workspace.candidates[1],
         status: 'accepted',
@@ -1515,7 +1595,8 @@ describe('CurationWorkspacePage', () => {
         evidence_anchor_ids: [],
         metadata: {},
       },
-    })
+    }
+    serviceMocks.submitCurationCandidateDecision.mockResolvedValue(decision)
     const savedPendingCandidate = {
       ...workspace.candidates[1],
       draft: {
@@ -1528,14 +1609,15 @@ describe('CurationWorkspacePage', () => {
         })),
       },
     }
+    const saveLog = { ...decision.action_log_entry, action_id: 'saved-draft', action_type: 'candidate_updated' }
     serviceMocks.autosaveCurationCandidateDraft.mockResolvedValue({
       candidate: savedPendingCandidate,
       draft: savedPendingCandidate.draft,
       validation_snapshot: null,
-      action_log_entry: null,
+      action_log_entry: saveLog,
     })
 
-    renderPage('/curation/session-1/candidate-pending')
+    const { queryClient } = renderPage('/curation/session-1/candidate-pending')
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeEnabled()
@@ -1564,6 +1646,9 @@ describe('CurationWorkspacePage', () => {
         '/curation/session-1/candidate-pending',
       )
     })
+    expect(queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])?.action_log)
+      .toEqual([saveLog, decision.action_log_entry])
+    expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
     expect(serviceMocks.submitCurationCandidateDecision.mock.invocationCallOrder[0]).toBeGreaterThan(
       serviceMocks.autosaveCurationCandidateDraft.mock.invocationCallOrder[0],
     )
@@ -1596,6 +1681,72 @@ describe('CurationWorkspacePage', () => {
     )).toHaveTextContent(/\d+\/\d+/)
     expect(screen.queryByRole('button', { name: /Validating/ })).not.toBeInTheDocument()
   })
+
+  it.each(['eligible', 'no longer validated', 'concurrent sibling edit'] as const)(
+    'rechecks the clicked batch after a pending draft save (%s)',
+    async (outcome) => {
+      const workspace = buildWorkspace()
+      const candidate = workspace.candidates[1]
+      const sibling = workspace.candidates[0]
+      sibling.status = 'pending'
+      workspace.session.current_candidate_id = candidate.candidate_id
+      workspace.active_candidate_id = candidate.candidate_id
+      candidate.validation = {
+        state: 'completed', warnings: [], stale_field_keys: [],
+        counts: { validated: 1, ambiguous: 0, not_found: 0, invalid_format: 0, conflict: 0, unresolved: 0, skipped: 0, overridden: 0 },
+      }
+      const save = createDeferredPromise<unknown>()
+      serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+      serviceMocks.autosaveCurationCandidateDraft.mockReturnValue(save.promise)
+      const saved = {
+        ...candidate,
+        updated_at: '2026-03-20T12:10:00Z',
+        validation: outcome === 'no longer validated' ? null : candidate.validation,
+      }
+      serviceMocks.bulkAcceptCurationCandidates.mockResolvedValue({
+        candidates: [saved, sibling].map((item) => ({ ...item, status: 'accepted' })),
+        session: workspace.session,
+        entity_tags: [],
+        action_log: [saved, sibling].map((item) => ({ action_id: `accepted-${item.candidate_id}` })),
+      })
+      const { queryClient } = renderPage('/curation/session-1/candidate-pending')
+      const bulkButton = await screen.findByRole('button', { name: 'Accept all validated' })
+      const row = screen.getByRole('row', { name: /Pending candidate/i })
+      fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+      fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+      await waitFor(() => expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1))
+      fireEvent.click(bulkButton)
+      expect(serviceMocks.bulkAcceptCurationCandidates).not.toHaveBeenCalled()
+
+      if (outcome === 'concurrent sibling edit') {
+        act(() => {
+          queryClient.setQueryData<CurationWorkspace>(['curation-workspace', 'session-1'], (current) =>
+            current && {
+              ...current,
+              candidates: current.candidates.map((item) => item.candidate_id === sibling.candidate_id
+                ? { ...item, updated_at: saved.updated_at }
+                : item),
+            },
+          )
+        })
+        serviceMocks.bulkAcceptCurationCandidates.mockRejectedValue(new Error(`Conflict: ${sibling.candidate_id}`))
+      }
+      await act(async () => save.resolve({ candidate: saved, draft: saved.draft, action_log_entry: { action_id: 'saved-edit' } }))
+      if (outcome !== 'no longer validated') {
+        await waitFor(() => expect(serviceMocks.bulkAcceptCurationCandidates).toHaveBeenCalledWith(
+          'session-1', { [candidate.candidate_id]: saved.updated_at, [sibling.candidate_id]: sibling.updated_at },
+        ))
+        if (outcome === 'concurrent sibling edit') {
+          expect(await screen.findByText(`Conflict: ${sibling.candidate_id}`)).toBeInTheDocument()
+        }
+      } else {
+        expect(await screen.findByText(/The selected record candidate-pending changed/)).toBeInTheDocument()
+        expect(serviceMocks.bulkAcceptCurationCandidates).not.toHaveBeenCalled()
+      }
+      expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('accepts all validated records in one request and waits for the batch to commit', async () => {
     const workspace = buildWorkspace()
