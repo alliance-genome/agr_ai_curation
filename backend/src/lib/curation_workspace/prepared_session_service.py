@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Sequence
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy.orm import Session, selectinload
 
 from src.lib.curation_workspace.models import (
     CurationActionLogEntry as SessionActionLogModel,
+    CurationCandidate as CandidateModel,
     CurationReviewSession as ReviewSessionModel,
 )
 from src.lib.curation_workspace.session_common import _normalize_uuid
@@ -28,6 +32,7 @@ from src.lib.curation_workspace.session_types import (
 )
 from src.schemas.curation_workspace import (
     CurationActionType,
+    CurationActorType,
     CurationSessionStatus,
 )
 
@@ -39,9 +44,14 @@ def find_reusable_prepared_session(
     flow_run_id: str | None,
     prep_extraction_result_id: str | UUID,
     owner_id: str,
+    exclude_session_ids: Sequence[str | UUID] = (),
 ) -> ReusablePreparedSessionContext | None:
     """Return the caller's newest untouched NEW session that can be refreshed in place."""
 
+    excluded_uuids = {
+        _normalize_uuid(session_id, field_name="exclude_session_id")
+        for session_id in exclude_session_ids
+    }
     target_extraction_result_id = _normalize_uuid(
         prep_extraction_result_id,
         field_name="prep_extraction_result_id",
@@ -66,6 +76,8 @@ def find_reusable_prepared_session(
         statement = statement.where(ReviewSessionModel.flow_run_id == flow_run_id)
 
     for session_row in db.scalars(statement).all():
+        if session_row.id in excluded_uuids:
+            continue
         if session_row.reviewed_candidates > 0 or session_row.submissions:
             continue
         if any(
@@ -103,7 +115,23 @@ def upsert_prepared_session(
         session_row, created = _load_or_initialize_prepared_session(db, request)
         _apply_prepared_session_metadata(session_row, request)
 
+        preserved_hidden_by_object: dict[tuple[str, str], dict[str, Any]] = {}
         if not created and request.replace_existing_candidates:
+            for existing_candidate in session_row.candidates:
+                meta = existing_candidate.candidate_metadata or {}
+                if (
+                    meta.get("layout_hidden", False)
+                    and existing_candidate.envelope_id is not None
+                    and existing_candidate.object_id is not None
+                ):
+                    preserved_entry: dict[str, Any] = {"layout_hidden": True}
+                    if "layout_hidden_by" in meta:
+                        preserved_entry["layout_hidden_by"] = copy.deepcopy(
+                            meta["layout_hidden_by"]
+                        )
+                    preserved_hidden_by_object[
+                        (existing_candidate.envelope_id, existing_candidate.object_id)
+                    ] = preserved_entry
             _clear_prepared_session_children(db, session_row)
 
         candidate_ids = _persist_prepared_candidates(
@@ -113,18 +141,78 @@ def upsert_prepared_session(
             prepared_at=request.prepared_at,
         )
 
-        session_row.current_candidate_id = (
-            _normalize_uuid(candidate_ids[0], field_name="candidate_id")
-            if candidate_ids
-            else None
-        )
-        _apply_progress_counts(session_row, request.candidates)
+        if preserved_hidden_by_object:
+            from src.lib.curation_workspace.workspace_layout import (
+                recompute_session_visibility_and_validation_snapshot,
+            )
 
-        validation_log_row = _persist_session_validation_snapshot(
-            db,
-            session_row,
-            request.session_validation_snapshot,
-        )
+            db.flush()
+            recreated_candidates = list(
+                db.scalars(
+                    select(CandidateModel)
+                    .where(CandidateModel.session_id == session_row.id)
+                    .options(selectinload(CandidateModel.validation_snapshots))
+                    .order_by(CandidateModel.order)
+                    .execution_options(populate_existing=True)
+                ).all()
+            )
+            for candidate in recreated_candidates:
+                if candidate.envelope_id is None or candidate.object_id is None:
+                    continue
+                preserved = preserved_hidden_by_object.get(
+                    (candidate.envelope_id, candidate.object_id)
+                )
+                if preserved is not None:
+                    candidate.candidate_metadata = {
+                        **dict(candidate.candidate_metadata or {}),
+                        **copy.deepcopy(preserved),
+                    }
+                    db.add(candidate)
+
+            recompute_session_visibility_and_validation_snapshot(
+                db,
+                session_row,
+                recreated_candidates,
+                validated_at=(
+                    request.session_validation_snapshot.completed_at
+                    or request.session_validation_snapshot.requested_at
+                    if request.session_validation_snapshot is not None
+                    else request.prepared_at
+                ),
+            )
+            validation_log_row = (
+                SessionActionLogModel(
+                    session_id=session_row.id,
+                    action_type=CurationActionType.VALIDATION_COMPLETED,
+                    actor_type=CurationActorType.SYSTEM,
+                    occurred_at=(
+                        request.session_validation_snapshot.completed_at
+                        or request.session_validation_snapshot.requested_at
+                        or session_row.prepared_at
+                    ),
+                    message="Deterministic post-agent validation completed",
+                    action_metadata={
+                        "validation_state": request.session_validation_snapshot.state.value,
+                        "validation_scope": request.session_validation_snapshot.scope.value,
+                    },
+                )
+                if request.session_validation_snapshot is not None
+                else None
+            )
+        else:
+            session_row.hidden_candidates = 0
+            session_row.current_candidate_id = (
+                _normalize_uuid(candidate_ids[0], field_name="candidate_id")
+                if candidate_ids
+                else None
+            )
+            _apply_progress_counts(session_row, request.candidates)
+
+            validation_log_row = _persist_session_validation_snapshot(
+                db,
+                session_row,
+                request.session_validation_snapshot,
+            )
 
         if created:
             created_actor = dict(request.session_created_actor) or None
@@ -150,6 +238,10 @@ def upsert_prepared_session(
             db.commit()
         else:
             db.flush()
+
+        row_state = sa_inspect(session_row, raiseerr=False)
+        if row_state is not None and row_state.session is db and hasattr(db, "expire"):
+            db.expire(session_row, ["candidates", "validation_snapshots"])
 
         return PreparedSessionUpsertResult(
             session_id=str(session_row.id),
@@ -183,6 +275,7 @@ def _load_or_initialize_prepared_session(
         select(ReviewSessionModel)
         .where(ReviewSessionModel.id == session_id)
         .options(*PREPARED_SESSION_LOAD_OPTIONS)
+        .execution_options(populate_existing=True)
     ).first()
 
     if session_row is None:

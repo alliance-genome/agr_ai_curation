@@ -1033,11 +1033,28 @@ def patch_envelope_field(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Domain envelope has no candidate linked to the requested session",
         )
-    for envelope_candidate in envelope_candidates:
-        if envelope_candidate.object_id == request.object_id:
-            require_visible_candidate_for_curator_write(envelope_candidate)
 
     envelope = DomainEnvelope.model_validate(envelope_row.envelope_json)
+    target_object = next(
+        (
+            obj
+            for obj in envelope.extracted_objects
+            if request.object_id in {obj.object_id, obj.pending_ref_id}
+        ),
+        None,
+    )
+    target_object_ids = {
+        value
+        for value in (
+            request.object_id,
+            target_object.object_id if target_object is not None else None,
+            target_object.pending_ref_id if target_object is not None else None,
+        )
+        if value is not None
+    }
+    for envelope_candidate in envelope_candidates:
+        if envelope_candidate.object_id in target_object_ids:
+            require_visible_candidate_for_curator_write(envelope_candidate)
     previous_revision = envelope_row.revision
     receipt = AgentExecutionReceipt.model_validate(envelope_row.execution_receipt) if envelope_row.execution_receipt is not None else None
     profile = resolve_receipt_profile(db, receipt) if receipt is not None else None
@@ -2191,12 +2208,14 @@ def bulk_accept_candidates(
     expected = request.expected_updated_at
     session = _lock_candidate_mutation_session(db, session_id, list(expected), actor_user_id(actor_claims))
     by_id = {candidate.id: candidate for candidate in session.candidates}
+    for candidate_id in expected:
+        candidate = by_id.get(candidate_id)
+        if candidate is not None:
+            require_visible_candidate_for_curator_write(candidate)
     selected = []
     entries = []
     for candidate_id, timestamp in expected.items():
         candidate = by_id.get(candidate_id)
-        if candidate is not None:
-            require_visible_candidate_for_curator_write(candidate)
         if (
             candidate is None
             or candidate.candidate_metadata.get("record_retired", False)

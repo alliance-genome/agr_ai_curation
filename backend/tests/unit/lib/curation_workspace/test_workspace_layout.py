@@ -20,6 +20,7 @@ import src.lib.curation_workspace.session_queries as session_queries
 import src.lib.curation_workspace.session_submission_service as session_submission_service
 import src.lib.curation_workspace.workspace_layout as workspace_layout
 import src.lib.validation_history.projection as validation_projection
+from src.schemas.agent_execution_revision import AgentExecutionReceipt, AgentOutputContract
 from src.schemas.curation_workspace import (
     CurationCandidateAction,
     CurationCandidateDecisionRequest,
@@ -29,11 +30,14 @@ from src.schemas.curation_workspace import (
     CurationDraftFieldChange,
     CurationEnvelopeFieldPatchOperation,
     CurationEnvelopeFieldPatchRequest,
+    CurationEvidenceRecomputeRequest,
     CurationEvidenceResolveRequest,
     CurationExtractionResultRecord,
     CurationExtractionSourceKind,
     CurationManualEvidenceCreateRequest,
     CurationSessionUpdateRequest,
+    CurationSubmissionExecuteRequest,
+    CurationSubmissionPreviewRequest,
     CurationValidationCounts,
     CurationValidationFindingWaiveRequest,
     CurationValidationScope,
@@ -46,6 +50,7 @@ from src.schemas.curation_workspace import (
     EvidenceSupportsDecision,
     SubmissionMode,
 )
+from src.schemas.generic_extraction_profile import GenericProfileContract
 from src.schemas.domain_envelope import (
     CuratableObjectEnvelope,
     DomainEnvelope,
@@ -326,11 +331,63 @@ class TestHandoffLayoutApplication:
         db = Mock()
         added_rows = []
         db.add.side_effect = added_rows.append
+        step1_receipt = AgentExecutionReceipt(
+            agent_id=uuid4(),
+            agent_key="ca_step1",
+            agent_revision_id=uuid4(),
+            revision=1,
+            fingerprint="sha256:" + ("1" * 64),
+            output_contract=AgentOutputContract(
+                output_state="structured_extraction",
+                output_mode="profile_bound_generic",
+                output_schema_key=None,
+                generic_profile_ref={
+                    "profile_id": str(uuid4()),
+                    "profile_revision_id": str(uuid4()),
+                    "revision": 1,
+                    "fingerprint": "sha256:" + ("2" * 64),
+                },
+            ),
+        ).model_dump(mode="json")
+        step1_profile = GenericProfileContract.model_validate(
+            {
+                "name": "Step 1 Profile",
+                "semantic_class": "widget",
+                "fields": [
+                    {
+                        "key": "widget_type",
+                        "display_name": "Widget type",
+                        "required": True,
+                        "nullable": True,
+                        "value_schema": {"kind": "enum", "values": ["Gear", "Gadget"]},
+                    },
+                    {
+                        "key": "associated_item",
+                        "display_name": "Associated item",
+                        "required": False,
+                        "nullable": True,
+                        "value_schema": {"kind": "string"},
+                    },
+                    {
+                        "key": "source",
+                        "display_name": "Source",
+                        "required": False,
+                        "nullable": True,
+                        "value_schema": {"kind": "string"},
+                    },
+                ],
+            }
+        )
+        monkeypatch.setattr(
+            workspace_layout,
+            "resolve_receipt_profile",
+            lambda db_arg, receipt: SimpleNamespace(contract=step1_profile),
+        )
         # scalars call 1: load session; scalars call 2: load extraction results
         ext1_row = SimpleNamespace(
             id=res_step1_id,
             extraction_metadata={"execution_context": {"step_id": "step_1"}},
-            execution_receipt=None,
+            execution_receipt=step1_receipt,
         )
         ext2_row = SimpleNamespace(
             id=res_step2_id,
@@ -445,6 +502,160 @@ class TestHandoffLayoutApplication:
         assert session.hidden_candidates == 0
         assert not c0.candidate_metadata.get("layout_hidden")
 
+    def test_apply_layout_fails_loudly_on_missing_step_linkage_or_missing_pinned_profile(self):
+        sid = uuid4()
+        c0 = _make_candidate(session_id=sid, order=0, envelope_id="env-unlinked", object_id="obj-0")
+        session = _make_session([c0])
+        layout = {
+            "sources": [
+                {
+                    "source_node_id": "step_1",
+                    "visible_fields": ["object.attribute.source"],
+                    "hide_rules": [],
+                }
+            ]
+        }
+
+        # Missing step_id linkage must raise RuntimeError (never silently skip rules)
+        db_unlinked = Mock()
+        db_unlinked.scalars.side_effect = [SimpleNamespace(first=lambda: session)]
+        db_unlinked.execute.return_value.all.return_value = []
+        with pytest.raises(RuntimeError, match="could not link candidate"):
+            workspace_layout.apply_flow_curation_layout_to_session(
+                db_unlinked, session_id=sid, curation_layout=layout
+            )
+
+        # Missing pinned profile receipt on configured step must raise RuntimeError
+        res_id = uuid4()
+        db_no_receipt = Mock()
+        ext_row = SimpleNamespace(
+            id=res_id,
+            extraction_metadata={"execution_context": {"step_id": "step_1"}},
+            execution_receipt=None,
+        )
+        db_no_receipt.scalars.side_effect = [
+            SimpleNamespace(first=lambda: session),
+            SimpleNamespace(all=lambda: [ext_row]),
+        ]
+        db_no_receipt.execute.return_value.all.return_value = [("env-unlinked", str(res_id))]
+        with pytest.raises(RuntimeError, match="could not resolve the pinned profile"):
+            workspace_layout.apply_flow_curation_layout_to_session(
+                db_no_receipt, session_id=sid, curation_layout=layout
+            )
+
+    @pytest.mark.asyncio
+    async def test_mixed_builtin_pdf_and_custom_profile_generic_steps_get_separate_sessions(
+        self, monkeypatch
+    ):
+        db = Mock()
+        db.execute.return_value.all.return_value = []
+        custom_receipt = AgentExecutionReceipt(
+            agent_id=uuid4(),
+            agent_key="ca_widget",
+            agent_revision_id=uuid4(),
+            revision=1,
+            fingerprint="sha256:" + ("4" * 64),
+            output_contract=AgentOutputContract(
+                output_state="structured_extraction",
+                output_mode="profile_bound_generic",
+                output_schema_key=None,
+                generic_profile_ref={
+                    "profile_id": str(uuid4()),
+                    "profile_revision_id": str(uuid4()),
+                    "revision": 1,
+                    "fingerprint": "sha256:" + ("5" * 64),
+                },
+            ),
+        ).model_dump(mode="json")
+        custom_rec = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id="doc-1",
+            adapter_key="generic",
+            agent_key="ca_widget",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id="run-mixed",
+            user_id="curator-1",
+            candidate_count=2,
+            payload_json={"curatable_objects": []},
+            created_at=_now(),
+            metadata={"execution_context": {"step_id": "step_custom"}, "execution_receipt": custom_receipt},
+        )
+        builtin_pdf_rec = CurationExtractionResultRecord(
+            extraction_result_id=str(uuid4()),
+            document_id="doc-1",
+            adapter_key="generic",
+            agent_key="pdf_extraction",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id="run-mixed",
+            user_id="curator-1",
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            created_at=_now(),
+            metadata={"execution_context": {"step_id": "step_pdf"}},
+        )
+        layout = {
+            "sources": [
+                {
+                    "source_node_id": "step_custom",
+                    "visible_fields": ["object.attribute.source"],
+                    "hide_rules": [],
+                }
+            ]
+        }
+
+        prep_groups_seen = []
+        bootstrap_calls = []
+        applied_sessions = []
+
+        @contextmanager
+        def _fake_span(**kwargs):
+            yield None
+
+        async def _fake_prep(records, **kwargs):
+            prep_groups_seen.append([r.agent_key for r in records])
+            return SimpleNamespace(envelope_refs=[])
+
+        async def _fake_bootstrap(document_id, request, **kwargs):
+            idx = len(bootstrap_calls) + 1
+            sid = f"sess-generic-{idx}"
+            bootstrap_calls.append(
+                (request.adapter_key, kwargs.get("exclude_session_ids", ()))
+            )
+            return SimpleNamespace(session=SimpleNamespace(session_id=sid))
+
+        monkeypatch.setattr(bootstrap_service, "gen_ai_invoke_agent_span", _fake_span)
+        monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
+        monkeypatch.setattr(bootstrap_service, "bootstrap_document_session", _fake_bootstrap)
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_flow_curation_layout_to_session",
+            lambda db_arg, *, session_id, curation_layout, extraction_results: applied_sessions.append(
+                (session_id, [r.agent_key for r in extraction_results])
+            ),
+        )
+
+        result = await bootstrap_service.run_flow_curation_handoff(
+            extraction_results=[custom_rec, builtin_pdf_rec],
+            document_id="doc-1",
+            runner_user_id="curator-1",
+            flow_run_id="run-mixed",
+            origin_session_id="sess-origin",
+            conversation_summary=None,
+            curation_layout=layout,
+            db=db,
+        )
+
+        # Separate prep + separate sessions for custom-profile vs built-in pdf
+        assert prep_groups_seen == [["ca_widget"], ["pdf_extraction"]]
+        assert bootstrap_calls == [
+            ("generic", ()),
+            ("generic", ("sess-generic-1",)),
+        ]
+        # Layout applied ONLY to the custom-profile session; built-in pdf keeps full view
+        assert applied_sessions == [("sess-generic-1", ["ca_widget"])]
+        assert result.review_session_ids == ["sess-generic-1", "sess-generic-2"]
+        assert result.adapter_keys == ["generic"]
+
 
 class TestCuratorOnly409GuardsAndNavigation:
     def _hidden_candidate(self):
@@ -536,9 +747,25 @@ class TestCuratorOnly409GuardsAndNavigation:
             )
         assert exc.value.status_code == 409
 
-    def test_patch_envelope_field_returns_409_for_hidden_object(self, monkeypatch):
+    @pytest.mark.parametrize("request_object_id", ["obj-hidden", "pending-hidden-alias"])
+    def test_patch_envelope_field_returns_409_for_hidden_object_and_pending_ref_alias(
+        self, monkeypatch, request_object_id: str
+    ):
         hidden = self._hidden_candidate()
         session = _make_session([hidden])
+        envelope = DomainEnvelope(
+            envelope_id="env-1",
+            domain_pack_id="generic",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    object_id="obj-hidden",
+                    pending_ref_id="pending-hidden-alias",
+                    object_type="widget",
+                    payload={"attributes": {"source": "Acme"}},
+                )
+            ],
+        )
         monkeypatch.setattr(
             session_mutation_service,
             "_load_sessions_by_ids",
@@ -547,7 +774,11 @@ class TestCuratorOnly409GuardsAndNavigation:
         monkeypatch.setattr(
             session_mutation_service,
             "load_domain_envelope_row_for_patch",
-            lambda db, env_id: SimpleNamespace(session_id=session.id, revision=1, envelope_json={}),
+            lambda db, env_id: SimpleNamespace(
+                session_id=session.id,
+                revision=1,
+                envelope_json=envelope.model_dump(mode="json"),
+            ),
         )
         monkeypatch.setattr(
             session_mutation_service,
@@ -562,7 +793,7 @@ class TestCuratorOnly409GuardsAndNavigation:
                     session_id=str(session.id),
                     envelope_id="env-1",
                     expected_revision=1,
-                    object_id="obj-hidden",
+                    object_id=request_object_id,
                     field_path="attributes.source",
                     operation=CurationEnvelopeFieldPatchOperation.REPLACE,
                     before="Acme",
@@ -798,3 +1029,290 @@ class TestCuratorOnly409GuardsAndNavigation:
         assert hidden_list[0].candidate_id == str(c_hid.id)
         assert hidden_list[0].layout_hidden_by.field_label == "Widget type"
         assert hidden_list[0].layout_hidden_by.value == "Gadget"
+
+    def test_delete_candidate_returns_409_even_after_supervisor_retires_hidden_record(self, monkeypatch):
+        retired_hidden = _make_candidate(
+            order=0,
+            display_label="Supervisor-Retired Hidden",
+            metadata={
+                "layout_hidden": True,
+                "layout_hidden_by": {"field_label": "Widget type", "value": "Gadget"},
+                "record_retired": True,
+            },
+        )
+        session = _make_session([retired_hidden])
+        monkeypatch.setattr(
+            session_mutation_service,
+            "_lock_candidate_mutation_session",
+            lambda db, sid, cids, owner: session,
+        )
+        with pytest.raises(HTTPException) as exc:
+            session_mutation_service.delete_candidate(
+                Mock(),
+                session.id,
+                retired_hidden.id,
+                actor_claims={"sub": "curator-1"},
+            )
+        assert exc.value.status_code == 409
+
+    def test_bulk_accept_prechecks_all_candidates_without_mutating_visible_before_409(self, monkeypatch):
+        sid = uuid4()
+        visible = _make_candidate(session_id=sid, order=0, display_label="Visible")
+        hidden = _make_candidate(
+            session_id=sid,
+            order=1,
+            display_label="Hidden",
+            metadata={"layout_hidden": True},
+        )
+        session = _make_session([visible, hidden])
+        monkeypatch.setattr(
+            session_mutation_service,
+            "_lock_candidate_mutation_session",
+            lambda db, session_id, cids, owner: session,
+        )
+        with pytest.raises(HTTPException) as exc:
+            session_mutation_service.bulk_accept_candidates(
+                Mock(),
+                session.id,
+                CurationBulkAcceptRequest(
+                    expected_updated_at={
+                        visible.id: visible.updated_at,
+                        hidden.id: hidden.updated_at,
+                    }
+                ),
+                actor_claims={"sub": "curator-1"},
+            )
+        assert exc.value.status_code == 409
+        # Visible candidate must remain untouched!
+        assert visible.status == CurationCandidateStatus.PENDING
+
+    def test_curator_retire_returns_409_and_retirable_listing_excludes_hidden(self, monkeypatch):
+        sid = uuid4()
+        target_id = str(uuid4())
+        hidden = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-1",
+            object_id="obj-hidden",
+            metadata={"layout_hidden": True},
+        )
+        visible = _make_candidate(
+            session_id=sid,
+            order=1,
+            envelope_id="env-1",
+            object_id="obj-visible",
+        )
+        envelope = DomainEnvelope(
+            envelope_id="env-1",
+            domain_pack_id="generic",
+            domain_pack_version="1.0.0",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    object_id="obj-hidden",
+                    object_type="widget",
+                    payload={"attributes": {}},
+                    metadata={"validation_history": {"target_id": target_id}},
+                )
+            ],
+        )
+        env_row = SimpleNamespace(
+            envelope_id="env-1",
+            session_id=sid,
+            envelope_json={"metadata": {"validation_history": {"artifact_id": "art-1"}}},
+        )
+
+        # retirable_listing skips obj-hidden and keeps obj-visible
+        db_list = Mock()
+        db_list.scalars.side_effect = [
+            [hidden, visible],
+            [env_row],
+        ]
+        db_list.get.return_value = SimpleNamespace(subject_kind="extracted")
+        db_list.scalar.return_value = "plan-1"
+        monkeypatch.setattr(
+            record_retirement_service,
+            "latest_effective_episode",
+            lambda db, art_id: SimpleNamespace(id="ep-1"),
+        )
+        monkeypatch.setattr(
+            record_retirement_service,
+            "active_records",
+            lambda db, art_id: [
+                {"object_id": "obj-hidden", "target_id": target_id, "version": 1, "review": {}},
+                {"object_id": "obj-visible", "target_id": "t-vis", "version": 1, "review": {}},
+            ],
+        )
+        retirable = record_retirement_service.retirable_listing(db_list, sid)
+        assert [r["object_id"] for r in retirable] == ["obj-visible"]
+
+        # curator retire() rejects hidden target with HTTP 409 before lifecycle mutation
+        db_retire = Mock()
+        db_retire.scalars.return_value = [hidden]
+
+        @contextmanager
+        def _fake_session_local():
+            yield db_retire
+
+        monkeypatch.setattr(record_retirement_service.store, "SessionLocal", _fake_session_local)
+        monkeypatch.setattr(
+            record_retirement_service,
+            "binding",
+            lambda db, eid, oid: (env_row, envelope, Mock(), "art-1"),
+        )
+        lifecycle_called = False
+
+        def _fail_lifecycle(*args, **kwargs):
+            nonlocal lifecycle_called
+            lifecycle_called = True
+            raise AssertionError("Lifecycle must not run for hidden record")
+
+        monkeypatch.setattr(record_retirement_service, "_run_curator_lifecycle", _fail_lifecycle)
+
+        with pytest.raises(HTTPException) as exc:
+            record_retirement_service.retire(
+                "env-1",
+                owner_id="curator-1",
+                request=SimpleNamespace(
+                    request_id=uuid4(),
+                    target_id=target_id,
+                    expected_version=1,
+                    reason="try retire hidden",
+                ),
+                groups=(),
+            )
+        assert exc.value.status_code == 409
+        assert lifecycle_called is False
+
+    def test_recompute_evidence_blocks_explicit_hidden_and_skips_hidden_by_default(self, monkeypatch):
+        sid = uuid4()
+        hidden = _make_candidate(
+            session_id=sid,
+            order=0,
+            display_label="Hidden",
+            metadata={"layout_hidden": True},
+        )
+        visible = _make_candidate(session_id=sid, order=1, display_label="Visible")
+        session = _make_session([hidden, visible])
+        monkeypatch.setattr(
+            evidence_service,
+            "_load_session_for_mutation",
+            lambda db, session_id, owner_sub: session,
+        )
+        monkeypatch.setattr(
+            evidence_service,
+            "get_session_detail",
+            lambda db, session_id, owner_sub: SimpleNamespace(session_id=str(session_id)),
+        )
+        monkeypatch.setattr(
+            evidence_service,
+            "build_action_log_entry",
+            lambda row: None,
+        )
+
+        # Explicit hidden candidate ID -> HTTP 409
+        with pytest.raises(HTTPException) as exc:
+            evidence_service.recompute_evidence(
+                CurationEvidenceRecomputeRequest(
+                    session_id=str(sid),
+                    candidate_ids=[str(hidden.id)],
+                ),
+                current_user_id="curator-1",
+                actor_claims={"sub": "curator-1"},
+                db=Mock(),
+            )
+        assert exc.value.status_code == 409
+
+        # Omitted candidate_ids -> skips hidden candidate cleanly (processes only visible)
+        db_default = Mock()
+        added = []
+        db_default.add.side_effect = added.append
+        monkeypatch.setattr(
+            evidence_service,
+            "CurationEvidenceRecomputeResponse",
+            lambda **kw: SimpleNamespace(**kw),
+        )
+        evidence_service.recompute_evidence(
+            CurationEvidenceRecomputeRequest(session_id=str(sid), candidate_ids=[]),
+            current_user_id="curator-1",
+            actor_claims={"sub": "curator-1"},
+            db=db_default,
+        )
+        action_rows = [row for row in added if getattr(row, "action_metadata", None) is not None]
+        assert len(action_rows) == 1
+        assert action_rows[0].action_metadata["candidate_ids"] == [str(visible.id)]
+
+    def test_submission_preview_and_execute_reject_explicit_hidden_and_mixed_targets(self, monkeypatch):
+        sid = uuid4()
+        visible = _make_candidate(
+            session_id=sid,
+            order=0,
+            status=CurationCandidateStatus.ACCEPTED,
+            object_id="obj-vis",
+        )
+        hidden = _make_candidate(
+            session_id=sid,
+            order=1,
+            status=CurationCandidateStatus.PENDING,
+            object_id="obj-hid",
+            metadata={"layout_hidden": True},
+        )
+        session = _make_session([visible, hidden])
+        monkeypatch.setattr(
+            session_submission_service,
+            "_load_session_for_validation",
+            lambda db, session_id, owner_sub: session,
+        )
+        validate_called = False
+
+        def _fail_validate(*args, **kwargs):
+            nonlocal validate_called
+            validate_called = True
+            raise AssertionError("validate_session must not be called for rejected candidate_ids")
+
+        monkeypatch.setattr(session_submission_service, "validate_session", _fail_validate)
+
+        # Unknown candidate ID still returns 400
+        with pytest.raises(HTTPException) as exc_unknown:
+            session_submission_service.submission_preview(
+                Mock(),
+                sid,
+                CurationSubmissionPreviewRequest(
+                    session_id=str(sid),
+                    mode=SubmissionMode.PREVIEW,
+                    candidate_ids=[str(uuid4())],
+                ),
+                actor_claims={"sub": "curator-1"},
+            )
+        assert exc_unknown.value.status_code == 400
+
+        # Explicit hidden-only and mixed hidden+accepted-visible both raise 409 before validation/snapshot
+        for target_ids in ([str(hidden.id)], [str(visible.id), str(hidden.id)]):
+            with pytest.raises(HTTPException) as exc_preview:
+                session_submission_service.submission_preview(
+                    Mock(),
+                    sid,
+                    CurationSubmissionPreviewRequest(
+                        session_id=str(sid),
+                        mode=SubmissionMode.PREVIEW,
+                        candidate_ids=target_ids,
+                    ),
+                    actor_claims={"sub": "curator-1"},
+                )
+            assert exc_preview.value.status_code == 409
+
+            with pytest.raises(HTTPException) as exc_exec:
+                session_submission_service.execute_submission(
+                    Mock(),
+                    sid,
+                    CurationSubmissionExecuteRequest(
+                        session_id=str(sid),
+                        idempotency_key=f"sub-key-{len(target_ids)}",
+                        target_key="generic.json_export",
+                        mode=SubmissionMode.DIRECT_SUBMIT,
+                        candidate_ids=target_ids,
+                    ),
+                    actor_claims={"sub": "curator-1"},
+                )
+            assert exc_exec.value.status_code == 409
+
+        assert validate_called is False

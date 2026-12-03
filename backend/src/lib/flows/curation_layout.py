@@ -287,13 +287,24 @@ def curation_layout_findings(
                     ),
                 )
                 continue
-            if kind in {"built_in", "unprofiled_generic"}:
+            if kind == "built_in":
                 add_finding(
                     handoff.id,
                     "curation_layout_unsupported_source",
                     (
                         f"The Curation window layout includes '{source_label}', which is not a custom-profile "
-                        "extraction step. Built-in agents keep their full view in this version. "
+                        f"extraction step. {CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON} "
+                        "Open the Curation Handoff step and update the layout."
+                    ),
+                )
+                continue
+            if kind == "unprofiled_generic":
+                add_finding(
+                    handoff.id,
+                    "curation_layout_unsupported_source",
+                    (
+                        f"The Curation window layout includes '{source_label}'. "
+                        f"{CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON} "
                         "Open the Curation Handoff step and update the layout."
                     ),
                 )

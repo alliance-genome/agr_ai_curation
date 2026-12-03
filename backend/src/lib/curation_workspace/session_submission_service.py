@@ -1188,13 +1188,17 @@ def _build_domain_envelope_submission_context(
             )))
         object_contexts[candidate_id] = context
         if row.revision == expected_revision and envelope_id not in envelope_snapshots:
+            from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+
             envelope_snapshots[envelope_id] = _domain_envelope_snapshot(
                 envelope_row=row,
                 envelope=envelope,
                 selected_object_ids=[
                     str(item.object_id)
                     for item in domain_candidates
-                    if item.envelope_id == envelope_id and item.object_id is not None
+                    if item.envelope_id == envelope_id
+                    and item.object_id is not None
+                    and is_visible_candidate(item)
                 ],
             )
 
@@ -2531,6 +2535,43 @@ def _execute_direct_submission_attempt(
     return response_submission, action_log_entry
 
 
+def _resolve_submission_target_candidate_ids(
+    session_row: ReviewSessionModel,
+    requested_candidate_ids: Sequence[str] | None,
+    *,
+    workspace_download: bool = False,
+) -> tuple[dict[str, CurationCandidate], list[str]]:
+    """Resolve submission target candidates, rejecting explicit hidden IDs with 409."""
+
+    from src.lib.curation_workspace.workspace_layout import (
+        is_visible_candidate,
+        require_visible_candidate_for_curator_write,
+    )
+
+    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
+    if requested_candidate_ids:
+        unknown_candidate_ids = [
+            candidate_id
+            for candidate_id in requested_candidate_ids
+            if candidate_id not in candidate_map
+        ]
+        if unknown_candidate_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown candidate(s) for session: {', '.join(sorted(unknown_candidate_ids))}",
+            )
+        for candidate_id in requested_candidate_ids:
+            require_visible_candidate_for_curator_write(candidate_map[candidate_id])
+        return candidate_map, list(requested_candidate_ids)
+
+    return candidate_map, [
+        candidate_id
+        for candidate_id, candidate in candidate_map.items()
+        if is_visible_candidate(candidate)
+        and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
+    ]
+
+
 def submission_preview(
     db: Session,
     session_id: str | UUID,
@@ -2565,14 +2606,11 @@ def submission_preview(
             mode=request.mode,
             requested_target_key=request.target_key,
         )
-    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
-
-    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
-    target_candidate_ids = request.candidate_ids or [
-        candidate_id for candidate_id, candidate in candidate_map.items()
-        if is_visible_candidate(candidate)
-        and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
-    ]
+    candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+        session_row,
+        request.candidate_ids,
+        workspace_download=workspace_download,
+    )
     if target_candidate_ids or not workspace_download:
         validation_response = validate_session(
             db,
@@ -2587,6 +2625,14 @@ def submission_preview(
         )
         session_validation = validation_response.session_validation
         validations = {item.candidate_id: item for item in validation_response.candidate_validations}
+        session_row = _load_session_for_validation(
+            db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
+        )
+        candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+            session_row,
+            request.candidate_ids,
+            workspace_download=workspace_download,
+        )
     else:
         session_validation = None
         validations = {}
@@ -2687,6 +2733,11 @@ def execute_submission(
             detail="Submit endpoint only supports mode 'direct_submit'",
         )
 
+    precheck_session = _load_session_for_validation(
+        db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
+    )
+    _resolve_submission_target_candidate_ids(precheck_session, request.candidate_ids)
+
     validation_response = validate_session(
         db,
         normalized_session_id,
@@ -2702,13 +2753,9 @@ def execute_submission(
     session_row = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
-    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
-
-    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
-    target_candidate_ids = request.candidate_ids or [
-        candidate_id for candidate_id, candidate in candidate_map.items()
-        if is_visible_candidate(candidate)
-    ]
+    candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+        session_row, request.candidate_ids
+    )
     domain_context = _build_domain_envelope_submission_context(
         db=db, user_id=actor_user_id(actor_claims),
         candidates=candidate_map,

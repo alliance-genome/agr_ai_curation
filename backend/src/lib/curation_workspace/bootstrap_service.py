@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
@@ -257,6 +258,119 @@ async def run_flow_curation_handoff(
         return result
 
 
+@dataclass(frozen=True)
+class _HandoffPrepGroup:
+    adapter_key: str
+    records: tuple[CurationExtractionResultRecord, ...]
+    apply_layout: bool
+
+
+def _is_custom_profile_extraction_record(
+    db: Session,
+    record: CurationExtractionResultRecord,
+) -> bool:
+    """True when an extraction record came from a custom-profile extraction step."""
+
+    if not str(record.agent_key or "").startswith("ca_"):
+        return False
+
+    raw_receipt: Any = None
+    if isinstance(record.metadata, Mapping):
+        raw_receipt = record.metadata.get("execution_receipt")
+    if not isinstance(raw_receipt, Mapping) and record.extraction_result_id:
+        try:
+            row = db.get(ExtractionResultModel, UUID(str(record.extraction_result_id)))
+        except (ValueError, TypeError):
+            row = None
+        candidate_receipt = getattr(row, "execution_receipt", None)
+        if isinstance(candidate_receipt, Mapping):
+            raw_receipt = candidate_receipt
+
+    if isinstance(raw_receipt, Mapping):
+        output_contract = raw_receipt.get("output_contract")
+        if isinstance(output_contract, Mapping):
+            return (
+                output_contract.get("output_mode") == "profile_bound_generic"
+                and output_contract.get("generic_profile_ref") is not None
+            )
+        return False
+
+    return record.adapter_key == "generic"
+
+
+def _handoff_prep_groups(
+    db: Session,
+    extraction_results: Sequence[CurationExtractionResultRecord],
+    *,
+    adapter_keys: Sequence[str],
+    curation_layout: Any,
+) -> list[_HandoffPrepGroup]:
+    """Partition handoff records into session groups.
+
+    When a curation_layout is configured and both custom-profile and built-in/unprofiled
+    steps share the ``generic`` adapter key (for example the built-in General PDF
+    Extraction Agent alongside a custom-profile extractor), separate them so custom-profile
+    steps share their layout session while built-in steps keep their own full-view session.
+    """
+
+    groups: list[_HandoffPrepGroup] = []
+    for adapter_key in adapter_keys:
+        adapter_records = [
+            record for record in extraction_results if record.adapter_key == adapter_key
+        ]
+        if curation_layout is not None and adapter_key == "generic":
+            custom_profile_records = [
+                record
+                for record in adapter_records
+                if _is_custom_profile_extraction_record(db, record)
+            ]
+            other_generic_records = [
+                record
+                for record in adapter_records
+                if not _is_custom_profile_extraction_record(db, record)
+            ]
+            if custom_profile_records and other_generic_records:
+                groups.append(
+                    _HandoffPrepGroup(
+                        adapter_key=adapter_key,
+                        records=tuple(custom_profile_records),
+                        apply_layout=True,
+                    )
+                )
+                groups.append(
+                    _HandoffPrepGroup(
+                        adapter_key=adapter_key,
+                        records=tuple(other_generic_records),
+                        apply_layout=False,
+                    )
+                )
+            elif custom_profile_records:
+                groups.append(
+                    _HandoffPrepGroup(
+                        adapter_key=adapter_key,
+                        records=tuple(custom_profile_records),
+                        apply_layout=True,
+                    )
+                )
+            else:
+                groups.append(
+                    _HandoffPrepGroup(
+                        adapter_key=adapter_key,
+                        records=tuple(other_generic_records),
+                        apply_layout=False,
+                    )
+                )
+        else:
+            groups.append(
+                _HandoffPrepGroup(
+                    adapter_key=adapter_key,
+                    records=tuple(adapter_records),
+                    apply_layout=False,
+                )
+            )
+    return groups
+
+
 async def _run_flow_curation_handoff_impl(
     *,
     extraction_results: Sequence[CurationExtractionResultRecord],
@@ -277,6 +391,13 @@ async def _run_flow_curation_handoff_impl(
                 "Curation handoff requires extraction results for at least one adapter key."
             )
 
+        prep_groups = _handoff_prep_groups(
+            db,
+            extraction_results,
+            adapter_keys=adapter_keys,
+            curation_layout=curation_layout,
+        )
+
         reusable_session_ids = _find_reusable_flow_handoff_sessions(
             db,
             extraction_results=extraction_results,
@@ -284,6 +405,7 @@ async def _run_flow_curation_handoff_impl(
             runner_user_id=runner_user_id,
             flow_run_id=flow_run_id,
             adapter_keys=adapter_keys,
+            prep_groups=prep_groups,
         )
         if reusable_session_ids is not None:
             db.commit()
@@ -292,14 +414,12 @@ async def _run_flow_curation_handoff_impl(
                 adapter_keys=list(adapter_keys),
             )
 
-        for adapter_key in adapter_keys:
-            adapter_records = [
-                record for record in extraction_results if record.adapter_key == adapter_key
-            ]
+        async def _prep_group(group: _HandoffPrepGroup) -> None:
+            records = list(group.records)
             await run_curation_prep(
-                adapter_records,
+                records,
                 scope_confirmation=build_flow_scope_confirmation(
-                    adapter_records,
+                    records,
                     flow_name="curation handoff",
                 ),
                 persistence_context=CurationPrepPersistenceContext(
@@ -315,22 +435,29 @@ async def _run_flow_curation_handoff_impl(
                 db=db,
             )
 
-        review_session_ids: list[str] = []
-
-        for adapter_key in adapter_keys:
+        async def _bootstrap_group(
+            group: _HandoffPrepGroup,
+            *,
+            exclude_session_ids: Sequence[str] = (),
+        ) -> str:
+            bootstrap_kwargs: dict[str, Any] = {
+                "current_user_id": runner_user_id,
+                "active_groups": active_groups,
+                "db": db,
+                "manage_transaction": False,
+            }
+            if exclude_session_ids:
+                bootstrap_kwargs["exclude_session_ids"] = tuple(exclude_session_ids)
             bootstrap_response = await bootstrap_document_session(
                 document_id,
                 CurationDocumentBootstrapRequest(
-                    adapter_key=adapter_key,
+                    adapter_key=group.adapter_key,
                     flow_run_id=flow_run_id,
                     origin_session_id=origin_session_id,
                 ),
-                current_user_id=runner_user_id,
-                active_groups=active_groups,
-                db=db,
-                manage_transaction=False,
+                **bootstrap_kwargs,
             )
-            if curation_layout is not None:
+            if group.apply_layout and curation_layout is not None:
                 from src.lib.curation_workspace.workspace_layout import (
                     apply_flow_curation_layout_to_session,
                 )
@@ -339,9 +466,26 @@ async def _run_flow_curation_handoff_impl(
                     db,
                     session_id=bootstrap_response.session.session_id,
                     curation_layout=curation_layout,
-                    extraction_results=extraction_results,
+                    extraction_results=group.records,
                 )
-            review_session_ids.append(bootstrap_response.session.session_id)
+            return bootstrap_response.session.session_id
+
+        review_session_ids: list[str] = []
+        has_split_adapter = len(prep_groups) > len(adapter_keys)
+        if has_split_adapter:
+            for group in prep_groups:
+                await _prep_group(group)
+                session_id = await _bootstrap_group(
+                    group,
+                    exclude_session_ids=review_session_ids,
+                )
+                review_session_ids.append(session_id)
+        else:
+            for group in prep_groups:
+                await _prep_group(group)
+            for group in prep_groups:
+                session_id = await _bootstrap_group(group)
+                review_session_ids.append(session_id)
 
         db.commit()
         return FlowCurationHandoffResult(
@@ -362,21 +506,35 @@ def _find_reusable_flow_handoff_sessions(
     runner_user_id: str,
     flow_run_id: str | None,
     adapter_keys: Sequence[str],
+    prep_groups: Sequence[_HandoffPrepGroup] | None = None,
 ) -> list[str] | None:
     """Return the already-committed handoff for this exact canonical source set."""
 
     if flow_run_id is None:
         return None
 
-    expected_source_ids_by_adapter = {
-        adapter_key: {
-            str(record.extraction_result_id)
-            for record in extraction_results
-            if record.adapter_key == adapter_key
-        }
-        for adapter_key in adapter_keys
-    }
-    if any(not source_ids for source_ids in expected_source_ids_by_adapter.values()):
+    expected_groups: list[tuple[str, set[str]]]
+    if prep_groups is not None:
+        expected_groups = [
+            (
+                group.adapter_key,
+                {str(record.extraction_result_id) for record in group.records},
+            )
+            for group in prep_groups
+        ]
+    else:
+        expected_groups = [
+            (
+                adapter_key,
+                {
+                    str(record.extraction_result_id)
+                    for record in extraction_results
+                    if record.adapter_key == adapter_key
+                },
+            )
+            for adapter_key in adapter_keys
+        ]
+    if any(not source_ids for _, source_ids in expected_groups):
         return None
 
     rows = db.execute(
@@ -404,9 +562,8 @@ def _find_reusable_flow_handoff_sessions(
             str(source_extraction_result_id)
         )
 
-    reusable_by_adapter: dict[str, str] = {}
-    for adapter_key in adapter_keys:
-        expected_source_ids = expected_source_ids_by_adapter[adapter_key]
+    reusable_session_ids: list[str] = []
+    for adapter_key, expected_source_ids in expected_groups:
         matching_session_ids = [
             str(session_id)
             for (row_adapter_key, session_id), source_ids in source_ids_by_session.items()
@@ -414,9 +571,9 @@ def _find_reusable_flow_handoff_sessions(
         ]
         if len(matching_session_ids) != 1:
             return None
-        reusable_by_adapter[adapter_key] = matching_session_ids[0]
+        reusable_session_ids.append(matching_session_ids[0])
 
-    return [reusable_by_adapter[adapter_key] for adapter_key in adapter_keys]
+    return reusable_session_ids
 
 
 async def bootstrap_document_session(
@@ -427,6 +584,7 @@ async def bootstrap_document_session(
     active_groups: tuple[str, ...] | None = None,
     db: Session,
     manage_transaction: bool = True,
+    exclude_session_ids: Sequence[str | UUID] = (),
 ) -> CurationDocumentBootstrapResponse:
     """Replay the newest matching persisted prep result into a review session."""
 
@@ -439,14 +597,16 @@ async def bootstrap_document_session(
     )
     prep_output = _replayable_prep_output(extraction_result)
     adapter_key = _resolved_adapter_key(extraction_result)
-    reusable_session = find_reusable_prepared_session(
-        db,
-        document_id=document_id,
-        adapter_key=adapter_key,
-        flow_run_id=extraction_result.flow_run_id,
-        prep_extraction_result_id=str(extraction_result.id),
-        owner_id=current_user_id,
-    )
+    reusable_kwargs: dict[str, Any] = {
+        "document_id": document_id,
+        "adapter_key": adapter_key,
+        "flow_run_id": extraction_result.flow_run_id,
+        "prep_extraction_result_id": str(extraction_result.id),
+        "owner_id": current_user_id,
+    }
+    if exclude_session_ids:
+        reusable_kwargs["exclude_session_ids"] = exclude_session_ids
+    reusable_session = find_reusable_prepared_session(db, **reusable_kwargs)
 
     prepared_at = datetime.now(timezone.utc)
     try:

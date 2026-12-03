@@ -80,8 +80,20 @@ def recompute_evidence(
     The supplied session is flushed but never committed or rolled back here.
     """
 
+    from src.lib.curation_workspace.workspace_layout import (
+        is_visible_candidate,
+        require_visible_candidate_for_curator_write,
+    )
+
     session = _load_session_for_mutation(db, request.session_id, owner_sub=current_user_id)
     target_candidates = _selected_candidates(session, request.candidate_ids)
+    if request.candidate_ids:
+        for candidate in target_candidates:
+            require_visible_candidate_for_curator_write(candidate)
+    else:
+        target_candidates = [
+            candidate for candidate in target_candidates if is_visible_candidate(candidate)
+        ]
     now = datetime.now(timezone.utc)
 
     updated_rows: list[EvidenceRecordModel] = []

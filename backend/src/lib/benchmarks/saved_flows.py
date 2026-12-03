@@ -63,6 +63,9 @@ RESAVE_LOOKUPS = ("A step's agent still has database lookup tools. Open it in AI
 AGENT_UNAVAILABLE = "A step's agent isn't available to you."
 CHOOSE_FIELDS_AGAIN = ("A file output step needs its fields chosen again. Open the flow in "
                        "AI Curation.")
+UPDATE_CURATION_LAYOUT = (
+    "The Curation Handoff step's layout needs to be updated. Open the flow in AI Curation."
+)
 CANNOT_RUN = ("This flow can't run right now. Open it in AI Curation and check its steps and "
               "validators.")
 
@@ -94,6 +97,8 @@ def run_problem_for_code(code: str) -> str:
         return RESAVE_LOOKUPS
     if code in UNAVAILABLE_CODES:
         return AGENT_UNAVAILABLE
+    if code in CURATION_LAYOUT_ERROR_CODES:
+        return UPDATE_CURATION_LAYOUT
     if code in PROJECTION_CODES:
         return CHOOSE_FIELDS_AGAIN
     return CANNOT_RUN

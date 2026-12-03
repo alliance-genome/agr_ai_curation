@@ -131,6 +131,11 @@ class CurationLayoutHideRule(BaseModel):
         description="Exact values (case- and outer-whitespace-insensitive) to hide",
     )
 
+    @field_validator("field")
+    @classmethod
+    def normalize_field_ref(cls, value: str) -> str:
+        return value.strip()
+
 
 class CurationLayoutSource(BaseModel):
     """Curation window visibility and column-order configuration for one source step."""
@@ -152,6 +157,18 @@ class CurationLayoutSource(BaseModel):
         default_factory=list,
         description="Row hide rules applied to records produced by this step",
     )
+
+    @field_validator("source_node_id")
+    @classmethod
+    def normalize_source_node_id(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("visible_fields")
+    @classmethod
+    def normalize_visible_fields(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        return [item.strip() for item in value]
 
 
 class FlowCurationLayout(BaseModel):

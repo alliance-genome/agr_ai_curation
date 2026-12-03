@@ -394,6 +394,33 @@ class TestSchemaConstraints:
         with pytest.raises(ValidationError):
             FlowCurationLayout.model_validate({"sources": [], "unexpected": True})
 
+    def test_curation_layout_normalizes_padded_identifiers(self):
+        layout = FlowCurationLayout.model_validate(
+            {
+                "sources": [
+                    {
+                        "source_node_id": "  node_custom  ",
+                        "visible_fields": ["  object.attribute.widget_names  ", "  object.attribute.source\t"],
+                        "hide_rules": [
+                            {
+                                "field": "  object.attribute.widget_type  ",
+                                "values": ["  Gadget  "],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        source = layout.sources[0]
+        assert source.source_node_id == "node_custom"
+        assert source.visible_fields == [
+            "object.attribute.widget_names",
+            "object.attribute.source",
+        ]
+        assert source.hide_rules[0].field == "object.attribute.widget_type"
+        # Rule values preserve exact case/raw text for error messages while matching strips+casefolds
+        assert source.hide_rules[0].values == ["  Gadget  "]
+
 
 class TestQualificationLockingAndFingerprintInvariance:
     def test_qualification_table_and_locked_rules(self):
@@ -812,6 +839,49 @@ class TestValidatorFindingsAndCatalogDiscovery:
             "curation_layout_empty_rule_value",
             "curation_layout_empty_rule_value",
         ]
+
+    def test_unprofiled_source_and_saved_flows_curator_message(self, monkeypatch):
+        from src.lib.benchmarks import saved_flows
+
+        definition, _ = _flow_definition(
+            curation_layout_payload={
+                "sources": [{"source_node_id": "node_custom", "visible_fields": None, "hide_rules": []}]
+            }
+        )
+        # Convert node_custom entry into unprofiled_generic
+        unprofiled_receipt = AgentExecutionReceipt(
+            agent_id=uuid4(),
+            agent_key=definition.nodes[1].data.agent_id,
+            agent_revision_id=uuid4(),
+            revision=1,
+            fingerprint="sha256:" + ("3" * 64),
+            output_contract=AgentOutputContract(
+                output_state="structured_extraction",
+                output_mode="unprofiled_generic",
+                output_schema_key=None,
+                generic_profile_ref=None,
+            ),
+        ).model_dump(mode="json")
+        entries = {
+            "node_custom": {
+                "agent_id": definition.nodes[1].data.agent_id,
+                "execution_receipt": unprofiled_receipt,
+                "produces_flow_artifacts": True,
+            }
+        }
+        findings = profile_authoring.profile_projection_findings(
+            db=Mock(),
+            definition=definition,
+            entries=entries,
+            catalogs={},
+        )
+        assert [f.code for f in findings] == ["curation_layout_unsupported_source"]
+        assert curation_layout.CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON in findings[0].message
+
+        # Benchmark saved-flows message points at Curation Handoff, not file output steps
+        msg = saved_flows.run_problem_for_code("curation_layout_choice_unavailable")
+        assert "Curation Handoff" in msg
+        assert "file output" not in msg.lower()
 
 
 class TestRepinAndPreRunBlocking:

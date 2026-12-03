@@ -46,21 +46,27 @@ def is_record_retired(candidate: Any) -> bool:
     return bool(metadata.get("record_retired", False))
 
 
-def is_layout_hidden(candidate: Any) -> bool:
-    """True when the candidate is hidden by layout (retired takes precedence)."""
+def has_persisted_layout_hidden(candidate: Any) -> bool:
+    """True when the candidate carries the persisted layout_hidden flag (even if retired)."""
 
     metadata = getattr(candidate, "candidate_metadata", None)
     if not isinstance(metadata, Mapping):
         return False
-    if metadata.get("record_retired", False):
-        return False
     return bool(metadata.get("layout_hidden", False))
+
+
+def is_layout_hidden(candidate: Any) -> bool:
+    """True when the candidate is actively hidden by layout (retired takes display precedence)."""
+
+    if is_record_retired(candidate):
+        return False
+    return has_persisted_layout_hidden(candidate)
 
 
 def is_visible_candidate(candidate: Any) -> bool:
     """True when the candidate is neither retired nor hidden by layout."""
 
-    return not is_record_retired(candidate) and not is_layout_hidden(candidate)
+    return not is_record_retired(candidate) and not has_persisted_layout_hidden(candidate)
 
 
 def count_hidden_candidates(candidates: Sequence[Any]) -> int:
@@ -72,11 +78,13 @@ def count_hidden_candidates(candidates: Sequence[Any]) -> int:
 def require_visible_candidate_for_curator_write(candidate: Any) -> None:
     """Curator-only guard rejecting mutations on layout-hidden candidates with HTTP 409.
 
-    Keep separate from ``require_active_candidate_for_write`` so supervisor review
-    and "Revalidate all records" continue operating on hidden records unimpeded.
+    Checks the raw persisted ``layout_hidden`` flag so a supervisor-retired hidden
+    record cannot be deleted or mutated by a curator and lose its hidden flag on
+    subsequent restoration. Keep separate from ``require_active_candidate_for_write``
+    so supervisor review, Revalidate all records, and explicit restore remain unaffected.
     """
 
-    if is_layout_hidden(candidate):
+    if has_persisted_layout_hidden(candidate):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=LAYOUT_HIDDEN_WRITE_ERROR_DETAIL,
@@ -110,6 +118,58 @@ def hidden_records_payload(candidates: Sequence[CandidateModel]) -> list[Curatio
     return records
 
 
+def recompute_session_visibility_and_validation_snapshot(
+    db: Session,
+    session_row: ReviewSessionModel,
+    ordered_candidates: Sequence[CandidateModel],
+    *,
+    validated_at: datetime | None = None,
+) -> None:
+    """Recount visible progress, hidden_candidates, starting candidate, and session snapshot."""
+
+    from src.lib.curation_workspace.session_serializers import _validation_snapshot
+    from src.lib.curation_workspace.session_validation_service import (
+        _aggregate_session_validation_snapshot,
+    )
+
+    visible_candidates = [
+        candidate for candidate in ordered_candidates if is_visible_candidate(candidate)
+    ]
+    _apply_candidate_progress_counts(session_row, visible_candidates)
+    session_row.hidden_candidates = count_hidden_candidates(ordered_candidates)
+    session_row.current_candidate_id = visible_candidates[0].id if visible_candidates else None
+
+    visible_candidate_snapshots = []
+    for candidate in visible_candidates:
+        latest_snap = _latest_snapshot_record(candidate.validation_snapshots)
+        if latest_snap is not None:
+            visible_candidate_snapshots.append(_validation_snapshot(latest_snap))
+
+    latest_session_snap = _latest_snapshot_record(
+        [snap for snap in session_row.validation_snapshots if snap.candidate_id is None]
+    )
+    resolved_validated_at = validated_at or datetime.now(timezone.utc)
+    if latest_session_snap is not None:
+        prev_ts = latest_session_snap.completed_at or latest_session_snap.requested_at
+        if prev_ts is not None and resolved_validated_at <= prev_ts:
+            resolved_validated_at = prev_ts + timedelta(microseconds=1)
+
+    session_snapshot_input = _aggregate_session_validation_snapshot(
+        session_row=session_row,
+        candidate_validations=visible_candidate_snapshots,
+        validated_at=resolved_validated_at,
+    )
+    session_snapshot_row = _validation_snapshot_row(
+        session_row=session_row,
+        candidate_id=None,
+        snapshot=session_snapshot_input,
+    )
+    if isinstance(session_row.validation_snapshots, list):
+        session_row.validation_snapshots.append(session_snapshot_row)
+    db.add(session_snapshot_row)
+    db.add(session_row)
+
+
 def _extract_step_id(metadata: Mapping[str, Any] | None) -> str | None:
     if not isinstance(metadata, Mapping):
         return None
@@ -136,22 +196,53 @@ def _safe_uuid(value: str | UUID | None) -> UUID | None:
 def _profile_field_maps(
     db: Session,
     raw_receipt: Mapping[str, Any] | None,
+    *,
+    strict: bool,
+    step_id: str,
 ) -> tuple[list[str], dict[str, str], dict[str, str]]:
-    """Return (top_level_paths, field_paths_by_ref, field_labels_by_ref) for a profile receipt."""
+    """Return (top_level_paths, field_paths_by_ref, field_labels_by_ref) for a profile receipt.
+
+    When ``strict`` is True (for a source step configured in ``curation_layout``),
+    missing or unresolvable pinned profiles raise ``RuntimeError`` rather than
+    silently degrading.
+    """
 
     if not isinstance(raw_receipt, Mapping):
+        if strict:
+            raise RuntimeError(
+                f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
+                "missing execution receipt."
+            )
         return [], {}, {}
     try:
         receipt = AgentExecutionReceipt.model_validate(raw_receipt)
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(
+                f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
+                "invalid execution receipt."
+            ) from exc
         return [], {}, {}
     if receipt.output_contract.generic_profile_ref is None:
+        if strict:
+            raise RuntimeError(
+                f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
+                "source step has no pinned custom profile."
+            )
         return [], {}, {}
     try:
         profile = resolve_receipt_profile(db, receipt)
-    except ValueError:
+    except ValueError as exc:
+        if strict:
+            raise RuntimeError(
+                f"Curation layout could not resolve the pinned profile for source step '{step_id}'."
+            ) from exc
         return [], {}, {}
     if profile is None:
+        if strict:
+            raise RuntimeError(
+                f"Curation layout could not resolve the pinned profile for source step '{step_id}'."
+            )
         return [], {}, {}
 
     from src.lib.flows.curation_layout import is_top_level_profile_path
@@ -197,15 +288,14 @@ def apply_flow_curation_layout_to_session(
     ``candidate_metadata["layout_hidden"] = True`` and ``layout_hidden_by``, shifts
     ``current_candidate_id`` to the first visible record, recounts progress and
     ``hidden_candidates``, and writes a visible-only session validation snapshot.
+    Raises ``RuntimeError`` (aborting the caller's transaction) if source-step linkage
+    or a configured step's pinned profile cannot be resolved.
     """
 
     if curation_layout is None:
         return
 
-    from src.lib.flows.curation_layout import (
-        evaluate_hide_rules_for_candidate,
-        profile_path_from_field_ref,
-    )
+    from src.lib.flows.curation_layout import evaluate_hide_rules_for_candidate
 
     layout = (
         curation_layout
@@ -229,6 +319,7 @@ def apply_flow_curation_layout_to_session(
         return
 
     ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
+    layout_by_source_id = {source.source_node_id: source for source in layout.sources}
 
     # Canonical source-step link:
     # candidate.envelope_id -> DomainEnvelopeModel.source_extraction_result_id
@@ -271,9 +362,7 @@ def apply_flow_curation_layout_to_session(
             db_results_by_id[str(row.id)] = row
 
     step_id_by_result_id: dict[str, str] = {}
-    top_level_paths_by_step: dict[str, list[str]] = {}
-    field_paths_by_ref_by_step: dict[str, dict[str, str]] = {}
-    field_labels_by_ref_by_step: dict[str, dict[str, str]] = {}
+    receipt_by_step_id: dict[str, Mapping[str, Any] | None] = {}
 
     for result_id in needed_result_ids:
         db_row = db_results_by_id.get(result_id)
@@ -284,15 +373,11 @@ def apply_flow_curation_layout_to_session(
         if step_id is None:
             continue
         step_id_by_result_id[result_id] = step_id
-        if step_id not in top_level_paths_by_step:
+        if step_id not in receipt_by_step_id or receipt_by_step_id[step_id] is None:
             raw_receipt = db_row.execution_receipt if db_row is not None else None
             if raw_receipt is None and mem_row is not None and isinstance(mem_row.metadata, Mapping):
                 raw_receipt = mem_row.metadata.get("execution_receipt")
-            top_paths, paths_by_ref, labels_by_ref = _profile_field_maps(db, raw_receipt)
-            if top_paths:
-                top_level_paths_by_step[step_id] = top_paths
-                field_paths_by_ref_by_step[step_id] = paths_by_ref
-                field_labels_by_ref_by_step[step_id] = labels_by_ref
+            receipt_by_step_id[step_id] = raw_receipt
 
     candidate_step_id: dict[UUID, str | None] = {}
     for candidate in ordered_candidates:
@@ -301,6 +386,10 @@ def apply_flow_curation_layout_to_session(
             source_result_id = source_result_id_by_envelope.get(candidate.envelope_id)
             if source_result_id is not None:
                 step_id = step_id_by_result_id.get(source_result_id)
+        if layout_by_source_id and not step_id:
+            raise RuntimeError(
+                f"Curation layout could not link candidate {candidate.id} to its source flow step."
+            )
         candidate_step_id[candidate.id] = step_id
 
     # Step order: extraction_results order first, then candidate order.
@@ -319,10 +408,43 @@ def apply_flow_curation_layout_to_session(
             seen_step_ids.add(step_id)
             session_step_ids.append(step_id)
 
-    layout_by_source_id = {source.source_node_id: source for source in layout.sources}
+    # Resolve pinned profile maps; configured steps fail loudly if profile is unavailable.
+    top_level_paths_by_step: dict[str, list[str]] = {}
+    field_paths_by_ref_by_step: dict[str, dict[str, str]] = {}
+    field_labels_by_ref_by_step: dict[str, dict[str, str]] = {}
+    step_ids_for_columns = session_step_ids or [source.source_node_id for source in layout.sources]
+    for step_id in dict.fromkeys((*session_step_ids, *step_ids_for_columns)):
+        is_configured = step_id in layout_by_source_id
+        top_paths, paths_by_ref, labels_by_ref = _profile_field_maps(
+            db,
+            receipt_by_step_id.get(step_id),
+            strict=is_configured,
+            step_id=step_id,
+        )
+        if top_paths:
+            top_level_paths_by_step[step_id] = top_paths
+            field_paths_by_ref_by_step[step_id] = paths_by_ref
+            field_labels_by_ref_by_step[step_id] = labels_by_ref
+
+    # Validate every configured step's field references against its resolved pinned profile.
+    for step_id in step_ids_for_columns:
+        source_spec = layout_by_source_id.get(step_id)
+        if source_spec is None:
+            continue
+        paths_by_ref = field_paths_by_ref_by_step.get(step_id, {})
+        if source_spec.visible_fields is not None:
+            for ref in source_spec.visible_fields:
+                if ref not in paths_by_ref:
+                    raise RuntimeError(
+                        f"Curation layout field '{ref}' is not in the pinned profile for source step '{step_id}'."
+                    )
+        for rule in source_spec.hide_rules:
+            if rule.field not in paths_by_ref:
+                raise RuntimeError(
+                    f"Curation layout hide rule field '{rule.field}' is not in the pinned profile for source step '{step_id}'."
+                )
 
     # Resolve column layout if any source in this session specifies visible_fields.
-    step_ids_for_columns = session_step_ids or [source.source_node_id for source in layout.sources]
     has_column_selection = any(
         step_id in layout_by_source_id and layout_by_source_id[step_id].visible_fields is not None
         for step_id in step_ids_for_columns
@@ -333,12 +455,8 @@ def apply_flow_curation_layout_to_session(
         for step_id in step_ids_for_columns:
             source_spec = layout_by_source_id.get(step_id)
             if source_spec is not None and source_spec.visible_fields is not None:
-                paths_by_ref = field_paths_by_ref_by_step.get(step_id, {})
-                step_columns = [
-                    path
-                    for ref in source_spec.visible_fields
-                    if (path := paths_by_ref.get(ref) or profile_path_from_field_ref(ref))
-                ]
+                paths_by_ref = field_paths_by_ref_by_step[step_id]
+                step_columns = [paths_by_ref[ref] for ref in source_spec.visible_fields]
             else:
                 step_columns = list(top_level_paths_by_step.get(step_id, ()))
                 if not step_columns:
@@ -356,68 +474,25 @@ def apply_flow_curation_layout_to_session(
     # Evaluate hide rules per source step (decided once at handoff, never re-evaluated).
     for candidate in ordered_candidates:
         step_id = candidate_step_id.get(candidate.id)
-        if not step_id:
-            continue
-        source_spec = layout_by_source_id.get(step_id)
-        if source_spec is None or not source_spec.hide_rules:
-            continue
-        draft_fields = candidate.draft.fields if candidate.draft is not None else ()
-        matched = evaluate_hide_rules_for_candidate(
-            candidate.candidate_metadata,
-            draft_fields,
-            source_spec.hide_rules,
-            field_paths_by_ref=field_paths_by_ref_by_step.get(step_id),
-            field_labels_by_ref=field_labels_by_ref_by_step.get(step_id),
-        )
-        if matched is not None:
-            candidate.candidate_metadata = {
-                **dict(candidate.candidate_metadata or {}),
-                "layout_hidden": True,
-                "layout_hidden_by": matched,
-            }
+        meta = dict(candidate.candidate_metadata or {})
+        meta.pop("layout_hidden", None)
+        meta.pop("layout_hidden_by", None)
+        source_spec = layout_by_source_id.get(step_id) if step_id else None
+        if source_spec is not None and source_spec.hide_rules:
+            draft_fields = candidate.draft.fields if candidate.draft is not None else ()
+            matched = evaluate_hide_rules_for_candidate(
+                meta,
+                draft_fields,
+                source_spec.hide_rules,
+                field_paths_by_ref=field_paths_by_ref_by_step.get(step_id),
+                field_labels_by_ref=field_labels_by_ref_by_step.get(step_id),
+            )
+            if matched is not None:
+                meta["layout_hidden"] = True
+                meta["layout_hidden_by"] = matched
+        if meta != (candidate.candidate_metadata or {}):
+            candidate.candidate_metadata = meta
             db.add(candidate)
 
-    # Recount visible progress, hidden_candidates, and move current_candidate_id to first visible.
-    visible_candidates = [
-        candidate for candidate in ordered_candidates if is_visible_candidate(candidate)
-    ]
-    _apply_candidate_progress_counts(session_row, visible_candidates)
-    session_row.hidden_candidates = count_hidden_candidates(ordered_candidates)
-    session_row.current_candidate_id = visible_candidates[0].id if visible_candidates else None
-
-    # Write a visible-only session validation snapshot so session inventory counts exclude hidden records.
-    from src.lib.curation_workspace.session_serializers import _validation_snapshot
-    from src.lib.curation_workspace.session_validation_service import (
-        _aggregate_session_validation_snapshot,
-    )
-
-    visible_candidate_snapshots = []
-    for candidate in visible_candidates:
-        latest_snap = _latest_snapshot_record(candidate.validation_snapshots)
-        if latest_snap is not None:
-            visible_candidate_snapshots.append(_validation_snapshot(latest_snap))
-
-    latest_session_snap = _latest_snapshot_record(
-        [snap for snap in session_row.validation_snapshots if snap.candidate_id is None]
-    )
-    validated_at = datetime.now(timezone.utc)
-    if latest_session_snap is not None:
-        prev_ts = latest_session_snap.completed_at or latest_session_snap.requested_at
-        if prev_ts is not None and validated_at <= prev_ts:
-            validated_at = prev_ts + timedelta(microseconds=1)
-
-    session_snapshot_input = _aggregate_session_validation_snapshot(
-        session_row=session_row,
-        candidate_validations=visible_candidate_snapshots,
-        validated_at=validated_at,
-    )
-    session_snapshot_row = _validation_snapshot_row(
-        session_row=session_row,
-        candidate_id=None,
-        snapshot=session_snapshot_input,
-    )
-    if isinstance(session_row.validation_snapshots, list):
-        session_row.validation_snapshots.append(session_snapshot_row)
-    db.add(session_snapshot_row)
-    db.add(session_row)
+    recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
     db.flush()
