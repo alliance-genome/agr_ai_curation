@@ -106,6 +106,29 @@ const jsonResponse = (payload: unknown): Response =>
     headers: { 'Content-Type': 'application/json' },
   });
 
+describe('global query freshness', () => {
+  afterEach(() => {
+    delete window.__APP_RUNTIME_CONFIG__;
+  });
+
+  it('keeps ordinary query results fresh for 30 seconds by default', () => {
+    expect(queryClient.getDefaultOptions().queries?.staleTime).toBe(30_000);
+  });
+
+  it.each(['0', '7500'])('applies a runtime freshness interval of %s ms', async (value) => {
+    window.__APP_RUNTIME_CONFIG__ = { VITE_QUERY_STALE_TIME_MS: value };
+    vi.resetModules();
+    const { queryClient: configuredClient } = await import('./App');
+    expect(configuredClient.getDefaultOptions().queries?.staleTime).toBe(Number(value));
+  });
+
+  it('rejects an invalid runtime freshness interval', async () => {
+    window.__APP_RUNTIME_CONFIG__ = { VITE_QUERY_STALE_TIME_MS: '-1' };
+    vi.resetModules();
+    await expect(import('./App')).rejects.toThrow('VITE_QUERY_STALE_TIME_MS');
+  });
+});
+
 describe('AppContent global notifications', () => {
   beforeEach(() => {
     vi.clearAllMocks();

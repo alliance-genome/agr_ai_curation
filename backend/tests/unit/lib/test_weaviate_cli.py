@@ -3,6 +3,7 @@
 import json
 from unittest.mock import AsyncMock
 
+import pytest
 from click.testing import CliRunner
 
 from src.lib.weaviate_client import cli as weaviate_cli
@@ -116,7 +117,18 @@ def test_get_document_text_uses_lean_document_result(monkeypatch):
     assert "Total Chunks: 3" in result.output
     assert "Embeddings:" not in result.output
     assert "Embedded Chunks:" not in result.output
-    get_document.assert_awaited_once_with("user-1", "document-1")
+    get_document.assert_awaited_once_with("user-1", "document-1", include_chunks=False)
+
+
+@pytest.mark.parametrize("options", [["--show-chunks"], ["--output-format", "json"]])
+def test_get_document_fetches_preview_for_outputs_that_display_it(monkeypatch, options):
+    get_document = AsyncMock(return_value={"chunks": [{"content": "preview text"}], "total_chunks": 1})
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_: None)
+    monkeypatch.setattr(weaviate_cli, "get_document", get_document)
+    result = CliRunner().invoke(weaviate_cli.cli, ["get-document", "doc", "--user-id", "user", *options])
+    assert result.exit_code == 0
+    assert "preview text" in result.output
+    get_document.assert_awaited_once_with("user", "doc", include_chunks=True)
 
 
 def test_list_documents_table_shows_a_paper_without_a_main_file(monkeypatch):

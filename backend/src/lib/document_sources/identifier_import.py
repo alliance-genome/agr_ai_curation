@@ -1638,7 +1638,7 @@ class IdentifierImportService:
         user_sub: str,
     ) -> Any | None:
         try:
-            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id))
+            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id), include_chunks=False)
             if existing_weaviate_doc:
                 return existing
             self._cleanup_phantom_duplicate_row(session, existing)

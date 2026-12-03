@@ -2764,6 +2764,25 @@ def get_document_context_cache_ttl_seconds() -> float:
     return value if math.isfinite(value) and value > 0 else 600.0
 
 
+def _positive_poll_seconds(name: str, default: float) -> float:
+    from src.lib.config.env import optional_env_float
+
+    value = optional_env_float(name)
+    if value is None:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number of seconds")
+    return value
+
+
+def get_weaviate_import_verify_timeout_seconds() -> float:
+    return _positive_poll_seconds("WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS", 2.0)
+
+
+def get_weaviate_import_verify_interval_seconds() -> float:
+    return _positive_poll_seconds("WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS", 0.1)
+
+
 def get_weaviate_query_timeout_seconds() -> float:
     """weaviate-client query timeout in seconds (default 30, the library default).
 

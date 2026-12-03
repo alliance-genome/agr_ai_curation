@@ -19,7 +19,8 @@ class _DummySession:
 async def test_status_endpoint_prefers_pipeline_failed_stage(monkeypatch):
     document_id = "11111111-1111-1111-1111-111111111111"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "pending",
@@ -55,7 +56,8 @@ async def test_status_endpoint_prefers_pipeline_failed_stage(monkeypatch):
 async def test_status_endpoint_maps_upload_stage_to_processing(monkeypatch):
     document_id = "22222222-2222-2222-2222-222222222222"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "pending",
@@ -91,7 +93,8 @@ async def test_status_endpoint_maps_upload_stage_to_processing(monkeypatch):
 async def test_status_endpoint_does_not_let_completed_job_hide_active_reembed(monkeypatch):
     document_id = "33333333-3333-3333-3333-333333333333"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -156,7 +159,8 @@ async def test_status_endpoint_does_not_let_completed_job_hide_active_reembed(mo
 async def test_status_endpoint_prefers_active_job_when_pipeline_is_stale_terminal(monkeypatch):
     document_id = "44444444-4444-4444-4444-444444444444"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -217,7 +221,8 @@ async def test_status_endpoint_exposes_no_job_orphan_failure_without_document_co
     document_id = "55555555-5555-5555-5555-555555555555"
     now = datetime.now(timezone.utc)
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "pending",
@@ -290,7 +295,8 @@ async def test_status_endpoint_exposes_no_job_orphan_failure_without_document_co
 async def test_status_endpoint_keeps_cancel_requested_job_active_with_live_pipeline_stage(monkeypatch):
     document_id = "55555555-5555-5555-5555-555555555555"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -350,7 +356,8 @@ async def test_status_endpoint_keeps_cancel_requested_job_active_with_live_pipel
 async def test_status_endpoint_prefers_terminal_cancelled_job_over_stale_pipeline(monkeypatch):
     document_id = "66666666-6666-6666-6666-666666666666"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -409,7 +416,8 @@ async def test_status_endpoint_prefers_terminal_cancelled_job_over_stale_pipelin
 async def test_status_endpoint_prefers_cancelled_job_over_stale_pipeline(monkeypatch):
     document_id = "55555555-5555-5555-5555-555555555555"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -468,7 +476,8 @@ async def test_status_endpoint_prefers_cancelled_job_over_stale_pipeline(monkeyp
 async def test_status_endpoint_prefers_cancel_requested_job_when_pipeline_is_stale_terminal(monkeypatch):
     document_id = "66666666-6666-6666-6666-666666666666"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -527,7 +536,8 @@ async def test_status_endpoint_prefers_cancel_requested_job_when_pipeline_is_sta
 async def test_status_endpoint_prefers_cancel_requested_job_over_stale_terminal_pipeline(monkeypatch):
     document_id = "55555555-5555-5555-5555-555555555555"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",
@@ -586,7 +596,8 @@ async def test_status_endpoint_prefers_cancel_requested_job_over_stale_terminal_
 async def test_status_endpoint_prefers_cancelled_terminal_job_over_active_pipeline(monkeypatch):
     document_id = "66666666-6666-6666-6666-666666666666"
 
-    async def fake_get_document(_user_sub, _document_id):
+    async def fake_get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {
             "document": {
                 "processing_status": "processing",

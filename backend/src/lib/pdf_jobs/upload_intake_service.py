@@ -1068,7 +1068,7 @@ class UploadIntakeService:
         user_sub: str,
     ) -> ViewerPDFDocument | None:
         try:
-            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id))
+            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id), include_chunks=False)
             if existing_weaviate_doc:
                 return existing
 

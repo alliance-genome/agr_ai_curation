@@ -613,7 +613,7 @@ async def _update_owned_document_metadata(
                 reconcile_stale=True,
             )
             pipeline_status = await pipeline_tracker.get_pipeline_status(document_id)
-            indexed_document = await get_document(user_sub, document_id)
+            indexed_document = await get_document(user_sub, document_id, include_chunks=False)
             indexed_status = (
                 indexed_document.get("document", {}).get("processing_status")
                 if indexed_document
@@ -1422,7 +1422,7 @@ async def get_document_endpoint(
 
     # Get Weaviate document for chunk_count and status
     try:
-        weaviate_doc = await get_document(user["sub"], document_id)
+        weaviate_doc = await get_document(user["sub"], document_id, include_chunks=False)
 
         if not weaviate_doc:
             raise HTTPException(
@@ -2405,7 +2405,7 @@ async def get_document_processing_status(
     # Only proceed with Weaviate query if ownership verified
     try:
         # Get document
-        document = await get_document(user["sub"], document_id)
+        document = await get_document(user["sub"], document_id, include_chunks=False)
         if not document:
             raise HTTPException(
                 status_code=404,
@@ -2529,7 +2529,7 @@ async def stream_document_progress(
 
         try:
             # First, check if document exists
-            document = await get_document(user["sub"], document_id)
+            document = await get_document(user["sub"], document_id, include_chunks=False)
             if not document:
                 error_data = {
                     'error': 'Document not found',

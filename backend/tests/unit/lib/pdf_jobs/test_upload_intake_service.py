@@ -721,7 +721,8 @@ async def test_intake_upload_duplicate_keeps_existing_and_cleans_new_artifacts(t
     dispatch = _DispatchRecorder()
     create_job_calls = []
 
-    async def _get_document(_user_sub, _document_id):
+    async def _get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"id": _document_id}}
 
     service = UploadIntakeService(
@@ -1454,7 +1455,8 @@ async def test_intake_upload_enabled_provider_duplicate_short_circuits_before_lo
     provider_calls = []
     provider = _FakeDocumentSourceProvider()
 
-    async def _get_document(_user_sub, _document_id):
+    async def _get_document(_user_sub, _document_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"id": _document_id}}
 
     service = UploadIntakeService(

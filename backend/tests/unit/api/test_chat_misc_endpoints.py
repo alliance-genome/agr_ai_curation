@@ -673,7 +673,8 @@ async def test_load_document_for_chat_success(monkeypatch):
     captured = {}
     doc_payload = {"id": "doc-1", "filename": "paper.pdf", "chunk_count": 10}
 
-    async def _get_document(_user_sub, _doc_id):
+    async def _get_document(_user_sub, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": doc_payload}
 
     _patch_chat_impl(monkeypatch, "get_document", _get_document)
@@ -695,7 +696,8 @@ async def test_latest_document_intent_owns_reverse_order_completion(monkeypatch)
         "doc-b": asyncio.Future(),
     }
 
-    async def _get_document(_user_sub, doc_id):
+    async def _get_document(_user_sub, doc_id, *, include_chunks):
+        assert include_chunks is False
         return await pending[doc_id]
 
     _patch_chat_impl(monkeypatch, "get_document", _get_document)
@@ -732,7 +734,8 @@ async def test_latest_document_intent_owns_reverse_order_completion(monkeypatch)
 async def test_late_arriving_older_document_intent_is_rejected(monkeypatch):
     state = DocumentSelectionState()
 
-    async def _get_document(_user_sub, doc_id):
+    async def _get_document(_user_sub, doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"id": doc_id, "filename": f"{doc_id}.pdf"}}
 
     _patch_chat_impl(monkeypatch, "get_document", _get_document)
@@ -2391,7 +2394,7 @@ async def test_get_session_history_returns_durable_detail_with_active_document(m
     _patch_chat_impl(
         monkeypatch,
         "get_document",
-        lambda _user_id, _document_id: _async_value(
+        lambda _user_id, _document_id, *, include_chunks: _async_value(
             {"document": {"id": str(active_document_id), "filename": "paper.pdf", "chunk_count": 5}}
         ),
     )

@@ -14,7 +14,8 @@ from src.models.pipeline import ProcessingStage
 
 @pytest.mark.asyncio
 async def test_reembed_document_no_chunks(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": "completed"}, "total_chunks": 0}
 
     monkeypatch.setattr(processing, "get_document", _get_document)
@@ -31,7 +32,8 @@ async def test_reembed_document_no_chunks(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reembed_document_rejects_stale_processing_status_without_terminal_job(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": ProcessingStatus.PROCESSING.value}, "total_chunks": 5}
 
     async def _pipeline_status(_doc_id):
@@ -53,7 +55,8 @@ async def test_reembed_document_rejects_stale_processing_status_without_terminal
 
 @pytest.mark.asyncio
 async def test_reembed_document_success_default_request(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": "completed"}, "total_chunks": 5}
 
     status_calls = []
@@ -92,7 +95,8 @@ async def test_reembed_document_success_default_request(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reembed_document_success_with_custom_config(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": "completed"}, "total_chunks": 3}
 
     reembed_calls = []
@@ -136,7 +140,8 @@ async def test_reembed_document_success_with_custom_config(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reembed_document_rejects_when_latest_pdf_job_is_active(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": "completed"}, "total_chunks": 8}
 
     monkeypatch.setattr(processing, "get_document", _get_document)
@@ -158,7 +163,8 @@ async def test_reembed_document_rejects_when_latest_pdf_job_is_active(monkeypatc
 
 @pytest.mark.asyncio
 async def test_reembed_document_allows_stale_processing_status_when_job_terminal(monkeypatch):
-    async def _get_document(_user_id, _doc_id):
+    async def _get_document(_user_id, _doc_id, *, include_chunks):
+        assert include_chunks is False
         return {"document": {"processing_status": "processing"}, "total_chunks": 4}
 
     async def _pipeline_status(_doc_id):
@@ -193,7 +199,7 @@ async def test_reembed_document_allows_stale_processing_status_when_job_terminal
 async def test_reembed_document_maps_internal_error_to_sanitized_500(monkeypatch, caplog):
     caplog.set_level(logging.ERROR, logger=processing.logger.name)
 
-    async def _boom(_user_id, _doc_id):
+    async def _boom(_user_id, _doc_id, *, include_chunks):
         raise RuntimeError("embedding backend unavailable")
 
     async def _update_status(_doc_id, _uid, _status):

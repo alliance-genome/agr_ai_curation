@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
@@ -749,6 +749,45 @@ describe('CurationWorkspacePage', () => {
     expect(screen.getByText('Validation details are read-only in this preview.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Waive finding' })).not.toBeInTheDocument()
     expect(serviceMocks.waiveCurationValidationFinding).not.toHaveBeenCalled()
+  })
+
+  it.each(['pending', 'failed'])('keeps a %s draft edit when a stale workspace regains focus', async (status) => {
+    const workspace = buildWorkspace()
+    workspace.session.current_candidate_id = 'candidate-pending'
+    workspace.active_candidate_id = 'candidate-pending'
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    const save = createDeferredPromise<unknown>()
+    if (status === 'pending') {
+      serviceMocks.autosaveCurationCandidateDraft.mockReturnValue(save.promise)
+    } else {
+      serviceMocks.autosaveCurationCandidateDraft.mockRejectedValue(new Error('offline'))
+    }
+
+    const { queryClient } = renderPage('/curation/session-1/candidate-pending')
+    const row = await screen.findByRole('row', { name: /Pending candidate/i })
+    fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
+    fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+    await waitFor(() => expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalled())
+    if (status === 'failed') {
+      await screen.findAllByText(/Your draft changes remain local/)
+    }
+
+    const key = ['curation-workspace', 'session-1']
+    const draftValue = () => queryClient.getQueryData<CurationWorkspace>(key)?.candidates[1].draft.fields[0].value
+    expect(draftValue()).toBe('APOE2')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
+    try {
+      await act(async () => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(true)
+      })
+      expect(draftValue()).toBe('APOE2')
+      expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
+    } finally {
+      clock.mockRestore()
+      focusManager.setFocused(undefined)
+    }
   })
 
   it('reopens a stale cached workspace with a single GET including its rows', async () => {

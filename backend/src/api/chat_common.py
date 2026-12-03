@@ -1118,7 +1118,7 @@ async def _load_session_active_document(
         return None
 
     try:
-        document_detail = await get_document(user_id, str(active_document_id))
+        document_detail = await get_document(user_id, str(active_document_id), include_chunks=False)
     except HTTPException as exc:
         if exc.status_code in {403, 404}:
             logger.warning(

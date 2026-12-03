@@ -27,6 +27,8 @@ from src.lib.openai_agents.config import (
     get_tool_page_default_limit,
     get_tool_page_max_limit,
     get_weaviate_chunk_fetch_page_size,
+    get_weaviate_import_verify_interval_seconds,
+    get_weaviate_import_verify_timeout_seconds,
 )
 
 
@@ -102,6 +104,10 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
         ("LANGFUSE_TIMEOUT", 5, 13, get_langfuse_timeout, ("backend", "benchmark_worker")),
         ("WEAVIATE_CHUNK_FETCH_PAGE_SIZE", 250, 60,
          get_weaviate_chunk_fetch_page_size, ("backend", "benchmark_worker")),
+        ("WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS", 2, 3,
+         get_weaviate_import_verify_timeout_seconds, ("backend", "benchmark_worker")),
+        ("WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS", 0.1, 0.25,
+         get_weaviate_import_verify_interval_seconds, ("backend", "benchmark_worker")),
         ("BATCH_CANCEL_POLL_INTERVAL_SECONDS", 1, 0.25, get_batch_cancel_poll_interval_seconds, ("backend",)),
         ("CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS", 45, 8.5,
          get_connections_health_snapshot_ttl_seconds, ("backend",)),
@@ -170,6 +176,11 @@ def _load_dev_compose() -> dict:
 
 def test_standalone_template_documents_langfuse_timeout():
     assert _load_env_assignments(ENV_TEMPLATE_PATH)["LANGFUSE_TIMEOUT"] == "5"
+
+
+def test_query_freshness_default_in_installation_templates():
+    for template in (ENV_TEMPLATE_PATH, ENV_EXAMPLE_PATH):
+        assert _load_env_assignments(template)["VITE_QUERY_STALE_TIME_MS"] == "30000"
 
 
 @pytest.mark.parametrize("compose_path,backend_name,worker_name", [
