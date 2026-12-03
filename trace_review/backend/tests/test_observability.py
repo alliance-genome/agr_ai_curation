@@ -38,6 +38,8 @@ def test_unconfigured_startup_skips_sdk(monkeypatch, caplog):
 @pytest.mark.parametrize("dsn,failure", [
     ("http://private-key@example.invalid/1", "scheme"),
     ("https://private-key@[invalid/1", "malformed"),
+    ("https://private-key@ /1", "malformed"),
+    ("https://private-key@exam ple.invalid/1", "malformed"),
     ("https://private-key@example.invalid/1", "import"),
     ("https://private-key@example.invalid/1", "client"),
 ])

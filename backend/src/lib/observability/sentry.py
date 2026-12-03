@@ -193,7 +193,6 @@ _RUNTIME_TEXT_LIST_CONTEXT_KEYS = {"stages_completed"}
 class SentrySettings:
     """Environment-derived Sentry SDK settings."""
 
-    dsn: str | None
     environment: str
     release: str | None
     log_event_level: int | None
@@ -268,7 +267,6 @@ def _get_env_int(
 def get_sentry_settings() -> SentrySettings:
     """Read Sentry SDK settings from the environment."""
 
-    dsn = os.getenv("SENTRY_DSN", "").strip() or None
     environment = (
         os.getenv("SENTRY_ENVIRONMENT")
         or os.getenv("APP_ENV")
@@ -280,7 +278,6 @@ def get_sentry_settings() -> SentrySettings:
     profiles_raw = os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "").strip()
 
     return SentrySettings(
-        dsn=dsn,
         environment=environment or "local",
         release=release,
         log_event_level=get_sentry_log_event_level(),
@@ -2078,12 +2075,15 @@ def initialize_sentry_if_configured() -> bool:
     if _INITIALIZED:
         return True
 
-    settings = get_sentry_settings()
-    if not settings.dsn:
+    dsn = os.getenv("SENTRY_DSN", "").strip()
+    if not dsn:
         return False
+    if any(char.isspace() for char in dsn):
+        raise RuntimeError("Sentry DSN contains whitespace.")
 
+    settings = get_sentry_settings()
     allowed_schemes = ("https://", "http://") if settings.allow_insecure_dsn else ("https://",)
-    if not settings.dsn.lower().startswith(allowed_schemes):
+    if not dsn.lower().startswith(allowed_schemes):
         raise RuntimeError(
             "Sentry requires an HTTPS DSN unless HTTP is explicitly enabled with SENTRY_ALLOW_INSECURE_DSN"
         )
@@ -2095,7 +2095,7 @@ def initialize_sentry_if_configured() -> bool:
         starlette_integration = importlib.import_module("sentry_sdk.integrations.starlette")
 
         init_kwargs: dict[str, Any] = {
-            "dsn": settings.dsn,
+            "dsn": dsn,
             "environment": settings.environment,
             "release": settings.release,
             "before_send": before_send,

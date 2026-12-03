@@ -37,6 +37,8 @@ def initialize_sentry() -> None:
     dsn = os.getenv("TRACE_REVIEW_SENTRY_DSN", "").strip()
     if not dsn:
         return
+    if any(char.isspace() for char in dsn):
+        raise RuntimeError("TraceReview Sentry DSN contains whitespace.")
 
     allow_http = os.getenv("SENTRY_ALLOW_INSECURE_DSN", "").strip().lower() in {"1", "true", "yes", "on"}
     allowed_schemes = ("https://", "http://") if allow_http else ("https://",)

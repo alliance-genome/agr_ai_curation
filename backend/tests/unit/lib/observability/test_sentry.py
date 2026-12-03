@@ -53,7 +53,6 @@ def reset_sentry(monkeypatch):
 def test_get_sentry_settings_defaults_to_disabled():
     settings = sentry.get_sentry_settings()
 
-    assert settings.dsn is None
     assert settings.environment == "local"
     assert settings.release is None
     assert settings.log_event_level is None
@@ -123,7 +122,6 @@ def test_structured_diagnostics_honor_content_switch_and_always_scrub_credential
 
 
 def test_get_sentry_settings_parses_env(monkeypatch):
-    monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
     monkeypatch.setenv("SENTRY_ENVIRONMENT", "dev")
     monkeypatch.setenv("SENTRY_RELEASE", "abc123")
     monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "error")
@@ -143,7 +141,6 @@ def test_get_sentry_settings_parses_env(monkeypatch):
 
     settings = sentry.get_sentry_settings()
 
-    assert settings.dsn == "https://public@example.invalid/1"
     assert settings.environment == "dev"
     assert settings.release == "abc123"
     assert settings.log_event_level == logging.ERROR
@@ -1671,7 +1668,11 @@ def test_before_send_transaction_can_opt_into_gen_ai_content(monkeypatch):
     assert data["gen_ai.tool.input"]["api_key"] == "[Filtered]"
 
 
-def test_initialize_sentry_skips_without_dsn(monkeypatch, caplog):
+@pytest.mark.parametrize("dsn", [None, " \t "])
+def test_initialize_sentry_skips_without_dsn(monkeypatch, caplog, dsn):
+    if dsn is not None:
+        monkeypatch.setenv("SENTRY_DSN", dsn)
+    monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "private-log-setting")
     caplog.set_level(logging.INFO, logger=sentry.__name__)
     imported = []
 
@@ -1689,6 +1690,8 @@ def test_initialize_sentry_skips_without_dsn(monkeypatch, caplog):
 @pytest.mark.parametrize("dsn", [
     "http://private-key@example.invalid/1",
     "https://private-key@[invalid/1",
+    "https://private-key@ /1",
+    "https://private-key@exam ple.invalid/1",
     "https://private-key@example.invalid/invalid-project",
 ])
 def test_initialize_sentry_rejects_unsafe_or_invalid_dsn(monkeypatch, caplog, dsn):
