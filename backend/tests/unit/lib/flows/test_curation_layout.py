@@ -18,9 +18,7 @@ from src.schemas.flows import (
     CurationLayoutSource,
     FlowCurationLayout,
     FlowDefinition,
-    FlowNode,
     FlowNodeData,
-    FlowNodePosition,
 )
 from src.schemas.generic_extraction_profile import (
     ArrayValueSchema,

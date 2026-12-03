@@ -16,10 +16,8 @@ import src.lib.curation_workspace.evidence_service as evidence_service
 import src.lib.curation_workspace.record_retirement_service as record_retirement_service
 import src.lib.curation_workspace.review_history_service as review_history_service
 import src.lib.curation_workspace.session_mutation_service as session_mutation_service
-import src.lib.curation_workspace.session_queries as session_queries
 import src.lib.curation_workspace.session_submission_service as session_submission_service
 import src.lib.curation_workspace.workspace_layout as workspace_layout
-import src.lib.validation_history.projection as validation_projection
 from src.schemas.agent_execution_revision import AgentExecutionReceipt, AgentOutputContract
 from src.schemas.curation_workspace import (
     CurationCandidateAction,

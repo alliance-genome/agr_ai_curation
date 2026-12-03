@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from src.lib.agent_studio.catalog_service import get_active_visible_agent_metadata
 from src.lib.agent_studio.execution_revision_service import get_execution_revision
 from src.lib.flows.access import get_visible_flow, visible_flow_filter
+from src.lib.flows.curation_layout import CURATION_LAYOUT_ERROR_CODES
 from src.lib.flows.execution_revisions import resolve_flow_execution_revisions
 from src.lib.flows.formatter_capability import snapshot_formatter_format
 from src.models.sql.curation_flow import CurationFlow
@@ -77,7 +78,6 @@ RECOVERABLE_CODES = frozenset({
 UNAVAILABLE_CODES = frozenset({
     "missing_execution_revision", "unavailable_execution_revision", "execution_contract_mismatch",
 })
-from src.lib.flows.curation_layout import CURATION_LAYOUT_ERROR_CODES
 
 PROJECTION_CODES = frozenset({
     "invalid_profile_projection", "unavailable_projection_profile", "invalid_selected_export",
