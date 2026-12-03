@@ -19,14 +19,18 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
-from ..config import (
-    get_trace_review_tool_rollup_error_snippet_max_chars,
-    get_trace_review_tool_rollup_failed_limit,
-    get_trace_review_tool_rollup_group_limit,
-)
 from .document_read_results import SECTION_ANSWER_CODES, SECTION_READ_RESULT_KEYS, section_read_display
 from .domain_envelopes import DomainEnvelopeTraceAnalyzer
 from .compact_validators import annotate_compact_validator_calls
+
+
+def _load_rollup_config():
+    """Load trace_review config lazily so standalone `analyzers.*` imports stay package-agnostic."""
+    if __package__ and "." in __package__:
+        from .. import config as trace_review_config
+        return trace_review_config
+    import config as trace_review_config  # type: ignore[import-not-found]
+    return trace_review_config
 
 
 class ToolResultParser:
@@ -793,7 +797,7 @@ class ToolCallAnalyzer:
     ) -> Dict[str, Any]:
         """Classify a tool call using structured status and error fields only."""
         max_chars = (
-            get_trace_review_tool_rollup_error_snippet_max_chars()
+            _load_rollup_config().get_trace_review_tool_rollup_error_snippet_max_chars()
             if snippet_max_chars is None
             else max(1, snippet_max_chars)
         )
@@ -948,18 +952,23 @@ class ToolCallAnalyzer:
         selector_max_chars: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Build a compact, bounded whole-trace rollup using structured status and error fields only."""
+        rollup_config = (
+            _load_rollup_config()
+            if failed_limit is None or snippet_max_chars is None or group_limit is None
+            else None
+        )
         effective_failed_limit = (
-            get_trace_review_tool_rollup_failed_limit()
+            rollup_config.get_trace_review_tool_rollup_failed_limit()
             if failed_limit is None
             else max(1, failed_limit)
         )
         effective_snippet_max_chars = (
-            get_trace_review_tool_rollup_error_snippet_max_chars()
+            rollup_config.get_trace_review_tool_rollup_error_snippet_max_chars()
             if snippet_max_chars is None
             else max(1, snippet_max_chars)
         )
         effective_group_limit = (
-            get_trace_review_tool_rollup_group_limit()
+            rollup_config.get_trace_review_tool_rollup_group_limit()
             if group_limit is None
             else max(1, group_limit)
         )
