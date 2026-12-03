@@ -5,7 +5,7 @@ the count of candidates hidden by row-filter rules so progress counts cover
 visible records only while hidden records remain read-only.
 
 Revision ID: f2008a1b2c3d
-Revises: e1343a1b2c3d
+Revises: f1649a1b2c3d
 Create Date: 2026-12-03
 """
 
@@ -18,7 +18,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "f2008a1b2c3d"
-down_revision: Union[str, Sequence[str], None] = "e1343a1b2c3d"
+down_revision: Union[str, Sequence[str], None] = "f1649a1b2c3d"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
