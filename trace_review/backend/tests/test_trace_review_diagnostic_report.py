@@ -132,7 +132,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(response.data["page"]["items"], expected_groups)
                     else:
                         self.assertEqual(response["data"], expected_context)
-                    cached = request.app.state.cache_manager.get("trace-extraction-123")
+                    cached = request.app.state.cache_manager.get("trace-extraction-123", source="local")
                     self.assertEqual(cached["analysis"]["group_context"], expected_context)
                     self.assertEqual(cached["analysis"]["trace_summary"]["group_context"], expected_context)
 
@@ -187,12 +187,12 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                                 else:
                                     await claude._ensure_trace_analyzed("trace-extraction-123", request, source="local")
                         cache = request.app.state.cache_manager
-                        cached = cache.get("trace-extraction-123")
+                        cached = cache.get("trace-extraction-123", source="local")
                         self.assertIsNotNone(cached)
                         duration = (datetime.fromisoformat(cached["expires_at"]) -
                                     datetime.fromisoformat(cached["cached_at"])).total_seconds()
                         self.assertEqual(duration, 3600 if stable else transient_seconds)
-                        self.assertEqual(cache.get_status("trace-extraction-123"), "stable" if stable else "transient")
+                        self.assertEqual(cache.get_status("trace-extraction-123", source="local"), "stable" if stable else "transient")
 
     def _make_request(self) -> Any:
         cache_manager = CacheManager(ttl_hours=1)
@@ -356,6 +356,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                 "analyzer_schema_version": "old",
                 "analysis": {"summary": {"trace_id": "trace-extraction-123"}},
             },
+            source="local",
         )
         extractor_cls.return_value.extract_complete_trace.return_value = self._make_trace_data()
 

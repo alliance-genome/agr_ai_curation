@@ -840,7 +840,7 @@ async def test_cached_owner_extraction_preserves_provider_failure_status(
     assert reporter.capture_event.call_count == (0 if missing else 1)
     assert "private-" not in str(reporter.capture_event.call_args)
     if handler == "refresh":
-        assert cache.get("trace-1") is None
+        assert cache.get("trace-1", source="local") is None
 
 
 @pytest.mark.asyncio

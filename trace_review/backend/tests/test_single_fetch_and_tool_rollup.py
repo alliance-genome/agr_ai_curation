@@ -6,10 +6,11 @@ import asyncio
 import json
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from src.analyzers.conversation import ConversationAnalyzer
@@ -519,13 +520,6 @@ async def test_unified_outcome_for_rejected_and_upstream_error_and_generation_er
             "output": [
                 {
                     "type": "function_call",
-                    "call_id": "call-good",
-                    "name": "search_document",
-                    "arguments": "{}",
-                    "status": "completed",
-                },
-                {
-                    "type": "function_call",
                     "call_id": "call-rej",
                     "name": "read_section",
                     "arguments": "{}",
@@ -541,8 +535,8 @@ async def test_unified_outcome_for_rejected_and_upstream_error_and_generation_er
             ],
         },
         {
-            # Later generation failed at the model layer with level="ERROR", carrying prior tool calls
-            # in its input history. Its generation-level error must NOT taint call-good!
+            # Later generation failed at the model layer with level="ERROR", carrying call-good
+            # ONLY in its input history. Its generation-level error must NOT taint call-good!
             "id": "gen-2-model-error",
             "parentObservationId": "agent-1",
             "type": "GENERATION",
@@ -757,3 +751,365 @@ async def test_tool_calls_summary_filters_and_preserves_index_agent_and_wait_ms(
     }
 
     assert [c["call_id"] for c in by_tool.json()["data"]["tool_calls"]] == ["call-ok-text"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_enforces_owner_on_refreshed_snapshot():
+    """refresh=True must verify the caller owns the newly refreshed trace snapshot."""
+    app = _create_app()
+    old_trace = _build_extracted_trace("trace-reown-1")
+    new_trace = _build_extracted_trace("trace-reown-1")
+    new_trace["raw_trace"]["userId"] = "curator-2"
+
+    with (
+        patch("src.api.claude.TraceExtractor") as extractor_cls,
+        patch(
+            "src.analyzers.extraction_timeline.ExtractionTimelineAnalyzer.load_durable_events",
+            return_value=[],
+        ),
+    ):
+        extractor_cls.return_value.extract_complete_trace.side_effect = [old_trace, new_trace]
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            first_resp = await client.get("/api/claude/traces/trace-reown-1/extraction_timeline")
+            assert first_resp.status_code == 200
+
+            refreshed_resp = await client.get(
+                "/api/claude/traces/trace-reown-1/extraction_timeline",
+                params={"refresh": "true"},
+            )
+
+    assert refreshed_resp.status_code == 404
+    assert refreshed_resp.json()["detail"] == "Trace not found."
+
+
+def test_cache_manager_requires_explicit_source_and_isolates_deletes():
+    """CacheManager must require explicit source and never fall back or delete across sources."""
+    cache = CacheManager(ttl_hours=1)
+    cache.set("trace-src-1", {"source": "local", "v": 1}, source="local")
+    cache.set("trace-src-1", {"source": "remote", "v": 2}, source="remote")
+
+    with pytest.raises(TypeError):
+        cache.get("trace-src-1")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        cache.delete("trace-src-1")  # type: ignore[call-arg]
+
+    cache.delete("trace-src-1", source="local")
+    assert cache.get("trace-src-1", source="local") is None
+    assert cache.get("trace-src-1", source="remote")["v"] == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refresh_coalesces_and_waits_for_in_flight_fill():
+    """Concurrent refresh=True callers coalesce and wait for an older in-flight fill before publishing."""
+    app = _create_app()
+    fill_started = threading.Event()
+    release_fill = threading.Event()
+    refresh_started = threading.Event()
+    release_refresh = threading.Event()
+    call_count = 0
+
+    old_trace = _build_extracted_trace("trace-ref-race")
+    old_trace["raw_trace"]["name"] = "old-snapshot"
+    fresh_trace = _build_extracted_trace("trace-ref-race")
+    fresh_trace["raw_trace"]["name"] = "fresh-snapshot"
+
+    real_analyze = claude._analyze_trace_data
+
+    def _controlled_analyze(trace_id: str, trace_data: dict, effective_source: str) -> dict:
+        nonlocal call_count
+        call_count += 1
+        result = real_analyze(trace_id, trace_data, effective_source)
+        if call_count == 1:
+            fill_started.set()
+            assert release_fill.wait(timeout=5)
+        else:
+            refresh_started.set()
+            assert release_refresh.wait(timeout=5)
+        return result
+
+    with (
+        patch("src.api.claude.TraceExtractor") as extractor_cls,
+        patch("src.api.claude._analyze_trace_data", side_effect=_controlled_analyze),
+    ):
+        extractor_cls.return_value.extract_complete_trace.side_effect = [old_trace, fresh_trace]
+
+        req_fill = SimpleNamespace(
+            app=app,
+            state=SimpleNamespace(trace_caller_sub="curator-1"),
+        )
+        req_ref_1 = SimpleNamespace(
+            app=app,
+            state=SimpleNamespace(trace_caller_sub="curator-1"),
+        )
+        req_ref_2 = SimpleNamespace(
+            app=app,
+            state=SimpleNamespace(trace_caller_sub="curator-1"),
+        )
+
+        fill_task = asyncio.create_task(
+            claude._ensure_trace_analyzed("trace-ref-race", req_fill, source="remote", refresh=False)
+        )
+        await asyncio.to_thread(fill_started.wait, 5)
+
+        ref_task_1 = asyncio.create_task(
+            claude._ensure_trace_analyzed("trace-ref-race", req_ref_1, source="remote", refresh=True)
+        )
+        ref_task_2 = asyncio.create_task(
+            claude._ensure_trace_analyzed("trace-ref-race", req_ref_2, source="remote", refresh=True)
+        )
+        await asyncio.sleep(0.05)
+
+        # Older fill has not released yet, so refresh must not have started running.
+        assert not refresh_started.is_set()
+        release_fill.set()
+        await asyncio.to_thread(refresh_started.wait, 5)
+        release_refresh.set()
+
+        fill_res, ref_res_1, ref_res_2 = await asyncio.gather(fill_task, ref_task_1, ref_task_2)
+
+    assert fill_res["raw_trace"]["name"] == "old-snapshot"
+    assert ref_res_1["raw_trace"]["name"] == "fresh-snapshot"
+    assert ref_res_2["raw_trace"]["name"] == "fresh-snapshot"
+    assert call_count == 2
+    assert extractor_cls.return_value.extract_complete_trace.call_count == 2
+    cached = app.state.cache_manager.get("trace-ref-race", source="remote")
+    assert cached["raw_trace"]["name"] == "fresh-snapshot"
+
+
+@pytest.mark.asyncio
+async def test_authorization_propagates_active_analysis_failure_without_duplicate_extract():
+    """Waiters awaiting a failing active analysis during auth must not re-extract."""
+    app = _create_app()
+    analysis_started = asyncio.Event()
+    release_failure = asyncio.Event()
+
+    async def _failing_analysis() -> dict:
+        analysis_started.set()
+        await release_failure.wait()
+        raise HTTPException(status_code=503, detail="Trace provider is temporarily unavailable.")
+
+    gate = claude._TraceSingleFlight()
+    app.state._trace_single_flight = gate
+    leader_task = asyncio.create_task(
+        gate.analyze("trace-fail-wait", "remote", _failing_analysis)
+    )
+    await analysis_started.wait()
+
+    with patch("src.api.claude.TraceExtractor") as extractor_cls:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            waiter_task = asyncio.create_task(
+                client.get("/api/claude/traces/trace-fail-wait/summary", params={"source": "remote"})
+            )
+            await asyncio.sleep(0.05)
+            release_failure.set()
+            waiter_resp = await waiter_task
+
+    with pytest.raises(HTTPException):
+        await leader_task
+
+    assert waiter_resp.status_code == 503
+    assert waiter_resp.json()["detail"] == "Trace provider is temporarily unavailable."
+    extractor_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_reports_failure_once():
+    """A TimeoutError raised inside TraceExtractor must be reported once, not twice."""
+    app = _create_app()
+
+    with (
+        patch("src.api.claude.TraceExtractor") as extractor_cls,
+        patch("src.api.claude.report_failure") as report_failure,
+    ):
+        extractor_cls.return_value.extract_complete_trace.side_effect = TimeoutError("Langfuse read timeout")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get("/api/claude/traces/trace-provider-timeout/summary")
+
+    assert resp.status_code == 503
+    assert report_failure.call_count == 1
+    assert report_failure.call_args.args[0] == "extraction"
+
+
+@pytest.mark.asyncio
+async def test_conflicting_tool_error_and_completed_status_resolves_as_error():
+    """Explicit failure signals must override a success-like status='completed' everywhere."""
+    observations = [
+        {
+            "id": "root-conflict",
+            "type": "SPAN",
+            "trace_name": "conflict-trace",
+            "user_id": "curator-1",
+            "is_root_observation": True,
+            "startTime": "2026-12-01T00:00:00Z",
+            "endTime": "2026-12-01T00:00:05Z",
+            "output": {"response": "Done"},
+        },
+        {
+            "id": "call-err-completed",
+            "parentObservationId": "root-conflict",
+            "type": "TOOL",
+            "name": "query_service",
+            "level": "ERROR",
+            "statusMessage": "Downstream error",
+            "startTime": "2026-12-01T00:00:01Z",
+            "endTime": "2026-12-01T00:00:02Z",
+            "input": {"query": "test"},
+            "output": {"status": "completed", "detail": "partial"},
+        },
+        {
+            "id": "call-503-completed",
+            "parentObservationId": "root-conflict",
+            "type": "TOOL",
+            "name": "query_service",
+            "startTime": "2026-12-01T00:00:02Z",
+            "endTime": "2026-12-01T00:00:03Z",
+            "input": {"query": "test2"},
+            "output": {"status": "completed", "status_code": 503},
+        },
+    ]
+
+    app = _create_app()
+    extracted = _build_extracted_trace("trace-conflict-1", observations=observations)
+
+    with patch("src.api.claude.TraceExtractor") as extractor_cls:
+        extractor_cls.return_value.extract_complete_trace.return_value = extracted
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            summary_resp = await client.get("/api/claude/traces/trace-conflict-1/summary")
+            all_resp = await client.get("/api/claude/traces/trace-conflict-1/tool_calls/summary")
+            completed_resp = await client.get(
+                "/api/claude/traces/trace-conflict-1/tool_calls/summary",
+                params={"status": "completed"},
+            )
+            success_resp = await client.get(
+                "/api/claude/traces/trace-conflict-1/tool_calls/summary",
+                params={"status": "success"},
+            )
+            failed_resp = await client.get(
+                "/api/claude/traces/trace-conflict-1/tool_calls/summary",
+                params={"status": "failed"},
+            )
+
+    rollup = summary_resp.json()["data"]["tool_calls_rollup"]
+    assert rollup["total_calls"] == 2
+    assert rollup["failed_or_rejected_total"] == 2
+    assert {c["status"] for c in rollup["failed_or_rejected_calls"]} == {"error"}
+
+    displayed = {c["call_id"]: c["status"] for c in all_resp.json()["data"]["tool_calls"]}
+    assert displayed == {
+        "call-err-completed": "error",
+        "call-503-completed": "error",
+    }
+    assert completed_resp.json()["data"]["tool_calls"] == []
+    assert success_resp.json()["data"]["tool_calls"] == []
+    assert {c["call_id"] for c in failed_resp.json()["data"]["tool_calls"]} == {
+        "call-err-completed",
+        "call-503-completed",
+    }
+
+
+@pytest.mark.asyncio
+async def test_selector_collisions_with_literal_index_and_sha256_ids():
+    """Literal index:/sha256: IDs must never collide with generated index: selectors."""
+    observations = [
+        {
+            "id": "root-sel",
+            "type": "SPAN",
+            "trace_name": "selector-collision-trace",
+            "user_id": "curator-1",
+            "is_root_observation": True,
+            "startTime": "2026-12-01T00:00:00Z",
+            "endTime": "2026-12-01T00:00:05Z",
+            "output": {"response": "Done"},
+        },
+        {
+            "id": "gen-shared",
+            "parentObservationId": "root-sel",
+            "type": "GENERATION",
+            "model": "gpt-5",
+            "startTime": "2026-12-01T00:00:01Z",
+            "endTime": "2026-12-01T00:00:02Z",
+            "output": [
+                {
+                    "type": "function_call",
+                    "name": "tool_0",
+                    "arguments": json.dumps({"slot": 0}),
+                    "status": "failed",
+                },
+                {
+                    "type": "function_call",
+                    "name": "tool_1",
+                    "arguments": json.dumps({"slot": 1}),
+                    "status": "failed",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "index:0",
+                    "name": "tool_2_literal_index",
+                    "arguments": json.dumps({"slot": 2}),
+                    "status": "failed",
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "sha256:deadbeef",
+                    "name": "tool_3_literal_sha",
+                    "arguments": json.dumps({"slot": 3}),
+                    "status": "failed",
+                },
+            ],
+        },
+    ]
+
+    app = _create_app()
+    extracted = _build_extracted_trace("trace-sel-1", observations=observations)
+
+    with patch("src.api.claude.TraceExtractor") as extractor_cls:
+        extractor_cls.return_value.extract_complete_trace.return_value = extracted
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            summary_resp = await client.get("/api/claude/traces/trace-sel-1/summary")
+            failed_calls = summary_resp.json()["data"]["tool_calls_rollup"]["failed_or_rejected_calls"]
+            selectors = [c["call_id"] for c in failed_calls]
+            assert selectors == ["index:0", "index:1", "index:2", "index:3"]
+
+            for expected_slot, selector in enumerate(selectors):
+                detail = await client.get(
+                    f"/api/claude/traces/trace-sel-1/tool_calls/{selector}",
+                    params={"field": "input"},
+                )
+                assert detail.status_code == 200
+                assert f'"slot": {expected_slot}' in detail.json()["chunk"]["serialized"]
+
+
+def test_domain_envelope_cap_applies_after_skipping_mirrored_root():
+    """Skipping the mirrored root observation must not consume one of the 500 observation slots."""
+    from src.analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
+
+    observations = [
+        {"id": "obs-root", "type": "SPAN", "output": {"raw": "root"}},
+    ]
+    for idx in range(1, 500):
+        observations.append({"id": f"obs-{idx}", "type": "SPAN", "output": {"ok": idx}})
+    observations.append(
+        {
+            "id": "obs-500",
+            "type": "SPAN",
+            "name": "tail_envelope",
+            "output": {
+                "envelope_id": "env-500",
+                "envelope_revision": "1",
+                "domain_pack_id": "agr.alliance.gene_expression",
+                "objects": [{"object_id": "obj-500"}],
+            },
+        }
+    )
+
+    result = DomainEnvelopeTraceAnalyzer.analyze(
+        trace={"id": "trace-cap-500", "rootObservationId": "obs-root"},
+        observations=observations,
+        skip_observation_ids=["obs-root"],
+    )
+
+    envelopes = result["envelopes"]
+    assert len(envelopes) == 1
+    assert envelopes[0]["envelope_id"] == "env-500"
+    assert envelopes[0]["source_path"].startswith("observations[500]")
+

@@ -613,29 +613,34 @@ class ToolCallAnalyzer:
         *,
         max_chars: Optional[int] = None,
     ) -> List[str]:
-        """Return collision-free detail selectors aligned with every call's 0-based index."""
-        raw_candidates: List[Optional[str]] = []
+        """Return collision-free detail selectors aligned with every call's 0-based index.
+
+        Generated ``index:`` and ``sha256:`` prefixes are reserved so literal IDs
+        carrying those prefixes can never collide with generated fallback selectors.
+        """
+        final_candidates: List[Optional[str]] = []
         for tc in tool_calls:
             candidate: Optional[str] = None
             for key in ("call_id", "id"):
                 value = str(tc.get(key) or "").strip()
                 if value and value.upper() != "N/A":
-                    candidate = value
+                    if value.startswith(("index:", "sha256:")):
+                        candidate = None
+                    elif max_chars is not None and len(value) > max_chars:
+                        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+                        candidate = f"sha256:{digest}"
+                    else:
+                        candidate = value
                     break
-            raw_candidates.append(candidate)
+            final_candidates.append(candidate)
 
-        counts = Counter(candidate for candidate in raw_candidates if candidate is not None)
-        selectors: List[str] = []
-        for index, candidate in enumerate(raw_candidates):
-            if candidate is not None and counts[candidate] == 1:
-                if max_chars is not None and len(candidate) > max_chars:
-                    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
-                    selectors.append(f"sha256:{digest}")
-                else:
-                    selectors.append(candidate)
-            else:
-                selectors.append(f"index:{index}")
-        return selectors
+        counts = Counter(candidate for candidate in final_candidates if candidate is not None)
+        return [
+            candidate
+            if candidate is not None and counts[candidate] == 1
+            else f"index:{index}"
+            for index, candidate in enumerate(final_candidates)
+        ]
 
     @staticmethod
     def _obs_id(obs: Mapping[str, Any]) -> Optional[str]:
@@ -847,14 +852,19 @@ class ToolCallAnalyzer:
             has_http_error,
         ))
 
-        if result_status:
+        if failed_or_rejected:
+            if has_failed_result_status:
+                effective_status = result_status
+            elif result_status and result_status not in cls._OK_STATUSES:
+                effective_status = result_status
+            elif has_failed_call_status:
+                effective_status = call_status
+            elif is_rejected:
+                effective_status = "rejected"
+            else:
+                effective_status = "error"
+        elif result_status:
             effective_status = result_status
-        elif has_failed_call_status:
-            effective_status = call_status
-        elif is_rejected:
-            effective_status = "rejected"
-        elif failed_or_rejected:
-            effective_status = "error"
         elif call_status and call_status != "n/a":
             effective_status = call_status
         else:

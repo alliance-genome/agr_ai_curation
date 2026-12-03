@@ -176,7 +176,7 @@ def _store_trace_cache(
     trace_id: str,
     cache_data: Dict[str, Any],
     *,
-    effective_source: Optional[str] = None,
+    effective_source: str,
 ) -> str:
     raw_trace = cache_data["raw_trace"]
     if is_trace_output_cacheable(raw_trace.get("output")):

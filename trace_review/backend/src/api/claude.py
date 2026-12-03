@@ -178,12 +178,17 @@ def _cache_delete(
             cache_manager.delete(trace_id)
 
 
+class _SingleFlightWaitTimeoutError(TimeoutError):
+    """Raised when a caller's local wait for a shared single-flight task expires."""
+
+
 class _TraceSingleFlight:
     """Per-(trace_id, source) shielded single-flight task coalescer with event-loop guard."""
 
     def __init__(self) -> None:
         self._extractions: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]] = {}
         self._analyses: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]] = {}
+        self._refresh_analyses: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]] = {}
 
     @staticmethod
     def _active_task(
@@ -198,6 +203,27 @@ class _TraceSingleFlight:
             registry.pop(key, None)
             return None
         return task
+
+    @staticmethod
+    async def _await_task(
+        task: asyncio.Task[Dict[str, Any]],
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        wait_timeout = (
+            get_trace_review_single_flight_wait_timeout_seconds()
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        timeout_ctx = asyncio.timeout(wait_timeout)
+        try:
+            async with timeout_ctx:
+                return await asyncio.shield(task)
+        except TimeoutError as exc:
+            if timeout_ctx.expired():
+                raise _SingleFlightWaitTimeoutError(
+                    "Timed out waiting for shared trace operation."
+                ) from exc
+            raise
 
     async def _run_shared(
         self,
@@ -220,13 +246,7 @@ class _TraceSingleFlight:
             task.add_done_callback(_consume_task_exception)
             registry[key] = task
 
-        wait_timeout = (
-            get_trace_review_single_flight_wait_timeout_seconds()
-            if timeout_seconds is None
-            else timeout_seconds
-        )
-        async with asyncio.timeout(wait_timeout):
-            return await asyncio.shield(task)
+        return await self._await_task(task, timeout_seconds=timeout_seconds)
 
     def has_active_analysis(self, trace_id: str, effective_source: str) -> bool:
         return self._active_task(self._analyses, (trace_id, effective_source)) is not None
@@ -241,13 +261,7 @@ class _TraceSingleFlight:
         task = self._active_task(self._analyses, (trace_id, effective_source))
         if task is None:
             return None
-        wait_timeout = (
-            get_trace_review_single_flight_wait_timeout_seconds()
-            if timeout_seconds is None
-            else timeout_seconds
-        )
-        async with asyncio.timeout(wait_timeout):
-            return await asyncio.shield(task)
+        return await self._await_task(task, timeout_seconds=timeout_seconds)
 
     async def extract(
         self,
@@ -275,15 +289,33 @@ class _TraceSingleFlight:
     ) -> Dict[str, Any]:
         key = (trace_id, effective_source)
         if force_new:
-            task = asyncio.create_task(analyze_coro_factory())
-            task.add_done_callback(_consume_task_exception)
-            wait_timeout = (
-                get_trace_review_single_flight_wait_timeout_seconds()
-                if timeout_seconds is None
-                else timeout_seconds
-            )
-            async with asyncio.timeout(wait_timeout):
-                return await asyncio.shield(task)
+            task = self._active_task(self._refresh_analyses, key)
+            if task is None:
+                prior_task = self._active_task(self._analyses, key)
+
+                async def _run_refresh() -> Dict[str, Any]:
+                    try:
+                        if prior_task is not None:
+                            try:
+                                await asyncio.shield(prior_task)
+                            except asyncio.CancelledError:
+                                if not prior_task.cancelled():
+                                    raise
+                            except Exception:
+                                pass
+                        return await analyze_coro_factory()
+                    finally:
+                        if self._refresh_analyses.get(key) is task:
+                            del self._refresh_analyses[key]
+                        if self._analyses.get(key) is task:
+                            del self._analyses[key]
+
+                task = asyncio.create_task(_run_refresh())
+                task.add_done_callback(_consume_task_exception)
+                self._refresh_analyses[key] = task
+                self._analyses[key] = task
+
+            return await self._await_task(task, timeout_seconds=timeout_seconds)
 
         return await self._run_shared(
             self._analyses,
@@ -323,9 +355,27 @@ async def _extract_complete_trace_single_flight(
 
     try:
         return await gate.extract(trace_id, effective_source, _run_extract)
-    except TimeoutError:
+    except _SingleFlightWaitTimeoutError:
         report_failure("extraction", source=source, trace_id=trace_id)
         raise
+
+
+def _extract_trace_owner(payload: Mapping[str, Any]) -> str:
+    raw_trace = payload.get("raw_trace")
+    if isinstance(raw_trace, Mapping):
+        return str(raw_trace.get("userId") or raw_trace.get("user_id") or "").strip()
+    return ""
+
+
+def _assert_trace_owner_if_bound(request: Request, payload: Mapping[str, Any]) -> None:
+    """Verify the actual served trace snapshot still belongs to the authenticated caller."""
+    request_state = getattr(request, "state", None)
+    caller_sub = str(getattr(request_state, "trace_caller_sub", "") or "").strip()
+    if not caller_sub:
+        return
+    owner = _extract_trace_owner(payload)
+    if not owner or owner != caller_sub:
+        raise HTTPException(status_code=404, detail="Trace not found.")
 
 
 def _trusted_caller_sub(user: Mapping[str, Any]) -> str:
@@ -362,11 +412,14 @@ async def _authorize_claude_trace_request(
         if gate.has_active_analysis(trace_id, effective_source):
             try:
                 awaited = await gate.wait_for_active_analysis(trace_id, effective_source)
-            except TimeoutError as exc:
+            except _SingleFlightWaitTimeoutError as exc:
                 report_failure("analysis", source=source, trace_id=trace_id)
                 extraction_error = exc
-            except HTTPException:
-                cached_data = _cache_get(cache_manager, trace_id, effective_source)
+            except HTTPException as exc:
+                if exc.status_code == 404:
+                    extraction_error = TraceNotFoundError("Trace not found.")
+                else:
+                    extraction_error = exc
             except Exception as exc:
                 extraction_error = exc
             else:
@@ -379,10 +432,7 @@ async def _authorize_claude_trace_request(
                     cached_data = _cache_get(cache_manager, trace_id, effective_source)
 
     if cached_data is not None:
-        raw_trace = cached_data.get("raw_trace") or {}
-        owner = str(
-            raw_trace.get("userId") or raw_trace.get("user_id") or ""
-        ).strip()
+        owner = _extract_trace_owner(cached_data)
         if not owner or owner != caller_sub:
             raise HTTPException(status_code=404, detail="Trace not found.")
         request.state.authorized_cached_trace = {
@@ -402,8 +452,7 @@ async def _authorize_claude_trace_request(
         except Exception as exc:
             extraction_error = exc
         else:
-            raw_trace = trace_data.get("raw_trace") or {}
-            owner = str(raw_trace.get("userId") or raw_trace.get("user_id") or "").strip()
+            owner = _extract_trace_owner(trace_data)
             if not owner or owner != caller_sub:
                 raise HTTPException(status_code=404, detail="Trace not found.")
             request.state.authorized_trace_extraction = {
@@ -1604,9 +1653,11 @@ async def _ensure_trace_analyzed(
     if not refresh:
         authorized_cached = _authorized_cached_trace_for(request, trace_id, effective_source)
         if authorized_cached and _cache_schema_is_current(authorized_cached):
+            _assert_trace_owner_if_bound(request, authorized_cached)
             return authorized_cached
         cached_data = _cache_get(cache_manager, trace_id, effective_source)
         if cached_data and _cache_schema_is_current(cached_data):
+            _assert_trace_owner_if_bound(request, cached_data)
             return cached_data
 
     gate = _get_trace_single_flight(request)
@@ -1673,18 +1724,21 @@ async def _ensure_trace_analyzed(
             )
 
     try:
-        return await gate.analyze(
+        result = await gate.analyze(
             trace_id,
             effective_source,
             _run_analysis,
             force_new=refresh,
         )
-    except TimeoutError:
+    except _SingleFlightWaitTimeoutError:
         report_failure("analysis", source=source, trace_id=trace_id)
         raise HTTPException(
             status_code=503,
             detail="Trace provider is temporarily unavailable.",
         ) from None
+
+    _assert_trace_owner_if_bound(request, result)
+    return result
 
 
 def _sibling_trace_ids(
@@ -1716,14 +1770,16 @@ async def _extract_langfuse_trace_async(
     effective_source = _effective_source(source)
     authorized = _authorized_trace_extraction_for(request, trace_id, effective_source)
     if authorized is not None:
+        _assert_trace_owner_if_bound(request, authorized)
         return authorized
 
     cached = _cached_trace_extraction(request, trace_id, effective_source)
     if cached is not None:
+        _assert_trace_owner_if_bound(request, cached)
         return cached
 
     try:
-        return await _extract_complete_trace_single_flight(request, trace_id, source)
+        extracted = await _extract_complete_trace_single_flight(request, trace_id, source)
     except TraceNotFoundError:
         raise HTTPException(status_code=404, detail="Trace not found.") from None
     except Exception:
@@ -1731,6 +1787,9 @@ async def _extract_langfuse_trace_async(
             status_code=503,
             detail="Trace provider is temporarily unavailable.",
         ) from None
+
+    _assert_trace_owner_if_bound(request, extracted)
+    return extracted
 
 
 def _offset_pagination(*, limit: int, offset: int, total_items: int) -> Dict[str, Any]:

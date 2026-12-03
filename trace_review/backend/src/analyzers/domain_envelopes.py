@@ -124,11 +124,15 @@ class DomainEnvelopeTraceAnalyzer:
             if obs_id is not None and str(obs_id)
         }
         if skip_ids:
-            for index, observation in enumerate(observations[:_MAX_LIST_ITEMS]):
+            included = 0
+            for index, observation in enumerate(observations):
                 obs_id = observation.get("id") if isinstance(observation, Mapping) else None
                 if obs_id is not None and str(obs_id) in skip_ids:
                     continue
                 roots.append((f"observations[{index}]", observation))
+                included += 1
+                if included >= _MAX_LIST_ITEMS:
+                    break
         else:
             roots.append(("observations", observations))
         if raw_scores is not None:
