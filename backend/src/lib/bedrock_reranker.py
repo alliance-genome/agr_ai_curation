@@ -8,7 +8,8 @@ import logging
 import math
 import os
 import time
-from contextlib import contextmanager
+from functools import lru_cache
+from threading import Lock
 from typing import Any, Dict, List, Sequence
 from urllib import error, request
 
@@ -45,7 +46,6 @@ except ImportError:  # pragma: no cover
     class ReadTimeoutError(Exception):
         pass
 
-from src.lib.aws_env import without_blank_aws_profile_env_vars
 from src.lib.observability.runtime import report_runtime_exception
 
 logger = logging.getLogger(__name__)
@@ -64,11 +64,7 @@ _DEFAULT_LOCAL_TRANSFORMERS_URL = "http://reranker-transformers:8080"
 LOCAL_TRANSFORMERS_TIMEOUT_SECONDS = int(
     os.getenv("LOCAL_TRANSFORMERS_RERANK_TIMEOUT_SECONDS", "5")
 )
-RERANK_AWS_ENV_OVERRIDES = {
-    "RERANK_AWS_PROFILE": "AWS_PROFILE",
-    "RERANK_AWS_SHARED_CREDENTIALS_FILE": "AWS_SHARED_CREDENTIALS_FILE",
-    "RERANK_AWS_CONFIG_FILE": "AWS_CONFIG_FILE",
-}
+_bedrock_lock = Lock()
 
 
 class RerankProviderError(RuntimeError):
@@ -145,8 +141,8 @@ def get_bedrock_reranker_status(*, check_credentials: bool = True) -> Dict[str, 
         return status
 
     try:
-        with _with_rerank_aws_env():
-            session = _bedrock_session(region)
+        with _bedrock_lock:
+            session = _configured_bedrock_session(region)
             if check_credentials and session.get_credentials() is None:
                 status["is_healthy"] = False
                 status["reason"] = (
@@ -205,55 +201,48 @@ def _get_bedrock_rerank_model_arn() -> str:
     ).strip()
 
 
-def _get_rerank_aws_profile() -> str:
-    rerank_profile = os.getenv("RERANK_AWS_PROFILE", "").strip()
-    if rerank_profile:
-        return rerank_profile
-    return os.getenv("AWS_PROFILE", "").strip()
+def _configured_bedrock_session(region: str):
+    profile = os.getenv("RERANK_AWS_PROFILE", os.getenv("AWS_PROFILE", "")).strip()
+    return _bedrock_session(
+        region,
+        profile,
+        os.getenv("AWS_DEFAULT_PROFILE", "").strip(),
+        os.getenv("RERANK_AWS_SHARED_CREDENTIALS_FILE"),
+        os.getenv("RERANK_AWS_CONFIG_FILE"),
+    )
 
 
-@contextmanager
-def _with_rerank_aws_env():
-    """Apply rerank-only AWS env overrides while constructing Bedrock clients."""
-    saved_values: Dict[str, str | None] = {}
-    for source_key, target_key in RERANK_AWS_ENV_OVERRIDES.items():
-        source_value = os.getenv(source_key)
-        if source_value is None:
-            continue
-        saved_values[target_key] = os.environ.get(target_key)
-        if source_value.strip():
-            os.environ[target_key] = source_value
-        else:
-            os.environ.pop(target_key, None)
-
-    try:
-        with without_blank_aws_profile_env_vars():
-            yield
-    finally:
-        for target_key, original_value in saved_values.items():
-            if original_value is None:
-                os.environ.pop(target_key, None)
-            else:
-                os.environ[target_key] = original_value
-
-
-def _bedrock_session(region: str):
+@lru_cache(maxsize=1)
+def _bedrock_session(
+    region: str, profile: str, default_profile: str,
+    credentials_file: str | None, config_file: str | None,
+):
     if boto3 is None:
         raise RuntimeError(
             "boto3/botocore are required for Bedrock reranking but are not installed"
         )
+    from botocore.session import Session
 
-    aws_profile = _get_rerank_aws_profile()
-    if aws_profile:
-        return boto3.Session(profile_name=aws_profile, region_name=region)
-    return boto3.Session(region_name=region)
+    core = Session()
+    # A session-local override ignores blank Compose profile values while keeping
+    # the normal IAM/environment credential chain when no explicit profile is set.
+    core.get_component("config_store").set_config_variable("profile", profile or default_profile or None)
+    for name, path in (("credentials_file", credentials_file), ("config_file", config_file)):
+        if path is not None:
+            value = path if path.strip() else core.get_config_variable(name, methods=("default",))
+            core.set_config_variable(name, value)
+    return boto3.Session(botocore_session=core, profile_name=profile or None, region_name=region)
+
+
+@lru_cache(maxsize=1)
+def _bedrock_client(session, region: str):
+    return session.client("bedrock-agent-runtime", region_name=region)
 
 
 def _bedrock_agent_runtime_client():
-    region = _get_aws_region()
-    with _with_rerank_aws_env():
-        session = _bedrock_session(region)
-        return session.client("bedrock-agent-runtime", region_name=region)
+    with _bedrock_lock:
+        region = _get_aws_region()
+        return _bedrock_client(_configured_bedrock_session(region), region)
 
 
 def _get_local_transformers_url() -> str:

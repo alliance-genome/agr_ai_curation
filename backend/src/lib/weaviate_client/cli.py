@@ -130,13 +130,12 @@ def get_document_cmd(document_id: str, user_id: str, show_chunks: bool, output_f
     """
     try:
         import asyncio
-        result = asyncio.run(get_document(user_id, document_id))
+        result = asyncio.run(get_document(user_id, document_id, include_chunks=show_chunks or output_format == "json"))
 
         if output_format == 'json':
             click.echo(json.dumps(result, indent=2))
         else:
             doc = result.get('document', {})
-            chunks = result.get('chunks', [])
 
             click.echo("\nDocument Details:")
             click.echo("-" * 50)
@@ -149,7 +148,7 @@ def get_document_cmd(document_id: str, user_id: str, show_chunks: bool, output_f
             click.echo(f"Created: {doc.get('creationDate', 'N/A')}")
             click.echo(f"Last Accessed: {doc.get('lastAccessedDate', 'N/A')}")
 
-            if show_chunks and chunks:
+            if show_chunks and (chunks := result['chunks']):
                 click.echo(f"\nChunk Preview (first {len(chunks)} chunks):")
                 click.echo("-" * 50)
                 for i, chunk in enumerate(chunks, 1):

@@ -9,7 +9,7 @@ from datetime import datetime
 from uuid import UUID
 import asyncio
 import json
-from weaviate.classes.query import Filter
+from weaviate.classes.query import Filter, Sort
 
 from .chunks import chunk_wipe_counts, chunk_wipe_is_complete
 from .connection import get_connection
@@ -227,8 +227,6 @@ def _list_documents_sync(
                 )
 
             # Query for documents using v4 fetch_objects
-            from weaviate.classes.query import Sort
-
             # Build sort object
             sort_obj = Sort.by_property(sort_by, ascending=(sort_order == "asc"))
 
@@ -468,6 +466,7 @@ async def get_document(
     user_id: str,
     document_id: str,
     *,
+    include_chunks: bool = True,
     connection: Any = None,
 ) -> Dict[str, Any]:
     """Get detailed information about a specific document.
@@ -475,6 +474,7 @@ async def get_document(
     Args:
         user_id: User identifier for tenant scoping (required, FR-011, FR-014)
         document_id: Document UUID
+        include_chunks: Fetch the first ten chunks for a document preview.
         connection: Optional active paper advisory-lock SQLAlchemy connection to reuse
 
     Returns:
@@ -538,104 +538,44 @@ async def get_document(
                 except json.JSONDecodeError:
                     pass
 
-            # Get first 10 chunks for preview using v4 API
-            from weaviate.classes.query import Sort
-
-            logger.info("Fetching chunks for document %s", document_id)
-
-            # Try different approaches to fetch chunks
-            chunks_response: Any = None
-
-            # Try with UUID conversion
-            try:
-                doc_uuid = UUID(document_id) if isinstance(document_id, str) else document_id
-                filter_by_uuid = Filter.by_property("documentId").equal(str(doc_uuid))
-
-                chunks_response = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: chunk_collection.query.fetch_objects(
-                        limit=10,
-                        filters=filter_by_uuid,
-                        sort=Sort.by_property("chunkIndex", ascending=True),
-                        include_vector=False
-                    )
-                )
-                logger.info(
-                    "Found %s chunks using UUID filter",
-                    len(chunks_response.objects) if chunks_response else 0,
-                )
-            except Exception as e:
-                logger.warning("UUID filter attempt failed: %s", e)
-
-            # If no results, try without filter to see if chunks exist at all
-            if not chunks_response or len(chunks_response.objects) == 0:
-                all_chunks = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: chunk_collection.query.fetch_objects(
-                        limit=100,
-                        include_vector=False
-                    )
-                )
-
-                if all_chunks and all_chunks.objects:
-                    # Check if any belong to this document
-                    matching_chunks = []
-                    for chunk_obj in all_chunks.objects:
-                        chunk_doc_id = chunk_obj.properties.get("documentId")
-                        if str(chunk_doc_id) == str(document_id):
-                            matching_chunks.append(chunk_obj)
-
-                    if matching_chunks:
-                        logger.info("Found %s chunks by manual filtering", len(matching_chunks))
-                        chunks_response = type('obj', (object,), {'objects': matching_chunks[:10]})()
-                    else:
-                        logger.warning(
-                            "No chunks found for document %s among %s total chunks",
-                            document_id,
-                            len(all_chunks.objects),
-                        )
-                else:
-                    logger.warning("No chunks found in the entire collection")
-
-            if chunks_response is None:
-                chunks_response = type('obj', (object,), {'objects': []})()
-
-            logger.info(
-                "Final chunk count for document %s: %s",
-                document_id,
-                len(chunks_response.objects) if chunks_response else 0,
-            )
-
             chunks = []
-            for chunk_obj in chunks_response.objects:
-                chunk_props = chunk_obj.properties
+            if include_chunks:
+                response = await asyncio.to_thread(
+                    chunk_collection.query.fetch_objects,
+                    limit=10,
+                    filters=Filter.by_property("documentId").equal(document["id"]),
+                    sort=Sort.by_property("chunkIndex", ascending=True),
+                    include_vector=False,
+                )
+                for chunk_obj in response.objects:
+                    chunk_props = chunk_obj.properties
 
-                doc_id_value = chunk_props.get("documentId")
-                if isinstance(doc_id_value, UUID):
-                    doc_id_value = str(doc_id_value)
+                    doc_id_value = chunk_props.get("documentId")
+                    if isinstance(doc_id_value, UUID):
+                        doc_id_value = str(doc_id_value)
 
-                metadata_value = chunk_props.get("metadata")
-                if isinstance(metadata_value, str):
-                    try:
-                        metadata_value = json.loads(metadata_value)
-                    except json.JSONDecodeError:
+                    metadata_value = chunk_props.get("metadata")
+                    if isinstance(metadata_value, str):
+                        try:
+                            metadata_value = json.loads(metadata_value)
+                        except json.JSONDecodeError:
+                            metadata_value = None
+                    elif metadata_value is not None and not isinstance(metadata_value, dict):
                         metadata_value = None
-                elif metadata_value is not None and not isinstance(metadata_value, dict):
-                    metadata_value = None
 
-                chunk = {
-                    "id": str(chunk_obj.uuid),
-                    "document_id": doc_id_value,
-                    "chunk_index": chunk_props.get("chunkIndex"),
-                    "content": chunk_props.get("content"),
-                    "element_type": chunk_props.get("elementType"),
-                    "page_number": chunk_props.get("pageNumber"),
-                    "section_title": chunk_props.get("sectionTitle"),
-                    "metadata": metadata_value,
-                    "embedding_model": chunk_props.get("embeddingModel"),
-                    "embedding_timestamp": chunk_props.get("embeddingTimestamp")
-                }
-                chunks.append(chunk)
+                    chunk = {
+                        "id": str(chunk_obj.uuid),
+                        "document_id": doc_id_value,
+                        "chunk_index": chunk_props.get("chunkIndex"),
+                        "content": chunk_props.get("content"),
+                        "element_type": chunk_props.get("elementType"),
+                        "page_number": chunk_props.get("pageNumber"),
+                        "section_title": chunk_props.get("sectionTitle"),
+                        "metadata": metadata_value,
+                        "embedding_model": chunk_props.get("embeddingModel"),
+                        "embedding_timestamp": chunk_props.get("embeddingTimestamp")
+                    }
+                    chunks.append(chunk)
 
             total_chunks = document.get("chunk_count", len(chunks)) or 0
 

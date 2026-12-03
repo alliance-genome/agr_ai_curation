@@ -818,7 +818,7 @@ async def test_neighbors_stay_inside_the_pieces_own_file(monkeypatch, index, pre
     def fetch_objects(**kwargs):
         wanted = kwargs["filters"].filters[1].value
         asked.append(wanted)
-        return SimpleNamespace(objects=[SimpleNamespace(uuid=f"id-{wanted}", properties={})])
+        return SimpleNamespace(objects=[SimpleNamespace(uuid=f"id-{wanted}", properties={"chunkIndex": wanted})])
 
     collection = MagicMock()
     collection.query.fetch_objects.side_effect = fetch_objects

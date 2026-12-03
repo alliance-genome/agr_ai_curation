@@ -96,10 +96,12 @@ def _configure_stream_mocks(
         check_cancel_signal or _default_check_cancel_signal,
     )
     patch_chat_impl(monkeypatch, chat_modules, "run_agent_streamed", run_agent_streamed)
-    async def get_document_metadata(_user_id, _document_id):
-        return {"document": document_state_payload}
-    patch_chat_impl(monkeypatch, chat_modules, "get_document", get_document_metadata)
 
+    async def get_document_metadata(_user_id, _document_id, *, include_chunks):
+        assert include_chunks is False
+        return {"document": document_state_payload}
+
+    patch_chat_impl(monkeypatch, chat_modules, "get_document", get_document_metadata)
 
 
 def _canonical_gene_envelope(*, object_count: int = 1) -> dict:

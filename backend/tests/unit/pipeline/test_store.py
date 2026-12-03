@@ -44,8 +44,18 @@ def generate_deterministic_uuid(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def disable_store_sleep(monkeypatch):
-    monkeypatch.setattr(store_module.time, "sleep", lambda _: None)
+def verification_clock(monkeypatch):
+    clock = MagicMock()
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    clock.monotonic.side_effect = lambda: now
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(store_module, "time", clock)
+    return clock
 
 
 def test_generate_deterministic_uuid_is_stable():
@@ -626,15 +636,23 @@ async def test_store_chunks_outside_or_mismatching_the_range_write_nothing(index
 
 
 @pytest.mark.asyncio
-async def test_store_verification_counts_only_the_files_range():
+@pytest.mark.parametrize("initial_count", [0, 2])
+async def test_store_verification_counts_only_the_files_range(initial_count, verification_clock, monkeypatch):
     chunks = [{"chunk_index": 7, "content": "seven"}, {"chunk_index": 8, "content": "eight"}]
     weaviate_client, chunk_collection, batch_ctx, event_loop = _storage_fixture(2)
 
+    monkeypatch.setenv("WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS", "0.25")
+    chunk_collection.aggregate.over_all.side_effect = [MagicMock(total_count=initial_count), MagicMock(total_count=2)]
     with patch("src.lib.pipeline.store.asyncio.get_event_loop", return_value=event_loop), \
          patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunk_collection, MagicMock())):
         result = await store_chunks_to_weaviate(chunks, "doc-1", weaviate_client, "test_user", chunk_range=(7, 8))
 
     assert result["stored_count"] == 2
+    if initial_count == 2:
+        verification_clock.sleep.assert_not_called()
+    else:
+        verification_clock.sleep.assert_called_once_with(0.25)
+    assert chunk_collection.aggregate.over_all.call_count == (1 if initial_count == 2 else 2)
     kwargs = chunk_collection.aggregate.over_all.call_args.kwargs
     assert kwargs["total_count"] is True
     def leaves(node):
@@ -653,7 +671,9 @@ async def test_store_verification_counts_only_the_files_range():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("total_count", [1, None])
-async def test_store_verification_mismatch_or_missing_count_raises(total_count):
+async def test_store_verification_mismatch_or_missing_count_raises(total_count, verification_clock, monkeypatch):
+    monkeypatch.setenv("WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS", "0.5")
+    monkeypatch.setenv("WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS", "1")
     chunks = [{"chunk_index": 7, "content": "seven"}, {"chunk_index": 8, "content": "eight"}]
     weaviate_client, chunk_collection, batch_ctx, event_loop = _storage_fixture(total_count)
 
@@ -661,3 +681,9 @@ async def test_store_verification_mismatch_or_missing_count_raises(total_count):
          patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunk_collection, MagicMock())):
         with pytest.raises(store_module.BatchInsertError):
             await store_chunks_to_weaviate(chunks, "doc-1", weaviate_client, "test_user", chunk_range=(7, 8))
+    if total_count is None:
+        verification_clock.sleep.assert_not_called()
+    else:
+        verification_clock.sleep.assert_called_once_with(0.5)
+        assert chunk_collection.aggregate.over_all.call_count == 2
+        assert chunk_collection.data.delete_by_id.call_count == 2
