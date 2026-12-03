@@ -91,24 +91,14 @@ def _consume_task_exception(task: asyncio.Task[Any]) -> None:
 
 
 def _cache_get(
-    cache_manager: Any,
+    cache_manager: Optional[CacheManager],
     trace_id: str,
     effective_source: str,
 ) -> Optional[Dict[str, Any]]:
     """Read a cached trace strictly scoped to (effective_source, trace_id)."""
     if cache_manager is None:
         return None
-    if isinstance(cache_manager, CacheManager):
-        cached = cache_manager.get(trace_id, source=effective_source)
-    elif isinstance(cache_manager, Mapping):
-        cached = cache_manager.get(CacheManager.make_key(trace_id, effective_source))
-        if cached is None:
-            cached = cache_manager.get(trace_id)
-    else:
-        try:
-            cached = cache_manager.get(trace_id, source=effective_source)
-        except TypeError:
-            cached = cache_manager.get(trace_id)
+    cached = cache_manager.get(trace_id, source=effective_source)
     if not isinstance(cached, Mapping):
         return None
     if cached.get("source") != effective_source:
@@ -117,7 +107,7 @@ def _cache_get(
 
 
 def _cache_set(
-    cache_manager: Any,
+    cache_manager: Optional[CacheManager],
     trace_id: str,
     cache_data: Dict[str, Any],
     effective_source: str,
@@ -126,56 +116,31 @@ def _cache_set(
     ttl_seconds: Optional[int] = None,
 ) -> None:
     """Write a cached trace strictly tagged and keyed by (effective_source, trace_id)."""
+    if cache_manager is None:
+        return
     scoped_data = (
         cache_data
         if cache_data.get("source") == effective_source
         else {**cache_data, "source": effective_source}
     )
-    if isinstance(cache_manager, CacheManager):
-        cache_manager.set(
-            trace_id,
-            scoped_data,
-            source=effective_source,
-            cache_status=cache_status,
-            ttl_seconds=ttl_seconds,
-        )
-    elif isinstance(cache_manager, dict):
-        cache_manager[CacheManager.make_key(trace_id, effective_source)] = scoped_data
-    else:
-        try:
-            cache_manager.set(
-                trace_id,
-                scoped_data,
-                source=effective_source,
-                cache_status=cache_status,
-                ttl_seconds=ttl_seconds,
-            )
-        except TypeError:
-            cache_manager.set(
-                trace_id,
-                scoped_data,
-                cache_status=cache_status,
-                ttl_seconds=ttl_seconds,
-            )
+    cache_manager.set(
+        trace_id,
+        scoped_data,
+        source=effective_source,
+        cache_status=cache_status,
+        ttl_seconds=ttl_seconds,
+    )
 
 
 def _cache_delete(
-    cache_manager: Any,
+    cache_manager: Optional[CacheManager],
     trace_id: str,
     effective_source: str,
 ) -> None:
     """Delete a cached trace strictly for (effective_source, trace_id)."""
     if cache_manager is None:
         return
-    if isinstance(cache_manager, CacheManager):
-        cache_manager.delete(trace_id, source=effective_source)
-    elif isinstance(cache_manager, dict):
-        cache_manager.pop(CacheManager.make_key(trace_id, effective_source), None)
-    else:
-        try:
-            cache_manager.delete(trace_id, source=effective_source)
-        except TypeError:
-            cache_manager.delete(trace_id)
+    cache_manager.delete(trace_id, source=effective_source)
 
 
 class _SingleFlightWaitTimeoutError(TimeoutError):

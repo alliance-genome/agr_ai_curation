@@ -4,6 +4,7 @@ from httpx import ASGITransport, AsyncClient
 
 from src.analyzers.tool_calls import ToolCallAnalyzer
 from src.api import auth, claude
+from src.services.cache_manager import CacheManager
 
 
 @pytest.mark.asyncio
@@ -27,14 +28,18 @@ async def test_worker_pool_wait_in_tool_call_summary(wait_ms):
     app = FastAPI()
     app.include_router(claude.router)
     app.dependency_overrides[auth._get_user_from_cookie_impl] = lambda: {"sub": "owner"}
-    app.state.cache_manager = {
-        "trace-1": {
+    cache_manager = CacheManager(ttl_hours=1)
+    cache_manager.set(
+        "trace-1",
+        {
             "source": "local",
             "raw_trace": {"userId": "owner"},
             "analyzer_schema_version": claude.EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
             "analysis": {"tool_calls": analyzed},
-        }
-    }
+        },
+        source="local",
+    )
+    app.state.cache_manager = cache_manager
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/trace-1/tool_calls/summary")
     assert response.status_code == 200
