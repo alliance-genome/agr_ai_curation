@@ -16,8 +16,12 @@ import re
 import tokenize
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
+from ..config import (
+    get_trace_review_tool_rollup_error_snippet_max_chars,
+    get_trace_review_tool_rollup_failed_limit,
+)
 from .document_read_results import SECTION_ANSWER_CODES, SECTION_READ_RESULT_KEYS, section_read_display
 from .domain_envelopes import DomainEnvelopeTraceAnalyzer
 from .compact_validators import annotate_compact_validator_calls
@@ -545,6 +549,430 @@ class ToolResultParser:
 class ToolCallAnalyzer:
     """Analyzes tool calls in trace observations"""
 
+    _AGENT_METADATA_KEYS = (
+        "agent_name",
+        "agent_id",
+        "agent_key",
+        "agent",
+        "current_agent",
+        "handoff_agent",
+        "tool_agent_name",
+        "validator_id",
+        "validator_name",
+    )
+    _FAILED_OR_REJECTED_STATUSES = frozenset({
+        "error",
+        "failed",
+        "failure",
+        "rejected",
+        "refused",
+        "denied",
+        "blocked",
+        "timeout",
+        "timed_out",
+        "invalid",
+        "cancelled",
+        "canceled",
+        "incomplete",
+    })
+    _REJECTED_STATUSES = frozenset({
+        "rejected",
+        "refused",
+        "denied",
+        "blocked",
+    })
+    _OK_STATUSES = frozenset({
+        "ok",
+        "success",
+        "succeeded",
+        "completed",
+        "accepted",
+        "verified",
+    })
+
+    @staticmethod
+    def _obs_id(obs: Mapping[str, Any]) -> Optional[str]:
+        for key in ("id", "observationId", "observation_id"):
+            value = obs.get(key)
+            if value is not None and str(value).strip():
+                return str(value)
+        return None
+
+    @staticmethod
+    def _parent_obs_id(obs: Mapping[str, Any]) -> Optional[str]:
+        for key in ("parentObservationId", "parent_observation_id", "parentId", "parent_id"):
+            value = obs.get(key)
+            if value is not None and str(value).strip():
+                return str(value)
+        return None
+
+    @staticmethod
+    def _structured_contexts(obs: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+        """Extract structured metadata dicts from an observation without guessing."""
+        metadata = obs.get("metadata")
+        if not isinstance(metadata, Mapping):
+            return []
+        contexts: List[Mapping[str, Any]] = []
+        cost_context = metadata.get("cost_context")
+        if isinstance(cost_context, Mapping):
+            contexts.append(cost_context)
+        exported = metadata.get("attributes.metadata")
+        if isinstance(exported, str):
+            try:
+                exported = json.loads(exported)
+            except (ValueError, TypeError):
+                exported = None
+        if isinstance(exported, Mapping):
+            exported_cost_context = exported.get("cost_context")
+            if isinstance(exported_cost_context, Mapping):
+                contexts.append(exported_cost_context)
+            contexts.append(exported)
+        attributes = metadata.get("attributes")
+        if isinstance(attributes, Mapping):
+            contexts.append(attributes)
+        contexts.append(metadata)
+        return contexts
+
+    @classmethod
+    def _agent_from_contexts(cls, contexts: List[Mapping[str, Any]]) -> Optional[str]:
+        for context in contexts:
+            for key in cls._AGENT_METADATA_KEYS:
+                value = context.get(key)
+                if isinstance(value, str):
+                    cleaned = value.strip()
+                    if cleaned and cleaned.lower() not in {"unknown", "n/a"}:
+                        return cleaned
+        return None
+
+    @classmethod
+    def _resolve_agent(
+        cls,
+        obs: Mapping[str, Any],
+        observations_by_id: Mapping[str, Mapping[str, Any]],
+    ) -> str:
+        """Attribute a tool call observation to its owning agent/validator via structured metadata or enclosing spans."""
+        chain: List[Mapping[str, Any]] = []
+        current: Optional[Mapping[str, Any]] = obs
+        visited: set[str] = set()
+        while current is not None:
+            current_id = cls._obs_id(current)
+            if current_id is not None:
+                if current_id in visited:
+                    break
+                visited.add(current_id)
+            chain.append(current)
+            parent_id = cls._parent_obs_id(current)
+            current = observations_by_id.get(parent_id) if parent_id else None
+
+        # 1. Direct structured metadata on the observation itself.
+        direct_agent = cls._agent_from_contexts(cls._structured_contexts(chain[0]))
+        if direct_agent:
+            return direct_agent
+
+        # 2. Nearest enclosing AGENT span (structured metadata or span name).
+        for ancestor in chain[1:]:
+            if str(ancestor.get("type") or "").upper() == "AGENT":
+                ancestor_agent = cls._agent_from_contexts(cls._structured_contexts(ancestor))
+                if ancestor_agent:
+                    return ancestor_agent
+                span_name = ancestor.get("name")
+                if isinstance(span_name, str) and span_name.strip():
+                    return span_name.strip()
+
+        # 3. Nearest ancestor span carrying explicit structured agent metadata.
+        for ancestor in chain[1:]:
+            ancestor_agent = cls._agent_from_contexts(cls._structured_contexts(ancestor))
+            if ancestor_agent:
+                return ancestor_agent
+
+        return "unknown"
+
+    @staticmethod
+    def _has_nonempty_value(value: Any) -> bool:
+        if value is None or value is False:
+            return False
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, (dict, list, tuple, set)):
+            return len(value) > 0
+        return True
+
+    @staticmethod
+    def _stringify_structured_field(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list)):
+            try:
+                return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                return str(value)
+        return str(value)
+
+    @staticmethod
+    def _truncate_snippet(text: str, max_chars: int) -> str:
+        cleaned = " ".join(str(text or "").split())
+        if len(cleaned) <= max_chars:
+            return cleaned
+        if max_chars <= 3:
+            return cleaned[:max_chars]
+        return cleaned[: max_chars - 3] + "..."
+
+    @staticmethod
+    def _structured_result_mapping(tool_call: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+        tool_result = tool_call.get("tool_result")
+        if isinstance(tool_result, Mapping):
+            parsed = tool_result.get("parsed")
+            if isinstance(parsed, Mapping):
+                json_data = parsed.get("json_data")
+                if isinstance(json_data, Mapping):
+                    return json_data
+                return parsed
+        output = tool_call.get("output")
+        if isinstance(output, Mapping) and output.get("type") != "function_call":
+            return output
+        return None
+
+    @classmethod
+    def classify_call_outcome(
+        cls,
+        tool_call: Mapping[str, Any],
+        *,
+        snippet_max_chars: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Classify a tool call using structured status and error fields only."""
+        max_chars = (
+            get_trace_review_tool_rollup_error_snippet_max_chars()
+            if snippet_max_chars is None
+            else max(1, snippet_max_chars)
+        )
+        call_status = str(tool_call.get("status") or "").strip().lower()
+        result_mapping = cls._structured_result_mapping(tool_call)
+        result_status = (
+            str(result_mapping.get("status") or "").strip().lower()
+            if isinstance(result_mapping, Mapping)
+            else ""
+        )
+        obs_level = str(tool_call.get("observation_level") or "").strip().upper()
+        status_code = tool_call.get("status_code")
+
+        has_failed_result_status = result_status in cls._FAILED_OR_REJECTED_STATUSES
+        has_failed_call_status = call_status in cls._FAILED_OR_REJECTED_STATUSES
+        has_false_flag = isinstance(result_mapping, Mapping) and (
+            result_mapping.get("ok") is False
+            or result_mapping.get("success") is False
+            or result_mapping.get("accepted") is False
+        )
+        has_error_field = isinstance(result_mapping, Mapping) and cls._has_nonempty_value(
+            result_mapping.get("error")
+        )
+        has_error_code = isinstance(result_mapping, Mapping) and cls._has_nonempty_value(
+            result_mapping.get("error_code")
+        )
+        has_rejection_reason = isinstance(result_mapping, Mapping) and (
+            cls._has_nonempty_value(result_mapping.get("rejection_reason"))
+            or cls._has_nonempty_value(result_mapping.get("refusal_reason"))
+        )
+        has_obs_error = obs_level == "ERROR"
+        has_http_error = (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and status_code >= 400
+        )
+
+        is_rejected = (
+            result_status in cls._REJECTED_STATUSES
+            or call_status in cls._REJECTED_STATUSES
+            or (isinstance(result_mapping, Mapping) and result_mapping.get("accepted") is False)
+            or has_rejection_reason
+        )
+        failed_or_rejected = any((
+            has_failed_result_status,
+            has_failed_call_status,
+            has_false_flag,
+            has_error_field,
+            has_error_code,
+            has_rejection_reason,
+            has_obs_error,
+            has_http_error,
+        ))
+
+        if result_status:
+            effective_status = result_status
+        elif has_failed_call_status:
+            effective_status = call_status
+        elif is_rejected:
+            effective_status = "rejected"
+        elif failed_or_rejected:
+            effective_status = "error"
+        elif call_status and call_status != "n/a":
+            effective_status = call_status
+        else:
+            effective_status = "N/A"
+
+        error_snippet = ""
+        if failed_or_rejected:
+            raw_snippet = ""
+            if isinstance(result_mapping, Mapping):
+                for key in ("error", "error_message", "rejection_reason", "refusal_reason"):
+                    val = result_mapping.get(key)
+                    if cls._has_nonempty_value(val):
+                        raw_snippet = cls._stringify_structured_field(val)
+                        break
+                if not raw_snippet and cls._has_nonempty_value(result_mapping.get("error_code")):
+                    code = cls._stringify_structured_field(result_mapping.get("error_code"))
+                    detail = next(
+                        (
+                            cls._stringify_structured_field(result_mapping.get(k))
+                            for k in ("message", "detail", "summary")
+                            if cls._has_nonempty_value(result_mapping.get(k))
+                        ),
+                        "",
+                    )
+                    raw_snippet = f"{code}: {detail}" if detail else code
+                if not raw_snippet:
+                    for key in ("message", "detail", "summary"):
+                        val = result_mapping.get(key)
+                        if cls._has_nonempty_value(val):
+                            raw_snippet = cls._stringify_structured_field(val)
+                            break
+            if not raw_snippet and cls._has_nonempty_value(tool_call.get("observation_status_message")):
+                raw_snippet = cls._stringify_structured_field(tool_call.get("observation_status_message"))
+            if not raw_snippet and has_http_error:
+                raw_snippet = f"HTTP {status_code}"
+            if not raw_snippet:
+                raw_snippet = f"status={effective_status}"
+            error_snippet = cls._truncate_snippet(raw_snippet, max_chars)
+
+        return {
+            "failed_or_rejected": failed_or_rejected,
+            "is_rejected": is_rejected,
+            "status": effective_status,
+            "error_snippet": error_snippet,
+        }
+
+    @classmethod
+    def matches_status_filter(cls, tool_call: Mapping[str, Any], status_filter: str) -> bool:
+        """Match a tool call against a structured status or failure category filter."""
+        normalized = status_filter.strip().lower()
+        if not normalized:
+            return True
+        outcome = cls.classify_call_outcome(tool_call)
+        call_status = str(tool_call.get("status") or "").strip().lower()
+        effective_status = str(outcome["status"] or "").strip().lower()
+
+        if normalized == "failed_or_rejected":
+            return bool(outcome["failed_or_rejected"])
+        if normalized == "rejected":
+            return bool(outcome["is_rejected"])
+        if normalized == "failed":
+            return bool(outcome["failed_or_rejected"]) and (
+                not outcome["is_rejected"] or call_status == "failed" or effective_status == "failed"
+            )
+        if normalized in {"ok", "success", "succeeded"}:
+            return (
+                not outcome["failed_or_rejected"]
+                and (effective_status in cls._OK_STATUSES or call_status in cls._OK_STATUSES)
+            )
+        return effective_status == normalized or call_status == normalized
+
+    @classmethod
+    def build_rollup(
+        cls,
+        tool_calls: List[Mapping[str, Any]],
+        *,
+        failed_limit: Optional[int] = None,
+        snippet_max_chars: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Build a compact whole-trace rollup using structured status and error fields only."""
+        effective_failed_limit = (
+            get_trace_review_tool_rollup_failed_limit()
+            if failed_limit is None
+            else max(1, failed_limit)
+        )
+        effective_snippet_max_chars = (
+            get_trace_review_tool_rollup_error_snippet_max_chars()
+            if snippet_max_chars is None
+            else max(1, snippet_max_chars)
+        )
+
+        counts_by_tool: Dict[str, Dict[str, int]] = {}
+        counts_by_agent_and_tool: Dict[tuple[str, str], Dict[str, int]] = {}
+        failed_calls: List[Dict[str, Any]] = []
+        failed_total = 0
+
+        for index, tc in enumerate(tool_calls):
+            tool_name = str(tc.get("name") or "unknown")
+            agent = str(tc.get("agent") or "unknown")
+            outcome = cls.classify_call_outcome(
+                tc,
+                snippet_max_chars=effective_snippet_max_chars,
+            )
+            is_failed = bool(outcome["failed_or_rejected"])
+
+            tool_bucket = counts_by_tool.setdefault(
+                tool_name,
+                {"total": 0, "failed_or_rejected": 0},
+            )
+            tool_bucket["total"] += 1
+            if is_failed:
+                tool_bucket["failed_or_rejected"] += 1
+
+            agent_tool_bucket = counts_by_agent_and_tool.setdefault(
+                (agent, tool_name),
+                {"total": 0, "failed_or_rejected": 0},
+            )
+            agent_tool_bucket["total"] += 1
+            if is_failed:
+                agent_tool_bucket["failed_or_rejected"] += 1
+
+            if is_failed:
+                failed_total += 1
+                if len(failed_calls) < effective_failed_limit:
+                    selector = f"index:{index}"
+                    for key in ("call_id", "id"):
+                        raw_id = str(tc.get(key) or "").strip()
+                        if raw_id and raw_id.upper() != "N/A":
+                            selector = raw_id
+                            break
+                    failed_calls.append({
+                        "call_id": selector,
+                        "index": index,
+                        "agent": agent,
+                        "tool_name": tool_name,
+                        "status": outcome["status"],
+                        "error_snippet": outcome["error_snippet"],
+                    })
+
+        return {
+            "total_calls": len(tool_calls),
+            "failed_or_rejected_total": failed_total,
+            "counts_by_tool": [
+                {
+                    "tool_name": tool_name,
+                    "total": counts["total"],
+                    "failed_or_rejected": counts["failed_or_rejected"],
+                }
+                for tool_name, counts in sorted(
+                    counts_by_tool.items(),
+                    key=lambda item: (-item[1]["total"], item[0]),
+                )
+            ],
+            "counts_by_agent_and_tool": [
+                {
+                    "agent": agent,
+                    "tool_name": tool_name,
+                    "total": counts["total"],
+                    "failed_or_rejected": counts["failed_or_rejected"],
+                }
+                for (agent, tool_name), counts in sorted(
+                    counts_by_agent_and_tool.items(),
+                    key=lambda item: (item[0][0], -item[1]["total"], item[0][1]),
+                )
+            ],
+            "failed_or_rejected_calls": failed_calls,
+            "failed_or_rejected_truncated": failed_total > len(failed_calls),
+        }
+
     @staticmethod
     def _parse_time(time_val: Any) -> Optional[datetime]:
         """Parse timestamp string or return datetime object"""
@@ -713,6 +1141,11 @@ class ToolCallAnalyzer:
 
         # Sort observations by time to ensure we process GENERATION before TOOL
         sorted_obs = sorted(observations, key=get_start_time)
+        observations_by_id = {
+            obs_key: obs
+            for obs in observations
+            if (obs_key := ToolCallAnalyzer._obs_id(obs)) is not None
+        }
 
         # Keep track of generations for context
         # Key: observation_id, Value: Generation Observation
@@ -738,6 +1171,7 @@ class ToolCallAnalyzer:
                 # Store as potential sibling (for sibling relationship)
                 if parent_id:
                     last_sibling_generation[parent_id] = obs
+                gen_agent = ToolCallAnalyzer._resolve_agent(obs, observations_by_id)
 
                 for fc_data in ToolCallAnalyzer._extract_function_calls_from_generation(obs, linked_step_ids):
                     # Extract tool call from GENERATION with function_call output
@@ -777,17 +1211,18 @@ class ToolCallAnalyzer:
                     if call_id in linked_step_ids:
                         step_requests[call_id] = {
                             "model": model, "name": tool_name, "input": arguments,
-                            "url": url, "method": method,
+                            "url": url, "method": method, "agent": gen_agent,
                         }
                         continue
 
                     # Calculate duration
                     duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
 
-                    tool_calls.append({
+                    tool_call = {
                         "time": start_time,
                         "duration": duration,
                         "model": model,
+                        "agent": gen_agent,
                         "id": obs_id,
                         "name": tool_name,
                         "url": url,
@@ -798,7 +1233,13 @@ class ToolCallAnalyzer:
                         "input": arguments,  # Use parsed arguments as input
                         "output": fc_data,
                         "call_id": fc_data.get("call_id", "N/A")
-                    })
+                    }
+                    if obs.get("level"):
+                        tool_call["observation_level"] = str(obs.get("level"))
+                    status_message = obs.get("statusMessage") or obs.get("status_message")
+                    if status_message:
+                        tool_call["observation_status_message"] = str(status_message)
+                    tool_calls.append(tool_call)
 
             elif obs_type == "TOOL":
                 # Extract key information
@@ -873,11 +1314,15 @@ class ToolCallAnalyzer:
 
                 # Calculate duration
                 duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
+                tool_agent = ToolCallAnalyzer._resolve_agent(obs, observations_by_id)
+                if tool_agent == "unknown" and gen_obs is not None:
+                    tool_agent = ToolCallAnalyzer._resolve_agent(gen_obs, observations_by_id)
 
                 tool_call = {
                     "time": start_time,
                     "duration": duration,
                     "model": model,
+                    "agent": tool_agent,
                     "id": obs.get("id"),
                     "name": obs.get("name"),
                     "url": url,
@@ -888,6 +1333,11 @@ class ToolCallAnalyzer:
                     "input": input_data,
                     "output": output_data
                 }
+                if obs.get("level"):
+                    tool_call["observation_level"] = str(obs.get("level"))
+                status_message = obs.get("statusMessage") or obs.get("status_message")
+                if status_message:
+                    tool_call["observation_status_message"] = str(status_message)
                 metadata = obs.get("metadata") or {}
                 wait_ms = metadata.get("worker_pool_wait_ms")
                 if type(wait_ms) in (float, int):
@@ -907,7 +1357,11 @@ class ToolCallAnalyzer:
         for tc in tool_calls:
             call_id = tc.get("call_id")
             if call_id in step_requests:
-                tc.update(step_requests[call_id])
+                step_request = dict(step_requests[call_id])
+                step_agent = step_request.pop("agent", None)
+                tc.update(step_request)
+                if (not tc.get("agent") or tc.get("agent") == "unknown") and step_agent and step_agent != "unknown":
+                    tc["agent"] = step_agent
             if call_id and call_id in tool_outputs:
                 output_text = tool_outputs[call_id]
 
@@ -962,12 +1416,15 @@ class ToolCallAnalyzer:
             if answer:
                 section_answers[answer["error_code"]] += 1
 
+        rollup = ToolCallAnalyzer.build_rollup(tool_calls)
+
         return {
             "total_count": len(tool_calls),
             "unique_tools": unique_tools,
             "tool_calls": tool_calls,
             "duplicates": duplicates_info,
             "section_answers": section_answers,
+            "rollup": rollup,
         }
 
     @staticmethod

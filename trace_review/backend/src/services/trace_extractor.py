@@ -250,6 +250,8 @@ class TraceExtractor:
         cls,
         trace_id: str,
         observations: List[Dict[str, Any]],
+        *,
+        cost_summary: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build trace context from the v2 root observation without a legacy read."""
         if not observations:
@@ -277,7 +279,11 @@ class TraceExtractor:
         )
 
         project_id = cls._first_present(root, "projectId", "project_id")
-        accounting = build_cost_summary({"trace_id": trace_id, "observations": observations})
+        accounting = (
+            cost_summary
+            if cost_summary is not None
+            else build_cost_summary({"trace_id": trace_id, "observations": observations})
+        )
         total_cost = accounting["totals"]["total_cost"]
         if not any(str(o.get("type", "")).upper() == "GENERATION" for o in observations):
             # Trace-list queries may contain only roots, not their paid children.
@@ -927,7 +933,8 @@ class TraceExtractor:
         """
         # Fetch all data
         observations = self.get_observations(trace_id)
-        trace = self.get_trace_details(trace_id, observations)
+        accounting = build_cost_summary({"trace_id": trace_id, "observations": observations})
+        trace = self.get_trace_details(trace_id, observations, cost_summary=accounting)
         scores = self.get_scores(trace_id)
         domain_observations = [
             observation
@@ -944,7 +951,6 @@ class TraceExtractor:
         trace_fragment = trace_id[:8] if len(trace_id) >= 8 else trace_id
 
         # Aggregate tokens and costs from observations
-        accounting = build_cost_summary({"trace_id": trace_id, "observations": observations})
         total_tokens = accounting["totals"]["total_tokens"]
         total_cost = accounting["totals"]["total_cost"]
 
@@ -960,6 +966,7 @@ class TraceExtractor:
             "observations": observations,
             "scores": scores,
             "trace_id_short": trace_fragment,
+            "domain_envelope_analysis": domain_envelope,
             # Basic metadata for quick access
             "metadata": {
                 "trace_id": trace_id,

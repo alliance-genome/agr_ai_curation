@@ -191,6 +191,30 @@ def get_agent_studio_trace_review_summary_max_chars() -> int:
     )
 
 
+def get_trace_review_tool_rollup_failed_limit() -> int:
+    """Return the maximum failed/rejected call entries included inline in tool_calls_rollup."""
+    return max(
+        1,
+        int(os.getenv("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", "25")),
+    )
+
+
+def get_trace_review_tool_rollup_error_snippet_max_chars() -> int:
+    """Return the maximum character length of each error_snippet in tool_calls_rollup."""
+    return max(
+        1,
+        int(os.getenv("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", "200")),
+    )
+
+
+def get_trace_review_single_flight_wait_timeout_seconds() -> float:
+    """Return the maximum seconds a concurrent TraceReview request waits for an in-flight trace load."""
+    return max(
+        0.1,
+        float(os.getenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", "60")),
+    )
+
+
 
 
 

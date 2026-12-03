@@ -35,7 +35,7 @@ import os
 from auth_runtime.service import TRUSTED_CALLER_EMAIL_HEADER, TRUSTED_CALLER_SUB_HEADER
 import re
 from contextvars import ContextVar
-from typing import Dict, Any, Optional
+from typing import Callable, Dict, Any, Optional
 
 from src.lib.loki_client import LOG_LEVEL_LABEL_PATTERNS
 from src.lib.openai_agents.config import (
@@ -189,15 +189,30 @@ async def _get_claude_endpoint(
     caller_sub: Optional[str] = None,
     caller_email: Optional[str] = None,
     params: Optional[Dict[str, Any]] = None,
-    # Env-configurable via AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS (default 30).
-    timeout_seconds: float = get_agent_studio_endpoint_timeout_seconds(),
+    # Env-configurable via AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS (default 30), evaluated per call.
+    timeout_seconds: Optional[float] = None,
+    not_found_error: Optional[str] = None,
+    not_found_help: str = "Verify the trace ID, payload ID, and TraceReview source",
+    bad_request_help: str = "Check the tool parameters and retry with a narrower request",
+    error_payload: Optional[Dict[str, Any]] = None,
+    extract_success: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    resolved_timeout_seconds = (
+        get_agent_studio_endpoint_timeout_seconds()
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    base_error_fields: Dict[str, Any] = (
+        dict(error_payload)
+        if error_payload is not None
+        else {"data": None, "token_info": None}
+    )
     request_params: Dict[str, Any] = {"source": get_trace_source()}
     if params:
         request_params.update({key: value for key, value in params.items() if value is not None})
 
     try:
-        timeout = httpx.Timeout(timeout_seconds)
+        timeout = httpx.Timeout(resolved_timeout_seconds)
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(
                 f"{_get_claude_api_url()}{path}",
@@ -210,6 +225,8 @@ async def _get_claude_endpoint(
 
         if resp.status_code == 200:
             payload = resp.json()
+            if extract_success is not None:
+                return extract_success(payload)
             return {
                 "status": "success",
                 "data": payload.get("data"),
@@ -217,20 +234,21 @@ async def _get_claude_endpoint(
                 "error": None,
             }
         if resp.status_code == 404:
+            detail = _response_detail(resp)
+            if detail == "HTTP 404" and not_found_error:
+                detail = not_found_error
             return {
                 "status": "error",
-                "data": None,
-                "token_info": None,
-                "error": _response_detail(resp),
-                "help": "Verify the trace ID, payload ID, and TraceReview source",
+                **base_error_fields,
+                "error": detail,
+                "help": not_found_help,
             }
         if resp.status_code == 400:
             return {
                 "status": "error",
-                "data": None,
-                "token_info": None,
+                **base_error_fields,
                 "error": f"Invalid request: {_response_detail(resp)}",
-                "help": "Check the tool parameters and retry with a narrower request",
+                "help": bad_request_help,
             }
         if resp.status_code >= 500:
             report_runtime_exception(
@@ -240,21 +258,19 @@ async def _get_claude_endpoint(
             )
         return {
             "status": "error",
-            "data": None,
-            "token_info": None,
+            **base_error_fields,
             "error": f"TraceReview API error: {resp.status_code}",
             "help": "Check TraceReview service status",
         }
     except httpx.TimeoutException:
         report_runtime_exception(
             RuntimeError("TraceReview request timed out"), component="agent_studio",
-            operation="trace_review_timeout", context={"timeout_seconds": timeout_seconds},
+            operation="trace_review_timeout", context={"timeout_seconds": resolved_timeout_seconds},
         )
         return {
             "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": f"TraceReview service timeout ({timeout_seconds:g}s exceeded)",
+            **base_error_fields,
+            "error": f"TraceReview service timeout ({resolved_timeout_seconds:g}s exceeded)",
             "help": "Retry with a narrower request or check service load",
         }
     except Exception as e:
@@ -265,8 +281,7 @@ async def _get_claude_endpoint(
         )
         return {
             "status": "error",
-            "data": None,
-            "token_info": None,
+            **base_error_fields,
             "error": f"Unexpected error: {str(e)}",
             "help": "Contact development team if issue persists",
         }
@@ -274,10 +289,10 @@ async def _get_claude_endpoint(
 
 async def get_trace_summary(trace_id: str) -> Dict[str, Any]:
     """
-    Get lightweight trace summary with token metadata.
+    Get lightweight trace summary with token metadata and whole-trace tool_calls_rollup.
 
     ALWAYS CALL THIS FIRST when analyzing a trace. Provides essential overview
-    information with minimal token cost (~500 tokens).
+    information including timing, cost, errors, and tool_calls_rollup.
 
     Args:
         trace_id: Langfuse trace ID (UUID with hyphens or 32-char hex string)
@@ -298,6 +313,7 @@ async def get_trace_summary(trace_id: str) -> Dict[str, Any]:
                     "complete": bool,
                     "next_call": {...} | None,
                 },
+                "tool_calls_rollup": {...},
                 "has_errors": bool,
                 "context_overflow_detected": bool,
                 "timestamp": str
@@ -311,65 +327,20 @@ async def get_trace_summary(trace_id: str) -> Dict[str, Any]:
     """
     try:
         validate_trace_id(trace_id)
-        url = f"{_get_claude_api_url()}/{trace_id}/summary"
-        timeout = httpx.Timeout(get_agent_studio_endpoint_timeout_seconds())
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params={"source": get_trace_source()},
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data"),
-                    "token_info": data.get("token_info"),
-                    "error": None
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"Trace {trace_id} not found",
-                    "help": "Verify trace_id is correct and trace exists in Langfuse"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": "TraceReview service timeout (30s exceeded)",
-            "help": "Service may be under load or unavailable"
-        }
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team if issue persists"
-        }
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/summary",
+        not_found_error=f"Trace {trace_id} not found",
+        not_found_help="Verify trace_id is correct and trace exists in Langfuse",
+    )
 
 
 async def get_tool_calls_summary(
@@ -377,17 +348,24 @@ async def get_tool_calls_summary(
     page: int = 1,
     page_size: Optional[int] = None,
     item_offset: int = 0,
+    tool_name: Optional[str] = None,
+    agent: Optional[str] = None,
+    status: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Get one bounded page of tool-call summaries without exact results.
 
-    Use this to see what tools were called before drilling into details.
-    Token cost: ~100 tokens per call (much smaller than full tool_calls view).
+    Narrow with optional tool_name, agent, or status (e.g. failed, rejected,
+    failed_or_rejected) before paging through large traces.
 
     Args:
         trace_id: Langfuse trace ID
         page: One-indexed summary page.
         page_size: Requested summaries per page, capped by configuration.
+        item_offset: Continuation offset within the requested page.
+        tool_name: Optional exact tool name filter.
+        agent: Optional exact agent/validator name filter.
+        status: Optional structured status filter (e.g., failed, rejected, failed_or_rejected).
 
     Returns:
         {
@@ -405,6 +383,7 @@ async def get_tool_calls_summary(
                         "index": int,
                         "call_id": str,
                         "name": str,
+                        "agent": str,
                         "time": str,
                         "duration": str,
                         "status": str,
@@ -415,7 +394,8 @@ async def get_tool_calls_summary(
                 "pagination": {...},
                 "next_call": {...} | None,
                 "has_duplicates": bool,
-                "duplicate_count": int
+                "duplicate_count": int,
+                "filters_applied": {...} | None
             },
             "token_info": {...},
             "error": str | None
@@ -423,73 +403,31 @@ async def get_tool_calls_summary(
     """
     try:
         validate_trace_id(trace_id)
-        url = f"{_get_claude_api_url()}/{trace_id}/tool_calls/summary"
-        timeout = httpx.Timeout(30.0)
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params={
-                    "source": get_trace_source(),
-                    "page": max(1, page),
-                    "page_size": max(1, min(
-                        page_size or get_agent_studio_trace_review_page_size(),
-                        get_agent_studio_trace_review_page_size(),
-                    )),
-                    "item_offset": max(0, item_offset),
-                },
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data"),
-                    "token_info": data.get("token_info"),
-                    "error": None
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"Trace {trace_id} not found",
-                    "help": "Call get_trace_summary first to verify trace exists"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": "TraceReview service timeout",
-            "help": "Service may be under load"
-        }
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team if issue persists"
-        }
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/tool_calls/summary",
+        params={
+            "page": max(1, page),
+            "page_size": max(1, min(
+                page_size or get_agent_studio_trace_review_page_size(),
+                get_agent_studio_trace_review_page_size(),
+            )),
+            "item_offset": max(0, item_offset),
+            "tool_name": tool_name,
+            "agent": agent,
+            "status": status,
+        },
+        not_found_error=f"Trace {trace_id} not found",
+        not_found_help="Call get_trace_summary first to verify trace exists",
+    )
 
 
 async def get_tool_calls_page(
@@ -529,76 +467,6 @@ async def get_tool_calls_page(
     """
     try:
         validate_trace_id(trace_id)
-        url = f"{_get_claude_api_url()}/{trace_id}/tool_calls"
-        timeout = httpx.Timeout(30.0)
-
-        params = {
-            "source": get_trace_source(),
-            "page": page,
-            "page_size": max(1, min(
-                page_size or get_agent_studio_trace_review_page_size(),
-                get_agent_studio_trace_review_page_size(),
-            )),
-            "item_offset": max(0, item_offset),
-        }
-        if tool_name:
-            params["tool_name"] = tool_name
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params=params,
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "tool_calls": data.get("tool_calls"),
-                    "pagination": data.get("pagination"),
-                    "next_call": data.get("next_call"),
-                    "token_info": data.get("token_info"),
-                    "filter_applied": data.get("filter_applied"),
-                    "error": None
-                }
-            elif resp.status_code == 400:
-                return {
-                    "status": "error",
-                    "tool_calls": None,
-                    "pagination": None,
-                    "token_info": None,
-                    "error": f"Invalid request: {resp.json().get('detail', 'Unknown')}",
-                    "help": "Check page number is valid"
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "tool_calls": None,
-                    "pagination": None,
-                    "token_info": None,
-                    "error": f"Trace {trace_id} not found",
-                    "help": "Call get_trace_summary first"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "tool_calls": None,
-                    "pagination": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "tool_calls": None,
-            "pagination": None,
-            "token_info": None,
-            "error": "TraceReview service timeout",
-            "help": "Service may be under load"
-        }
     except ValueError as e:
         return {
             "status": "error",
@@ -606,17 +474,38 @@ async def get_tool_calls_page(
             "pagination": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
-        return {
-            "status": "error",
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/tool_calls",
+        params={
+            "page": page,
+            "page_size": max(1, min(
+                page_size or get_agent_studio_trace_review_page_size(),
+                get_agent_studio_trace_review_page_size(),
+            )),
+            "item_offset": max(0, item_offset),
+            "tool_name": tool_name,
+        },
+        not_found_error=f"Trace {trace_id} not found",
+        not_found_help="Call get_trace_summary first",
+        bad_request_help="Check page number is valid",
+        error_payload={
             "tool_calls": None,
             "pagination": None,
             "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team"
-        }
+        },
+        extract_success=lambda data: {
+            "status": "success",
+            "tool_calls": data.get("tool_calls"),
+            "pagination": data.get("pagination"),
+            "next_call": data.get("next_call"),
+            "token_info": data.get("token_info"),
+            "filter_applied": data.get("filter_applied"),
+            "error": None,
+        },
+    )
 
 
 async def get_tool_call_detail(
@@ -666,71 +555,36 @@ async def get_tool_call_detail(
     """
     try:
         validate_trace_id(trace_id)
-        url = f"{_get_claude_api_url()}/{trace_id}/tool_calls/{call_id}"
-        timeout = httpx.Timeout(30.0)
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params={
-                    "source": get_trace_source(),
-                    "field": field,
-                    "start": max(0, start),
-                    **({"max_chars": max_chars} if max_chars is not None else {}),
-                },
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "tool_call": data.get("tool_call"),
-                    "chunk": data.get("chunk"),
-                    "token_info": data.get("token_info"),
-                    "error": None
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "tool_call": None,
-                    "token_info": None,
-                    "error": f"Tool call '{call_id}' not found in trace {trace_id}",
-                    "help": "Verify call_id from get_tool_calls_summary response"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "tool_call": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "tool_call": None,
-            "token_info": None,
-            "error": "TraceReview service timeout",
-            "help": "Service may be under load"
-        }
     except ValueError as e:
         return {
             "status": "error",
             "tool_call": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
-        return {
-            "status": "error",
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/tool_calls/{call_id}",
+        params={
+            "field": field,
+            "start": max(0, start),
+            "max_chars": max_chars,
+        },
+        not_found_error=f"Tool call '{call_id}' not found in trace {trace_id}",
+        not_found_help="Verify call_id from get_tool_calls_summary response",
+        error_payload={
             "tool_call": None,
             "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team"
-        }
+        },
+        extract_success=lambda data: {
+            "status": "success",
+            "tool_call": data.get("tool_call"),
+            "chunk": data.get("chunk"),
+            "token_info": data.get("token_info"),
+            "error": None,
+        },
+    )
 
 
 async def get_trace_conversation(
@@ -773,70 +627,25 @@ async def get_trace_conversation(
     """
     try:
         validate_trace_id(trace_id)
-        url = f"{_get_claude_api_url()}/{trace_id}/conversation"
-        timeout = httpx.Timeout(30.0)
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params={
-                    "source": get_trace_source(),
-                    "field": field,
-                    "start": max(0, start),
-                    **({"max_chars": max_chars} if max_chars is not None else {}),
-                },
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data"),
-                    "token_info": data.get("token_info"),
-                    "error": None
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"Trace {trace_id} not found",
-                    "help": "Call get_trace_summary first"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": "TraceReview service timeout",
-            "help": "Service may be under load"
-        }
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team"
-        }
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/conversation",
+        params={
+            "field": field,
+            "start": max(0, start),
+            "max_chars": max_chars,
+        },
+        not_found_error=f"Trace {trace_id} not found",
+        not_found_help="Call get_trace_summary first",
+    )
 
 
 async def get_trace_view(
@@ -868,97 +677,44 @@ async def get_trace_view(
     """
     try:
         validate_trace_id(trace_id)
-
-        valid_views = [
-            "token_analysis", "agent_context", "pdf_citations",
-            "document_hierarchy", "agent_configs", "group_context",
-            "trace_summary", "tool_calls", "domain_envelope", "extraction_timeline", "evidence_revisions"
-        ]
-        if view_name not in valid_views:
-            return {
-                "status": "error",
-                "data": None,
-                "token_info": None,
-                "error": f"Invalid view '{view_name}'. Valid views: {', '.join(valid_views)}",
-                "help": "Use get_trace_summary for basic info, get_tool_calls_summary for tool calls"
-            }
-
-        url = f"{_get_claude_api_url()}/{trace_id}/views/{view_name}"
-        timeout = httpx.Timeout(get_agent_studio_endpoint_timeout_seconds())
-
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                params={
-                    "source": get_trace_source(),
-                    "section": section,
-                    "offset": max(0, offset),
-                    "limit": min(
-                        max(1, limit or get_agent_studio_trace_review_aggregate_page_size()),
-                        get_agent_studio_trace_review_aggregate_page_size(),
-                    ),
-                    "item_start": max(0, item_start),
-                },
-                headers=_trace_review_request_headers(),
-            )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data"),
-                    "token_info": data.get("token_info"),
-                    "error": None
-                }
-            elif resp.status_code == 400:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": resp.json().get("detail", "Invalid view"),
-                    "help": f"Valid views: {', '.join(valid_views)}"
-                }
-            elif resp.status_code == 404:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"Trace {trace_id} or view '{view_name}' not found",
-                    "help": "Call get_trace_summary first"
-                }
-            else:
-                return {
-                    "status": "error",
-                    "data": None,
-                    "token_info": None,
-                    "error": f"API error: {resp.status_code}",
-                    "help": "Check TraceReview service status"
-                }
-
-    except httpx.TimeoutException:
-        return {
-            "status": "error",
-            "data": None,
-            "token_info": None,
-            "error": "TraceReview service timeout",
-            "help": "Service may be under load"
-        }
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format"
+            "help": "Check trace_id format",
         }
-    except Exception as e:
+
+    valid_views = [
+        "token_analysis", "agent_context", "pdf_citations",
+        "document_hierarchy", "agent_configs", "group_context",
+        "trace_summary", "tool_calls", "domain_envelope", "extraction_timeline", "evidence_revisions"
+    ]
+    if view_name not in valid_views:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
-            "error": f"Unexpected error: {str(e)}",
-            "help": "Contact development team"
+            "error": f"Invalid view '{view_name}'. Valid views: {', '.join(valid_views)}",
+            "help": "Use get_trace_summary for basic info, get_tool_calls_summary for tool calls",
         }
+
+    return await _get_claude_endpoint(
+        f"/{trace_id}/views/{view_name}",
+        params={
+            "section": section,
+            "offset": max(0, offset),
+            "limit": min(
+                max(1, limit or get_agent_studio_trace_review_aggregate_page_size()),
+                get_agent_studio_trace_review_aggregate_page_size(),
+            ),
+            "item_start": max(0, item_start),
+        },
+        not_found_error=f"Trace {trace_id} or view '{view_name}' not found",
+        not_found_help="Call get_trace_summary first",
+        bad_request_help=f"Valid views: {', '.join(valid_views)}",
+    )
 
 
 async def search_traces(

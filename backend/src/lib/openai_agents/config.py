@@ -4750,6 +4750,39 @@ def get_trace_review_langfuse_score_page_limit() -> int:
     return _get_bounded_positive_env_int("TRACE_REVIEW_LANGFUSE_SCORE_PAGE_LIMIT", 100, maximum=100)
 
 
+def get_trace_review_tool_rollup_failed_limit() -> int:
+    """Maximum failed/rejected tool-call entries returned inline on get_trace_summary.
+
+    Canonical operational-limit getter; TraceReview mirrors it in its process.
+    Default 25.
+    """
+    return max(1, _get_env_int_with_fallback("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", 25))
+
+
+def get_trace_review_tool_rollup_error_snippet_max_chars() -> int:
+    """Maximum characters retained per error_snippet in tool_calls_rollup.
+
+    Canonical operational-limit getter; TraceReview mirrors it in its process.
+    Default 200.
+    """
+    return max(
+        1,
+        _get_env_int_with_fallback("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", 200),
+    )
+
+
+def get_trace_review_single_flight_wait_timeout_seconds() -> float:
+    """Maximum seconds a concurrent TraceReview request waits for an in-flight trace fetch/analysis.
+
+    Canonical operational-limit getter; TraceReview mirrors it in its process.
+    Default 60.
+    """
+    return max(
+        0.1,
+        _get_env_float_with_fallback("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", 60.0),
+    )
+
+
 # Advisory main-chat screening; separate from agent execution and model routing.
 def get_studio_reminder_enabled() -> bool:
     return _get_env_bool("STUDIO_REMINDER_ENABLED", False)

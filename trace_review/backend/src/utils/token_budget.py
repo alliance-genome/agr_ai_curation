@@ -65,6 +65,7 @@ def create_lightweight_tool_call_summary(tool_call: Dict) -> Dict:
     summary: Dict[str, Any] = {
         "call_id": display_value(tool_call.get("call_id"), "N/A"),
         "name": display_value(tool_call.get("name"), "unknown"),
+        "agent": display_value(tool_call.get("agent"), "unknown"),
         "time": display_value(time_value, "N/A"),
         "duration": display_value(tool_call.get("duration"), "N/A"),
         "status": display_value(tool_call.get("status"), "N/A"),

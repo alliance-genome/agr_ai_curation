@@ -101,6 +101,44 @@ async def test_handle_tool_call_trace_summary_missing_trace_id():
 
 
 @pytest.mark.asyncio
+async def test_handle_tool_call_get_tool_calls_summary_forwards_filters(monkeypatch):
+    from src.lib.agent_studio import tools as tools_module
+
+    async def _fake_summary(**kwargs):
+        return {"status": "ok", "kwargs": kwargs}
+
+    monkeypatch.setattr(tools_module, "get_tool_calls_summary", _fake_summary)
+
+    result = await api_module._handle_tool_call(
+        tool_name="get_tool_calls_summary",
+        tool_input={
+            "trace_id": "trace-1",
+            "page": 2,
+            "page_size": 5,
+            "item_offset": 1,
+            "tool_name": "agr_curation_query",
+            "agent": "gene_validation",
+            "status": "failed",
+        },
+        context=None,
+        user_email="dev@example.org",
+        user_auth_sub="auth-sub-1",
+        messages=[],
+    )
+
+    assert result["status"] == "ok"
+    assert result["kwargs"] == {
+        "trace_id": "trace-1",
+        "page": 2,
+        "page_size": 5,
+        "item_offset": 1,
+        "tool_name": "agr_curation_query",
+        "agent": "gene_validation",
+        "status": "failed",
+    }
+
+
+@pytest.mark.asyncio
 async def test_handle_tool_call_get_tool_calls_page_forwards_inputs(monkeypatch):
     from src.lib.agent_studio import tools as tools_module
 
@@ -245,6 +283,10 @@ def test_langfuse_trace_tools_are_available_without_preselected_trace():
     assert search_schema["session_id"]["maxLength"] == 256
     assert {"offset", "item_start"} <= search_schema.keys()
     assert "item_offset" in tools_by_name["get_tool_calls_summary"]["input_schema"]["properties"]
+    summary_props = tools_by_name["get_tool_calls_summary"]["input_schema"]["properties"]
+    for filter_key in ("tool_name", "agent", "status"):
+        assert filter_key in summary_props
+        assert summary_props[filter_key]["maxLength"] == get_agent_studio_trace_review_summary_max_chars()
     assert "item_offset" in tools_by_name["get_tool_calls_page"]["input_schema"]["properties"]
     assert (
         tools_by_name["get_tool_calls_page"]["input_schema"]["properties"]["tool_name"]["maxLength"]

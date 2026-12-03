@@ -3,7 +3,7 @@ Conversation Analyzer
 Extracts user input and assistant response from traces
 """
 import json
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from ..utils.trace_output import (
     extract_observation_response_text,
@@ -111,7 +111,13 @@ class ConversationAnalyzer:
         return last_user_message
 
     @classmethod
-    def extract_conversation(cls, trace: Dict, observations: List[Dict]) -> Dict:
+    def extract_conversation(
+        cls,
+        trace: Dict,
+        observations: List[Dict],
+        *,
+        domain_envelope: Optional[Dict[str, Any]] = None,
+    ) -> Dict:
         """
         Extract clean user input and assistant response
 
@@ -196,7 +202,8 @@ class ConversationAnalyzer:
                             final_response = extracted
                             break
 
-        domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(trace, observations)
+        if domain_envelope is None:
+            domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(trace, observations)
 
         return {
             "user_input": user_message,

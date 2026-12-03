@@ -80,13 +80,36 @@ def _cache_schema_is_current(cache_data: Dict[str, Any]) -> bool:
 def _build_trace_cache_data(trace_id: str, trace_data: Dict[str, Any]) -> Dict[str, Any]:
     raw_trace = trace_data["raw_trace"]
     observations = trace_data["observations"]
+    scores = trace_data.get("scores")
+    domain_envelope_analysis = trace_data.get("domain_envelope_analysis")
+    if domain_envelope_analysis is None:
+        from ..analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
+        domain_envelope_analysis = DomainEnvelopeTraceAnalyzer.analyze(
+            raw_trace,
+            observations,
+            scores=scores if isinstance(scores, list) else None,
+        )
 
-    conversation = ConversationAnalyzer.extract_conversation(raw_trace, observations)
+    conversation = ConversationAnalyzer.extract_conversation(
+        raw_trace,
+        observations,
+        domain_envelope=domain_envelope_analysis,
+    )
     tool_calls = ToolCallAnalyzer.extract_tool_calls(observations)
     pdf_citations = PDFCitationsAnalyzer.analyze(observations)
     token_analysis = TokenAnalysisAnalyzer.analyze(trace_data, observations)
-    agent_context = AgentContextAnalyzer.analyze(trace_data, observations)
-    trace_summary = TraceSummaryAnalyzer.analyze(trace_data, observations)
+    agent_context = AgentContextAnalyzer.analyze(
+        trace_data,
+        observations,
+        domain_envelope=domain_envelope_analysis,
+    )
+    trace_summary = TraceSummaryAnalyzer.analyze(
+        trace_data,
+        observations,
+        tool_calls_analysis=tool_calls,
+        conversation=conversation,
+        domain_envelope=domain_envelope_analysis,
+    )
     domain_envelope, compact_domain_envelope = domain_envelope_response_views(trace_summary)
     document_hierarchy = DocumentHierarchyAnalyzer.analyze(trace_data, observations)
     agent_configs = AgentConfigAnalyzer.extract_agent_configs(observations)
@@ -94,6 +117,7 @@ def _build_trace_cache_data(trace_id: str, trace_data: Dict[str, Any]) -> Dict[s
         trace_id=trace_id,
         raw_trace=raw_trace,
         observations=observations,
+        tool_calls_analysis=tool_calls,
     )
 
     metadata = raw_trace.get("metadata") or {}

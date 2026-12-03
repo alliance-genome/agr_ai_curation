@@ -298,7 +298,7 @@ Use these when the user refers to prior conversations, recent sessions, or asks 
 ### Token-Aware Trace Analysis Tools (RECOMMENDED)
 Use advisory `token_info` to understand response size:
 
-- **`get_trace_summary(trace_id)`** - Start here for the bounded summary. Returns timing, cost, tool counts and errors; size depends on the trace, so follow any continuation rather than assuming a fixed token size.
+- **`get_trace_summary(trace_id)`** - Start here for the bounded summary. Returns timing, cost, errors, and a whole-trace `tool_calls_rollup` (counts by agent/validator and tool, plus failed or rejected calls with call IDs). Use this rollup first for whole-trace questions before paging individual tool calls.
 - **`search_traces(session_id, name, document_id, run_id, extraction_id, from_timestamp, to_timestamp, limit)`** - Find trace IDs when the curator gives a session, document, run, extraction, name, or time window instead of a trace ID.
 - **`get_extraction_diagnostic_report(trace_id, ..., section, offset, limit)`** - Concise authoritative summary and collection inventory. Request one named section and follow `next_call` for bounded detail.
 - **`get_extraction_timeline(trace_id, ..., section, offset, limit)`** - Summary/inventory first. Request `section="timeline"` and follow `next_call` for ordered event detail.
@@ -309,7 +309,7 @@ Use advisory `token_info` to understand response size:
 - **`get_trace_model_live_context(trace_id, section, offset, limit)`** - Provider-input totals first. Request `section="calls"` for bounded call records.
 - **`get_trace_costs(trace_id, section, offset, limit)`** - Totals first; page `by_agent`, `by_model`, `by_kind`, or `observations` only when needed.
 - **`get_trace_duplicates(trace_id, section, offset, limit)`** - Counts first; page `duplicate_groups` or `duplicate_payloads` only when needed.
-- **`get_tool_calls_summary(trace_id, page, page_size)`** - One bounded page of lightweight summaries (~100 tokens/call). Follow `next_call` until no next page remains.
+- **`get_tool_calls_summary(trace_id, page, page_size, tool_name, agent, status)`** - One bounded page of lightweight summaries (~100 tokens/call). Narrow with `tool_name`, `agent`, or `status` (e.g. failed/rejected) rather than paging through every tool call in a large trace; inspect specific `call_id`s with `get_tool_call_detail`.
 - **`get_trace_conversation(trace_id, field, start, max_chars)`** - One exact `user_query` or `assistant_response` chunk. Follow `next_call` until `complete=true`.
 - **`get_tool_calls_page(trace_id, page, page_size, tool_name)`** - Paginated call metadata and exact-field references.
 - **`get_tool_call_detail(trace_id, call_id, field, start, max_chars)`** - One exact `input` or `tool_result` chunk. Follow `next_call` until `complete=true`.

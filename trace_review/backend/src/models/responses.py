@@ -58,6 +58,10 @@ class TraceSummaryData(BaseModel):
         default=None,
         description="Compact domain-envelope signal summary when present",
     )
+    tool_calls_rollup: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Whole-trace tool call counts by agent/tool and bounded failed/rejected calls",
+    )
 
 
 class ToolCallSummaryItem(BaseModel):
@@ -65,6 +69,7 @@ class ToolCallSummaryItem(BaseModel):
     index: int = Field(..., description="Index in the tool calls list")
     call_id: str = Field(..., description="Unique call identifier")
     name: str = Field(..., description="Tool name")
+    agent: Optional[str] = Field(default=None, description="Owning agent or validator name")
     time: Optional[str] = Field(default=None, description="Timestamp")
     duration: str = Field(default="N/A", description="Duration string")
     status: str = Field(default="N/A", description="Call status")
@@ -91,6 +96,10 @@ class ToolCallsSummaryData(BaseModel):
     )
     has_duplicates: bool = Field(default=False, description="Whether duplicate calls were detected")
     duplicate_count: int = Field(default=0, description="Number of duplicate call groups")
+    filters_applied: Optional[Dict[str, str]] = Field(
+        default=None,
+        description="Optional tool_name/agent/status filters applied to this page",
+    )
 
 
 class ToolCallsSummaryResponse(BaseModel):
