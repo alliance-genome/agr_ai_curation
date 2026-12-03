@@ -250,15 +250,53 @@ def envelope_visible_clause(owner_sub: str | None) -> ColumnElement[bool]:
     )
 
 
-def envelope_visible_to(db: Session, envelope_id: str, owner_sub: str | None) -> bool:
-    """Whether the caller may see the persisted envelope ``envelope_id``."""
+def owned_uncheckpointed_chat_review_extraction(
+    db: Session,
+    envelope_id: str,
+    owner_sub: str | None,
+) -> CurationExtractionResultRecord | None:
+    """Return the caller's own uncheckpointed chat-review extraction result for ``envelope_id``."""
 
-    return bool(
+    if not owner_sub or not envelope_id:
+        return None
+    if db.get(DomainEnvelopeModel, envelope_id) is not None:
+        return None
+    return db.scalar(
+        select(CurationExtractionResultRecord)
+        .where(
+            CurationExtractionResultRecord.user_id == owner_sub,
+            CurationExtractionResultRecord.payload_json["envelope_id"].as_string() == envelope_id,
+            CurationExtractionResultRecord.extraction_metadata["chat_review"]["artifact_id"].as_string().is_not(None),
+        )
+        .order_by(CurationExtractionResultRecord.created_at.desc())
+        .limit(1)
+    )
+
+
+def envelope_visible_to(db: Session, envelope_id: str, owner_sub: str | None) -> bool:
+    """Whether the caller may see the persisted or uncheckpointed chat-review envelope ``envelope_id``."""
+
+    if bool(
         db.scalar(
             select(
                 exists().where(
                     DomainEnvelopeModel.envelope_id == envelope_id,
                     envelope_visible_clause(owner_sub),
+                )
+            )
+        )
+    ):
+        return True
+    if not owner_sub or not envelope_id:
+        return False
+    return bool(
+        db.scalar(
+            select(
+                exists().where(
+                    not_(exists().where(DomainEnvelopeModel.envelope_id == envelope_id)),
+                    CurationExtractionResultRecord.user_id == owner_sub,
+                    CurationExtractionResultRecord.payload_json["envelope_id"].as_string() == envelope_id,
+                    CurationExtractionResultRecord.extraction_metadata["chat_review"]["artifact_id"].as_string().is_not(None),
                 )
             )
         )
@@ -310,6 +348,7 @@ __all__ = [
     "load_session_for_system",
     "owned_by",
     "owned_session_ids",
+    "owned_uncheckpointed_chat_review_extraction",
     "require_owned_candidate",
     "require_owned_document",
     "require_owned_operation",

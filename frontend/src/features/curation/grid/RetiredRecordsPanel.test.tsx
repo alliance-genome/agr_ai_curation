@@ -41,6 +41,33 @@ describe('RetiredRecordsPanel', () => {
     expect(restoreRecord).toHaveBeenLastCalledWith('env', 'target', 3, 'Keep it', expect.any(String))
   })
 
+  it('labels curator-retired records as Curator decision and supports reading details and restoring', async () => {
+    vi.mocked(fetchRecordHistory).mockResolvedValue({ content: 'Saved curator retirement', next_offset: null, total_bytes: 24 })
+    vi.mocked(restoreRecord).mockResolvedValue({ publication: { ready: false } })
+    const onChanged = vi.fn().mockResolvedValue(undefined)
+    const curatorRetired = {
+      ...record,
+      retired_by: 'curator' as const,
+      actor: { type: 'curator', id: 'curator-1' },
+      reason: 'Background allele mentioned in discussion, not from this study',
+      proposal: null,
+    }
+    render(<RetiredRecordsPanel records={[curatorRetired]} beforeChange={vi.fn().mockResolvedValue(undefined)} onChanged={onChanged} />)
+    fireEvent.click(screen.getByText('Retired records (1)'))
+    expect(screen.getByText('Background allele mentioned in discussion, not from this study')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Extractor recommendation and evidence' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Supervisor decision' })).toBeNull()
+    const detailsButton = screen.getByRole('button', { name: 'Curator decision' })
+    expect(detailsButton).toBeInTheDocument()
+    fireEvent.click(detailsButton)
+    await screen.findByText('Saved curator retirement')
+    expect(fetchRecordHistory).toHaveBeenCalledWith('env', curatorRetired.retirement, 0)
+    fireEvent.change(screen.getByLabelText('Reason for restoring'), { target: { value: 'Re-check construct' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Restore for review' }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce())
+    expect(restoreRecord).toHaveBeenLastCalledWith('env', 'target', 3, 'Re-check construct', expect.any(String))
+  })
+
   it('keeps paged history and every record’s restoration controls in the bounded panel', async () => {
     const firstPage = 'Original extraction line\n'.repeat(80)
     const lastPage = 'Final extraction line'

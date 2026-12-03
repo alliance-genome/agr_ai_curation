@@ -429,10 +429,10 @@ class ValidatorAdapter:
             return {"revision": written.revision, "ready": manifest["ready"], "blockers": manifest["blockers"]}
 
         with store.SessionLocal.begin() as db:
-            # A restore runs in a closed round; a packet save checks its own exact
-            # retry before requiring an open round.
+            # Curator lifecycle actions run in a closed round; a packet save checks its own
+            # exact retry before requiring an open round.
             admission.lock_episode(db, self.scope, self.episode_id,
-                                   require_open=not {"restore_target_id", "packet_decisions"} & set(arguments))
+                                   require_open=not {"restore_target_id", "retire_target_id", "packet_decisions"} & set(arguments))
             source = projection.source_envelope_in_transaction(db, self.scope, self.artifact_id, current[0].envelope)
             # One check where the source is built: every save below starts from it.
             require_source_integrity(lambda: DomainEnvelope.model_validate(source.model_dump(mode="json")),
@@ -451,6 +451,10 @@ class ValidatorAdapter:
             if "restore_target_id" in arguments:
                 from .record_retirement import restore_in_transaction
                 return restore_in_transaction(db, context, source_envelope=source,
+                    rebuild_inputs=rebuild, publish=publish, **arguments)
+            if "retire_target_id" in arguments:
+                from .record_retirement import curator_retire_in_transaction
+                return curator_retire_in_transaction(db, context, source_envelope=source,
                     rebuild_inputs=rebuild, publish=publish, **arguments)
             if "retirement_decision" in arguments:
                 from .record_retirement import decide_in_transaction

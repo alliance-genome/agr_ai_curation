@@ -1,4 +1,6 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import MoreVertIcon from '@mui/icons-material/MoreVert'
+import { IconButton, Menu, MenuItem, Stack } from '@mui/material'
 
 import { getCurationAdapterEditorPack } from '@/features/curation/adapters'
 import {
@@ -10,6 +12,7 @@ import type {
   CurationCandidate,
   CurationDraftField,
   DomainEnvelopeEvidenceAnchorProjection,
+  RetirableRecord,
 } from '@/features/curation/types'
 import {
   useCurationWorkspaceAutosave,
@@ -36,6 +39,7 @@ import HorizontalGridEvidencePopover, {
 import HorizontalGridFieldEditorDialog from './HorizontalGridFieldEditorDialog'
 import HorizontalGridOverrideEditorDialog from './HorizontalGridOverrideEditorDialog'
 import HorizontalGridValidationPreviewRowActions from './HorizontalGridValidationPreviewRowActions'
+import RemoveRecordDialog from './RemoveRecordDialog'
 import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
 import type { HorizontalGridModel } from './horizontalGridModel'
 import {
@@ -120,6 +124,21 @@ function canonicalFieldForCell(
   return { candidate, field }
 }
 
+interface RowMenuTarget {
+  anchorEl: HTMLElement
+  label: string
+  record: RetirableRecord
+}
+
+interface RemoveRecordTarget {
+  label: string
+  record: RetirableRecord
+}
+
+function retirableRecordKey(envelopeId: string, objectId: string): string {
+  return JSON.stringify([envelopeId, objectId])
+}
+
 export default function InteractiveHorizontalCurationGrid({
   model,
   onReviewChanged,
@@ -130,6 +149,7 @@ export default function InteractiveHorizontalCurationGrid({
     candidates,
     session,
     setActiveCandidate,
+    workspace,
   } = useCurationWorkspaceContext()
   const autosave = useCurationWorkspaceAutosave()
   const [editingTarget, setEditingTarget] = useState<EditingTarget | null>(null)
@@ -137,6 +157,29 @@ export default function InteractiveHorizontalCurationGrid({
   const [overrideError, setOverrideError] = useState<string | null>(null)
   const [overrideSaving, setOverrideSaving] = useState(false)
   const [evidenceTarget, setEvidenceTarget] = useState<HorizontalGridEvidencePopoverTarget | null>(null)
+  const [rowMenuTarget, setRowMenuTarget] = useState<RowMenuTarget | null>(null)
+  const [removeTarget, setRemoveTarget] = useState<RemoveRecordTarget | null>(null)
+  const retirableByKey = useMemo(() => {
+    const index = new Map<string, RetirableRecord>()
+    for (const record of workspace.retirable_records ?? []) {
+      index.set(retirableRecordKey(record.envelope_id, record.object_id), record)
+    }
+    return index
+  }, [workspace.retirable_records])
+  const activeRemoveRecord = removeTarget
+    ? retirableByKey.get(
+        retirableRecordKey(
+          removeTarget.record.envelope_id,
+          removeTarget.record.object_id,
+        ),
+      ) ?? null
+    : null
+
+  useEffect(() => {
+    if (removeTarget && !activeRemoveRecord) {
+      setRemoveTarget(null)
+    }
+  }, [activeRemoveRecord, removeTarget])
   const [validationPreview, setValidationPreview] = useState<ValidationPreviewState>(() => ({
     model,
     notice: '',
@@ -404,34 +447,73 @@ export default function InteractiveHorizontalCurationGrid({
     />
   ), [activeCandidateId, selectCandidate])
 
-  const renderRowActions = useCallback((row: HorizontalGridModel['rows'][number]) => (
-    <HorizontalGridValidationPreviewRowActions
-      onValidate={() => {
-        selectCandidate(row.candidateId)
-        setValidationPreview((current) => {
-          const overrides = new Map(
-            current.model === model
-              ? current.overrides
-              : EMPTY_VALIDATION_PREVIEW_OVERRIDES,
-          )
-          for (const cell of row.cells) {
-            if (cell.hasField && cell.state !== null) {
-              overrides.set(
-                horizontalGridValidationPreviewKey(row.candidateId, cell.fieldPath),
-                'resolved',
+  const renderRowActions = useCallback((row: HorizontalGridModel['rows'][number]) => {
+    const { envelopeId, identityLabel, objectId } = row.contextCell.value
+    const retirableRecord = envelopeId && objectId
+      ? retirableByKey.get(retirableRecordKey(envelopeId, objectId)) ?? null
+      : null
+
+    return (
+      <Stack
+        direction="row"
+        spacing={1}
+        sx={{ alignItems: 'center', justifyContent: 'center' }}
+      >
+        <HorizontalGridValidationPreviewRowActions
+          onValidate={() => {
+            selectCandidate(row.candidateId)
+            setValidationPreview((current) => {
+              const overrides = new Map(
+                current.model === model
+                  ? current.overrides
+                  : EMPTY_VALIDATION_PREVIEW_OVERRIDES,
               )
+              for (const cell of row.cells) {
+                if (cell.hasField && cell.state !== null) {
+                  overrides.set(
+                    horizontalGridValidationPreviewKey(row.candidateId, cell.fieldPath),
+                    'resolved',
+                  )
+                }
+              }
+              return {
+                model,
+                notice: `${identityLabel} marked curator validated for this preview only. No validation was run or saved.`,
+                overrides,
+              }
+            })
+          }}
+          row={row}
+        />
+        {retirableRecord ? (
+          <IconButton
+            aria-expanded={
+              rowMenuTarget?.record.envelope_id === retirableRecord.envelope_id
+              && rowMenuTarget?.record.target_id === retirableRecord.target_id
+                ? 'true'
+                : undefined
             }
-          }
-          return {
-            model,
-            notice: `${row.contextCell.value.identityLabel} marked curator validated for this preview only. No validation was run or saved.`,
-            overrides,
-          }
-        })
-      }}
-      row={row}
-    />
-  ), [model, selectCandidate])
+            aria-haspopup="menu"
+            aria-label={`More actions for ${identityLabel}`}
+            onClick={(event) => {
+              event.stopPropagation()
+              selectCandidate(row.candidateId)
+              setRowMenuTarget({
+                anchorEl: event.currentTarget,
+                label: identityLabel,
+                record: retirableRecord,
+              })
+            }}
+            size="small"
+            sx={{ color: 'text.secondary', p: 0.25, position: 'relative', zIndex: 1 }}
+            title="More actions"
+          >
+            <MoreVertIcon fontSize="small" />
+          </IconButton>
+        ) : null}
+      </Stack>
+    )
+  }, [model, retirableByKey, rowMenuTarget, selectCandidate])
 
   return (
     <>
@@ -513,6 +595,42 @@ export default function InteractiveHorizontalCurationGrid({
           onSelectValue={() => setOverrideError(null)}
           open
           targets={overrideTargets}
+        />
+      ) : null}
+      <Menu
+        anchorEl={rowMenuTarget?.anchorEl ?? null}
+        anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
+        onClose={() => setRowMenuTarget(null)}
+        open={rowMenuTarget !== null}
+        transformOrigin={{ horizontal: 'right', vertical: 'top' }}
+      >
+        <MenuItem
+          onClick={() => {
+            if (!rowMenuTarget) return
+            const target = rowMenuTarget
+            setRowMenuTarget(null)
+            setRemoveTarget({ label: target.label, record: target.record })
+          }}
+          sx={{ color: 'error.main' }}
+        >
+          Remove record...
+        </MenuItem>
+      </Menu>
+      {removeTarget && activeRemoveRecord ? (
+        <RemoveRecordDialog
+          beforeChange={async () => {
+            if (!await autosave.flush()) {
+              throw new Error('Save your current edits before removing a record.')
+            }
+          }}
+          key={`${activeRemoveRecord.envelope_id}:${activeRemoveRecord.target_id}`}
+          onChanged={async () => {
+            await onReviewChanged?.()
+          }}
+          onClose={() => setRemoveTarget(null)}
+          open
+          record={activeRemoveRecord}
+          recordLabel={removeTarget.label}
         />
       ) : null}
     </>

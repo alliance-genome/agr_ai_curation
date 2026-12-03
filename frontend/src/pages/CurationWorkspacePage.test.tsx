@@ -40,6 +40,12 @@ const serviceMocks = vi.hoisted(() => ({
   waiveCurationValidationFinding: vi.fn(),
   focusGrid: vi.fn(),
   showPdf: vi.fn(),
+  retireRecord: vi.fn(),
+}))
+
+vi.mock('@/features/curation/services/validationHistoryService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/curation/services/validationHistoryService')>(),
+  retireRecord: serviceMocks.retireRecord,
 }))
 
 vi.mock('@/features/curation/services/curationWorkspaceService', () => ({
@@ -1861,5 +1867,109 @@ describe('CurationWorkspacePage', () => {
 
     expect(screen.getByTestId('location-state')).toHaveTextContent('"launchedFromInventory":true')
     expect(screen.getByTestId('location-state')).toHaveTextContent('"note":"preserve-this-state"')
+  })
+
+  it('falls back cleanly to a remaining candidate when the active candidate is retired', async () => {
+    const initial = buildWorkspace()
+    initial.active_candidate_id = 'candidate-pending'
+    initial.session.current_candidate_id = 'candidate-pending'
+    initial.candidates = initial.candidates.map((candidate) => (
+      candidate.candidate_id === 'candidate-pending'
+        ? {
+            ...candidate,
+            projection_ref: {
+              envelope_id: 'env-1',
+              object_id: 'obj-pending',
+              envelope_revision: 1,
+            },
+          }
+        : candidate
+    ))
+    initial.review_rows = [{
+      envelope_id: 'env-1',
+      envelope_revision: 1,
+      row_count: 1,
+      rows: [{
+        envelope_id: 'env-1',
+        envelope_revision: 1,
+        object_id: 'obj-pending',
+        domain_pack_id: 'generic',
+        domain_pack_version: '1.0.0',
+        object_type: 'annotation',
+        object_role: 'curatable_unit',
+        status: 'draft',
+        validation_state: 'unresolved',
+        projection_type: 'workspace_review_row',
+        projection_key: 'obj-pending',
+        display_label: 'Pending candidate',
+        secondary_label: null,
+        summary_fields: [],
+        schema_provider: 'fixture-schema',
+        schema_ref: {},
+        object_model_ref: {},
+        model_field_ref: {},
+        metadata: {},
+      }],
+    }]
+    initial.retirable_records = [{
+      envelope_id: 'env-1',
+      object_id: 'obj-pending',
+      target_id: 'target-pending',
+      version: 0,
+      review: 'pending',
+    }]
+
+    const afterRetire: CurationWorkspace = {
+      ...initial,
+      active_candidate_id: null,
+      session: {
+        ...initial.session,
+        current_candidate_id: null,
+        progress: {
+          ...initial.session.progress,
+          total_candidates: 1,
+          pending_candidates: 0,
+        },
+      },
+      candidates: initial.candidates.filter((c) => c.candidate_id !== 'candidate-pending'),
+      review_rows: [],
+      retirable_records: [],
+      retired_records: [{
+        envelope_id: 'env-1',
+        object_id: 'obj-pending',
+        target_id: 'target-pending',
+        version: 1,
+        reason: 'Not from this study',
+        retired_by: 'curator',
+        actor: { type: 'curator', id: 'curator-1' },
+        original: { fact_id: 'target-pending', sha256: 'a' },
+        proposal: null,
+        retirement: { fact_id: 'ret-1', sha256: 'b' },
+      }],
+    }
+
+    serviceMocks.fetchCurationWorkspace
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(afterRetire)
+    serviceMocks.retireRecord.mockResolvedValue({ decision: 'retire', retired: true, publication: { ready: true } })
+
+    const { queryClient } = renderPage('/curation/session-1/candidate-pending')
+
+    const moreButton = await screen.findByRole('button', { name: 'More actions for Pending candidate' })
+    fireEvent.click(moreButton)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const dialog = screen.getByRole('dialog', { name: 'Remove record' })
+    fireEvent.change(within(dialog).getByLabelText(/Reason for removing/i), {
+      target: { value: 'Not from this study' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Remove record' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/candidate-accepted')
+    })
+    const cached = queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
+    expect(cached?.active_candidate_id).toBe('candidate-accepted')
+    expect(screen.getByText('Retired records (1)')).toBeInTheDocument()
   })
 })

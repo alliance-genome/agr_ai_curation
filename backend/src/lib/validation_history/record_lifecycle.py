@@ -25,6 +25,10 @@ def records(db, artifact_id):
     return result
 
 
+def active_records(db, artifact_id):
+    return [record for record in records(db, artifact_id) if record["active"]]
+
+
 def retired_records(db, artifact_id):
     result = []
     for record in records(db, artifact_id):
@@ -34,15 +38,20 @@ def retired_records(db, artifact_id):
             ValidationFact.artifact_id == artifact_id, ValidationFact.target_id == record["target_id"],
             ValidationFact.kind == "record_retirement_decision").order_by(ValidationFact.sequence.desc()).limit(1))
         if fact is None:
-            continue  # Other lifecycle actions are not supervisor retirement proposals.
+            continue  # Other lifecycle actions are not recorded retirements.
         body = store._content(db, fact)
         if body["identity"]["decision"] not in RETIRING_DECISIONS:
             raise store.HistoryConflict("Retired record has no approving disposition")
-        proposal = None  # The review actor retired it itself; no extractor recommendation exists.
+        proposal = None  # The review actor or curator retired it directly; no extractor recommendation exists.
         if body["identity"]["decision"] == "approve":
             found = store._fact(db, artifact_id, fact.parent_id, kind="extraction_contribution")
             proposal = {"fact_id": found.id, "sha256": found.body_sha}
-        result.append({**record, "retirement": {"fact_id": fact.id, "sha256": fact.body_sha},
+        actor = body["identity"].get("actor")
+        retired_by = ("curator" if (actor or {}).get("type") == "curator" or body.get("origin") == "curator"
+                      else "extractor_recommendation" if body["identity"]["decision"] == "approve"
+                      else "review")
+        result.append({**record, "retired_by": retired_by, "actor": actor,
+                       "retirement": {"fact_id": fact.id, "sha256": fact.body_sha},
                        "proposal": proposal,
                        "original": {"fact_id": record["target_id"], "sha256": store._fact(db, artifact_id, record["target_id"]).body_sha}})
     return result

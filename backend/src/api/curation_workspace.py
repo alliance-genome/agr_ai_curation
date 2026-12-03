@@ -99,7 +99,12 @@ from src.schemas.curation_prep import (
     CurationPrepChatRunRequest,
     CurationPrepChatRunResponse,
 )
-from src.schemas.workspace_review import WorkspaceReviewRequest, WorkspaceReviewDecisionRequest, WorkspaceRecordRestoreRequest
+from src.schemas.workspace_review import (
+    WorkspaceRecordRestoreRequest,
+    WorkspaceRecordRetireRequest,
+    WorkspaceReviewDecisionRequest,
+    WorkspaceReviewRequest,
+)
 from src.schemas.curation_workspace import (
     CurationBulkAcceptRequest,
     CurationBulkAcceptResponse,
@@ -1329,6 +1334,7 @@ async def get_candidate_validation_history_detail(
 
 
 def _workspace_review_error(error):
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
     from src.lib.validation_history.store import HistoryAccessError, HistoryConflict
     from src.lib.validation_review.admission import (
         CURATOR_REVALIDATION_REQUIRED, CURATOR_REVALIDATION_WORDING, REVIEW_SYSTEM_ERROR_DETAIL,
@@ -1336,6 +1342,8 @@ def _workspace_review_error(error):
     )
     if isinstance(error, HistoryAccessError):
         raise HTTPException(403, 'Workspace review unavailable') from error
+    if isinstance(error, StaleDomainEnvelopeRevisionError):
+        raise HTTPException(409, 'Workspace envelope changed; refresh and try again') from error
     if isinstance(error, ReviewStopped) and error.reason == SOURCE_PROJECTION_INVALID:
         # A system error, not a conflict to refresh; it was logged and reported where
         # it was raised, and its code name is not curator text.
@@ -1451,16 +1459,31 @@ async def get_active_workspace_review_operations(
         _workspace_review_error(error)
 
 
+@router.post('/envelopes/{envelope_id}/retire-record', dependencies=[Depends(visible_envelope_in_path)])
+async def retire_workspace_record(envelope_id: str, request: WorkspaceRecordRetireRequest,
+                                  user: dict = get_auth_dependency()) -> dict:
+    import asyncio
+    from src.lib.curation_workspace.record_retirement_service import retire
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
+    await provision_user_async(principal_from_claims(user))
+    try:
+        return await asyncio.to_thread(retire, envelope_id, owner_id=_require_current_user_id(user),
+            request=request, groups=_authenticated_active_groups(user))
+    except (ValueError, StaleDomainEnvelopeRevisionError) as error:
+        _workspace_review_error(error)
+
+
 @router.post('/envelopes/{envelope_id}/restore-record', dependencies=[Depends(visible_envelope_in_path)])
 async def restore_workspace_record(envelope_id: str, request: WorkspaceRecordRestoreRequest,
                                    user: dict = get_auth_dependency()) -> dict:
     import asyncio
     from src.lib.curation_workspace.record_retirement_service import restore
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
     await provision_user_async(principal_from_claims(user))
     try:
         return await asyncio.to_thread(restore, envelope_id, owner_id=_require_current_user_id(user),
             request=request, groups=_authenticated_active_groups(user))
-    except ValueError as error:
+    except (ValueError, StaleDomainEnvelopeRevisionError) as error:
         _workspace_review_error(error)
 
 

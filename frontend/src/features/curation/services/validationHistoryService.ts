@@ -94,6 +94,11 @@ export function fetchActiveReviewOperations(sessionId: string, signal?: AbortSig
 }
 
 
+export function retireRecord(envelopeId: string, targetId: string, version: number, reason: string, requestId: string) {
+  return command<unknown>(`envelopes/${encodeURIComponent(envelopeId)}/retire-record`, {
+    target_id: targetId, expected_version: version, reason, request_id: requestId,
+  })
+}
 export function restoreRecord(envelopeId: string, targetId: string, version: number, reason: string, requestId: string) {
   return command<unknown>(`envelopes/${encodeURIComponent(envelopeId)}/restore-record`, {
     target_id: targetId, expected_version: version, reason, request_id: requestId,

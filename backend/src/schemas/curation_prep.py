@@ -431,6 +431,14 @@ class CurationPrepChatPreviewResponse(CurationPrepBaseModel):
         default_factory=list,
         description="Reasons the prep run cannot start yet",
     )
+    pending_records: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Pending extracted records currently blocking preparation, with retirement metadata",
+    )
+    retired_records: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Retired extracted records with saved history and restoration metadata",
+    )
 
 
 class CurationPrepChatRunRequest(CurationPrepBaseModel):
