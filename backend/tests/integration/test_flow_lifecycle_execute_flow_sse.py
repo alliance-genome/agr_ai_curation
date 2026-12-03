@@ -511,6 +511,7 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
     client, test_db, get_auth_mock, monkeypatch, request, domain_finalizer, tools_module, agent_key,
 ):
     """Exercise real result persistence, envelope checkpoint, and durable chat replay."""
+    from src.lib.config.groups_loader import get_provider_to_group_mapping
     from src.lib.curation_workspace.extraction_results import build_extraction_envelope_candidate
     from src.lib.curation_workspace.models import (
         CurationExtractionResultRecord, DomainEnvelopeModel, DomainEnvelopeHistory,
@@ -549,7 +550,8 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
     request.addfinalizer(cleanup_persisted_fixture)
     # The fixture PDF belongs to the authenticated caller, as in real flow runs.
     principal = asyncio.run(get_auth_mock.get_user())
-    monkeypatch.setattr(principal, "groups", ["FlyBaseCurator"])
+    provider_group, expected_group_id = next(iter(get_provider_to_group_mapping().items()))
+    monkeypatch.setattr(principal, "groups", [provider_group])
     owner = User(auth_sub=principal.uid, is_active=True)
     test_db.add(owner)
     test_db.flush()
@@ -597,7 +599,7 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
             monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
             if domain_finalizer == "topic_entity_tag":
                 # This direct call bypasses the SDK tool that binds the authenticated groups.
-                assert kwargs["active_groups"] == ["FB"]
+                assert kwargs["active_groups"] == [expected_group_id]
                 monkeypatch.setattr(tools, "get_current_active_groups", lambda: tuple(kwargs["active_groups"]))
             assert getattr(tools, f"_finalize_{domain_finalizer}_extraction_impl")([]).status == "ok"
             finalization = workspace.finalization
