@@ -30,6 +30,7 @@ from src.api.curation_workspace_access import (
     require_current_user_id as _require_current_user_id,
 )
 from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile
+from src.lib.curation_workspace.session_serializers import CurationCandidateEnvelopeMissingError
 from src.lib.curation_workspace.bootstrap_service import (
     bootstrap_document_session,
     create_manual_session,
@@ -182,6 +183,17 @@ router = APIRouter(prefix="/api/curation-workspace", tags=["Curation Workspace"]
 _MutationResult = TypeVar("_MutationResult")
 
 
+@contextmanager
+def _candidate_envelope_errors():
+    try:
+        yield
+    except CurationCandidateEnvelopeMissingError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": str(exc), "candidate_id": str(exc.candidate_id)},
+        ) from exc
+
+
 def _run_curation_mutation(
     db: Session,
     mutation: Callable[[], _MutationResult],
@@ -189,7 +201,8 @@ def _run_curation_mutation(
     """Own the HTTP transaction around a shared-session mutation helper."""
 
     try:
-        result = mutation()
+        with _candidate_envelope_errors():
+            result = mutation()
         db.commit()
         return result
     except EnvelopeIntegrityError as exc:
@@ -703,7 +716,7 @@ async def get_review_session(
     # still happens on the loop after this returns.
     owner_sub = _require_current_user_id(user)
     if include_workspace:
-        with _review_row_errors():
+        with _review_row_errors(), _candidate_envelope_errors():
             return await run_in_threadpool(
                 get_session_workspace, db, session_id, owner_sub=owner_sub,
                 active_group_ids=_authenticated_active_groups(user), user_id=acting_user.id,
