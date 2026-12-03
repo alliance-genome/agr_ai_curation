@@ -9,6 +9,7 @@ These tests exercise a larger-scope path:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from contextlib import contextmanager
@@ -507,7 +508,7 @@ def test_execute_flow_persists_durable_history_and_replays_completed_turn(client
     ],
 )
 def test_execute_flow_saves_and_replays_finalized_empty_extraction(
-    client, test_db, monkeypatch, request, domain_finalizer, tools_module, agent_key,
+    client, test_db, get_auth_mock, monkeypatch, request, domain_finalizer, tools_module, agent_key,
 ):
     """Exercise real result persistence, envelope checkpoint, and durable chat replay."""
     from src.lib.curation_workspace.extraction_results import build_extraction_envelope_candidate
@@ -519,13 +520,15 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
     from src.lib.openai_agents.extraction_builder_workspace import (
         ExtractionBuilderWorkspace, build_internal_extraction_result_event,
     )
+    from src.models.sql.agent_run_history import AgentHistoryEvent
     from src.models.sql.pdf_document import PDFDocument
     from src.models.sql.user import User
+    from src.models.sql.validation_history import ValidationCheckpoint
 
     tables = {
         model.__table__ for model in (
-            CurationExtractionResultRecord, DomainEnvelopeModel, DomainEnvelopeHistory,
-            DomainEnvelopeObject, DomainEnvelopeProjectionIndex, DomainValidationFinding,
+            AgentHistoryEvent, CurationExtractionResultRecord, DomainEnvelopeModel, DomainEnvelopeHistory,
+            DomainEnvelopeObject, DomainEnvelopeProjectionIndex, DomainValidationFinding, ValidationCheckpoint,
         )
     }
     _create_test_tables(test_db, tables)
@@ -545,7 +548,9 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
 
     request.addfinalizer(cleanup_persisted_fixture)
     # The fixture PDF belongs to the authenticated caller, as in real flow runs.
-    owner = User(auth_sub="test_valid_user_00u1abc2def4", is_active=True)
+    principal = asyncio.run(get_auth_mock.get_user())
+    monkeypatch.setattr(principal, "groups", ["FlyBaseCurator"])
+    owner = User(auth_sub=principal.uid, is_active=True)
     test_db.add(owner)
     test_db.flush()
     test_db.add(new_paper(id=document_id, user_id=owner.id, filename="empty-fixture.pdf",
@@ -590,6 +595,10 @@ def test_execute_flow_saves_and_replays_finalized_empty_extraction(
                                                    agent_id=agent_key)
             monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
             monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
+            if domain_finalizer == "topic_entity_tag":
+                # This direct call bypasses the SDK tool that binds the authenticated groups.
+                assert kwargs["active_groups"] == ["FB"]
+                monkeypatch.setattr(tools, "get_current_active_groups", lambda: tuple(kwargs["active_groups"]))
             assert getattr(tools, f"_finalize_{domain_finalizer}_extraction_impl")([]).status == "ok"
             finalization = workspace.finalization
             assert finalization is not None
