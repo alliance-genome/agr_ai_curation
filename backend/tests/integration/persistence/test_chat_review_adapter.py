@@ -560,6 +560,8 @@ async def test_chat_source_checkpoint_and_prep_share_identity_before_and_after_r
         scope.owner_id, scope.document_id, scope.session_id,
         uuid4().hex, supervisor, (), "Unrelated question",
     )
+    assert await later.resume() == []
+    assert len(reviewer_calls) == expected_calls
     assert later.review_notes() == chat.review_notes()
     assert later.review_notes(current_turn_only=True) == []
     assert later.render_review_notes(current_turn_only=True) == ""

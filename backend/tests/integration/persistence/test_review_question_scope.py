@@ -90,6 +90,17 @@ async def test_a_later_turn_reviews_an_earlier_result_against_that_results_own_q
     assert [item["user_request"] for item in inputs] == [TRANSGENIC], "not the later turn's allele question"
     outcome, = later.supervisor_handoff()["review_outcomes"]
     assert outcome["question"] == TRANSGENIC, "the supervisor sees which question a resumed outcome answered"
+    # The first summary belongs to the recovery turn. A third turn still finds it by episode.
+    saved = later.review_notes()
+    third = _later_turn(later, "Another question")
+    assert await third.resume() == []
+    assert [item["user_request"] for item in inputs] == [TRANSGENIC]
+    assert third.review_notes() == saved
+    # Finishing the older episode must not hide another extraction in this session.
+    await _receive(third, scope)
+    await third.resume()
+    assert [item["user_request"] for item in inputs] == [TRANSGENIC, third.user_request]
+    assert third.review_notes(current_turn_only=True)[0]["episode_id"] != saved[0]["episode_id"]
 
 
 @pytest.mark.asyncio

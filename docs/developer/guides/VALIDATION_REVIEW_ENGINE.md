@@ -552,7 +552,7 @@ plans, coverage grants, executable validator configuration and supervisor phases
 Expected budget/deadline stops are pending outcomes; operational failures use the
 existing sanitized reporting owner.
 
-After each reviewer run, continuation starts another run only for a unit some
+Before the first reviewer run and each continuation, the ledger must identify a unit some
 review action can still change (`continuation.classify`): one the reviewer can decide
 now (`continuation.decidable`, computed from `continuation.review_subjects`; the packet
 uses the same test to offer an unreviewed validator answer again, while its other
@@ -588,8 +588,11 @@ error that stopped a save) carry no `pending` list and keep the "Review paused"
 notice; a reason whose code name reads as internals has plain wording
 (`chat.PAUSE_WORDING`).
 
-A chat turn also resumes the session's earlier unfinished reviews. Each result is
-reviewed against its own question, never the current turn's:
+A new chat turn resumes an earlier episode only if it still needs review and has
+no saved `review_supervisor_summary` for that episode. A saved summary closes
+automatic review even when the reviewer left records pending for the curator or
+the review ended at a handled stop. The summary and its original notes remain
+available in the session. Each resumed chat result is reviewed against its own question.
 `ChatReview.review_request` reads the stored user message of the result's
 `chat_review.operation_turn_id`, and a missing message (or chat) refuses the review
 with a history conflict instead of guessing. The supervisor handoff names each
@@ -638,7 +641,7 @@ history facts, keyed by result, episode, actor and durable chat turn. Direct
 presentation and replay include the latest saved explanation; named-supervisor
 handoffs carry it even when a continuation invokes no extractor. Reconnecting
 the same completed review turn reuses that outcome without calling the reviewer
-again. A new curator turn can continue the same episode without resetting budgets.
+again. When a later turn recovers an interrupted episode, its original budgets still apply.
 Explicit Stop produces a saved interruption notice rather than a provider-error
 alert. Restored chat badges are labelled as status at the time of the response;
 current delivery and authenticated replay still read readiness from the ledger.
