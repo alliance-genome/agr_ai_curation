@@ -23,6 +23,7 @@ import {
   DEFAULT_PROVIDER_LABEL,
   FILE_REMOVAL_REFUSAL_TEXT,
   LIBRARY_ADD_TEXT,
+  LIBRARY_DOWNLOAD_TEXT,
   LIBRARY_FILES_COLUMN_TEXT,
   LIBRARY_REMOVE_TEXT,
   LISTING_REFUSAL_TEXT,
@@ -35,6 +36,9 @@ import {
   UNRECOGNIZED_FILE_TEXT,
   addFilesButtonText,
   addFilesRefusalText,
+  downloadFileAriaLabel,
+  downloadFileFailedText,
+  downloadFileUnavailableText,
   duplicateCopiesText,
   fewCharactersNote,
   fileNoLongerChoosableText,
@@ -43,6 +47,9 @@ import {
   filesCountAriaLabel,
   formatByteLimit,
   formatSupplementWaitEndTime,
+  paperFileDownloadLabel,
+  paperFileDownloadTooltip,
+  supplementalFilesDownloadNoticeText,
   importWithSupplementsButtonText,
   listingRefusalText,
   notShownText,
@@ -632,5 +639,19 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
     expect(filesCountAriaLabel(1)).toBe('1 file')
     expect(filesCountAriaLabel(5)).toBe('5 files')
     expect(TRY_AGAIN_BUTTON_TEXT).toBe('Try again')
+  })
+
+  it('formats per-file download labels, tooltips, errors, and Row Download dialog supplemental notices', () => {
+    expect(paperFileDownloadLabel('local_pdf')).toBe('Download PDF')
+    expect(paperFileDownloadTooltip('local_pdf')).toBe('Download original PDF')
+    expect(paperFileDownloadLabel('text')).toBe('Download .md')
+    expect(paperFileDownloadTooltip('text')).toBe('Download converted Markdown text')
+    expect(downloadFileAriaLabel('paper.pdf', 'local_pdf')).toBe('Download PDF for paper.pdf')
+    expect(downloadFileAriaLabel('Table_S1.xlsx', 'text')).toBe('Download .md for Table_S1.xlsx')
+    expect(downloadFileUnavailableText('paper.pdf')).toBe('paper.pdf is not available to download.')
+    expect(downloadFileFailedText('Table_S1.xlsx')).toBe('Could not download Table_S1.xlsx.')
+    expect(LIBRARY_DOWNLOAD_TEXT.openFilesInDetailsButton).toBe('Open Files in Details')
+    expect(supplementalFilesDownloadNoticeText(1)).toBe('This paper also has 1 supplemental file.')
+    expect(supplementalFilesDownloadNoticeText(3)).toBe('This paper also has 3 supplemental files.')
   })
 })

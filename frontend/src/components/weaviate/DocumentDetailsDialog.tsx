@@ -45,6 +45,7 @@ interface DocumentDetailsDialogProps {
   open: boolean;
   documentId: string | null;
   documentSummary?: DocumentSummary;
+  focusSection?: 'files' | null;
   onClose: () => void;
   onDelete?: (id: string) => Promise<void> | void;
   onReembed?: (id: string) => Promise<void> | void;
@@ -103,6 +104,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   open,
   documentId,
   documentSummary,
+  focusSection = null,
   onClose,
   onDelete,
   onReembed,
@@ -116,6 +118,8 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const [deleting, setDeleting] = React.useState(false);
   const deleteInFlightRef = React.useRef(false);
   const deleteConfirmConsumedRef = React.useRef(true);
+  const filesSectionRef = React.useRef<HTMLDivElement | null>(null);
+  const focusedFilesForDocRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (!open) {
@@ -155,6 +159,22 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const details = data ?? placeholderData ?? null;
   const fetchErrorMessage = error instanceof Error ? error.message : null;
   const isInitialLoading = !details && (isLoading || isFetching);
+
+  React.useEffect(() => {
+    if (!open || focusSection !== 'files') {
+      focusedFilesForDocRef.current = null;
+      return;
+    }
+    if (!documentId || !details || !filesSectionRef.current) {
+      return;
+    }
+    if (focusedFilesForDocRef.current === documentId) {
+      return;
+    }
+    focusedFilesForDocRef.current = documentId;
+    filesSectionRef.current.scrollIntoView?.({ block: 'nearest' });
+    filesSectionRef.current.focus?.({ preventScroll: true });
+  }, [open, focusSection, documentId, details]);
 
   const handleManualRefresh = React.useCallback(() => {
     if (!documentId) {
@@ -381,14 +401,16 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
               </Grid>
               {documentId && (
                 <Grid size={12}>
-                  <DocumentFilesSection
-                    documentId={documentId}
-                    providerLabel={listedProviderLabel(sourceProvenance)}
-                    providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
-                    processingStatus={processingStatusCurrent}
-                    open={open}
-                    onFilesChanged={handleFilesChanged}
-                  />
+                  <Box ref={filesSectionRef} tabIndex={-1} sx={{ outline: 'none' }}>
+                    <DocumentFilesSection
+                      documentId={documentId}
+                      providerLabel={listedProviderLabel(sourceProvenance)}
+                      providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
+                      processingStatus={processingStatusCurrent}
+                      open={open}
+                      onFilesChanged={handleFilesChanged}
+                    />
+                  </Box>
                 </Grid>
               )}
               <Grid size={12}>

@@ -237,6 +237,7 @@ describe('PdfViewer with a paper\'s files', () => {
         role: index === 0 ? 'main' as const : 'supplement' as const,
         display_name: `Table_S${index + 1}.xlsx`,
         tab_order: index,
+        download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/aaaaaaaa-0000-0000-0000-0000000001${String(index).padStart(2, '0')}/download`,
         text_url: textUrl(DOCUMENT_ID, `aaaaaaaa-0000-0000-0000-0000000001${String(index).padStart(2, '0')}`),
       }))
     }

@@ -22,6 +22,8 @@ export interface ViewerFile {
   page_count: number | null
   /** The file's PDF bytes; only for a ready PDF file. */
   content_url: string | null
+  /** Attachment URL for a ready local PDF or converted Markdown file. */
+  download_url: string | null
   /** The file's display blocks; only for a ready text file. */
   text_url: string | null
 }
@@ -131,6 +133,10 @@ export function isPdfDisplayMode(mode: ViewerFileDisplayMode): boolean {
   return mode === 'local_pdf' || mode === 'provider_pdf_proxy'
 }
 
+export function isDownloadableDisplayMode(mode: ViewerFileDisplayMode): mode is 'local_pdf' | 'text' {
+  return mode === 'local_pdf' || mode === 'text'
+}
+
 export function isPdfFile(file: ViewerFile): boolean {
   return isPdfDisplayMode(file.display_mode)
 }
@@ -158,6 +164,7 @@ export function parseViewerFile(value: unknown): ViewerFile {
     tab_order: tabOrder,
     page_count: pageCount,
     content_url: requireNullableString(value, 'content_url'),
+    download_url: requireNullableString(value, 'download_url'),
     text_url: requireNullableString(value, 'text_url'),
   }
 
@@ -168,6 +175,9 @@ export function parseViewerFile(value: unknown): ViewerFile {
   }
   if (file.content_url !== null && (!pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready PDF file has a content URL')
+  }
+  if (file.download_url !== null && (!isDownloadableDisplayMode(file.display_mode) || file.status !== 'ready')) {
+    throw new ViewerFilesContractError('Only a ready local PDF or text file has a download URL')
   }
   if (file.text_url !== null && (pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready text file has a text URL')

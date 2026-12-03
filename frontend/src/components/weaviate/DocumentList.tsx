@@ -443,6 +443,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
   const [internalSelectedIds, setInternalSelectedIds] = useState<string[]>([]);
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
+  const [detailsFocusSection, setDetailsFocusSection] = useState<'files' | null>(null);
   const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
   const [downloadDocumentId, setDownloadDocumentId] = useState<string | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -591,6 +592,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
         : null;
 
   const handleViewDetails = React.useCallback((id: string) => {
+    setDetailsFocusSection(null);
     setSelectedDocumentId(id);
     setDetailsDialogOpen(true);
   }, []);
@@ -598,6 +600,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
   const handleCloseDetails = () => {
     setDetailsDialogOpen(false);
     setSelectedDocumentId(null);
+    setDetailsFocusSection(null);
   };
 
   const handleOpenDownload = React.useCallback((id: string) => {
@@ -609,6 +612,14 @@ const DocumentList: React.FC<DocumentListProps> = ({
     setDownloadDialogOpen(false);
     setDownloadDocumentId(null);
   };
+
+  const handleOpenFilesInDetails = React.useCallback((id: string) => {
+    setDownloadDialogOpen(false);
+    setDownloadDocumentId(null);
+    setDetailsFocusSection('files');
+    setSelectedDocumentId(id);
+    setDetailsDialogOpen(true);
+  }, []);
 
   const handleOpenEdit = React.useCallback((summary: DocumentSummary) => {
     setEditDocument(summary);
@@ -1662,6 +1673,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
         open={detailsDialogOpen}
         documentId={selectedDocumentId}
         documentSummary={toDocumentSummary(liveSelectedDocument)}
+        focusSection={detailsFocusSection}
         onClose={handleCloseDetails}
         onDelete={executeDocumentDelete}
         onReembed={onReembed ? (id) => Promise.resolve(onReembed(id)) : undefined}
@@ -1680,6 +1692,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
         open={downloadDialogOpen}
         documentId={downloadDocumentId}
         onClose={handleCloseDownload}
+        onOpenFilesInDetails={handleOpenFilesInDetails}
       />
       {onMetadataUpdate && (
         <EditDocumentDialog

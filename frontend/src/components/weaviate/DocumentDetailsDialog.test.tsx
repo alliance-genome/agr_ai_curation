@@ -387,6 +387,7 @@ describe('DocumentDetailsDialog', () => {
                 tab_order: 0,
                 page_count: 5,
                 content_url: '/api/pdf-viewer/documents/doc-provider/files/file-main/content',
+                download_url: '/api/weaviate/documents/doc-provider/files/file-main/download',
                 text_url: null,
               },
               {
@@ -398,6 +399,7 @@ describe('DocumentDetailsDialog', () => {
                 tab_order: 1,
                 page_count: null,
                 content_url: null,
+                download_url: '/api/weaviate/documents/doc-provider/files/file-supp/download',
                 text_url: '/api/pdf-viewer/documents/doc-provider/files/file-supp/text',
               },
             ],

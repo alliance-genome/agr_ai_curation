@@ -57,15 +57,45 @@ describe('parseViewerFilesPayload', () => {
   })
 
   it('accepts a PDF file still being added with no page count (the payload hides the placeholder)', () => {
-    const pendingPdf = { ...FOUR_FILES_PAYLOAD.files[2], status: 'pending', page_count: null, content_url: null }
+    const pendingPdf = {
+      ...FOUR_FILES_PAYLOAD.files[2],
+      status: 'pending',
+      page_count: null,
+      content_url: null,
+      download_url: null,
+    }
 
     expect(parseViewerFile(pendingPdf).page_count).toBeNull()
   })
 
   it('rejects a page count on a PDF file that is not ready', () => {
-    const pendingPdf = { ...FOUR_FILES_PAYLOAD.files[2], status: 'pending', content_url: null }
+    const pendingPdf = { ...FOUR_FILES_PAYLOAD.files[2], status: 'pending', content_url: null, download_url: null }
 
     expect(() => parseViewerFile(pendingPdf)).toThrow(ViewerFilesContractError)
+  })
+
+  it('rejects a download URL on a non-ready or proxied file', () => {
+    const pendingWithDownload = {
+      ...FOUR_FILES_PAYLOAD.files[3],
+      download_url: '/api/weaviate/documents/d/files/f/download',
+    }
+    const proxiedWithDownload = {
+      ...FOUR_FILES_PAYLOAD.files[0],
+      display_mode: 'provider_pdf_proxy',
+    }
+
+    expect(() => parseViewerFile(pendingWithDownload)).toThrow(ViewerFilesContractError)
+    expect(() => parseViewerFile(proxiedWithDownload)).toThrow(ViewerFilesContractError)
+  })
+
+  it('accepts a ready proxied PDF with null download_url', () => {
+    const proxiedPdf = {
+      ...FOUR_FILES_PAYLOAD.files[0],
+      display_mode: 'provider_pdf_proxy',
+      download_url: null,
+    }
+
+    expect(parseViewerFile(proxiedPdf).download_url).toBeNull()
   })
 
   it('rejects a payload whose files are out of tab order', () => {

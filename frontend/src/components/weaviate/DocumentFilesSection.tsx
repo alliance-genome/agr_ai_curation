@@ -13,15 +13,19 @@ import {
   Divider,
   Paper,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
+import { Download as DownloadIcon } from '@mui/icons-material'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
+import { normalizePdfViewerDocumentUrl } from '@/components/pdfViewer/viewerDocumentUrl'
 import {
   UNNAMED_FILE_LABEL,
   fetchViewerFiles,
   fileDisplayLabel,
+  isDownloadableDisplayMode,
   isPdfFile,
   type ViewerFile,
   type ViewerFilesPayload,
@@ -60,18 +64,24 @@ import {
 import SupplementFilesList from './SupplementFilesList'
 import {
   LIBRARY_ADD_TEXT,
+  LIBRARY_DOWNLOAD_TEXT,
   LIBRARY_REMOVE_TEXT,
   LISTING_UNREADABLE_TEXT,
   OBSERVATION_TEXT,
   TRY_AGAIN_BUTTON_TEXT,
   addFilesButtonText,
   addFilesRefusalText,
+  downloadFileAriaLabel,
+  downloadFileFailedText,
+  downloadFileUnavailableText,
   duplicateCopiesText,
   fewCharactersNote,
   fileRemovalHttpErrorText,
   fileRemovalRefusalText,
   listingRefusalText,
   notShownText,
+  paperFileDownloadLabel,
+  paperFileDownloadTooltip,
   removeFileAriaLabel,
   removeFileDialogTitle,
   sourceFileStatusText,
@@ -388,42 +398,152 @@ type RemovalDialogState =
       error: FileRemovalErrorDisplay | null
     }
 
+function basenameOnly(raw: string): string {
+  const normalized = raw.replace(/\\/g, '/')
+  const segments = normalized.split('/')
+  return segments[segments.length - 1]?.trim() ?? ''
+}
+
+function parseAttachmentFilename(headerValue: string | null): string | null {
+  if (!headerValue) {
+    return null
+  }
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(headerValue)
+  if (utf8Match?.[1]) {
+    let decoded = utf8Match[1].trim()
+    try {
+      decoded = decodeURIComponent(decoded)
+    } catch {
+      // Keep raw RFC 5987 value if percent-decoding fails.
+    }
+    const base = basenameOnly(decoded)
+    if (base.length > 0) {
+      return base
+    }
+  }
+  const quotedMatch = /filename="([^"]+)"/i.exec(headerValue)
+  if (quotedMatch?.[1]) {
+    const base = basenameOnly(quotedMatch[1])
+    if (base.length > 0) {
+      return base
+    }
+  }
+  const plainMatch = /filename=([^;]+)/i.exec(headerValue)
+  if (plainMatch?.[1]) {
+    const base = basenameOnly(plainMatch[1].replace(/^["']|["']$/g, ''))
+    if (base.length > 0) {
+      return base
+    }
+  }
+  return null
+}
+
+function fallbackDownloadFilename(file: ViewerFile): string {
+  const base = basenameOnly(fileDisplayLabel(file)) || UNNAMED_FILE_LABEL
+  if (file.display_mode === 'text') {
+    const dotIndex = base.lastIndexOf('.')
+    const stem = dotIndex > 0 ? base.slice(0, dotIndex) : base
+    return `${stem}.md`
+  }
+  return base
+}
+
 function PaperFileRow({
   file,
   showRemove,
   removeDisabled,
+  downloading,
+  onDownload,
   onRequestRemove,
 }: {
   file: ViewerFile
   showRemove: boolean
   removeDisabled: boolean
+  downloading: boolean
+  onDownload: (file: ViewerFile) => void
   onRequestRemove: (file: ViewerFile) => void
 }) {
   const displayName = fileDisplayLabel(file)
+  const downloadableMode =
+    file.status === 'ready'
+    && file.download_url !== null
+    && isDownloadableDisplayMode(file.display_mode)
+      ? file.display_mode
+      : null
+  const hasActions = downloadableMode !== null || showRemove
+
   return (
-    <Box component="li" sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', py: 0.5 }}>
-      <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
-        {displayName}
-      </Typography>
-      <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} />
-      <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} />
-      <Chip
-        size="small"
-        label={STATE_TEXT[file.status]}
-        color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
-      />
-      {showRemove ? (
-        <Button
-          size="small"
-          color="error"
-          variant="text"
-          disabled={removeDisabled}
-          aria-label={removeFileAriaLabel(displayName)}
-          onClick={() => onRequestRemove(file)}
-          sx={{ ml: 'auto', minWidth: 'auto', px: 1 }}
+    <Box component="li" sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 0.5 }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0, flex: 1 }}>
+        <Typography
+          variant="body2"
+          noWrap
+          title={displayName}
+          sx={{
+            fontWeight: 600,
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
         >
-          {LIBRARY_REMOVE_TEXT.buttonLabel}
-        </Button>
+          {displayName}
+        </Typography>
+        <Chip size="small" variant="outlined" label={ROLE_TEXT[file.role]} sx={{ flexShrink: 0 }} />
+        <Chip size="small" variant="outlined" label={isPdfFile(file) ? 'PDF' : 'Text'} sx={{ flexShrink: 0 }} />
+        <Chip
+          size="small"
+          label={STATE_TEXT[file.status]}
+          color={file.status === 'ready' ? 'success' : file.status === 'failed' ? 'error' : 'default'}
+          sx={{ flexShrink: 0 }}
+        />
+      </Box>
+      {hasActions ? (
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.5,
+            flexShrink: 0,
+            whiteSpace: 'nowrap',
+            ml: 'auto',
+          }}
+        >
+          {downloadableMode !== null ? (
+            <Tooltip title={paperFileDownloadTooltip(downloadableMode)}>
+              <span>
+                <Button
+                  size="small"
+                  variant="text"
+                  disabled={downloading}
+                  aria-label={downloadFileAriaLabel(displayName, downloadableMode)}
+                  startIcon={
+                    downloading
+                      ? <CircularProgress size={14} color="inherit" />
+                      : <DownloadIcon fontSize="small" />
+                  }
+                  onClick={() => onDownload(file)}
+                  sx={{ minWidth: 'auto', px: 1, whiteSpace: 'nowrap', flexShrink: 0 }}
+                >
+                  {paperFileDownloadLabel(downloadableMode)}
+                </Button>
+              </span>
+            </Tooltip>
+          ) : null}
+          {showRemove ? (
+            <Button
+              size="small"
+              color="error"
+              variant="text"
+              disabled={removeDisabled}
+              aria-label={removeFileAriaLabel(displayName)}
+              onClick={() => onRequestRemove(file)}
+              sx={{ minWidth: 'auto', px: 1, whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              {LIBRARY_REMOVE_TEXT.buttonLabel}
+            </Button>
+          ) : null}
+        </Box>
       ) : null}
     </Box>
   )
@@ -1528,6 +1648,8 @@ export default function DocumentFilesSection({
   const [removalDialog, setRemovalDialog] = useState<RemovalDialogState>(null)
   const [refreshingAfterRemoval, setRefreshingAfterRemoval] = useState(false)
   const [removalResetSeq, setRemovalResetSeq] = useState(0)
+  const [downloadingFileIds, setDownloadingFileIds] = useState<Set<string>>(() => new Set())
+  const [downloadError, setDownloadError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
   const activeDocumentIdRef = useRef(documentId)
@@ -1535,6 +1657,16 @@ export default function DocumentFilesSection({
   const onFilesChangedRef = useRef(onFilesChanged)
   onFilesChangedRef.current = onFilesChanged
   const precheckAbortControllerRef = useRef<AbortController | null>(null)
+  const downloadingFileIdsRef = useRef<Set<string>>(new Set())
+  const downloadAbortControllersRef = useRef<Map<string, AbortController>>(new Map())
+
+  const abortAllDownloads = useCallback(() => {
+    for (const controller of downloadAbortControllersRef.current.values()) {
+      controller.abort()
+    }
+    downloadAbortControllersRef.current.clear()
+    downloadingFileIdsRef.current.clear()
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
@@ -1542,15 +1674,19 @@ export default function DocumentFilesSection({
       mountedRef.current = false
       precheckAbortControllerRef.current?.abort()
       precheckAbortControllerRef.current = null
+      abortAllDownloads()
     }
-  }, [])
+  }, [abortAllDownloads])
 
   useEffect(() => {
     precheckAbortControllerRef.current?.abort()
     precheckAbortControllerRef.current = null
+    abortAllDownloads()
     setRemovalDialog(null)
     setRefreshingAfterRemoval(false)
-  }, [documentId, open])
+    setDownloadingFileIds(new Set())
+    setDownloadError(null)
+  }, [abortAllDownloads, documentId, open])
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(documentId),
@@ -1964,6 +2100,114 @@ export default function DocumentFilesSection({
     setRemovalDialog(null)
   }, [removalDialog])
 
+  const handleDownloadFile = useCallback(async (file: ViewerFile) => {
+    if (
+      file.status !== 'ready'
+      || file.download_url === null
+      || !isDownloadableDisplayMode(file.display_mode)
+    ) {
+      return
+    }
+    if (downloadingFileIdsRef.current.has(file.file_id)) {
+      return
+    }
+
+    const displayName = fileDisplayLabel(file)
+    let safeDownloadUrl: string
+    try {
+      safeDownloadUrl = normalizePdfViewerDocumentUrl(file.download_url, window.location.origin)
+    } catch {
+      setDownloadError(downloadFileFailedText(displayName))
+      return
+    }
+
+    const targetDocumentId = documentId
+    const controller = new AbortController()
+    downloadingFileIdsRef.current.add(file.file_id)
+    downloadAbortControllersRef.current.set(file.file_id, controller)
+    setDownloadError(null)
+    setDownloadingFileIds((previous) => {
+      const next = new Set(previous)
+      next.add(file.file_id)
+      return next
+    })
+
+    try {
+      const response = await fetch(safeDownloadUrl, {
+        method: 'GET',
+        credentials: 'same-origin',
+        signal: controller.signal,
+      })
+      if (
+        controller.signal.aborted
+        || !mountedRef.current
+        || activeDocumentIdRef.current !== targetDocumentId
+      ) {
+        return
+      }
+      if (!response.ok) {
+        if (response.status === 401) {
+          setDownloadError(LIBRARY_DOWNLOAD_TEXT.signInToDownload)
+        } else if (response.status === 404) {
+          setDownloadError(downloadFileUnavailableText(displayName))
+        } else {
+          setDownloadError(downloadFileFailedText(displayName))
+        }
+        return
+      }
+
+      const blob = await response.blob()
+      if (
+        controller.signal.aborted
+        || !mountedRef.current
+        || activeDocumentIdRef.current !== targetDocumentId
+      ) {
+        return
+      }
+
+      const filename =
+        parseAttachmentFilename(response.headers.get('Content-Disposition'))
+        ?? fallbackDownloadFilename(file)
+      const objectUrl = window.URL.createObjectURL(blob)
+      try {
+        const anchor = document.createElement('a')
+        anchor.style.display = 'none'
+        anchor.href = objectUrl
+        anchor.download = filename
+        document.body.appendChild(anchor)
+        anchor.click()
+        document.body.removeChild(anchor)
+      } finally {
+        window.URL.revokeObjectURL(objectUrl)
+      }
+    } catch (error) {
+      if (
+        controller.signal.aborted
+        || isAbortError(error)
+        || !mountedRef.current
+        || activeDocumentIdRef.current !== targetDocumentId
+      ) {
+        return
+      }
+      setDownloadError(downloadFileFailedText(displayName))
+    } finally {
+      if (downloadAbortControllersRef.current.get(file.file_id) === controller) {
+        downloadAbortControllersRef.current.delete(file.file_id)
+        downloadingFileIdsRef.current.delete(file.file_id)
+        if (mountedRef.current) {
+          setDownloadingFileIds((previous) => {
+            if (!previous.has(file.file_id)) {
+              return previous
+            }
+            const next = new Set(previous)
+            next.delete(file.file_id)
+            return next
+          })
+        }
+      }
+    }
+  }, [documentId])
+
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
       <Typography variant="subtitle2" gutterBottom>
@@ -1995,11 +2239,18 @@ export default function DocumentFilesSection({
                 file={file}
                 showRemove={canShowRemoveForFile(file, paperFiles)}
                 removeDisabled={removeDisabled}
+                downloading={downloadingFileIds.has(file.file_id)}
+                onDownload={(targetFile) => void handleDownloadFile(targetFile)}
                 onRequestRemove={handleRequestRemove}
               />
             ))}
           </Box>
         )}
+        {downloadError ? (
+          <Alert severity="warning" onClose={() => setDownloadError(null)}>
+            {downloadError}
+          </Alert>
+        ) : null}
         {needsNonProviderActiveJobs ? (
           <NonProviderActiveJobsPart
             key={documentId}
