@@ -63,6 +63,7 @@ const VALUE_TYPE_LABELS: Record<string, string> = {
 export default function OutputFieldEditor({ format, definition, binding, value, onChange, direct = false, readOnly = false }: Props) {
   const request = useRef(0)
   const idPrefix = useId()
+  const titleId = `${idPrefix}-title`
   useEffect(() => () => { request.current += 1 }, [])
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -145,7 +146,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
       open={open}
       maxWidth="lg"
       fullWidth
-      aria-labelledby="output-fields-title"
+      aria-labelledby={titleId}
       slotProps={{
         paper: {
           sx: {
@@ -157,12 +158,12 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
         },
       }}
     >
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, py: 1.5, px: 2.5 }}>
-        <Box component="span" id="output-fields-title">Choose output fields · {format.toUpperCase()}</Box>
+      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, py: 1.5, px: 2.5, flexShrink: 0 }}>
+        <DialogTitle sx={{ p: 0 }}>Choose output fields · {format.toUpperCase()}</DialogTitle>
         {!loading && !error && (
           <Chip size="small" color="primary" variant="outlined" label={`${columns.length} selected`} />
         )}
-      </DialogTitle>
+      </Box>
       <DialogContent
         dividers
         data-testid="output-fields-dialog-content"
@@ -173,6 +174,9 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
           p: 0,
           minHeight: 0,
           overflowY: { xs: 'auto', md: 'hidden' },
+          '@media (max-height: 680px)': {
+            overflowY: 'auto',
+          },
         }}
       >
         <Box sx={{ px: 2.5, pt: 1.5, pb: loading || error ? 2 : 0, display: 'grid', gap: 0.75, flexShrink: 0 }}>
@@ -191,11 +195,16 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
               display: 'grid',
               gridTemplateColumns: { xs: '1fr', md: 'minmax(0, 1fr) minmax(0, 1fr)' },
               gridTemplateRows: { xs: 'auto', md: 'minmax(0, 1fr)' },
-              flex: { md: 1 },
+              flex: { xs: '0 0 auto', md: 1 },
               minHeight: 0,
               borderTop: 1,
               borderColor: 'divider',
               overflow: { xs: 'visible', md: 'hidden' },
+              '@media (max-height: 680px)': {
+                gridTemplateRows: 'auto',
+                flex: '0 0 auto',
+                overflow: 'visible',
+              },
             }}
           >
             {/* Left pane: Available fields */}
@@ -206,8 +215,11 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                 flexDirection: 'column',
                 minHeight: 0,
                 minWidth: 0,
-                borderRight: { md: 1 },
-                borderBottom: { xs: 1, md: 0 },
+                borderTopWidth: 0,
+                borderLeftWidth: 0,
+                borderRightWidth: { xs: 0, md: 1 },
+                borderBottomWidth: { xs: 1, md: 0 },
+                borderStyle: 'solid',
                 borderColor: 'divider',
               }}
             >
@@ -242,18 +254,21 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                 data-testid="available-fields-scroll"
                 sx={{
                   flex: 1,
-                  minHeight: 0,
+                  minHeight: 160,
                   maxHeight: { xs: 280, md: 'none' },
                   overflowY: 'auto',
                   bgcolor: 'background.paper',
+                  '@media (max-height: 680px)': {
+                    maxHeight: 280,
+                  },
                 }}
               >
-                <Table stickyHeader size="small" aria-label="Available output fields">
+                <Table stickyHeader size="small" aria-label="Available output fields" sx={{ tableLayout: 'fixed' }}>
                   <TableHead>
                     <TableRow>
-                      <TableCell sx={{ width: 52, bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Include</TableCell>
+                      <TableCell sx={{ width: 68, px: 1, bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Include</TableCell>
                       <TableCell sx={{ bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Detail</TableCell>
-                      <TableCell sx={{ width: 132, whiteSpace: 'nowrap', bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Answer format</TableCell>
+                      <TableCell sx={{ width: 112, px: 1, bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Answer format</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
@@ -264,13 +279,13 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                         </TableCell>
                       </TableRow>
                     )}
-                    {sourceGroups.map(({ source, allFields, matchingFields }) => {
+                    {sourceGroups.map(({ source, allFields, matchingFields }, sourceIndex) => {
                       if (trimmedSearch && allFields.length > 0 && matchingFields.length === 0) {
                         return null
                       }
                       return (
                         <Fragment key={source.sourceNodeId}>
-                          <TableRow sx={{ bgcolor: 'action.selected' }}>
+                          <TableRow sx={{ bgcolor: 'background.default' }}>
                             <TableCell
                               colSpan={3}
                               sx={{
@@ -280,6 +295,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                                 letterSpacing: '0.04em',
                                 textTransform: 'uppercase',
                                 color: 'text.secondary',
+                                overflowWrap: 'anywhere',
                               }}
                             >
                               {source.sourceLabel} ({matchingFields.length})
@@ -293,11 +309,11 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                             </TableRow>
                           )}
                           {matchingFields.map((field, fieldIndex) => {
-                            const checkboxId = `${idPrefix}-field-${source.sourceNodeId}-${fieldIndex}`
+                            const checkboxId = `${idPrefix}-field-${sourceIndex}-${fieldIndex}`
                             const isChecked = columns.some((c) => c.source_node_id === source.sourceNodeId && c.field_ref === field.ref)
                             return (
                               <TableRow key={`${source.sourceNodeId}:${field.ref}`} hover selected={isChecked}>
-                                <TableCell sx={{ py: 0.5 }}>
+                                <TableCell sx={{ width: 68, px: 1, py: 0.5 }}>
                                   <Checkbox
                                     id={checkboxId}
                                     size="small"
@@ -306,19 +322,19 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                                     onChange={() => toggle(source.sourceNodeId, field.ref, sources.length > 1 ? `${source.sourceLabel} — ${field.label}` : field.label)}
                                   />
                                 </TableCell>
-                                <TableCell sx={{ py: 0.75 }}>
+                                <TableCell sx={{ py: 0.75, minWidth: 0 }}>
                                   <Box component="label" htmlFor={checkboxId} sx={{ display: 'block', cursor: 'pointer' }}>
                                     {field.group && (
-                                      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.25 }}>
+                                      <Typography variant="caption" color="text.secondary" sx={{ display: 'block', lineHeight: 1.25, overflowWrap: 'anywhere' }}>
                                         {field.group}
                                       </Typography>
                                     )}
-                                    <Typography variant="body2" sx={{ fontWeight: isChecked ? 600 : 400 }}>
+                                    <Typography variant="body2" sx={{ fontWeight: isChecked ? 600 : 400, overflowWrap: 'anywhere' }}>
                                       {field.label}
                                     </Typography>
                                   </Box>
                                 </TableCell>
-                                <TableCell sx={{ py: 0.75, whiteSpace: 'nowrap', color: 'text.secondary' }}>
+                                <TableCell sx={{ width: 112, px: 1, py: 0.75, color: 'text.secondary', overflowWrap: 'break-word' }}>
                                   <Typography variant="caption" color="text.secondary">
                                     {VALUE_TYPE_LABELS[field.value_type] || 'Value'}
                                   </Typography>
@@ -376,18 +392,21 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                 data-testid="selected-fields-scroll"
                 sx={{
                   flex: 1,
-                  minHeight: 0,
+                  minHeight: 160,
                   maxHeight: { xs: 280, md: 'none' },
                   overflowY: 'auto',
                   bgcolor: 'background.paper',
+                  '@media (max-height: 680px)': {
+                    maxHeight: 280,
+                  },
                 }}
               >
                 <Table stickyHeader size="small" aria-label="Selected output fields" sx={{ tableLayout: 'fixed' }}>
                   <TableHead>
                     <TableRow>
-                      <TableCell sx={{ width: 40, textAlign: 'right', pr: 1, bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>#</TableCell>
+                      <TableCell sx={{ width: 44, px: 1, textAlign: 'right', bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>#</TableCell>
                       <TableCell sx={{ bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Column name</TableCell>
-                      <TableCell sx={{ width: 112, textAlign: 'right', whiteSpace: 'nowrap', bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Actions</TableCell>
+                      <TableCell sx={{ width: 120, px: 1, textAlign: 'right', whiteSpace: 'nowrap', bgcolor: 'background.paper', borderBottomColor: 'divider', fontWeight: 600 }}>Actions</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
@@ -406,7 +425,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                       const hasHeaderError = !trimmedHeader || (headerCounts.get(trimmedHeader) || 0) > 1
                       return (
                         <TableRow key={`${column.source_node_id}:${column.field_ref}`} hover>
-                          <TableCell sx={{ textAlign: 'right', pr: 1, color: 'text.secondary', fontVariantNumeric: 'tabular-nums', verticalAlign: 'top', pt: 1.5 }}>
+                          <TableCell sx={{ width: 44, px: 1, textAlign: 'right', color: 'text.secondary', fontVariantNumeric: 'tabular-nums', verticalAlign: 'top', pt: 1.5 }}>
                             {index + 1}
                           </TableCell>
                           <TableCell sx={{ py: 1, minWidth: 0 }}>
@@ -428,7 +447,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                               {sourceDetail}
                             </Typography>
                           </TableCell>
-                          <TableCell sx={{ py: 1, textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'top', pt: 1 }}>
+                          <TableCell sx={{ width: 120, px: 1, py: 1, textAlign: 'right', whiteSpace: 'nowrap', verticalAlign: 'top' }}>
                             <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.25, flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
                               <Tooltip title="Move up">
                                 <span>

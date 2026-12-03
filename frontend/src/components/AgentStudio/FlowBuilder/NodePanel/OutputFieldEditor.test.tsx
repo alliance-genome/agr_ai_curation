@@ -161,26 +161,59 @@ describe('Output field editor', () => {
     // Non-responsive base container styles
     expect(twoPane).toHaveStyle({ display: 'grid' })
     expect(content).toHaveStyle({ display: 'flex', flexDirection: 'column' })
-    expect(availableScroll).toHaveStyle({ overflowY: 'auto' })
-    expect(selectedScroll).toHaveStyle({ overflowY: 'auto' })
+    expect(availableScroll).toHaveStyle({ overflowY: 'auto', minHeight: '160px' })
+    expect(selectedScroll).toHaveStyle({ overflowY: 'auto', minHeight: '160px' })
 
     // Responsive rules: single-column stack with outer scroll below md (<900px),
-    // side-by-side two-column grid with zero outer dialog scroll at md (>=900px)
+    // side-by-side two-column grid with zero outer dialog scroll at md (>=900px),
+    // and outer scroll fallback on short desktop viewports (<=680px height)
     const twoPaneCss = getEmotionRulesForElement(twoPane)
     expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*grid-template-columns:\s*1fr/)
     expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/)
     expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*overflow:\s*hidden/)
+    expect(twoPaneCss).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow:\s*visible/)
 
     const contentCss = getEmotionRulesForElement(content)
     expect(contentCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*overflow-y:\s*auto/)
     expect(contentCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*overflow-y:\s*hidden/)
+    expect(contentCss).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow-y:\s*auto/)
 
     const availableScrollCss = getEmotionRulesForElement(availableScroll)
     const selectedScrollCss = getEmotionRulesForElement(selectedScroll)
-    expect(availableScrollCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*max-height:\s*280px/)
     expect(availableScrollCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*max-height:\s*none/)
-    expect(selectedScrollCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*max-height:\s*280px/)
     expect(selectedScrollCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*max-height:\s*none/)
+
+    // Unique DOM IDs and clean accessible dialog name (excluding the selected-count chip)
+    const dialog = screen.getByRole('dialog', { name: 'Choose output fields · TSV' })
+    expect(dialog).toBeInTheDocument()
+    const ids = Array.from(document.querySelectorAll('[id]')).map((el) => el.id)
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('keeps selected rows and validation alerts reachable with safe scroll minimums on short viewports', async () => {
+    const user = userEvent.setup()
+    render(
+      <OutputFieldEditor
+        format="tsv"
+        definition={definition}
+        binding={binding}
+        onChange={vi.fn()}
+        value={{
+          selection_mode: 'selected_fields',
+          columns: [
+            { key: 'Legacy field', header: 'Duplicate', field_ref: 'object.attribute.removed', source_node_id: 'stocks' },
+            { key: 'Stock name', header: 'Duplicate', field_ref: 'object.attribute.name', source_node_id: 'stocks' },
+          ],
+        }}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Choose output fields' }))
+    expect(await screen.findByText('Give each output column a different, nonempty name.')).toBeInTheDocument()
+    expect(screen.getByText(/Some saved fields are no longer available/)).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Column 1 name' })).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByRole('textbox', { name: 'Column 2 name' })).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByTestId('selected-fields-scroll')).toHaveStyle({ minHeight: '160px', overflowY: 'auto' })
+    expect(getEmotionRulesForElement(screen.getByTestId('output-fields-dialog-content'))).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow-y:\s*auto/)
   })
 
   it('filters fields live across sources and immediately syncs checks and unchecks with the output pane', async () => {
@@ -238,18 +271,25 @@ describe('Output field editor', () => {
 
     // Inline rename
     const col1Input = screen.getByRole('textbox', { name: 'Column 1 name' })
+    const col2Input = screen.getByRole('textbox', { name: 'Column 2 name' })
     await user.clear(col1Input)
+    expect(col1Input).toHaveAttribute('aria-invalid', 'true')
+    expect(col2Input).toHaveAttribute('aria-invalid', 'false')
     expect(screen.getByText('Give each output column a different, nonempty name.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Use these fields' })).toBeDisabled()
 
-    // Duplicate name also blocks apply
+    // Duplicate name also blocks apply and marks both offending inputs invalid
     await user.type(col1Input, 'Stock name')
+    expect(col1Input).toHaveAttribute('aria-invalid', 'true')
+    expect(col2Input).toHaveAttribute('aria-invalid', 'true')
     expect(screen.getByText('Give each output column a different, nonempty name.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Use these fields' })).toBeDisabled()
 
-    // Unique name restores apply
+    // Unique name restores apply and clears invalid state
     await user.clear(col1Input)
     await user.type(col1Input, 'Vendor')
+    expect(col1Input).toHaveAttribute('aria-invalid', 'false')
+    expect(col2Input).toHaveAttribute('aria-invalid', 'false')
     expect(screen.queryByText('Give each output column a different, nonempty name.')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Use these fields' })).toBeEnabled()
 
