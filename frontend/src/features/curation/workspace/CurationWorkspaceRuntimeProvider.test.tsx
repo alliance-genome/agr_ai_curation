@@ -31,6 +31,8 @@ function buildWorkspace(
   status: CurationReviewSession['status'] = 'in_progress',
 ): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status,

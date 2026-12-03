@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import logging
 from typing import Annotated, Any, Callable, NoReturn, TypeVar
@@ -73,6 +74,7 @@ from src.lib.curation_workspace.session_service import (
     RejectedEnvelopeFieldPatchError,
     create_manual_candidate,
     delete_candidate,
+    bulk_accept_candidates,
     decide_candidate,
     execute_submission,
     get_submission,
@@ -98,6 +100,8 @@ from src.schemas.curation_prep import (
 )
 from src.schemas.workspace_review import WorkspaceReviewRequest, WorkspaceReviewDecisionRequest, WorkspaceRecordRestoreRequest
 from src.schemas.curation_workspace import (
+    CurationBulkAcceptRequest,
+    CurationBulkAcceptResponse,
     CurationCandidateDecisionRequest,
     CurationCandidateDecisionResponse,
     CurationCandidateDeleteResponse,
@@ -693,13 +697,17 @@ async def get_review_session(
     user: dict = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> CurationReviewSession | CurationWorkspaceResponse:
-    await provision_user_async(principal_from_claims(user))
+    acting_user = await provision_user_async(principal_from_claims(user))
     # The database reads and model building run in the thread pool so the
     # single worker's event loop keeps serving other users. Response encoding
     # still happens on the loop after this returns.
     owner_sub = _require_current_user_id(user)
     if include_workspace:
-        return await run_in_threadpool(get_session_workspace, db, session_id, owner_sub=owner_sub)
+        with _review_row_errors():
+            return await run_in_threadpool(
+                get_session_workspace, db, session_id, owner_sub=owner_sub,
+                active_group_ids=_authenticated_active_groups(user), user_id=acting_user.id,
+            )
     return await run_in_threadpool(get_session_detail, db, session_id, owner_sub=owner_sub)
 
 
@@ -796,13 +804,20 @@ async def get_domain_envelope_review_rows(
     db: Session = Depends(get_db),
 ) -> DomainEnvelopeReviewRowsResponse:
     acting_user = await provision_user_async(principal_from_claims(user))
-    try:
-        return materialize_persisted_envelope_review_rows(
+    with _review_row_errors():
+        return await run_in_threadpool(
+            materialize_persisted_envelope_review_rows,
             db,
             envelope_id,
             revision=revision,
             active_group_ids=_authenticated_active_groups(user), user_id=acting_user.id,
         )
+
+
+@contextmanager
+def _review_row_errors():
+    try:
+        yield
     except DomainEnvelopeRevisionUnavailableError as exc:
         raise_sanitized_http_exception(
             logger,
@@ -1146,7 +1161,8 @@ async def post_candidate_decision(
 ) -> CurationCandidateDecisionResponse:
     await provision_user_async(principal_from_claims(user))
     _require_current_user_id(user)
-    return _run_curation_mutation(
+    return await run_in_threadpool(
+        _run_curation_mutation,
         db,
         lambda: decide_candidate(
             db,
@@ -1157,8 +1173,21 @@ async def post_candidate_decision(
     )
 
 
-
-
+@router.post(
+    "/sessions/{session_id}/bulk-accept",
+    dependencies=[Depends(owned_session_in_path)],
+    response_model=CurationBulkAcceptResponse,
+)
+async def post_bulk_accept(
+    session_id: UUID,
+    request: CurationBulkAcceptRequest,
+    user: dict = get_auth_dependency(),
+    db: Session = Depends(get_db),
+) -> CurationBulkAcceptResponse:
+    await provision_user_async(principal_from_claims(user))
+    return await run_in_threadpool(
+        _run_curation_mutation, db, lambda: bulk_accept_candidates(db, session_id, request, user),
+    )
 
 
 @router.post(

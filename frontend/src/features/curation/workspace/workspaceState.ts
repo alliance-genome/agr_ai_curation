@@ -1,6 +1,7 @@
 import type {
   CurationActionLogEntry,
   CurationCandidate,
+  CurationBulkAcceptResponse,
   CurationCandidateDraftUpdateResponse,
   CurationEnvelopeFieldPatchResponse,
   CurationDraftField,
@@ -232,13 +233,19 @@ export function mergeSavedDraftIntoWorkspace(
   workspace: CurationWorkspace,
   response: CurationCandidateDraftUpdateResponse,
 ): CurationWorkspace {
+  if (response.action_log_entry && workspace.action_log.some((entry) => entry.action_id === response.action_log_entry?.action_id)) {
+    return workspace
+  }
   const savedCandidate: CurationCandidate = {
     ...response.candidate,
     draft: response.draft,
     validation: response.validation_snapshot?.summary ?? response.candidate.validation,
   }
 
-  return replaceWorkspaceCandidate(workspace, savedCandidate)
+  const updated = replaceWorkspaceCandidate(workspace, savedCandidate)
+  return response.action_log_entry
+    ? appendWorkspaceActionLogEntry(updated, response.action_log_entry)
+    : updated
 }
 
 export function buildWorkspaceExpectedEnvelopeRevisions(
@@ -262,6 +269,33 @@ export function buildWorkspaceExpectedEnvelopeRevisions(
 
     return revisions
   }, {})
+}
+
+export function mergeDecisionsIntoWorkspace(
+  workspace: CurationWorkspace,
+  response: CurationBulkAcceptResponse,
+): CurationWorkspace {
+  const logged = new Set(workspace.action_log.map((entry) => entry.action_id))
+  const newEntries = response.action_log.filter((entry) => !logged.has(entry.action_id))
+  // The session and its audit trail are loaded separately. A GET can see
+  // the new audit entries after it has already read the old session version.
+  if (newEntries.length === 0 && workspace.session.session_version >= response.session.session_version) {
+    return workspace
+  }
+
+  const candidates = new Map(response.candidates.map((item) => [item.candidate_id, item]))
+  const entityTags = new Map(response.entity_tags.map((item) => [item.tag_id, item]))
+  const session = response.session.session_version >= workspace.session.session_version
+    ? response.session
+    : workspace.session
+  return {
+    ...workspace,
+    session,
+    active_candidate_id: session.current_candidate_id,
+    candidates: workspace.candidates.map((item) => candidates.get(item.candidate_id) ?? item),
+    entity_tags: workspace.entity_tags.map((item) => entityTags.get(item.tag_id) ?? item),
+    action_log: [...workspace.action_log, ...newEntries],
+  }
 }
 
 export function mergeSubmissionExecutionIntoWorkspace(
@@ -289,14 +323,19 @@ export function mergeEnvelopeFieldPatchIntoWorkspace(
   workspace: CurationWorkspace,
   response: CurationEnvelopeFieldPatchResponse,
 ): CurationWorkspace {
+  if (response.action_log_entry && workspace.action_log.some((entry) => entry.action_id === response.action_log_entry?.action_id)) {
+    return workspace
+  }
   let nextWorkspace = workspace
 
   if (response.session) {
     nextWorkspace = replaceWorkspaceSession(nextWorkspace, response.session)
   }
 
-  if (response.candidate) {
-    nextWorkspace = replaceWorkspaceCandidate(nextWorkspace, response.candidate)
+  const updated = new Map(response.candidates.map((candidate) => [candidate.candidate_id, candidate]))
+  nextWorkspace = {
+    ...nextWorkspace,
+    candidates: nextWorkspace.candidates.map((candidate) => updated.get(candidate.candidate_id) ?? candidate),
   }
 
   if (response.action_log_entry) {

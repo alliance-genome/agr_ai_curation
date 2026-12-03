@@ -13,7 +13,6 @@ export interface SelectedCandidateDecisionControl {
   label: string
   status: CurationCandidateStatus
   canAccept: boolean
-  isBusy: boolean
   onAccept: () => void
   onReject: () => void
 }
@@ -28,6 +27,7 @@ export interface WorkPaneToolbarProps {
     stale: number
     validated: number
   }
+  decisionPending: boolean
   isPdfVisible: boolean
   selectedDecision: SelectedCandidateDecisionControl | null
   onAcceptAllValidated: () => void
@@ -40,6 +40,7 @@ export default function WorkPaneToolbar({
   pendingCount,
   validatedPendingCount,
   validationCounts,
+  decisionPending,
   isPdfVisible,
   selectedDecision,
   onAcceptAllValidated,
@@ -148,7 +149,7 @@ export default function WorkPaneToolbar({
             <Button
               aria-label={`Accept ${selectedDecision.label}`}
               color="success"
-              disabled={selectedDecision.isBusy || !selectedDecision.canAccept}
+              disabled={decisionPending || !selectedDecision.canAccept}
               onClick={selectedDecision.onAccept}
               size="small"
               startIcon={<CheckRoundedIcon fontSize="small" />}
@@ -160,7 +161,7 @@ export default function WorkPaneToolbar({
             <Button
               aria-label={`Reject ${selectedDecision.label}`}
               color="error"
-              disabled={selectedDecision.isBusy}
+              disabled={decisionPending}
               onClick={selectedDecision.onReject}
               size="small"
               startIcon={<CloseRoundedIcon fontSize="small" />}
@@ -195,7 +196,7 @@ export default function WorkPaneToolbar({
             not mounted during this curator UI preview. */}
         <Button
           color="success"
-          disabled={validatedPendingCount === 0}
+          disabled={validatedPendingCount === 0 || decisionPending}
           onClick={onAcceptAllValidated}
           size="small"
           startIcon={<DoneAllRoundedIcon fontSize="small" />}

@@ -639,7 +639,15 @@ def test_field_validation_matches_selector_leaf_aliases():
     assert warnings == []
 
 
-def test_workspace_response_includes_domain_envelope_projections():
+def test_workspace_response_includes_domain_envelope_projections(monkeypatch):
+    from src.lib.domain_packs.materialization import DomainPackMetadataReviewRowMaterializer
+    from src.schemas.domain_pack_metadata import DomainPackMetadata
+    from src.schemas.curation_workspace import CurationCandidateDecisionRequest
+
+    materializer = DomainPackMetadataReviewRowMaterializer(DomainPackMetadata(
+        pack_id="fixture-pack", version="1.0.0", metadata_api_version="1.0.0", display_name="Fixture",
+    ))
+    monkeypatch.setattr("src.lib.domain_packs.materialization._registered_materializer_for", lambda _: materializer)
     session_iter = _db_session()
     db_session = next(session_iter)
     try:
@@ -781,6 +789,24 @@ def test_workspace_response_includes_domain_envelope_projections():
         }
         assert candidate_payload.projection_ref is not None
         assert candidate_payload.projection_ref.envelope_revision == 3
+
+        assert [(rows.envelope_id, rows.envelope_revision, rows.row_count) for rows in workspace.review_rows] == [
+            ("env-1", 3, 2),
+        ]
+        # All workspace-level evidence and validation projections are populated
+        # here. Only the fields supplied by a decision may differ on reload.
+        for action in ("accept", "reject"):
+            decision = session_service.decide_candidate(db_session, candidate.id, CurationCandidateDecisionRequest(
+                session_id=str(review_session.id), candidate_id=str(candidate.id), action=action, advance_queue=False,
+            ), {"sub": "curator-1"})
+            db_session.commit()
+            db_session.expire_all()
+            reloaded = session_service.get_session_workspace(db_session, review_session.id, owner_sub="curator-1").workspace
+            assert reloaded.evidence_anchor_projections == workspace.evidence_anchor_projections
+            assert reloaded.validation_summary_projections == workspace.validation_summary_projections
+            assert reloaded.review_rows == workspace.review_rows
+            assert reloaded.candidates[0].status == decision.candidate.status
+            workspace = reloaded
 
         candidate.envelope_revision = 4
         db_session.commit()

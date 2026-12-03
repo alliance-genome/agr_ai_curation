@@ -91,6 +91,8 @@ Open a paper in the main chat, find your saved flow under **Tools**, and choose 
 
 Start with one paper before [running a batch](BATCH_PROCESSING.md). A successful run or a recognized identifier still needs curator review; custom records and ordinary CSV exports are not automatically ready for Alliance submission.
 
+In the review workspace, **Accept** and **Reject** update the selected record once the server saves your decision. **Accept all validated** saves all selected pending, validated records together and adds a history entry for each. If another edit, deletion, or retirement causes a conflict, the workspace identifies the record. Refresh the session, review the current records, and retry the batch.
+
 ## Linking a paper to its ABC reference
 
 You can use **Accept** with or without a reference, but the paper needs a reference before you can submit a curator-signed record to ABC.

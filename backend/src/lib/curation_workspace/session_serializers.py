@@ -760,9 +760,8 @@ def build_envelope_field_patch_response(
     operation: CurationEnvelopeFieldPatchOperation,
     before: Any,
     value: Any,
-    projection_candidate_ids: Sequence[str],
+    candidates: Sequence[CurationCandidate],
     history_event_ids: Sequence[str],
-    candidate: CurationCandidate | None,
     session: ReviewSessionModel | None,
     action_log_entry: SessionActionLogModel | None,
     document_map: dict[UUID, PDFDocument] | None = None,
@@ -770,7 +769,6 @@ def build_envelope_field_patch_response(
 ) -> CurationEnvelopeFieldPatchResponse:
     """Build the accepted field-patch response from current workspace rows."""
 
-    response_candidate = _candidate_payload(candidate) if candidate is not None else None
     response_session = None
     if session is not None:
         response_session = _session_detail(
@@ -795,11 +793,14 @@ def build_envelope_field_patch_response(
             object_id=object_id,
             envelope_revision=envelope_revision,
         ),
-        candidate=response_candidate,
+        candidates=[
+            _candidate_payload(row)
+            for row in candidates
+            if not row.candidate_metadata.get("record_retired", False)
+        ],
         session=response_session,
         action_log_entry=_action_log_entry(action_log_entry),
         history_event_ids=[event_id for event_id in history_event_ids if event_id],
-        projection_candidate_ids=list(projection_candidate_ids),
     )
 
 
@@ -871,10 +872,6 @@ def _find_entity_field(
         if _matches_entity_field(draft_field, accepted_keys):
             return draft_field
     return None
-
-
-def _candidate_has_entity_tag_fields(candidate: CurationCandidatePayload) -> bool:
-    return isinstance(candidate.draft.metadata.get("entity_tag"), Mapping)
 
 
 def _read_required_entity_string(
@@ -1064,7 +1061,9 @@ def _entity_evidence(
     )
 
 
-def _entity_tag_payload(candidate: CurationCandidatePayload) -> CurationEntityTagPayload:
+def _entity_tag_payload(candidate: CurationCandidatePayload) -> CurationEntityTagPayload | None:
+    if not isinstance(candidate.draft.metadata.get("entity_tag"), Mapping):
+        return None
     entity_field = _resolve_entity_name_field(candidate)
 
     return CurationEntityTagPayload(

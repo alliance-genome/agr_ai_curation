@@ -4252,6 +4252,9 @@ def test_waive_validation_finding_accepts_projected_id_for_idless_finding(
             )
         ],
     )
+    from src.lib.domain_packs.materialization import DomainPackMetadataReviewRowMaterializer
+    materializer = DomainPackMetadataReviewRowMaterializer(_loaded_museum_pack(tmp_path).metadata)
+    monkeypatch.setattr("src.lib.domain_packs.materialization._registered_materializer_for", lambda _: materializer)
     workspace = module.get_session_workspace(db_session, seeded["session_id"], owner_sub=SESSION_OWNER).workspace
     envelope_summary = next(
         summary

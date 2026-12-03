@@ -6,14 +6,15 @@ import type {
   CurationDraftFieldChange,
   CurationEnvelopeFieldPatchOperation,
   CurationEnvelopeFieldPatchRequest,
+  CurationEnvelopeFieldPatchResponse,
   CurationWorkspace,
 } from '@/features/curation/types'
 import {
   autosaveCurationCandidateDraft,
-  fetchCurationWorkspace,
   patchCurationEnvelopeField,
   updateCurationSession,
 } from '@/features/curation/services/curationWorkspaceService'
+import { readWorkspace, recordConfirmedWorkspaceUpdate } from './workspaceReads'
 import { getEnvInt } from '@/utils/env'
 import { useCurationWorkspaceContext } from './CurationWorkspaceContext'
 import {
@@ -300,7 +301,14 @@ export function useAutosave(
   const envelopeConflictsRef = useRef<Set<string>>(new Set())
   const previousActiveCandidateIdRef = useRef<string | null>(activeCandidateId)
   const mountedRef = useRef(true)
-  const saveSequenceRef = useRef<Promise<boolean>>(Promise.resolve(true))
+  const saveSequenceRef = useRef<Promise<boolean> | null>(null)
+  const trackSave = useCallback((result: Promise<boolean>) => {
+    const pending = result.catch(() => false)
+    saveSequenceRef.current = pending
+    void pending.then(() => {
+      if (saveSequenceRef.current === pending) saveSequenceRef.current = null
+    })
+  }, [])
   const inProgressRequestRef = useRef<Promise<boolean> | null>(null)
   const pauseInFlightRef = useRef(false)
   const sessionStatusRef = useRef(session.status)
@@ -466,7 +474,7 @@ export function useAutosave(
       draftConflictsRef.current.add(candidateId)
 
       try {
-        const authoritativeWorkspace = await fetchCurationWorkspace(localDraft.sessionId)
+        const authoritativeWorkspace = await readWorkspace(localDraft.sessionId)
         const authoritativeCandidate = authoritativeWorkspace.candidates.find(
           (candidate) => candidate.candidate_id === candidateId,
         )
@@ -535,7 +543,7 @@ export function useAutosave(
       envelopeConflictsRef.current.add(candidateId)
 
       try {
-        const authoritativeWorkspace = await fetchCurationWorkspace(localEnvelope.sessionId)
+        const authoritativeWorkspace = await readWorkspace(localEnvelope.sessionId)
         const authoritativeCandidate = authoritativeWorkspace.candidates.find(
           (candidate) => candidate.candidate_id === candidateId,
         )
@@ -677,6 +685,10 @@ export function useAutosave(
           throw new Error('Draft autosave completed without a response.')
         }
 
+        const saved = response
+        if (saved.action_log_entry) {
+          recordConfirmedWorkspaceUpdate(pendingDraft.sessionId, (current) => mergeSavedDraftIntoWorkspace(current, saved))
+        }
         const nextPendingDraft = pendingDraftsRef.current.get(candidateId)
         if (options?.updateState !== false && mountedRef.current) {
           setWorkspace((currentWorkspace) => {
@@ -743,6 +755,26 @@ export function useAutosave(
     [clearTimer, refreshAndRebaseDraft, setWorkspace],
   )
 
+  const applySavedEnvelopePatch = useCallback((
+    response: CurationEnvelopeFieldPatchResponse,
+    remaining: PendingEnvelopeFieldPatch[] = [],
+  ) => {
+    if (response.session && response.action_log_entry) {
+      recordConfirmedWorkspaceUpdate(response.session.session_id, (current) => mergeEnvelopeFieldPatchIntoWorkspace(current, response))
+    }
+    setWorkspace((current) => {
+      let updated = mergeEnvelopeFieldPatchIntoWorkspace(current, response)
+      for (const { candidate_id } of response.candidates) {
+        const edits = collectPendingEnvelopeDraftFieldChanges(
+          remaining.filter((patch) => patch.candidateId === candidate_id),
+          pendingEnvelopesRef.current.get(candidate_id),
+        )
+        if (edits.length) updated = applyDraftFieldChangesToWorkspace(updated, candidate_id, edits)
+      }
+      return updated
+    })
+  }, [setWorkspace])
+
   const flushPendingEnvelopeCandidate = useCallback(
     async (
       candidateId: string,
@@ -805,28 +837,9 @@ export function useAutosave(
           latestRevision = response.envelope_revision
           remainingFieldPatches = fieldPatches.slice(index + 1)
           envelopeRevisionsRef.current.set(response.envelope_id, response.envelope_revision)
-          const nextPendingEnvelope = pendingEnvelopesRef.current.get(candidateId)
 
           if (options?.updateState !== false && mountedRef.current) {
-            setWorkspace((currentWorkspace) => {
-              const mergedWorkspace = mergeEnvelopeFieldPatchIntoWorkspace(
-                currentWorkspace,
-                response,
-              )
-              const pendingFieldChanges = collectPendingEnvelopeDraftFieldChanges(
-                remainingFieldPatches,
-                nextPendingEnvelope,
-              )
-              if (pendingFieldChanges.length === 0) {
-                return mergedWorkspace
-              }
-
-              return applyDraftFieldChangesToWorkspace(
-                mergedWorkspace,
-                candidateId,
-                pendingFieldChanges,
-              )
-            })
+            applySavedEnvelopePatch(response, remainingFieldPatches)
           }
         }
 
@@ -909,7 +922,7 @@ export function useAutosave(
         }
       }
     },
-    [clearTimer, refreshAndRebaseEnvelope, setWorkspace],
+    [applySavedEnvelopePatch, clearTimer, refreshAndRebaseEnvelope],
   )
 
   const flushPendingChanges = useCallback(
@@ -924,21 +937,25 @@ export function useAutosave(
         return true
       }
 
-      const nextSave = saveSequenceRef.current.then(async () => {
+      const nextSave = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
         const draftSaved = await flushPendingCandidate(targetCandidateId, options)
         const envelopeSaved = await flushPendingEnvelopeCandidate(targetCandidateId, options)
         return draftSaved && envelopeSaved
       })
-      saveSequenceRef.current = nextSave.catch(() => false)
+      trackSave(nextSave)
       return nextSave
     },
-    [activeCandidateId, flushPendingCandidate, flushPendingEnvelopeCandidate],
+    [activeCandidateId, flushPendingCandidate, flushPendingEnvelopeCandidate, trackSave],
   )
 
   const flushAllPendingChanges = useCallback(
     async (options?: FlushOptions): Promise<boolean> => {
       clearTimer()
 
+      // An in-flight save has already removed its fields from the pending maps.
+      while (saveSequenceRef.current) {
+        if (!await saveSequenceRef.current) return false
+      }
       const pendingCandidateIds = new Set([
         ...pendingDraftsRef.current.keys(),
         ...pendingEnvelopesRef.current.keys(),
@@ -1065,6 +1082,10 @@ export function useAutosave(
 
   const scheduleAutosave = useCallback(
     (candidateId: string) => {
+      // Edits queued during conflict recovery need confirmation after the rebase.
+      if (draftConflictsRef.current.has(candidateId) || envelopeConflictsRef.current.has(candidateId)) {
+        return
+      }
       clearTimer()
       scheduledCandidateIdRef.current = candidateId
       timerRef.current = window.setTimeout(() => {
@@ -1174,7 +1195,7 @@ export function useAutosave(
   }, [flushAllPendingChanges])
 
   const refreshWorkspace = useCallback(async (sessionId: string): Promise<CurationWorkspace> => {
-    const authoritativeWorkspace = await fetchCurationWorkspace(sessionId)
+    const authoritativeWorkspace = await readWorkspace(sessionId)
     let refreshedWorkspace = authoritativeWorkspace
     for (const pendingEnvelope of pendingEnvelopesRef.current.values()) {
       refreshedWorkspace = applyDraftFieldChangesToWorkspace(
@@ -1207,7 +1228,7 @@ export function useAutosave(
         throw new Error(`Candidate '${candidateId}' has no envelope projection to edit`)
       }
 
-      const submission = saveSequenceRef.current.then(async () => {
+      const submission = (saveSequenceRef.current ?? Promise.resolve(true)).then(async () => {
         if (mountedRef.current) {
           setIsSaving(true)
         }
@@ -1226,8 +1247,7 @@ export function useAutosave(
           })
           envelopeRevisionsRef.current.set(response.envelope_id, response.envelope_revision)
           if (mountedRef.current) {
-            setWorkspace((currentWorkspace) =>
-              mergeEnvelopeFieldPatchIntoWorkspace(currentWorkspace, response))
+            applySavedEnvelopePatch(response)
             setWarning(null)
           }
           // An accepted edit also resolves findings on the value and can reach
@@ -1260,10 +1280,10 @@ export function useAutosave(
           }
         }
       })
-      saveSequenceRef.current = submission.then(() => true, () => false)
+      trackSave(submission.then(() => true))
       return submission
     },
-    [flushAllPendingChanges, refreshWorkspace, session.session_id, setWorkspace, workspace.candidates],
+    [applySavedEnvelopePatch, flushAllPendingChanges, refreshWorkspace, session.session_id, trackSave, workspace.candidates],
   )
 
   const clearWarning = useCallback(() => {

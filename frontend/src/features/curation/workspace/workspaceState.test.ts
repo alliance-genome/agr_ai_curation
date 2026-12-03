@@ -5,12 +5,15 @@ import {
   appendWorkspaceActionLogEntry,
   applyDraftFieldChangesToWorkspace,
   buildWorkspaceExpectedEnvelopeRevisions,
+  mergeDecisionsIntoWorkspace,
   mergeSubmissionExecutionIntoWorkspace,
 } from './workspaceState'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
 function buildWorkspace(): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status: 'in_progress',
@@ -161,6 +164,20 @@ describe('workspaceState', () => {
       action_id: 'action-1',
       action_type: 'candidate_accepted',
     })
+  })
+
+  it('preserves refreshed records when their committed decision reply arrives afterwards', () => {
+    const workspace = buildWorkspace()
+    const action = {
+      action_id: 'decision', session_id: workspace.session.session_id, candidate_id: 'candidate-1',
+      action_type: 'candidate_accepted' as const, actor_type: 'user' as const,
+      occurred_at: '2026-03-20T13:00:00Z', changed_field_keys: [], evidence_anchor_ids: [], metadata: {},
+    }
+    workspace.action_log.push(action)
+    const delayed = { ...workspace.candidates[0], status: 'accepted' as const }
+    expect(mergeDecisionsIntoWorkspace(workspace, {
+      candidates: [delayed], entity_tags: [], action_log: [action], session: workspace.session,
+    })).toBe(workspace)
   })
 
   it('builds expected envelope revision checks from workspace projections', () => {

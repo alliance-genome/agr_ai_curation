@@ -32,6 +32,8 @@ function buildWorkspace(
   status: CurationReviewSession['status'] = 'in_progress',
 ): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status,
@@ -258,11 +260,10 @@ function buildEnvelopePatchResponse({
     before,
     value,
     projection_ref: patchedCandidate.projection_ref,
-    candidate: patchedCandidate,
+    candidates: [patchedCandidate],
     session: workspace.session,
     action_log_entry: null,
     history_event_ids: [`history-${envelopeRevision}`],
-    projection_candidate_ids: [candidate.candidate_id],
   }
 }
 
@@ -421,6 +422,33 @@ describe('useAutosave', () => {
     expect(result.current.context.workspace.session.current_candidate_id).toBe('candidate-1')
     expect(result.current.autosave.isDirty).toBe(false)
     expect(result.current.autosave.warning).toBeNull()
+  })
+
+  it('uses the confirmed revision and timestamp for each sibling changed by one envelope save', async () => {
+    const workspace = buildEnvelopeWorkspace()
+    const candidate = workspace.candidates[0]
+    const sibling = {
+      ...candidate, candidate_id: 'candidate-2',
+      projection_ref: { envelope_id: 'envelope-1', object_id: 'object-2', envelope_revision: 7 },
+    }
+    workspace.candidates.push(sibling)
+    const response = buildEnvelopePatchResponse({
+      workspace, value: 'BRCA2', before: 'BRCA1', previousRevision: 7, envelopeRevision: 8,
+    })
+    const updatedAt = '2026-03-20T12:10:00Z'
+    const updated = [
+      { ...response.candidates[0], updated_at: updatedAt },
+      { ...sibling, updated_at: updatedAt, projection_ref: { ...sibling.projection_ref, envelope_revision: 8 } },
+    ]
+    serviceMocks.patchCurationEnvelopeField.mockResolvedValue({ ...response, candidates: updated })
+    const { result } = renderHook(() => ({
+      autosave: useAutosave({ debounceMs: 60_000 }), context: useCurationWorkspaceContext(),
+    }), { wrapper: createWrapper(workspace) })
+
+    act(() => result.current.autosave.queueFieldChange({ field_key: 'gene_symbol', value: 'BRCA2' }))
+    await act(async () => { expect(await result.current.autosave.flush()).toBe(true) })
+    expect(result.current.context.workspace.candidates).toEqual(updated)
+    expect(serviceMocks.fetchCurationWorkspace).not.toHaveBeenCalled()
   })
 
   it('sends explicit confirmation even when the envelope field value is unchanged', async () => {
@@ -669,7 +697,7 @@ describe('useAutosave', () => {
       buildEnvelopePatchResponse({
         workspace: {
           ...envelopeWorkspace,
-          candidates: [firstPatchResponse.candidate],
+          candidates: firstPatchResponse.candidates,
         },
         fieldKey: 'gene_name',
         fieldPath: 'gene.name',
@@ -767,7 +795,7 @@ describe('useAutosave', () => {
         buildEnvelopePatchResponse({
           workspace: {
             ...envelopeWorkspace,
-            candidates: [firstPatchResponse.candidate],
+            candidates: firstPatchResponse.candidates,
           },
           value: 'BRCA3',
           before: 'BRCA2',
@@ -1754,7 +1782,7 @@ describe('useAutosave', () => {
           previousRevision: 8,
           envelopeRevision: 9,
         }),
-        candidate: null,
+        candidates: [],
       })
     // The reload after each accepted edit still shows candidate 2 at revision 7.
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)

@@ -18,6 +18,11 @@ export function curationWorkspaceEnvelopeReviewRowsQueryOptions(
       requests,
     ),
     queryFn: () => fetchCurationWorkspaceEnvelopeReviewRows(workspace),
+    initialData: requests.every((request) =>
+      workspace.review_rows.some((rows) => rows.envelope_id === request.envelope_id
+        && rows.envelope_revision === request.envelope_revision))
+      ? workspace.review_rows
+      : undefined,
     requests,
   }
 }

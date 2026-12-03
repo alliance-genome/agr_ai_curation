@@ -70,12 +70,13 @@ async def test_get_review_session_builds_response_off_the_event_loop(monkeypatch
     loop_thread = threading.get_ident()
     calls = []
 
-    def build(db, session_id, *, owner_sub):
+    def build(db, session_id, *, owner_sub, **viewer):
+        assert viewer == ({"user_id": 7, "active_group_ids": []} if include_workspace else {})
         assert owner_sub == "curator-1"
         calls.append(threading.get_ident())
         return {"session_id": str(session_id)}
 
-    monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=MagicMock(id=7)))
     monkeypatch.setattr(module, "get_session_workspace", build)
     monkeypatch.setattr(module, "get_session_detail", build)
     session_id = uuid4()
@@ -430,7 +431,11 @@ async def test_get_domain_envelope_review_rows_delegates_to_materializer(monkeyp
     )
     captured: dict[str, object] = {}
 
+    import threading
+    loop_thread = threading.get_ident()
+
     def _materialize(db, envelope_id, *, revision=None, active_group_ids=(), user_id=None):
+        assert threading.get_ident() != loop_thread
         captured["user_id"] = user_id
         captured["db"] = db
         captured["envelope_id"] = envelope_id
@@ -966,7 +971,11 @@ async def test_post_candidate_decision_delegates_to_service(monkeypatch):
     expected = object()
     captured: dict[str, object] = {}
 
+    import threading
+    loop_thread = threading.get_ident()
+
     def _decide_candidate(db, candidate_id, request, actor_claims):
+        assert threading.get_ident() != loop_thread
         captured["db"] = db
         captured["candidate_id"] = candidate_id
         captured["request"] = request

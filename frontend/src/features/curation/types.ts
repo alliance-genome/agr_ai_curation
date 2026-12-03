@@ -1,4 +1,5 @@
 import type { AgentExecutionReceipt } from '../../types/agentExecution'
+import type { EntityTag } from './entityTags/types'
 import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
 
 export {
@@ -38,6 +39,7 @@ export type {
 } from './contracts'
 
 import type {
+  DomainEnvelopeReviewRowsResponse,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeProjectionRef,
   DomainEnvelopeValidationSummaryProjection,
@@ -635,6 +637,8 @@ export interface RetiredRecord {
 }
 
 export interface CurationWorkspace {
+  review_rows: DomainEnvelopeReviewRowsResponse[]
+  entity_tags: EntityTag[]
   retired_records?: RetiredRecord[]
   session: CurationReviewSession
   candidates: CurationCandidate[]
@@ -879,11 +883,10 @@ export interface CurationEnvelopeFieldPatchResponse {
   before?: unknown | null
   value?: unknown | null
   projection_ref: DomainEnvelopeProjectionRef
-  candidate?: CurationCandidate | null
+  candidates: CurationCandidate[]
   session?: CurationReviewSession | null
   action_log_entry?: CurationActionLogEntry | null
   history_event_ids: string[]
-  projection_candidate_ids: string[]
 }
 
 export interface CurationValidationFindingWaiveRequest {
@@ -913,7 +916,15 @@ export interface CurationCandidateDecisionRequest {
   advance_queue?: boolean
 }
 
+export interface CurationBulkAcceptResponse {
+  candidates: CurationCandidate[]
+  entity_tags: EntityTag[]
+  session: CurationReviewSession
+  action_log: CurationActionLogEntry[]
+}
+
 export interface CurationCandidateDecisionResponse {
+  entity_tag: EntityTag | null
   candidate: CurationCandidate
   session: CurationReviewSession
   next_candidate_id?: string | null

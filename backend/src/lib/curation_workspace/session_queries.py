@@ -25,7 +25,7 @@ from src.lib.curation_workspace.session_common import (
     _normalize_uuid,
     _ordered_clause,
 )
-from src.lib.curation_workspace.session_ownership import owned_by
+from src.lib.curation_workspace.session_ownership import owned_by, require_visible_envelope
 from src.lib.curation_workspace.session_loading import (
     CANDIDATE_DETAIL_LOAD_OPTIONS,
     DETAIL_LOAD_OPTIONS,
@@ -34,7 +34,6 @@ from src.lib.curation_workspace.session_loading import (
 from src.lib.curation_workspace.session_serializers import (
     _action_log_entry,
     _candidate_detail,
-    _candidate_has_entity_tag_fields,
     _candidate_payload,
     _domain_validation_summary_projections,
     _entity_tag_payload,
@@ -44,6 +43,7 @@ from src.lib.curation_workspace.session_serializers import (
     _session_summary,
     _submission_record,
 )
+from src.lib.domain_packs.materialization import materialize_persisted_envelope_review_rows
 from src.models.sql.pdf_document import PDFDocument
 from src.models.sql.user import User
 from src.schemas.curation_workspace import (
@@ -348,6 +348,7 @@ def _load_sessions_by_ids(
     *,
     detailed: bool,
     owner_sub: str | None,
+    for_update: bool = False,
 ) -> list[ReviewSessionModel]:
     """Load the caller's sessions among ``session_ids``; others are absent."""
 
@@ -355,12 +356,15 @@ def _load_sessions_by_ids(
         return []
 
     load_options = DETAIL_LOAD_OPTIONS if detailed else SUMMARY_LOAD_OPTIONS
-    sessions = db.scalars(
+    statement = (
         select(ReviewSessionModel)
         .where(ReviewSessionModel.id.in_(session_ids))
         .where(owned_by(owner_sub))
         .options(*load_options)
-    ).all()
+    )
+    if for_update:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    sessions = db.scalars(statement).all()
     session_map = {session.id: session for session in sessions}
     return [session_map[session_id] for session_id in session_ids if session_id in session_map]
 
@@ -616,6 +620,8 @@ def get_session_workspace(
     session_id: str | UUID,
     *,
     owner_sub: str | None,
+    active_group_ids: Sequence[str] = (),
+    user_id: int | str | None = None,
 ) -> CurationWorkspaceResponse:
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
     sessions = _load_sessions_by_ids(db, [normalized_session_id], detailed=True, owner_sub=owner_sub)
@@ -631,13 +637,23 @@ def get_session_workspace(
                           if not candidate.candidate_metadata.get("record_retired", False)]
     from .record_retirement_service import listing
     retired = listing(db, session.id)
+    envelope_revisions = dict.fromkeys(
+        (ref.envelope_id, ref.envelope_revision)
+        for candidate in candidate_payloads
+        if (ref := candidate.projection_ref) is not None
+    )
+    review_rows = []
+    for envelope_id, revision in envelope_revisions:
+        require_visible_envelope(db, envelope_id, owner_sub)
+        review_rows.append(materialize_persisted_envelope_review_rows(
+            db, envelope_id, revision=revision, active_group_ids=active_group_ids, user_id=user_id,
+        ))
     workspace = CurationWorkspacePayload(
+        review_rows=review_rows,
         retired_records=retired,
         session=_session_detail(db, session, document_map, user_map),
         entity_tags=[
-            _entity_tag_payload(candidate)
-            for candidate in candidate_payloads
-            if _candidate_has_entity_tag_fields(candidate)
+            tag for candidate in candidate_payloads if (tag := _entity_tag_payload(candidate)) is not None
         ],
         candidates=candidate_payloads,
         evidence_anchor_projections=_workspace_evidence_anchor_projections(
@@ -760,30 +776,6 @@ def load_domain_envelope_row_for_patch(
     return db.scalars(
         select(DomainEnvelopeModel).where(DomainEnvelopeModel.envelope_id == envelope_id)
     ).first()
-
-
-def load_projection_candidates_for_patch(
-    db: Session,
-    *,
-    session_id: str | UUID,
-    envelope_id: str,
-    object_id: str,
-) -> list[CurationCandidate]:
-    """Return workspace candidates that project the patched envelope object."""
-
-    normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
-    return list(
-        db.scalars(
-            select(CurationCandidate)
-            .where(CurationCandidate.session_id == normalized_session_id)
-            .where(CurationCandidate.envelope_id == envelope_id)
-            .where(CurationCandidate.object_id == object_id)
-            .options(*CANDIDATE_DETAIL_LOAD_OPTIONS)
-            .order_by(CurationCandidate.order.asc(), CurationCandidate.id.asc())
-        )
-        .unique()
-        .all()
-    )
 
 
 def load_envelope_candidates_for_patch(

@@ -571,12 +571,12 @@ async def test_curator_acceptance_serializes_before_concurrent_retirement(planne
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("planned", ["three"], indirect=True)
-async def test_decision_refreshes_sibling_retired_while_workspace_was_loaded(planned, monkeypatch):
+async def test_decision_recounts_sibling_retired_before_the_artifact_lock(planned, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from datetime import datetime, timezone
     from uuid import UUID
-    from src.lib.curation_workspace import record_retirement_service as service
+    from src.lib.curation_workspace import session_mutation_service as service
     from src.lib.curation_workspace.models import CurationReviewSession, CurationCandidate, CurationDraft, DomainEnvelopeModel
     from src.lib.curation_workspace.session_mutation_service import decide_candidate
     from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
@@ -611,12 +611,12 @@ async def test_decision_refreshes_sibling_retired_while_workspace_was_loaded(pla
     def checkpoint():
         return replace(original_checkpoint(), session_id=sid)
     loaded, retired = Event(), Event()
-    original_guard = service.require_active_candidate_for_write
-    def guard(db, candidate):
+    original_lock = service.lock_projection_artifact
+    def lock(db, artifact_id):
         loaded.set()
         assert retired.wait(10)
-        return original_guard(db, candidate)
-    monkeypatch.setattr(service, "require_active_candidate_for_write", guard)
+        return original_lock(db, artifact_id)
+    monkeypatch.setattr(service, "lock_projection_artifact", lock)
     def accept_sibling():
         with store.SessionLocal.begin() as db:
             decide_candidate(db, ids[1], CurationCandidateDecisionRequest(session_id=str(sid), candidate_id=str(ids[1]),
