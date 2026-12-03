@@ -475,6 +475,27 @@ async def test_old_publication_without_record_counts_remains_finalizable(planned
     assert verified == manifest
     assert "record_counts" not in read.metadata
 
+    # Continue this artifact from its inline fact, then replay an earlier delta write.
+    from src.models.sql.validation_history import ValidationBody
+    with store.SessionLocal.begin() as db:
+        def publish(operation, revision):
+            return projection.pin_publication_in_transaction(
+                db, item.scope, item.aid, operation_id=operation, manifest=manifest,
+                envelope=read, envelope_revision=revision,
+            ).metadata["selected_projection"]
+
+        first = publish("after-inline", 2)
+        pointer = db.get(ValidationBody, first["body_sha256"]).content
+        assert "projection" not in pointer
+        assert db.get(ValidationBody, pointer["checkpoint_sha256"]).content["parent_sha256"] == ref["body_sha256"]
+        publish("subsequent", 3)
+        assert publish("after-inline", 2) == first
+        with pytest.raises(store.HistoryConflict, match="different immutable content"):
+            publish("after-inline", 4)
+    exact, _ = projection.read_published_projection(item.scope, first, finalized=True)
+    assert exact.extracted_objects == read.extracted_objects
+    assert projection.read_published_projection(item.scope, ref, finalized=True)[0] == read
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("planned", ["three"], indirect=True)
