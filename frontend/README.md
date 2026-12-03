@@ -79,6 +79,27 @@ for removed APIs and the supported browser baseline (including Safari 17+).
 - **React Query (TanStack Query)** - Server state management
 - **React Router** - Client-side routing
 
+## Embedded PDF viewer
+
+The iframe loads the application-owned `public/pdfjs/web/viewer.html`, `viewer.css`,
+and `viewer.mjs`. Its event bus connects PDF.js find results to evidence navigation.
+The wrapper constructs `PDFViewer` without a scripting manager, which keeps PDF
+document scripting disabled.
+
+When upgrading the pinned `pdfjs-dist`, copy `build/pdf.mjs`, `build/pdf.worker.mjs`,
+`web/pdf_viewer.mjs`, `web/pdf_viewer.css`, and `web/images/` from the package's
+`legacy/` directory. This distribution includes browser polyfills in both the
+window and worker. Refresh the package license, character maps, ICC profiles,
+standard fonts, and WebAssembly image/color decoders from the package root.
+Use the package version in the iframe URL and in the shell's asset URLs so
+cached files from different releases cannot mix.
+
+Nginx enforces a Content-Security-Policy for the app, its PDF iframe, the
+proxied Swagger documentation, and the separate cost site. The PDF route allows
+WebAssembly compilation for the decoders. The Swagger routes allow hashes of
+the inline scripts FastAPI emits. Run `scripts/testing/frontend_nginx_pdf_limit_contract.sh`
+from the repository root to check the served policies and cache headers.
+
 ## Development Setup
 
 ### Prerequisites

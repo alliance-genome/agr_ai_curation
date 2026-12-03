@@ -110,21 +110,80 @@ assert_runtime_config_rejected() {
   grep -Fq "${expected_message}" <<<"${output}"
 }
 
-assert_runtime_config_no_store() {
-  local rendered runtime_location
-  rendered="$(docker run --rm "${image_tag}" nginx -T 2>&1)"
-  runtime_location="$(awk '
-    /location = \/runtime-config\.js \{/ { found = 1 }
-    found { print }
-    found && /^    }$/ { exit }
-  ' <<<"${rendered}")"
-  grep -Fq 'location = /runtime-config.js {' <<<"${runtime_location}"
-  grep -Fq 'add_header Cache-Control "no-store" always;' <<<"${runtime_location}"
-  grep -Fq 'add_header X-Frame-Options "SAMEORIGIN" always;' <<<"${runtime_location}"
-  grep -Fq 'add_header X-XSS-Protection "1; mode=block" always;' <<<"${runtime_location}"
-  grep -Fq 'add_header X-Content-Type-Options "nosniff" always;' <<<"${runtime_location}"
-  grep -Fq 'add_header Referrer-Policy "no-referrer-when-downgrade" always;' <<<"${runtime_location}"
+# Exercise nginx inheritance, internal redirects and proxying with actual HTTP
+# responses. Docker DNS resolves both upstreams inside this isolated network.
+assert_response_headers() (
+  local network="frontend-nginx-contract-$$"
+  docker network create "${network}" >/dev/null
+  trap 'docker network rm "${network}" >/dev/null' EXIT
+  docker run --rm -i --network "${network}" --network-alias backend --network-alias admin-cost \
+    --volume "${repo_root}/frontend/nginx.cost.conf:/etc/nginx/conf.d/cost.conf:ro" \
+    --entrypoint /bin/sh "${image_tag}" -es <<'CONTRACT'
+mkdir -p /usr/share/nginx/html/pdfjs/web /usr/share/nginx/html/cost
+touch /usr/share/nginx/html/pdfjs/web/viewer.html /usr/share/nginx/html/pdfjs/web/viewer.mjs /usr/share/nginx/html/cost/cost.html
+cat >/etc/nginx/conf.d/backend.conf <<'NGINX'
+server {
+    listen 8000;
+    location / { return 200 'ok'; }
+    location = /api/admin/cost/access {
+        if ($http_cookie = "") { return 401; }
+        return 204;
+    }
 }
+NGINX
+/docker-entrypoint.sh nginx
+headers() { curl -sSI -H "Cookie: ${2:-}" "http://localhost$1" | tr -d '\r'; }
+require_header() {
+  if ! grep -Fxq "$1" <<EOF
+$response
+EOF
+  then
+    echo "Missing expected header: $1" >&2
+    echo "$response" >&2
+    exit 1
+  fi
+}
+
+main="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+viewer="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+cost="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'"
+for path in / /runtime-config.js /pdfjs/web/viewer.html /pdfjs/web/viewer.mjs /api/chat/test; do
+  response="$(headers "$path")"
+  require_header 'HTTP/1.1 200 OK'
+  case "$path" in
+    /pdfjs/*) require_header "Content-Security-Policy: $viewer" ;;
+    *) require_header "Content-Security-Policy: $main" ;;
+  esac
+  case "$path" in
+    /runtime-config.js) require_header 'Cache-Control: no-store' ;;
+    *.mjs) require_header 'Cache-Control: no-cache'; require_header 'Content-Type: application/javascript' ;;
+  esac
+  require_header 'X-Frame-Options: SAMEORIGIN'
+  require_header 'X-XSS-Protection: 1; mode=block'
+  require_header 'X-Content-Type-Options: nosniff'
+  require_header 'Referrer-Policy: no-referrer-when-downgrade'
+done
+for path in /docs /docs/oauth2-redirect; do
+  response="$(headers "$path")"
+  require_header 'HTTP/1.1 200 OK'
+  case "$path" in
+    /docs) pattern="script-src https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js 'sha256-" ;;
+    *) pattern="script-src 'sha256-" ;;
+  esac
+  echo "$response" | grep '^Content-Security-Policy:' | grep -Fq "$pattern"
+done
+for path in :8080/cost/ /cost/; do
+  response="$(headers "$path" signed-in)"
+  require_header 'HTTP/1.1 200 OK'
+  require_header "Content-Security-Policy: $cost"
+  require_header 'Cache-Control: no-store'
+  response="$(headers "$path")"
+  require_header 'HTTP/1.1 401 Unauthorized'
+  require_header "Content-Security-Policy: $cost"
+  require_header 'Cache-Control: no-store'
+done
+CONTRACT
+)
 
 assert_rendered_limit 524288000
 assert_rendered_limit 629145600 --env PDF_MAX_FILE_SIZE_BYTES=629145600
@@ -139,6 +198,6 @@ assert_runtime_config_override
 assert_baked_runtime_config_allowlist
 assert_runtime_config_rejected '' 'frontend runtime config allowlist is required'
 assert_runtime_config_rejected 'VITE_MISSING' 'Missing frontend runtime configuration value: VITE_MISSING'
-assert_runtime_config_no_store
+assert_response_headers
 
 echo "Frontend Nginx runtime contract tests passed"

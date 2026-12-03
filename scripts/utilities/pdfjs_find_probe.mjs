@@ -813,8 +813,8 @@ async function runFindQuery({
     })
   }
 
-  eventBus._on('updatefindcontrolstate', onControlState)
-  eventBus._on('updatefindmatchescount', onMatchesCount)
+  eventBus.on('updatefindcontrolstate', onControlState)
+  eventBus.on('updatefindmatchescount', onMatchesCount)
 
   try {
     if (Number.isInteger(preferredPageNumber) && preferredPageNumber >= 1 && preferredPageNumber <= linkService.pagesCount) {
@@ -964,8 +964,8 @@ async function runFindQuery({
       eventTimeline: [...controlEvents, ...countEvents],
     }
   } finally {
-    eventBus._off('updatefindcontrolstate', onControlState)
-    eventBus._off('updatefindmatchescount', onMatchesCount)
+    eventBus.off('updatefindcontrolstate', onControlState)
+    eventBus.off('updatefindmatchescount', onMatchesCount)
   }
 }
 
@@ -974,13 +974,14 @@ async function buildProbeReport(options) {
   const { pdfjsLib, EventBus, PDFFindController } = await loadPdfJsModules()
   const pdfPath = path.resolve(options.pdfPath)
   const pdfBytes = new Uint8Array(await fs.readFile(pdfPath))
-  const pdfDocument = await pdfjsLib.getDocument({
+  const loadingTask = pdfjsLib.getDocument({
     data: pdfBytes,
     disableFontFace: true,
     useSystemFonts: true,
-  }).promise
+  })
 
   try {
+    const pdfDocument = await loadingTask.promise
     const eventBus = new EventBus()
     const linkService = {
       _page: 1,
@@ -1040,7 +1041,7 @@ async function buildProbeReport(options) {
       queries: queryResults,
     }
   } finally {
-    await pdfDocument.destroy()
+    await loadingTask.destroy()
     dom.window.close()
   }
 }
