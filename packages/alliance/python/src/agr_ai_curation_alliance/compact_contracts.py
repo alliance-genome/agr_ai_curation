@@ -39,6 +39,8 @@ def _allele_search_summary(attempts, candidates, status):
     for attempt in attempts:
         coverage = attempt.coverage or {}
         groups = coverage.get("items") if attempt.method == "search_alleles_bulk" else None
+        if coverage.get("input_cap_skipped"):
+            incomplete = True
         if groups is None:
             groups = [{"coverage": coverage, "outcome": attempt.outcome, "returned_count": attempt.result_count}]
         for group in groups:

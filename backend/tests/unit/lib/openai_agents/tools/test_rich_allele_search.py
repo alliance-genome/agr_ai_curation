@@ -198,6 +198,8 @@ def test_bulk_candidates_are_ambiguous_not_resolved_or_empty(context):
     assert result.data["resolution_status"] == "ambiguous"
     assert result.data["resolved_count"] == 0
     assert result.data["total_matches"] == 2
+    assert "unconfirmed candidates" in result.explanation
+    assert all(attempt["lookup_status"] == "ambiguous" for attempt in result.lookup_attempts)
     assert len(result.lookup_attempts) == 2
     assert all(a["coverage"]["returned_count"] == 1 for a in result.lookup_attempts)
 
@@ -341,8 +343,10 @@ def test_bulk_empty_results_and_symbol_soft_cap(context, monkeypatch):
     )
     assert [c[0] for c in calls] == fuzzy_calls == ["alpha", "beta"]
     assert "bulk_symbol_cap_applied:2:3" in result.warnings
-    assert result.data["resolution_status"] == "no_matches"
-    assert result.data["status_counts"] == {"no_matches": 2}
+    assert result.lookup_status == result.data["resolution_status"] == "blocked"
+    assert result.coverage["input_cap_skipped"] == ["gamma"]
+    assert result.data["requested_count"] == result.data["unresolved_input_count"] == 3
+    assert result.data["status_counts"] == {"no_matches": 2, "skipped_input_cap": 1}
     assert result.data["resolved_count"] == 0
 
 
@@ -488,7 +492,8 @@ def test_synonym_hit_and_gene_only_continuation_retain_distinct_plausible_allele
     assert replay == result
 
 
-def test_partial_fuzzy_detail_failure_preserves_registered_rows(context, monkeypatch):
+@pytest.mark.parametrize("method", ["search_alleles", "search_alleles_bulk"])
+def test_partial_fuzzy_detail_failure_preserves_registered_rows(context, monkeypatch, method):
     from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
     from src.lib.config.schema_discovery import resolve_output_schema
 
@@ -500,17 +505,95 @@ def test_partial_fuzzy_detail_failure_preserves_registered_rows(context, monkeyp
     monkeypatch.setattr(tool, "_fetch_allele_details_bulk", lambda *_: (
         {"MGI:1": {"curie": "MGI:1", "symbol": "fixture"}}, {"MGI:2": [{"lookup_status": "transient"}]},
     ))
-    args = {"method": "search_alleles", "allele_symbol": "fixture", "allele_functional_impact": "conditional_ready"}
+    symbols = {"allele_symbol": "fixture"} if method == "search_alleles" else {"allele_symbols": ["fixture"]}
+    args = {"method": method, "allele_functional_impact": "conditional_ready", **symbols}
     result = query(**args)
     assert result.lookup_status == "transient"
     assert result.status == "error"
     from src.lib.observability.tool_results import classify_tool_result
 
     assert classify_tool_result(result).operational_code == "lookup_dependency_failure"
-    assert result.coverage["discovered_count"] == 2 and result.coverage["detail_missing_count"] == 1
-    assert result.coverage["unsupported_hints"] == ["allele_functional_impact"]
-    runtime = build_compact_validator_runtime(None, result_schema=resolve_output_schema("AlleleResultEnvelope"))
+    if method == "search_alleles_bulk":
+        item, = result.data["items"]
+        assert item["status"] == "transient_failure"
+        assert result.data["resolved_count"] == result.data["resolved_input_count"] == 0
+        assert result.data["total_matches"] == 1
+        assert item["results"][0]["identity_status"] == "unconfirmed"
+        coverage = item["coverage"]
+    else:
+        coverage = result.coverage
+    assert coverage["discovered_count"] == 2 and coverage["detail_missing_count"] == 1
+    assert coverage["unsupported_hints"] == ["allele_functional_impact"]
+    runtime = build_compact_validator_runtime(None, input_text="fixture", result_schema=resolve_output_schema("AlleleResultEnvelope"))
     contract = next(iter(runtime.contracts.values()))
     capture = runtime.adapter(contract, "agr_curation_query", args, result.model_dump(mode="json"))
     assert capture.attempt.outcome == "error"
     assert [record.candidate.value for record in capture.records] == ["MGI:1"]
+
+
+def _capture_bulk_requests(query, symbols, requests):
+    from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from src.schemas.domain_validator import DomainValidationRequest
+
+    arguments = {"method": "search_alleles_bulk", "allele_symbols": symbols}
+    payload = query(**arguments).model_dump(mode="json")
+    runtime = build_compact_validator_runtime([
+        DomainValidationRequest(
+            request_id=key, validator_binding_id="allele_validation",
+            validator_agent={"package_id": "agr.alliance", "agent_id": "allele_validation"},
+            target={"domain_pack_id": "fixture"}, selected_inputs={"aliases": aliases},
+        )
+        for key, aliases in requests.items()
+    ], result_schema=resolve_output_schema("AlleleResultEnvelope"))
+    results = {}
+    for key, contract in runtime.contracts.items():
+        capture = runtime.adapter(contract, "agr_curation_query", arguments, payload)
+        refs = runtime.workspace.record_lookup(key, call_id="batch", attempt=capture.attempt, records=capture.records,
+                                               source_payload=payload)
+        results[key] = runtime.assemble({
+            "request_id": key, "status": "unresolved", "explanation": "Identity remains uncertain.",
+            "candidates": [{"record_ref": ref, "disposition": "plausible", "explanation": "Compatible record."}
+                           for ref in refs],
+        })
+    return results
+
+
+def test_mixed_bulk_requests_keep_their_own_outcomes_and_references(context):
+    from src.lib.domain_packs.validator_result_classification import validator_failure_classification
+
+    query, _, _ = context
+    results = _capture_bulk_requests(query, ["one", "failed"], {"hit": ["one"], "outage": ["failed"]})
+    hit, outage = results["hit"], results["outage"]
+    assert [(r.lookup_attempts[0].outcome, r.lookup_attempts[0].result_count) for r in (hit, outage)] == [
+        ("ambiguous", 1), ("error", 0),
+    ]
+    assert [c.value for c in hit.candidates] == ["MGI:0"]
+    assert outage.candidates == []
+    assert validator_failure_classification(hit) == "ambiguous"
+    assert validator_failure_classification(outage) == "transient"
+    assert not hit.search_summary.search_incomplete and outage.search_summary.search_incomplete
+
+
+def test_bulk_input_cap_tracks_partly_and_wholly_skipped_requests(context, monkeypatch):
+    from src.lib.domain_packs.validator_result_classification import validator_failure_classification
+
+    query, db, calls = context
+    db.result = response(0)
+    monkeypatch.setenv("AGR_BULK_SYMBOL_SOFT_CAP", "1")
+    monkeypatch.setattr(tool, "_search_alleles_fuzzy_via_db", lambda *_a, **_kw: [])
+    results = _capture_bulk_requests(query, ["one", "two", "three"], {
+        "searched": ["one"], "partial": ["one", "two"], "omitted": ["three"],
+    })
+    assert [symbol for symbol, _ in calls] == ["one"]
+    for key, skipped, searched in [("searched", [], ["one"]), ("partial", ["two"], ["one"]), ("omitted", ["three"], [])]:
+        result = results[key]
+        attempt, = result.lookup_attempts
+        assert attempt.coverage.get("input_cap_skipped", []) == skipped
+        assert [item["input"] for item in attempt.coverage["items"]] == searched
+        assert attempt.result_count == 0
+        assert validator_failure_classification(result) == ("blocked" if skipped else "not_found")
+        assert result.search_summary.model_dump() == {
+            "discovered_count": 0, "displayed_count": 0, "assessed_count": 0,
+            "retained_count": 0, "resolved_count": 0, "search_incomplete": bool(skipped),
+        }

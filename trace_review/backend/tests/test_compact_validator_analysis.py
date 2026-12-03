@@ -45,6 +45,7 @@ def test_foreign_missing_future_and_conflicting_catalogs_stay_explicit():
 
 def test_full_analyzer_connects_function_call_outputs():
     lookup_output = _lookup()["tool_result"]["parsed"]["json_data"]
+    lookup_output.update(lookup_status="transient", coverage={"input_cap_skipped": ["omitted"]})
     observations = [{"id": "g1", "type": "GENERATION", "startTime": "2026-09-22T00:00:00Z",
         "output": [{"type": "function_call", "call_id": "lookup", "name": "lookup",
                     "arguments": "{}"}]},
@@ -53,6 +54,8 @@ def test_full_analyzer_connects_function_call_outputs():
          "output": [{"type": "function_call", "call_id": "finalize", "name": "finalize_validator_result",
                      "arguments": json.dumps(_decision()["input"])}]}]
     analyzed = ToolCallAnalyzer.extract_tool_calls(observations)
+    lookup = next(call for call in analyzed["tool_calls"] if call["call_id"] == "lookup")
+    assert lookup["tool_result"]["parsed"]["json_data"] == lookup_output
     decision = next(call for call in analyzed["tool_calls"] if call["call_id"] == "finalize")
     assert decision["compact_validation"][0]["references"][0]["status"] == "matched"
 

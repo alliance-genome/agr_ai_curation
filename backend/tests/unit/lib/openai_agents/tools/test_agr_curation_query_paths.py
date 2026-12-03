@@ -644,14 +644,6 @@ def test_fuzzy_allele_synthetic_attempt_does_not_claim_identity_resolution():
         method="search_alleles", data=[row], count=1, attempts=[failed],
     )
     assert result.lookup_attempts == [failed]
-    bulk = agr_curation._lookup_response(
-        method="search_alleles_bulk", count=1,
-        data={"status_counts": {"ambiguous": 1}, "resolved_input_count": 0, "resolution_status": "ambiguous"},
-    )
-    assert bulk.lookup_status == "ambiguous"
-    assert "unconfirmed candidates" in bulk.explanation
-    assert bulk.lookup_attempts[0]["lookup_status"] == "ambiguous"
-    assert "unconfirmed candidates" in bulk.lookup_attempts[0]["explanation"]
 
 
 def test_search_genes_bulk_caps_total_matches_and_reports_truncation(monkeypatch):

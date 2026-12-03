@@ -10,7 +10,7 @@ import os
 import re
 import json
 import inspect
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Optional, List, Dict, Any, Tuple, Literal, Annotated, Sequence, Union
@@ -31,6 +31,8 @@ from agr_ai_curation_runtime.agr_lookup import (
     lookup_status_from_count as _lookup_status_from_count,
 )
 from .agr_lookup import (
+    ALLELE_SEARCH_ITEM_STATUS,
+    allele_bulk_lookup_status,
     bulk_item_status_from_lookup_status as _bulk_item_status_from_lookup_status,
     candidate_from_result as _candidate_from_result,
     cap_bulk_total_matches as _cap_bulk_total_matches,
@@ -1068,16 +1070,6 @@ def _lookup_response(
     )
     if method == "search_alleles":
         payload = _mark_allele_search_candidates(payload)
-    elif method == "search_alleles_bulk" and data.get("status_counts", {}).get("ambiguous"):
-        payload["message"] = _ALLELE_FUZZY_IDENTITY_GUIDANCE
-        payload["explanation"] = _ALLELE_FUZZY_IDENTITY_GUIDANCE
-        if data["resolution_status"] == "ambiguous":
-            payload["lookup_status"] = LOOKUP_STATUS_AMBIGUOUS
-            payload["failure_classification"] = LOOKUP_STATUS_AMBIGUOUS
-            if not attempts:
-                for attempt in payload.get("lookup_attempts") or []:
-                    attempt["lookup_status"] = LOOKUP_STATUS_AMBIGUOUS
-                    attempt["explanation"] = _ALLELE_FUZZY_IDENTITY_GUIDANCE
     return _ok(**payload)
 
 
@@ -2759,10 +2751,11 @@ def agr_curation_query(
             normalized_symbols = list(dict.fromkeys(str(s).strip() for s in allele_symbols if str(s).strip()))
             if not normalized_symbols:
                 return _err("search_alleles_bulk received no valid symbols", method=method)
-            normalized_symbols, cap_warnings = _apply_bulk_symbol_soft_cap(normalized_symbols)
+            searched_symbols, cap_warnings = _apply_bulk_symbol_soft_cap(normalized_symbols)
             warnings.extend(cap_warnings)
+            skipped = normalized_symbols[len(searched_symbols):]
             items = []
-            for symbol in normalized_symbols:
+            for symbol in searched_symbols:
                 try:
                     result = _rich_allele_search(db, symbol=symbol, taxon=taxon,
                         gene=gene_id or gene_symbol, attribution=allele_attribution,
@@ -2778,8 +2771,7 @@ def agr_curation_query(
                 item["input"] = symbol
                 item["results"] = item.pop("data", None) or []
                 item["count"] = len(item["results"])
-                item["status"] = "ambiguous" if result.lookup_status == LOOKUP_STATUS_AMBIGUOUS else _bulk_item_status_from_lookup_status(
-                    result.lookup_status, count=item["count"], attempts=result.lookup_attempts)
+                item["status"] = ALLELE_SEARCH_ITEM_STATUS[result.lookup_status]
                 items.append(item)
             totals = _cap_bulk_total_matches(items)
             for item in items:
@@ -2794,22 +2786,31 @@ def agr_curation_query(
                     for attempt in item.get("lookup_attempts", []):
                         attempt["coverage"] = dict(coverage)
                         attempt["explanation"] = attempt.get("explanation", "") + note
-            summary = _bulk_resolution_summary(items)
-            summary["resolved_count"] = sum(item["status"] == "resolved" for item in items)
-            if summary["resolution_status"] == "no_matches" and any(item["status"] == "ambiguous" for item in items):
-                summary["resolution_status"] = "ambiguous"
-            result = _lookup_response(method=method, data={"items": items, **summary,
-                "bulk_match_totals": totals, "method": method}, count=summary["total_matches"], warnings=warnings,
-                attempts=[attempt for item in items for attempt in item.get("lookup_attempts", [])],
-                attempted_query=_attempt_query(method, allele_symbols=normalized_symbols, taxon_id=taxon,
-                    gene_id=gene_id or gene_symbol, allele_attribution=allele_attribution,
-                    allele_functional_impact=allele_functional_impact, limit=limit_value, discovery_limit=budget))
-            if (result.lookup_status == LOOKUP_STATUS_NOT_FOUND
-                    and any(item["lookup_status"] == LOOKUP_STATUS_AMBIGUOUS for item in items)):
-                result.lookup_status = LOOKUP_STATUS_AMBIGUOUS
-                result.failure_classification = LOOKUP_STATUS_AMBIGUOUS
-                result.explanation = result.message = "Gene scope remains ambiguous or incomplete; no allele no-match conclusion is supported."
-            return result
+            lookup_status = allele_bulk_lookup_status(items, inputs_skipped=bool(skipped))
+            status_counts = Counter(item["status"] for item in items)
+            if skipped:
+                status_counts["skipped_input_cap"] = len(skipped)
+            message = {
+                LOOKUP_STATUS_AMBIGUOUS: _ALLELE_FUZZY_IDENTITY_GUIDANCE,
+                LOOKUP_STATUS_TRANSIENT: "Allele retrieval failed for one or more inputs. Available candidate rows are retained.",
+                LOOKUP_STATUS_BLOCKED: "One or more allele inputs could not be searched.",
+                LOOKUP_STATUS_NOT_FOUND: "No allele candidates were found for the searched inputs.",
+            }[lookup_status]
+            if skipped:
+                message += f" The bulk input cap skipped {len(skipped)} input(s)."
+            return AgrQueryResult(
+                status="error" if lookup_status == LOOKUP_STATUS_TRANSIENT else "ok",
+                lookup_status=lookup_status, failure_classification=lookup_status,
+                count=totals["returned_count"], message=message, explanation=message, warnings=warnings or None,
+                coverage={"input_cap_skipped": skipped} if skipped else None,
+                lookup_attempts=[attempt for item in items for attempt in item["lookup_attempts"]],
+                data={
+                    "method": method, "items": items, "bulk_match_totals": totals,
+                    "total_matches": totals["returned_count"], "requested_count": len(normalized_symbols),
+                    "resolved_count": 0, "resolved_input_count": 0, "unresolved_input_count": len(normalized_symbols),
+                    "resolution_status": ALLELE_SEARCH_ITEM_STATUS[lookup_status], "status_counts": dict(status_counts),
+                },
+            )
 
         elif method == "get_allele_by_id":
             if not allele_id:

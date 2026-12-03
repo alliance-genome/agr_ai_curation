@@ -12,6 +12,7 @@ from src.schemas.domain_validator import DomainValidationRequest, ValidatorCandi
 from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord
 
 from .compact_validation import canonical_record, source_record_entries
+from .tools.agr_lookup import allele_bulk_lookup_status
 
 
 LOOKUP_TOOLS = frozenset({"agr_curation_query", "agr_literature_reference_lookup", "go_api_call",
@@ -118,27 +119,35 @@ def capture_lookup(contract, tool_name, arguments, payload):
         coverage = {key: deepcopy(payload[key]) for key in (
             "source_cursor", "source_limit", "returned_count", "next_source_cursor",
             "source_complete", "source_limit_capped", "source_response_truncated") if key in payload}
-    attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
-                                     result_count=count, outcome=outcome, coverage=coverage,
-                                     message=payload.get("message"))
-    # Bulk groups carry their original input. Partition those groups before
-    # assigning record references, while preserving the concrete call's count.
+    message = payload.get("message")
     if isinstance(items, list):
         inputs = set(_strings(contract.request.selected_inputs))
+        skipped = []
+        if allele_groups:
+            # The provider trims symbols before partitioning the bulk inputs.
+            inputs = {value.strip() for value in inputs}
+            skipped = [value for value in (coverage or {}).get("input_cap_skipped", []) if value in inputs]
         matching = [index for index, item in enumerate(items) if item.get("input") in inputs]
-        if not matching:
+        if not matching and not skipped:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
+        entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
         if allele_groups:
-            # The batch's outer count and outcome describe all requests. Keep the
-            # provider coverage and rows for this request, including partial failures.
             scoped_items = [items[index] for index in matching]
-            attempt.coverage = {"items": [
+            outcome = outcomes[allele_bulk_lookup_status(scoped_items, inputs_skipped=bool(skipped))]
+            count = len(entries)
+            coverage = {"items": [
                 {"input": item["input"], "outcome": outcomes[item["lookup_status"]],
                  "coverage": deepcopy(item.get("coverage")), "returned_count": len(item["results"])}
                 for item in scoped_items
             ]}
-        entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
+            message = scoped_items[0].get("message") if len(scoped_items) == 1 else None
+            if skipped:
+                coverage["input_cap_skipped"] = skipped
+                note = f"The bulk input cap skipped {len(skipped)} input(s) for this request."
+                message = f"{message} {note}" if message else note
+    attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
+                                     result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema
     component = schema.__name__ == "ExperimentalConditionValidationResult"
     if component:

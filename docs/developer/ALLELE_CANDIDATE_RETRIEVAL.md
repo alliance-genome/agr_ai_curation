@@ -26,8 +26,12 @@ canonical tracking projections retain only compact identity/match metadata.
 
 `coverage` describes discovered and displayed counts, their respective caps, and
 missing detail rows. A capped count is never an exact database total. Bulk response
-caps update each affected input's coverage. The runtime saves the provider's coverage for each
-lookup. Its allele result also includes a request-level `search_summary`.
+caps update each affected input's coverage. When the input cap skips symbols,
+`coverage.input_cap_skipped` lists them separately from the searches performed.
+Each validator request receives the counts, outcomes, records and skipped symbols
+for its own inputs. A detail-source outage is reported as transient even when
+some candidate rows were retrieved. The allele result includes a request-level
+`search_summary`.
 Discovered and displayed counts include repeat observations across calls.
 Assessed counts explicit assessments of record references. Retained and
 resolved count distinct identifiers. A cap, a failed search or an unassessed
