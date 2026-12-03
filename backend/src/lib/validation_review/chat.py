@@ -710,7 +710,7 @@ class ChatReview:
         Only results with a saved outcome are named, each from the record it belongs to.
         """
         return {"status": self.status(), "review_outcomes": [
-            {**entry, "question": self.review_request(record)} for record, entry in self.noted_records()]}
+            {**entry, "extraction_question": self.review_request(record)} for record, entry in self.noted_records()]}
 
     def render_review_notes(self, *, result_refs=None, current_turn_only=False):
         from .continuation import pending_message, removal_message
