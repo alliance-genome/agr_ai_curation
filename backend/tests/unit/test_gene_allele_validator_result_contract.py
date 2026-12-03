@@ -446,9 +446,8 @@ def test_validator_prompt_finalization_uses_active_submission_contract(agent_nam
 
 
 @pytest.mark.parametrize("mention,profile,discovery_capped", [("H2-Ab1 f/f", False, True), ("2D2", True, False)])
-def test_allele_contract_preserves_supported_resolution_and_partial_assessment(mention, profile, discovery_capped):
-    from agr_ai_curation_alliance.compact_adapter import build_compact_validator_runtime
-    from src.lib.domain_packs.compact_runtime import compact_finalization_instruction
+def test_allele_contract_preserves_supported_resolution_and_partial_assessment(monkeypatch, mention, profile, discovery_capped):
+    from src.lib.domain_packs.compact_runtime import compact_finalization_instruction, runtime_for_schema
     from src.schemas.domain_validator import DomainValidationRequest
 
     request = DomainValidationRequest(
@@ -458,9 +457,11 @@ def test_allele_contract_preserves_supported_resolution_and_partial_assessment(m
         evidence=[{"evidence_record_id": "control-source", "quote": f"Our {mention} line carries allele MGI:fixture1."}],
         expected_result_fields={"curie": "allele_id"},
     )
-    runtime = build_compact_validator_runtime(
+    monkeypatch.setenv("AGR_RUNTIME_PACKAGES_DIR", str(REPO_ROOT / "packages"))
+    runtime = runtime_for_schema(
         [request], result_schema=_schemas()["AlleleResultEnvelope"], profile_request_ids=["test"] if profile else [],
     )
+    assert runtime is not None
     instruction = compact_finalization_instruction(runtime, tool_name="finalize_validator_result")
     assert "exact synonym, a direct ID lookup, or a capped search" in instruction
     assert "independent discriminating source evidence" in instruction

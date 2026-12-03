@@ -101,8 +101,9 @@ def capture_lookup(contract, tool_name, arguments, payload):
     outcome = outcomes[status]
     method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
     data = payload.get("data")
-    grouped = isinstance(data, dict) and isinstance(data.get("items"), list)
-    allele_groups = grouped and method == "search_alleles_bulk" and contract.result_schema.__name__ == "AlleleResultEnvelope"
+    items = data.get("items") if isinstance(data, dict) else None
+    allele_groups = (isinstance(items, list) and method == "search_alleles_bulk"
+                     and contract.result_schema.__name__ == "AlleleResultEnvelope")
     # Partial allele retrieval can return authoritative rows along with a transient failure.
     partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
     has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles
@@ -122,20 +123,20 @@ def capture_lookup(contract, tool_name, arguments, payload):
                                      message=payload.get("message"))
     # Bulk groups carry their original input. Partition those groups before
     # assigning record references, while preserving the concrete call's count.
-    if grouped:
+    if isinstance(items, list):
         inputs = set(_strings(contract.request.selected_inputs))
-        matching = [index for index, item in enumerate(data["items"]) if item.get("input") in inputs]
+        matching = [index for index, item in enumerate(items) if item.get("input") in inputs]
         if not matching:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
         if allele_groups:
             # The batch's outer count and outcome describe all requests. Keep the
             # provider coverage and rows for this request, including partial failures.
-            items = [data["items"][index] for index in matching]
+            scoped_items = [items[index] for index in matching]
             attempt.coverage = {"items": [
                 {"input": item["input"], "outcome": outcomes[item["lookup_status"]],
                  "coverage": deepcopy(item.get("coverage")), "returned_count": len(item["results"])}
-                for item in items
+                for item in scoped_items
             ]}
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
     schema = contract.result_schema
