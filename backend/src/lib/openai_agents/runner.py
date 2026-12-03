@@ -43,6 +43,7 @@ from openai.types.responses import (
     ResponseReasoningSummaryTextDeltaEvent
 )
 from pydantic import ValidationError
+from websockets.exceptions import ConnectionClosedError
 
 from langfuse import propagate_attributes
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
@@ -56,6 +57,7 @@ from .langfuse_client import (
 )
 from .agents.supervisor_agent import create_supervisor_agent
 from .chat_compaction_session import build_standard_chat_session
+from .sdk_stream import log_websocket_close_during_stop
 from .curator_errors import classify_failure
 from .audit_labels import (
     BUILTIN_SPECIALIST_DISPLAY_NAMES,
@@ -986,8 +988,8 @@ def _safe_reset_run_context_token(
     label: str,
     reset_fn: Any,
     token: Any,
-    trace_id: str,
-    user_id: str,
+    trace_id: str | None,
+    user_id: str | None,
 ) -> None:
     """Reset run-scoped ContextVar tokens without leaking async-generator close errors."""
 
@@ -1158,7 +1160,13 @@ async def _run_agent_with_chat_review(*, review_context, **kwargs):
         finally:
             await stream.aclose()
     finally:
-        ACTIVE_CHAT_REVIEW.reset(token)
+        _safe_reset_run_context_token(
+            label="chat_validation_review",
+            reset_fn=ACTIVE_CHAT_REVIEW.reset,
+            token=token,
+            trace_id=kwargs.get("trace_id"),
+            user_id=kwargs.get("user_id"),
+        )
 
 
 async def _run_agent_with_groq_retry(
@@ -1754,6 +1762,7 @@ async def _run_agent_with_owned_resources(
         # Queue for SDK events from background task
         sdk_queue: asyncio.Queue = asyncio.Queue()
         sdk_error: Exception | None = None
+        sdk_stop_requested = False
 
         async def sdk_producer():
             """Background task that consumes SDK events and puts them on the queue."""
@@ -1762,6 +1771,9 @@ async def _run_agent_with_owned_resources(
                 async for event in result.stream_events():
                     await sdk_queue.put(("sdk", event))
             except Exception as e:
+                if sdk_stop_requested and isinstance(e, ConnectionClosedError):
+                    log_websocket_close_during_stop(result)
+                    return
                 sdk_error = e
                 logger.error(
                     "SDK producer error: %s",
@@ -1865,6 +1877,7 @@ async def _run_agent_with_owned_resources(
             # finish draining so the SDK joins its run/tool tasks before the
             # owning provider and client are closed.
             if not sdk_task.done():
+                sdk_stop_requested = True
                 result.cancel()
             await sdk_task
 

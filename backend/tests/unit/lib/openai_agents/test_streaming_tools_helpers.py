@@ -4300,7 +4300,12 @@ async def test_stream_failure_preserves_original_error_and_finalized_workspace(
     runs = []
 
     class FailingStream:
+        is_complete = False
+
         async def stream_events(self):
+            # Draining the completed SDK run cannot replay workspace writes.
+            if self.is_complete:
+                return
             workspace = streaming_tools.get_active_extraction_builder_workspace()
             workspaces.append(workspace)
             workspace.upsert_candidate(candidate_id="candidate-1", staged_fields={"value": "original"})
@@ -4309,6 +4314,7 @@ async def test_stream_failure_preserves_original_error_and_finalized_workspace(
                 if workspace_phase == "post_finalization_validation":
                     workspace.record_validation_failure(errors=[{"message": "validation failed"}])
             snapshots.append(copy.deepcopy(workspace.snapshot(redact_payload=False)))
+            self.is_complete = True
             if False:
                 yield None
             raise failure
@@ -4335,7 +4341,7 @@ async def test_stream_failure_preserves_original_error_and_finalized_workspace(
             json.dumps({"query": "extract"}),
         )
     assert caught.value is failure
-    workspace = workspaces[0]
+    (workspace,) = workspaces
     if workspace_phase == "staged":
         assert workspace.state == ("cancelled" if failure_kind == "cancelled" else "aborted")
         assert workspace.finalization is None

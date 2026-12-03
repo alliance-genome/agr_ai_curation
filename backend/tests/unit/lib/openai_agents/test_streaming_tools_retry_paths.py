@@ -39,6 +39,8 @@ class _FakeRunResult:
 
 
 class _FailingStreamRunResult(_FakeRunResult):
+    is_complete = True
+
     def __init__(self, *, error, **kwargs):
         super().__init__(**kwargs)
         self._error = error
@@ -953,3 +955,93 @@ async def test_streamed_turn_exhaustion_retains_incomplete_validator_judgment(mo
         )
     assert len(calls) == 1
     assert failure.value.details[0]["incomplete_validator_result"] == snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["specialist", "retry", "wanted_failure", "failure_before_cancel"])
+async def test_specialist_websocket_close_ownership(monkeypatch, caplog, sentry_error_events, path):
+    import logging
+    from agents import Agent, RunContextWrapper
+    from agents.result import QueueCompleteSentinel, RunResultStreaming
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from src.lib.openai_agents import runner
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    failure_ready = asyncio.Event()
+    sdk_result = RunResultStreaming(
+        input="fixture", new_items=[], raw_responses=[], final_output=None,
+        input_guardrail_results=[], output_guardrail_results=[],
+        tool_input_guardrail_results=[], tool_output_guardrail_results=[],
+        context_wrapper=RunContextWrapper(None), current_agent=Agent(name="fixture"),
+        current_turn=0, max_turns=None, _current_agent_output_schema=None, trace=None,
+    )
+    order = []
+
+    async def recv():
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # The provider can surface a socket close while unwinding cancellation.
+            await asyncio.sleep(0)
+        order.append("recv finished")
+        sdk_result.is_complete = True
+        failure_ready.set()
+        sdk_result._event_queue.put_nowait(QueueCompleteSentinel())
+        raise ConnectionClosedError(Close(1011, "fake-private-socket-detail"), None)
+
+    results = iter([_FakeRunResult(), sdk_result] if path == "retry" else [sdk_result])
+
+    def start_sdk(*args, **kwargs):
+        result = next(results)
+        if result is sdk_result:
+            result.run_loop_task = asyncio.create_task(recv())
+        return result
+
+    async def close_owned(*args, **kwargs):
+        order.append("provider closed")
+
+    monkeypatch.setattr(runner, "build_isolated_openai_run_config", lambda config: (SDKRunConfig(), object()))
+    monkeypatch.setattr(runner, "close_owned_openai_resources", close_owned)
+    monkeypatch.setattr(streaming_tools, "commit_pending_prompts", lambda _agent: None)
+    monkeypatch.setattr(streaming_tools.Runner, "run_streamed", start_sdk)
+    agent = SimpleNamespace(name="Specialist", model="gpt-4o", instructions="", tools=[], output_type=_Envelope)
+
+    task = asyncio.create_task(streaming_tools.run_specialist_with_events(
+        agent=agent, input_text="fixture", specialist_name=agent.name, max_turns=3, isolate_run_config=True,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if path == "wanted_failure":
+            release.set()
+            with pytest.raises(ConnectionClosedError):
+                await task
+        else:
+            if path == "failure_before_cancel":
+                # The run fails and wakes us before its reader can deliver the error.
+                release.set()
+                await failure_ready.wait()
+                assert sdk_result.run_loop_task.done()
+                assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert order == ["recv finished", "provider closed"]
+        assert sdk_result.run_loop_task.done()
+        assert not sdk_result.run_loop_task._log_traceback, "SDK run-loop exception was never retrieved"
+        errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+        if path in {"wanted_failure", "failure_before_cancel"}:
+            assert len(errors) == len(sentry_error_events) == 1
+            assert "fake-private-socket-detail" not in str(sentry_error_events)
+            if path == "wanted_failure":
+                assert sentry_error_events[0]["logger"] == streaming_tools.__name__
+        else:
+            assert not errors
+            assert not sentry_error_events
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if sdk_result.run_loop_task is not None:
+            await asyncio.gather(sdk_result.run_loop_task, return_exceptions=True)

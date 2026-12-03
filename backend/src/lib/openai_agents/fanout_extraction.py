@@ -37,6 +37,7 @@ import asyncio
 import json
 import logging
 import math
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from copy import copy
@@ -68,6 +69,7 @@ from .evidence_summary import build_record_evidence_summary_record
 from .extraction_trace_events import write_extraction_trace_event
 from .model_request_measurement import install_model_request_measurement
 from .run_history import exact_json
+from .sdk_stream import owned_sdk_events
 from .tools.evidence_workspace import find_evidence_record_in_records, remove_evidence_records
 from .tool_surface import (
     ToolSurface,
@@ -697,13 +699,15 @@ class FanoutExtraction:
         self._progress("Reading the paper and planning the records")
         self.workspace.planning = True
         try:
-            async for event in self._run_planner_thread(planning_message(self.catalog_tool_names)):
-                yield event
+            async with self._run_planner_thread(planning_message(self.catalog_tool_names)) as events:
+                async for event in events:
+                    yield event
             for _ in range(config.get_extraction_fanout_max_plan_reminders()):
                 if self.plan is not None:
                     break
-                async for event in self._run_planner_thread(PLAN_REMINDER_MESSAGE):
-                    yield event
+                async with self._run_planner_thread(PLAN_REMINDER_MESSAGE) as events:
+                    async for event in events:
+                        yield event
         finally:
             self.workspace.planning = False
         if self.plan is None:
@@ -733,15 +737,17 @@ class FanoutExtraction:
             # The plan holds no records, so staging stays closed.
             self.workspace.planning = True
             try:
-                async for event in self._run_planner_thread(NO_RECORDS_MESSAGE):
-                    yield event
+                async with self._run_planner_thread(NO_RECORDS_MESSAGE) as events:
+                    async for event in events:
+                        yield event
             finally:
                 self.workspace.planning = False
         elif path == "planner_stages":
             self.phase = "staging"
             self._progress(f"Writing {_records(count)}")
-            async for event in self._run_planner_thread(self._stage_message(count)):
-                yield event
+            async with self._run_planner_thread(self._stage_message(count)) as events:
+                async for event in events:
+                    yield event
         else:
             self.phase = "writing"
             self._progress(f"Writing {count} records in {len(slices)} parallel batches")
@@ -760,12 +766,15 @@ class FanoutExtraction:
             self._progress(
                 "Checking the written record" if staged == 1 else f"Checking the {staged} written records"
             )
-            async for event in self._run_planner_thread(self._check_message(self.writer_outcomes)):
+            async with self._run_planner_thread(self._check_message(self.writer_outcomes)) as events:
+                async for event in events:
+                    yield event
+
+        async with aclosing(self._finalize()) as events:
+            async for event in events:
                 yield event
 
-        async for event in self._finalize():
-            yield event
-
+    @asynccontextmanager
     async def _run_planner_thread(self, message: str):
         """Run or resume the planner's own thread with one more user message."""
 
@@ -782,12 +791,8 @@ class FanoutExtraction:
                 run_config=self.run_config,
             )
         self._planner_result = result
-        try:
-            async for event in result.stream_events():
-                yield event
-        finally:
-            if not result.is_complete:
-                result.cancel()
+        async with aclosing(owned_sdk_events(result)) as events:
+            yield events
         self.final_output = result.final_output
         self.new_items.extend(result.new_items)
 
@@ -1377,7 +1382,7 @@ class FanoutExtraction:
                 return
             self.phase = "correcting"
             self._progress("Fixing the problems validation found before saving")
-            async for event in self._run_planner_thread(
+            async with self._run_planner_thread(
                 "[Finalize check] The system tried to finalize the staged records, and validation "
                 "reported the problems below. Fix them with your correction tools: patch a record, "
                 "discard one that should not be kept, or stage a missing one. Make every fix in one "
@@ -1385,8 +1390,9 @@ class FanoutExtraction:
                 "system finalizes again after you reply. Then reply with your final explanation "
                 "(what was extracted, exclusions and uncertainty), as your instructions describe."
                 f"\n\nValidation result:\n{output}"
-            ):
-                yield event
+            ) as events:
+                async for event in events:
+                    yield event
             self.phase = "finalizing"
             output = await self._invoke_finalize(attempt=attempt)
 

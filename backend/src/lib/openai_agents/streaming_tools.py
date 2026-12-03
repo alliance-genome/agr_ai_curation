@@ -25,7 +25,7 @@ import re
 import time
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -51,6 +51,7 @@ from src.lib.observability.cost_context import costed_call
 
 from .audit_labels import build_specialist_internal_friendly_name
 from .langfuse_client import is_openai_agents_tracing_enabled
+from .sdk_stream import owned_sdk_events
 from .tool_surface import (
     MODE_DEFERRED,
     ToolGroupCapError,
@@ -5223,6 +5224,7 @@ async def _stream_specialist(
                 base_run_config=effective_config,
                 surface=tool_surface,
             )
+            events = result.stream_events()
         else:
             with tool_surface_trace_attributes(tool_surface):
                 result = Runner.run_streamed(
@@ -5231,6 +5233,8 @@ async def _stream_specialist(
                     max_turns=max_turns,
                     run_config=specialist_run_config
                 )
+            events = owned_sdk_events(result)
+        await resources.enter_async_context(aclosing(events))
     except BaseException as exc:
         reset_benchmark_invocation_route(benchmark_route_token)
         if provider_policy_error(exc) is not None:
@@ -5272,7 +5276,7 @@ async def _stream_specialist(
 
     stream_consume_started_at = time.monotonic()
     try:
-        async for event in result.stream_events():
+        async for event in events:
             total_event_count += 1
             event_type = getattr(event, "type", None)
 
@@ -6275,11 +6279,12 @@ async def _stream_specialist(
 
                         # Consume the retry stream with debug logging
                         retry_event_count = 0
-                        async for retry_event in retry_result.stream_events():
-                            retry_event_count += 1
-                            # Log every event type for debugging
-                            event_type = getattr(retry_event, 'type', str(type(retry_event).__name__))
-                            logger.debug("%s retry event %s: %s", specialist_name, retry_event_count, event_type)
+                        async with aclosing(owned_sdk_events(retry_result)) as retry_events:
+                            async for retry_event in retry_events:
+                                retry_event_count += 1
+                                # Log every event type for debugging
+                                event_type = getattr(retry_event, 'type', str(type(retry_event).__name__))
+                                logger.debug("%s retry event %s: %s", specialist_name, retry_event_count, event_type)
                     finally:
                         reset_benchmark_invocation_route(retry_route_token)
 

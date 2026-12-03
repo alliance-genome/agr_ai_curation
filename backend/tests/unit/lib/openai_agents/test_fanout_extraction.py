@@ -2090,3 +2090,37 @@ async def test_fanout_planner_and_writers_go_through_the_resolving_boundary(harn
     with pytest.raises(Exception, match=f"replaced model id '{replaced}'"):
         await harness.run(model)
     assert model.requests == []
+
+
+@pytest.mark.asyncio
+async def test_closing_fanout_at_planner_event_joins_sdk_run(harness, caplog):
+    class WaitingModel(ScriptedFanoutModel):
+        async def stream_response(self, *args, **kwargs):
+            await asyncio.Future()
+            yield  # The fake provider never produces a completion.
+
+    agent = harness.agent(WaitingModel({}))
+    extraction = fanout.prepare_fanout_extraction(
+        agent, builder_workspace=builder.ExtractionBuilderWorkspace(run_id="planner-close"),
+        specialist_name=agent.name, input_text="fixture", emit_event=harness.events.append,
+        record_live_evidence=lambda _: None, evidence_records=[],
+    )
+    config = RunConfig(tracing_disabled=True)
+    extraction.start(
+        planner_agent=agent, max_turns=3, run_config=config, base_run_config=config,
+        surface=fanout.apply_tool_surface(agent),
+    )
+    stream = extraction.stream_events()
+    await anext(stream)
+    result = extraction._planner_result
+    try:
+        assert not result.run_loop_task.done()
+        await stream.aclose()
+        assert result.run_loop_task.done()
+        assert not result.run_loop_task._log_traceback
+        assert not extraction.workspace.planning
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    finally:
+        if not result.run_loop_task.done():
+            result.cancel()
+        await asyncio.gather(result.run_loop_task, return_exceptions=True)
