@@ -568,35 +568,31 @@ async def get_chunk_neighbor_ids(
     if not connection:
         raise RuntimeError("No Weaviate connection established")
 
-    def _fetch_chunk_id_at_index(index: int) -> str | None:
-        if own_file is None or not own_file.contains(index):
-            return None
+    previous_index, next_index = chunk_index - 1, chunk_index + 1
+    wanted = [index for index in (previous_index, next_index) if own_file and own_file.contains(index)]
+    if not wanted:
+        return {"previous_chunk_id": None, "next_chunk_id": None}
+
+    def _fetch() -> Dict[str, str | None]:
+        from ..weaviate_helpers import get_user_collections
 
         with connection.session() as client:
-            from ..weaviate_helpers import get_user_collections
-
             chunk_collection, _ = get_user_collections(client, user_id)
             response = chunk_collection.query.fetch_objects(
-                filters=(
-                    Filter.by_property("documentId").equal(document_id)
-                    & Filter.by_property("chunkIndex").equal(index)
-                ),
-                limit=1,
+                filters=Filter.by_property("documentId").equal(document_id) & Filter.any_of([
+                    Filter.by_property("chunkIndex").equal(index) for index in wanted
+                ]),
+                limit=len(wanted),
                 include_vector=False,
                 return_properties=["chunkIndex"],
             )
-            objects = response.objects
-            if objects is None:
+            if response.objects is None:
                 raise TypeError("Weaviate neighbor query response.objects is required")
-            if not objects:
-                return None
-            return _weaviate_object_uuid(objects[0])
-
-    def _fetch() -> Dict[str, str | None]:
-        return {
-            "previous_chunk_id": _fetch_chunk_id_at_index(chunk_index - 1),
-            "next_chunk_id": _fetch_chunk_id_at_index(chunk_index + 1),
-        }
+            ids = {obj.properties["chunkIndex"]: _weaviate_object_uuid(obj) for obj in response.objects}
+            return {
+                "previous_chunk_id": ids.get(previous_index),
+                "next_chunk_id": ids.get(next_index),
+            }
 
     if _run_sync_in_package_tool_subprocess():
         return _fetch()

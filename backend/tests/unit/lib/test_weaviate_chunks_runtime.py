@@ -541,10 +541,10 @@ async def test_get_chunk_neighbor_ids_fetches_adjacent_chunk_ids(monkeypatch):
     _sync_to_thread(monkeypatch)
 
     chunk_collection = MagicMock()
-    chunk_collection.query.fetch_objects.side_effect = [
-        SimpleNamespace(objects=[SimpleNamespace(uuid="chunk-prev")]),
-        SimpleNamespace(objects=[SimpleNamespace(uuid="chunk-next")]),
-    ]
+    chunk_collection.query.fetch_objects.return_value = SimpleNamespace(objects=[
+        SimpleNamespace(uuid="chunk-next", properties={"chunkIndex": 6}),
+        SimpleNamespace(uuid="chunk-prev", properties={"chunkIndex": 4}),
+    ])
     connection = _connection_with_client(MagicMock())
 
     with patch("src.lib.weaviate_client.chunks.get_connection", return_value=connection), \
@@ -559,7 +559,13 @@ async def test_get_chunk_neighbor_ids_fetches_adjacent_chunk_ids(monkeypatch):
         "previous_chunk_id": "chunk-prev",
         "next_chunk_id": "chunk-next",
     }
-    assert chunk_collection.query.fetch_objects.call_count == 2
+    connection.session.assert_called_once()
+    chunk_collection.query.fetch_objects.assert_called_once()
+    filters = chunk_collection.query.fetch_objects.call_args.kwargs["filters"]
+    document, indexes = filters.filters
+    assert (document.target, document.value) == ("documentId", "doc-1")
+    assert indexes.operator.name == "OR"
+    assert [(f.target, f.value) for f in indexes.filters] == [("chunkIndex", 4), ("chunkIndex", 6)]
 
 
 @pytest.mark.asyncio

@@ -43,7 +43,9 @@ import {
 import { getEnvVar } from './utils/env'
 import './App.css'
 
-export const queryClient = new QueryClient()
+export const queryClient = new QueryClient({
+  defaultOptions: { queries: { staleTime: 30_000 } },
+})
 const DEFAULT_GLOBAL_SNACKBAR_AUTO_HIDE_MS = 4000
 const DEFAULT_RUN_COMPLETION_TOAST_AUTO_HIDE_MS = 6000
 const DEFAULT_GLOBAL_SNACKBAR_ANCHOR = { vertical: 'bottom', horizontal: 'right' } as const

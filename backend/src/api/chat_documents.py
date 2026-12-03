@@ -30,7 +30,7 @@ async def load_document_for_chat(
     )
 
     try:
-        document_detail = await get_document(user_id, payload.document_id)
+        document_detail = await get_document(user_id, payload.document_id, include_chunks=False)
         logger.info(
             "Successfully retrieved document: %s",
             payload.document_id,

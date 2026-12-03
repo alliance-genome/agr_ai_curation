@@ -504,7 +504,7 @@ class TestCheckBedrockRerankerHealth:
         monkeypatch,
     ):
         class _Session:
-            def __init__(self, profile_name=None, region_name=None):
+            def __init__(self, profile_name=None, region_name=None, botocore_session=None):
                 pass
 
             def get_credentials(self):
@@ -513,6 +513,7 @@ class TestCheckBedrockRerankerHealth:
         import src.lib.bedrock_reranker as bedrock_reranker
 
         monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
+        monkeypatch.setattr(bedrock_reranker, "_bedrock_session", bedrock_reranker._bedrock_session.__wrapped__)
         monkeypatch.setattr(bedrock_reranker.boto3, "Session", _Session)
 
         is_healthy, error = await _check_bedrock_reranker_health(bedrock_connection)
@@ -527,7 +528,7 @@ class TestCheckBedrockRerankerHealth:
         monkeypatch,
     ):
         class _Session:
-            def __init__(self, profile_name=None, region_name=None):
+            def __init__(self, profile_name=None, region_name=None, botocore_session=None):
                 pass
 
             def get_credentials(self):
@@ -536,6 +537,7 @@ class TestCheckBedrockRerankerHealth:
         import src.lib.bedrock_reranker as bedrock_reranker
 
         monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
+        monkeypatch.setattr(bedrock_reranker, "_bedrock_session", bedrock_reranker._bedrock_session.__wrapped__)
         monkeypatch.setattr(bedrock_reranker.boto3, "Session", _Session)
 
         is_healthy, error = await _check_bedrock_reranker_health(bedrock_connection)

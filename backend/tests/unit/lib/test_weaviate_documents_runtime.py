@@ -1561,7 +1561,8 @@ async def test_cli_delete_normalizes_undashed_uuid_for_weaviate_calls(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_get_document_handles_no_chunks_after_uuid_filter_failure():
+@pytest.mark.parametrize("include_chunks", [True, False])
+async def test_get_document_only_queries_requested_previews(include_chunks):
     doc_uuid = "00000000-0000-0000-0000-000000000999"
     doc_response = SimpleNamespace(
         uuid=doc_uuid,
@@ -1575,10 +1576,7 @@ async def test_get_document_handles_no_chunks_after_uuid_filter_failure():
     )
 
     chunk_collection = MagicMock()
-    chunk_collection.query.fetch_objects.side_effect = [
-        RuntimeError("primary chunk query failed"),
-        SimpleNamespace(objects=[]),
-    ]
+    chunk_collection.query.fetch_objects.return_value = SimpleNamespace(objects=[])
     pdf_collection = MagicMock()
     pdf_collection.query.fetch_object_by_id.return_value = doc_response
     connection = _connection_with_client(MagicMock())
@@ -1600,8 +1598,14 @@ async def test_get_document_handles_no_chunks_after_uuid_filter_failure():
          patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
          patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
          patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-1"):
-        result = await documents.get_document("user-1", doc_uuid)
+        result = await documents.get_document("user-1", doc_uuid, include_chunks=include_chunks)
 
+    if include_chunks:
+        chunk_collection.query.fetch_objects.assert_called_once()
+        query = chunk_collection.query.fetch_objects.call_args.kwargs
+        assert (query["filters"].target, query["filters"].value) == ("documentId", doc_uuid)
+    else:
+        chunk_collection.query.fetch_objects.assert_not_called()
     assert result["document"]["id"] == doc_uuid
     assert result["chunks"] == []
     assert result["total_chunks"] == 0

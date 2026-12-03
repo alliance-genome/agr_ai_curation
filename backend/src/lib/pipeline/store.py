@@ -11,6 +11,10 @@ import uuid
 import hashlib
 from weaviate.classes.query import Filter
 
+from ..openai_agents.config import (
+    get_weaviate_import_verify_interval_seconds,
+    get_weaviate_import_verify_timeout_seconds,
+)
 from ..exceptions import StorageError, CollectionNotFoundError, BatchInsertError
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.models.chunk import DocumentChunk, ChunkMetadata
@@ -514,24 +518,30 @@ async def store_chunks_to_weaviate(
         if type(chunk_index) is not int or not range_start <= chunk_index <= range_end:
             raise StorageError("A chunk lies outside its file's reserved range")
 
+    verify_timeout = get_weaviate_import_verify_timeout_seconds()
+    verify_interval = get_weaviate_import_verify_interval_seconds()
+
     def _verify_document_chunks(collection: Any, expected_count: int) -> int:
         """Strictly verify the persisted chunk count inside this file's range."""
         # Weaviate can be eventually consistent right after batch flush.
-        time.sleep(2)
-        result = collection.aggregate.over_all(
-            filters=(
-                Filter.by_property("documentId").equal(document_id)
-                & Filter.by_property("chunkIndex").greater_or_equal(range_start)
-                & Filter.by_property("chunkIndex").less_or_equal(range_end)
-            ),
-            total_count=True,
+        deadline = time.monotonic() + verify_timeout
+        filters = (
+            Filter.by_property("documentId").equal(document_id)
+            & Filter.by_property("chunkIndex").greater_or_equal(range_start)
+            & Filter.by_property("chunkIndex").less_or_equal(range_end)
         )
-        persisted_count = result.total_count
-        if type(persisted_count) is not int:
-            raise BatchInsertError(
-                f"Chunk verification for document {document_id} returned no count",
-                failed_objects=[{"expected": expected_count}],
-            )
+        while True:
+            result = collection.aggregate.over_all(filters=filters, total_count=True)
+            persisted_count = result.total_count
+            if type(persisted_count) is not int:
+                raise BatchInsertError(
+                    f"Chunk verification for document {document_id} returned no count",
+                    failed_objects=[{"expected": expected_count}],
+                )
+            remaining = deadline - time.monotonic()
+            if persisted_count >= expected_count or remaining <= 0:
+                break
+            time.sleep(min(verify_interval, remaining))
         logger.info(
             "Chunk verification for document %s: expected=%d, persisted=%d",
             document_id,

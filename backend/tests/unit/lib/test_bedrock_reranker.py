@@ -11,6 +11,13 @@ from botocore.exceptions import NoCredentialsError, ProfileNotFound
 from src.lib import bedrock_reranker
 
 
+@pytest.fixture(autouse=True)
+def isolate_bedrock_cache():
+    yield
+    bedrock_reranker._bedrock_client.cache_clear()
+    bedrock_reranker._bedrock_session.cache_clear()
+
+
 def test_rerank_chunks_returns_input_when_provider_disabled(monkeypatch):
     monkeypatch.setenv("RERANK_PROVIDER", "none")
 
@@ -107,7 +114,7 @@ def test_rerank_chunks_uses_profile_and_reorders_results(monkeypatch):
             }
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             captured["profile_name"] = profile_name
             captured["region_name"] = region_name
 
@@ -161,15 +168,20 @@ def test_rerank_chunks_uses_profile_and_reorders_results(monkeypatch):
 
 
 def test_rerank_aws_env_overrides_are_scoped_to_bedrock_session(monkeypatch):
-    captured = {}
+    sessions = []
+    clients = []
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
-            captured["profile_name"] = profile_name
-            captured["region_name"] = region_name
-            captured["aws_profile"] = os.environ.get("AWS_PROFILE")
-            captured["credentials_file"] = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
-            captured["config_file"] = os.environ.get("AWS_CONFIG_FILE")
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
+            sessions.append(botocore_session)
+            assert profile_name == "ai-curation-rerank-local"
+            assert os.environ["AWS_PROFILE"] == "developer"
+            assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/external/aws/credentials"
+            assert os.environ["AWS_CONFIG_FILE"] == "/external/aws/config"
+
+        def client(self, name, region_name):
+            clients.append(name)
+            return object()
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
     monkeypatch.setenv("AWS_PROFILE", "developer")
@@ -189,42 +201,25 @@ def test_rerank_aws_env_overrides_are_scoped_to_bedrock_session(monkeypatch):
     status = bedrock_reranker.get_bedrock_reranker_status(check_credentials=False)
 
     assert status["is_healthy"] is True
-    assert captured == {
-        "profile_name": "ai-curation-rerank-local",
-        "region_name": "us-east-1",
-        "aws_profile": "ai-curation-rerank-local",
-        "credentials_file": "/runtime/secrets/aws-rerank/credentials",
-        "config_file": "/runtime/secrets/aws-rerank/config",
-    }
+    client = bedrock_reranker._bedrock_agent_runtime_client()
+    assert bedrock_reranker._bedrock_agent_runtime_client() is client
+    assert len(sessions) == 1
+    assert clients == ["bedrock-agent-runtime"]
+    assert sessions[0].get_config_variable("credentials_file") == "/runtime/secrets/aws-rerank/credentials"
+    assert sessions[0].get_config_variable("config_file") == "/runtime/secrets/aws-rerank/config"
     assert os.environ["AWS_PROFILE"] == "developer"
     assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == "/external/aws/credentials"
     assert os.environ["AWS_CONFIG_FILE"] == "/external/aws/config"
 
 
 def test_bedrock_status_ignores_blank_aws_profile_env(monkeypatch):
-    captured = {}
-
-    class _Session:
-        def __init__(self, profile_name=None, region_name=None):
-            captured["profile_name"] = profile_name
-            captured["region_name"] = region_name
-            captured["aws_profile"] = os.environ.get("AWS_PROFILE")
-            captured["aws_default_profile"] = os.environ.get("AWS_DEFAULT_PROFILE")
-
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
     monkeypatch.setenv("AWS_PROFILE", "")
     monkeypatch.setenv("AWS_DEFAULT_PROFILE", " ")
-    monkeypatch.setattr(bedrock_reranker.boto3, "Session", _Session)
-
+    monkeypatch.delenv("RERANK_AWS_PROFILE", raising=False)
     status = bedrock_reranker.get_bedrock_reranker_status(check_credentials=False)
 
     assert status["is_healthy"] is True
-    assert captured == {
-        "profile_name": None,
-        "region_name": "us-east-1",
-        "aws_profile": None,
-        "aws_default_profile": None,
-    }
     assert os.environ["AWS_PROFILE"] == ""
     assert os.environ["AWS_DEFAULT_PROFILE"] == " "
 
@@ -241,7 +236,7 @@ def test_bedrock_status_reports_missing_boto3_dependency(monkeypatch):
 
 def test_bedrock_status_reports_missing_profile(monkeypatch):
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             raise ProfileNotFound(profile=profile_name)
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -256,7 +251,7 @@ def test_bedrock_status_reports_missing_profile(monkeypatch):
 
 def test_bedrock_status_reports_missing_credentials(monkeypatch):
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def get_credentials(self):
@@ -328,7 +323,7 @@ def test_text_for_rerank_does_not_fall_back_to_content_preview():
 
 def test_rerank_chunks_raises_when_bedrock_profile_is_missing(monkeypatch):
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             raise ProfileNotFound(profile=profile_name)
 
     monkeypatch.setenv("RERANK_PROVIDER", "bedrock_cohere")
@@ -352,7 +347,7 @@ def test_rerank_chunks_raises_when_bedrock_credentials_are_missing(
             raise NoCredentialsError()
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -374,7 +369,7 @@ def test_rerank_chunks_reports_and_raises_when_bedrock_errors(monkeypatch):
     reported = []
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -423,7 +418,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_no_results(
             return {"results": []}
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -449,7 +444,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_incomplete_results(monkeypatc
             return {"results": [{"index": 0, "relevanceScore": 0.8}]}
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -487,7 +482,7 @@ def test_rerank_chunks_drains_bedrock_paginated_results(monkeypatch):
             return {"results": [{"index": 0, "relevanceScore": 0.4}]}
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -529,7 +524,7 @@ def test_rerank_chunks_accepts_complete_bedrock_page_with_trailing_token(monkeyp
             }
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -565,7 +560,7 @@ def test_rerank_chunks_raises_when_bedrock_returns_invalid_score(
             return {"results": [{"index": 0, "relevanceScore": score_value}]}
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):
@@ -591,7 +586,7 @@ def test_rerank_chunks_logs_request_and_completion_details(monkeypatch, caplog):
             }
 
     class _Session:
-        def __init__(self, profile_name=None, region_name=None):
+        def __init__(self, profile_name=None, region_name=None, botocore_session=None):
             pass
 
         def client(self, service_name, region_name=None):

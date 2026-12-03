@@ -69,7 +69,7 @@ async def reembed_document_endpoint(
     """
     user_id = user["sub"]
     try:
-        document = await get_document(user_id, document_id)
+        document = await get_document(user_id, document_id, include_chunks=False)
 
         if not document:
             raise HTTPException(

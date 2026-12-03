@@ -801,6 +801,8 @@ function CurationWorkspacePage() {
     },
     enabled: workspaceSessionId !== null,
     staleTime: WORKSPACE_STALE_TIME_MS,
+    // Autosave keeps uncommitted edits in this cache entry.
+    refetchOnWindowFocus: false,
   })
 
   const workspace = workspaceQuery.data ?? null
