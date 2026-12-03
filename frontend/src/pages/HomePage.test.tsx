@@ -1293,9 +1293,9 @@ describe('HomePage durable session bootstrap', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Start new chat' }))
 
+    await waitFor(() => expect(screen.getByTestId('location-search')).toBeEmptyDOMElement())
     expect(await screen.findByText('new-session-1')).toBeInTheDocument()
-    expect(screen.getByTestId('location-search')).toHaveTextContent('')
-    expect(screen.queryByText(/deleted-session is unavailable/)).not.toBeInTheDocument()
+    expect(screen.queryByText('This chat session is unavailable. It may have been deleted.')).not.toBeInTheDocument()
     expect(localStorage.getItem(chatStorageKeys.sessionId)).toBe('new-session-1')
   })
 

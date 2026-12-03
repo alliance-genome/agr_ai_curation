@@ -318,7 +318,7 @@ for local development and troubleshooting.
 - For local dev: Ensure backend is on `http://localhost:8001`
 
 ### Frontend build fails
-- Ensure you have Node.js 20+ installed
+- Ensure you have Node.js 24 LTS installed
 - Run `npm install` in the frontend directory
 - Check `docker compose logs frontend` for build errors
 

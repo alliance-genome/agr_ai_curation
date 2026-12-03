@@ -82,7 +82,7 @@ for removed APIs and the supported browser baseline (including Safari 17+).
 ## Development Setup
 
 ### Prerequisites
-- Node.js 20+
+- Node.js 24 LTS
 - npm or yarn
 
 ### Local Development
