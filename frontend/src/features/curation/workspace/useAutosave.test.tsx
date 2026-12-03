@@ -204,8 +204,8 @@ function buildEnvelopePatchResponse({
   fieldPath = 'gene.symbol',
 }: {
   workspace: CurationWorkspace
-  value: string
-  before: string
+  value: unknown
+  before: unknown
   previousRevision: number
   envelopeRevision: number
   fieldKey?: string
@@ -434,6 +434,77 @@ describe('useAutosave', () => {
     expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledWith(expect.objectContaining({
       before: 'BRCA1', value: 'BRCA1', confirm_unresolved: true, expected_revision: 7,
     }), expect.anything())
+  })
+
+  it('sends confirm_unresolved when reverting a dirty envelope-backed collection to its extracted value', async () => {
+    const baseWorkspace = buildEnvelopeWorkspace()
+    const baseCandidate = baseWorkspace.candidates[0]
+    const baseField = baseCandidate.draft.fields[0]
+    const workspace: CurationWorkspace = {
+      ...baseWorkspace,
+      candidates: [
+        {
+          ...baseCandidate,
+          draft: {
+            ...baseCandidate.draft,
+            fields: [
+              {
+                ...baseField,
+                field_key: 'authors',
+                label: 'Authors',
+                value: ['Ada Lovelace', 'Grace Hopper'],
+                seed_value: ['Ada Lovelace'],
+                dirty: true,
+                metadata: {
+                  source_field_path: 'citation.authors',
+                },
+              },
+            ],
+          },
+        },
+      ],
+    }
+    serviceMocks.patchCurationEnvelopeField.mockResolvedValue(buildEnvelopePatchResponse({
+      workspace,
+      fieldKey: 'authors',
+      fieldPath: 'citation.authors',
+      before: ['Ada Lovelace', 'Grace Hopper'],
+      value: ['Ada Lovelace'],
+      previousRevision: 7,
+      envelopeRevision: 8,
+    }))
+
+    const { result } = renderHook(() => useAutosave({ debounceMs: 10 }), {
+      wrapper: createWrapper(workspace),
+    })
+
+    act(() => {
+      result.current.queueFieldChange({
+        field_key: 'authors',
+        revert_to_seed: true,
+        confirm_unresolved: true,
+      })
+    })
+
+    let flushed = false
+    await act(async () => {
+      flushed = await result.current.flush()
+    })
+
+    expect(flushed).toBe(true)
+    expect(serviceMocks.patchCurationEnvelopeField).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      envelope_id: 'envelope-1',
+      expected_revision: 7,
+      object_id: 'object-1',
+      field_path: 'citation.authors',
+      operation: 'replace',
+      before: ['Ada Lovelace', 'Grace Hopper'],
+      value: ['Ada Lovelace'],
+      confirm_unresolved: true,
+    }, {
+      keepalive: undefined,
+    })
   })
 
   it('patches envelope-backed fields by object id, field path, revision, and before value', async () => {

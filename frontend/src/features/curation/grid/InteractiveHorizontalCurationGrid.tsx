@@ -472,7 +472,7 @@ export default function InteractiveHorizontalCurationGrid({
           return saved
         }}
         onClose={() => setEditingTarget(null)}
-        onRevert={async () => {
+        onRevert={async (confirmUnresolved) => {
           if (!selectedEditor || selectedEditor.field.read_only) {
             throw new Error('Horizontal grid editor revert requires an editable field')
           }
@@ -480,6 +480,7 @@ export default function InteractiveHorizontalCurationGrid({
           autosave.queueFieldChange({
             field_key: field.field_key,
             revert_to_seed: true,
+            ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
           })
           const saved = await autosave.flush()
           if (saved) {
