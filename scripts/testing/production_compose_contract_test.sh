@@ -64,6 +64,8 @@ write_test_env() {
       'PDF_JOB_RECOVERY_BATCH_SIZE=25' \
       'PDF_JOB_RECOVERY_TIMEOUT_SECONDS=15' \
       'WEAVIATE_CHUNK_FETCH_PAGE_SIZE=40' \
+      'WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS=4' \
+      'WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS=0.5' \
       'DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=750000' \
       'DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=250000' \
       'DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=7' \
@@ -331,10 +333,6 @@ envfile_only_backend_env = envfile_only_services["backend"]["environment"]
 assert envfile_only_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "false"
 assert override_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "true"
 for service in ("backend", "benchmark_worker"):
-    assert services[service]["environment"]["WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS"] == "2"
-    assert services[service]["environment"]["WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS"] == "0.1"
-    assert override_services[service]["environment"]["WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS"] == "3"
-    assert override_services[service]["environment"]["WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS"] == "0.25"
     assert str(services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "8"
     assert str(override_services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "2"
     assert str(services[service]["environment"]["AGR_PACKAGE_ENV_BOOTSTRAP_MODE"]) == "dynamic"
@@ -568,6 +566,8 @@ settings = (
     ("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", ("backend", "benchmark_worker"), "20000", "11000", "12000"),
     ("LANGFUSE_TIMEOUT", ("backend", "benchmark_worker"), "5", "9", "13"),
     ("WEAVIATE_CHUNK_FETCH_PAGE_SIZE", ("backend", "benchmark_worker"), "250", "40", "60"),
+    ("WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS", ("backend", "benchmark_worker"), "2", "4", "3"),
+    ("WEAVIATE_IMPORT_VERIFY_INTERVAL_SECONDS", ("backend", "benchmark_worker"), "0.1", "0.5", "0.25"),
     ("CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS", ("backend",), "45", "7.5", "8.5"),
     ("TOOL_PAGE_DEFAULT_LIMIT", ("backend",), "20", "987654321", "7"),
     ("TOOL_PAGE_MAX_LIMIT", ("backend",), "50", "987654321", "25"),
