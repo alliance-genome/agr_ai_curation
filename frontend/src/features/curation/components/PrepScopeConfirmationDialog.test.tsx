@@ -235,4 +235,77 @@ describe('PrepScopeConfirmationDialog', () => {
     expect(screen.getByText('Not part of this experiment')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Curator decision' })).toBeInTheDocument()
   })
+
+  it('auto-closes RemoveRecordDialog if its target disappears after refresh or parent closes', async () => {
+    vi.mocked(retireRecord).mockRejectedValueOnce(new Error('Record version changed'))
+
+    const pendingRecord = {
+      envelope_id: 'env-pre-prep',
+      object_id: 'obj-3',
+      target_id: 'target-3',
+      version: 0,
+      review: 'pending',
+      label: 'Control mention',
+      reason: 'Pending review',
+      adapter_key: 'gene',
+    }
+
+    const blockedPreview: CurationPrepPreview = {
+      ready: false,
+      summary_text: '1 extracted record is still pending review.',
+      candidate_count: 2,
+      unscoped_candidate_count: 0,
+      preparable_candidate_count: 0,
+      extraction_result_count: 1,
+      conversation_message_count: 2,
+      adapter_keys: [],
+      discussed_adapter_keys: ['gene'],
+      blocking_reasons: ['1 extracted record is still pending review.'],
+      pending_records: [pendingRecord],
+      retired_records: [],
+    }
+
+    const refreshedWithoutTarget: CurationPrepPreview = {
+      ...blockedPreview,
+      ready: true,
+      blocking_reasons: [],
+      pending_records: [],
+    }
+
+    function Harness() {
+      const [preview, setPreview] = useState<CurationPrepPreview>(blockedPreview)
+      return (
+        <PrepScopeConfirmationDialog
+          open={true}
+          preview={preview}
+          loading={false}
+          submitting={false}
+          error={null}
+          onClose={vi.fn()}
+          onConfirm={vi.fn()}
+          onRefreshPreview={async () => {
+            setPreview(refreshedWithoutTarget)
+          }}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Control mention' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const removeDialog = screen.getByRole('dialog', { name: 'Remove record' })
+    fireEvent.change(within(removeDialog).getByLabelText(/Reason for removing/i), {
+      target: { value: 'Already removed elsewhere' },
+    })
+    fireEvent.click(within(removeDialog).getByRole('button', { name: 'Remove record' }))
+
+    expect(await screen.findByText('Record version changed')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Remove record' })).not.toBeInTheDocument()
+    })
+  })
 })

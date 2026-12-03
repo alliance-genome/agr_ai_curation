@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import MoreVertIcon from '@mui/icons-material/MoreVert'
 import {
   Alert,
@@ -104,9 +104,26 @@ function PrepScopeConfirmationDialog({
   const pendingRecords = preview?.pending_records ?? []
   const retiredRecords = preview?.retired_records ?? []
   const hasRecordSections = pendingRecords.length > 0 || retiredRecords.length > 0
-  const activeRemoveRecord = removeTarget
-    ? pendingRecords.find((record) => record.target_id === removeTarget.target_id) ?? removeTarget
+  const activeRemoveRecord = open && removeTarget
+    ? pendingRecords.find(
+        (record) =>
+          record.envelope_id === removeTarget.envelope_id
+          && record.target_id === removeTarget.target_id,
+      ) ?? null
     : null
+
+  useEffect(() => {
+    if (!open) {
+      setMenuTarget(null)
+      setRemoveTarget(null)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (removeTarget && !activeRemoveRecord) {
+      setRemoveTarget(null)
+    }
+  }, [activeRemoveRecord, removeTarget])
 
   const confirmDisabled = loading || submitting || !preview?.ready
   const showsPartialPrepScope = Boolean(
@@ -269,19 +286,25 @@ function PrepScopeConfirmationDialog({
                         >
                           <Stack spacing={0.5} sx={{ minWidth: 0, flex: 1 }}>
                             <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-                              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                              <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
                                 {record.label}
                               </Typography>
                               <Chip color="warning" label="Pending" size="small" variant="outlined" />
                             </Stack>
                             {record.reason ? (
-                              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                              <Typography variant="body2" sx={{ color: 'text.secondary', overflowWrap: 'anywhere' }}>
                                 {record.reason}
                               </Typography>
                             ) : null}
                           </Stack>
                           <IconButton
-                            aria-expanded={menuTarget?.record.target_id === record.target_id ? 'true' : undefined}
+                            aria-expanded={
+                              open
+                              && menuTarget?.record.envelope_id === record.envelope_id
+                              && menuTarget?.record.target_id === record.target_id
+                                ? 'true'
+                                : undefined
+                            }
                             aria-haspopup="menu"
                             aria-label={`More actions for ${record.label}`}
                             disabled={submitting}
@@ -355,7 +378,7 @@ function PrepScopeConfirmationDialog({
         anchorEl={menuTarget?.anchorEl ?? null}
         anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
         onClose={() => setMenuTarget(null)}
-        open={menuTarget !== null}
+        open={open && menuTarget !== null}
         transformOrigin={{ horizontal: 'right', vertical: 'top' }}
       >
         <MenuItem
@@ -371,10 +394,10 @@ function PrepScopeConfirmationDialog({
         </MenuItem>
       </Menu>
 
-      {activeRemoveRecord ? (
+      {open && activeRemoveRecord ? (
         <RemoveRecordDialog
           beforeChange={async () => {}}
-          key={activeRemoveRecord.target_id}
+          key={`${activeRemoveRecord.envelope_id}:${activeRemoveRecord.target_id}`}
           onChanged={refreshPreview}
           onClose={() => setRemoveTarget(null)}
           open

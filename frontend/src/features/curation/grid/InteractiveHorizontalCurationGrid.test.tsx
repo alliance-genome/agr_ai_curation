@@ -1785,4 +1785,69 @@ describe('InteractiveHorizontalCurationGrid', () => {
       expect.any(String),
     )
   })
+
+  it('auto-closes RemoveRecordDialog when the target disappears from retirable_records after refresh', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    serviceMocks.retireRecord.mockRejectedValueOnce(new Error('Record version changed'))
+
+    const workspace: CurationWorkspace = {
+      ...buildWorkspace(),
+      retirable_records: [{
+        envelope_id: 'envelope-1',
+        object_id: 'object-1',
+        target_id: 'target-1',
+        version: 4,
+        review: 'pending',
+      }],
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const model = buildModel()
+
+    function Harness() {
+      const [currentWorkspace, setCurrentWorkspace] = useState(workspace)
+      return (
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider theme={theme}>
+            <CurationWorkspaceProvider
+              value={{
+                workspace: currentWorkspace,
+                setWorkspace: setCurrentWorkspace,
+                session: currentWorkspace.session,
+                candidates: currentWorkspace.candidates,
+                activeCandidateId: null,
+                activeCandidate: null,
+                setActiveCandidate: vi.fn(),
+                autosave,
+              }}
+            >
+              <InteractiveHorizontalCurationGrid
+                model={model}
+                onReviewChanged={async () => {
+                  setCurrentWorkspace((prev) => ({ ...prev, retirable_records: [] }))
+                }}
+              />
+            </CurationWorkspaceProvider>
+          </ThemeProvider>
+        </QueryClientProvider>
+      )
+    }
+
+    render(<Harness />)
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Reference one' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const dialog = screen.getByRole('dialog', { name: 'Remove record' })
+    await user.type(within(dialog).getByLabelText(/Reason for removing/i), 'Out of scope')
+    await user.click(within(dialog).getByRole('button', { name: 'Remove record' }))
+
+    expect(await screen.findByText('Record version changed')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Remove record' })).not.toBeInTheDocument()
+    })
+  })
 })

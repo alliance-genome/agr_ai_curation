@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import MoreVertIcon from '@mui/icons-material/MoreVert'
 import { IconButton, Menu, MenuItem, Stack } from '@mui/material'
 
@@ -166,6 +166,20 @@ export default function InteractiveHorizontalCurationGrid({
     }
     return index
   }, [workspace.retirable_records])
+  const activeRemoveRecord = removeTarget
+    ? retirableByKey.get(
+        retirableRecordKey(
+          removeTarget.record.envelope_id,
+          removeTarget.record.object_id,
+        ),
+      ) ?? null
+    : null
+
+  useEffect(() => {
+    if (removeTarget && !activeRemoveRecord) {
+      setRemoveTarget(null)
+    }
+  }, [activeRemoveRecord, removeTarget])
   const [validationPreview, setValidationPreview] = useState<ValidationPreviewState>(() => ({
     model,
     notice: '',
@@ -473,7 +487,12 @@ export default function InteractiveHorizontalCurationGrid({
         />
         {retirableRecord ? (
           <IconButton
-            aria-expanded={rowMenuTarget?.record.target_id === retirableRecord.target_id ? 'true' : undefined}
+            aria-expanded={
+              rowMenuTarget?.record.envelope_id === retirableRecord.envelope_id
+              && rowMenuTarget?.record.target_id === retirableRecord.target_id
+                ? 'true'
+                : undefined
+            }
             aria-haspopup="menu"
             aria-label={`More actions for ${identityLabel}`}
             onClick={(event) => {
@@ -597,27 +616,20 @@ export default function InteractiveHorizontalCurationGrid({
           Remove record...
         </MenuItem>
       </Menu>
-      {removeTarget ? (
+      {removeTarget && activeRemoveRecord ? (
         <RemoveRecordDialog
           beforeChange={async () => {
             if (!await autosave.flush()) {
               throw new Error('Save your current edits before removing a record.')
             }
           }}
-          key={removeTarget.record.target_id}
+          key={`${activeRemoveRecord.envelope_id}:${activeRemoveRecord.target_id}`}
           onChanged={async () => {
             await onReviewChanged?.()
           }}
           onClose={() => setRemoveTarget(null)}
           open
-          record={
-            retirableByKey.get(
-              retirableRecordKey(
-                removeTarget.record.envelope_id,
-                removeTarget.record.object_id,
-              ),
-            ) ?? removeTarget.record
-          }
+          record={activeRemoveRecord}
           recordLabel={removeTarget.label}
         />
       ) : null}
