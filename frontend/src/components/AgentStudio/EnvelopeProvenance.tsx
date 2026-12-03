@@ -159,7 +159,7 @@ function EnvelopeProvenance({ metadata, objects }: EnvelopeProvenanceProps) {
   const packRows: ProvenanceRow[] = [
     {
       key: 'pack',
-      term: 'Domain pack',
+      term: 'Curation schema',
       detail: (
         <>
           <Box component="span" sx={{ fontFamily: MONO_FONT_FAMILY }}>{metadata.domain_pack_id}</Box>

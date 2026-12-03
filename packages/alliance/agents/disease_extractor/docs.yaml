@@ -24,10 +24,10 @@ data_sources:
     data_types: ["PDF text chunks", "Section content", "Subsection content"]
 use_when:
   - "When you upload a paper and want the diseases it links to genes, alleles, or models, with the evidence quote."
-  - "At the start of a disease curation flow; the domain pack's validators then confirm each disease term automatically."
+  - "At the start of a disease curation flow; built-in validators then confirm each disease term automatically."
   - "When a paper reports a disease model or a new gene to disease finding."
 avoid_when:
-  - "To confirm disease terms against the Disease Ontology; the domain pack's validators do that automatically on everything this agent extracts."
+  - "To confirm disease terms against the Disease Ontology; built-in validators do that automatically on everything this agent extracts."
   - "To look a disease up on its own, outside a paper; use the Ontology Term Resolver Agent."
   - "For observable traits in model organisms; those are phenotypes, so use the Phenotype Extraction Agent."
   - "When there is no uploaded paper, since it cannot work from chat text alone."

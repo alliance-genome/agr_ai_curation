@@ -95,7 +95,7 @@ function EnvelopeTab({ metadata, narrow = false, focus = null }: EnvelopeTabProp
     return (
       <Typography variant="body2" sx={{
         color: "text.secondary"
-      }}>This domain pack declares no envelope objects.
+      }}>This curation schema defines no structured output records.
               </Typography>
     );
   }
