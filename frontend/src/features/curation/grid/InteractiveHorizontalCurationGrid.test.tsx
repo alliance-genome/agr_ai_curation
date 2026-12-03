@@ -433,6 +433,7 @@ function createAutosave(overrides: Partial<UseAutosaveReturn> = {}): UseAutosave
     debounceMs: 10,
     dirtyFieldKeys: [],
     isDirty: false,
+    hasPendingEdits: false,
     isSaving: false,
     warning: null,
     queueFieldChange: vi.fn(),

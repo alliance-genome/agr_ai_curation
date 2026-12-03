@@ -1,5 +1,5 @@
 # Curator-facing documentation for the Gene Expression Topic Tag Agent.
-summary: "Reads a paper and proposes whether it has data for the topic \"gene expression in wild type\", with its reasoning and the supporting passages, for a curator to sign off."
+summary: "Reads a paper and proposes whether it has data for the topic \"gene expression in wild type\", with its reasoning and the supporting passages, for a curator to sign off. Accepted topic tags can be downloaded from the review workspace as plain JSON or TSV."
 capabilities:
   - name: "Paper-level topic decision"
     description: "Decides whether the paper reports its own results on gene expression in wild-type organisms. A paper without that data gets a negated proposal, so the answer is recorded either way."
@@ -10,19 +10,15 @@ data_sources:
     description: "Searches and reads the text of the paper you have open."
     species_supported: null
     data_types: ["Paper text", "Sections"]
-# Disabled for 0.12.0 (ALL-1754). To re-enable in 0.13.0, restore:
-#   - "When you want a proposed gene-expression topic tag for a paper, to review and sign off."
 use_when:
-  - "Not offered in release 0.12.0."
+  - "When you want a proposed gene-expression topic tag for a paper, to review and sign off."
 avoid_when:
   - "To extract detailed expression patterns; use the Gene Expression Extractor."
   - "To add a tag to ABC directly; this agent only proposes one for review."
   - "When there is no loaded paper, since it cannot work from chat text alone."
-# Disabled for 0.12.0 (ALL-1754). To re-enable in 0.13.0, replace the 4th bullet below with:
-#   - "A paper uploaded directly, rather than imported from ABC, may have no ABC reference. A curator can link it on the review screen, and it cannot be submitted to ABC until then."
 limitations:
   - "Covers one topic, gene expression in wild type, and assigns the proposal to the curator's sole active Alliance MOD group."
   - "Looks for low-throughput results on where or when genes or proteins are expressed in wild type, including locations inside a cell. Borderline findings get a positive proposal with an explanation. High-throughput surveys, changes in level alone, mutant-only results, and known patterns shown only as controls or markers do not qualify on their own. WormBase proposals cover C. elegans."
   - "Proposes one tag per paper."
-  - "This agent is not offered to curators in release 0.12.0 while its rules and ABC workflow are being finished."
+  - "A paper uploaded directly, rather than imported from ABC, may have no ABC reference. A curator can link it on the review screen, and it cannot be submitted to ABC until then."
   - "Nothing is written to ABC by this agent."

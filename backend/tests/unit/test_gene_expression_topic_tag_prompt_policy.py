@@ -82,31 +82,31 @@ def test_wormbase_scope_lives_in_wb_rules_not_the_shared_prompt():
         assert wormbase_only not in base_prompt
 
 
-def test_topic_tag_agent_allows_all_mods_but_is_hidden_from_routing_and_palette(
+def test_topic_tag_agent_is_available_to_all_mods_in_routing_and_palette(
     monkeypatch,
 ):
     try:
         definitions = _load_shipped_agents(monkeypatch)
         agent = definitions["gene_expression_topic_tag"]
 
-        assert agent.supervisor_routing.enabled is False
-        assert agent.frontend.show_in_palette is False
+        assert agent.supervisor_routing.enabled is True
+        assert agent.frontend.show_in_palette is True
         assert agent.access.allowed_group_ids == []
         assert agent.curation.launchable is True
 
         supervisor_tools = agent_loader.get_supervisor_tools()
-        assert "gene_expression_topic_tag" not in {
+        assert "gene_expression_topic_tag" in {
             tool["agent_id"] for tool in supervisor_tools
         }
-        assert "ask_gene_expression_topic_tag_specialist" not in {
+        assert "ask_gene_expression_topic_tag_specialist" in {
             tool["tool_name"] for tool in supervisor_tools
         }
 
         registry = build_agent_registry()
         entry = registry["gene_expression_topic_tag"]
-        assert entry["supervisor"]["enabled"] is False
-        assert entry["frontend"]["show_in_palette"] is False
-        assert flow_palette_show_in_palette("gene_expression_topic_tag", entry) is False
+        assert entry["supervisor"]["enabled"] is True
+        assert entry["frontend"]["show_in_palette"] is True
+        assert flow_palette_show_in_palette("gene_expression_topic_tag", entry) is True
 
         for group_id in yaml.safe_load((REPO_ROOT / "alliance_config/groups.yaml").read_text())["groups"]:
             assert is_resource_access_allowed(
@@ -118,7 +118,7 @@ def test_topic_tag_agent_allows_all_mods_but_is_hidden_from_routing_and_palette(
         agent_loader.reset_cache()
 
 
-def test_topic_tag_agent_is_excluded_from_agent_studio_templates(monkeypatch):
+def test_topic_tag_agent_appears_in_agent_studio_templates(monkeypatch):
     import src.api.agent_studio as api_module
 
     try:
@@ -132,8 +132,8 @@ def test_topic_tag_agent_is_excluded_from_agent_studio_templates(monkeypatch):
             for agent_id in ("gene_expression_topic_tag", "gene_extractor")
         ]
         topic_row = next(r for r in rows if r.agent_key == "gene_expression_topic_tag")
-        assert topic_row.supervisor_enabled is False
-        assert topic_row.show_in_palette is False
+        assert topic_row.supervisor_enabled is True
+        assert topic_row.show_in_palette is True
         assert topic_row.allowed_group_ids == []
         assert topic_row.is_active is True
 
@@ -177,7 +177,7 @@ def test_topic_tag_agent_is_excluded_from_agent_studio_templates(monkeypatch):
 
         assert "show_in_palette" in filtered_columns
         template_ids = [item.agent_id for item in response.templates]
-        assert "gene_expression_topic_tag" not in template_ids
+        assert "gene_expression_topic_tag" in template_ids
         assert "gene_extractor" in template_ids
     finally:
         agent_loader.reset_cache()
@@ -342,7 +342,7 @@ def test_get_domain_pack_validation_plan_allows_wb_and_fb_for_topic_tag(monkeypa
         agent_loader.reset_cache()
 
 
-def test_registry_metadata_omits_topic_tag_domain_format_and_marks_hidden(monkeypatch):
+def test_registry_metadata_exposes_topic_tag_domain_format_and_palette_entry(monkeypatch):
     import src.api.agent_studio as api_module
     from src.lib.agent_studio import catalog_service
 
@@ -364,8 +364,8 @@ def test_registry_metadata_omits_topic_tag_domain_format_and_marks_hidden(monkey
             api_module.get_registry_metadata(user=wb_user, db=SimpleNamespace())
         )
         topic_meta = wb_metadata.agents["gene_expression_topic_tag"]
-        assert topic_meta.show_in_palette is False
-        assert topic_meta.domain_extraction_ref is None
+        assert topic_meta.show_in_palette is True
+        assert topic_meta.domain_extraction_ref is not None
         assert wb_metadata.agents["gene_extractor"].show_in_palette is True
         assert wb_metadata.agents["gene_extractor"].domain_extraction_ref is not None
 
@@ -374,12 +374,12 @@ def test_registry_metadata_omits_topic_tag_domain_format_and_marks_hidden(monkey
         fb_metadata = asyncio.run(
             api_module.get_registry_metadata(user=fb_user, db=SimpleNamespace())
         )
-        assert fb_metadata.agents["gene_expression_topic_tag"].show_in_palette is False
+        assert fb_metadata.agents["gene_expression_topic_tag"].show_in_palette is True
     finally:
         agent_loader.reset_cache()
 
 
-def test_topic_tag_disabled_config_passes_runtime_startup_validation(monkeypatch):
+def test_topic_tag_enabled_config_passes_runtime_startup_validation(monkeypatch):
     try:
         definitions = _load_shipped_agents(monkeypatch)
         monkeypatch.setenv(
@@ -419,7 +419,7 @@ def test_topic_tag_disabled_config_passes_runtime_startup_validation(monkeypatch
         agent_loader.reset_cache()
 
 
-def test_agent_studio_prompt_and_docs_hide_topic_tag_for_0120():
+def test_agent_studio_prompt_and_docs_describe_topic_tag_and_downloads():
     raw_prompt = ALLIANCE_STUDIO_PROMPT_PATH.read_text(encoding="utf-8")
     always_sent, _ = prepare_studio_prompt_template(raw_prompt)
     architecture = read_studio_guide(
@@ -429,17 +429,12 @@ def test_agent_studio_prompt_and_docs_hide_topic_tag_for_0120():
     )
 
     assert architecture["success"] is True
-    assert "gene_expression_topic_tag" not in raw_prompt
+    assert "gene_expression_topic_tag" in raw_prompt
     assert "gene_expression_topic_tag" not in always_sent
-    assert "gene_expression_topic_tag" not in architecture["content"]
+    assert "gene_expression_topic_tag" in architecture["content"]
 
     docs_path = (
         REPO_PACKAGES_DIR / "alliance" / "agents" / "gene_expression_topic_tag" / "docs.yaml"
     )
     docs = yaml.safe_load(docs_path.read_text(encoding="utf-8"))
-    assert docs["use_when"] == ["Not offered in release 0.12.0."]
-    assert (
-        "This agent is not offered to curators in release 0.12.0 while its rules and "
-        "ABC workflow are being finished."
-    ) in docs["limitations"]
-    assert "cannot be submitted to ABC until then" not in "\n".join(docs["limitations"])
+    assert "Accepted topic tags can be downloaded from the review workspace as plain JSON or TSV." in docs["summary"]

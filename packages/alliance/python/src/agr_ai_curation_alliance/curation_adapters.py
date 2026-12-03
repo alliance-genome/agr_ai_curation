@@ -44,6 +44,7 @@ from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
     TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
 )
+from agr_ai_curation_alliance.domain_packs.topic_entity_tag.export import TopicTagExportAdapter
 from src.lib.curation_adapters.reference import (
     REFERENCE_ADAPTER_KEY,
     ReferenceCandidateNormalizer,
@@ -68,12 +69,13 @@ _STRUCTURED_ADAPTER_DOMAIN_PACKS = {
     TOPIC_ENTITY_TAG_ADAPTER_KEY: TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
 }
 # Review-only adapters: they register no export adapter and no submission transport.
-_REVIEW_ONLY_ADAPTERS = {"go", TOPIC_ENTITY_TAG_ADAPTER_KEY}
+_REVIEW_ONLY_ADAPTERS = {"go"}
 _DOMAIN_EXPORT_ADAPTERS = {
     "allele": AllelePaperEvidenceExportAdapter,
     "disease": DiseaseAnnotationExportAdapter,
     "gene": GeneMentionEvidenceExportAdapter,
     "generic": JsonBundleExportAdapter,
+    TOPIC_ENTITY_TAG_ADAPTER_KEY: TopicTagExportAdapter,
     "gene_expression": GeneExpressionExportAdapter,
     "phenotype": PhenotypeAnnotationExportAdapter,
 }

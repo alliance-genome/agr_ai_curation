@@ -388,6 +388,7 @@ describe('useAutosave', () => {
     })
 
     expect(result.current.autosave.dirtyFieldKeys).toEqual(['gene_symbol'])
+    expect(result.current.autosave.hasPendingEdits).toBe(true)
     expect(result.current.context.activeCandidate?.draft.fields[0].value).toBe('BRCA2')
     expect(serviceMocks.updateCurationSession).toHaveBeenCalledWith({
       session_id: 'session-1',
@@ -421,6 +422,7 @@ describe('useAutosave', () => {
     expect(result.current.context.workspace.active_candidate_id).toBe('candidate-1')
     expect(result.current.context.workspace.session.current_candidate_id).toBe('candidate-1')
     expect(result.current.autosave.isDirty).toBe(false)
+    expect(result.current.autosave.hasPendingEdits).toBe(false)
     expect(result.current.autosave.warning).toBeNull()
   })
 

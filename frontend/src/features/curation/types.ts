@@ -615,6 +615,7 @@ export interface CurationSessionSummary {
 }
 
 export interface CurationReviewSession extends CurationSessionSummary {
+  workspace_download_formats?: Record<string, string>
   execution_receipts?: AgentExecutionReceipt[]
   session_version: number
   extraction_results: CurationExtractionResultRecord[]

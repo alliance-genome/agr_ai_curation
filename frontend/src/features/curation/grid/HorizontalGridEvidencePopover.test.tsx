@@ -554,6 +554,7 @@ describe('InteractiveHorizontalCurationGrid evidence popover file wiring', () =>
       debounceMs: 2_500,
       dirtyFieldKeys: [],
       isDirty: false,
+      hasPendingEdits: false,
       isSaving: false,
       warning: null,
       queueFieldChange: vi.fn(),

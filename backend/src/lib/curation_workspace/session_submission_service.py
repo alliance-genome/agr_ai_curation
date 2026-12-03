@@ -515,10 +515,11 @@ def _definition_state_blockers(
     domain_object: CuratableObjectEnvelope,
     object_definition: DomainPackObjectDefinition | None,
     projection_ref: Mapping[str, Any],
+    export_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,),
 ) -> list[CurationSubmissionReadinessBlocker]:
     blockers: list[CurationSubmissionReadinessBlocker] = []
     targets: list[tuple[str, DefinitionState, str, Mapping[str, Any]]] = []
-    if envelope.schema_ref is not None:
+    if envelope.schema_ref is not None and envelope.schema_ref.definition_state is not DefinitionState.STABLE:
         targets.append(
             (
                 "domain_envelope.schema_ref",
@@ -527,15 +528,16 @@ def _definition_state_blockers(
                 envelope.schema_ref.metadata,
             )
         )
-    targets.append(
-        (
-            "domain_envelope.object",
-            domain_object.definition_state,
-            "Domain envelope object definition is not stable for export.",
-            domain_object.metadata,
+    if domain_object.definition_state not in export_object_states:
+        targets.append(
+            (
+                "domain_envelope.object",
+                domain_object.definition_state,
+                "Domain envelope object definition is not stable for export.",
+                domain_object.metadata,
+            )
         )
-    )
-    if object_definition is not None:
+    if object_definition is not None and object_definition.definition_state not in export_object_states:
         targets.append(
             (
                 "domain_pack.object_definition",
@@ -546,8 +548,6 @@ def _definition_state_blockers(
         )
 
     for source, definition_state, message, metadata in targets:
-        if definition_state is DefinitionState.STABLE:
-            continue
         blockers.append(
             _readiness_blocker(
                 envelope_id=envelope.envelope_id,
@@ -899,6 +899,7 @@ def _build_domain_envelope_object_context(
     db: Session | None = None,
     active_groups: Sequence[str] = (),
     user_id: str | int | None = None,
+    export_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,),
 ) -> _DomainEnvelopeObjectContext:
     object_id = str(candidate.object_id)
     projection_ref = projection_refs[0] if projection_refs else {
@@ -998,6 +999,7 @@ def _build_domain_envelope_object_context(
     )
     blockers.extend(
         _definition_state_blockers(
+            export_object_states=export_object_states,
             envelope=envelope,
             object_id=object_id,
             domain_object=domain_object,
@@ -1066,6 +1068,7 @@ def _build_domain_envelope_submission_context(
     expected_envelope_revisions: Mapping[str, int] | None = None,
     active_groups: Sequence[str] = (),
     user_id: str | int | None = None,
+    export_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,),
 ) -> _DomainEnvelopeSubmissionContext:
     expected_revisions = dict(expected_envelope_revisions or {})
     for envelope_id, revision in expected_revisions.items():
@@ -1166,6 +1169,7 @@ def _build_domain_envelope_submission_context(
             except HistoryConflict:
                 review_problem = "The selected annotation is pending, stale, or structurally incomplete."
         context = _build_domain_envelope_object_context(
+            export_object_states=export_object_states,
             db=db, user_id=user_id,
             active_groups=active_groups,
             candidate=candidate,
@@ -1713,8 +1717,8 @@ def _resolve_export_preview_target_key(
     adapter_key: str,
     requested_target_key: str | None,
 ):
-    export_adapter = _resolve_export_adapter(adapter_key)
-    supported_target_keys = tuple(export_adapter.supported_target_keys or ())
+    export_adapter = _export_adapter_registry().get(adapter_key)
+    supported_target_keys = tuple(export_adapter.supported_target_keys) if export_adapter is not None else ()
 
     if requested_target_key:
         if supported_target_keys and requested_target_key not in supported_target_keys:
@@ -2535,27 +2539,20 @@ def submission_preview(
             detail="Path session_id does not match request body session_id",
         )
 
-    validation_response = validate_session(
-        db,
-        normalized_session_id,
-        CurationSessionValidationRequest(
-            session_id=request.session_id,
-            candidate_ids=request.candidate_ids,
-            force=False,
-        ),
-        user_id=actor_user_id(actor_claims),
-        active_groups=active_groups_from_actor_claims(actor_claims),
-    )
-
     session_row = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
     submission_adapter = None
+    workspace_download = False
+    export_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,)
     if request.mode == SubmissionMode.EXPORT:
-        _, target_key = _resolve_export_preview_target_key(
+        export_adapter, target_key = _resolve_export_preview_target_key(
             adapter_key=session_row.adapter_key,
             requested_target_key=request.target_key,
         )
+        if export_adapter is not None and target_key in getattr(export_adapter, "workspace_download_formats", {}):
+            workspace_download = True
+            export_object_states = export_adapter.export_object_states
     else:
         submission_adapter, target_key = _resolve_submission_preview_target_key(
             adapter_key=session_row.adapter_key,
@@ -2566,9 +2563,28 @@ def submission_preview(
     target_candidate_ids = request.candidate_ids or [
         candidate_id for candidate_id, candidate in candidate_map.items()
         if not candidate.candidate_metadata.get("record_retired", False)
+        and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
     ]
+    if target_candidate_ids or not workspace_download:
+        validation_response = validate_session(
+            db,
+            normalized_session_id,
+            CurationSessionValidationRequest(
+                session_id=request.session_id,
+                candidate_ids=target_candidate_ids if workspace_download else request.candidate_ids,
+                force=False,
+            ),
+            user_id=actor_user_id(actor_claims),
+            active_groups=active_groups_from_actor_claims(actor_claims),
+        )
+        session_validation = validation_response.session_validation
+        validations = {item.candidate_id: item for item in validation_response.candidate_validations}
+    else:
+        session_validation = None
+        validations = {}
     domain_context = _build_domain_envelope_submission_context(
         db=db, user_id=actor_user_id(actor_claims),
+        export_object_states=export_object_states,
         candidates=candidate_map,
         target_candidate_ids=target_candidate_ids,
         expected_envelope_revisions=request.expected_envelope_revisions,
@@ -2577,14 +2593,7 @@ def submission_preview(
     readiness = _dedupe_envelope_scoped_readiness([
         _candidate_submission_readiness(
             candidate_map[candidate_id],
-            next(
-                (
-                    candidate_validation
-                    for candidate_validation in validation_response.candidate_validations
-                    if candidate_validation.candidate_id == candidate_id
-                ),
-                None,
-            ),
+            validations.get(candidate_id),
             domain_context=domain_context,
         )
         for candidate_id in target_candidate_ids
@@ -2595,6 +2604,7 @@ def submission_preview(
         if readiness_item.ready
     ]
 
+    complete_download = bool(ready_candidates) and len(ready_candidates) == len(readiness)
     payload = (
         (
             _build_submission_execute_payload(
@@ -2603,7 +2613,7 @@ def submission_preview(
                 mode=request.mode,
                 target_key=target_key,
                 ready_candidates=ready_candidates,
-                session_validation=validation_response.session_validation,
+                session_validation=session_validation,
                 domain_context=domain_context,
                 readiness=readiness,
             )
@@ -2615,12 +2625,12 @@ def submission_preview(
                 mode=request.mode,
                 target_key=target_key,
                 ready_candidates=ready_candidates,
-                session_validation=validation_response.session_validation,
+                session_validation=session_validation,
                 domain_context=domain_context,
                 readiness=readiness,
             )
         )
-        if request.include_payload
+        if request.include_payload and (not workspace_download or complete_download)
         else None
     )
     submission_warnings = list(payload.warnings) if payload is not None else []
@@ -2644,7 +2654,7 @@ def submission_preview(
             validation_errors=[],
             warnings=submission_warnings,
         ),
-        session_validation=validation_response.session_validation,
+        session_validation=session_validation,
     )
 
 

@@ -202,6 +202,9 @@ class CurationAdapterRegistry:
     def get_review_row_materializer_for_domain_pack(self, domain_pack_id: str) -> Any | None:
         return self._review_row_materializers_by_domain_pack.get(str(domain_pack_id).strip())
 
+    def get_export_adapter(self, adapter_key: str) -> Any | None:
+        return self._export_adapters.get(str(adapter_key).strip())
+
     def export_adapters(self) -> tuple[Any, ...]:
         return tuple(
             self._export_adapters[adapter_key]

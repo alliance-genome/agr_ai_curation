@@ -100,6 +100,7 @@ export interface UseAutosaveReturn {
   debounceMs: number
   dirtyFieldKeys: string[]
   isDirty: boolean
+  hasPendingEdits: boolean
   isSaving: boolean
   warning: string | null
   queueFieldChange: (fieldChange: CurationDraftFieldChange) => void
@@ -288,6 +289,7 @@ export function useAutosave(
   const { activeCandidate, activeCandidateId, session, setWorkspace, workspace } =
     useCurationWorkspaceContext()
   const [isSaving, setIsSaving] = useState(false)
+  const [hasQueuedEdits, setHasQueuedEdits] = useState(false)
   const [warning, setWarning] = useState<string | null>(null)
   const timerRef = useRef<number | null>(null)
   const scheduledCandidateIdRef = useRef<string | null>(null)
@@ -306,7 +308,14 @@ export function useAutosave(
     const pending = result.catch(() => false)
     saveSequenceRef.current = pending
     void pending.then(() => {
-      if (saveSequenceRef.current === pending) saveSequenceRef.current = null
+      if (saveSequenceRef.current !== pending) return
+      saveSequenceRef.current = null
+      if (mountedRef.current) {
+        setHasQueuedEdits(
+          pendingDraftsRef.current.size > 0
+          || Array.from(pendingEnvelopesRef.current.values()).some(item => item.fieldPatches.size > 0),
+        )
+      }
     })
   }, [])
   const inProgressRequestRef = useRef<Promise<boolean> | null>(null)
@@ -1148,6 +1157,7 @@ export function useAutosave(
             pendingEnvelopesRef.current,
             mergePendingEnvelopePatches(nextPendingEnvelope, fieldPatches),
           )
+          setHasQueuedEdits(true)
         }
 
         scheduleAutosave(candidateId)
@@ -1171,6 +1181,7 @@ export function useAutosave(
         pendingDraftsRef.current,
         mergePendingFieldChanges(nextPendingDraft, fieldChanges),
       )
+      setHasQueuedEdits(true)
 
       scheduleAutosave(candidateId)
     },
@@ -1338,6 +1349,7 @@ export function useAutosave(
     debounceMs,
     dirtyFieldKeys,
     isDirty: dirtyFieldKeys.length > 0,
+    hasPendingEdits: hasQueuedEdits || isSaving,
     isSaving,
     warning,
     queueFieldChange,

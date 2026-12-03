@@ -41,6 +41,7 @@ import {
 import AddManualObjectDialog, {
   type ManualObjectDraft,
 } from '@/features/curation/workspace/AddManualObjectDialog'
+import WorkspaceDownloadButtons from '@/features/curation/submission/WorkspaceDownloadButtons'
 import BenchmarkSnapshotDialog from '@/features/curation/workspace/BenchmarkSnapshotDialog'
 import type {
   CurationCandidate,
@@ -630,6 +631,15 @@ function CurationWorkspacePageContent({
                     queueContext={queueNavigationState?.queueContext}
                     queueRequest={queueNavigationState?.queueRequest}
                   />
+                  {workspace.session.workspace_download_formats && (
+                    <WorkspaceDownloadButtons
+                      key={workspace.session.session_id}
+                      sessionId={workspace.session.session_id}
+                      formats={workspace.session.workspace_download_formats}
+                      candidates={candidates}
+                      disabled={autosave.hasPendingEdits || decisionPending}
+                    />
+                  )}
                   <Button
                     onClick={() => setBenchmarkSnapshotDialogOpen(true)}
                     size="small"
