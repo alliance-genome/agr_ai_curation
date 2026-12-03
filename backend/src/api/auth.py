@@ -28,10 +28,14 @@ from auth_runtime.base import AuthProvider
 from auth_runtime.oidc import OIDCProviderResponseError
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from auth_runtime.browser import (
+    REFRESH_COOKIE_NAME,
     authenticate_callback,
+    clear_session_cookies,
     create_pkce,
+    decrypt_refresh_token,
     set_oauth_cookies,
     set_session_cookie,
+    validate_or_refresh_browser_session,
 )
 from src.auth.factory import create_auth_provider
 from src.config import get_secure_cookies, is_auth_configured, is_dev_mode
@@ -203,8 +207,12 @@ async def callback(
     redirect_response = RedirectResponse(url="/cost/" if request.cookies.get("oauth_destination") == "cost" else "/", status_code=302)
     redirect_response.delete_cookie(key="oauth_destination")
     set_session_cookie(
-        redirect_response, tokens.id_token, secure=get_secure_cookies(),
+        redirect_response,
+        tokens.id_token,
+        secure=get_secure_cookies(),
         max_age=get_auth_session_cookie_max_age_seconds(),
+        refresh_token=getattr(tokens, "refresh_token", None),
+        clear_missing_refresh=True,
     )
     return redirect_response
 
@@ -279,13 +287,13 @@ async def _get_user_from_cookie_impl(
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     token = request.cookies.get("auth_token")
-    if not token:
+    has_refresh = bool(request.cookies.get(REFRESH_COOKIE_NAME))
+    if not token and not has_refresh:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     provider = _get_provider_or_503()
     try:
-        claims = await provider.validate_token(token)
-        principal = provider.extract_principal(claims)
+        claims, principal = await validate_or_refresh_browser_session(request, provider)
         if not principal.subject:
             raise _InvalidAuthTokenError("Authenticated principal missing subject")
 
@@ -401,19 +409,35 @@ def _build_app_root_url(request: Request) -> str:
 
 
 def _clear_logout_cookies(response: Response) -> None:
-    """Delete the auth session cookie on the outgoing response."""
-    secure_cookies = get_secure_cookies()
-    response.delete_cookie(key="auth_token", secure=secure_cookies, samesite="lax")
+    """Delete auth session and refresh cookies on the outgoing response."""
+    clear_session_cookies(response, secure=get_secure_cookies())
+
+
+async def _revoke_refresh_cookie_best_effort(request: Request, provider: AuthProvider) -> None:
+    refresh_token = decrypt_refresh_token(request.cookies.get(REFRESH_COOKIE_NAME))
+    if not refresh_token:
+        return
+    try:
+        await provider.revoke_token(refresh_token)
+    except Exception as exc:
+        _report_auth_failure("auth_logout_revoke", exc)
+        logger.warning("Best-effort refresh token revocation failed: %s", type(exc).__name__)
 
 
 @router.post("/logout")
 async def logout(
     request: Request,
 ) -> JSONResponse:
-    """Logout endpoint - clears auth cookie and returns provider logout URL."""
+    """Logout endpoint - revokes refresh token, clears auth cookies, returns provider logout URL."""
     provider = _get_provider_or_503()
+    await _revoke_refresh_cookie_best_effort(request, provider)
     redirect_uri = _build_logout_redirect_uri(request, provider)
-    logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
+    try:
+        logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
+    except Exception as exc:
+        _report_auth_failure("auth_logout", exc)
+        logger.warning("Provider logout URL lookup failed during logout: %s", type(exc).__name__)
+        logout_url = None
     logout_response = JSONResponse(
         content={
             "status": "logged_out",
@@ -429,8 +453,14 @@ async def logout(
 async def logout_redirect(request: Request) -> RedirectResponse:
     """Logout endpoint for browser navigation flows that must process Set-Cookie."""
     provider = _get_provider_or_503()
+    await _revoke_refresh_cookie_best_effort(request, provider)
     redirect_uri = _build_logout_redirect_uri(request, provider)
-    logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
+    try:
+        logout_url = await run_in_threadpool(provider.get_logout_url, redirect_uri)
+    except Exception as exc:
+        _report_auth_failure("auth_logout", exc)
+        logger.warning("Provider logout URL lookup failed during logout redirect: %s", type(exc).__name__)
+        logout_url = None
     app_root_url = _build_app_root_url(request)
     redirect_target = logout_url
     if not redirect_target:

@@ -28,6 +28,8 @@ interface AuthState {
   isAuthenticated: boolean;
   user: AuthUser | null;
   isLoading: boolean;
+  authUnavailable: boolean;
+  retryAuth: () => Promise<void>;
   login: () => void;
   logout: () => Promise<void>;
 }
@@ -78,6 +80,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     devMode ? getDevUser() : null
   );
   const [isLoading, setIsLoading] = useState<boolean>(!devMode); // Skip loading in dev mode
+  const [authUnavailable, setAuthUnavailable] = useState<boolean>(false);
   const setJustLoggedOutFlag = (): void => {
     safeSetItem(() => window.sessionStorage, 'justLoggedOut', 'true', {
       owner: 'auth',
@@ -122,6 +125,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
           providerGroups: Array.isArray(userData.provider_groups) ? userData.provider_groups : [],
         });
         setIsAuthenticated(true);
+        setAuthUnavailable(false);
 
         logger.debug('User authenticated', {
           component: 'AuthContext',
@@ -136,22 +140,26 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         // Not authenticated - clear state
         setUser(null);
         setIsAuthenticated(false);
+        setAuthUnavailable(false);
 
         logger.debug('User not authenticated', {
           component: 'AuthContext',
           action: 'checkAuthStatus',
         });
       } else {
-        throw new Error(`Unexpected status: ${response.status}`);
+        setAuthUnavailable(true);
+        logger.warn('Transient auth check failure; preserving current session state', {
+          component: 'AuthContext',
+          action: 'checkAuthStatus',
+          metadata: { status: response.status },
+        });
       }
     } catch (error) {
-      logger.error('Failed to check auth status', error as Error, {
+      setAuthUnavailable(true);
+      logger.error('Failed to check auth status; preserving current session state', error as Error, {
         component: 'AuthContext',
         action: 'checkAuthStatus',
       });
-
-      setUser(null);
-      setIsAuthenticated(false);
     } finally {
       setIsLoading(false);
     }
@@ -281,6 +289,8 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     isAuthenticated,
     user,
     isLoading,
+    authUnavailable,
+    retryAuth: checkAuthStatus,
     login,
     logout,
   };

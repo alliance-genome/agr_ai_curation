@@ -234,7 +234,7 @@ function renderLazyRoute(element: React.ReactNode) {
  * If not authenticated, redirects to login
  */
 export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, isLoading, login } = useAuth();
+  const { isAuthenticated, isLoading, authUnavailable, retryAuth, login } = useAuth();
   const location = useLocation();
   const pendingLogoutSuppressionRef = React.useRef(false);
 
@@ -258,7 +258,7 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    if (isLoading) {
+    if (isLoading || authUnavailable) {
       return;
     }
 
@@ -275,7 +275,7 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
       workflowCritical: true,
     });
     login();
-  }, [isLoading, isAuthenticated, login, location.pathname, location.search]);
+  }, [isLoading, isAuthenticated, authUnavailable, login, location.pathname, location.search]);
 
   // Show loading spinner while checking auth
   if (isLoading) {
@@ -296,6 +296,29 @@ export function ProtectedRoutes({ children }: { children: React.ReactNode }) {
   // If authenticated, render children
   if (isAuthenticated) {
     return <>{children}</>;
+  }
+
+  if (authUnavailable) {
+    return (
+      <Box
+        sx={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'center',
+          alignItems: 'center',
+          gap: 2,
+          height: '100vh',
+          p: 3,
+        }}
+      >
+        <Alert severity="warning">
+          Authentication service is temporarily unavailable. Please try again.
+        </Alert>
+        <Button variant="contained" onClick={() => { void retryAuth(); }}>
+          Retry
+        </Button>
+      </Box>
+    );
   }
 
   // If not authenticated and not loading, render nothing (redirect will happen)

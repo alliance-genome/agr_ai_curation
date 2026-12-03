@@ -36,7 +36,9 @@ from src.api.admin import (
     public_connections_router,
 )
 from src.api.admin.costs import router as admin_costs_router
-from src.config import get_app_version, get_pdf_storage_path
+from auth_runtime.browser import install_session_refresh_middleware
+from src.config import get_app_version, get_pdf_storage_path, get_secure_cookies
+from src.lib.openai_agents.config import get_auth_session_cookie_max_age_seconds
 from src.lib.logging_config import configure_logging, create_request_context_middleware
 from src.lib.flow_transfer.config import validate_flow_transfer_config
 from src.lib.database.postgres_connection_resolver import (
@@ -934,6 +936,11 @@ def create_app() -> FastAPI:
     )
 
     create_request_context_middleware(application)
+    install_session_refresh_middleware(
+        application,
+        get_secure_cookies_fn=get_secure_cookies,
+        get_session_max_age_fn=get_auth_session_cookie_max_age_seconds,
+    )
     install_benchmark_input_resolvers(application)
 
     application.include_router(auth.router, tags=["Authentication"])

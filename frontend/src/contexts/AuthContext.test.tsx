@@ -17,17 +17,19 @@ vi.mock('@/services/logger', () => ({
   logger: {
     debug: vi.fn(),
     info: vi.fn(),
+    warn: vi.fn(),
     error: vi.fn(),
   },
 }))
 
 function AuthProbe() {
-  const { isAuthenticated, isLoading, user } = useAuth()
+  const { isAuthenticated, isLoading, authUnavailable, user } = useAuth()
 
   return (
     <>
       <div data-testid="auth-status">{isAuthenticated ? 'authenticated' : 'anonymous'}</div>
       <div data-testid="auth-loading">{isLoading ? 'loading' : 'ready'}</div>
+      <div data-testid="auth-unavailable">{authUnavailable ? 'unavailable' : 'available'}</div>
       <div data-testid="auth-user">{user?.uid ?? 'none'}</div>
     </>
   )
@@ -177,4 +179,38 @@ describe('AuthProvider dev-mode bootstrap', () => {
       expect(localStorage.getItem(keys.messages)).toBe(originalMessages)
     },
   )
+
+  it('marks initial 503 as unavailable without throwing and preserves session on polling 503', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('VITE_DEV_MODE', 'false')
+
+    vi.mocked(global.fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'Authentication provider unavailable' }), { status: 503 }),
+    )
+
+    const { unmount } = render(<AuthProvider><AuthProbe /></AuthProvider>)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+
+    expect(screen.getByTestId('auth-status')).toHaveTextContent('anonymous')
+    expect(screen.getByTestId('auth-loading')).toHaveTextContent('ready')
+    expect(screen.getByTestId('auth-unavailable')).toHaveTextContent('unavailable')
+    unmount()
+
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ auth_sub: 'curator-1', email: 'curator@example.org' }), { status: 200 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'Authentication provider unavailable' }), { status: 503 }),
+      )
+
+    render(<AuthProvider><AuthProbe /></AuthProvider>)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByTestId('auth-status')).toHaveTextContent('authenticated')
+    expect(screen.getByTestId('auth-unavailable')).toHaveTextContent('available')
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60 * 1000) })
+    expect(screen.getByTestId('auth-status')).toHaveTextContent('authenticated')
+    expect(screen.getByTestId('auth-user')).toHaveTextContent('curator-1')
+  })
 })
