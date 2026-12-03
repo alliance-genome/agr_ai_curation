@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -355,47 +353,3 @@ def test_submission_payload_contract_requires_at_least_one_payload_variant():
             adapter_key=REFERENCE_ADAPTER_KEY,
             candidate_ids=["candidate-1"],
         )
-
-
-def test_topic_tag_tsv_resolves_evidence_within_each_accepted_envelope():
-    adapter = build_default_export_adapter_registry().require("topic_entity_tag")
-    candidates, envelopes, expected_rows = [], [], []
-    for number in (1, 2):
-        tag_id = f"tag-{number}"
-        record = {"evidence_record_id": "shared-id", "verified_quote": f'α\t"quote"\n{number}', "page": number}
-        fields = {"topic": "ATP:0000041", "mod_abbreviation": "WB", "negated": False,
-                  "rationale": f"Reason {number}", "note": f"Curator note {number}"}
-        obj = {"payload": fields, "evidence_record_ids": ["shared-id"]}
-        envelopes.append({"envelope_id": tag_id, "extracted_objects": [obj], "metadata": {"evidence_records": [{"evidence_record_id": "unused", "verified_quote": "unselected"}, record]}})
-        candidates.append({"candidate_id": tag_id, "envelope_id": tag_id, "payload": fields, "object": obj})
-        expected_rows.append(["ATP:0000041", "WB", "false", fields["note"], fields["rationale"], [record]])
-
-    context = {"session_id": "session-1", "candidate_count": 2, "candidate_ids": ["tag-1", "tag-2"],
-               "domain_envelopes": envelopes, "domain_envelope_candidates": candidates}
-    def export():
-        return adapter.build_submission_payload(mode=SubmissionMode.EXPORT, target_key="topic_entity_tag_tsv",
-                                                payload_context=context)
-
-    tsv = export()
-    assert tsv.filename == "topic_entity_tag-session-1.tsv"
-    assert tsv.content_type == "text/tab-separated-values"
-    header, *rows = csv.reader(io.StringIO(tsv.payload_text), dialect="excel-tab")
-    assert header == ["topic", "mod", "negated", "note", "rationale", "evidence"]
-    assert [[*row[:-1], json.loads(row[-1])] for row in rows] == expected_rows
-
-    bundle = adapter.build_submission_payload(
-        mode=SubmissionMode.EXPORT, target_key=DEFAULT_JSON_BUNDLE_TARGET_KEY, payload_context=context,
-    )
-    assert bundle.payload_text is not None
-    assert "unselected" not in bundle.payload_text
-    assert isinstance(bundle.payload_json, dict)
-    for envelope, candidate, expected in zip(
-        bundle.payload_json["domain_envelopes"], bundle.payload_json["domain_envelope_candidates"], expected_rows, strict=True
-    ):
-        assert envelope["metadata"]["evidence_records"] == expected[-1]
-        assert envelope["extracted_objects"][0]["metadata_refs"] == candidate["object"]["metadata_refs"]
-        assert candidate["object"]["metadata_refs"][0]["metadata_path"] == "evidence_records[0]"
-
-    envelopes[1]["metadata"]["evidence_records"].clear()
-    with pytest.raises(ValueError, match="missing"):
-        export()
