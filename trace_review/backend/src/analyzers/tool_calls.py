@@ -888,7 +888,11 @@ class ToolCallAnalyzer:
                     "input": input_data,
                     "output": output_data
                 }
-                call_id = (obs.get("metadata") or {}).get("tool_call_id")
+                metadata = obs.get("metadata") or {}
+                wait_ms = metadata.get("worker_pool_wait_ms")
+                if type(wait_ms) in (float, int):
+                    tool_call["worker_pool_wait_ms"] = wait_ms
+                call_id = metadata.get("tool_call_id")
                 if call_id:
                     tool_call["call_id"] = call_id
                 tool_calls.append(tool_call)

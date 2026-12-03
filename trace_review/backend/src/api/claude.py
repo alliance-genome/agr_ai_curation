@@ -19,6 +19,7 @@ import math
 from datetime import datetime
 from typing import Annotated, Dict, Any, Optional, List, Mapping, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Path
+from pydantic import create_model
 
 from ..observability import report_failure
 from ..services.trace_extractor import TraceExtractor, TraceNotFoundError, ScoreProviderError
@@ -61,13 +62,11 @@ from ..utils.token_budget import (
     create_token_info_dict,
     create_lightweight_tool_call_summary,
 )
+from ..models import responses
 from ..models.responses import (
     TokenInfo,
     PaginationInfo,
     ClaudeTraceResponse,
-    ToolCallsSummaryResponse,
-    ToolCallsSummaryData,
-    ToolCallSummaryItem,
     PaginatedToolCallsResponse,
     SingleToolCallResponse,
     ConversationResponse,
@@ -1890,6 +1889,25 @@ async def get_trace_summary(
 # Tool Calls Summary Endpoint
 # =============================================================================
 
+class ToolCallSummaryItem(responses.ToolCallSummaryItem):
+    """Lightweight tool call with worker acquisition time when measured."""
+
+    worker_pool_wait_ms: float | None = None
+
+
+# Specialize the nested response schema so FastAPI retains the measured field.
+ToolCallsSummaryPage = create_model(
+    "ToolCallsSummaryData",
+    __base__=responses.ToolCallsSummaryData,
+    tool_calls=(list[ToolCallSummaryItem], responses.ToolCallsSummaryData.model_fields["tool_calls"]),
+)
+ToolCallsSummaryResponse = create_model(
+    "ToolCallsSummaryResponse",
+    __base__=responses.ToolCallsSummaryResponse,
+    data=(ToolCallsSummaryPage, responses.ToolCallsSummaryResponse.model_fields["data"]),
+)
+
+
 @router.get(
     "/{trace_id}/tool_calls/summary",
     response_model=ToolCallsSummaryResponse,
@@ -1914,7 +1932,7 @@ async def get_tool_calls_summary(
     ] = 0,
     source: str = Query(default=DEFAULT_SOURCE, description="Trace source"),
     user: Dict[str, Any] = get_auth_dependency()
-) -> ToolCallsSummaryResponse:
+) -> responses.ToolCallsSummaryResponse:
     """Get one bounded page of lightweight tool-call summaries."""
     cached_data = await _ensure_trace_analyzed(trace_id, request, source)
 
@@ -1953,6 +1971,7 @@ async def get_tool_calls_summary(
             name=_bounded_summary(lightweight["name"]),
             time=_bounded_summary(lightweight["time"]),
             duration=_bounded_summary(lightweight["duration"]),
+            worker_pool_wait_ms=tc.get("worker_pool_wait_ms"),
             status=_bounded_summary(lightweight["status"]),
             input_summary=_bounded_summary(lightweight["input_summary"]),
             result_summary=_bounded_summary(lightweight["result_summary"]),
@@ -1965,7 +1984,7 @@ async def get_tool_calls_summary(
 
     duplicates = tool_calls_data.get("duplicates", {})
 
-    def build_response_data(items: List[ToolCallSummaryItem]) -> ToolCallsSummaryData:
+    def build_response_data(items: List[ToolCallSummaryItem]) -> responses.ToolCallsSummaryData:
         next_index = start_idx + len(items)
         if next_index >= total_items:
             next_call = None
@@ -1982,7 +2001,7 @@ async def get_tool_calls_summary(
                 "page": page + 1,
                 "page_size": page_size,
             }
-        return ToolCallsSummaryData(
+        return ToolCallsSummaryPage(
             total_count=tool_calls_data.get("total_count", 0),
             unique_tools=_unique_tools_projection(
                 tool_calls_data.get("unique_tools", []),
