@@ -267,6 +267,7 @@ async def test_exact_trace_authorization_uses_cached_owner_without_provider_look
     owner_request.app.state.cache_manager.set(
         "trace-1",
         {"raw_trace": {"id": "trace-1", "userId": "curator-1"}},
+        source="local",
     )
 
     await claude._authorize_claude_trace_request(
@@ -278,6 +279,7 @@ async def test_exact_trace_authorization_uses_cached_owner_without_provider_look
     other_request.app.state.cache_manager.set(
         "trace-1",
         {"raw_trace": {"id": "trace-1", "userId": "curator-1"}},
+        source="local",
     )
     with pytest.raises(HTTPException) as cross_user:
         await claude._authorize_claude_trace_request(
@@ -309,12 +311,13 @@ async def test_langfuse_http_route_reuses_authorized_cache_miss_extraction(
     extractor_cls.return_value.extract_complete_trace.assert_called_once_with(trace_id)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("authorized_trace_id", "authorized_source"),
     [("other-trace", "local"), ("trace-1", "remote")],
 )
 @patch("src.api.claude.TraceExtractor")
-def test_langfuse_extraction_does_not_reuse_mismatched_request_state(
+async def test_langfuse_extraction_does_not_reuse_mismatched_request_state(
     extractor_cls: Mock,
     authorized_trace_id: str,
     authorized_source: str,
@@ -328,7 +331,7 @@ def test_langfuse_extraction_does_not_reuse_mismatched_request_state(
     fresh_trace_data = {"marker": "fresh"}
     extractor_cls.return_value.extract_complete_trace.return_value = fresh_trace_data
 
-    result = claude._extract_langfuse_trace(request, "trace-1", "local")
+    result = await claude._extract_langfuse_trace_async(request, "trace-1", "local")
 
     assert result is fresh_trace_data
     extractor_cls.return_value.extract_complete_trace.assert_called_once_with("trace-1")
@@ -793,10 +796,14 @@ async def test_cached_owner_extraction_preserves_provider_failure_status(
 
     request = _authorization_request()
     cache = request.app.state.cache_manager
-    cache.set("trace-1", {
-        "raw_trace": {"userId": "curator-1"},
-        "analyzer_schema_version": claude.EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
-    })
+    cache.set(
+        "trace-1",
+        {
+            "raw_trace": {"userId": "curator-1"},
+            "analyzer_schema_version": claude.EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
+        },
+        source="local",
+    )
     extractor = object.__new__(TraceExtractor)
     extractor.source = "local"
     extractor.client = Mock()
@@ -819,7 +826,7 @@ async def test_cached_owner_extraction_preserves_provider_failure_status(
         extractor_cls.assert_not_called()
         with pytest.raises(HTTPException) as raised:
             if handler == "direct":
-                claude._extract_langfuse_trace(request, "trace-1", "local")
+                await claude._extract_langfuse_trace_async(request, "trace-1", "local")
             else:
                 await claude._ensure_trace_analyzed(
                     "trace-1", request, "local", refresh=True,

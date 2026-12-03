@@ -936,15 +936,12 @@ class TraceExtractor:
         accounting = build_cost_summary({"trace_id": trace_id, "observations": observations})
         trace = self.get_trace_details(trace_id, observations, cost_summary=accounting)
         scores = self.get_scores(trace_id)
-        domain_observations = [
-            observation
-            for observation in observations
-            if observation.get("id") != trace.get("rootObservationId")
-        ]
+        root_obs_id = trace.get("rootObservationId")
         domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(
             trace,
-            cast(List[Mapping[str, Any]], domain_observations),
+            cast(List[Mapping[str, Any]], observations),
             scores=cast(List[Mapping[str, Any]], scores),
+            skip_observation_ids=[str(root_obs_id)] if root_obs_id else None,
         )
 
         # Build structured response

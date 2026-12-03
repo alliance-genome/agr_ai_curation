@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Annotated, Dict, Any, List, Optional, Tuple
 
 from ..observability import report_failure, session_failure_scope
 from ..config import get_transient_cache_ttl_seconds
@@ -77,17 +77,24 @@ def _cache_schema_is_current(cache_data: Dict[str, Any]) -> bool:
     return cache_data.get("analyzer_schema_version") == EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION
 
 
-def _build_trace_cache_data(trace_id: str, trace_data: Dict[str, Any]) -> Dict[str, Any]:
+def _build_trace_cache_data(
+    trace_id: str,
+    trace_data: Dict[str, Any],
+    *,
+    effective_source: Optional[str] = None,
+) -> Dict[str, Any]:
     raw_trace = trace_data["raw_trace"]
     observations = trace_data["observations"]
     scores = trace_data.get("scores")
     domain_envelope_analysis = trace_data.get("domain_envelope_analysis")
     if domain_envelope_analysis is None:
         from ..analyzers.domain_envelopes import DomainEnvelopeTraceAnalyzer
+        root_obs_id = raw_trace.get("rootObservationId") if isinstance(raw_trace, dict) else None
         domain_envelope_analysis = DomainEnvelopeTraceAnalyzer.analyze(
             raw_trace,
             observations,
             scores=scores if isinstance(scores, list) else None,
+            skip_observation_ids=[str(root_obs_id)] if root_obs_id else None,
         )
 
     conversation = ConversationAnalyzer.extract_conversation(
@@ -137,11 +144,13 @@ def _build_trace_cache_data(trace_id: str, trace_data: Dict[str, Any]) -> Dict[s
         "domain_envelope": compact_domain_envelope,
     }
 
-    return {
+    cache_entry: Dict[str, Any] = {
         "analyzer_schema_version": EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
         "raw_trace": raw_trace,
         "observations": observations,
         "scores": trace_data["scores"],
+        "trace_id_short": trace_data.get("trace_id_short"),
+        "metadata": trace_data.get("metadata") or {},
         "analysis": {
             "summary": summary,
             "conversation": conversation,
@@ -157,18 +166,28 @@ def _build_trace_cache_data(trace_id: str, trace_data: Dict[str, Any]) -> Dict[s
             "group_context": group_context_from_metadata(metadata)
         }
     }
+    if effective_source is not None:
+        cache_entry["source"] = effective_source
+    return cache_entry
 
 
-def _store_trace_cache(cache_manager: Any, trace_id: str, cache_data: Dict[str, Any]) -> str:
+def _store_trace_cache(
+    cache_manager: Any,
+    trace_id: str,
+    cache_data: Dict[str, Any],
+    *,
+    effective_source: Optional[str] = None,
+) -> str:
     raw_trace = cache_data["raw_trace"]
     if is_trace_output_cacheable(raw_trace.get("output")):
-        cache_manager.set(trace_id, cache_data, cache_status="stable")
+        cache_manager.set(trace_id, cache_data, source=effective_source, cache_status="stable")
         logger.info("Cached trace %s", trace_id)
         return "miss"
 
     cache_manager.set(
         trace_id,
         cache_data,
+        source=effective_source,
         cache_status="transient",
         ttl_seconds=get_transient_cache_ttl_seconds(),
     )
@@ -183,17 +202,18 @@ def _get_or_analyze_trace_export(
     extractor: Optional[TraceExtractor] = None,
     refresh: bool = False,
 ) -> Tuple[Dict[str, Any], Optional[str], bool]:
+    effective_source = _effective_source(source)
     if refresh:
-        cache_manager.delete(trace_id)
+        cache_manager.delete(trace_id, source=effective_source)
 
-    cached_data = cache_manager.get(trace_id)
+    cached_data = cache_manager.get(trace_id, source=effective_source)
     if cached_data:
-        if _cache_schema_is_current(cached_data):
-            return cached_data, cache_manager.get_status(trace_id), True
-        cache_manager.delete(trace_id)
+        if _cache_schema_is_current(cached_data) and cached_data.get("source") == effective_source:
+            return cached_data, cache_manager.get_status(trace_id, source=effective_source), True
+        cache_manager.delete(trace_id, source=effective_source)
 
     try:
-        active_extractor = extractor or TraceExtractor(source=_effective_source(source))
+        active_extractor = extractor or TraceExtractor(source=effective_source)
     except Exception as exc:
         report_failure("extraction", source=source, trace_id=trace_id)
         raise TraceExtractionError("Trace provider is temporarily unavailable.") from exc
@@ -209,12 +229,21 @@ def _get_or_analyze_trace_export(
         ) from exc
 
     try:
-        cache_data = _build_trace_cache_data(trace_id, trace_data)
+        cache_data = _build_trace_cache_data(
+            trace_id,
+            trace_data,
+            effective_source=effective_source,
+        )
     except Exception as exc:
         report_failure("analysis", source=source, trace_id=trace_id)
         raise TraceAnalysisError(str(exc)) from exc
 
-    cache_status = _store_trace_cache(cache_manager, trace_id, cache_data)
+    cache_status = _store_trace_cache(
+        cache_manager,
+        trace_id,
+        cache_data,
+        effective_source=effective_source,
+    )
     return cache_data, cache_status, False
 
 
@@ -837,7 +866,10 @@ async def get_trace_view(
     trace_id: str,
     view_name: str,
     request: Request,
-    source: TraceSource = Query(default="remote", description="Trace source: 'remote' (EC2), 'local' (Docker), or 'auto'"),
+    source: Annotated[
+        TraceSource,
+        Query(description="Trace source: 'remote' (EC2), 'local' (Docker), or 'auto'"),
+    ] = "remote",
     session_id: Optional[str] = Query(default=None, description="Langfuse session ID for sibling-trace expansion"),
     feedback_id: Optional[str] = Query(default=None, description="Feedback ID linked to stored trace artifacts"),
     include_sibling_traces: bool = Query(default=False, description="Include durable events from traces in the same session"),
@@ -931,7 +963,7 @@ async def get_trace_view(
             "data": view_data,
         }
 
-    cached_data = cache_manager.get(trace_id)
+    cached_data = cache_manager.get(trace_id, source=_effective_source(source))
     if not cached_data:
         raise HTTPException(
             status_code=404,

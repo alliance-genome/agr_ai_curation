@@ -392,6 +392,7 @@ class ExtractionDiagnosticReportTests(unittest.IsolatedAsyncioTestCase):
                 "observations": [],
                 "cached_at": "2026-06-08T00:00:00Z",
             },
+            source="local",
         )
         load_durable_events.return_value = [
             {

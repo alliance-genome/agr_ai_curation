@@ -323,6 +323,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
             "trace-inflight-1234",
             "summary",
             request,
+            source="local",
         )
 
         self.assertEqual(summary_view["trace_id"], "trace-inflight-1234")

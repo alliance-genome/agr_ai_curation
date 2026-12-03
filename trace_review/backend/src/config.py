@@ -207,16 +207,20 @@ def get_trace_review_tool_rollup_error_snippet_max_chars() -> int:
     )
 
 
+def get_trace_review_tool_rollup_group_limit() -> int:
+    """Return the maximum counts_by_tool and counts_by_agent_and_tool groups returned inline in tool_calls_rollup."""
+    return max(
+        1,
+        int(os.getenv("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", "50")),
+    )
+
+
 def get_trace_review_single_flight_wait_timeout_seconds() -> float:
     """Return the maximum seconds a concurrent TraceReview request waits for an in-flight trace load."""
     return max(
         0.1,
         float(os.getenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", "60")),
     )
-
-
-
-
 
 
 def sanitize_url_for_diagnostics(url: Optional[str]) -> str:

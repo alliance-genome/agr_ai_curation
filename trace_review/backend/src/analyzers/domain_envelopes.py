@@ -106,6 +106,8 @@ class DomainEnvelopeTraceAnalyzer:
         trace: Mapping[str, Any],
         observations: list[Mapping[str, Any]],
         scores: Optional[list[Mapping[str, Any]]] = None,
+        *,
+        skip_observation_ids: Optional[Iterable[str]] = None,
     ) -> dict[str, Any]:
         raw_trace = trace.get("raw_trace", trace)
         raw_scores = scores
@@ -115,8 +117,20 @@ class DomainEnvelopeTraceAnalyzer:
 
         roots: list[tuple[str, Any]] = [
             ("raw_trace", raw_trace),
-            ("observations", observations),
         ]
+        skip_ids = {
+            str(obs_id)
+            for obs_id in (skip_observation_ids or ())
+            if obs_id is not None and str(obs_id)
+        }
+        if skip_ids:
+            for index, observation in enumerate(observations[:_MAX_LIST_ITEMS]):
+                obs_id = observation.get("id") if isinstance(observation, Mapping) else None
+                if obs_id is not None and str(obs_id) in skip_ids:
+                    continue
+                roots.append((f"observations[{index}]", observation))
+        else:
+            roots.append(("observations", observations))
         if raw_scores is not None:
             roots.append(("scores", raw_scores))
         return cls._analyze_roots(roots)

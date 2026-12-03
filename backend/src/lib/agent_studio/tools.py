@@ -127,6 +127,13 @@ def validate_trace_id(trace_id: str) -> None:
     Raises:
         ValueError: If trace_id format is invalid
     """
+    if not isinstance(trace_id, str) or not trace_id.strip():
+        raise ValueError(
+            f"Invalid trace_id format: {trace_id!r}. "
+            "Expected either UUID format (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) "
+            "or 32-character hex string."
+        )
+
     trace_id_lower = trace_id.lower()
 
     # Format 1: UUID with hyphens (e.g., 01784cd8-7512-4830-b5f5-a427502ab923)
@@ -141,6 +148,30 @@ def validate_trace_id(trace_id: str) -> None:
             f"Expected either UUID format (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) "
             f"or 32-character hex string."
         )
+
+
+def _validate_int_arg(name: str, value: Any, *, allow_none: bool = False) -> Optional[int]:
+    """Validate an integer tool parameter, rejecting booleans and wrong types."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"Invalid {name}: expected an integer, got null")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Invalid {name}: expected an integer")
+    return value
+
+
+def _validate_str_arg(name: str, value: Any, *, required: bool = False) -> Optional[str]:
+    """Validate a string tool parameter, rejecting non-strings."""
+    if value is None:
+        if required:
+            raise ValueError(f"Missing required parameter: {name}")
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {name}: expected a string")
+    if required and not value.strip():
+        raise ValueError(f"Invalid {name}: cannot be empty")
+    return value
 
 
 def validate_view(view: str) -> None:
@@ -403,27 +434,34 @@ async def get_tool_calls_summary(
     """
     try:
         validate_trace_id(trace_id)
+        validated_page = _validate_int_arg("page", page)
+        validated_page_size = _validate_int_arg("page_size", page_size, allow_none=True)
+        validated_item_offset = _validate_int_arg("item_offset", item_offset)
+        validated_tool_name = _validate_str_arg("tool_name", tool_name)
+        validated_agent = _validate_str_arg("agent", agent)
+        validated_status = _validate_str_arg("status", status)
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format",
+            "help": "Check tool arguments (trace_id, page, page_size, item_offset, filters)",
         }
 
+    default_page_size = get_agent_studio_trace_review_page_size()
+    effective_page_size = (
+        default_page_size if validated_page_size is None else validated_page_size
+    )
     return await _get_claude_endpoint(
         f"/{trace_id}/tool_calls/summary",
         params={
-            "page": max(1, page),
-            "page_size": max(1, min(
-                page_size or get_agent_studio_trace_review_page_size(),
-                get_agent_studio_trace_review_page_size(),
-            )),
-            "item_offset": max(0, item_offset),
-            "tool_name": tool_name,
-            "agent": agent,
-            "status": status,
+            "page": max(1, validated_page),
+            "page_size": max(1, min(effective_page_size, default_page_size)),
+            "item_offset": max(0, validated_item_offset),
+            "tool_name": validated_tool_name,
+            "agent": validated_agent,
+            "status": validated_status,
         },
         not_found_error=f"Trace {trace_id} not found",
         not_found_help="Call get_trace_summary first to verify trace exists",
@@ -467,6 +505,10 @@ async def get_tool_calls_page(
     """
     try:
         validate_trace_id(trace_id)
+        validated_page = _validate_int_arg("page", page)
+        validated_page_size = _validate_int_arg("page_size", page_size, allow_none=True)
+        validated_item_offset = _validate_int_arg("item_offset", item_offset)
+        validated_tool_name = _validate_str_arg("tool_name", tool_name)
     except ValueError as e:
         return {
             "status": "error",
@@ -474,19 +516,20 @@ async def get_tool_calls_page(
             "pagination": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format",
+            "help": "Check tool arguments (trace_id, page, page_size, item_offset, tool_name)",
         }
 
+    default_page_size = get_agent_studio_trace_review_page_size()
+    effective_page_size = (
+        default_page_size if validated_page_size is None else validated_page_size
+    )
     return await _get_claude_endpoint(
         f"/{trace_id}/tool_calls",
         params={
-            "page": page,
-            "page_size": max(1, min(
-                page_size or get_agent_studio_trace_review_page_size(),
-                get_agent_studio_trace_review_page_size(),
-            )),
-            "item_offset": max(0, item_offset),
-            "tool_name": tool_name,
+            "page": validated_page,
+            "page_size": max(1, min(effective_page_size, default_page_size)),
+            "item_offset": max(0, validated_item_offset),
+            "tool_name": validated_tool_name,
         },
         not_found_error=f"Trace {trace_id} not found",
         not_found_help="Call get_trace_summary first",
@@ -555,23 +598,27 @@ async def get_tool_call_detail(
     """
     try:
         validate_trace_id(trace_id)
+        validated_call_id = _validate_str_arg("call_id", call_id, required=True)
+        validated_field = _validate_str_arg("field", field, required=True)
+        validated_start = _validate_int_arg("start", start)
+        validated_max_chars = _validate_int_arg("max_chars", max_chars, allow_none=True)
     except ValueError as e:
         return {
             "status": "error",
             "tool_call": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format",
+            "help": "Check tool arguments (trace_id, call_id, field, start, max_chars)",
         }
 
     return await _get_claude_endpoint(
-        f"/{trace_id}/tool_calls/{call_id}",
+        f"/{trace_id}/tool_calls/{validated_call_id}",
         params={
-            "field": field,
-            "start": max(0, start),
-            "max_chars": max_chars,
+            "field": validated_field,
+            "start": max(0, validated_start),
+            "max_chars": validated_max_chars,
         },
-        not_found_error=f"Tool call '{call_id}' not found in trace {trace_id}",
+        not_found_error=f"Tool call '{validated_call_id}' not found in trace {trace_id}",
         not_found_help="Verify call_id from get_tool_calls_summary response",
         error_payload={
             "tool_call": None,
@@ -627,21 +674,24 @@ async def get_trace_conversation(
     """
     try:
         validate_trace_id(trace_id)
+        validated_field = _validate_str_arg("field", field, required=True)
+        validated_start = _validate_int_arg("start", start)
+        validated_max_chars = _validate_int_arg("max_chars", max_chars, allow_none=True)
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format",
+            "help": "Check tool arguments (trace_id, field, start, max_chars)",
         }
 
     return await _get_claude_endpoint(
         f"/{trace_id}/conversation",
         params={
-            "field": field,
-            "start": max(0, start),
-            "max_chars": max_chars,
+            "field": validated_field,
+            "start": max(0, validated_start),
+            "max_chars": validated_max_chars,
         },
         not_found_error=f"Trace {trace_id} not found",
         not_found_help="Call get_trace_summary first",
@@ -677,13 +727,18 @@ async def get_trace_view(
     """
     try:
         validate_trace_id(trace_id)
+        validated_view_name = _validate_str_arg("view_name", view_name, required=True)
+        validated_section = _validate_str_arg("section", section)
+        validated_offset = _validate_int_arg("offset", offset)
+        validated_limit = _validate_int_arg("limit", limit, allow_none=True)
+        validated_item_start = _validate_int_arg("item_start", item_start)
     except ValueError as e:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
             "error": str(e),
-            "help": "Check trace_id format",
+            "help": "Check tool arguments (trace_id, view_name, section, offset, limit, item_start)",
         }
 
     valid_views = [
@@ -691,27 +746,28 @@ async def get_trace_view(
         "document_hierarchy", "agent_configs", "group_context",
         "trace_summary", "tool_calls", "domain_envelope", "extraction_timeline", "evidence_revisions"
     ]
-    if view_name not in valid_views:
+    if validated_view_name not in valid_views:
         return {
             "status": "error",
             "data": None,
             "token_info": None,
-            "error": f"Invalid view '{view_name}'. Valid views: {', '.join(valid_views)}",
+            "error": f"Invalid view '{validated_view_name}'. Valid views: {', '.join(valid_views)}",
             "help": "Use get_trace_summary for basic info, get_tool_calls_summary for tool calls",
         }
 
+    default_aggregate_limit = get_agent_studio_trace_review_aggregate_page_size()
+    effective_limit = (
+        default_aggregate_limit if validated_limit is None else validated_limit
+    )
     return await _get_claude_endpoint(
-        f"/{trace_id}/views/{view_name}",
+        f"/{trace_id}/views/{validated_view_name}",
         params={
-            "section": section,
-            "offset": max(0, offset),
-            "limit": min(
-                max(1, limit or get_agent_studio_trace_review_aggregate_page_size()),
-                get_agent_studio_trace_review_aggregate_page_size(),
-            ),
-            "item_start": max(0, item_start),
+            "section": validated_section,
+            "offset": max(0, validated_offset),
+            "limit": min(max(1, effective_limit), default_aggregate_limit),
+            "item_start": max(0, validated_item_start),
         },
-        not_found_error=f"Trace {trace_id} or view '{view_name}' not found",
+        not_found_error=f"Trace {trace_id} or view '{validated_view_name}' not found",
         not_found_help="Call get_trace_summary first",
         bad_request_help=f"Valid views: {', '.join(valid_views)}",
     )

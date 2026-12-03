@@ -13,17 +13,17 @@ Endpoints:
 """
 
 import asyncio
-from contextlib import asynccontextmanager
 import json
 import hashlib
 import logging
 import math
 from datetime import datetime
-from typing import Annotated, Callable, Dict, Any, Optional, List, Mapping, Literal
+from typing import Annotated, Awaitable, Callable, Dict, Any, Optional, List, Mapping, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Path
 from pydantic import create_model
 
 from ..observability import report_failure
+from ..services.cache_manager import CacheManager
 from ..services.trace_extractor import TraceExtractor, TraceNotFoundError, ScoreProviderError
 from ..services.feedback_artifacts import (
     feedback_artifacts_contain_trace,
@@ -50,6 +50,7 @@ from ..config import (
     get_trace_review_single_flight_wait_timeout_seconds,
     get_trace_review_tool_rollup_error_snippet_max_chars,
     get_trace_review_tool_rollup_failed_limit,
+    get_trace_review_tool_rollup_group_limit,
 )
 from ..analyzers.conversation import ConversationAnalyzer
 from ..analyzers.tool_calls import ToolCallAnalyzer
@@ -83,29 +84,170 @@ from .auth import get_auth_dependency
 from .domain_envelope_responses import domain_envelope_response_views
 
 
-class _SingleFlightLockEntry:
-    __slots__ = ("lock", "waiters")
-
-    def __init__(self) -> None:
-        self.lock = asyncio.Lock()
-        self.waiters = 0
-
-
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     """Prevent unhandled-exception warnings if all waiters timed out or cancelled."""
     if not task.cancelled():
         task.exception()
 
 
+def _cache_get(
+    cache_manager: Any,
+    trace_id: str,
+    effective_source: str,
+) -> Optional[Dict[str, Any]]:
+    """Read a cached trace strictly scoped to (effective_source, trace_id)."""
+    if cache_manager is None:
+        return None
+    if isinstance(cache_manager, CacheManager):
+        cached = cache_manager.get(trace_id, source=effective_source)
+    elif isinstance(cache_manager, Mapping):
+        cached = cache_manager.get(CacheManager.make_key(trace_id, effective_source))
+        if cached is None:
+            cached = cache_manager.get(trace_id)
+    else:
+        try:
+            cached = cache_manager.get(trace_id, source=effective_source)
+        except TypeError:
+            cached = cache_manager.get(trace_id)
+    if not isinstance(cached, Mapping):
+        return None
+    if cached.get("source") != effective_source:
+        return None
+    return dict(cached)
+
+
+def _cache_set(
+    cache_manager: Any,
+    trace_id: str,
+    cache_data: Dict[str, Any],
+    effective_source: str,
+    *,
+    cache_status: str = "stable",
+    ttl_seconds: Optional[int] = None,
+) -> None:
+    """Write a cached trace strictly tagged and keyed by (effective_source, trace_id)."""
+    scoped_data = (
+        cache_data
+        if cache_data.get("source") == effective_source
+        else {**cache_data, "source": effective_source}
+    )
+    if isinstance(cache_manager, CacheManager):
+        cache_manager.set(
+            trace_id,
+            scoped_data,
+            source=effective_source,
+            cache_status=cache_status,
+            ttl_seconds=ttl_seconds,
+        )
+    elif isinstance(cache_manager, dict):
+        cache_manager[CacheManager.make_key(trace_id, effective_source)] = scoped_data
+    else:
+        try:
+            cache_manager.set(
+                trace_id,
+                scoped_data,
+                source=effective_source,
+                cache_status=cache_status,
+                ttl_seconds=ttl_seconds,
+            )
+        except TypeError:
+            cache_manager.set(
+                trace_id,
+                scoped_data,
+                cache_status=cache_status,
+                ttl_seconds=ttl_seconds,
+            )
+
+
+def _cache_delete(
+    cache_manager: Any,
+    trace_id: str,
+    effective_source: str,
+) -> None:
+    """Delete a cached trace strictly for (effective_source, trace_id)."""
+    if cache_manager is None:
+        return
+    if isinstance(cache_manager, CacheManager):
+        cache_manager.delete(trace_id, source=effective_source)
+    elif isinstance(cache_manager, dict):
+        cache_manager.pop(CacheManager.make_key(trace_id, effective_source), None)
+    else:
+        try:
+            cache_manager.delete(trace_id, source=effective_source)
+        except TypeError:
+            cache_manager.delete(trace_id)
+
+
 class _TraceSingleFlight:
-    """Per-(trace_id, source) single-flight coalescer for cold extraction and analysis."""
+    """Per-(trace_id, source) shielded single-flight task coalescer with event-loop guard."""
 
     def __init__(self) -> None:
         self._extractions: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]] = {}
-        self._analysis_locks: Dict[tuple[str, str], _SingleFlightLockEntry] = {}
+        self._analyses: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]] = {}
 
-    def is_analysis_active(self, trace_id: str, effective_source: str) -> bool:
-        return (trace_id, effective_source) in self._analysis_locks
+    @staticmethod
+    def _active_task(
+        registry: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]],
+        key: tuple[str, str],
+    ) -> Optional[asyncio.Task[Dict[str, Any]]]:
+        task = registry.get(key)
+        if task is None:
+            return None
+        running_loop = asyncio.get_running_loop()
+        if task.done() or task.get_loop() is not running_loop:
+            registry.pop(key, None)
+            return None
+        return task
+
+    async def _run_shared(
+        self,
+        registry: Dict[tuple[str, str], asyncio.Task[Dict[str, Any]]],
+        key: tuple[str, str],
+        coro_factory: Callable[[], Awaitable[Dict[str, Any]]],
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        task = self._active_task(registry, key)
+        if task is None:
+            async def _run_leader() -> Dict[str, Any]:
+                try:
+                    return await coro_factory()
+                finally:
+                    if registry.get(key) is task:
+                        del registry[key]
+
+            task = asyncio.create_task(_run_leader())
+            task.add_done_callback(_consume_task_exception)
+            registry[key] = task
+
+        wait_timeout = (
+            get_trace_review_single_flight_wait_timeout_seconds()
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        async with asyncio.timeout(wait_timeout):
+            return await asyncio.shield(task)
+
+    def has_active_analysis(self, trace_id: str, effective_source: str) -> bool:
+        return self._active_task(self._analyses, (trace_id, effective_source)) is not None
+
+    async def wait_for_active_analysis(
+        self,
+        trace_id: str,
+        effective_source: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        task = self._active_task(self._analyses, (trace_id, effective_source))
+        if task is None:
+            return None
+        wait_timeout = (
+            get_trace_review_single_flight_wait_timeout_seconds()
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        async with asyncio.timeout(wait_timeout):
+            return await asyncio.shield(task)
 
     async def extract(
         self,
@@ -115,58 +257,40 @@ class _TraceSingleFlight:
         *,
         timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
-        key = (trace_id, effective_source)
-        task = self._extractions.get(key)
-        if task is None or task.done():
-            async def _run_leader() -> Dict[str, Any]:
-                try:
-                    return await asyncio.to_thread(extract_fn)
-                finally:
-                    if self._extractions.get(key) is task:
-                        del self._extractions[key]
-
-            task = asyncio.create_task(_run_leader())
-            task.add_done_callback(_consume_task_exception)
-            self._extractions[key] = task
-
-        wait_timeout = (
-            get_trace_review_single_flight_wait_timeout_seconds()
-            if timeout_seconds is None
-            else timeout_seconds
+        return await self._run_shared(
+            self._extractions,
+            (trace_id, effective_source),
+            lambda: asyncio.to_thread(extract_fn),
+            timeout_seconds=timeout_seconds,
         )
-        return await asyncio.wait_for(asyncio.shield(task), timeout=wait_timeout)
 
-    @asynccontextmanager
-    async def analysis_lock(
+    async def analyze(
         self,
         trace_id: str,
         effective_source: str,
+        analyze_coro_factory: Callable[[], Awaitable[Dict[str, Any]]],
         *,
         timeout_seconds: Optional[float] = None,
-    ):
+        force_new: bool = False,
+    ) -> Dict[str, Any]:
         key = (trace_id, effective_source)
-        entry = self._analysis_locks.get(key)
-        if entry is None:
-            entry = _SingleFlightLockEntry()
-            self._analysis_locks[key] = entry
-        entry.waiters += 1
-        acquired = False
-        try:
+        if force_new:
+            task = asyncio.create_task(analyze_coro_factory())
+            task.add_done_callback(_consume_task_exception)
             wait_timeout = (
                 get_trace_review_single_flight_wait_timeout_seconds()
                 if timeout_seconds is None
                 else timeout_seconds
             )
-            await asyncio.wait_for(entry.lock.acquire(), timeout=wait_timeout)
-            acquired = True
-            yield
-        finally:
-            if acquired:
-                entry.lock.release()
-            entry.waiters -= 1
-            if entry.waiters <= 0 and not entry.lock.locked():
-                if self._analysis_locks.get(key) is entry:
-                    del self._analysis_locks[key]
+            async with asyncio.timeout(wait_timeout):
+                return await asyncio.shield(task)
+
+        return await self._run_shared(
+            self._analyses,
+            key,
+            analyze_coro_factory,
+            timeout_seconds=timeout_seconds,
+        )
 
 
 def _get_trace_single_flight(request: Request) -> _TraceSingleFlight:
@@ -197,7 +321,11 @@ async def _extract_complete_trace_single_flight(
                 report_failure("extraction", source=source, trace_id=trace_id)
             raise
 
-    return await gate.extract(trace_id, effective_source, _run_extract)
+    try:
+        return await gate.extract(trace_id, effective_source, _run_extract)
+    except TimeoutError:
+        report_failure("extraction", source=source, trace_id=trace_id)
+        raise
 
 
 def _trusted_caller_sub(user: Mapping[str, Any]) -> str:
@@ -228,15 +356,27 @@ async def _authorize_claude_trace_request(
     effective_source = _effective_source(source)
     extraction_error: Exception | None = None
     cache_manager = request.app.state.cache_manager
-    cached_data = cache_manager.get(trace_id)
+    cached_data = _cache_get(cache_manager, trace_id, effective_source)
     if cached_data is None:
         gate = _get_trace_single_flight(request)
-        if gate.is_analysis_active(trace_id, effective_source):
+        if gate.has_active_analysis(trace_id, effective_source):
             try:
-                async with gate.analysis_lock(trace_id, effective_source):
-                    cached_data = cache_manager.get(trace_id)
-            except asyncio.TimeoutError as exc:
+                awaited = await gate.wait_for_active_analysis(trace_id, effective_source)
+            except TimeoutError as exc:
+                report_failure("analysis", source=source, trace_id=trace_id)
                 extraction_error = exc
+            except HTTPException:
+                cached_data = _cache_get(cache_manager, trace_id, effective_source)
+            except Exception as exc:
+                extraction_error = exc
+            else:
+                if (
+                    isinstance(awaited, Mapping)
+                    and awaited.get("source") == effective_source
+                ):
+                    cached_data = dict(awaited)
+                else:
+                    cached_data = _cache_get(cache_manager, trace_id, effective_source)
 
     if cached_data is not None:
         raw_trace = cached_data.get("raw_trace") or {}
@@ -245,6 +385,11 @@ async def _authorize_claude_trace_request(
         ).strip()
         if not owner or owner != caller_sub:
             raise HTTPException(status_code=404, detail="Trace not found.")
+        request.state.authorized_cached_trace = {
+            "trace_id": trace_id,
+            "source": effective_source,
+            "cache_data": cached_data,
+        }
         return
 
     if extraction_error is None:
@@ -650,12 +795,13 @@ def _tool_call_metadata_projection(
     *,
     index: int,
     trace_id: str,
+    selector: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Allowlist bounded metadata shared by page and exact-detail envelopes."""
-    selector = _tool_call_selector(tool_call, index)
+    resolved_selector = selector if selector is not None else _tool_call_selector(tool_call, index)
     metadata = {
         "index": index,
-        "call_id": selector,
+        "call_id": resolved_selector,
         "id": _bounded_summary(tool_call.get("id")),
         "name": _bounded_summary(tool_call.get("name")),
         "time": _bounded_summary(tool_call.get("time")),
@@ -669,7 +815,7 @@ def _tool_call_metadata_projection(
         "domain_envelope": _domain_envelope_projection(
             tool_call.get("domain_envelope"),
             trace_id=trace_id,
-            call_id=selector,
+            call_id=resolved_selector,
         ),
     }
     return metadata
@@ -1271,23 +1417,43 @@ def _authorized_trace_extraction_for(
     return None
 
 
+def _authorized_cached_trace_for(
+    request: Request,
+    trace_id: str,
+    effective_source: str,
+) -> Optional[Dict[str, Any]]:
+    request_state = getattr(request, "state", None)
+    authorized_cached = getattr(
+        request_state,
+        "authorized_cached_trace",
+        None,
+    )
+    if (
+        isinstance(authorized_cached, Mapping)
+        and authorized_cached.get("trace_id") == trace_id
+        and authorized_cached.get("source") == effective_source
+        and isinstance(authorized_cached.get("cache_data"), dict)
+    ):
+        return authorized_cached["cache_data"]
+    return None
+
+
 def _cached_trace_extraction(
     request: Request,
     trace_id: str,
     effective_source: str,
 ) -> Optional[Dict[str, Any]]:
-    cache_manager = getattr(
-        getattr(getattr(request, "app", None), "state", None),
-        "cache_manager",
-        None,
-    )
-    if cache_manager is None:
-        return None
-    cached_data = cache_manager.get(trace_id)
+    cached_data = _authorized_cached_trace_for(request, trace_id, effective_source)
+    if cached_data is None:
+        cache_manager = getattr(
+            getattr(getattr(request, "app", None), "state", None),
+            "cache_manager",
+            None,
+        )
+        cached_data = _cache_get(cache_manager, trace_id, effective_source)
     if not isinstance(cached_data, Mapping):
         return None
-    cached_source = cached_data.get("source")
-    if cached_source is not None and cached_source != effective_source:
+    if cached_data.get("source") != effective_source:
         return None
     raw_trace = cached_data.get("raw_trace")
     observations = cached_data.get("observations")
@@ -1326,10 +1492,12 @@ def _analyze_trace_data(
 
     domain_envelope_analysis = trace_data.get("domain_envelope_analysis")
     if domain_envelope_analysis is None:
+        root_obs_id = raw_trace.get("rootObservationId") if isinstance(raw_trace, dict) else None
         domain_envelope_analysis = DomainEnvelopeTraceAnalyzer.analyze(
             raw_trace,
             observations,
             scores=scores if isinstance(scores, list) else None,
+            skip_observation_ids=[str(root_obs_id)] if root_obs_id else None,
         )
 
     # Generate all views with precomputed intermediate outputs reused cleanly
@@ -1416,8 +1584,8 @@ async def _ensure_trace_analyzed(
     Ensure trace is analyzed and cached.
 
     If not in cache, reuses any request-authorized extraction or fetches from
-    Langfuse under per-trace single-flight coordination and runs all analyzers
-    off the async event loop.
+    Langfuse under per-(trace_id, source) shielded single-flight coordination
+    and runs all analyzers off the async event loop.
 
     Args:
         trace_id: Langfuse trace ID
@@ -1434,70 +1602,85 @@ async def _ensure_trace_analyzed(
     effective_source = _effective_source(source)
 
     if not refresh:
-        cached_data = cache_manager.get(trace_id)
+        authorized_cached = _authorized_cached_trace_for(request, trace_id, effective_source)
+        if authorized_cached and _cache_schema_is_current(authorized_cached):
+            return authorized_cached
+        cached_data = _cache_get(cache_manager, trace_id, effective_source)
         if cached_data and _cache_schema_is_current(cached_data):
             return cached_data
 
     gate = _get_trace_single_flight(request)
-    try:
-        async with gate.analysis_lock(trace_id, effective_source):
-            if refresh:
-                cache_manager.delete(trace_id)
-            else:
-                cached_data = cache_manager.get(trace_id)
-                if cached_data:
-                    if _cache_schema_is_current(cached_data):
-                        return cached_data
-                    cache_manager.delete(trace_id)
 
-            # Reuse extraction already performed during request authorization when available.
-            trace_data = _authorized_trace_extraction_for(request, trace_id, effective_source)
-            if trace_data is None:
-                try:
-                    trace_data = await _extract_complete_trace_single_flight(
-                        request,
-                        trace_id,
-                        source,
-                    )
-                except TraceNotFoundError:
-                    raise HTTPException(status_code=404, detail="Trace not found.") from None
-                except asyncio.TimeoutError:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Trace provider is temporarily unavailable.",
-                    ) from None
-                except Exception:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Trace provider is temporarily unavailable.",
-                    ) from None
+    async def _run_analysis() -> Dict[str, Any]:
+        if refresh:
+            _cache_delete(cache_manager, trace_id, effective_source)
+        else:
+            cached_data = _cache_get(cache_manager, trace_id, effective_source)
+            if cached_data:
+                if _cache_schema_is_current(cached_data):
+                    return cached_data
+                _cache_delete(cache_manager, trace_id, effective_source)
 
-            # Run analyzers off FastAPI's event loop and cache the result
+        # Reuse extraction already performed during request authorization when available.
+        trace_data = _authorized_trace_extraction_for(request, trace_id, effective_source)
+        if trace_data is None:
             try:
-                cache_data = await asyncio.to_thread(
-                    _analyze_trace_data,
+                trace_data = await _extract_complete_trace_single_flight(
+                    request,
                     trace_id,
-                    trace_data,
-                    effective_source,
+                    source,
                 )
-                raw_trace = cache_data["raw_trace"]
-                if is_trace_output_cacheable(raw_trace.get("output")):
-                    cache_manager.set(trace_id, cache_data, cache_status="stable")
-                else:
-                    cache_manager.set(
-                        trace_id,
-                        cache_data,
-                        cache_status="transient",
-                        ttl_seconds=get_transient_cache_ttl_seconds(),
-                    )
-                return cache_data
-            except Exception as e:
-                report_failure("analysis", source=source, trace_id=trace_id)
+            except TraceNotFoundError:
+                raise HTTPException(status_code=404, detail="Trace not found.") from None
+            except Exception:
                 raise HTTPException(
-                    status_code=500,
-                    detail=f"Error analyzing trace: {str(e)}"
+                    status_code=503,
+                    detail="Trace provider is temporarily unavailable.",
+                ) from None
+
+        # Run analyzers off FastAPI's event loop and cache the result
+        try:
+            cache_data = await asyncio.to_thread(
+                _analyze_trace_data,
+                trace_id,
+                trace_data,
+                effective_source,
+            )
+            raw_trace = cache_data["raw_trace"]
+            if is_trace_output_cacheable(raw_trace.get("output")):
+                _cache_set(
+                    cache_manager,
+                    trace_id,
+                    cache_data,
+                    effective_source,
+                    cache_status="stable",
                 )
-    except asyncio.TimeoutError:
+            else:
+                _cache_set(
+                    cache_manager,
+                    trace_id,
+                    cache_data,
+                    effective_source,
+                    cache_status="transient",
+                    ttl_seconds=get_transient_cache_ttl_seconds(),
+                )
+            return cache_data
+        except Exception as e:
+            report_failure("analysis", source=source, trace_id=trace_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Error analyzing trace: {str(e)}"
+            )
+
+    try:
+        return await gate.analyze(
+            trace_id,
+            effective_source,
+            _run_analysis,
+            force_new=refresh,
+        )
+    except TimeoutError:
+        report_failure("analysis", source=source, trace_id=trace_id)
         raise HTTPException(
             status_code=503,
             detail="Trace provider is temporarily unavailable.",
@@ -1523,34 +1706,6 @@ def _sibling_trace_ids(
         and listed_trace.get("id") != trace_id
         and str(listed_trace.get("userId") or "").strip() == caller_sub
     ], session_listing["meta"]
-
-
-def _extract_langfuse_trace(
-    request: Request,
-    trace_id: str,
-    source: str,
-) -> Dict[str, Any]:
-    effective_source = _effective_source(source)
-    authorized = _authorized_trace_extraction_for(request, trace_id, effective_source)
-    if authorized is not None:
-        return authorized
-
-    cached = _cached_trace_extraction(request, trace_id, effective_source)
-    if cached is not None:
-        return cached
-
-    try:
-        extractor = TraceExtractor(source=effective_source)
-        return extractor.extract_complete_trace(trace_id)
-    except TraceNotFoundError:
-        raise HTTPException(status_code=404, detail="Trace not found.") from None
-    except Exception as exc:
-        if not isinstance(exc, ScoreProviderError):
-            report_failure("extraction", source=source, trace_id=trace_id)
-        raise HTTPException(
-            status_code=503,
-            detail="Trace provider is temporarily unavailable.",
-        ) from None
 
 
 async def _extract_langfuse_trace_async(
@@ -2108,23 +2263,37 @@ async def get_langfuse_duplicates(
 
 def _tool_calls_rollup_projection(
     tool_calls_data: Mapping[str, Any],
+    *,
+    trace_id: str,
 ) -> Dict[str, Any]:
-    """Return a bounded whole-trace tool-call rollup with detail-compatible call IDs."""
+    """Return a strictly bounded whole-trace tool-call rollup with collision-free call IDs."""
     tool_calls = tool_calls_data.get("tool_calls", [])
-    raw_rollup = tool_calls_data.get("rollup")
-    if not isinstance(raw_rollup, Mapping):
-        raw_rollup = ToolCallAnalyzer.build_rollup(tool_calls)
-
+    selectors = ToolCallAnalyzer.tool_call_selectors(
+        tool_calls,
+        max_chars=TRACE_REVIEW_SUMMARY_MAX_CHARS,
+    )
     failed_limit = get_trace_review_tool_rollup_failed_limit()
     snippet_max_chars = get_trace_review_tool_rollup_error_snippet_max_chars()
+    group_limit = get_trace_review_tool_rollup_group_limit()
+
+    raw_rollup = tool_calls_data.get("rollup")
+    if not isinstance(raw_rollup, Mapping):
+        raw_rollup = ToolCallAnalyzer.build_rollup(
+            tool_calls,
+            failed_limit=failed_limit,
+            snippet_max_chars=snippet_max_chars,
+            group_limit=group_limit,
+            selector_max_chars=TRACE_REVIEW_SUMMARY_MAX_CHARS,
+        )
+
     raw_failed = list(raw_rollup.get("failed_or_rejected_calls") or [])
     projected_failed = []
     for item in raw_failed[:failed_limit]:
         if not isinstance(item, Mapping):
             continue
         idx = _nonnegative_int(item.get("index"))
-        if 0 <= idx < len(tool_calls) and isinstance(tool_calls[idx], Mapping):
-            selector = _tool_call_selector(tool_calls[idx], idx)
+        if 0 <= idx < len(selectors):
+            selector = selectors[idx]
         else:
             raw_call_id = str(item.get("call_id") or "").strip()
             selector = (
@@ -2144,37 +2313,79 @@ def _tool_calls_rollup_projection(
             ),
         })
 
+    raw_tool_groups = [
+        row for row in (raw_rollup.get("counts_by_tool") or []) if isinstance(row, Mapping)
+    ]
+    raw_agent_tool_groups = [
+        row for row in (raw_rollup.get("counts_by_agent_and_tool") or []) if isinstance(row, Mapping)
+    ]
+    bounded_tool_groups = [
+        {
+            "tool_name": _bounded_summary(row.get("tool_name") or "unknown"),
+            "total": _nonnegative_int(row.get("total")),
+            "failed_or_rejected": _nonnegative_int(row.get("failed_or_rejected")),
+        }
+        for row in raw_tool_groups[:group_limit]
+    ]
+    bounded_agent_tool_groups = [
+        {
+            "agent": _bounded_summary(row.get("agent") or "unknown"),
+            "tool_name": _bounded_summary(row.get("tool_name") or "unknown"),
+            "total": _nonnegative_int(row.get("total")),
+            "failed_or_rejected": _nonnegative_int(row.get("failed_or_rejected")),
+        }
+        for row in raw_agent_tool_groups[:group_limit]
+    ]
+
     failed_total = _nonnegative_int(
         raw_rollup.get("failed_or_rejected_total", len(raw_failed))
     )
+    tool_group_total = _nonnegative_int(
+        raw_rollup.get("tool_group_total", len(raw_tool_groups))
+    )
+    agent_tool_group_total = _nonnegative_int(
+        raw_rollup.get("agent_tool_group_total", len(raw_agent_tool_groups))
+    )
+    counts_by_tool_truncated = bool(
+        raw_rollup.get("counts_by_tool_truncated")
+        or tool_group_total > len(bounded_tool_groups)
+    )
+    counts_by_agent_and_tool_truncated = bool(
+        raw_rollup.get("counts_by_agent_and_tool_truncated")
+        or agent_tool_group_total > len(bounded_agent_tool_groups)
+    )
+    failed_or_rejected_truncated = bool(
+        raw_rollup.get("failed_or_rejected_truncated")
+        or failed_total > len(projected_failed)
+    )
+    any_truncated = (
+        counts_by_tool_truncated
+        or counts_by_agent_and_tool_truncated
+        or failed_or_rejected_truncated
+    )
+
     return {
         "total_calls": _nonnegative_int(
             raw_rollup.get("total_calls", tool_calls_data.get("total_count", len(tool_calls)))
         ),
         "failed_or_rejected_total": failed_total,
-        "counts_by_tool": [
-            {
-                "tool_name": _bounded_summary(row.get("tool_name") or "unknown"),
-                "total": _nonnegative_int(row.get("total")),
-                "failed_or_rejected": _nonnegative_int(row.get("failed_or_rejected")),
-            }
-            for row in (raw_rollup.get("counts_by_tool") or [])
-            if isinstance(row, Mapping)
-        ],
-        "counts_by_agent_and_tool": [
-            {
-                "agent": _bounded_summary(row.get("agent") or "unknown"),
-                "tool_name": _bounded_summary(row.get("tool_name") or "unknown"),
-                "total": _nonnegative_int(row.get("total")),
-                "failed_or_rejected": _nonnegative_int(row.get("failed_or_rejected")),
-            }
-            for row in (raw_rollup.get("counts_by_agent_and_tool") or [])
-            if isinstance(row, Mapping)
-        ],
+        "tool_group_total": tool_group_total,
+        "agent_tool_group_total": agent_tool_group_total,
+        "counts_by_tool": bounded_tool_groups,
+        "counts_by_tool_truncated": counts_by_tool_truncated,
+        "counts_by_agent_and_tool": bounded_agent_tool_groups,
+        "counts_by_agent_and_tool_truncated": counts_by_agent_and_tool_truncated,
         "failed_or_rejected_calls": projected_failed,
-        "failed_or_rejected_truncated": bool(
-            raw_rollup.get("failed_or_rejected_truncated")
-            or failed_total > len(projected_failed)
+        "failed_or_rejected_truncated": failed_or_rejected_truncated,
+        "next_call": (
+            {
+                "tool": "get_tool_calls_summary",
+                "trace_id": trace_id,
+                "page": 1,
+                "page_size": TRACE_REVIEW_PAGE_SIZE,
+            }
+            if any_truncated
+            else None
         ),
     }
 
@@ -2220,7 +2431,10 @@ async def get_trace_summary(
             tool_calls_data.get("unique_tools", []),
             trace_id=trace_id,
         ),
-        "tool_calls_rollup": _tool_calls_rollup_projection(tool_calls_data),
+        "tool_calls_rollup": _tool_calls_rollup_projection(
+            tool_calls_data,
+            trace_id=trace_id,
+        ),
         "files_read": _files_read_projection(
             trace_summary.get("files_read"),
             trace_id=trace_id,
@@ -2322,8 +2536,12 @@ async def get_tool_calls_summary(
     analysis = cached_data.get("analysis", {})
     tool_calls_data = analysis.get("tool_calls", {})
 
-    # Preserve original 0-based indices while applying optional structured filters
+    # Preserve original 0-based indices and collision-free selectors while applying filters
     all_tool_calls = tool_calls_data.get("tool_calls", [])
+    all_selectors = ToolCallAnalyzer.tool_call_selectors(
+        all_tool_calls,
+        max_chars=TRACE_REVIEW_SUMMARY_MAX_CHARS,
+    )
     indexed_tool_calls = list(enumerate(all_tool_calls))
 
     if tool_name:
@@ -2376,7 +2594,7 @@ async def get_tool_calls_summary(
             and exact_result is not None
         ):
             lightweight["result_summary"] = _bounded_summary(exact_result)
-        selector = _tool_call_selector(tc, orig_idx)
+        selector = all_selectors[orig_idx]
         candidate_summaries.append(ToolCallSummaryItem(
             index=orig_idx,
             call_id=selector,
@@ -2493,6 +2711,10 @@ async def get_tool_calls_paginated(
     analysis = cached_data.get("analysis", {})
     tool_calls_data = analysis.get("tool_calls", {})
     all_tool_calls = tool_calls_data.get("tool_calls", [])
+    all_selectors = ToolCallAnalyzer.tool_call_selectors(
+        all_tool_calls,
+        max_chars=TRACE_REVIEW_SUMMARY_MAX_CHARS,
+    )
     indexed_tool_calls = list(enumerate(all_tool_calls))
 
     # Apply tool_name filter if provided
@@ -2532,7 +2754,7 @@ async def get_tool_calls_paginated(
     end_idx = min(page_start_idx + page_size, total_items)
     candidate_tool_calls = []
     for index, tool_call in indexed_tool_calls[start_idx:end_idx]:
-        selector = _tool_call_selector(tool_call, index)
+        selector = all_selectors[index]
         exact_fields = []
         fields = ["input", "tool_result"]
         if tool_call.get("thought") not in {None, "", "N/A"}:
@@ -2561,6 +2783,7 @@ async def get_tool_calls_paginated(
                 tool_call,
                 index=index,
                 trace_id=trace_id,
+                selector=selector,
             ),
             "exact_fields": exact_fields,
         })
@@ -2650,13 +2873,16 @@ async def get_tool_call_detail(
     analysis = cached_data.get("analysis", {})
     tool_calls_data = analysis.get("tool_calls", {})
     all_tool_calls = tool_calls_data.get("tool_calls", [])
+    all_selectors = ToolCallAnalyzer.tool_call_selectors(
+        all_tool_calls,
+        max_chars=TRACE_REVIEW_SUMMARY_MAX_CHARS,
+    )
 
-    # Find the tool call by call_id or observation id
-    # Support both because paginated response includes both fields
+    # Find the tool call by its collision-free selector
     tool_call = None
     tool_call_index = -1
     for index, tc in enumerate(all_tool_calls):
-        if _tool_call_selector(tc, index) == call_id:
+        if all_selectors[index] == call_id:
             tool_call = tc
             tool_call_index = index
             break
@@ -2668,11 +2894,12 @@ async def get_tool_call_detail(
                    f"Use call_id from tool_calls/summary or id from paginated tool_calls."
         )
 
-    selector = _tool_call_selector(tool_call, tool_call_index)
+    selector = all_selectors[tool_call_index]
     tool_call_metadata = _tool_call_metadata_projection(
         tool_call,
         index=tool_call_index,
         trace_id=trace_id,
+        selector=selector,
     )
 
 

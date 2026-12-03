@@ -1633,3 +1633,63 @@ def test_package_env_bootstrap_settings_have_deployment_parity(monkeypatch):
         monkeypatch.setenv("AGR_PACKAGE_ENV_BOOTSTRAP_MODE", invalid)
         with pytest.raises(ValueError, match="AGR_PACKAGE_ENV_BOOTSTRAP_MODE"):
             config.get_package_env_bootstrap_mode()
+
+
+def test_trace_review_timeout_and_rollup_settings_have_deployment_parity(monkeypatch):
+    from src.lib.openai_agents import config
+
+    prod_services = _load_compose()["services"]
+    dev_services = _load_dev_compose()["services"]
+    standalone_tr_compose_path = WORKSPACE_ROOT / "trace_review" / "docker-compose.yml"
+    if not standalone_tr_compose_path.exists():
+        standalone_tr_compose_path = Path("/app/trace_review/docker-compose.yml")
+    standalone_tr_compose = yaml.safe_load(
+        standalone_tr_compose_path.read_text(encoding="utf-8")
+    )["services"]["backend"]["environment"]
+    standalone_tr_env = (
+        _list_environment(standalone_tr_compose)
+        if isinstance(standalone_tr_compose, list)
+        else standalone_tr_compose
+    )
+    env_example = _load_env_assignments(ENV_EXAMPLE_PATH)
+    standalone_env = _load_env_assignments(ENV_TEMPLATE_PATH)
+
+    dev_backend_env = dev_services["backend"]["environment"]
+    if isinstance(dev_backend_env, list):
+        dev_backend_env = _list_environment(dev_backend_env)
+    dev_tr_env = dev_services["trace_review_backend"]["environment"]
+    if isinstance(dev_tr_env, list):
+        dev_tr_env = _list_environment(dev_tr_env)
+
+    backend_timeout_contract = (
+        ("AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS", "30", config.get_agent_studio_endpoint_timeout_seconds, "75", 75.0),
+        ("AGENT_STUDIO_TRACE_TOOL_TIMEOUT_SECONDS", "45", config.get_agent_studio_trace_tool_timeout_seconds, "90", 90.0),
+    )
+    for key, default, getter, override, expected_override in backend_timeout_contract:
+        expected_expr = f"${{{key}:-{default}}}"
+        assert prod_services["backend"]["environment"][key] == expected_expr
+        assert dev_backend_env[key] == expected_expr
+        assert env_example[key] == default
+        assert standalone_env[key] == default
+        monkeypatch.delenv(key, raising=False)
+        assert getter() == float(default)
+        monkeypatch.setenv(key, override)
+        assert getter() == expected_override
+
+    trace_review_limit_contract = (
+        ("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", "25", config.get_trace_review_tool_rollup_failed_limit, "12", 12),
+        ("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", "200", config.get_trace_review_tool_rollup_error_snippet_max_chars, "120", 120),
+        ("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", "50", config.get_trace_review_tool_rollup_group_limit, "15", 15),
+        ("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", "60", config.get_trace_review_single_flight_wait_timeout_seconds, "42.5", 42.5),
+    )
+    for key, default, getter, override, expected_override in trace_review_limit_contract:
+        expected_expr = f"${{{key}:-{default}}}"
+        assert prod_services["trace_review_backend"]["environment"][key] == expected_expr
+        assert dev_tr_env[key] == expected_expr
+        assert standalone_tr_env[key] == expected_expr
+        assert env_example[key] == default
+        assert standalone_env[key] == default
+        monkeypatch.delenv(key, raising=False)
+        assert getter() == (float(default) if isinstance(expected_override, float) else int(default))
+        monkeypatch.setenv(key, override)
+        assert getter() == expected_override

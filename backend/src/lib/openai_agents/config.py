@@ -4771,6 +4771,15 @@ def get_trace_review_tool_rollup_error_snippet_max_chars() -> int:
     )
 
 
+def get_trace_review_tool_rollup_group_limit() -> int:
+    """Maximum counts_by_tool and counts_by_agent_and_tool groups returned inline in tool_calls_rollup.
+
+    Canonical operational-limit getter; TraceReview mirrors it in its process.
+    Default 50.
+    """
+    return max(1, _get_env_int_with_fallback("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", 50))
+
+
 def get_trace_review_single_flight_wait_timeout_seconds() -> float:
     """Maximum seconds a concurrent TraceReview request waits for an in-flight trace fetch/analysis.
 

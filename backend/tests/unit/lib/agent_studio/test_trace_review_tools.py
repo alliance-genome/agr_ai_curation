@@ -636,14 +636,51 @@ def test_trace_review_rollup_and_single_flight_config_getters(monkeypatch):
 
     monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", raising=False)
     monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", raising=False)
+    monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", raising=False)
     monkeypatch.delenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", raising=False)
     assert agent_config.get_trace_review_tool_rollup_failed_limit() == 25
     assert agent_config.get_trace_review_tool_rollup_error_snippet_max_chars() == 200
+    assert agent_config.get_trace_review_tool_rollup_group_limit() == 50
     assert agent_config.get_trace_review_single_flight_wait_timeout_seconds() == 60.0
 
     monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", "12")
     monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", "120")
+    monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", "15")
     monkeypatch.setenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", "42.5")
     assert agent_config.get_trace_review_tool_rollup_failed_limit() == 12
     assert agent_config.get_trace_review_tool_rollup_error_snippet_max_chars() == 120
+    assert agent_config.get_trace_review_tool_rollup_group_limit() == 15
     assert agent_config.get_trace_review_single_flight_wait_timeout_seconds() == 42.5
+
+
+@pytest.mark.asyncio
+async def test_migrated_trace_tools_return_structured_error_on_malformed_arguments():
+    valid_id = "856df16f1752cb53ee43dcb2f5ecfd16"
+
+    bad_trace_id = await tools.get_trace_summary(123)  # type: ignore[arg-type]
+    assert bad_trace_id["status"] == "error"
+    assert "Invalid trace_id" in bad_trace_id["error"]
+
+    bad_page = await tools.get_tool_calls_summary(valid_id, page=None)  # type: ignore[arg-type]
+    assert bad_page["status"] == "error"
+    assert "page" in bad_page["error"]
+
+    bad_filter = await tools.get_tool_calls_summary(valid_id, tool_name=123)  # type: ignore[arg-type]
+    assert bad_filter["status"] == "error"
+    assert "tool_name" in bad_filter["error"]
+
+    bad_page_arg = await tools.get_tool_calls_page(valid_id, page=True)  # type: ignore[arg-type]
+    assert bad_page_arg["status"] == "error"
+    assert "page" in bad_page_arg["error"]
+
+    bad_detail = await tools.get_tool_call_detail(valid_id, 999, "input")  # type: ignore[arg-type]
+    assert bad_detail["status"] == "error"
+    assert "call_id" in bad_detail["error"]
+
+    bad_conv = await tools.get_trace_conversation(valid_id, "user_query", start=None)  # type: ignore[arg-type]
+    assert bad_conv["status"] == "error"
+    assert "start" in bad_conv["error"]
+
+    bad_view = await tools.get_trace_view(valid_id, "trace_summary", offset=None)  # type: ignore[arg-type]
+    assert bad_view["status"] == "error"
+    assert "offset" in bad_view["error"]

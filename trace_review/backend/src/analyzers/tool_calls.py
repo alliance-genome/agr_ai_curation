@@ -10,17 +10,19 @@ Supports two trace formats:
    - Subsequent generations also carry function_call_output items with matching call_id.
 """
 import ast
+import hashlib
 import io
 import json
 import re
 import tokenize
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 from ..config import (
     get_trace_review_tool_rollup_error_snippet_max_chars,
     get_trace_review_tool_rollup_failed_limit,
+    get_trace_review_tool_rollup_group_limit,
 )
 from .document_read_results import SECTION_ANSWER_CODES, SECTION_READ_RESULT_KEYS, section_read_display
 from .domain_envelopes import DomainEnvelopeTraceAnalyzer
@@ -562,15 +564,24 @@ class ToolCallAnalyzer:
     )
     _FAILED_OR_REJECTED_STATUSES = frozenset({
         "error",
+        "upstream_error",
         "failed",
         "failure",
         "rejected",
         "refused",
         "denied",
+        "forbidden",
         "blocked",
         "timeout",
         "timed_out",
         "invalid",
+        "invalid_input",
+        "invalid_request",
+        "invalid_arguments",
+        "unsupported_identifier",
+        "cannot_complete",
+        "unavailable",
+        "service_unavailable",
         "cancelled",
         "canceled",
         "incomplete",
@@ -579,7 +590,13 @@ class ToolCallAnalyzer:
         "rejected",
         "refused",
         "denied",
+        "forbidden",
         "blocked",
+        "invalid",
+        "invalid_input",
+        "invalid_request",
+        "invalid_arguments",
+        "unsupported_identifier",
     })
     _OK_STATUSES = frozenset({
         "ok",
@@ -589,6 +606,36 @@ class ToolCallAnalyzer:
         "accepted",
         "verified",
     })
+
+    @staticmethod
+    def tool_call_selectors(
+        tool_calls: List[Mapping[str, Any]],
+        *,
+        max_chars: Optional[int] = None,
+    ) -> List[str]:
+        """Return collision-free detail selectors aligned with every call's 0-based index."""
+        raw_candidates: List[Optional[str]] = []
+        for tc in tool_calls:
+            candidate: Optional[str] = None
+            for key in ("call_id", "id"):
+                value = str(tc.get(key) or "").strip()
+                if value and value.upper() != "N/A":
+                    candidate = value
+                    break
+            raw_candidates.append(candidate)
+
+        counts = Counter(candidate for candidate in raw_candidates if candidate is not None)
+        selectors: List[str] = []
+        for index, candidate in enumerate(raw_candidates):
+            if candidate is not None and counts[candidate] == 1:
+                if max_chars is not None and len(candidate) > max_chars:
+                    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+                    selectors.append(f"sha256:{digest}")
+                else:
+                    selectors.append(candidate)
+            else:
+                selectors.append(f"index:{index}")
+        return selectors
 
     @staticmethod
     def _obs_id(obs: Mapping[str, Any]) -> Optional[str]:
@@ -762,8 +809,12 @@ class ToolCallAnalyzer:
             or result_mapping.get("success") is False
             or result_mapping.get("accepted") is False
         )
-        has_error_field = isinstance(result_mapping, Mapping) and cls._has_nonempty_value(
-            result_mapping.get("error")
+        has_error_field = isinstance(result_mapping, Mapping) and (
+            cls._has_nonempty_value(result_mapping.get("error"))
+            or (
+                isinstance(result_mapping.get("errors"), list)
+                and len(result_mapping["errors"]) > 0
+            )
         )
         has_error_code = isinstance(result_mapping, Mapping) and cls._has_nonempty_value(
             result_mapping.get("error_code")
@@ -818,6 +869,12 @@ class ToolCallAnalyzer:
                     if cls._has_nonempty_value(val):
                         raw_snippet = cls._stringify_structured_field(val)
                         break
+                if (
+                    not raw_snippet
+                    and isinstance(result_mapping.get("errors"), list)
+                    and result_mapping["errors"]
+                ):
+                    raw_snippet = cls._stringify_structured_field(result_mapping["errors"][0])
                 if not raw_snippet and cls._has_nonempty_value(result_mapping.get("error_code")):
                     code = cls._stringify_structured_field(result_mapping.get("error_code"))
                     detail = next(
@@ -852,28 +909,23 @@ class ToolCallAnalyzer:
 
     @classmethod
     def matches_status_filter(cls, tool_call: Mapping[str, Any], status_filter: str) -> bool:
-        """Match a tool call against a structured status or failure category filter."""
+        """Match a tool call against its canonical structured effective outcome."""
         normalized = status_filter.strip().lower()
         if not normalized:
             return True
         outcome = cls.classify_call_outcome(tool_call)
-        call_status = str(tool_call.get("status") or "").strip().lower()
         effective_status = str(outcome["status"] or "").strip().lower()
 
-        if normalized == "failed_or_rejected":
+        if normalized in {"failed_or_rejected", "failed"}:
             return bool(outcome["failed_or_rejected"])
         if normalized == "rejected":
             return bool(outcome["is_rejected"])
-        if normalized == "failed":
-            return bool(outcome["failed_or_rejected"]) and (
-                not outcome["is_rejected"] or call_status == "failed" or effective_status == "failed"
-            )
         if normalized in {"ok", "success", "succeeded"}:
             return (
                 not outcome["failed_or_rejected"]
-                and (effective_status in cls._OK_STATUSES or call_status in cls._OK_STATUSES)
+                and effective_status in cls._OK_STATUSES
             )
-        return effective_status == normalized or call_status == normalized
+        return effective_status == normalized
 
     @classmethod
     def build_rollup(
@@ -882,8 +934,10 @@ class ToolCallAnalyzer:
         *,
         failed_limit: Optional[int] = None,
         snippet_max_chars: Optional[int] = None,
+        group_limit: Optional[int] = None,
+        selector_max_chars: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Build a compact whole-trace rollup using structured status and error fields only."""
+        """Build a compact, bounded whole-trace rollup using structured status and error fields only."""
         effective_failed_limit = (
             get_trace_review_tool_rollup_failed_limit()
             if failed_limit is None
@@ -894,7 +948,13 @@ class ToolCallAnalyzer:
             if snippet_max_chars is None
             else max(1, snippet_max_chars)
         )
+        effective_group_limit = (
+            get_trace_review_tool_rollup_group_limit()
+            if group_limit is None
+            else max(1, group_limit)
+        )
 
+        selectors = cls.tool_call_selectors(tool_calls, max_chars=selector_max_chars)
         counts_by_tool: Dict[str, Dict[str, int]] = {}
         counts_by_agent_and_tool: Dict[tuple[str, str], Dict[str, int]] = {}
         failed_calls: List[Dict[str, Any]] = []
@@ -928,14 +988,8 @@ class ToolCallAnalyzer:
             if is_failed:
                 failed_total += 1
                 if len(failed_calls) < effective_failed_limit:
-                    selector = f"index:{index}"
-                    for key in ("call_id", "id"):
-                        raw_id = str(tc.get(key) or "").strip()
-                        if raw_id and raw_id.upper() != "N/A":
-                            selector = raw_id
-                            break
                     failed_calls.append({
-                        "call_id": selector,
+                        "call_id": selectors[index],
                         "index": index,
                         "agent": agent,
                         "tool_name": tool_name,
@@ -943,32 +997,49 @@ class ToolCallAnalyzer:
                         "error_snippet": outcome["error_snippet"],
                     })
 
+        sorted_tool_groups = [
+            {
+                "tool_name": tool_name,
+                "total": counts["total"],
+                "failed_or_rejected": counts["failed_or_rejected"],
+            }
+            for tool_name, counts in sorted(
+                counts_by_tool.items(),
+                key=lambda item: (-item[1]["failed_or_rejected"], -item[1]["total"], item[0]),
+            )
+        ]
+        sorted_agent_tool_groups = [
+            {
+                "agent": agent,
+                "tool_name": tool_name,
+                "total": counts["total"],
+                "failed_or_rejected": counts["failed_or_rejected"],
+            }
+            for (agent, tool_name), counts in sorted(
+                counts_by_agent_and_tool.items(),
+                key=lambda item: (
+                    -item[1]["failed_or_rejected"],
+                    -item[1]["total"],
+                    item[0][0],
+                    item[0][1],
+                ),
+            )
+        ]
+
+        bounded_tool_groups = sorted_tool_groups[:effective_group_limit]
+        bounded_agent_tool_groups = sorted_agent_tool_groups[:effective_group_limit]
+
         return {
             "total_calls": len(tool_calls),
             "failed_or_rejected_total": failed_total,
-            "counts_by_tool": [
-                {
-                    "tool_name": tool_name,
-                    "total": counts["total"],
-                    "failed_or_rejected": counts["failed_or_rejected"],
-                }
-                for tool_name, counts in sorted(
-                    counts_by_tool.items(),
-                    key=lambda item: (-item[1]["total"], item[0]),
-                )
-            ],
-            "counts_by_agent_and_tool": [
-                {
-                    "agent": agent,
-                    "tool_name": tool_name,
-                    "total": counts["total"],
-                    "failed_or_rejected": counts["failed_or_rejected"],
-                }
-                for (agent, tool_name), counts in sorted(
-                    counts_by_agent_and_tool.items(),
-                    key=lambda item: (item[0][0], -item[1]["total"], item[0][1]),
-                )
-            ],
+            "tool_group_total": len(sorted_tool_groups),
+            "agent_tool_group_total": len(sorted_agent_tool_groups),
+            "counts_by_tool": bounded_tool_groups,
+            "counts_by_tool_truncated": len(sorted_tool_groups) > len(bounded_tool_groups),
+            "counts_by_agent_and_tool": bounded_agent_tool_groups,
+            "counts_by_agent_and_tool_truncated": (
+                len(sorted_agent_tool_groups) > len(bounded_agent_tool_groups)
+            ),
             "failed_or_rejected_calls": failed_calls,
             "failed_or_rejected_truncated": failed_total > len(failed_calls),
         }
@@ -1217,6 +1288,7 @@ class ToolCallAnalyzer:
 
                     # Calculate duration
                     duration = ToolCallAnalyzer._calculate_duration(start_time, end_time)
+                    resolved_call_id = fc_data.get("call_id") or fc_data.get("id") or "N/A"
 
                     tool_call = {
                         "time": start_time,
@@ -1232,13 +1304,8 @@ class ToolCallAnalyzer:
                         "status_code": "N/A",
                         "input": arguments,  # Use parsed arguments as input
                         "output": fc_data,
-                        "call_id": fc_data.get("call_id", "N/A")
+                        "call_id": resolved_call_id,
                     }
-                    if obs.get("level"):
-                        tool_call["observation_level"] = str(obs.get("level"))
-                    status_message = obs.get("statusMessage") or obs.get("status_message")
-                    if status_message:
-                        tool_call["observation_status_message"] = str(status_message)
                     tool_calls.append(tool_call)
 
             elif obs_type == "TOOL":

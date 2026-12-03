@@ -29,6 +29,7 @@ async def test_worker_pool_wait_in_tool_call_summary(wait_ms):
     app.dependency_overrides[auth._get_user_from_cookie_impl] = lambda: {"sub": "owner"}
     app.state.cache_manager = {
         "trace-1": {
+            "source": "local",
             "raw_trace": {"userId": "owner"},
             "analyzer_schema_version": claude.EXTRACTION_TIMELINE_ANALYZER_SCHEMA_VERSION,
             "analysis": {"tool_calls": analyzed},
