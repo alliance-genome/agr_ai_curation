@@ -234,7 +234,8 @@ async def test_canonical_grouped_review_and_reconsideration_use_real_sdk_tools(
             publication = final["response"]["publication"]
             saved = db.scalar(select(ValidationFact).where(ValidationFact.id == publication["fact_id"]))
             assert saved.kind == "selected_projection" and saved.body_sha == publication["body_sha256"]
-            manifest = store._content(db, saved)["manifest"]
+            from src.lib.validation_history.projection import read_published_projection_in_transaction
+            _, manifest = read_published_projection_in_transaction(db, item.scope, publication)
             assert manifest["sha256"] == publication["manifest_sha256"]
             selected_completions = {unit["selected"] for unit in manifest["units"]}
             assert {completions_by_id[fact_id].parent_id for fact_id in selected_completions} == {

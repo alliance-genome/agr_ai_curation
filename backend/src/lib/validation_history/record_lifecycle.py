@@ -14,7 +14,7 @@ def records(db, artifact_id):
     for target in db.scalars(select(ValidationFact).where(
             ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target")
             .order_by(ValidationFact.sequence)):
-        original = store._content(db, target)
+        original = store._shared_content(db, target)
         if ("object_ref" not in original
                 or original.get("origin", {}).get("kind") == "validator_contribution"):
             continue

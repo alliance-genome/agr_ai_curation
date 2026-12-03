@@ -6,7 +6,7 @@ from src.lib.curation_workspace.session_ownership import envelope_visible_to
 from src.lib.openai_agents.config import get_validation_history_page_size
 from src.lib.validation_history import store
 from src.lib.validation_review.policy import ReviewLimits
-from src.lib.validation_review.reads import exact_page
+from src.lib.validation_review.reads import exact_fact_page, exact_page
 from src.models.sql.validation_history import ValidationBody, ValidationFact
 
 
@@ -35,16 +35,15 @@ def inspect_history(*, session_factory, user_auth_sub, envelope_id, action="summ
             if action == "detail":
                 if not fact_id or not sha256:
                     raise ValueError("fact_id and sha256 are required for detail")
+                limit = ReviewLimits.configured().packet_bytes
                 if fact_id == "baseline":
-                    expected = artifact.baseline_sha
-                    body = db.get(ValidationBody, expected).content
+                    if sha256 != artifact.baseline_sha:
+                        raise store.HistoryConflict("Historical reference changed")
+                    page = exact_page(db.get(ValidationBody, sha256).content, fact_id=fact_id,
+                                      sha256=sha256, offset=offset, limit=limit)
                 else:
                     fact = store._fact(db, artifact.id, fact_id)
-                    expected, body = fact.body_sha, store._content(db, fact)
-                if sha256 != expected:
-                    raise store.HistoryConflict("Historical reference changed")
-                page = exact_page(body, fact_id=fact_id, sha256=sha256, offset=offset,
-                                  limit=ReviewLimits.configured().packet_bytes)
+                    page = exact_fact_page(db, fact, sha256=sha256, offset=offset, limit=limit)
                 next_call = None
                 if page["next_offset"] is not None:
                     next_call = {"tool": "get_domain_envelope_review_history", "arguments": {

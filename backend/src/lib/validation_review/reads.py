@@ -1,5 +1,6 @@
 """Exact, byte-bounded review snapshots. Continuations never truncate stored data."""
 
+import hashlib
 import json
 from uuid import uuid4
 
@@ -110,21 +111,42 @@ def _wire_size(value):
     return len(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
 
 
-def exact_page(body, *, fact_id, sha256, offset, limit):
-    """Offset is in canonical ASCII JSON bytes, so it cannot bisect UTF-8."""
-    digest, canonical = store.canonical(body)
-    if digest != sha256:
+def _verified_json(body, sha256):
+    text = store.canonical_json(body)
+    if hashlib.sha256(text.encode("ascii")).hexdigest() != sha256:
         raise store.HistoryConflict("Exact history SHA mismatch")
-    text = json.dumps(
-        canonical, sort_keys=True, ensure_ascii=True, separators=(",", ":")
-    )
+    return text
+
+
+def exact_page(body, *, fact_id, sha256, offset, limit):
+    return _json_page(_verified_json(body, sha256), fact_id=fact_id, sha256=sha256, offset=offset, limit=limit)
+
+
+def exact_fact_page(db, fact, *, sha256, offset, limit):
+    """Page a fact from the authorized artifact, retaining its SHA on every continuation."""
+    if fact.body_sha != sha256:
+        raise store.HistoryConflict("History reference SHA mismatch")
+    body = store._shared_content(db, fact)
+    text = _verified_json(body, sha256)
+    if fact.kind == "selected_projection":
+        from src.lib.validation_history.projection import publication_payload
+
+        payload = publication_payload(db, body)
+        if payload is not body:
+            # Checkpoint replay verified the expanded content against its own payload SHA.
+            text = store.canonical_json(payload)
+    return _json_page(text, fact_id=fact.id, sha256=sha256, offset=offset, limit=limit)
+
+
+def _json_page(text, *, fact_id, sha256, offset, limit):
+    """Offset is in canonical ASCII JSON bytes, so it cannot bisect UTF-8."""
     if type(offset) is not int or not 0 <= offset <= len(text):
         raise ValueError("Invalid history continuation offset")
 
     def page(end):
         return {
             "fact_id": fact_id,
-            "sha256": digest,
+            "sha256": sha256,
             "encoding": "canonical-json-ascii",
             "offset": offset,
             "next_offset": end if end < len(text) else None,
@@ -164,19 +186,17 @@ def read(scope, episode_id, *, fact_id, sha256, offset=0):
                 limit=ep.policy["packet_bytes"],
             ))
         fact = store._fact(db, ep.artifact_id, fact_id)
-        if fact.body_sha != sha256:
-            raise store.HistoryConflict("History reference SHA mismatch")
-        body = store._content(db, fact)
-        page = exact_page(body, fact_id=fact.id, sha256=sha256,
-                          offset=offset, limit=ep.policy["packet_bytes"])
+        page = exact_fact_page(db, fact, sha256=sha256, offset=offset, limit=ep.policy["packet_bytes"])
         from . import source_inputs
-        if fact.kind == "validation_source_input" and source_inputs.is_applicability(body):
-            # Observe scientific content, not fresh prerequisite selection IDs.
-            # The caller still receives the untouched hash-pinned history page.
-            content = source_inputs.applicability_scientific_content(body)
-            digest = store.canonical(content)[0]
-            record_read(fact.kind, {**page, "sha256": digest})
-            return page
+        if fact.kind == "validation_source_input":
+            body = store._shared_content(db, fact)
+            if source_inputs.is_applicability(body):
+                # Observe scientific content, not fresh prerequisite selection IDs.
+                # The caller still receives the untouched hash-pinned history page.
+                content = source_inputs.applicability_scientific_content(body)
+                digest = store.canonical(content)[0]
+                record_read(fact.kind, {**page, "sha256": digest})
+                return page
         return record_read(fact.kind, page)
 
 

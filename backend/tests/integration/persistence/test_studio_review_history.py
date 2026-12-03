@@ -70,6 +70,43 @@ def test_studio_history_without_candidate_is_owned_exact_and_read_only(scope, sc
         assert db.scalar(select(func.count()).select_from(CurationCandidate)) == candidates
 
 
+def test_detail_pages_reconstruct_an_earlier_approved_publication(scope, scenario, monkeypatch):
+    from src.lib.validation_history import selections
+
+    _owned_source(scope, scenario.source)
+    monkeypatch.setenv("VALIDATION_REVIEW_PACKET_BYTES", "2048")
+    args = dict(session_factory=h.SessionLocal, user_auth_sub=scope.owner_id,
+                envelope_id=scenario.env.envelope_id)
+    manifest = selections.read_manifest(scope, scenario.aid, episode_id=scenario.episode)
+    envelope = scenario.env.model_dump(mode="json")
+    ref = envelope["metadata"].pop("selected_projection")
+    expected = {"manifest": manifest, "envelope_revision": ref["envelope_revision"], "projection": envelope}
+
+    scenario.edit("ECO:LATER")
+    scenario.publish(scenario.first)
+    assert scenario.env.extracted_objects[0].payload != envelope["extracted_objects"][0]["payload"]
+    listing = inspect_history(**args, action="list", kind="selected_projection",
+                              through_sequence=inspect_history(**args)["through_sequence"])
+    earlier = next(item for item in listing["items"] if item["fact_id"] == ref["fact_id"])
+    call = {"action": "detail", "fact_id": earlier["fact_id"], "sha256": earlier["sha256"]}
+    assert earlier["sha256"] == ref["body_sha256"]
+    assert inspect_history(**{**args, "user_auth_sub": "another-user"}, **call)["code"] == "history_access_denied"
+    assert not inspect_history(**args, **{**call, "sha256": "wrong"})["success"]
+
+    chunks = []
+    while True:
+        page = inspect_history(**args, **call)
+        assert page["success"] and page["sha256"] == ref["body_sha256"]
+        chunks.append(page["content"])
+        if page["complete"]:
+            assert page["next_call"] is None
+            break
+        call = dict(page["next_call"]["arguments"])
+        assert call.pop("envelope_id") == args["envelope_id"]
+    assert json.loads("".join(chunks)) == expected
+    assert len(chunks) > 1
+
+
 def test_studio_history_filter_and_empty_page(scope, scenario):
     _owned_source(scope, scenario.source)
     args = dict(session_factory=h.SessionLocal, user_auth_sub=scope.owner_id, envelope_id=scenario.env.envelope_id)

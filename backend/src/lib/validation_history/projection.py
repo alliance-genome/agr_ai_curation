@@ -9,9 +9,11 @@ from copy import deepcopy
 
 from sqlalchemy import select
 
+from src.lib.persistence_sanitization import sanitize_persisted_json_value
 from src.models.sql.validation_history import ValidationBody, ValidationFact
 from src.schemas.domain_envelope import DomainEnvelope
 from . import selections, store
+from .checkpoints import read_checkpoint_body, write_checkpoint_body
 
 
 def derived_finding(finding):
@@ -255,6 +257,19 @@ def read_dispatch_source(binding, envelope):
         return source_envelope_in_transaction(db, binding.scope, binding.artifact_id, envelope)
 
 
+def publication_payload(db, body):
+    """Resolve the stored fact body to its immutable envelope, manifest and revision."""
+    # ALL-1600: publications from before v0.13 stored the same payload inline.
+    return body if "projection" in body else read_checkpoint_body(db, body["checkpoint_sha256"])
+
+
+def _latest_publication(db, artifact_id):
+    return db.scalar(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.kind == "selected_projection",
+    ).order_by(ValidationFact.sequence.desc()).limit(1))
+
+
 def pin_publication_in_transaction(
     db, scope, artifact_id, *, operation_id, manifest, envelope, envelope_revision=None,
 ):
@@ -272,22 +287,42 @@ def pin_publication_in_transaction(
     # passes here before anything is written: a projection that breaks the
     # envelope contract is the review system stop, never a stored checkpoint.
     from src.lib.validation_review.validator_adapter import require_source_integrity
-    require_source_integrity(lambda: DomainEnvelope.model_validate(envelope.model_dump(mode="json")),
-                             artifact_id=artifact_id, episode_id=manifest["episode_id"],
-                             stage="published_projection")
+
+    def validated_projection():
+        payload = envelope.model_dump(mode="json")
+        DomainEnvelope.model_validate(payload)
+        return payload
+
+    projection = require_source_integrity(validated_projection, artifact_id=artifact_id,
+                                          episode_id=manifest["episode_id"], stage="published_projection")
     from .record_lifecycle import counts
-    envelope = envelope.model_copy(update={"metadata": {**envelope.metadata,
-        "record_counts": counts(db, artifact_id, manifest["blockers"])}})
-    body = {
-        "manifest": manifest,
-        "envelope_revision": envelope_revision,
-        "projection": envelope.model_dump(mode="json"),
-    }
-    fact = store._append(
-        db, artifact_id, operation_id="selected-projection:" + operation_id,
-        kind="selected_projection", body=body,
-    )
-    metadata = {**envelope.metadata, "selected_projection": {
+    record_counts = counts(db, artifact_id, manifest["blockers"])
+    projection["metadata"]["record_counts"] = record_counts
+    payload = {"manifest": manifest, "envelope_revision": envelope_revision, "projection": projection}
+    operation = "selected-projection:" + operation_id
+    fact = db.scalar(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id, ValidationFact.operation_id == operation,
+    ))
+    if fact is not None:
+        # An identical retry keeps its original predecessor even after a later publication.
+        if fact.kind != "selected_projection" or (
+            store.snapshot_sha256(publication_payload(db, store._shared_content(db, fact)))
+            != store.snapshot_sha256(sanitize_persisted_json_value(payload, jsonb_numbers=True))
+        ):
+            raise store.HistoryConflict("History operation was reused with different immutable content")
+    else:
+        previous = _latest_publication(db, artifact_id)
+        previous_sha = None
+        if previous is not None:
+            previous_body = store._shared_content(db, previous)
+            previous_sha = (previous.body_sha if "projection" in previous_body
+                            else previous_body["checkpoint_sha256"])
+        checkpoint_sha = write_checkpoint_body(db, payload, previous_sha=previous_sha)
+        fact = store._append(db, artifact_id, operation_id=operation, kind="selected_projection", body={
+            "checkpoint_sha256": checkpoint_sha, "envelope_revision": envelope_revision,
+            "manifest": {"sha256": manifest["sha256"], "episode_id": manifest["episode_id"]},
+        })
+    metadata = {**envelope.metadata, "record_counts": record_counts, "selected_projection": {
         "schema_version": 1, "artifact_id": artifact_id,
         "fact_id": fact.id, "body_sha256": fact.body_sha,
         "manifest_sha256": manifest["sha256"],
@@ -316,7 +351,7 @@ def read_published_projection_in_transaction(db, scope, reference, *, current=Fa
     fact = store._fact(db, artifact_id, reference["fact_id"], kind="selected_projection")
     if fact.body_sha != reference["body_sha256"]:
         raise store.HistoryConflict("Published projection hash mismatch")
-    body = store._content(db, fact)
+    body = publication_payload(db, store._shared_content(db, fact))
     manifest = body["manifest"]
     if reference.get("envelope_revision") != body["envelope_revision"]:
         raise store.HistoryConflict("Published envelope revision mismatch")
@@ -739,10 +774,7 @@ def latest_publication_reference(scope, artifact_id):
     """Discover a publication only inside the caller-authorized exact artifact."""
     with store.SessionLocal.begin() as db:
         selections._lock_artifact(db, scope, artifact_id)
-        fact = db.scalar(select(ValidationFact).where(
-            ValidationFact.artifact_id == artifact_id,
-            ValidationFact.kind == "selected_projection",
-        ).order_by(ValidationFact.sequence.desc()).limit(1))
+        fact = _latest_publication(db, artifact_id)
         if fact is None:
             return None  # Explicit awaiting-publication state, not an older source.
         body = store._content(db, fact)

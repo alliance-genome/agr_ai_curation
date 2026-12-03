@@ -13,7 +13,7 @@ import json
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import event, select
+from sqlalchemy import String, event, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -67,16 +67,28 @@ class HistoryScope:
             UUID(self.document_id)
 
 
-def canonical(value: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    # PostgreSQL JSONB cannot store NUL, so identity is computed over the form
-    # that is saved. Extraction results strip NUL the same way.
-    encoded = json.dumps(
-        sanitize_persisted_json_value(value),
+def canonical_json(value: Any) -> str:
+    return json.dumps(
+        value,
         sort_keys=True,
         ensure_ascii=True,
         separators=(",", ":"),
         allow_nan=False,
     )
+
+
+def snapshot_sha256(value: Any) -> str:
+    """Hash an already normalized JSON value without creating another snapshot."""
+    return sha256(canonical_json(value).encode()).hexdigest()
+
+
+def _persisted_json(value: dict[str, Any]) -> str:
+    """Encode the representation that a JSONB round trip will return."""
+    return canonical_json(sanitize_persisted_json_value(value, jsonb_numbers=True))
+
+
+def canonical(value: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    encoded = _persisted_json(value)
     return sha256(encoded.encode()).hexdigest(), json.loads(encoded)
 
 
@@ -295,13 +307,17 @@ def read_archived_checkpoint(scope, artifact_id, *, envelope_id, revision):
 
 
 def _body(db, value: dict[str, Any]) -> str:
-    digest, snapshot = canonical(value)
-    db.execute(
+    encoded = _persisted_json(value)
+    digest = sha256(encoded.encode()).hexdigest()
+    # Bind the exact serialized JSON as text. The destination column parses it
+    # on insert, so SQLAlchemy need not serialize a second in-memory snapshot.
+    inserted = db.scalar(
         insert(ValidationBody)
-        .values(sha256=digest, content=snapshot)
+        .values(sha256=digest, content=literal(encoded, type_=String))
         .on_conflict_do_nothing()
+        .returning(ValidationBody.sha256)
     )
-    if db.get(ValidationBody, digest).content != snapshot:
+    if inserted is None and canonical_json(db.get(ValidationBody, digest).content) != encoded:
         raise HistoryConflict("History content identity conflict")
     return digest
 

@@ -36,7 +36,13 @@ activation requires representative calibration and cost-policy approval in ALL-1
    with valid durable source/session linkage. `expected_version` means the target
    head CAS version, not `selection_generation`. Conflicts roll back the whole group.
    Replaying identical decision operations returns the saved response without a
-   new publication. A completed episode does not expire retroactively.
+   new publication. Each `selected_projection` fact pins an immutable `delta/v1`
+   checkpoint of the envelope, manifest and revision. The first publication stores
+   the base. Later publications store changes against the preceding publication
+   under the artifact lock. Exact reads follow the pinned hashes back to the base
+   and verify the reconstructed payload. Pre-v0.13 inline facts can be read
+   directly and can serve as the base for the next publication.
+   A completed episode does not expire retroactively.
 7. For a dependent wave, `waves.advance` waits for explicit review of selected
    prerequisites, then invokes a trusted, pure input-selector callback under the
    structural transaction. The builder must use declared structural selectors,
@@ -144,7 +150,11 @@ fixtures exercise these contracts. The delivery lease defaults to 60 seconds.
 
 Packets pin original extraction, complete fact references, decisions, prerequisites
 and budget snapshots. `read_validation_history` returns canonical ASCII JSON byte
-ranges with exact SHA and continuation offset; concatenate all content pages.
+ranges. Concatenate the pages using their continuation offsets. For selected
+projections, the page SHA identifies the listed fact and every continuation uses
+that SHA. The pages contain the approved envelope, complete manifest and revision.
+The reader verifies the fact before following its checkpoint and verifies the
+reconstructed content against the checkpoint's payload SHA.
 `fact_id=baseline` reads the bound artifact's immutable original. Paging has no
 separate total-data cap and never truncates the stored body. General reviewer tool allowances and the fixed deadline still apply during an
 active review; provider usage is metered without a cumulative token ceiling.

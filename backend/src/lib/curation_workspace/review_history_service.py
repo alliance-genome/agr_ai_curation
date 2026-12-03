@@ -9,7 +9,7 @@ from sqlalchemy import select
 from src.lib.validation_history import store
 from src.lib.validation_history.episodes import latest_effective_episode
 from src.lib.validation_review.policy import ReviewLimits
-from src.lib.validation_review.reads import exact_page
+from src.lib.validation_review.reads import exact_fact_page, exact_page
 from src.models.sql.validation_history import ValidationFact, ValidationBody
 from src.lib.curation_workspace.models import CurationCandidate, DomainEnvelopeModel
 from src.schemas.domain_envelope import DomainEnvelope
@@ -256,25 +256,15 @@ def value_summary(value):
 
 def history_detail(db, candidate_id, *, owner_id, fact_id, sha256, offset=0):
     _, _, _, scope, artifact_id = candidate_binding(db, candidate_id, owner_id=owner_id)
+    limit = ReviewLimits.configured().packet_bytes
     if fact_id == "baseline":
         artifact = store._artifact(db, artifact_id, scope)
         if artifact.baseline_sha != sha256:
             raise store.HistoryConflict("Original extraction reference changed")
-        body = db.get(ValidationBody, sha256).content
-    else:
-        fact = store._fact(db, artifact_id, fact_id)
-        if fact.body_sha != sha256:
-            raise store.HistoryConflict(
-                "Historical reference does not match its saved version"
-            )
-        body = store._content(db, fact)
-    return exact_page(
-        body,
-        fact_id=fact_id,
-        sha256=sha256,
-        offset=offset,
-        limit=ReviewLimits.configured().packet_bytes,
-    )
+        return exact_page(db.get(ValidationBody, sha256).content, fact_id=fact_id,
+                          sha256=sha256, offset=offset, limit=limit)
+    fact = store._fact(db, artifact_id, fact_id)
+    return exact_fact_page(db, fact, sha256=sha256, offset=offset, limit=limit)
 
 
 def decide(candidate_id, *, owner_id, request, groups):
