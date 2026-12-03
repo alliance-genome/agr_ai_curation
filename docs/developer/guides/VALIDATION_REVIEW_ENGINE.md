@@ -573,8 +573,9 @@ when `extraction_scheduling.followup_available` says so: the same three conditio
 the request enforces (saved extractor support, a baseline record, this round's
 count under the ceiling). The stall guard
 (`VALIDATION_REVIEW_INITIAL_CORRECTIVE_CONTINUATIONS`) still bounds runs that make
-no progress, and every stall is reported. The stop reason is the current state's
-first cause; refusals seen during the run stay in `causes`. The outcome's `pending`
+no progress, and every stall is reported. When the ledger records an episode stop
+such as `superseded`, that state supplies the stop reason. For a pending episode,
+current causes take precedence over earlier refusals. Both stay in `causes`. The outcome's `pending`
 list names each pending record once with a plain structural reason
 (`curator_decision`, `cannot_check`, `not_accepted`, `not_decided`) and whether a
 re-check is left. A curator's pending decision reads as `curator_decision` and an

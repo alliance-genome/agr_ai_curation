@@ -417,16 +417,18 @@ def set_aside(view):
 def terminal(view, refusals, output, *, stalled=False):
     """Keep typed causes and the shared non-complete public outcome shape.
 
-    The current review state explains the stop before any refusal seen during
-    the run: a refused follow-up is history, not the reason a record is pending.
+    An episode stop takes precedence over individual record causes. For a
+    pending episode, current causes take precedence over earlier refusals.
     ``set_aside`` names the records the review set aside when they are all that
     is pending (``set_aside``). A stalled review still had decidable units, so
     it never sets records aside.
     """
-    ignored = {"HistoryConflict", "ValueError"}
-    current = sorted({item["code"] for item in view["causes"] if item["code"] not in ignored})
-    observed = sorted({item["code"] for item in refusals if item["code"] not in ignored})
-    reason = (current or observed or ["reviewer_stalled" if stalled else "review_pending"])[0]
+    reason = view["review"]["state"]
+    if reason == "pending":
+        ignored = {"HistoryConflict", "ValueError"}
+        current = sorted({item["code"] for item in view["causes"] if item["code"] not in ignored})
+        observed = sorted({item["code"] for item in refusals if item["code"] not in ignored})
+        reason = (current or observed or ["reviewer_stalled" if stalled else "review_pending"])[0]
     if stalled:
         from .audit import report_operational_failure
         report_operational_failure(ReviewerStalled())

@@ -254,13 +254,7 @@ async def test_a_later_turn_leaves_the_saved_pending_review_and_its_notes_intact
     assert later.status()["pending_count"] == 1
 
 
-@pytest.mark.asyncio
-async def test_a_chat_turn_after_a_curator_round_announces_no_removal(scope, monkeypatch):
-    """A curator Revalidate round supersedes the chat review with its summary intact."""
-    chat = await _chat_review(scope, monkeypatch, count=3)
-    _reviewer(chat, monkeypatch, {"VT0": "accept", "VT1": "retire", "VT2": "accept"})
-    await chat.resume()
-    saved = chat.review_notes()
+def _revalidate_vt0(chat):
     record, = chat.records()
     history, episode_id = chat.history_scope(record), chat.reference(record)["episode_id"]
     aid = chat.reference(record)["artifact_id"]
@@ -276,6 +270,39 @@ async def test_a_chat_turn_after_a_curator_round_announces_no_removal(scope, mon
     admission.attach_episode(history, artifact_id=aid, episode_id=curator_round, scope_id=sid,
         predecessor_id=episode_id, renewal_actor_id=history.owner_id, renewal_reason="Curator asked again",
         curator_round=True)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_superseded_review_saves_the_episode_stop_reason(scope, monkeypatch):
+    chat = await _chat_review(scope, monkeypatch, count=1)
+    record, = chat.records()
+    _reviewer(chat, monkeypatch, {"VT0": "reject"})
+    # The turn ended after saving the review decision, before retaining its summary.
+    reviewed = await chat.review_result(record)
+    assert reviewed["reason"] == "reviewer_left_pending"
+    assert chat.saved_review_outcome(record) is None
+    _revalidate_vt0(chat)
+
+    later = _next_turn(chat)
+    calls = _reviewer(later, monkeypatch, {})
+    await later.resume()
+    assert calls == []
+    saved = later.saved_review_outcome(record)
+    assert saved["review"]["state"] == saved["reason"] == "superseded"
+    assert {"code": "superseded", "target_id": None} in saved["causes"]
+    assert all(cause in saved["causes"] for cause in reviewed["causes"])
+    assert later.render_review_notes(current_turn_only=True) == (
+        "\n\nReviewer's notes:\nReview paused: superseded. Saved results and history are retained.")
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_after_a_curator_round_announces_no_removal(scope, monkeypatch):
+    """A curator Revalidate round supersedes the chat review with its summary intact."""
+    chat = await _chat_review(scope, monkeypatch, count=3)
+    _reviewer(chat, monkeypatch, {"VT0": "accept", "VT1": "retire", "VT2": "accept"})
+    await chat.resume()
+    saved = chat.review_notes()
+    _revalidate_vt0(chat)
     later = _next_turn(chat)
     calls = _reviewer(later, monkeypatch, {})
     await later.resume()
