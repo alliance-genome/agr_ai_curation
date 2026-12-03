@@ -395,9 +395,10 @@ publishes.
 A record another current record still refers to (its `object_refs`, or the objects
 its `field_refs` name) is retired only together with it: a retire or an approval
 that would leave such a reference is refused with a recoverable conflict naming the
-referring record by its workspace label and target ID. A reviewer retirement or an approved
-recommendation also removes reachable metadata-only supporting records that no
-surviving record references. A batch evaluates all named parents together.
+referring record. The reviewer sees its workspace label and target ID. A curator
+using Remove record sees its label. Direct curator removal, reviewer retirement
+and approval of an extractor recommendation each remove reachable metadata-only
+supporting records that no surviving record references. A batch evaluates all named parents together.
 The save response maps automatically removed targets to their parents in
 `supporting_records`. Restoration follows the saved `supporting_links` within
 that retirement action. A reference outside the restored family that still

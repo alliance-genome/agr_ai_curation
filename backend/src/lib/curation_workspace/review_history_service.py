@@ -169,16 +169,20 @@ def history_page(db, candidate_id, *, owner_id, after=0):
             or bool(set(body.get("entry_ids", ())) & targets)
         )
         reason = body.get("reason")
+        affected = []
         if fact.kind == "record_retirement_decision":
             reason = body["identity"]["reason"]
-            for target, member in body.get("related_records", {}).items():
+            related = body.get("related_records", {})
+            affected = [fact.target_id, *related]
+            for target, member in related.items():
                 if target in targets:
                     visible = True
                     reason = member["reason"]
                     break
         elif fact.kind == "record_restoration":
             reason = body["identity"]["reason"]
-            visible = visible or bool(targets.intersection(body.get("restored_target_ids", ())))
+            affected = body.get("restored_target_ids", [])
+            visible = visible or bool(targets.intersection(affected))
         elif fact.kind == "completion":
             visible = store._fact(db, artifact_id, fact.parent_id).target_id in targets
         elif fact.kind == "curator_revalidation_release":
@@ -203,8 +207,7 @@ def history_page(db, candidate_id, *, owner_id, after=0):
                 "created_at": fact.created_at.isoformat(),
                 "actor": body["identity"]["actor"] if fact.kind in {"record_retirement_decision", "record_restoration"} else body.get("actor"),
                 "reason": reason,
-                **({"affected_target_ids": [fact.target_id, *body["related_records"]]}
-                   if body.get("related_records") else {}),
+                **({"affected_target_ids": affected} if len(affected) > 1 else {}),
                 "state": body.get("state"),
                 "decisions": decisions,
                 "choices": choices,

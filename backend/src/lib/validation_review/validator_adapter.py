@@ -455,7 +455,7 @@ class ValidatorAdapter:
             if "retire_target_id" in arguments:
                 from .record_retirement import curator_retire_in_transaction
                 return curator_retire_in_transaction(db, context, source_envelope=source,
-                    rebuild_inputs=rebuild, publish=publish, **arguments)
+                    rebuild_inputs=rebuild, publish=publish, groups=self.context.authenticated_groups, **arguments)
             if "retirement_decision" in arguments:
                 from .record_retirement import decide_in_transaction
                 return decide_in_transaction(db, context, source_envelope=source, rebuild_inputs=rebuild,

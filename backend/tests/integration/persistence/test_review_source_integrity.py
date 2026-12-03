@@ -349,6 +349,61 @@ async def test_a_source_change_after_an_accepted_validated_reference_is_saved(sc
 
 
 @pytest.mark.asyncio
+async def test_curator_removal_retires_and_restores_its_exclusive_family(scope, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from uuid import UUID
+    from src.lib.curation_workspace.models import CurationCandidate, CurationReviewSession
+    from src.lib.curation_workspace.review_history_service import history_page
+    from src.lib.validation_history.record_lifecycle import retired_records
+    from src.lib.validation_review.record_retirement import retired_in_review
+    from src.schemas.curation_workspace import CurationCandidateSource
+
+    item = _review(scope, tmp_path, monkeypatch, support=True)
+    await item.adapter.initial()
+    await _accept_a(item)
+    curator = ReviewContext(scope, item.ep, scope.owner_id, actor_type="curator")
+    parent = item.roots["B"]
+    supporting = {item.roots["mention"], item.roots["evidence"]}
+    with store.SessionLocal() as db:
+        version = store._current(db, item.aid, parent)["version"]
+    request = dict(operation_id="curator-remove-B", retire_target_id=parent,
+                   expected_version=version, reason="Outside the requested scope")
+    removed = await item.adapter.select_source(curator, item.checkpoint, **request)
+    with store.SessionLocal() as db:
+        records = retired_records(db, item.aid)
+        assert {record["target_id"] for record in records} == {parent, *supporting}
+        assert {record["retirement"]["fact_id"] for record in records} == {removed["decision_id"]}
+        assert all(record["retired_by"] == "curator" and record["proposal"] is None for record in records)
+        assert retired_in_review(db, item.aid, item.ep) == []
+        version = store._current(db, item.aid, parent)["version"]
+    assert removed["supporting_records"] == {target: [parent] for target in supporting}
+    assert await item.adapter.select_source(curator, item.checkpoint, **request) == removed
+    assert _validated_references(item.checkpoint().envelope)
+    _assert_published_source_is_valid(item)
+
+    restored = await item.adapter.select_source(curator, item.checkpoint, operation_id="restore-family",
+        restore_target_id=parent, expected_version=version, reason="Review this association again")
+    assert set(restored["restored_target_ids"]) == {parent, *supporting}
+    with store.SessionLocal() as db:
+        assert retired_records(db, item.aid) == []
+        # Read the parent's workspace history after curation prep has created its row.
+        session = CurationReviewSession(adapter_key="fixture", document_id=UUID(scope.document_id),
+            created_by_id=scope.owner_id, prepared_at=datetime.now(timezone.utc))
+        candidate = CurationCandidate(session=session, adapter_key="fixture", source=CurationCandidateSource.EXTRACTED,
+            envelope_id=item.plan.envelope.envelope_id, object_id="B", envelope_revision=restored["publication"]["revision"])
+        db.add(candidate)
+        db.flush()
+        for action in (removed["decision_id"], restored["restoration_id"]):
+            fact = store._fact(db, item.aid, action)
+            history = history_page(db, candidate.id, owner_id=scope.owner_id, after=fact.sequence - 1)
+            entry = history["entries"][0]
+            assert entry["id"] == action
+            assert entry["actor"] == {"type": "curator", "id": scope.owner_id}
+            assert set(entry["affected_target_ids"]) == {parent, *supporting}
+    _assert_published_source_is_valid(item)
+
+
+@pytest.mark.asyncio
 async def test_one_batch_retires_shared_support_once_and_restores_only_one_parents_family(
         scope, tmp_path, monkeypatch):
     from src.lib.validation_history.record_lifecycle import retired_records

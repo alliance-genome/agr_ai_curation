@@ -1,6 +1,7 @@
 """Whole-record retirement: an approved extractor recommendation or the review actor's own decision."""
 from dataclasses import dataclass
 from functools import cache
+from typing import Literal
 
 from sqlalchemy import select
 
@@ -48,11 +49,6 @@ def _require_no_curator_authority(db, artifact_id, root, descendants, source_env
             raise store.HistoryConflict("Curator edits prevent supervisor retirement")
 
 
-# The path that retired a record, by its saved decision: the review actor's own
-# retire, or its approval of an extraction agent's recommendation.
-RETIRED_BY = {"retire": "review", "approve": "extractor_recommendation"}
-
-
 def retired_in_review(db, artifact_id, episode_id):
     """Records this review round retired that are still retired, in record order.
 
@@ -76,7 +72,7 @@ def retired_in_review(db, artifact_id, episode_id):
         if round_id == episode_id:
             member = retirement_member(fact, body, record["target_id"])
             result.append({"record_target_id": record["target_id"], "reason": member["reason"],
-                           "retired_by": RETIRED_BY[body["identity"]["decision"]], "entry": member["entry"],
+                           "retired_by": record["retired_by"], "entry": member["entry"],
                            **({"supporting_for": member["supporting_for"]} if "supporting_for" in member else {})})
     return result
 
@@ -143,7 +139,8 @@ class FamilyRemoval:
         return {target: detail["supporting_for"] for target, detail in self.supporting.items()}
 
 
-def _family_removal(db, context, artifact_id, episode, envelope, roots, *, groups, approval):
+def _family_removal(db, context, artifact_id, episode, envelope, roots, *, groups,
+                    origin: Literal["curator", "review", "extractor_recommendation"]):
     from src.lib.domain_packs.materialization import has_no_review_row
 
     objects = {obj.metadata["validation_history"]["target_id"]: obj for obj in envelope.extracted_objects}
@@ -151,29 +148,35 @@ def _family_removal(db, context, artifact_id, episode, envelope, roots, *, group
         db, envelope, obj, active_group_ids=groups, user_id=context.history_scope.owner_id))
     removed = set(roots) | parents.keys()
     updated = without_records(envelope.model_copy(deep=True), removed)
-    _refuse_retiring_referenced(envelope, updated, removed, approval=approval)
+    _refuse_retiring_referenced(envelope, updated, removed, approval=origin == "extractor_recommendation",
+                               curator=origin == "curator")
 
-    related, entries = {}, []
-    if parents:
+    if not parents:
+        return FamilyRemoval(updated, {}, links, [])
+
+    if origin != "curator":
         targets = list(db.scalars(select(ValidationFact).where(
             ValidationFact.artifact_id == artifact_id, ValidationFact.kind == "target")))
-        labels = {target: _record_label(envelope.domain_pack_id, objects[target]) for target in roots}
         requested = set(episode["review_target_ids"] or ())
-        for target, owners in parents.items():
+        for target in parents:
             root = store._fact(db, artifact_id, target, kind="target")
             descendants = _record_targets(targets, target)
             _require_no_curator_authority(db, artifact_id, root, descendants, envelope)
             if descendants.intersection(requested):
                 raise store.HistoryConflict(CURATOR_ROUND_REFUSAL)
-            if not approval and not store._has_baseline_subject(db, artifact_id, target):
+            if origin == "review" and not store._has_baseline_subject(db, artifact_id, target):
                 raise store.HistoryConflict("Review cannot retire a supporting record added by a later correction")
-            parent_names = " and ".join(labels[owner] for owner in owners)
-            label = _record_label(envelope.domain_pack_id, objects[target])
-            reason = f"Supporting record {label} was removed with {parent_names}."
-            related[target] = {"entry": objects[target].model_dump(mode="json"),
-                               "supporting_for": owners, "reason": reason}
-            entries.append({"target_id": target, "action": "retire", "reason": reason,
-                            "expected_version": store._current(db, artifact_id, target)["version"]})
+
+    related, entries = {}, []
+    labels = {target: _record_label(envelope.domain_pack_id, objects[target]) for target in roots}
+    for target, owners in parents.items():
+        parent_names = " and ".join(labels[owner] for owner in owners)
+        label = _record_label(envelope.domain_pack_id, objects[target])
+        reason = f"Supporting record {label} was removed with {parent_names}."
+        related[target] = {"entry": objects[target].model_dump(mode="json"),
+                           "supporting_for": owners, "reason": reason}
+        entries.append({"target_id": target, "action": "retire", "reason": reason,
+                        "expected_version": store._current(db, artifact_id, target)["version"]})
     return FamilyRemoval(updated, related, links, entries)
 
 
@@ -341,7 +344,7 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
     if retirement_decision == "approve":
         _require_no_curator_authority(db, artifact_id, root, descendants, source_envelope)
         family = _family_removal(
-            db, context, artifact_id, episode, source_envelope, [root.id], groups=groups, approval=True)
+            db, context, artifact_id, episode, source_envelope, [root.id], groups=groups, origin="extractor_recommendation")
     before = rebuild_inputs(db, source_envelope) if family is not None else None
     fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=root.id, parent_id=contribution.id,
@@ -450,7 +453,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
                         if pinned is None else pinned})
     roots = list(snapshots)
     family = _family_removal(
-        db, context, artifact_id, episode, source_envelope, roots, groups=groups, approval=False)
+        db, context, artifact_id, episode, source_envelope, roots, groups=groups, origin="review")
     primary = snapshots.pop(roots[0])
     fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=roots[0], parent_id=ep.id,
@@ -477,7 +480,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
 
 
 def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id,
-                                  expected_version, reason, source_envelope, rebuild_inputs, publish):
+                                  expected_version, reason, source_envelope, rebuild_inputs, publish, groups):
     """An authenticated curator retires an active whole record, preserving full history."""
     from src.lib.validation_history.episodes import latest_effective_episode
 
@@ -516,25 +519,27 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
                if obj.metadata["validation_history"]["target_id"] == root.id]
     if len(matches) != 1:
         raise store.HistoryConflict("Retirement entry is not in the current source")
-    updated = without_records(source_envelope.model_copy(deep=True), {root.id})
-    _refuse_retiring_referenced(source_envelope, updated, {root.id}, approval=False, curator=True)
     episode = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
+    family = _family_removal(db, context, artifact_id, episode, source_envelope, [root.id],
+                             groups=groups, origin="curator")
     before = rebuild_inputs(db, source_envelope)
     fact = append_fact(db, artifact_id,
         operation_id="record-retirement:" + operation_id,
         kind="record_retirement_decision", target_id=root.id, parent_id=ep.id,
         body={"identity": identity, "origin": "curator",
+              "related_records": family.supporting, "supporting_links": family.links,
               "previous_obligations": episode["obligations"],
               "entry": matches[0].model_dump(mode="json")})
     store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
         operation_id="record-retire:" + operation_id, actor=actor, entries=[{
             "target_id": root.id, "expected_version": expected_version,
-            "action": "retire", "reason": reason}])
-    after = rebuild_inputs(db, updated)
+            "action": "retire", "reason": reason}, *family.entries])
+    after = rebuild_inputs(db, family.envelope)
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
         before=before, after=after, selection_id=fact.id)
-    publication = publish(db, updated, after, changed, fact.id)
+    publication = publish(db, family.envelope, after, changed, fact.id)
     response = {"decision_id": fact.id, "decision": "retire", "target_id": root.id,
+                "supporting_records": family.supporting_records,
                 "retired": True, "affected_bindings": changed, "publication": publication,
                 "source_state_sha256": selections.source_state_digest(db, artifact_id)}
     append_fact(db, artifact_id, operation_id="record-retirement-response:" + operation_id,
