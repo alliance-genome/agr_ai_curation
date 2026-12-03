@@ -157,6 +157,26 @@ class ValidatorCandidate(DomainValidatorBaseModel):
     )
 
 
+class CandidateSearchSummary(DomainValidatorBaseModel):
+    """Bounded retrieval and assessment for a single validator request."""
+
+    discovered_count: int = Field(ge=0, description="Discovered rows across attempts, including repeat hits")
+    displayed_count: int = Field(ge=0, description="Rows returned for this request across attempts")
+    assessed_count: int = Field(ge=0, description="Returned record references with an explicit scientific assessment")
+    retained_count: int = Field(ge=0, description="Distinct candidate identifiers selected or judged plausible")
+    resolved_count: int = Field(ge=0, description="Distinct selected identifiers in a resolved scientific decision")
+    search_incomplete: bool = Field(description="Discovery was bounded, failed, or returned rows lack assessments")
+
+    @model_validator(mode="after")
+    def check_accounting(self):
+        if not (self.resolved_count <= self.retained_count <= self.assessed_count
+                <= self.displayed_count <= self.discovered_count):
+            raise ValueError("Candidate counts must follow discovery, display, assessment, retention and resolution")
+        if self.assessed_count < self.discovered_count and not self.search_incomplete:
+            raise ValueError("Search is incomplete while discovered rows remain unassessed")
+        return self
+
+
 class ValidatorLookupAttempt(DomainValidatorBaseModel):
     """One lookup attempted while resolving a validator target."""
 

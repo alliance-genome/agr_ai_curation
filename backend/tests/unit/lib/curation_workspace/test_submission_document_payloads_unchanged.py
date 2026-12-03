@@ -30,6 +30,7 @@ from src.lib.curation_workspace.models import (
 from src.schemas.curation_workspace import (
     CurationCandidateStatus,
     CurationSubmissionPreviewRequest,
+    CurationValidationSnapshot,
     SubmissionMode,
 )
 from tests.unit.lib.curation_workspace import test_session_service as seeds
@@ -143,3 +144,48 @@ def test_submission_fingerprint_persisted_document_and_export_match_main(request
     actual = _digests(request.getfixturevalue("db_session"))
 
     assert actual == EXPECTED_DIGESTS
+
+
+def test_workspace_candidate_assessments_stay_out_of_submission_fields(request):
+    db = request.getfixturevalue("db_session")
+    seeded = seeds._create_decision_session(db, first_candidate_status=CurationCandidateStatus.ACCEPTED)
+    session = db.get(ReviewSessionModel, uuid_module.UUID(seeded["session_id"]))
+    candidate = db.get(CurationCandidate, uuid_module.UUID(seeded["first_candidate_id"]))
+    assessment = {"disposition": "plausible", "explanation": "Two records fit the source."}
+    counts = {
+        "discovered_count": 2, "displayed_count": 1, "assessed_count": 1,
+        "retained_count": 1, "resolved_count": 0, "search_incomplete": True,
+    }
+    field_result = {
+        "status": "ambiguous",
+        "candidate_searches": {"request-1": counts},
+        "candidate_matches": [{"identifier": "TEST:1", "scientific_assessment": assessment}],
+    }
+    candidate.draft.fields = [dict(candidate.draft.fields[0], validation_result=field_result)]
+    snapshot = CurationValidationSnapshot(
+        snapshot_id="snapshot-1", scope="session", session_id=seeded["session_id"],
+        state="completed", summary={}, field_results={"field_a": field_result},
+    )
+    direct = submission_module._submission_payload_context(
+        db=db, session_row=session, ready_candidates=[candidate], session_validation=snapshot,
+    )
+    export = submission_module._build_submission_execute_payload(
+        db=db, session_row=session, ready_candidates=[candidate], session_validation=snapshot,
+        mode=SubmissionMode.EXPORT, target_key=_EXPORT_TARGET,
+    ).payload_json
+    assert isinstance(export, dict)
+
+    for result in (
+        direct["candidates"][0]["draft_fields"][0]["validation_result"],
+        export["candidates"][0]["draft"]["fields"][0]["validation_result"],
+        direct["session_validation"]["field_results"]["field_a"],
+        export["session_validation"]["field_results"]["field_a"],
+    ):
+        assert result["status"] == "ambiguous"
+        assert result["candidate_matches"][0]["identifier"] == "TEST:1"
+        assert "candidate_searches" not in result
+        assert "scientific_assessment" not in result["candidate_matches"][0]
+
+    workspace = snapshot.model_dump(mode="json")["field_results"]["field_a"]
+    assert workspace["candidate_searches"] == {"request-1": counts}
+    assert workspace["candidate_matches"][0]["scientific_assessment"] == assessment

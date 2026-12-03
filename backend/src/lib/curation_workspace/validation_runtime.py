@@ -207,6 +207,12 @@ def _field_result_from_validation_summaries(
     return FieldValidationResult(
         status=status,
         resolver=resolver,
+        candidate_searches={
+            result["request_id"]: result["search_summary"]
+            for finding in finding_projections
+            if isinstance(result := finding.details.get("validation_result"), Mapping)
+            and result.get("search_summary") is not None
+        },
         candidate_matches=_candidate_matches_for_findings(finding_projections),
         warnings=dedupe(warnings),
     )
@@ -276,6 +282,9 @@ def _field_status_for_finding(
     ):
         return FieldValidationStatus.CONFLICT
     if lookup_status == "success":
+        result = details.get("validation_result")
+        if isinstance(result, Mapping) and result.get("status") == "unresolved":
+            return FieldValidationStatus.UNRESOLVED
         return FieldValidationStatus.VALIDATED
     if (
         "invalid_format" in code
@@ -323,7 +332,7 @@ def _candidate_matches_for_findings(
     findings: Sequence[DomainEnvelopeValidationFindingProjection],
 ) -> list[ValidationCandidateMatch]:
     matches: list[ValidationCandidateMatch] = []
-    seen: set[tuple[str | None, str | None]] = set()
+    seen: dict[tuple[str | None, str | None], list[dict[str, Any] | None]] = {}
     for finding in findings:
         raw_matches = finding.details.get("candidate_matches")
         if not isinstance(raw_matches, list):
@@ -333,9 +342,10 @@ def _candidate_matches_for_findings(
                 continue
             match = _candidate_match_from_mapping(raw_match)
             key = (match.identifier, match.label)
-            if key in seen:
+            assessments = seen.setdefault(key, [])
+            if match.scientific_assessment in assessments:
                 continue
-            seen.add(key)
+            assessments.append(match.scientific_assessment)
             matches.append(match)
     return matches
 
@@ -351,7 +361,9 @@ def _candidate_match_from_mapping(
     score = raw_match.get("score")
     if not isinstance(score, (int, float)) or isinstance(score, bool):
         score = None
+    details = raw_match.get("details")
     return ValidationCandidateMatch(
+        scientific_assessment=details.get("scientific_assessment") if isinstance(details, Mapping) else None,
         label=_optional_string(raw_match.get("label")),
         identifier=_optional_string(raw_match.get("value")),
         score=score,

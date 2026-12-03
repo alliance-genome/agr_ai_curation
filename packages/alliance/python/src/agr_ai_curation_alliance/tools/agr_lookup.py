@@ -8,6 +8,8 @@ from typing import Any, Iterable, Mapping
 from agr_ai_curation_runtime.agr_lookup import (
     DEFAULT_BULK_TOTAL_MATCH_CAP,
     DETAIL_RETRY_STRATEGY_PER_CURIE,
+    LOOKUP_STATUS_AMBIGUOUS,
+    LOOKUP_STATUS_BLOCKED,
     LOOKUP_STATUS_NOT_FOUND,
     LOOKUP_STATUS_TRANSIENT,
     LookupProjectionMetadata,
@@ -245,6 +247,26 @@ def lookup_response_payload(
         attempts=attempts,
         projection_metadata=alliance_projection_metadata(method),
     )
+
+
+# Candidate searches never establish a resolved identity. Order the aggregate
+# outcomes by precedence so retained rows cannot hide an unavailable source.
+ALLELE_SEARCH_ITEM_STATUS = {
+    LOOKUP_STATUS_TRANSIENT: "transient_failure",
+    LOOKUP_STATUS_BLOCKED: "blocked",
+    LOOKUP_STATUS_AMBIGUOUS: "ambiguous",
+    LOOKUP_STATUS_NOT_FOUND: "no_matches",
+}
+
+
+def allele_bulk_lookup_status(items: Iterable[Mapping[str, Any]], *, inputs_skipped: bool) -> str:
+    """Reduce just the input groups owned by the batch or validator request."""
+    statuses = {item["lookup_status"] for item in items}
+    if inputs_skipped:
+        statuses.add(LOOKUP_STATUS_BLOCKED)
+    if not statuses or statuses.difference(ALLELE_SEARCH_ITEM_STATUS):
+        raise ValueError(f"Unexpected allele search outcomes: {statuses!r}")
+    return next(status for status in ALLELE_SEARCH_ITEM_STATUS if status in statuses)
 
 
 def bulk_item_status_from_lookup_status(

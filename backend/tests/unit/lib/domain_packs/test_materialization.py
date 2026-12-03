@@ -1870,3 +1870,50 @@ async def test_trace_derived_ai9_materialization_preserves_judgment_and_original
     assert any(summary.status.value == "resolved" for summary in project_validation_summary_projections(
         serialized, envelope_revision=1, object_id=reference.object_id,
     ))
+
+
+def test_materialized_candidate_assessments_and_search_counts_survive_workspace_reload(monkeypatch):
+    from dataclasses import replace
+
+    from src.lib.curation_workspace.validation_runtime import domain_envelope_field_validation_results
+    from src.schemas.domain_validator import CandidateSearchSummary
+    from tests.validation_history_unit_support import result_with_history_receipt
+
+    class FixtureSearchResult(DomainValidatorResultBase):
+        search_summary: CandidateSearchSummary
+
+    metadata = _validator_metadata()
+    envelope = _validator_envelope()
+    # Longer than a preview. Distinct reasons for repeat evidence on the same
+    # identifier must survive workspace deduplication as well.
+    reasons = [
+        ("plausible", "Evidence from the first lookup. " * 60),
+        ("plausible", "Additional distinguishing evidence from the second lookup."),
+        ("excluded", "Source evidence excludes this candidate."),
+    ]
+    candidates = [
+        {"value": identifier, "label": identifier, "details": {
+            "scientific_assessment": {"disposition": disposition, "explanation": reason},
+        }}
+        for identifier, (disposition, reason) in zip(("TEST:1", "TEST:1", "TEST:2"), reasons, strict=True)
+    ]
+    item = _validator_item(metadata, envelope, status="unresolved", candidates=candidates, lookup_outcome="success")
+    counts = {"discovered_count": 91, "displayed_count": 20, "assessed_count": 3,
+              "retained_count": 1, "resolved_count": 0, "search_incomplete": True}
+    monkeypatch.setattr("src.lib.domain_packs.materialization._VALIDATION_DETAIL_MAPPING_LIMIT", 2)
+    typed_result = FixtureSearchResult(**item.result.model_dump(), search_summary=counts)
+    result = materialize_validator_results_into_envelope(
+        envelope, metadata, [replace(item, result=result_with_history_receipt(typed_result))],
+    )
+    persisted = DomainEnvelope.model_validate_json(result.envelope.model_dump_json())
+    assert next(iter(persisted.validator_results.values()))["result"]["search_summary"] == counts
+    assert result.appended_findings[0].details["failure_classification"] == "unresolved"
+    projected, _ = domain_envelope_field_validation_results(
+        persisted, envelope_revision=1, object_id="allele-mention-1", field_keys=["mention.text"],
+    )
+    field = projected["mention.text"]
+    assert field.status.value == "unresolved"
+    assert field.candidate_searches[item.request.request_id].model_dump() == counts
+    assert [match.scientific_assessment for match in field.candidate_matches] == [
+        row["details"]["scientific_assessment"] for row in candidates
+    ]

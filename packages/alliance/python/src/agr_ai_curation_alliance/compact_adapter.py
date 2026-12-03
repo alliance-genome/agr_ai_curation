@@ -12,6 +12,7 @@ from src.schemas.domain_validator import DomainValidationRequest, ValidatorCandi
 from src.lib.domain_packs.compact_decisions import CanonicalValidatorRecord
 
 from .compact_validation import canonical_record, source_record_entries
+from .tools.agr_lookup import allele_bulk_lookup_status
 
 
 LOOKUP_TOOLS = frozenset({"agr_curation_query", "agr_literature_reference_lookup", "go_api_call",
@@ -99,32 +100,54 @@ def capture_lookup(contract, tool_name, arguments, payload):
     if status not in outcomes:
         raise ValueError(f"Unsupported lookup outcome from {tool_name}: {status}")
     outcome = outcomes[status]
-    failed = outcome in {"error", "blocked"}
-    entries = [] if failed else source_record_entries(tool_name, payload)
+    method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
+    data = payload.get("data")
+    items = data.get("items") if isinstance(data, dict) else None
+    allele_groups = (isinstance(items, list) and method == "search_alleles_bulk"
+                     and contract.result_schema.__name__ == "AlleleResultEnvelope")
+    # Partial allele retrieval can return authoritative rows along with a transient failure.
+    partial_alleles = method == "search_alleles" and isinstance(data, list) and (payload.get("coverage") or {}).get("source_failed")
+    has_records = outcome not in {"error", "blocked"} or allele_groups or partial_alleles
+    entries = source_record_entries(tool_name, payload) if has_records else []
     count = payload.get("returned_count", len(entries))
     if type(count) is not int or count < len(entries):
         raise ValueError("Lookup returned_count must be a nonnegative count of returned records")
     if count == 0 and outcome == "success":
         outcome = "not_found"
-    method = arguments.get("method") or payload.get("method") or ("GET" if arguments.get("url") else tool_name)
     coverage = deepcopy(payload.get("coverage"))
     if tool_name == "go_api_call":
         coverage = {key: deepcopy(payload[key]) for key in (
             "source_cursor", "source_limit", "returned_count", "next_source_cursor",
             "source_complete", "source_limit_capped", "source_response_truncated") if key in payload}
-    attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
-                                     result_count=count, outcome=outcome, coverage=coverage,
-                                     message=payload.get("message"))
-    # Bulk groups carry their original input. Partition those groups before
-    # assigning record references, while preserving the concrete call's count.
-    data = payload.get("data")
-    if isinstance(data, dict) and isinstance(data.get("items"), list):
+    message = payload.get("message")
+    if isinstance(items, list):
         inputs = set(_strings(contract.request.selected_inputs))
-        matching = [index for index, item in enumerate(data["items"]) if item.get("input") in inputs]
-        if not matching:
+        skipped = []
+        if allele_groups:
+            # The provider trims symbols before partitioning the bulk inputs.
+            inputs = {value.strip() for value in inputs}
+            skipped = [value for value in (coverage or {}).get("input_cap_skipped", []) if value in inputs]
+        matching = [index for index, item in enumerate(items) if item.get("input") in inputs]
+        if not matching and not skipped:
             raise ValueError("Bulk response has no input group belonging to this validator request")
         prefixes = tuple(f"/data/items/{index}/results/" for index in matching)
         entries = [(path, record) for path, record in entries if path.startswith(prefixes)]
+        if allele_groups:
+            scoped_items = [items[index] for index in matching]
+            outcome = outcomes[allele_bulk_lookup_status(scoped_items, inputs_skipped=bool(skipped))]
+            count = len(entries)
+            coverage = {"items": [
+                {"input": item["input"], "outcome": outcomes[item["lookup_status"]],
+                 "coverage": deepcopy(item.get("coverage")), "returned_count": len(item["results"])}
+                for item in scoped_items
+            ]}
+            message = scoped_items[0].get("message") if len(scoped_items) == 1 else None
+            if skipped:
+                coverage["input_cap_skipped"] = skipped
+                note = f"The bulk input cap skipped {len(skipped)} input(s) for this request."
+                message = f"{message} {note}" if message else note
+    attempt = ValidatorLookupAttempt(provider=tool_name, method=method, query=deepcopy(arguments),
+                                     result_count=count, outcome=outcome, coverage=coverage, message=message)
     schema = contract.result_schema
     component = schema.__name__ == "ExperimentalConditionValidationResult"
     if component:

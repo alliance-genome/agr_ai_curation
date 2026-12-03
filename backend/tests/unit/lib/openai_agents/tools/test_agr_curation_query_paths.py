@@ -570,7 +570,11 @@ def test_allele_exact_paths(monkeypatch):
     assert unknown_provider.status == "error"
     assert "Unknown data_provider" in (unknown_provider.message or "")
 
-    exact = query_fn(method="get_allele_by_exact_symbol", allele_symbol="Arx<tm1Gldn>", data_provider="MGI")
+    exact = query_fn(method="get_allele_by_exact_symbol", allele_symbol="Arx<tm1Gldn>", data_provider="MGI",
+                     allele_attribution="fixture lab")
+    assert exact.coverage["discovered_count"] == 1
+    assert exact.coverage["unsupported_hints"] == ["allele_attribution"]
+    assert "Unsupported hints for this attempt: allele_attribution" in exact.message
     assert exact.status == "ok"
     assert exact.count == 1
     assert exact.data[0]["matched_variant"] == "Arx<tm1Gldn>"
@@ -610,6 +614,8 @@ def test_get_allele_by_exact_symbol_detail_fetch_failure_is_transient(monkeypatc
     assert result.status == "ok"
     assert result.lookup_status == "transient"
     assert result.failure_classification == "transient"
+    assert result.coverage["source_failed"]
+    assert result.coverage["detail_missing_count"] == 1
     assert result.lookup_attempts[0]["lookup_status"] == "success"
     assert result.lookup_attempts[0]["resolved_id"] == "WB:WBVar00000001"
     assert result.lookup_attempts[0]["resolved_label"] == "e1370"
@@ -638,14 +644,6 @@ def test_fuzzy_allele_synthetic_attempt_does_not_claim_identity_resolution():
         method="search_alleles", data=[row], count=1, attempts=[failed],
     )
     assert result.lookup_attempts == [failed]
-    bulk = agr_curation._lookup_response(
-        method="search_alleles_bulk", count=1,
-        data={"status_counts": {"ambiguous": 1}, "resolved_input_count": 0, "resolution_status": "ambiguous"},
-    )
-    assert bulk.lookup_status == "ambiguous"
-    assert "unconfirmed candidates" in bulk.explanation
-    assert bulk.lookup_attempts[0]["lookup_status"] == "ambiguous"
-    assert "unconfirmed candidates" in bulk.lookup_attempts[0]["explanation"]
 
 
 def test_search_genes_bulk_caps_total_matches_and_reports_truncation(monkeypatch):

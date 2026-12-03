@@ -80,14 +80,20 @@ def test_unestablished_scope_never_runs_allele_search(context, case, status, met
     query, db = context
     db.search_entities.return_value = [match("MGI:1", "Rosa26")]
     db.get_gene.side_effect = lambda identifier: record(identifier, "NCBITaxon:10090")
-    if case == "missing": db.search_entities.return_value = []
-    if case == "partial": db.search_entities.return_value = [match("MGI:1", "Rosa26-like", "starts_with")]
-    if case == "ambiguous": db.search_entities.return_value += [match("MGI:2", "Rosa26")]
-    if case == "capped": db.search_entities.return_value *= 3
+    if case == "missing":
+        db.search_entities.return_value = []
+    if case == "partial":
+        db.search_entities.return_value = [match("MGI:1", "Rosa26-like", "starts_with")]
+    if case == "ambiguous":
+        db.search_entities.return_value += [match("MGI:2", "Rosa26")]
+    if case == "capped":
+        db.search_entities.return_value *= 3
     if case == "inactive":
-        inactive = record("MGI:1", "NCBITaxon:10090"); inactive.obsolete = True
+        inactive = record("MGI:1", "NCBITaxon:10090")
+        inactive.obsolete = True
         db.get_gene.side_effect = lambda _: inactive
-    if case == "missing_detail": db.get_gene.side_effect = lambda _: None
+    if case == "missing_detail":
+        db.get_gene.side_effect = lambda _: None
     args = {"allele_symbol": "DTR"} if method == "search_alleles" else {"allele_symbols": ["DTR"]}
     result = query(method=method, gene_symbol="Rosa26", data_provider=None if case == "no_species" else "MGI",
                    discovery_limit=2, **args)
@@ -118,3 +124,14 @@ def test_partial_fill_does_not_hide_a_unique_exact_scope(context):
     assert result.coverage["gene_scope"]["status"] == "resolved"
     assert result.coverage["gene_scope"]["discovery_capped"] is False
     db.search_allele_candidates.assert_called_once()
+
+
+def test_gene_only_search_resolves_a_stored_alias_before_discovery(context):
+    query, db = context
+    db.search_entities.return_value = [match("MGI:104735", "Rosa26")]
+    db.get_gene.return_value = record("MGI:104735", "NCBITaxon:10090")
+    result = query(method="search_alleles", gene_symbol="Rosa26", data_provider="MGI")
+    assert result.coverage["gene_scope"]["canonical_id"] == "MGI:104735"
+    assert result.coverage["retrieval_method"] == "gene_scoped"
+    assert db.search_allele_candidates.call_args.args == ("",)
+    assert db.search_allele_candidates.call_args.kwargs["gene_identifier"] == "MGI:104735"

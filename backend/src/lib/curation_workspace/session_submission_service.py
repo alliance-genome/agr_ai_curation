@@ -125,6 +125,13 @@ _BLOCKING_EXPORT_STATUSES = {"blocked", "not_supported", "unsupported"}
 _NON_EXPORTABLE_FLAGS = ("exportable", "submit", "submittable")
 _MISSING = object()
 _SUBMISSION_INTENT_FINGERPRINT_KEY = "intent_fingerprint"
+# Field validation is part of the submission format. Its workspace-only
+# assessment and search details are projected separately for curators.
+_WORKSPACE_VALIDATION_DETAILS = {
+    "candidate_searches": True,
+    "candidate_matches": {"__all__": {"scientific_assessment"}},
+}
+_DRAFT_FIELD_SUBMISSION_EXCLUDE = {"validation_result": _WORKSPACE_VALIDATION_DETAILS}
 
 
 @lru_cache(maxsize=1)
@@ -1358,7 +1365,7 @@ def _submission_candidate_bundle(
             for field in draft.fields
         },
         "draft_fields": [
-            field.model_dump(mode="json")
+            field.model_dump(mode="json", exclude=_DRAFT_FIELD_SUBMISSION_EXCLUDE)
             for field in draft.fields
         ],
         "metadata": dict(candidate.candidate_metadata or {}),
@@ -1774,7 +1781,9 @@ def _base_submission_payload_context(
             else None
         ),
         "session_validation": (
-            session_validation.model_dump(mode="json")
+            session_validation.model_dump(
+                mode="json", exclude={"field_results": {"__all__": _WORKSPACE_VALIDATION_DETAILS}},
+            )
             if session_validation is not None
             else None
         ),
@@ -1850,7 +1859,12 @@ def _export_submission_payload_context(
     )
     # Submission payloads are persisted and exported: never the served search text.
     export_candidates = [
-        without_fragment_search_texts(_candidate_payload(candidate).model_dump(mode="json"))
+        without_fragment_search_texts(
+            _candidate_payload(candidate).model_dump(
+                mode="json",
+                exclude={"draft": {"fields": {"__all__": _DRAFT_FIELD_SUBMISSION_EXCLUDE}}},
+            )
+        )
         for candidate in non_envelope_candidates
     ]
     domain_candidates = _domain_envelope_candidate_bundles(

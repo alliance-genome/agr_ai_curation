@@ -5,6 +5,7 @@ from typing import Optional
 from pydantic import Field, StrictStr
 
 from src.schemas.domain_validator import (
+    CandidateSearchSummary,
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
 )
@@ -64,7 +65,10 @@ class AlleleResultEnvelope(DomainValidatorResultBase):
 
     __envelope_class__ = True
 
+    search_summary: CandidateSearchSummary | None = Field(
+        default=None, description="Runtime accounting for allele discovery and scientific assessment",
+    )
     allele_candidates: list[AlleleCandidateDetail] = Field(
         default_factory=list,
-        description="Domain-specific allele candidates considered or resolved by lookup",
+        description="Records the validator selected or retained as plausible. All assessments, including exclusions, are in candidates.",
     )

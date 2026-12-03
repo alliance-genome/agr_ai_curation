@@ -45,6 +45,7 @@ def test_foreign_missing_future_and_conflicting_catalogs_stay_explicit():
 
 def test_full_analyzer_connects_function_call_outputs():
     lookup_output = _lookup()["tool_result"]["parsed"]["json_data"]
+    lookup_output.update(lookup_status="transient", coverage={"input_cap_skipped": ["omitted"]})
     observations = [{"id": "g1", "type": "GENERATION", "startTime": "2026-09-22T00:00:00Z",
         "output": [{"type": "function_call", "call_id": "lookup", "name": "lookup",
                     "arguments": "{}"}]},
@@ -53,6 +54,8 @@ def test_full_analyzer_connects_function_call_outputs():
          "output": [{"type": "function_call", "call_id": "finalize", "name": "finalize_validator_result",
                      "arguments": json.dumps(_decision()["input"])}]}]
     analyzed = ToolCallAnalyzer.extract_tool_calls(observations)
+    lookup = next(call for call in analyzed["tool_calls"] if call["call_id"] == "lookup")
+    assert lookup["tool_result"]["parsed"]["json_data"] == lookup_output
     decision = next(call for call in analyzed["tool_calls"] if call["call_id"] == "finalize")
     assert decision["compact_validation"][0]["references"][0]["status"] == "matched"
 
@@ -139,16 +142,20 @@ def test_original_validator_output_completeness_is_structural_and_missing_is_unk
 
 
 def test_external_history_reference_is_visible_without_claiming_inline_body():
+    search_summary = {"discovered_count": 91, "displayed_count": 20, "assessed_count": 3,
+                      "retained_count": 2, "resolved_count": 0, "search_incomplete": True}
     history = {"artifact_id": "artifact-1", "fact_id": "fact-1", "body_sha256": "body-hash",
                "attempt_id": "attempt-1", "execution_state": "completed", "sequence": 9}
     envelope = {"envelope_id": "env", "objects": [], "validator_results": {
         "validation-fact:fact-1": {"schema_version": 2, "recorded_order": 9,
             "history_ref": history, "original_available": True, "output_complete": True,
             "follow_up_question_count": 1, "review_status": "pending",
-            "result": {"status": "resolved", "validator_binding_id": "binding"}}}}
+            "result": {"status": "unresolved", "validator_binding_id": "binding", "search_summary": search_summary}}}}
     summary = DomainEnvelopeTraceAnalyzer.analyze_payload(envelope)
     row = summary["validator_results"][0]
     assert row["original_available"] is False
+    assert row["search_summary"] == search_summary
+    assert DomainEnvelopeTraceAnalyzer.compact(summary)["validator_results"] == [row]
     assert row["body_availability"] == "external"
     assert row["body_available_via_authorized_read"] is True
     assert row["review_status"] == "requires_history_read"

@@ -100,6 +100,14 @@
               "description": "Controlled vocabulary term abbreviation",
               "type": "string"
             },
+            "allele_attribution": {
+              "description": "Full-name attribution clue for allele candidate ranking.",
+              "type": "string"
+            },
+            "allele_functional_impact": {
+              "description": "Structured functional-impact clue for allele candidate ranking.",
+              "type": "string"
+            },
             "allele_id": {
               "description": "Allele CURIE for direct lookup",
               "type": "string"
@@ -138,6 +146,10 @@
                 "HGNC"
               ],
               "type": "string"
+            },
+            "discovery_limit": {
+              "description": "Maximum allele candidates to discover before the display limit.",
+              "type": "integer"
             },
             "entity_curies": {
               "description": "Entity CURIEs for generic entity lookup",
@@ -338,6 +350,24 @@
           "name": "allele_symbol",
           "required": false,
           "type": "string"
+        },
+        {
+          "description": "Full-name attribution clue for allele candidate ranking.",
+          "name": "allele_attribution",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Structured functional-impact clue for allele candidate ranking.",
+          "name": "allele_functional_impact",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum allele candidates to discover before the display limit.",
+          "name": "discovery_limit",
+          "required": false,
+          "type": "integer"
         },
         {
           "description": "List of allele symbols for bulk lookup.",
@@ -640,7 +670,7 @@
         ]
       },
       "search_alleles": {
-        "description": "Find alleles whose symbol contains the text you give.",
+        "description": "Search by allele text, a database-backed gene scope (gene_id or gene_symbol), or both. Attribution and impact rank literal and gene-scoped results. Fuzzy matches report unsupported hints.",
         "example": {
           "allele_symbol": "tm1",
           "data_provider": "WB",
@@ -649,13 +679,17 @@
         },
         "name": "Search Alleles",
         "optional_params": [
+          "allele_symbol",
+          "gene_id",
+          "gene_symbol",
+          "allele_attribution",
+          "allele_functional_impact",
+          "discovery_limit",
           "data_provider",
           "limit",
           "include_synonyms"
         ],
-        "required_params": [
-          "allele_symbol"
-        ]
+        "required_params": []
       },
       "search_alleles_bulk": {
         "description": "Search for many allele symbols at once in a single call. One call returns at most 500 matched rows in total across all symbols; when that limit trims the results, the response says so.",
@@ -4621,14 +4655,44 @@
   "search_alleles": {
     "agent_methods": null,
     "category": "Database",
-    "description": "Find alleles whose symbol contains the text you give.",
+    "description": "Search by allele text, a database-backed gene scope (gene_id or gene_symbol), or both. Attribution and impact rank literal and gene-scoped results. Fuzzy matches report unsupported hints.",
     "documentation": {
       "parameters": [
         {
           "description": "Allele symbol to search for.",
           "name": "allele_symbol",
-          "required": true,
+          "required": false,
           "type": "string"
+        },
+        {
+          "description": "A gene ID for a direct lookup.",
+          "name": "gene_id",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Gene symbol to search for.",
+          "name": "gene_symbol",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Full-name attribution clue for allele candidate ranking.",
+          "name": "allele_attribution",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Structured functional-impact clue for allele candidate ranking.",
+          "name": "allele_functional_impact",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum allele candidates to discover before the display limit.",
+          "name": "discovery_limit",
+          "required": false,
+          "type": "integer"
         },
         {
           "description": "Filter by group/provider: MGI, FB, WB, ZFIN, RGD, SGD, HGNC.",
@@ -4649,7 +4713,7 @@
           "type": "string"
         }
       ],
-      "summary": "Find alleles whose symbol contains the text you give."
+      "summary": "Search by allele text, a database-backed gene scope (gene_id or gene_symbol), or both. Attribution and impact rank literal and gene-scoped results. Fuzzy matches report unsupported hints."
     },
     "example": {
       "allele_symbol": "tm1",
