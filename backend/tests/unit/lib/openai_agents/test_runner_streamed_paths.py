@@ -50,10 +50,12 @@ class _FakeFailingRunResult:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("termination", ["close", "cancel", "complete", "error"])
-async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, termination):
+@pytest.mark.parametrize("termination", ["close", "cancel", "complete", "error", "socket_failure",
+                                         "socket_on_close", "socket_on_cancel"])
+async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, caplog, termination):
     from agents import Agent, RunContextWrapper
     from agents.result import RunResultStreaming, QueueCompleteSentinel
+    from websockets.exceptions import ConnectionClosedError
 
     lifecycle = []
     started = asyncio.Event()
@@ -88,11 +90,17 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
                 await result._event_queue.put(_raw_response_stream_event(_FakeTextDelta("hello")))
                 started.set()
                 await release.wait()
+                if termination == "socket_failure":
+                    raise ConnectionClosedError(None, None)
                 if termination == "error":
                     failure = RuntimeError("fixture tool failure")
                     result._stored_exception = failure
                     raise failure
                 lifecycle.append("tool_work")
+            except asyncio.CancelledError:
+                if termination in {"socket_on_close", "socket_on_cancel"}:
+                    raise ConnectionClosedError(None, None) from None
+                raise
             finally:
                 # Exercise awaited tool cleanup, not just a cancellation flag.
                 await asyncio.sleep(0)
@@ -129,7 +137,7 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
         user_message="fixture", trace_id="fixture-no-network",
     )
     try:
-        if termination == "cancel":
+        if termination in {"cancel", "socket_on_cancel"}:
             observed = asyncio.Event()
             async def consume():
                 async for _ in stream:
@@ -143,21 +151,27 @@ async def test_nested_runner_drains_real_sdk_before_provider_close(monkeypatch, 
         else:
             await anext(stream)
             await started.wait()
-            if termination == "close":
+            if termination in {"close", "socket_on_close"}:
                 await stream.aclose()
             else:
                 release.set()
                 if termination == "error":
                     with pytest.raises(RuntimeError, match="fixture tool failure"):
                         await _collect_events(stream)
+                elif termination == "socket_failure":
+                    with pytest.raises(ConnectionClosedError):
+                        await _collect_events(stream)
+                    assert any(record.name == runner.__name__ and record.levelno >= logging.ERROR
+                               for record in caplog.records)
                 else:
                     await _collect_events(stream)
         assert lifecycle.index("sdk_run_closed") < lifecycle.index("sdk_stream_closed")
         assert lifecycle.index("sdk_stream_closed") < lifecycle.index("provider_closed")
         assert lifecycle[-1] == "client_closed"
-        if termination in {"close", "cancel"}:
+        if termination in {"close", "cancel", "socket_on_close", "socket_on_cancel"}:
             assert "sdk_cancel" in lifecycle
             assert "tool_work" not in lifecycle
+            assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
         # The SDK must retrieve even a completed run-loop exception.
         assert not created_results[0].run_loop_task._log_traceback
     finally:
