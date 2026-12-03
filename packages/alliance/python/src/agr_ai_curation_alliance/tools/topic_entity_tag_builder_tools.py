@@ -13,7 +13,7 @@ from typing import Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from agr_ai_curation_runtime.group_errors import ReportedGroupRefusal
-from src.lib.context import get_current_active_groups
+from agr_ai_curation_runtime.request_context import get_current_active_groups
 from pydantic import (
     BaseModel,
     ConfigDict,

@@ -21,8 +21,8 @@ class ContextProbeSdkTool:
 
     async def on_invoke_tool(self, _ctx, input_str: str):
         del input_str
+        from agr_ai_curation_runtime.request_context import get_current_active_groups
         from src.lib.context import (
-            get_current_active_groups,
             get_current_output_filename_stem,
             get_current_session_id,
             get_current_trace_id,
