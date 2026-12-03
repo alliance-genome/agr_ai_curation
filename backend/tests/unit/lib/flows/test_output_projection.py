@@ -2746,9 +2746,343 @@ def test_all_retired_is_explicit_complete_empty_only_from_verified_manifest(monk
     bundle.artifacts[0].rows_by_source["object"] = [{"artifact.source_key": "selected", "object.name": "Derived"}]
     assert finalize_output_projection(bundle, plan).rows == [{"name": "Derived"}]
     bundle.artifacts[0].rows_by_source["object"] = []
+    bundle.artifacts[0].record_counts = {"active": 0, "retired": 3, "pending": 0}
     metadata["record_counts"] = {"active": 0, "retired": 0, "pending": 0}
     with pytest.raises(ValueError, match="no canonical object rows"):
         finalize_output_projection(bundle, plan)
+    bundle.artifacts[0].rows_by_source["evidence"] = [
+        {"artifact.source_key": "selected", "evidence.quote": "Retained quote"}
+    ]
+    evidence_plan = FlowOutputProjectionPlan(
+        format="csv",
+        row_source="evidence",
+        columns=[{"key": "quote", "header": "Quote", "field_ref": "evidence.quote"}],
+    )
+    verified_non_retired = finalize_output_projection(bundle, evidence_plan)
+    assert verified_non_retired.empty_reason is None
+    assert verified_non_retired.rows == [{"quote": "Retained quote"}]
+
+
+@pytest.mark.parametrize(
+    ("row_source", "field_ref"),
+    [
+        ("object", "object.name"),
+        ("evidence", "evidence.quote"),
+        ("validation_finding", "validation.message"),
+        ("artifact", "artifact.source_key"),
+    ],
+)
+def test_all_retired_preview_and_finalization_agree_across_row_sources(
+    monkeypatch, row_source, field_ref
+):
+    from src.lib.flows.output_projection import (
+        FlowOutputArtifact,
+        FlowOutputArtifactBundle,
+        finalize_output_projection,
+        validate_projection_plan,
+    )
+
+    counts = {"active": 0, "retired": 2, "pending": 0}
+    bundle = FlowOutputArtifactBundle(
+        flow_name="review",
+        authorization_user_id="owner",
+        default_row_source="object",
+        warnings=["Upstream note"],
+        artifacts=[
+            FlowOutputArtifact(
+                node_id="selected",
+                source_key="selected",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "accepted"},
+                record_counts=counts,
+                rows_by_source={
+                    "artifact": [{"artifact.source_key": "selected", "artifact.step": 1}],
+                    "object": [],
+                    "evidence": [
+                        {
+                            "artifact.source_key": "selected",
+                            "evidence.evidence_record_id": "ev-1",
+                            "evidence.quote": "Retained quote",
+                        }
+                    ],
+                    "validation_finding": [
+                        {
+                            "artifact.source_key": "selected",
+                            "validation.finding_id": "f-1",
+                            "validation.message": "Retained finding",
+                        }
+                    ],
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "src.lib.validation_history.projection.read_published_projection",
+        lambda *args, **kwargs: (
+            SimpleNamespace(metadata={"record_counts": counts}, extracted_objects=[]),
+            {"ready": True},
+        ),
+    )
+    plan = FlowOutputProjectionPlan(
+        format="csv",
+        row_source=row_source,
+        columns=[FlowOutputColumnSpec(key="col", header="Configured Header", field_ref=field_ref)],
+    )
+
+    errors, warnings, columns = validate_projection_plan(bundle, plan)
+    assert errors == []
+    assert warnings == ["Upstream note"]
+    assert columns == plan.columns
+
+    preview = preview_output_projection(bundle, plan)
+    assert preview.status == "ok"
+    assert preview.preview_rows == []
+    assert preview.total_count == 0
+    assert "Upstream note" in preview.warnings
+
+    applied = apply_projection_plan(bundle, plan)
+    finalized = finalize_output_projection(bundle, plan)
+    for result in (applied, finalized):
+        assert result.rows == []
+        assert result.total_count == 0
+        assert result.columns == plan.columns
+        assert result.empty_reason == "all_records_retired"
+        assert result.warnings[0] == "Upstream note"
+    assert finalized.warnings == applied.warnings
+
+
+@pytest.mark.parametrize(
+    ("plan_kwargs", "expected_error"),
+    [
+        (
+            {
+                "format": "tsv",
+                "row_source": "artifact",
+                "columns": [FlowOutputColumnSpec(key="src", header="Source", field_ref="artifact.source_key")],
+            },
+            "Artifact-summary rows cannot be used for curation TSV exports",
+        ),
+        (
+            {
+                "format": "csv",
+                "row_source": "evidence",
+                "source_keys": ["selected"],
+                "columns": [FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+            },
+            "source selection is only supported with row_source='object'",
+        ),
+        (
+            {
+                "format": "csv",
+                "row_source": "evidence",
+                "row_strategy": "wide_union",
+                "columns": [FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+            },
+            "row_strategy is only supported with row_source='object'",
+        ),
+        (
+            {
+                "format": "csv",
+                "row_source": "evidence",
+                "max_rows": -1,
+                "columns": [FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+            },
+            "max_rows must be between 1 and",
+        ),
+        (
+            {
+                "format": "csv",
+                "row_source": "evidence",
+                "group_by": ["evidence.quote"],
+                "columns": [FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+            },
+            "group_by is not supported for CSV projections",
+        ),
+    ],
+)
+def test_all_retired_rejects_structural_row_source_plan_errors(
+    monkeypatch, plan_kwargs, expected_error
+):
+    from src.lib.flows.output_projection import (
+        FlowOutputArtifact,
+        FlowOutputArtifactBundle,
+        finalize_output_projection,
+        validate_projection_plan,
+    )
+
+    counts = {"active": 0, "retired": 2, "pending": 0}
+    bundle = FlowOutputArtifactBundle(
+        flow_name="review",
+        authorization_user_id="owner",
+        default_row_source="object",
+        artifacts=[
+            FlowOutputArtifact(
+                node_id="selected",
+                source_key="selected",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "accepted"},
+                record_counts=counts,
+                rows_by_source={
+                    "artifact": [{"artifact.source_key": "selected"}],
+                    "object": [],
+                    "evidence": [{"artifact.source_key": "selected", "evidence.quote": "Retained quote"}],
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "src.lib.validation_history.projection.read_published_projection",
+        lambda *args, **kwargs: (
+            SimpleNamespace(metadata={"record_counts": counts}, extracted_objects=[]),
+            {"ready": True},
+        ),
+    )
+    plan = FlowOutputProjectionPlan(**plan_kwargs)
+
+    errors, _, _ = validate_projection_plan(bundle, plan)
+    assert any(expected_error in error for error in errors)
+
+    preview = preview_output_projection(bundle, plan)
+    assert preview.status == "invalid"
+    assert any(expected_error in error for error in preview.errors)
+
+    with pytest.raises(ValueError, match=expected_error):
+        apply_projection_plan(bundle, plan)
+    with pytest.raises(ValueError, match=expected_error):
+        finalize_output_projection(bundle, plan)
+
+
+def test_all_retired_rejects_missing_requested_node_in_guided_mode(monkeypatch):
+    from src.lib.flows.output_projection import (
+        FlowOutputArtifact,
+        FlowOutputArtifactBundle,
+        finalize_output_projection,
+        validate_projection_plan,
+    )
+
+    counts = {"active": 0, "retired": 2, "pending": 0}
+    bundle = FlowOutputArtifactBundle(
+        flow_name="review",
+        authorization_user_id="owner",
+        default_row_source="object",
+        artifacts=[
+            FlowOutputArtifact(
+                node_id="selected",
+                source_key="selected",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "accepted"},
+                record_counts=counts,
+                rows_by_source={
+                    "object": [],
+                    "evidence": [{"artifact.source_key": "selected", "evidence.quote": "Retained quote"}],
+                },
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "src.lib.validation_history.projection.read_published_projection",
+        lambda *args, **kwargs: (
+            SimpleNamespace(metadata={"record_counts": counts}, extracted_objects=[]),
+            {"ready": True},
+        ),
+    )
+    plan = FlowOutputProjectionPlan(
+        format="csv",
+        row_source="evidence",
+        selected_sources=[{"node_id": "missing-node", "schema_fingerprint": "fp"}],
+        columns=[FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+    )
+
+    errors, _, _ = validate_projection_plan(bundle, plan)
+    assert any("Requested source is unavailable" in error for error in errors)
+    preview = preview_output_projection(bundle, plan)
+    assert preview.status == "invalid"
+    assert any("Requested source is unavailable" in error for error in preview.errors)
+    with pytest.raises(ValueError, match="Requested source is unavailable"):
+        apply_projection_plan(bundle, plan)
+    with pytest.raises(ValueError, match="Requested source is unavailable"):
+        finalize_output_projection(bundle, plan)
+
+
+def test_mixed_retired_and_active_bundle_is_not_all_retired(monkeypatch):
+    from src.lib.flows.output_projection import (
+        FlowOutputArtifact,
+        FlowOutputArtifactBundle,
+        finalize_output_projection,
+    )
+
+    retired_counts = {"active": 0, "retired": 2, "pending": 0}
+    active_counts = {"active": 1, "retired": 0, "pending": 0}
+    bundle = FlowOutputArtifactBundle(
+        flow_name="mixed",
+        authorization_user_id="owner",
+        default_row_source="object",
+        artifacts=[
+            FlowOutputArtifact(
+                node_id="retired-node",
+                source_key="retired",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "pub-retired"},
+                record_counts=retired_counts,
+                rows_by_source={
+                    "object": [],
+                    "evidence": [
+                        {
+                            "artifact.source_key": "retired",
+                            "evidence.evidence_record_id": "ev-retired",
+                            "evidence.quote": "Retired quote",
+                        }
+                    ],
+                },
+            ),
+            FlowOutputArtifact(
+                node_id="active-node",
+                source_key="active",
+                is_canonical_curation_data=True,
+                review_session_id="session",
+                selected_projection={"fact_id": "pub-active"},
+                record_counts=active_counts,
+                rows_by_source={
+                    "object": [{"artifact.source_key": "active", "object.name": "Active"}],
+                    "evidence": [
+                        {
+                            "artifact.source_key": "active",
+                            "evidence.evidence_record_id": "ev-active",
+                            "evidence.quote": "Active quote",
+                        }
+                    ],
+                },
+            ),
+        ],
+    )
+
+    def _read_published(_scope, reference, **_kwargs):
+        if reference["fact_id"] == "pub-retired":
+            return SimpleNamespace(metadata={"record_counts": retired_counts}, extracted_objects=[]), {"ready": True}
+        return SimpleNamespace(metadata={"record_counts": active_counts}, extracted_objects=[object()]), {"ready": True}
+
+    monkeypatch.setattr("src.lib.validation_history.projection.read_published_projection", _read_published)
+    plan = FlowOutputProjectionPlan(
+        format="csv",
+        row_source="evidence",
+        columns=[FlowOutputColumnSpec(key="quote", header="Quote", field_ref="evidence.quote")],
+    )
+
+    preview = preview_output_projection(bundle, plan)
+    assert preview.status == "ok"
+    assert preview.total_count == 2
+    assert [row["quote"] for row in preview.preview_rows] == ["Retired quote", "Active quote"]
+
+    applied = apply_projection_plan(bundle, plan)
+    finalized = finalize_output_projection(bundle, plan)
+    assert applied.empty_reason is None
+    assert finalized.empty_reason is None
+    assert applied.total_count == finalized.total_count == 2
+    assert finalized.rows == applied.rows == [{"quote": "Retired quote"}, {"quote": "Active quote"}]
 
 
 def test_new_flow_file_projects_old_evidence_before_renaming_columns(monkeypatch):
