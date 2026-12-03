@@ -130,7 +130,9 @@ class ValidationCandidateMatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     scientific_assessment: dict[str, Any] | None = Field(
-        default=None, description="Validator disposition, explanation and supporting evidence references",
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Validator disposition, explanation and supporting evidence references",
     )
     label: Optional[str] = Field(
         default=None,
@@ -172,7 +174,9 @@ class FieldValidationResult(BaseModel):
 
     status: FieldValidationStatus = Field(description="Field validation outcome")
     candidate_searches: dict[str, CandidateSearchSummary] = Field(
-        default_factory=dict, description="Candidate search accounting keyed by validator request ID",
+        default_factory=dict,
+        exclude_if=lambda searches: not searches,
+        description="Candidate search accounting keyed by validator request ID",
     )
     resolver: Optional[str] = Field(
         default=None,
