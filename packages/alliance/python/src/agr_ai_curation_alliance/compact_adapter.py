@@ -34,7 +34,7 @@ def build_compact_validator_runtime(requests, *, result_schema, profile_request_
             "DataProviderValidationResult": "data_provider_validation", "GOTermResultEnvelope": "gene_ontology_lookup",
             "GOAnnotationsResult": "go_annotations_lookup", "ReferenceValidationResult": "reference_validation",
             "OrthologsResult": "orthologs_lookup", "ChemicalValidationResult": "chemical_validation",
-            "DiseaseValidationResult": "disease_validation", "ExperimentalConditionValidationResult": "experimental_condition_validation",
+            "ExperimentalConditionValidationResult": "experimental_condition_validation",
             "RGDGOEvidencePolicyValidationResult": "rgd_go_evidence_policy_validation",
         }
         selected_inputs = {"query": input_text}

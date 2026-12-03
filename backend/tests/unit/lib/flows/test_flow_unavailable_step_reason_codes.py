@@ -186,6 +186,23 @@ async def test_attachment_only_validator_refusal_gives_validator_advice_only(reg
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_agent_id", ["disease_validation", "disease"])
+async def test_saved_flow_with_retired_disease_validator_reports_unavailable(monkeypatch, saved_agent_id):
+    # The system-agent sync has deactivated the retired row. Use the real
+    # package definitions and metadata resolution for the saved step.
+    monkeypatch.setattr("src.lib.agent_studio.catalog_service._get_db_agent_row", lambda *_: None)
+    flow = _flow(saved_agent_id)
+    flow.flow_definition["nodes"][1]["data"]["agent_display_name"] = "Disease Ontology Agent"
+
+    events = await _run(flow, _unavailable(flow, document_id="doc-1"), monkeypatch)
+
+    finished = events[-1]["data"]
+    assert finished["status"] == "failed"
+    assert finished["unavailable_step_reason_codes"] == [{"step": 1, "reason_code": "agent_unresolvable"}]
+    assert "Step 1 (Disease Ontology Agent) uses an agent that is no longer available." in finished["failure_reason"]
+
+
+@pytest.mark.asyncio
 async def test_mixed_causes_list_each_step_and_keep_provider_policy_wording(registry, monkeypatch):
     flow = _flow("mouse_allele", "allele_validation", "disabled_agent")
     steps = _unavailable(flow, document_id=None)

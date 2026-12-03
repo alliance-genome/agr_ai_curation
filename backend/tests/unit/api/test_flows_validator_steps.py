@@ -127,6 +127,7 @@ def _open(payload):
     return flows._flow_to_response(stored, viewer_user_id=7, active_group_ids=[])
 
 
+UNUSED_VALIDATOR = {"name": "Unused Validator", "category": "Validation"}
 GENE_CHECKERS = ("Disease Extraction Agent", "Gene Expression Extractor", "Gene Extraction Agent")
 
 
@@ -147,11 +148,11 @@ def test_a_validator_is_described_with_the_extraction_agents_that_run_its_check(
 
 
 def test_a_validator_no_extraction_agent_runs_says_so_and_claims_none():
-    refused = refused_flow_step("disease_validation", AGENT_REGISTRY["disease_validation"])
+    refused = refused_flow_step("unused_validator", UNUSED_VALIDATOR)
 
     assert refused.checking_extractors == ()
     assert refused.fix_hint == (
-        "Remove this step. No extraction step runs the Disease Ontology Agent check at present; the "
+        "Remove this step. No extraction step runs the Unused Validator check at present; the "
         "checks each extraction step does run are listed under Automatic checks on that step in Flow Builder."
     )
 
@@ -200,7 +201,7 @@ def test_a_binding_still_being_built_is_never_named():
 @pytest.mark.parametrize(
     ("template_source", "custom_detail"),
     [("allele_validation", True), ("gene_validation", True), ("reference_validation", True),
-     ("controlled_vocabulary_validation", False), ("disease_validation", False)],
+     ("controlled_vocabulary_validation", False)],
 )
 def test_a_curators_validator_copy_cannot_run_and_custom_detail_is_offered_only_where_true(
     template_source, custom_detail,
@@ -354,9 +355,9 @@ def test_a_viewer_who_is_not_the_owner_is_told_only_the_owner_can_change_the_flo
         "Only the flow's owner can remove this step. Gene Extraction Agent runs the Gene Validation "
         "Agent check automatically."
     )
-    none_run = refused_flow_step("disease_validation", AGENT_REGISTRY["disease_validation"], owner=False)
+    none_run = refused_flow_step("unused_validator", UNUSED_VALIDATOR, owner=False)
     assert none_run.fix_hint == (
-        "Only the flow's owner can remove this step. No extraction step runs the Disease Ontology Agent "
+        "Only the flow's owner can remove this step. No extraction step runs the Unused Validator "
         "check at present; the checks each extraction step does run are listed under Automatic checks "
         "on that step in Flow Builder."
     )

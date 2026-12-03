@@ -199,10 +199,15 @@ class TestAgentDocumentationCoverage:
         """Validator folder names remain internal package organization only."""
         registry = build_agent_registry()
 
-        for alias in ("gene", "allele", "disease", "chemical"):
+        for alias in ("gene", "allele", "chemical"):
             canonical_id = f"{alias}_validation"
             assert registry.get(canonical_id) is not None
             assert registry.get(alias) is None
+
+    def test_retired_disease_validator_is_absent(self):
+        registry = build_agent_registry()
+        assert "disease_validation" not in registry
+        assert "disease" not in registry
 
     def test_supervisor_declares_low_reasoning_default(self, monkeypatch):
         """The supervisor declaration overrides the global reasoning default."""

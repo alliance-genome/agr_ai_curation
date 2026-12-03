@@ -336,15 +336,15 @@ def test_tool_inventory_diagnostic_reports_agent_attached_tools(monkeypatch):
 
     inventory_tool = registry.get_tool("get_tool_inventory")
     assert inventory_tool is not None
-    inventory = inventory_tool.handler(agent_id="disease_validation")
+    inventory = inventory_tool.handler(agent_id="ontology_term_validation")
 
     assert inventory["success"] is True
-    assert inventory["agent_id"] == "disease_validation"
+    assert inventory["agent_id"] == "ontology_term_validation"
     assert inventory["raw_tool_ids"] == ["get_agent_contract", "agr_curation_query"]
     assert "curation_db_sql" not in inventory["expanded_tool_ids"]
-    assert {
-        item["tool_id"] for item in inventory["tools"]
-    } == {"get_agent_contract", "agr_curation_query"}
+    tool_ids = {item["tool_id"] for item in inventory["tools"]}
+    assert tool_ids == set(inventory["expanded_tool_ids"])
+    assert {"get_agent_contract", "get_ontology_term", "search_ontology_terms"} <= tool_ids
 
 
 def test_tool_details_diagnostic_reports_agent_specific_metadata(monkeypatch):
@@ -358,17 +358,17 @@ def test_tool_details_diagnostic_reports_agent_specific_metadata(monkeypatch):
     assert details_tool is not None
     result = details_tool.handler(
         tool_id="agr_curation_query",
-        agent_id="disease_validation",
+        agent_id="ontology_term_validation",
     )
 
     assert result["success"] is True
     assert result["tool_id"] == "agr_curation_query"
-    assert result["agent_id"] == "disease_validation"
+    assert result["agent_id"] == "ontology_term_validation"
     assert result["tool"]["name"]
 
     name_section = details_tool.handler(
         tool_id="agr_curation_query",
-        agent_id="disease_validation",
+        agent_id="ontology_term_validation",
         section="name",
     )
     assert name_section["success"] is True

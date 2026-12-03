@@ -21,7 +21,7 @@ def test_get_prompt_key_for_agent_rejects_retired_validator_folder_alias():
         catalog_service.get_prompt_key_for_agent("gene")
 
 
-@pytest.mark.parametrize("retired_alias", ["gene", "allele", "disease", "chemical"])
+@pytest.mark.parametrize("retired_alias", ["gene", "allele", "chemical"])
 def test_get_agent_metadata_rejects_retired_validator_alias(retired_alias):
     """Stale unified rows cannot revive retired public identities."""
     with pytest.raises(ValueError, match="retired agent ID"):

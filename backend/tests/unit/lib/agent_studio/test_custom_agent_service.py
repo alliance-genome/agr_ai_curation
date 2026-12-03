@@ -436,7 +436,7 @@ def test_inherit_empty_main_prompt_rejects_missing_template_guidance(monkeypatch
     assert service.inherit_empty_main_prompt("gene_extractor", "Explicit replacement") == "Explicit replacement"
 
 
-@pytest.mark.parametrize("retired_alias", ["gene", "allele", "disease", "chemical"])
+@pytest.mark.parametrize("retired_alias", ["gene", "allele", "chemical"])
 def test_system_template_resolver_rejects_retired_alias_before_query(retired_alias):
     import src.lib.agent_studio.custom_agent_service as service
 

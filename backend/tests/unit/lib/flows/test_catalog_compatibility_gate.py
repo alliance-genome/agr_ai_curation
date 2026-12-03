@@ -84,7 +84,12 @@ def tested_removals(monkeypatch):
 
 def test_shipped_catalog_preserves_fixed_baseline(tested_removals):
     previous = json.loads((FIXTURES / "catalog-545c47b14.json").read_text())["catalog"]
-    assert_catalog_upgrade(previous, validation_attachment_catalog_by_agent(),
+    current = validation_attachment_catalog_by_agent()
+    # ALL-1649 retired this standalone agent. It had no saved attachment
+    # choices. Its saved-step refusal is exercised in test_flow_unavailable_step_reason_codes.
+    assert previous.pop("disease_validation") == []
+    assert "disease_validation" not in current
+    assert_catalog_upgrade(previous, current,
                            load_persisted_flow_migration_catalog().migrations, tested_removals)
 
 
