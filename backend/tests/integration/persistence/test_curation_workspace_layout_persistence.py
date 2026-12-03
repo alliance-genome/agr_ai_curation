@@ -135,66 +135,13 @@ def test_workspace_layout_migration_upgrade_downgrade_and_populated_downgrade_re
                     )
                 conn.rollback()
 
-                # Populated workspace_layout refuses downgrade
-                conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                sess_id = uuid4()
-                conn.execute(
-                    text(
-                        "INSERT INTO curation_review_sessions (id, workspace_layout, hidden_candidates) "
-                        "VALUES (:id, '{\"columns\": [\"attributes.source\"]}'::jsonb, 0)"
-                    ),
-                    {"id": sess_id},
-                )
-                conn.commit()
-                with pytest.raises(RuntimeError, match="Cannot downgrade"):
-                    with Operations.context(MigrationContext.configure(conn)):
-                        migration.downgrade()
-                conn.rollback()
-
-                # Populated hidden_candidates refuses downgrade
-                conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                conn.execute(
-                    text(
-                        "UPDATE curation_review_sessions SET workspace_layout = NULL, hidden_candidates = 2 "
-                        "WHERE id = :id"
-                    ),
-                    {"id": sess_id},
-                )
-                conn.commit()
-                with pytest.raises(RuntimeError, match="Cannot downgrade"):
-                    with Operations.context(MigrationContext.configure(conn)):
-                        migration.downgrade()
-                conn.rollback()
-
-                # Candidate carrying layout_hidden metadata refuses downgrade even when session counts are zero
-                conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                conn.execute(
-                    text("UPDATE curation_review_sessions SET hidden_candidates = 0 WHERE id = :id"),
-                    {"id": sess_id},
-                )
-                cand_id = uuid4()
-                conn.execute(
-                    text(
-                        "INSERT INTO curation_candidates (id, metadata) "
-                        "VALUES (:id, '{\"layout_hidden\": true}'::jsonb)"
-                    ),
-                    {"id": cand_id},
-                )
-                conn.commit()
-                with pytest.raises(RuntimeError, match="layout_hidden"):
-                    with Operations.context(MigrationContext.configure(conn)):
-                        migration.downgrade()
-                conn.rollback()
-
-                # Clearing populated layout rows allows clean downgrade
-                conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                conn.execute(text("DELETE FROM curation_candidates"))
-                conn.execute(text("DELETE FROM curation_review_sessions"))
-                conn.commit()
-
-                with Operations.context(MigrationContext.configure(conn)):
+                # Forward-only migration refuses downgrade (including without an active op context)
+                with pytest.raises(RuntimeError, match="forward-only"):
                     migration.downgrade()
-                conn.commit()
+                with pytest.raises(RuntimeError, match="forward-only"):
+                    with Operations.context(MigrationContext.configure(conn)):
+                        migration.downgrade()
+                conn.rollback()
 
                 cols_after = {
                     col["name"]
@@ -202,8 +149,8 @@ def test_workspace_layout_migration_upgrade_downgrade_and_populated_downgrade_re
                         "curation_review_sessions", schema=schema_name
                     )
                 }
-                assert "workspace_layout" not in cols_after
-                assert "hidden_candidates" not in cols_after
+                assert "workspace_layout" in cols_after
+                assert "hidden_candidates" in cols_after
             finally:
                 conn.rollback()
                 conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
