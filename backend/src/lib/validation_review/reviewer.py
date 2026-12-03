@@ -284,16 +284,8 @@ async def run(context, agent, *, input, run_config=None, check_followup=None):
             surface = getattr(agent, "tool_surface", None)
             source_tools = surface.source_tools if surface is not None else agent.tools
             tool_names = {tool.name for tool in source_tools}
-            view = await asyncio.to_thread(continuation.inspect, context, tool_names, check_followup)
-            observations.progress(view["signature"])
+            result = None
             while True:
-                turns = await asyncio.to_thread(policy_turns)
-                result = await guarded_await(
-                    run_agent_with_owned_openai_resources(
-                        agent, input, run_config=phase_config, max_turns=turns
-                    )
-                )
-                last_output = result.final_output
                 view = await asyncio.to_thread(continuation.inspect, context, tool_names, check_followup)
                 if view["review"]["ready"]:
                     return {"output": last_output, "review": view["review"]}
@@ -308,8 +300,16 @@ async def run(context, agent, *, input, run_config=None, check_followup=None):
                     return continuation.terminal(view, refusals, last_output, stalled=True)
                 # Reuse SDK-owned exact history and the same compiled agent,
                 # context policy and budget; the reminder carries no IDs or data.
-                input = [*result.to_input_list(),
-                         {"role": "user", "content": continuation.REMINDER}]
+                if result is not None:
+                    input = [*result.to_input_list(),
+                             {"role": "user", "content": continuation.REMINDER}]
+                turns = await asyncio.to_thread(policy_turns)
+                result = await guarded_await(
+                    run_agent_with_owned_openai_resources(
+                        agent, input, run_config=phase_config, max_turns=turns
+                    )
+                )
+                last_output = result.final_output
     except Exception as error:
         from .stops import review_stop
 

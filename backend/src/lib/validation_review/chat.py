@@ -379,15 +379,16 @@ class ChatReview:
                 raise
         return envelope.model_dump_json()
 
-    def records(self):
+    def records(self, *, for_resume=False):
         from src.lib.curation_workspace.models import CurationExtractionResultRecord
         from src.lib.curation_workspace.extraction_results import _record_to_schema
+        from src.models.sql.validation_history import ValidationFact
 
         with store.SessionLocal() as db:
             store._authorize(
                 db, store.HistoryScope(self.owner_id, self.document_id, self.session_id)
             )
-            rows = db.scalars(
+            query = (
                 select(CurationExtractionResultRecord)
                 .where(
                     CurationExtractionResultRecord.user_id == self.owner_id,
@@ -400,7 +401,16 @@ class ChatReview:
                 )
                 .order_by(CurationExtractionResultRecord.created_at)
             )
-            return [_record_to_schema(row) for row in rows]
+            if for_resume:
+                ref = CurationExtractionResultRecord.extraction_metadata["chat_review"]
+                # An interrupted episode may have first saved its summary on a recovery turn.
+                summarized = select(ValidationFact.id).where(
+                    ValidationFact.artifact_id == ref["artifact_id"].astext,
+                    ValidationFact.parent_id == ref["episode_id"].astext,
+                    ValidationFact.kind == "review_supervisor_summary",
+                ).exists()
+                query = query.where(~summarized)
+            return [_record_to_schema(row) for row in db.scalars(query)]
 
     def reference(self, record):
         return record.metadata["chat_review"]
@@ -534,7 +544,7 @@ class ChatReview:
             return await self.until_stop(self._resume())
 
     async def _resume(self):
-        records = await asyncio.to_thread(self.records)
+        records = await asyncio.to_thread(self.records, for_resume=True)
         outcomes = []
         for record in records:
             context = self.context(record)

@@ -323,8 +323,18 @@ async def test_structural_cause_is_not_replaced_by_stall(runtime, monkeypatch):
     monkeypatch.setattr(continuation, "inspect", Mock(side_effect=lambda *a: blocked))
     result = await reviewer.run(r.context, r.agent, input="review")
     assert result["reason"] == "configured_validator_unavailable"
-    assert result["causes"] == blocked["causes"] and len(r.calls) == 1
+    assert result["causes"] == blocked["causes"] and result["output"] is None
+    assert r.calls == []
     r.reports.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_review_already_ready_returns_without_a_model_call(runtime, monkeypatch):
+    ready = view(ready=True, eligible=False)
+    monkeypatch.setattr(continuation, "inspect", lambda *args: ready)
+    result = await reviewer.run(runtime.context, runtime.agent, input="review")
+    assert result == {"review": ready["review"], "output": None}
+    assert runtime.calls == []
 
 
 @pytest.mark.asyncio

@@ -1036,8 +1036,10 @@ async def test_real_runner_factory_tools_and_measured_seam_with_fake_provider(
     from unittest.mock import AsyncMock
     from agents import Agent, RunConfig
     from src.lib.validation_review import reviewer
+    from src.lib.validation_review.continuation import ReviewerStalled
     from src.lib.validation_review.decisions import ReviewContext
     from src.lib.observability.cost_context import attach_agent_cost_identity
+    from tests.integration.persistence.test_selected_value_authority import answer
     from tests.unit.lib.openai_agents.test_model_request_measurement import (
         FakeResponsesWSModel,
         _tool_call,
@@ -1049,7 +1051,9 @@ async def test_real_runner_factory_tools_and_measured_seam_with_fake_provider(
         "src.lib.validation_review.audit.report_operational_failure", reports.append
     )
     monkeypatch.setenv("VALIDATION_REVIEW_REVIEWER_TOOLS", str(tool_limit))
-    _, ep, _ = admitted(scope)
+    monkeypatch.setenv("VALIDATION_REVIEW_INITIAL_CORRECTIVE_CONTINUATIONS", "0")
+    aid, ep, _ = admitted(scope)
+    answer(scope, aid, binding(scope, aid))
     monkeypatch.setenv(
         "AGENT_MODEL_CAPACITY_OVERRIDES_JSON",
         '{"gpt-test":{"context_window_tokens":1050000,"max_input_tokens":922000,"max_output_tokens":128000}}',
@@ -1087,13 +1091,16 @@ async def test_real_runner_factory_tools_and_measured_seam_with_fake_provider(
     calls = 3 if tool_limit == 256 else 2
     if tool_limit == 256:
         assert result["output"] == "Still pending"
+        # The scripted reviewer read status but left its eligible answer undecided.
+        assert result["reason"] == "reviewer_stalled"
+        assert len(reports) == 1 and isinstance(reports[0], ReviewerStalled)
     else:
         assert result["state"] == "needs_curator_review"
         assert (
             result["reason"] == "budget_exhausted"
             and result["resource"] == "reviewer_tools"
         )
-    assert not reports
+        assert not reports
     assert len(model.calls) == calls
     budget = a.status(scope, ep)["budgets"][-1]["remaining"]
     assert budget["reviewer_turns"] is None
