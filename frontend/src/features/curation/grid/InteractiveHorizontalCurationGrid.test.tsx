@@ -31,6 +31,7 @@ const serviceMocks = vi.hoisted(() => ({
   fetchCurationWorkspace: vi.fn(),
   fetchCurationWorkspaceEnvelopeReviewRows: vi.fn(),
   patchCurationEnvelopeField: vi.fn(),
+  retireRecord: vi.fn(),
 }))
 
 vi.mock('@/features/curation/services/curationWorkspaceService', async (importOriginal) => ({
@@ -39,6 +40,11 @@ vi.mock('@/features/curation/services/curationWorkspaceService', async (importOr
   fetchCurationWorkspaceEnvelopeReviewRows:
     serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows,
   patchCurationEnvelopeField: serviceMocks.patchCurationEnvelopeField,
+}))
+
+vi.mock('@/features/curation/services/validationHistoryService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/curation/services/validationHistoryService')>(),
+  retireRecord: serviceMocks.retireRecord,
 }))
 
 const emptyValidation: HorizontalGridValidationProjection = {
@@ -442,11 +448,13 @@ function renderGrid({
   autosave = createAutosave(),
   model = buildModel(),
   mode,
+  onReviewChanged,
   workspace: initialWorkspace = buildWorkspace(),
 }: {
   autosave?: UseAutosaveReturn
   model?: HorizontalGridModel | ((workspace: CurationWorkspace) => HorizontalGridModel)
   mode?: ThemeMode
+  onReviewChanged?: () => void | Promise<void>
   workspace?: CurationWorkspace
 } = {}) {
   const setActiveCandidate = vi.fn()
@@ -477,7 +485,10 @@ function renderGrid({
 
     return (
       <CurationWorkspaceProvider value={contextValue}>
-        <InteractiveHorizontalCurationGrid model={renderedModel} />
+        <InteractiveHorizontalCurationGrid
+          model={renderedModel}
+          onReviewChanged={onReviewChanged}
+        />
       </CurationWorkspaceProvider>
     )
   }
@@ -1643,5 +1654,53 @@ describe('InteractiveHorizontalCurationGrid', () => {
     await user.keyboard('{Escape}')
     expect(summary).toHaveAttribute('aria-hidden', 'true')
     expect(summaryTrigger).toHaveFocus()
+  })
+
+  it('opens the row overflow menu and removes a retirable record with a required reason', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const onReviewChanged = vi.fn().mockResolvedValue(undefined)
+    serviceMocks.retireRecord.mockResolvedValue({ retired: true, publication: { ready: true } })
+
+    const workspace: CurationWorkspace = {
+      ...buildWorkspace(),
+      retirable_records: [{
+        envelope_id: 'envelope-1',
+        object_id: 'object-1',
+        target_id: 'target-1',
+        version: 4,
+        review: 'pending',
+      }],
+    }
+    renderGrid({ autosave, onReviewChanged, workspace })
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Reference one' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const dialog = screen.getByRole('dialog', { name: 'Remove record' })
+    const confirmButton = within(dialog).getByRole('button', { name: 'Remove record' })
+    expect(confirmButton).toBeDisabled()
+
+    await user.type(
+      within(dialog).getByLabelText(/Reason for removing/i),
+      'Background allele mentioned in discussion',
+    )
+    expect(confirmButton).toBeEnabled()
+    await user.click(confirmButton)
+
+    await waitFor(() => expect(onReviewChanged).toHaveBeenCalledOnce())
+    expect(autosave.flush).toHaveBeenCalledOnce()
+    expect(serviceMocks.retireRecord).toHaveBeenCalledWith(
+      'envelope-1',
+      'target-1',
+      4,
+      'Background allele mentioned in discussion',
+      expect.any(String),
+    )
+  })
+
+  it('omits the row overflow menu when a record has no retirable history entry', () => {
+    renderGrid({ workspace: buildWorkspace() })
+    expect(screen.queryByRole('button', { name: /More actions for/ })).not.toBeInTheDocument()
   })
 })

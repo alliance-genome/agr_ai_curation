@@ -1,17 +1,17 @@
-"""Curator history and explicit restoration for retired extraction records."""
+"""Curator history, explicit retirement, and explicit restoration for extraction records."""
 from sqlalchemy import select
 from src.lib.validation_history import store
 from src.lib.validation_history.episodes import latest_effective_episode
-from src.lib.validation_history.record_lifecycle import retired_records
+from src.lib.validation_history.record_lifecycle import active_records, retired_records
 from src.models.sql.validation_history import ValidationFact
 from src.schemas.domain_envelope import DomainEnvelope
 from .models import DomainEnvelopeModel
-from .session_ownership import load_session_for_system, session_is_owned
+from .session_ownership import envelope_visible_to, load_session_for_system
 
 
 def binding(db, envelope_id, owner_id):
     row = db.get(DomainEnvelopeModel, envelope_id)
-    if row is None or row.session_id is None or not session_is_owned(db, row.session_id, owner_id):
+    if row is None or not envelope_visible_to(db, envelope_id, owner_id):
         raise store.HistoryAccessError("Workspace envelope unavailable")
     envelope = DomainEnvelope.model_validate(row.envelope_json)
     ref = envelope.metadata.get("validation_history")
@@ -32,6 +32,34 @@ def listing(db, session_id):
     return result
 
 
+def retirable_listing(db, session_id):
+    """Active extracted records in this session that have a saved review plan and can be retired."""
+    result = []
+    for row in db.scalars(select(DomainEnvelopeModel).where(DomainEnvelopeModel.session_id == session_id)):
+        ref = row.envelope_json.get("metadata", {}).get("validation_history")
+        if ref is None:
+            continue
+        artifact_id = ref["artifact_id"]
+        episode = latest_effective_episode(db, artifact_id)
+        if episode is None:
+            continue
+        plan_id = db.scalar(select(ValidationFact.id).where(
+            ValidationFact.artifact_id == artifact_id,
+            ValidationFact.parent_id == episode.id,
+            ValidationFact.kind == "review_chat_plan"))
+        if plan_id is None:
+            continue
+        for record in active_records(db, artifact_id):
+            result.append({
+                "envelope_id": row.envelope_id,
+                "object_id": record["object_id"],
+                "target_id": record["target_id"],
+                "version": record["version"],
+                "review": record["review"],
+            })
+    return result
+
+
 def detail(db, envelope_id, *, owner_id, fact_id, sha256, offset):
     from src.lib.validation_review.reads import exact_fact_page
     from src.lib.validation_review.policy import ReviewLimits
@@ -40,7 +68,7 @@ def detail(db, envelope_id, *, owner_id, fact_id, sha256, offset):
     return exact_fact_page(db, fact, sha256=sha256, offset=offset, limit=ReviewLimits.configured().packet_bytes)
 
 
-def restore(envelope_id, *, owner_id, request, groups):
+def _run_curator_lifecycle(envelope_id, *, owner_id, groups, arguments, missing_episode_detail):
     from src.lib.domain_envelopes.persistence import DomainEnvelopeCheckpointRequest
     from src.lib.validation_review.decisions import ReviewContext
     from src.lib.validation_review.validator_adapter import ValidatorAdapter
@@ -48,7 +76,7 @@ def restore(envelope_id, *, owner_id, request, groups):
         _, _, scope, artifact_id = binding(db, envelope_id, owner_id)
         episode = latest_effective_episode(db, artifact_id)
         if episode is None:
-            raise store.HistoryConflict("Restoration requires a saved review plan")
+            raise store.HistoryConflict(missing_episode_detail)
         plan = db.scalar(select(ValidationFact).where(ValidationFact.artifact_id == artifact_id,
             ValidationFact.parent_id == episode.id, ValidationFact.kind == "review_chat_plan"))
         if plan is None:
@@ -64,9 +92,29 @@ def restore(envelope_id, *, owner_id, request, groups):
                 flow_run_id=row.flow_run_id, authenticated_groups=groups, curator_authority_groups=groups,
                 object_model_ref_json=dict(row.object_model_ref_json), model_field_ref_json=dict(row.model_field_ref_json))
     adapter = ValidatorAdapter(scope, artifact_id, episode_id, plan_id, authenticated_groups=groups)
-    return adapter._select_source(ReviewContext(scope, episode_id, owner_id, actor_type="curator"), checkpoint,
-        {"operation_id": str(request.request_id), "restore_target_id": str(request.target_id),
-         "expected_version": request.expected_version, "reason": request.reason})
+    return adapter._select_source(ReviewContext(scope, episode_id, owner_id, actor_type="curator"), checkpoint, arguments)
+
+
+def restore(envelope_id, *, owner_id, request, groups):
+    return _run_curator_lifecycle(
+        envelope_id,
+        owner_id=owner_id,
+        groups=groups,
+        missing_episode_detail="Restoration requires a saved review plan",
+        arguments={"operation_id": str(request.request_id), "restore_target_id": str(request.target_id),
+                   "expected_version": request.expected_version, "reason": request.reason},
+    )
+
+
+def retire(envelope_id, *, owner_id, request, groups):
+    return _run_curator_lifecycle(
+        envelope_id,
+        owner_id=owner_id,
+        groups=groups,
+        missing_episode_detail="Removing a record requires a saved review plan",
+        arguments={"operation_id": str(request.request_id), "retire_target_id": str(request.target_id),
+                   "expected_version": request.expected_version, "reason": request.reason},
+    )
 
 
 def materialize_restored_candidate(db, envelope, revision, target_id, *, groups):

@@ -98,7 +98,12 @@ from src.schemas.curation_prep import (
     CurationPrepChatRunRequest,
     CurationPrepChatRunResponse,
 )
-from src.schemas.workspace_review import WorkspaceReviewRequest, WorkspaceReviewDecisionRequest, WorkspaceRecordRestoreRequest
+from src.schemas.workspace_review import (
+    WorkspaceRecordRestoreRequest,
+    WorkspaceRecordRetireRequest,
+    WorkspaceReviewDecisionRequest,
+    WorkspaceReviewRequest,
+)
 from src.schemas.curation_workspace import (
     CurationBulkAcceptRequest,
     CurationBulkAcceptResponse,
@@ -1434,6 +1439,19 @@ async def get_active_workspace_review_operations(
     from src.lib.curation_workspace import review_operations
     try:
         return review_operations.active_for_session(db, str(session_id), owner_id=_require_current_user_id(user))
+    except ValueError as error:
+        _workspace_review_error(error)
+
+
+@router.post('/envelopes/{envelope_id}/retire-record', dependencies=[Depends(visible_envelope_in_path)])
+async def retire_workspace_record(envelope_id: str, request: WorkspaceRecordRetireRequest,
+                                  user: dict = get_auth_dependency()) -> dict:
+    import asyncio
+    from src.lib.curation_workspace.record_retirement_service import retire
+    await provision_user_async(principal_from_claims(user))
+    try:
+        return await asyncio.to_thread(retire, envelope_id, owner_id=_require_current_user_id(user),
+            request=request, groups=_authenticated_active_groups(user))
     except ValueError as error:
         _workspace_review_error(error)
 

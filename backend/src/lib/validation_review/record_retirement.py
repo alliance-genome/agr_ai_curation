@@ -54,12 +54,14 @@ def retired_in_review(db, artifact_id, episode_id):
 
     The review actor's own retirement is saved under the round; an approved
     recommendation under its extraction contribution, whose follow-up request the
-    round made. A declined recommendation retires nothing and a restored record is
-    current again, so neither is listed. Each item keeps the saved reason and the
-    record entry as it was retired.
+    round made. Curator retirements, declined recommendations, and restored
+    records are excluded. Each item keeps the saved reason and the record entry
+    as it was retired.
     """
     result = []
     for record in retired_records(db, artifact_id):
+        if record["retired_by"] == "curator":
+            continue
         fact = store._fact(db, artifact_id, record["retirement"]["fact_id"], kind="record_retirement_decision")
         body = store._content(db, fact)
         round_id = fact.parent_id
@@ -100,7 +102,7 @@ def _record_label(domain_pack_id, entry):
     return object_display_label(pack.metadata, entry)
 
 
-def _refuse_retiring_referenced(source_envelope, updated, retired_ids, *, approval):
+def _refuse_retiring_referenced(source_envelope, updated, retired_ids, *, approval, curator=False):
     """A record another current record still refers to is retired only together with it.
 
     Mechanics only: which records belong together stays the reviewer's choice, and
@@ -118,6 +120,17 @@ def _refuse_retiring_referenced(source_envelope, updated, retired_ids, *, approv
         return
     problems = []
     for target_id, found in referrers.items():
+        if curator:
+            labels = " and ".join(
+                f'"{_record_label(source_envelope.domain_pack_id, obj)}"'
+                for obj in found.values())
+            if len(found) == 1:
+                problems.append(f"Record {labels} still refers to this record; remove that record first, "
+                                "or keep this record")
+            else:
+                problems.append(f"Records {labels} still refer to this record; remove those records first, "
+                                "or keep this record")
+            continue
         names = " and ".join(
             f'record "{_record_label(source_envelope.domain_pack_id, obj)}" '
             f'({obj.metadata["validation_history"]["target_id"]})' for obj in found.values())
@@ -361,6 +374,70 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     return response
 
 
+def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id,
+                                  expected_version, reason, source_envelope, rebuild_inputs, publish):
+    """An authenticated curator retires an active whole record, preserving full history."""
+    from src.lib.validation_history.episodes import latest_effective_episode
+
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    artifact_id = ep.artifact_id
+    if context.actor_type != "curator" or context.actor_id != context.history_scope.owner_id:
+        raise store.HistoryAccessError("Retirement requires the authenticated curator")
+    bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
+    bounded_text(reason, ep.policy["instruction_chars"], "Retirement reason")
+    actor = {"type": "curator", "id": context.actor_id}
+    identity = {"actor": actor, "decision": "retire", "target_id": retire_target_id,
+                "expected_version": expected_version, "reason": reason}
+    previous = db.scalar(select(ValidationFact).where(
+        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.operation_id == "record-retirement-response:" + operation_id))
+    if previous is not None:
+        saved = store._content(db, previous)
+        if saved["identity"] != store.canonical(identity)[1]:
+            raise store.HistoryConflict("Retirement operation identity conflict")
+        return saved["response"]
+    latest = latest_effective_episode(db, artifact_id)
+    if latest is None or latest.id != ep.id:
+        raise store.HistoryConflict("Review round changed; refresh before removing this record")
+    root = store._fact(db, artifact_id, retire_target_id, kind="target")
+    if "object_ref" not in store._content(db, root):
+        raise store.HistoryConflict("Retirement requires a whole-record target")
+    state = store._current(db, artifact_id, root.id)
+    if not state["active"]:
+        raise store.HistoryConflict("This record is already removed from the results")
+    if state["version"] != expected_version:
+        raise store.HistoryConflict("Record version changed; refresh before removing this record")
+    matches = [obj for obj in source_envelope.extracted_objects
+               if obj.metadata["validation_history"]["target_id"] == root.id]
+    if len(matches) != 1:
+        raise store.HistoryConflict("Retirement entry is not in the current source")
+    updated = without_records(source_envelope.model_copy(deep=True), {root.id})
+    _refuse_retiring_referenced(source_envelope, updated, {root.id}, approval=False, curator=True)
+    episode = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
+    before = rebuild_inputs(db, source_envelope)
+    fact = append_fact(db, artifact_id,
+        operation_id="record-retirement:" + operation_id,
+        kind="record_retirement_decision", target_id=root.id, parent_id=ep.id,
+        body={"identity": identity, "origin": "curator",
+              "previous_obligations": episode["obligations"],
+              "entry": matches[0].model_dump(mode="json")})
+    store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
+        operation_id="record-retire:" + operation_id, actor=actor, entries=[{
+            "target_id": root.id, "expected_version": expected_version,
+            "action": "retire", "reason": reason}])
+    after = rebuild_inputs(db, updated)
+    changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
+        before=before, after=after, selection_id=fact.id)
+    publication = publish(db, updated, after, changed, fact.id)
+    response = {"decision_id": fact.id, "decision": "retire", "target_id": root.id,
+                "retired": True, "affected_bindings": changed, "publication": publication,
+                "source_state_sha256": selections.source_state_digest(db, artifact_id)}
+    append_fact(db, artifact_id, operation_id="record-retirement-response:" + operation_id,
+        kind="record_retirement_response", parent_id=fact.id,
+        body={"identity": identity, "response": response})
+    return response
+
+
 def restore_in_transaction(db, context, *, operation_id, restore_target_id,
                            expected_version, reason, source_envelope, rebuild_inputs, publish):
     """An authenticated curator restores identity, never acceptance or an allowance."""
@@ -397,7 +474,7 @@ def restore_in_transaction(db, context, *, operation_id, restore_target_id,
         ValidationFact.target_id == root.id,
         ValidationFact.kind == "record_retirement_decision").order_by(ValidationFact.sequence.desc()).limit(1))
     if retirement is None or store._content(db, retirement)["identity"]["decision"] not in RETIRING_DECISIONS:
-        raise store.HistoryConflict("Record has no approved supervisor retirement")
+        raise store.HistoryConflict("Record has no recorded retirement")
     saved = store._content(db, retirement)
     before = rebuild_inputs(db, source_envelope)
     store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,

@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Stack, TextField, Typography } from '@mui/material'
+import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Chip, Stack, TextField, Typography } from '@mui/material'
 import type { RetiredRecord } from '../types'
 import { fetchRecordHistory, restoreRecord } from '../services/validationHistoryService'
 
@@ -41,12 +41,22 @@ function RetiredItem({ record, beforeChange, onChanged }: { record: RetiredRecor
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'Unable to restore record') }
     finally { setBusy(false) }
   }
+  const isCuratorDecision = record.retired_by === 'curator' || record.actor?.type === 'curator'
+  const decisionLabel = isCuratorDecision ? 'Curator decision' : 'Supervisor decision'
   return <Stack spacing={1} sx={{ py: 1 }}>
-    <Typography variant="subtitle2">Retired record</Typography>
+    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+      <Typography variant="subtitle2">Retired record</Typography>
+      <Chip
+        color={isCuratorDecision ? 'info' : 'secondary'}
+        label={decisionLabel}
+        size="small"
+        variant="outlined"
+      />
+    </Stack>
     <Typography>{record.reason}</Typography>
     <SavedDetails record={record} reference={record.original} label="Original extraction" />
     {record.proposal && <SavedDetails record={record} reference={record.proposal} label="Extractor recommendation and evidence" />}
-    <SavedDetails record={record} reference={record.retirement} label="Supervisor decision" />
+    <SavedDetails record={record} reference={record.retirement} label={decisionLabel} />
     <TextField label="Reason for restoring" value={reason} disabled={busy || pending.current !== null} onChange={event => setReason(event.target.value)} />
     {error && <Alert severity="error">{error}</Alert>}
     {error && <Button disabled={busy} onClick={() => { void onChanged().then(() => { pending.current = null; setError(null) }).catch(failure => setError(failure instanceof Error ? failure.message : 'Unable to refresh history')) }}>Refresh history</Button>}

@@ -630,16 +630,28 @@ export interface RetiredRecord {
   object_id: string
   version: number
   reason: string | null
+  /** Who retired this record: curator, review, or extractor_recommendation. */
+  retired_by?: 'curator' | 'review' | 'extractor_recommendation'
+  actor?: { type: string; id: string } | null
   original: { fact_id: string; sha256: string }
-  /** Absent when the reviewer retired the record on its own judgment. */
+  /** Absent when the reviewer or curator retired the record directly. */
   proposal: { fact_id: string; sha256: string } | null
   retirement: { fact_id: string; sha256: string }
+}
+
+export interface RetirableRecord {
+  envelope_id: string
+  object_id: string
+  target_id: string
+  version: number
+  review: string
 }
 
 export interface CurationWorkspace {
   review_rows: DomainEnvelopeReviewRowsResponse[]
   entity_tags: EntityTag[]
   retired_records?: RetiredRecord[]
+  retirable_records?: RetirableRecord[]
   session: CurationReviewSession
   candidates: CurationCandidate[]
   evidence_anchor_projections?: DomainEnvelopeEvidenceAnchorProjection[]

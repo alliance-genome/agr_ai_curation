@@ -1949,6 +1949,7 @@ class CurationWorkspace(CurationWorkspaceBaseModel):
 
     review_rows: list[DomainEnvelopeReviewRowsResponse] = Field(default_factory=list)
     retired_records: list[dict[str, Any]] = Field(default_factory=list)
+    retirable_records: list[dict[str, Any]] = Field(default_factory=list)
     session: CurationReviewSession = Field(description="Detailed review session payload")
     entity_tags: list[CurationEntityTag] = Field(
         default_factory=list,

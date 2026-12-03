@@ -702,3 +702,235 @@ def test_an_extractor_recommendation_cannot_retire_a_record_the_curator_asked_to
     with store.SessionLocal.begin() as db:
         declined = decide(db, item, context, ref, "decline", operation_id="decline-in-curator-round")
         assert declined["retired"] is False, "declining changes nothing, so it stays available"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned", ["three"], indirect=True)
+async def test_curator_retires_pending_record_unblocking_export_and_prep_then_restores(planned, monkeypatch):
+    """Curator can remove a pending record before curation prep, unblocking remaining accepted records, and restore it."""
+    from dataclasses import replace
+    from uuid import UUID, uuid4
+    from sqlalchemy import select
+    from src.lib.curation_workspace import pipeline
+    from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
+    from src.lib.curation_workspace.models import (
+        CurationCandidate, CurationExtractionResultRecord, CurationReviewSession, DomainEnvelopeModel,
+    )
+    from src.lib.curation_workspace.record_retirement_service import listing, restore, retire, retirable_listing
+    from src.lib.curation_workspace.review_history_service import history_page
+    from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
+    from src.lib.domain_packs.materialization import DomainPackMetadataReviewRowMaterializer
+    from src.lib.validation_history import projection
+    from src.lib.validation_history.record_lifecycle import retired_records
+    from src.lib.validation_review import decisions
+    from src.lib.validation_review.record_retirement import retired_in_review
+    from src.schemas.curation_prep import CurationPrepAgentOutput
+    from src.schemas.curation_workspace import CurationExtractionSourceKind
+    from src.schemas.workspace_review import WorkspaceRecordRestoreRequest, WorkspaceRecordRetireRequest
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider, entries_for
+    from tests.unit.lib.domain_packs.test_validator_dispatch import _result_payload
+
+    item = planned
+    monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_runner",
+        lambda: lambda request, binding, **kw: {**_result_payload(request, resolved_values={"curie": "ECO:correct"}), "resolved_objects": []})
+    monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_batch_runner",
+        lambda: lambda *a, **k: pytest.fail("Unexpected batch"))
+    monkeypatch.setattr(pipeline, "resolve_curation_domain_pack_by_id", lambda _: item.pack)
+    monkeypatch.setattr(pipeline, "resolve_curation_domain_envelope_validator_by_id", lambda _: None)
+    monkeypatch.setattr("src.lib.domain_packs.materialization._registered_materializer_for",
+        lambda _: DomainPackMetadataReviewRowMaterializer(item.pack.metadata))
+
+    await item.adapter.initial()
+    targets = [obj.metadata["validation_history"]["target_id"] for obj in item.plan.envelope.extracted_objects]
+    pending_root = targets[2]
+
+    with store.SessionLocal.begin() as db:
+        source_record = CurationExtractionResultRecord(
+            document_id=UUID(item.scope.document_id), adapter_key="fixture",
+            agent_key="fixture_extractor", source_kind=CurationExtractionSourceKind.CHAT,
+            user_id=item.scope.owner_id, candidate_count=3,
+            payload_json=item.plan.envelope.model_dump(mode="json"))
+        db.add(source_record)
+        db.flush()
+        source_id = source_record.id
+
+    base_checkpoint = checkpoint_provider(item)
+    initial = replace(base_checkpoint(), adapter_key="fixture", source_extraction_result_id=str(source_id))
+    with store.SessionLocal.begin() as db:
+        write_domain_envelope_checkpoint(db, initial)
+
+    # Accept the first two records and leave the third record pending.
+    all_entries = entries_for(item, "accept")
+    with store.SessionLocal() as db:
+        keep_entries = [
+            entry for entry in all_entries
+            if pending_root not in store._target_lineage(db, item.aid, entry["decision_unit_id"])
+        ]
+    decisions.record_decisions(
+        ReviewContext(item.scope, item.ep, "supervisor"),
+        checkpoint_request=replace(base_checkpoint(), adapter_key="fixture", source_extraction_result_id=str(source_id)),
+        operation_id="accept-two-leave-third-pending",
+        entries=keep_entries,
+    )
+
+    pub_before = projection.latest_publication_reference(item.scope, item.aid)
+    with pytest.raises(store.SelectionNotReady):
+        projection.read_published_projection(item.scope, pub_before, finalized=True)
+
+    # Non-owner is refused before curation prep.
+    with pytest.raises(store.HistoryAccessError):
+        retire(item.plan.envelope.envelope_id, owner_id="other-curator", groups=(),
+               request=WorkspaceRecordRetireRequest(request_id=uuid4(), target_id=UUID(pending_root),
+                                                    expected_version=0, reason="Not mine"))
+
+    # Owner removes the pending record before curation prep with a reason.
+    retire_request = WorkspaceRecordRetireRequest(
+        request_id=uuid4(), target_id=UUID(pending_root), expected_version=0,
+        reason="Background allele mentioned in discussion, not from this study")
+    retired_result = retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id,
+                            groups=(), request=retire_request)
+    assert retired_result["retired"] is True
+    assert retired_result["decision"] == "retire"
+    assert retired_result["publication"]["ready"] is True
+
+    # Exact replay with the same request_id is idempotent; changed identity conflicts.
+    assert retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id,
+                  groups=(), request=retire_request) == retired_result
+    with pytest.raises(store.HistoryConflict, match="identity conflict"):
+        retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+               request=WorkspaceRecordRetireRequest(
+                   request_id=retire_request.request_id, target_id=UUID(pending_root),
+                   expected_version=0, reason="Different reason with same request id"))
+
+    # Finalized export read is now unblocked with the remaining 2 accepted records.
+    pub_after = projection.latest_publication_reference(item.scope, item.aid)
+    finalized_envelope, finalized_manifest = projection.read_published_projection(
+        item.scope, pub_after, finalized=True)
+    assert finalized_manifest["ready"] is True
+    assert [obj.metadata["validation_history"]["target_id"] for obj in finalized_envelope.extracted_objects] == targets[:2]
+    assert finalized_envelope.metadata["record_counts"] == {"active": 2, "retired": 1, "pending": 0}
+
+    with store.SessionLocal() as db:
+        retired_list = retired_records(db, item.aid)
+        assert len(retired_list) == 1
+        assert retired_list[0]["target_id"] == pending_root
+        assert retired_list[0]["retired_by"] == "curator"
+        assert retired_list[0]["actor"] == {"type": "curator", "id": item.scope.owner_id}
+        assert retired_list[0]["reason"] == retire_request.reason
+        assert retired_list[0]["proposal"] is None
+        assert retired_in_review(db, item.aid, item.ep) == []
+
+    # Curation prep succeeds for the remaining 2 accepted records and keeps retired history visible.
+    with store.SessionLocal.begin() as db:
+        row = db.get(DomainEnvelopeModel, item.plan.envelope.envelope_id)
+        prep = CurationPrepAgentOutput.model_validate({"envelope_refs": [{
+            "envelope_id": row.envelope_id, "envelope_revision": row.revision,
+            "source_extraction_result_id": str(source_id),
+            "domain_pack_id": item.pack.pack_id, "review_row_count": 2, "retired_record_count": 1}],
+            "review_row_count": 2, "run_metadata": {"model_name": "deterministic_programmatic_mapper_v1",
+                "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}})
+        prep_record = CurationExtractionResultRecord(
+            document_id=UUID(item.scope.document_id), adapter_key="fixture",
+            agent_key=CURATION_PREP_AGENT_ID, source_kind=CurationExtractionSourceKind.CHAT,
+            user_id=item.scope.owner_id, candidate_count=2, payload_json=prep.model_dump(mode="json"),
+            extraction_metadata={"final_run_metadata": prep.run_metadata.model_dump(mode="json")})
+        db.add(prep_record)
+        db.flush()
+        prep_result = pipeline.execute_post_curation_pipeline(pipeline.PostCurationPipelineRequest(
+            prep_output=prep, document_id=item.scope.document_id, source_kind=CurationExtractionSourceKind.CHAT,
+            adapter_key="fixture", user_id=item.scope.owner_id, created_by_id=item.scope.owner_id,
+            active_groups=(), prep_extraction_result_id=str(prep_record.id)), db=db)
+        session = db.get(CurationReviewSession, UUID(prep_result.session_id))
+        sid = session.id
+        assert session.total_candidates == 2
+        session_retired = listing(db, sid)
+        assert len(session_retired) == 1
+        assert session_retired[0]["retired_by"] == "curator"
+        assert session_retired[0]["reason"] == retire_request.reason
+        session_retirable = retirable_listing(db, sid)
+        assert {entry["target_id"] for entry in session_retirable} == set(targets[:2])
+        retired_version = session_retired[0]["version"]
+
+    # Restoring the curator-retired record brings it back for review and preserves both reasons in history.
+    restore_reason = "Restored to double-check construct details in supplemental table"
+    restored = restore(
+        item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+        request=WorkspaceRecordRestoreRequest(
+            request_id=uuid4(), target_id=UUID(pending_root),
+            expected_version=retired_version, reason=restore_reason))
+    assert restored["publication"]["ready"] is False
+    with store.SessionLocal() as db:
+        assert listing(db, sid) == []
+        assert {entry["target_id"] for entry in retirable_listing(db, sid)} == set(targets)
+        assert store._current(db, item.aid, pending_root)["active"] is True
+        assert store._current(db, item.aid, pending_root)["review"] == "pending"
+        restored_candidate = db.scalar(select(CurationCandidate).where(
+            CurationCandidate.session_id == sid,
+            CurationCandidate.object_id == item.plan.envelope.extracted_objects[2].pending_ref_id))
+        assert restored_candidate is not None
+        entries = []
+        after = 0
+        while after is not None:
+            page = history_page(db, restored_candidate.id, owner_id=item.scope.owner_id, after=after)
+            entries.extend(page["entries"])
+            after = page["next_after"]
+        kinds_and_reasons = [(entry["kind"], entry["actor"], entry["reason"]) for entry in entries
+                             if entry["kind"] in {"record_retirement_decision", "record_restoration"}]
+        assert kinds_and_reasons == [
+            ("record_retirement_decision", {"type": "curator", "id": item.scope.owner_id}, retire_request.reason),
+            ("record_restoration", {"type": "curator", "id": item.scope.owner_id}, restore_reason),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_curator_retire_works_with_curator_authority_and_closed_round_and_rejects_stale_version(planned):
+    """Curator authority does not block the curator, closed episodes allow removal, and version CAS is enforced."""
+    from datetime import datetime, timezone
+    from uuid import UUID, uuid4
+    from src.lib.curation_workspace.models import CurationCandidate, CurationReviewSession, DomainEnvelopeModel
+    from src.lib.curation_workspace.record_retirement_service import retire
+    from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from src.schemas.curation_workspace import CurationCandidateSource, CurationCandidateStatus
+    from src.schemas.workspace_review import WorkspaceRecordRetireRequest
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    target = item.plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal.begin() as db:
+        write_domain_envelope_checkpoint(db, checkpoint())
+        session = CurationReviewSession(
+            adapter_key="fixture", document_id=UUID(item.scope.document_id),
+            created_by_id=item.scope.owner_id, prepared_at=datetime.now(timezone.utc))
+        db.add(session)
+        db.flush()
+        row = db.get(DomainEnvelopeModel, item.plan.envelope.envelope_id)
+        row.session_id = session.id
+        db.add(CurationCandidate(
+            session_id=session.id, adapter_key="fixture", source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.ACCEPTED, envelope_id=row.envelope_id,
+            object_id="one", envelope_revision=row.revision))
+        db.get(ValidationReviewEpisode, item.ep).state = "complete"
+
+    # Curator defer on target (would block supervisor retirement) plus accepted row status.
+    store.apply_decisions(
+        item.scope, item.aid, operation_id="curator-defer-before-remove",
+        actor={"type": "curator", "id": item.scope.owner_id},
+        entries=[{"target_id": target, "expected_version": 0, "action": "defer", "reason": "Checking"}])
+
+    # Stale expected_version (0 instead of 1) is rejected.
+    with pytest.raises(store.HistoryConflict, match="Record version changed"):
+        retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+               request=WorkspaceRecordRetireRequest(
+                   request_id=uuid4(), target_id=UUID(target), expected_version=0, reason="Remove duplicate"))
+
+    # Current expected_version (1) succeeds even with curator authority and closed round.
+    result = retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+                    request=WorkspaceRecordRetireRequest(
+                        request_id=uuid4(), target_id=UUID(target), expected_version=1, reason="Duplicate mention"))
+    assert result["retired"] is True
+    assert result["publication"]["ready"] is True
+    with store.SessionLocal() as db:
+        assert store._current(db, item.aid, target)["active"] is False
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
