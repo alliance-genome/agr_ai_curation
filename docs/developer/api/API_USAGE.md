@@ -609,7 +609,13 @@ curl http://localhost:8000/api/pdf-viewer/documents/<uuid>/files/<file-uuid>/tex
   `provider_pdf_proxy` or `text`), `status` (`pending`, `ready` or `failed`),
   `tab_order`, `page_count` (set only for a ready PDF file; a pending file may
   hold a placeholder count, which is never shown), `content_url` (set only for a
-  ready PDF file) and `text_url` (set only for a ready text file).
+  ready PDF file), `text_url` (set only for a ready text file), and `download_url`
+  (set only for a ready `local_pdf` or `text` file).
+- `GET` the advertised `/api/weaviate/documents/{document_id}/files/{file_id}/download`
+  URL to download the original local PDF or converted UTF-8 Markdown as a named
+  attachment. `HEAD` returns its headers, and byte ranges return 206. The
+  backend serves only owner-local artifacts. An unavailable file returns 404,
+  and a request for another owner's paper returns 403.
 - `content` serves a ready PDF file's stored bytes as `application/pdf`,
   inline, and honours `Range` requests (206 with `Content-Range`). It returns
   404 for a text file or a file that is not ready.

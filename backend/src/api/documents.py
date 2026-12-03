@@ -23,6 +23,7 @@ import httpx
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
     File,
     HTTPException,
     Path,
@@ -55,6 +56,8 @@ from ..lib.document_sources.registry import get_document_source_provider_metadat
 from ..lib.http_errors import log_exception, raise_sanitized_http_exception
 from ..lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from ..lib.observability.sentry import hash_sentry_identifier
+from ..lib.pdf_viewer.artifact_failures import report_ready_artifact_failure
+from ..lib.pdf_viewer.files import find_paper_file, serves_download
 from ..lib.pdf_jobs import service as pdf_job_service
 from ..schemas.pdf_jobs import sanitize_pdf_job_metadata
 from ..lib.pdf_jobs.upload_execution_service import (
@@ -95,7 +98,7 @@ from ..models.api_schemas import (
     SortOrder,
 )
 from ..models.document import EmbeddingStatus, ProcessingStatus
-from ..models.sql.database import SessionLocal
+from ..models.sql.database import SessionLocal, get_db
 from ..lib.document_files.service import remove_stored_files
 from ..models.sql.pdf_document import (
     DISPLAY_MODE_TEXT,
@@ -2776,6 +2779,44 @@ async def get_download_info(
             log_message=f"Error getting download info for document {document_id}",
             exc=e,
         )
+
+
+@router.get("/documents/{document_id}/files/{file_id}/download", response_class=FileResponse)
+@router.head("/documents/{document_id}/files/{file_id}/download", response_class=FileResponse)
+def download_paper_file(
+    document_id: uuid.UUID,
+    file_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: dict[str, Any] = get_auth_dependency(),
+) -> FileResponse:
+    """Download one ready file from the authenticated owner's local storage."""
+    owner = provision_user(db, principal_from_claims(user))
+    document = require_owned_document(db, document_id, owner.id)
+    file_row = find_paper_file(document, file_id)
+    if file_row is None:
+        raise HTTPException(status_code=404, detail=f"File {file_id} not found in document {document_id}")
+    if not serves_download(file_row):
+        raise HTTPException(status_code=404, detail="File download unavailable")
+
+    filename = FilePath(file_row.display_name.replace("\\", "/")).name
+    if file_row.display_mode == DISPLAY_MODE_TEXT:
+        relative_path = file_row.source_markdown_path
+        filename = f"{FilePath(filename).stem}.md"
+        media_type = "text/markdown; charset=utf-8"
+    else:
+        relative_path = file_row.file_path
+        media_type = "application/pdf"
+
+    storage_root = get_pdf_storage_path()
+    path = (
+        validate_user_file_path(storage_root / relative_path, storage_root, owner.auth_sub)
+        if relative_path else None
+    )
+    if path is None or not path.is_file():
+        report_ready_artifact_failure("paper_download_artifact_missing", "Local download missing for a ready file")
+        raise HTTPException(status_code=404, detail="File download unavailable")
+
+    return FileResponse(path=path, filename=filename, media_type=media_type, content_disposition_type="attachment")
 
 
 @router.get("/documents/{document_id}/download/{file_type}")

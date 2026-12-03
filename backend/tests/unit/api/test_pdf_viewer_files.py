@@ -18,9 +18,10 @@ from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sentry_sdk.transport import Transport
 
-from src.api import pdf_viewer
+from src.api import documents, pdf_viewer
 from src.api.auth import _get_user_from_cookie_impl
 from src.lib.observability import runtime, sentry
+from src.lib.pdf_viewer import artifact_failures
 from src.lib.pipeline.pdfx_parser import markdown_to_pipeline_elements
 from src.models.sql.database import get_db
 from src.models.sql.pdf_document import PDFDocument, PDFDocumentFile
@@ -36,6 +37,7 @@ PDF_SUPPLEMENT_ID = UUID("aaaaaaaa-0000-0000-0000-000000000003")
 PENDING_ID = UUID("aaaaaaaa-0000-0000-0000-000000000004")
 FOREIGN_FILE_ID = UUID("bbbbbbbb-0000-0000-0000-000000000001")
 _TIMESTAMP = datetime(2026, 11, 22, tzinfo=timezone.utc)
+_MARKDOWN = "# Résultats\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
 _PDF_BYTES = b"%PDF-1.7\n" + bytes(range(256)) * 8
 
 
@@ -126,17 +128,22 @@ class _Db:
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
-    monkeypatch.setattr(pdf_viewer, "principal_from_claims", lambda claims: claims)
-    monkeypatch.setattr(
-        pdf_viewer,
-        "provision_user",
-        lambda _db, principal: SimpleNamespace(id=OWNER_ID, auth_sub=principal["sub"]),
-    )
+    for api in (pdf_viewer, documents):
+        monkeypatch.setattr(api, "principal_from_claims", lambda claims: claims)
+        monkeypatch.setattr(
+            api,
+            "provision_user",
+            lambda _db, principal: SimpleNamespace(id=OWNER_ID, auth_sub=principal["sub"]),
+        )
 
 
 @pytest.fixture
 def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(pdf_viewer, "get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setattr(documents, "get_pdf_storage_path", lambda: tmp_path)
+    markdown = tmp_path / OWNER_SUB / "source_markdown" / f"{TEXT_ID}.md"
+    markdown.parent.mkdir(parents=True)
+    markdown.write_text(_MARKDOWN, encoding="utf-8")
     for relative in (f"{OWNER_SUB}/pdf/main.pdf", f"{OWNER_SUB}/supplement_pdf/{PDF_SUPPLEMENT_ID}.pdf"):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +160,7 @@ def storage(tmp_path, monkeypatch):
 def _client(*papers, authenticated=True):
     app = FastAPI()
     app.include_router(pdf_viewer.router)
+    app.include_router(documents.router)
     database = _Db(*papers)
     app.dependency_overrides[get_db] = lambda: database
     if authenticated:
@@ -166,6 +174,10 @@ def _files_url(document_id=DOCUMENT_ID):
 
 def _content_url(file_id, document_id=DOCUMENT_ID):
     return f"/api/pdf-viewer/documents/{document_id}/files/{file_id}/content"
+
+
+def _download_url(file_id, document_id=DOCUMENT_ID):
+    return f"/weaviate/documents/{document_id}/files/{file_id}/download"
 
 
 def _text_url(file_id, document_id=DOCUMENT_ID):
@@ -196,7 +208,7 @@ def assert_artifact_report(reporter, request, caplog, storage):
             "include_request": False,
             "context": {"exception_type": exception_type} if exception_type else {},
         }
-        records = [r for r in caplog.records if r.name == pdf_viewer.__name__]
+        records = [r for r in caplog.records if r.name == artifact_failures.__name__]
         assert records
         assert all(r.sentry_skip_event and r.exc_info is None for r in records)
         diagnostics = repr((reporter.call_args, [vars(r) for r in records]))
@@ -236,6 +248,7 @@ def test_ready_artifact_event_redacts_request(storage):
         scope.set_client(sdk)
         with _client(_paper(files=files)) as client:
             assert client.get(_content_url(PDF_SUPPLEMENT_ID)).status_code == 404
+            assert client.get(_download_url(PDF_SUPPLEMENT_ID)).status_code == 404
             assert client.get(_text_url(TEXT_ID)).status_code == 500
             (storage / files[1].processed_json_path).unlink()
             assert client.get(_text_url(TEXT_ID)).status_code == 404
@@ -243,6 +256,7 @@ def test_ready_artifact_event_redacts_request(storage):
 
     assert [event["tags"]["operation"] for event in events] == [
         "pdf_viewer_ready_file_bytes_missing",
+        "paper_download_artifact_missing",
         "pdf_viewer_stored_display_data_invalid",
         "pdf_viewer_ready_file_elements_missing",
     ]
@@ -275,6 +289,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "tab_order": 0,
                 "page_count": 12,
                 "content_url": _content_url(MAIN_ID),
+                "download_url": f"/api{_download_url(MAIN_ID)}",
                 "text_url": None,
             },
             {
@@ -286,6 +301,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "tab_order": 1,
                 "page_count": None,
                 "content_url": None,
+                "download_url": f"/api{_download_url(TEXT_ID)}",
                 "text_url": _text_url(TEXT_ID),
             },
             {
@@ -297,6 +313,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "tab_order": 2,
                 "page_count": 4,
                 "content_url": _content_url(PDF_SUPPLEMENT_ID),
+                "download_url": f"/api{_download_url(PDF_SUPPLEMENT_ID)}",
                 "text_url": None,
             },
             {
@@ -308,6 +325,7 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
                 "tab_order": 3,
                 "page_count": None,
                 "content_url": None,
+                "download_url": None,
                 "text_url": None,
             },
         ],
@@ -338,7 +356,7 @@ def test_files_list_of_a_supplements_only_paper_needs_no_main_file():
 
 @pytest.mark.parametrize(
     "path",
-    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID)],
+    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID), _download_url(MAIN_ID)],
 )
 def test_every_file_route_requires_a_login(monkeypatch, path):
     monkeypatch.setenv("DEV_MODE", "false")
@@ -352,7 +370,7 @@ def test_every_file_route_requires_a_login(monkeypatch, path):
 @pytest.mark.parametrize("owner_id", [8, None])
 @pytest.mark.parametrize(
     "path",
-    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID)],
+    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID), _download_url(MAIN_ID)],
 )
 def test_another_curators_paper_is_forbidden_on_every_file_route(storage, owner_id, path):
     response = _client(_paper(owner_id=owner_id)).get(path)
@@ -362,7 +380,7 @@ def test_another_curators_paper_is_forbidden_on_every_file_route(storage, owner_
 
 @pytest.mark.parametrize(
     "path",
-    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID)],
+    [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID), _download_url(MAIN_ID)],
 )
 def test_a_frozen_benchmark_paper_is_not_found_on_every_file_route(storage, path):
     response = _client(_paper(document_kind="benchmark_frozen")).get(path)
@@ -370,7 +388,7 @@ def test_a_frozen_benchmark_paper_is_not_found_on_every_file_route(storage, path
     assert response.status_code == 404
 
 
-@pytest.mark.parametrize("path", [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID)])
+@pytest.mark.parametrize("path", [_files_url(), _content_url(MAIN_ID), _text_url(TEXT_ID), _download_url(MAIN_ID)])
 def test_an_unknown_paper_is_not_found_on_every_file_route(storage, path):
     response = _client().get(path)
 
@@ -378,7 +396,7 @@ def test_an_unknown_paper_is_not_found_on_every_file_route(storage, path):
 
 
 @pytest.mark.parametrize("other_owner_id", [OWNER_ID, 8])
-@pytest.mark.parametrize("route", [_content_url, _text_url])
+@pytest.mark.parametrize("route", [_content_url, _text_url, _download_url])
 def test_a_file_of_another_paper_is_refused_under_a_paper_the_curator_owns(
     storage, other_owner_id, route, reporter
 ):
@@ -399,6 +417,82 @@ def test_a_file_of_another_paper_is_refused_under_a_paper_the_curator_owns(
     if other_owner_id == OWNER_ID and route is _content_url:
         # The same file id resolves under its own paper, so the refusal above is the pairing.
         assert client.get(route(FOREIGN_FILE_ID, OTHER_DOCUMENT_ID)).status_code == 200
+
+
+# --- local attachments ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("file_id", "content", "media_type", "disposition"), [
+    (MAIN_ID, _PDF_BYTES, "application/pdf", 'attachment; filename="made-up-paper.pdf"'),
+    (PDF_SUPPLEMENT_ID, b"%PDF-1.7\nsupplement", "application/pdf", 'attachment; filename="Figure_S2.pdf"'),
+    (TEXT_ID, _MARKDOWN.encode("utf-8"), "text/markdown; charset=utf-8",
+     "attachment; filename*=utf-8''R%C3%A9sultats%20%22S1%22.md"),
+], ids=["main-pdf", "supplement-pdf", "converted-markdown"])
+def test_download_serves_the_advertised_local_attachment(storage, file_id, content, media_type, disposition):
+    files = _four_files()
+    (storage / files[2].file_path).write_bytes(b"%PDF-1.7\nsupplement")
+    files[1].display_name = 'Résultats "S1".xlsx'
+    # Only source_markdown_path identifies the converted source.
+    files[1].file_path = f"{OWNER_SUB}/original/source.xlsx"
+    client = _client(_paper(files=files))
+    entries = client.get(_files_url()).json()["files"]
+    public_url = next(entry["download_url"] for entry in entries if entry["file_id"] == str(file_id))
+    # The public proxy strips /api from /api/weaviate requests to the backend.
+    backend_url = public_url.removeprefix("/api")
+
+    result = client.get(backend_url)
+    head = client.head(backend_url)
+    for response in (result, head):
+        assert response.status_code == 200
+        assert response.headers["content-type"] == media_type
+        assert response.headers["content-disposition"] == disposition
+        assert response.headers["content-length"] == str(len(content))
+        assert response.headers["accept-ranges"] == "bytes"
+    assert result.content == content
+    assert head.content == b""
+
+    partial = client.get(backend_url, headers={"Range": "bytes=0-9"})
+    assert partial.status_code == 206
+    assert partial.content == content[:10]
+    assert partial.headers["content-range"] == f"bytes 0-9/{len(content)}"
+
+
+@pytest.mark.parametrize("status,mode", [
+    ("pending", "local_pdf"), ("failed", "text"), ("removed", "local_pdf"), ("ready", "provider_pdf_proxy"),
+])
+def test_unavailable_file_has_no_download(storage, status, mode, reporter):
+    files = _four_files()
+    files[2].status = status
+    files[2].display_mode = mode
+    client = _client(_paper(files=files))
+    entries = {entry["file_id"]: entry for entry in client.get(_files_url()).json()["files"]}
+    if status == "removed":
+        assert str(PDF_SUPPLEMENT_ID) not in entries
+    else:
+        assert entries[str(PDF_SUPPLEMENT_ID)]["download_url"] is None
+    assert client.get(_download_url(PDF_SUPPLEMENT_ID)).status_code == 404
+    reporter.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["file_path", "source_markdown_path"])
+def test_download_rejects_paths_outside_owner_storage(storage, field, reporter):
+    files = _four_files()
+    row = files[2] if field == "file_path" else files[1]
+    setattr(row, field, f"{OWNER_SUB}/../someone-else/private")
+    assert _client(_paper(files=files)).get(_download_url(row.id)).status_code == 403
+    reporter.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["pdf", "markdown", "markdown_path"])
+def test_download_reports_missing_ready_artifact(storage, missing, assert_artifact_report):
+    files = _four_files()
+    row = files[2] if missing == "pdf" else files[1]
+    if missing == "markdown_path":
+        row.source_markdown_path = None
+    else:
+        (storage / row.file_path).unlink()
+    assert _client(_paper(files=files)).get(_download_url(row.id)).status_code == 404
+    assert_artifact_report("paper_download_artifact_missing")
 
 
 # --- PDF bytes --------------------------------------------------------------------

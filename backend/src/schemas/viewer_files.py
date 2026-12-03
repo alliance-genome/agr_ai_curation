@@ -29,6 +29,10 @@ class ViewerFileRef(BaseModel):
         pattern=_FILE_URL_PATTERN.format(route="content"),
         description="The file's PDF bytes; only for a ready file shown as a PDF",
     )
+    download_url: str | None = Field(
+        pattern=r"^/api/weaviate/documents/[0-9a-f-]+/files/[0-9a-f-]+/download$",
+        description="Attachment URL for a ready local PDF or converted Markdown file",
+    )
     text_url: str | None = Field(
         pattern=_FILE_URL_PATTERN.format(route="text"),
         description="The file's display blocks; only for a ready text file",

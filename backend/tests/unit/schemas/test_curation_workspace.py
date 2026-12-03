@@ -113,6 +113,10 @@ def make_workspace_response_payload() -> dict:
                                 "/api/pdf-viewer/documents/bbbbbbbb-0000-0000-0000-000000000001"
                                 "/files/aaaaaaaa-0000-0000-0000-000000000001/content"
                             ),
+                            "download_url": (
+                                "/api/weaviate/documents/bbbbbbbb-0000-0000-0000-000000000001"
+                                "/files/aaaaaaaa-0000-0000-0000-000000000001/download"
+                            ),
                             "text_url": None,
                         }
                     ],
