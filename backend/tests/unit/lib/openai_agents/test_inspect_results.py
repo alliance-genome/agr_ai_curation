@@ -845,18 +845,34 @@ async def test_completed_scope_search_does_not_expose_same_session_other_run(mon
 
 @pytest.mark.asyncio
 async def test_post_validation_view_is_explicit_and_exact_with_pinned_reads(monkeypatch):
-    from types import SimpleNamespace
     from unittest.mock import MagicMock
     from src.lib.openai_agents import result_inspection_views as views
+    from src.lib.validation_history import checkpoints
+    from src.models.sql.validation_history import ValidationCheckpoint
+
     original = vars(_InspectRecord())
     original["payload_json"]["specialist_explanation"] = "Original extractor explanation"
     original["metadata"] = {"inspection_checkpoint": {"envelope_id": "saved-envelope", "revision": 2}}
     validated = deepcopy(original["payload_json"])
     validated["specialist_explanation"] = "Validated checkpoint explanation"
-    row = SimpleNamespace(revision=2, body_sha="saved-body", source_extraction_result_id=RESULT_ID, document_id=DOCUMENT_ID)
+
+    def checkpoint(revision, body_sha):
+        return ValidationCheckpoint(
+            envelope_id="saved-envelope", revision=revision, body_sha=body_sha,
+            source_extraction_result_id=RESULT_ID, document_id=DOCUMENT_ID,
+        )
+
+    rows = {("saved-envelope", 2): checkpoint(2, "saved-body")}
+    bodies = {"saved-body": validated}
     db = MagicMock()
     db.__enter__.return_value = db
-    db.get.side_effect = lambda model, key: SimpleNamespace(content=validated) if model.__name__ == "ValidationBody" else row
+
+    def get_checkpoint(model, key):
+        assert model is ValidationCheckpoint
+        return rows.get(key)
+
+    db.get.side_effect = get_checkpoint
+    monkeypatch.setattr(checkpoints, "read_checkpoint_body", lambda session, sha: bodies[sha])
     monkeypatch.setattr(views, "SessionLocal", lambda: db)
     monkeypatch.setattr(views, "readable_document_ids", lambda *args, **kw: {DOCUMENT_ID})
     _patch_records(monkeypatch, [original])
@@ -869,7 +885,8 @@ async def test_post_validation_view_is_explicit_and_exact_with_pinned_reads(monk
     assert result["envelope_revision"] == 2
     page = json.loads(await inspect_results_module.inspect_results(action="objects", result_ref=ref, result_view="post_validation", limit=1))
     assert page["result_view"] == "post_validation"
-    row.revision = 3
+    rows[("saved-envelope", 3)] = checkpoint(3, "newer-body")
+    bodies["newer-body"] = {**validated, "specialist_explanation": "Newer checkpoint explanation"}
     stale = json.loads(await inspect_results_module.inspect_results(action="explanation", result_ref=ref, result_view="post_validation", envelope_revision=2))
     assert stale["value"] == validated["specialist_explanation"]
     assert original["payload_json"] != validated
