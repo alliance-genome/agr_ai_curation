@@ -158,25 +158,19 @@ describe('Output field editor', () => {
     expect(within(availablePane).getByLabelText('Find a field')).toBeInTheDocument()
     expect(within(selectedPane).getByText('Your output · 0 fields')).toBeInTheDocument()
 
-    // Non-responsive base container styles
-    expect(twoPane).toHaveStyle({ display: 'grid' })
-    expect(content).toHaveStyle({ display: 'flex', flexDirection: 'column' })
+    // Non-responsive base container styles: outer DialogContent stays scrollable as a
+    // non-clipping safety net when wrapped alerts or short viewports exceed pane minimums,
+    // while each desktop pane fills the available height and scrolls independently.
+    expect(twoPane).toHaveStyle({ display: 'grid', overflow: 'visible' })
+    expect(content).toHaveStyle({ display: 'flex', flexDirection: 'column', overflowY: 'auto' })
     expect(availableScroll).toHaveStyle({ overflowY: 'auto', minHeight: '160px' })
     expect(selectedScroll).toHaveStyle({ overflowY: 'auto', minHeight: '160px' })
 
-    // Responsive rules: single-column stack with outer scroll below md (<900px),
-    // side-by-side two-column grid with zero outer dialog scroll at md (>=900px),
-    // and outer scroll fallback on short desktop viewports (<=680px height)
+    // Responsive rules: single-column stack below md (<900px) and side-by-side
+    // two-column grid with independent pane scroll containers at md (>=900px)
     const twoPaneCss = getEmotionRulesForElement(twoPane)
     expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*grid-template-columns:\s*1fr/)
     expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/)
-    expect(twoPaneCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*overflow:\s*hidden/)
-    expect(twoPaneCss).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow:\s*visible/)
-
-    const contentCss = getEmotionRulesForElement(content)
-    expect(contentCss).toMatch(/@media\s*\(min-width:\s*0px\)[^{]*\{[^}]*overflow-y:\s*auto/)
-    expect(contentCss).toMatch(/@media\s*\(min-width:\s*900px\)[^{]*\{[^}]*overflow-y:\s*hidden/)
-    expect(contentCss).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow-y:\s*auto/)
 
     const availableScrollCss = getEmotionRulesForElement(availableScroll)
     const selectedScrollCss = getEmotionRulesForElement(selectedScroll)
@@ -213,7 +207,8 @@ describe('Output field editor', () => {
     expect(screen.getByRole('textbox', { name: 'Column 1 name' })).toHaveAttribute('aria-invalid', 'true')
     expect(screen.getByRole('textbox', { name: 'Column 2 name' })).toHaveAttribute('aria-invalid', 'true')
     expect(screen.getByTestId('selected-fields-scroll')).toHaveStyle({ minHeight: '160px', overflowY: 'auto' })
-    expect(getEmotionRulesForElement(screen.getByTestId('output-fields-dialog-content'))).toMatch(/@media\s*\(max-height:\s*680px\)[^{]*\{[^}]*overflow-y:\s*auto/)
+    expect(screen.getByTestId('output-fields-two-pane')).toHaveStyle({ overflow: 'visible' })
+    expect(screen.getByTestId('output-fields-dialog-content')).toHaveStyle({ overflowY: 'auto' })
   })
 
   it('filters fields live across sources and immediately syncs checks and unchecks with the output pane', async () => {

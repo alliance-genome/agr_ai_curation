@@ -173,10 +173,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
           gap: 1.5,
           p: 0,
           minHeight: 0,
-          overflowY: { xs: 'auto', md: 'hidden' },
-          '@media (max-height: 680px)': {
-            overflowY: 'auto',
-          },
+          overflowY: 'auto',
         }}
       >
         <Box sx={{ px: 2.5, pt: 1.5, pb: loading || error ? 2 : 0, display: 'grid', gap: 0.75, flexShrink: 0 }}>
@@ -199,12 +196,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
               minHeight: 0,
               borderTop: 1,
               borderColor: 'divider',
-              overflow: { xs: 'visible', md: 'hidden' },
-              '@media (max-height: 680px)': {
-                gridTemplateRows: 'auto',
-                flex: '0 0 auto',
-                overflow: 'visible',
-              },
+              overflow: 'visible',
             }}
           >
             {/* Left pane: Available fields */}
@@ -258,9 +250,6 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                   maxHeight: { xs: 280, md: 'none' },
                   overflowY: 'auto',
                   bgcolor: 'background.paper',
-                  '@media (max-height: 680px)': {
-                    maxHeight: 280,
-                  },
                 }}
               >
                 <Table stickyHeader size="small" aria-label="Available output fields" sx={{ tableLayout: 'fixed' }}>
@@ -274,7 +263,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                   <TableBody>
                     {trimmedSearch && hasAnyDeclaredFields && !hasAnyMatchingFields && (
                       <TableRow>
-                        <TableCell colSpan={3} sx={{ py: 3, color: 'text.secondary' }}>
+                        <TableCell colSpan={3} sx={{ py: 3, color: 'text.secondary', overflowWrap: 'anywhere' }}>
                           No fields match “{search.trim()}”.
                         </TableCell>
                       </TableRow>
@@ -396,9 +385,6 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
                   maxHeight: { xs: 280, md: 'none' },
                   overflowY: 'auto',
                   bgcolor: 'background.paper',
-                  '@media (max-height: 680px)': {
-                    maxHeight: 280,
-                  },
                 }}
               >
                 <Table stickyHeader size="small" aria-label="Selected output fields" sx={{ tableLayout: 'fixed' }}>
