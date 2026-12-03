@@ -43,8 +43,18 @@ import {
 import { getEnvVar } from './utils/env'
 import './App.css'
 
+function getQueryStaleTimeMs(): number {
+  const value = getEnvVar('VITE_QUERY_STALE_TIME_MS')
+  if (value === undefined) return 30_000
+  const milliseconds = Number(value)
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(milliseconds)) {
+    throw new Error('VITE_QUERY_STALE_TIME_MS must be a non-negative integer.')
+  }
+  return milliseconds
+}
+
 export const queryClient = new QueryClient({
-  defaultOptions: { queries: { staleTime: 30_000 } },
+  defaultOptions: { queries: { staleTime: getQueryStaleTimeMs() } },
 })
 const DEFAULT_GLOBAL_SNACKBAR_AUTO_HIDE_MS = 4000
 const DEFAULT_RUN_COMPLETION_TOAST_AUTO_HIDE_MS = 6000
