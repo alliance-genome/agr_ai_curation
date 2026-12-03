@@ -8,9 +8,6 @@ from contextvars import ContextVar
 import hashlib
 import logging
 import os
-from urllib.parse import urlsplit
-
-import sentry_sdk
 
 logger = logging.getLogger(__name__)
 _client = None
@@ -35,14 +32,25 @@ def _before_send(event, hint):
 
 
 def initialize_sentry() -> None:
-    """Enable only for an explicitly configured HTTPS TraceReview project DSN."""
+    """Start the dedicated client when TraceReview has a DSN."""
     global _client
+    dsn = os.getenv("TRACE_REVIEW_SENTRY_DSN", "").strip()
+    if not dsn:
+        return
+    if any(char.isspace() for char in dsn):
+        raise RuntimeError("TraceReview Sentry DSN contains whitespace.")
+
+    allow_http = os.getenv("SENTRY_ALLOW_INSECURE_DSN", "").strip().lower() in {"1", "true", "yes", "on"}
+    allowed_schemes = ("https://", "http://") if allow_http else ("https://",)
+    if not dsn.lower().startswith(allowed_schemes):
+        raise RuntimeError(
+            "TraceReview Sentry requires an HTTPS DSN unless HTTP is explicitly enabled "
+            "with SENTRY_ALLOW_INSECURE_DSN"
+        )
+
     try:
-        dsn = os.getenv("TRACE_REVIEW_SENTRY_DSN", "").strip()
-        if not dsn:
-            return
-        if urlsplit(dsn).scheme != "https":
-            raise ValueError("TraceReview Sentry requires HTTPS")
+        import sentry_sdk
+
         _client = sentry_sdk.Client(
             dsn=dsn,
             environment=os.getenv("TRACE_REVIEW_SENTRY_ENVIRONMENT", "local"),
@@ -54,7 +62,11 @@ def initialize_sentry() -> None:
             before_send=_before_send,
         )
     except Exception:
-        logger.warning("TraceReview Sentry initialization failed")
+        # Keep the underlying exception and its credentials out of startup diagnostics.
+        pass
+    else:
+        return
+    raise RuntimeError("TraceReview Sentry SDK initialization failed. Check the DSN, SDK installation, and options.")
 
 
 def close_sentry() -> None:
@@ -86,6 +98,8 @@ def report_failure(operation: str, *, source: str = "remote", trace_id: str | No
 def _capture(operation, source, identifiers, counts):
     if _client is None:
         return
+    import sentry_sdk
+
     context = {f"{key}_hash": hashlib.sha256(value.encode()).hexdigest()
                for key, value in identifiers.items() if value}
     context.update({f"{key}_failures": value for key, value in counts.items()})

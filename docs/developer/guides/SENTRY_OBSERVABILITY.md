@@ -406,8 +406,11 @@ TraceReview with no trace errors.
 Backend initialization lives in `backend/src/lib/observability/sentry.py` and is
 called during app startup and, when both benchmark execution gates are enabled,
 as the first step of standalone benchmark worker runtime initialization. Disabled
-workers skip Sentry and all other runtime initialization. Sentry initialization
-is best effort and does not block claims or replace required startup failures.
+workers skip Sentry and all other runtime initialization. With a configured DSN,
+the API refuses to start if DSN validation, SDK import, or core SDK setup fails.
+The startup error omits configuration values and the underlying exception.
+Optional AI integration loading remains warn-only. The standalone benchmark
+worker retains its best-effort startup policy.
 Both processes use the SDK's default atexit integration to flush pending Sentry
 events on process exit; the worker also retains its explicit Langfuse flush after
 claim tasks stop.
@@ -1199,11 +1202,14 @@ Before merging a new Sentry-reporting path:
 ## TraceReview Error Reporting
 
 TraceReview owns `trace_review/backend/src/observability.py` and an isolated Sentry
-client. Configure `TRACE_REVIEW_SENTRY_DSN` (HTTPS),
+client. Configure `TRACE_REVIEW_SENTRY_DSN`,
 `TRACE_REVIEW_SENTRY_ENVIRONMENT`, and `TRACE_REVIEW_SENTRY_RELEASE` in the
 deployment environment. The application and standalone Compose files pass these
-settings to TraceReview. A blank DSN disables reporting; there is no implicit
-use of the main backend DSN or its content-capture settings.
+settings to TraceReview, which uses its own DSN and content policy. A blank
+TraceReview DSN disables reporting. A configured DSN requires
+HTTPS by default. The shared `SENTRY_ALLOW_INSECURE_DSN=true` setting permits
+HTTP for private transports and synthetic tests. Invalid DSNs and core SDK
+initialization failures stop TraceReview startup with a sanitized error.
 
 Only explicit score, search, extraction, analysis, session, configured
 feedback-service, and operational authentication failures create events. Auth
@@ -1220,8 +1226,8 @@ existing partial response and do not generate outage alerts.
 Events contain fixed operation/source tags, SHA-256 identifier hashes, and category
 counts. They contain no raw exceptions, stack locals, prompts, trace payloads,
 request data, credentials, or responses. Automatic SDK integrations are disabled;
-a dedicated empty scope and a final allowlist discard ambient enrichment. Startup,
-reporting, and shutdown are best effort and preserve application results. Langfuse
+a dedicated empty scope and a final allowlist discard ambient enrichment. Reporting
+and shutdown are best effort and preserve application results. Langfuse
 remains the source of full trace evidence.
 
 Focused tests use an in-memory SDK transport to verify event serialization and

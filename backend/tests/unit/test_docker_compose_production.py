@@ -434,6 +434,13 @@ def test_development_sentry_dsn_uses_an_isolated_compose_input():
     assert production_backend["SENTRY_DSN"] == "${SENTRY_DSN:-}"
 
 
+def test_trace_review_forwards_the_sentry_http_opt_in():
+    dev = _list_environment(_load_dev_compose()["services"]["trace_review_backend"]["environment"])
+    prod = _load_compose()["services"]["trace_review_backend"]["environment"]
+    for env in (dev, prod):
+        assert env["SENTRY_ALLOW_INSECURE_DSN"] == "${SENTRY_ALLOW_INSECURE_DSN:-false}"
+
+
 def test_env_example_documents_the_development_sentry_dsn_input():
     assignments = _load_env_assignments(ENV_EXAMPLE_PATH)
 

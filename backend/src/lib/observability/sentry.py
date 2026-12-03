@@ -193,7 +193,6 @@ _RUNTIME_TEXT_LIST_CONTEXT_KEYS = {"stages_completed"}
 class SentrySettings:
     """Environment-derived Sentry SDK settings."""
 
-    dsn: str | None
     environment: str
     release: str | None
     log_event_level: int | None
@@ -223,7 +222,7 @@ def _get_env_bool(key: str, default: bool) -> bool:
     if value in {"0", "false", "no", "off"}:
         return False
 
-    logger.warning("Invalid boolean value for %s: %s, using default %s", key, raw, default)
+    logger.warning("Invalid boolean value for %s, using default %s", key, default)
     return default
 
 
@@ -235,7 +234,7 @@ def _get_env_float(key: str, default: float) -> float:
     try:
         value = float(raw)
     except ValueError:
-        logger.warning("Invalid float value for %s: %s, using default %s", key, raw, default)
+        logger.warning("Invalid float value for %s, using default %s", key, default)
         return default
 
     return min(max(value, 0.0), 1.0)
@@ -255,7 +254,7 @@ def _get_env_int(
     try:
         value = int(raw)
     except ValueError:
-        logger.warning("Invalid integer value for %s: %s, using default %s", key, raw, default)
+        logger.warning("Invalid integer value for %s, using default %s", key, default)
         return default
 
     if minimum is not None:
@@ -268,7 +267,6 @@ def _get_env_int(
 def get_sentry_settings() -> SentrySettings:
     """Read Sentry SDK settings from the environment."""
 
-    dsn = os.getenv("SENTRY_DSN", "").strip() or None
     environment = (
         os.getenv("SENTRY_ENVIRONMENT")
         or os.getenv("APP_ENV")
@@ -280,7 +278,6 @@ def get_sentry_settings() -> SentrySettings:
     profiles_raw = os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "").strip()
 
     return SentrySettings(
-        dsn=dsn,
         environment=environment or "local",
         release=release,
         log_event_level=get_sentry_log_event_level(),
@@ -334,10 +331,6 @@ def get_sentry_settings() -> SentrySettings:
             maximum=1000,
         ),
     )
-
-
-def _dsn_is_insecure(dsn: str) -> bool:
-    return urlsplit(dsn).scheme.lower() == "http"
 
 
 def _key_matches(markers: tuple[str, ...], key: str) -> bool:
@@ -2040,12 +2033,11 @@ def _load_optional_integration(
         module = importlib.import_module(module_name)
         integration_class = getattr(module, class_name)
         return integration_class(**kwargs)
-    except Exception as exc:
+    except Exception:
         logger.warning(
-            "Optional Sentry integration %s.%s is unavailable: %s",
+            "Optional Sentry integration %s.%s is unavailable",
             module_name,
             class_name,
-            exc,
         )
         return None
 
@@ -2083,75 +2075,69 @@ def initialize_sentry_if_configured() -> bool:
     if _INITIALIZED:
         return True
 
-    settings = get_sentry_settings()
-    if not settings.dsn:
-        logger.info("Sentry not configured - running without application error reporting")
+    dsn = os.getenv("SENTRY_DSN", "").strip()
+    if not dsn:
         return False
+    if any(char.isspace() for char in dsn):
+        raise RuntimeError("Sentry DSN contains whitespace.")
 
-    if _dsn_is_insecure(settings.dsn) and not settings.allow_insecure_dsn:
-        logger.warning(
-            "Sentry DSN uses http://; refusing to initialize unless "
-            "SENTRY_ALLOW_INSECURE_DSN=true"
+    settings = get_sentry_settings()
+    allowed_schemes = ("https://", "http://") if settings.allow_insecure_dsn else ("https://",)
+    if not dsn.lower().startswith(allowed_schemes):
+        raise RuntimeError(
+            "Sentry requires an HTTPS DSN unless HTTP is explicitly enabled with SENTRY_ALLOW_INSECURE_DSN"
         )
-        return False
 
     try:
         sentry_sdk = importlib.import_module("sentry_sdk")
         fastapi_integration = importlib.import_module("sentry_sdk.integrations.fastapi")
         logging_integration = importlib.import_module("sentry_sdk.integrations.logging")
         starlette_integration = importlib.import_module("sentry_sdk.integrations.starlette")
-    except Exception as exc:
-        logger.warning("Sentry SDK is not available: %s", exc)
-        return False
 
-    init_kwargs: dict[str, Any] = {
-        "dsn": settings.dsn,
-        "environment": settings.environment,
-        "release": settings.release,
-        "before_send": before_send,
-        "before_send_transaction": before_send_transaction,
-        "include_local_variables": False,
-        "send_default_pii": settings.send_default_pii,
-        "integrations": [
-            # Explicit runtime helpers report sanitized 5xx HTTP failures; avoid
-            # a second handled-HTTPException event from the framework integration.
-            starlette_integration.StarletteIntegration(
-                failed_request_status_codes=set(),
-            ),
-            fastapi_integration.FastApiIntegration(
-                failed_request_status_codes=set(),
-            ),
-            logging_integration.LoggingIntegration(
-                level=logging.INFO,
-                event_level=settings.log_event_level,
-            ),
-            *_optional_ai_integrations(settings),
-        ],
-        "default_integrations": True,
-    }
-    if settings.ai_agents_monitoring_enabled and settings.gen_ai_stream_spans_enabled:
-        init_kwargs["stream_gen_ai_spans"] = True
-    if settings.traces_sample_rate is not None:
-        init_kwargs["traces_sample_rate"] = settings.traces_sample_rate
-    if settings.profiles_sample_rate is not None:
-        init_kwargs["profiles_sample_rate"] = settings.profiles_sample_rate
+        init_kwargs: dict[str, Any] = {
+            "dsn": dsn,
+            "environment": settings.environment,
+            "release": settings.release,
+            "before_send": before_send,
+            "before_send_transaction": before_send_transaction,
+            "include_local_variables": False,
+            "send_default_pii": settings.send_default_pii,
+            "integrations": [
+                # Explicit runtime helpers report sanitized 5xx HTTP failures; avoid
+                # a second handled-HTTPException event from the framework integration.
+                starlette_integration.StarletteIntegration(
+                    failed_request_status_codes=set(),
+                ),
+                fastapi_integration.FastApiIntegration(
+                    failed_request_status_codes=set(),
+                ),
+                logging_integration.LoggingIntegration(
+                    level=logging.INFO,
+                    event_level=settings.log_event_level,
+                ),
+                *_optional_ai_integrations(settings),
+            ],
+            "default_integrations": True,
+        }
+        if settings.ai_agents_monitoring_enabled and settings.gen_ai_stream_spans_enabled:
+            init_kwargs["stream_gen_ai_spans"] = True
+        if settings.traces_sample_rate is not None:
+            init_kwargs["traces_sample_rate"] = settings.traces_sample_rate
+        if settings.profiles_sample_rate is not None:
+            init_kwargs["profiles_sample_rate"] = settings.profiles_sample_rate
 
-    try:
         sentry_sdk.init(**init_kwargs)
         sentry_sdk.set_tag("app", "ai-curation")
         sentry_sdk.set_tag("component", "backend")
-    except Exception as exc:
-        logger.warning("Sentry initialization failed (non-fatal): %s", exc)
-        return False
+    except Exception:
+        # Raise outside the handler so SDK exceptions cannot expose credentials.
+        pass
+    else:
+        _INITIALIZED = True
+        logger.info("Sentry application error reporting initialized")
+        return True
 
-    _INITIALIZED = True
-    logger.info(
-        "Sentry application error reporting initialized (environment=%s release=%s traces_sample_rate=%s)",
-        settings.environment,
-        settings.release,
-        settings.traces_sample_rate,
-    )
-    return True
+    raise RuntimeError("Sentry SDK initialization failed. Check the DSN, SDK installation, and options.")
 
 
 def _reset_sentry_for_tests() -> None:
