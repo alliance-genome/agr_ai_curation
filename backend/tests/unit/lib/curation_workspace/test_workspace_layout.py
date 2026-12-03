@@ -27,6 +27,7 @@ from src.schemas.curation_workspace import (
     CurationCandidateDraftUpdateRequest,
     CurationCandidateSource,
     CurationCandidateStatus,
+    CurationCandidateSubmissionReadiness,
     CurationDraftFieldChange,
     CurationEnvelopeFieldPatchOperation,
     CurationEnvelopeFieldPatchRequest,
@@ -41,6 +42,7 @@ from src.schemas.curation_workspace import (
     CurationValidationCounts,
     CurationValidationFindingWaiveRequest,
     CurationValidationScope,
+    CurationValidationSnapshot,
     CurationValidationSnapshotState,
     CurationValidationSummary,
     CurationBulkAcceptRequest,
@@ -54,6 +56,7 @@ from src.schemas.generic_extraction_profile import GenericProfileContract
 from src.schemas.domain_envelope import (
     CuratableObjectEnvelope,
     DomainEnvelope,
+    FieldRef,
     ObjectRef,
     ValidationFinding,
     ValidationFindingSeverity,
@@ -63,6 +66,66 @@ from src.schemas.domain_envelope import (
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class _FakeResult:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def all(self):
+        return list(self._rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+def _widget_profile_contract() -> GenericProfileContract:
+    return GenericProfileContract.model_validate(
+        {
+            "name": "Widget Layout Profile",
+            "semantic_class": "widget",
+            "fields": [
+                {
+                    "key": "widget_type",
+                    "display_name": "Widget type",
+                    "required": True,
+                    "nullable": True,
+                    "value_schema": {"kind": "enum", "values": ["Gear", "Gadget"]},
+                },
+                {
+                    "key": "source",
+                    "display_name": "Source",
+                    "required": False,
+                    "nullable": True,
+                    "value_schema": {"kind": "string"},
+                },
+            ],
+        }
+    )
+
+
+def _profile_receipt(agent_key: str, contract: GenericProfileContract) -> dict:
+    return AgentExecutionReceipt(
+        agent_id=uuid4(),
+        agent_key=agent_key,
+        agent_revision_id=uuid4(),
+        revision=1,
+        fingerprint="sha256:" + ("7" * 64),
+        output_contract=AgentOutputContract(
+            output_state="structured_extraction",
+            output_mode="profile_bound_generic",
+            output_schema_key=None,
+            generic_profile_ref={
+                "profile_id": str(uuid4()),
+                "profile_revision_id": str(uuid4()),
+                "revision": 1,
+                "fingerprint": contract.fingerprint(),
+            },
+        ),
+    ).model_dump(mode="json")
 
 
 def _make_candidate(
@@ -245,12 +308,25 @@ class TestHandoffLayoutApplication:
         )
         assert applied_calls == [("sess-new", layout, 1)]
 
-        # Reusable handoff skips layout application
+        # Already-reviewed reusable handoff skips layout re-application
         applied_calls.clear()
+        reused_sid = uuid4()
+        db.execute.return_value = _FakeResult([(reused_sid, record.extraction_result_id)])
+        db.scalars.return_value = _FakeResult(
+            [
+                SimpleNamespace(
+                    id=reused_sid,
+                    status=bootstrap_service.CurationSessionStatus.IN_PROGRESS,
+                    reviewed_candidates=1,
+                    submissions=[],
+                    action_log_entries=[],
+                )
+            ]
+        )
         monkeypatch.setattr(
             bootstrap_service,
             "_find_reusable_flow_handoff_sessions",
-            lambda *args, **kwargs: ["sess-reused"],
+            lambda *args, **kwargs: [str(reused_sid)],
         )
         res = await bootstrap_service.run_flow_curation_handoff(
             extraction_results=[record],
@@ -262,7 +338,7 @@ class TestHandoffLayoutApplication:
             curation_layout=layout,
             db=db,
         )
-        assert res.review_session_ids == ["sess-reused"]
+        assert res.review_session_ids == [str(reused_sid)]
         assert applied_calls == []
 
     def test_apply_layout_two_custom_steps_shared_session_scoping_and_counts(self, monkeypatch):
@@ -1316,3 +1392,472 @@ class TestCuratorOnly409GuardsAndNavigation:
             assert exc_exec.value.status_code == 409
 
         assert validate_called is False
+
+    def test_zero_field_pinned_profile_supports_object_only_visible_fields_without_key_error(self, monkeypatch):
+        sid = uuid4()
+        ext_id = uuid4()
+        zero_field_contract = GenericProfileContract.model_validate(
+            {
+                "name": "Object Only Profile",
+                "semantic_class": "widget",
+                "fields": [],
+            }
+        )
+        receipt = _profile_receipt("ca_obj_only", zero_field_contract)
+        cand = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-zero",
+            object_id="obj-zero",
+            draft_fields=[],
+            metadata={},
+        )
+        session = _make_session([cand])
+        db = Mock()
+        db.scalars.side_effect = [
+            _FakeResult([session]),
+            _FakeResult(
+                [
+                    SimpleNamespace(
+                        id=ext_id,
+                        extraction_metadata={"execution_context": {"step_id": "step_zero"}},
+                        execution_receipt=receipt,
+                    )
+                ]
+            ),
+        ]
+        db.execute.return_value = _FakeResult([("env-zero", str(ext_id))])
+        monkeypatch.setattr(
+            workspace_layout,
+            "resolve_receipt_profile",
+            lambda _db, _receipt: SimpleNamespace(contract=zero_field_contract),
+        )
+
+        workspace_layout.apply_flow_curation_layout_to_session(
+            db,
+            session_id=sid,
+            curation_layout={
+                "sources": [
+                    {
+                        "source_node_id": "step_zero",
+                        "visible_fields": [],
+                        "hide_rules": [],
+                    }
+                ]
+            },
+            extraction_results=[
+                CurationExtractionResultRecord(
+                    extraction_result_id=str(ext_id),
+                    document_id=str(uuid4()),
+                    adapter_key="generic",
+                    agent_key="ca_obj_only",
+                    source_kind=CurationExtractionSourceKind.FLOW,
+                    candidate_count=1,
+                    payload_json={},
+                    metadata={"execution_context": {"step_id": "step_zero"}},
+                    created_at=_now(),
+                )
+            ],
+        )
+        assert session.workspace_layout == {"columns": []}
+        assert session.total_candidates == 1
+        assert session.hidden_candidates == 0
+
+    def test_submission_snapshot_excludes_hidden_objects_referenced_by_visible_object(self):
+        visible_obj = CuratableObjectEnvelope(
+            object_id="obj-visible",
+            object_type="widget",
+            payload={"name": "Visible"},
+            object_refs=[
+                ObjectRef(object_id="obj-hidden"),
+                ObjectRef(object_id="obj-support"),
+            ],
+            field_refs=[
+                FieldRef(
+                    field_path="name",
+                    object_ref=ObjectRef(object_id="obj-hidden"),
+                )
+            ],
+        )
+        hidden_obj = CuratableObjectEnvelope(
+            object_id="obj-hidden",
+            object_type="widget",
+            payload={"name": "Hidden Secret"},
+            object_refs=[ObjectRef(object_id="obj-only-via-hidden")],
+        )
+        only_via_hidden_obj = CuratableObjectEnvelope(
+            object_id="obj-only-via-hidden",
+            object_type="support",
+            payload={"name": "Should Not Be Traversed"},
+        )
+        support_obj = CuratableObjectEnvelope(
+            object_id="obj-support",
+            object_type="support",
+            payload={"name": "Support"},
+        )
+        envelope = DomainEnvelope(
+            envelope_id="env-ref-1",
+            domain_pack_id="generic",
+            domain_pack_version="1.0.0",
+            extracted_objects=[visible_obj, hidden_obj, only_via_hidden_obj, support_obj],
+        )
+        env_row = SimpleNamespace(
+            revision=1,
+            schema_provider=None,
+            schema_ref_json={},
+            object_model_ref_json={},
+            model_field_ref_json={},
+        )
+
+        snapshot = session_submission_service._domain_envelope_snapshot(
+            envelope_row=env_row,
+            envelope=envelope,
+            selected_object_ids=["obj-visible"],
+            excluded_object_ids={"obj-hidden"},
+        )
+        included_ids = {item["object_id"] for item in snapshot["extracted_objects"]}
+        assert included_ids == {"obj-visible", "obj-support"}
+        assert "obj-hidden" not in included_ids
+        assert "obj-only-via-hidden" not in included_ids
+
+    def test_default_submission_preview_and_execute_validate_only_visible_targets(self, monkeypatch):
+        sid = uuid4()
+        visible = _make_candidate(
+            session_id=sid,
+            order=0,
+            status=CurationCandidateStatus.ACCEPTED,
+            object_id="obj-vis",
+        )
+        hidden = _make_candidate(
+            session_id=sid,
+            order=1,
+            status=CurationCandidateStatus.PENDING,
+            object_id="obj-hid",
+            metadata={"layout_hidden": True},
+        )
+        session = _make_session([visible, hidden])
+        monkeypatch.setattr(
+            session_submission_service,
+            "_load_session_for_validation",
+            lambda db, session_id, owner_sub: session,
+        )
+
+        validated_calls: list[list[str]] = []
+
+        def _fake_validate_session(db, session_id, request, **kwargs):
+            validated_calls.append(list(request.candidate_ids))
+            assert str(hidden.id) not in request.candidate_ids
+            assert request.candidate_ids == [str(visible.id)]
+            return SimpleNamespace(
+                session_validation=CurationValidationSnapshot(
+                    snapshot_id=str(uuid4()),
+                    scope=CurationValidationScope.SESSION,
+                    session_id=str(sid),
+                    candidate_id=None,
+                    adapter_key="generic",
+                    state=CurationValidationSnapshotState.COMPLETED,
+                    field_results={},
+                    summary=CurationValidationSummary(
+                        state=CurationValidationSnapshotState.COMPLETED,
+                        counts=CurationValidationCounts(validated=1),
+                    ),
+                    requested_at=_now(),
+                    completed_at=_now(),
+                    warnings=[],
+                ),
+                candidate_validations=[],
+            )
+
+        monkeypatch.setattr(session_submission_service, "validate_session", _fake_validate_session)
+        monkeypatch.setattr(
+            session_submission_service,
+            "_resolve_submission_preview_target_key",
+            lambda **kwargs: (Mock(), "generic.json_export"),
+        )
+        monkeypatch.setattr(
+            session_submission_service,
+            "_build_domain_envelope_submission_context",
+            lambda **kwargs: session_submission_service._DomainEnvelopeSubmissionContext(),
+        )
+        monkeypatch.setattr(
+            session_submission_service,
+            "_candidate_submission_readiness",
+            lambda candidate, validation, domain_context=None: CurationCandidateSubmissionReadiness(
+                candidate_id=str(candidate.id),
+                ready=False,
+                blocking_reasons=[],
+                warnings=[],
+            ),
+        )
+
+        # Default preview passes ONLY [visible.id] to validate_session (never empty [] or hidden.id)
+        session_submission_service.submission_preview(
+            Mock(),
+            sid,
+            CurationSubmissionPreviewRequest(
+                session_id=str(sid),
+                mode=SubmissionMode.PREVIEW,
+                candidate_ids=[],
+                include_payload=False,
+            ),
+            actor_claims={"sub": "curator-1"},
+        )
+        assert validated_calls == [[str(visible.id)]]
+
+        # Default execute passes ONLY [visible.id] to validate_session
+        with pytest.raises(HTTPException) as exc_not_ready:
+            session_submission_service.execute_submission(
+                Mock(),
+                sid,
+                CurationSubmissionExecuteRequest(
+                    session_id=str(sid),
+                    idempotency_key="sub-key-vis-only",
+                    target_key="generic.json_export",
+                    mode=SubmissionMode.DIRECT_SUBMIT,
+                    candidate_ids=[],
+                ),
+                actor_claims={"sub": "curator-1"},
+            )
+        assert exc_not_ready.value.status_code == 400
+        assert validated_calls == [[str(visible.id)], [str(visible.id)]]
+
+        # When ALL candidates are hidden, validate_session is NOT called at all!
+        all_hidden_session = _make_session([hidden])
+        monkeypatch.setattr(
+            session_submission_service,
+            "_load_session_for_validation",
+            lambda db, session_id, owner_sub: all_hidden_session,
+        )
+        validated_calls.clear()
+
+        preview_empty = session_submission_service.submission_preview(
+            Mock(),
+            sid,
+            CurationSubmissionPreviewRequest(
+                session_id=str(sid),
+                mode=SubmissionMode.PREVIEW,
+                candidate_ids=[],
+                include_payload=False,
+            ),
+            actor_claims={"sub": "curator-1"},
+        )
+        assert preview_empty.submission.readiness == []
+        assert validated_calls == []
+
+        with pytest.raises(HTTPException) as exc_all_hidden:
+            session_submission_service.execute_submission(
+                Mock(),
+                sid,
+                CurationSubmissionExecuteRequest(
+                    session_id=str(sid),
+                    idempotency_key="sub-key-all-hidden",
+                    target_key="generic.json_export",
+                    mode=SubmissionMode.DIRECT_SUBMIT,
+                    candidate_ids=[],
+                ),
+                actor_claims={"sub": "curator-1"},
+            )
+        assert exc_all_hidden.value.status_code == 400
+        assert validated_calls == []
+
+    @pytest.mark.asyncio
+    async def test_split_adapter_handoff_skips_empty_split_group_and_keeps_productive_sibling(
+        self, monkeypatch
+    ):
+        ext_custom_id = uuid4()
+        ext_pdf_id = uuid4()
+        doc_id = str(uuid4())
+        contract = _widget_profile_contract()
+        custom_receipt = _profile_receipt("ca_widget", contract)
+
+        ext_custom = CurationExtractionResultRecord(
+            extraction_result_id=str(ext_custom_id),
+            document_id=doc_id,
+            adapter_key="generic",
+            agent_key="ca_widget",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=0,
+            payload_json={"curatable_objects": []},
+            metadata={"execution_context": {"step_id": "step_custom"}},
+            created_at=_now(),
+        )
+        ext_pdf = CurationExtractionResultRecord(
+            extraction_result_id=str(ext_pdf_id),
+            document_id=doc_id,
+            adapter_key="generic",
+            agent_key="pdf",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"curatable_objects": [{"object_id": "pdf-1"}]},
+            metadata={"execution_context": {"step_id": "step_pdf"}},
+            created_at=_now(),
+        )
+
+        db = Mock()
+        db.in_transaction.return_value = True
+        db.get.side_effect = lambda model, uid: (
+            SimpleNamespace(execution_receipt=custom_receipt)
+            if str(uid) == str(ext_custom_id)
+            else SimpleNamespace(execution_receipt=None)
+        )
+
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: None,
+        )
+
+        async def _fake_prep(records, *, scope_confirmation, persistence_context, db):
+            if records[0].agent_key == "ca_widget":
+                raise ValueError(
+                    "No evidence-verified candidates were available to prepare for curation review."
+                )
+            if persistence_context.on_persisted is not None:
+                persistence_context.on_persisted(str(uuid4()))
+
+        bootstrapped_prep_ids: list[str | None] = []
+        pdf_session_id = str(uuid4())
+
+        async def _fake_bootstrap(document_id, request, **kwargs):
+            bootstrapped_prep_ids.append(kwargs.get("prep_extraction_result_id"))
+            return SimpleNamespace(session=SimpleNamespace(session_id=pdf_session_id))
+
+        monkeypatch.setattr(bootstrap_service, "run_curation_prep", _fake_prep)
+        monkeypatch.setattr(bootstrap_service, "bootstrap_document_session", _fake_bootstrap)
+        monkeypatch.setattr(
+            workspace_layout,
+            "clear_flow_curation_layout_from_session",
+            lambda *args, **kwargs: None,
+        )
+
+        result = await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_custom, ext_pdf],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-split-empty",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout={"sources": [{"source_node_id": "step_custom", "visible_fields": []}]},
+            db=db,
+            adapter_keys=["generic"],
+            trace_id=None,
+        )
+        assert result.review_session_ids == [pdf_session_id]
+        assert len(bootstrapped_prep_ids) == 1
+        assert bootstrapped_prep_ids[0] is not None
+
+        # When BOTH split groups are empty, the empty-prep error is still raised
+        async def _always_empty(records, *, scope_confirmation, persistence_context, db):
+            raise ValueError(
+                "No evidence-verified candidates were available to prepare for curation review."
+            )
+
+        monkeypatch.setattr(bootstrap_service, "run_curation_prep", _always_empty)
+        with pytest.raises(ValueError, match="No evidence-verified candidates"):
+            await bootstrap_service._run_flow_curation_handoff_impl(
+                extraction_results=[ext_custom, ext_pdf],
+                document_id=doc_id,
+                runner_user_id="curator-1",
+                active_groups=(),
+                flow_run_id="run-split-all-empty",
+                origin_session_id=None,
+                conversation_summary=None,
+                curation_layout={"sources": [{"source_node_id": "step_custom", "visible_fields": []}]},
+                db=db,
+                adapter_keys=["generic"],
+                trace_id=None,
+            )
+
+    def test_locked_envelope_object_check_blocks_hidden_candidate_with_409(self):
+        sid = uuid4()
+        hidden = _make_candidate(
+            session_id=sid,
+            order=0,
+            envelope_id="env-lock-1",
+            object_id="obj-locked-hidden",
+            metadata={"layout_hidden": True},
+        )
+        env_row = SimpleNamespace(envelope_id="env-lock-1", session_id=sid)
+        db = Mock()
+        db.scalars.side_effect = [
+            _FakeResult([env_row]),
+            _FakeResult([hidden]),
+        ]
+        target_obj = SimpleNamespace(object_id="obj-locked-hidden", pending_ref_id=None)
+
+        with pytest.raises(HTTPException) as exc:
+            workspace_layout.require_visible_envelope_object_for_curator_write(
+                db,
+                envelope_id="env-lock-1",
+                target_obj=target_obj,
+                lock_envelope=True,
+            )
+        assert exc.value.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_configured_handoff_following_plain_handoff_applies_layout_to_reused_session(
+        self, monkeypatch
+    ):
+        sid = uuid4()
+        ext_id = uuid4()
+        doc_id = str(uuid4())
+        contract = _widget_profile_contract()
+        custom_receipt = _profile_receipt("ca_widget", contract)
+
+        ext_custom = CurationExtractionResultRecord(
+            extraction_result_id=str(ext_id),
+            document_id=doc_id,
+            adapter_key="generic",
+            agent_key="ca_widget",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            metadata={"execution_context": {"step_id": "step_1"}},
+            created_at=_now(),
+        )
+        session_row = SimpleNamespace(
+            id=sid,
+            status=bootstrap_service.CurationSessionStatus.NEW,
+            reviewed_candidates=0,
+            submissions=[],
+            action_log_entries=[],
+        )
+        db = Mock()
+        db.in_transaction.return_value = True
+        db.get.return_value = SimpleNamespace(execution_receipt=custom_receipt)
+        db.execute.return_value = _FakeResult([(sid, str(ext_id))])
+        db.scalars.return_value = _FakeResult([session_row])
+
+        monkeypatch.setattr(
+            bootstrap_service,
+            "_find_reusable_flow_handoff_sessions",
+            lambda *args, **kwargs: [str(sid)],
+        )
+
+        applied_calls: list[tuple[str, object]] = []
+        monkeypatch.setattr(
+            workspace_layout,
+            "apply_flow_curation_layout_to_session",
+            lambda _db, *, session_id, curation_layout, extraction_results: applied_calls.append(
+                (str(session_id), curation_layout)
+            ),
+        )
+
+        layout_payload = {"sources": [{"source_node_id": "step_1", "visible_fields": []}]}
+        result = await bootstrap_service._run_flow_curation_handoff_impl(
+            extraction_results=[ext_custom],
+            document_id=doc_id,
+            runner_user_id="curator-1",
+            active_groups=(),
+            flow_run_id="run-plain-then-cfg",
+            origin_session_id=None,
+            conversation_summary=None,
+            curation_layout=layout_payload,
+            db=db,
+            adapter_keys=["generic"],
+            trace_id=None,
+        )
+        assert result.review_session_ids == [str(sid)]
+        assert applied_calls == [(str(sid), layout_payload)]
+        db.commit.assert_called_once()

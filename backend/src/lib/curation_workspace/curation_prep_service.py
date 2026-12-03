@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from sqlalchemy.orm import Session
 
@@ -64,6 +64,7 @@ class CurationPrepPersistenceContext:
     user_id: str | None = None
     conversation_summary: str | None = None
     workflow: str | None = None
+    on_persisted: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -267,7 +268,7 @@ async def _run_curation_prep_impl(
         extraction_results=scoped_results,
         scope_confirmation=scope_confirmation,
     )
-    persist_extraction_result(
+    persisted = persist_extraction_result(
         _build_persistence_request(
             prep_output,
             adapter_key=adapter_key,
@@ -279,6 +280,8 @@ async def _run_curation_prep_impl(
         ),
         db=db,
     )
+    if persistence_context.on_persisted is not None:
+        persistence_context.on_persisted(persisted.extraction_result.extraction_result_id)
 
     return prep_output
 

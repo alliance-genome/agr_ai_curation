@@ -748,3 +748,559 @@ def test_workspace_layout_apply_query_refresh_and_409_guards_in_postgres():
     finally:
         db.rollback()
         db.close()
+
+
+def test_supervisor_retired_hidden_record_survives_refresh_and_restores_hidden_in_postgres():
+    """Real Postgres refresh retains supervisor-retired hidden candidate so restore stays hidden."""
+
+    from src.lib.curation_workspace.record_retirement_service import materialize_restored_candidate
+    from src.lib.validation_history.projection import refresh_workspace_projection
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+    db = SessionLocal()
+    owner_sub = f"layout-retire-refresh-{uuid4().hex[:10]}"
+    now = datetime.now(timezone.utc)
+    flow_run_id = f"run-retire-refresh-{uuid4().hex[:8]}"
+
+    try:
+        user = User(auth_sub=owner_sub, email=f"{owner_sub}@example.org", display_name="Retire Refresh Tester")
+        db.add(user)
+        db.flush()
+
+        doc = new_paper(
+            id=uuid4(),
+            user_id=user.id,
+            filename=f"retire_refresh_{uuid4().hex[:8]}.pdf",
+            file_path="/tmp/retire_refresh.pdf",
+            file_hash=uuid4().hex,
+            file_size=1234,
+            page_count=3,
+        )
+        db.add(doc)
+        db.flush()
+
+        session = CurationReviewSession(
+            id=uuid4(),
+            status=CurationSessionStatus.NEW,
+            adapter_key="generic",
+            document_id=doc.id,
+            flow_run_id=flow_run_id,
+            created_by_id=owner_sub,
+            workspace_layout={"columns": ["attributes.source"]},
+            total_candidates=1,
+            pending_candidates=1,
+            reviewed_candidates=0,
+            hidden_candidates=0,
+            prepared_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(session)
+        db.flush()
+
+        env_id = f"env-ret-ref-{uuid4().hex[:8]}"
+        target_id = str(uuid4())
+        restored_obj = CuratableObjectEnvelope(
+            object_id="obj-retired-hidden",
+            object_type="widget",
+            payload={"attributes": {"widget_type": "Gadget", "source": "Acme"}},
+            metadata={"validation_history": {"target_id": target_id}},
+        )
+        visible_obj = CuratableObjectEnvelope(
+            object_id="obj-visible",
+            object_type="widget",
+            payload={"attributes": {"widget_type": "Gear", "source": "Depot"}},
+            metadata={"validation_history": {"target_id": str(uuid4())}},
+        )
+        env = DomainEnvelopeModel(
+            envelope_id=env_id,
+            revision=1,
+            project_key="test",
+            domain_pack_key="generic",
+            domain_pack_version="1.0.0",
+            adapter_key="generic",
+            source_payload_hash="d" * 64,
+            status=DomainEnvelopeStatus.EXTRACTED,
+            document_id=doc.id,
+            session_id=session.id,
+            flow_run_id=flow_run_id,
+            envelope_json={
+                "envelope_id": env_id,
+                "domain_pack_id": "generic",
+                "domain_pack_version": "1.0.0",
+                "extracted_objects": [visible_obj.model_dump(mode="json")],
+                "metadata": {"validation_history": {"artifact_id": str(uuid4())}},
+            },
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(env)
+        db.flush()
+
+        c_retired_hidden = CurationCandidate(
+            id=uuid4(),
+            session_id=session.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="generic",
+            display_label="Hidden Retired Gadget",
+            envelope_id=env_id,
+            object_id="obj-retired-hidden",
+            envelope_revision=1,
+            candidate_metadata={
+                "record_retired": True,
+                "layout_hidden": True,
+                "layout_hidden_by": {
+                    "field": "widget_type",
+                    "field_label": "Widget type",
+                    "operator": "equals",
+                    "value": "Gadget",
+                },
+            },
+            created_at=now,
+            updated_at=now,
+        )
+        c_visible = CurationCandidate(
+            id=uuid4(),
+            session_id=session.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="generic",
+            display_label="Visible Gear",
+            envelope_id=env_id,
+            object_id="obj-visible",
+            envelope_revision=1,
+            candidate_metadata={},
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all([c_retired_hidden, c_visible])
+        db.flush()
+        for cand, label in ((c_retired_hidden, "Hidden Retired Gadget"), (c_visible, "Visible Gear")):
+            db.add(
+                CurationDraft(
+                    id=uuid4(),
+                    candidate_id=cand.id,
+                    adapter_key="generic",
+                    version=1,
+                    title=label,
+                    fields=[
+                        {"field_key": "attributes.widget_type", "label": "Widget type", "value": "Gadget" if "Hidden" in label else "Gear", "order": 0},
+                        {"field_key": "attributes.source", "label": "Source", "value": "Acme" if "Hidden" in label else "Depot", "order": 1},
+                    ],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        db.commit()
+
+        # Real prepared-session refresh omits the retired object from request.candidates
+        refresh_at = datetime.now(timezone.utc)
+        upsert_prepared_session(
+            db,
+            PreparedSessionUpsertRequest(
+                review_session_id=str(session.id),
+                document_id=str(doc.id),
+                adapter_key="generic",
+                flow_run_id=flow_run_id,
+                created_by_id=owner_sub,
+                prepared_at=refresh_at,
+                replace_existing_candidates=True,
+                candidates=[
+                    PreparedCandidateInput(
+                        source=CurationCandidateSource.EXTRACTED,
+                        status=CurationCandidateStatus.PENDING,
+                        order=0,
+                        adapter_key="generic",
+                        display_label="Visible Gear",
+                        envelope_id=env_id,
+                        object_id="obj-visible",
+                        envelope_revision=1,
+                        metadata={},
+                        draft_fields=[
+                            PreparedDraftFieldInput(field_key="attributes.widget_type", label="Widget type", value="Gear", order=0),
+                            PreparedDraftFieldInput(field_key="attributes.source", label="Source", value="Depot", order=1),
+                        ],
+                        draft_title="Visible Gear",
+                    )
+                ],
+            ),
+            manage_transaction=True,
+        )
+
+        # Retired hidden row is retained (still retired -> hidden_candidates == 0, total_candidates == 1)
+        retained = db.get(CurationCandidate, c_retired_hidden.id)
+        assert retained is not None
+        assert retained.candidate_metadata.get("record_retired") is True
+        assert retained.candidate_metadata.get("layout_hidden") is True
+        assert retained.candidate_metadata.get("layout_hidden_by", {}).get("value") == "Gadget"
+        db.refresh(session)
+        assert session.total_candidates == 1
+        assert session.hidden_candidates == 0
+
+        # Now restore the retired hidden record: materialize_restored_candidate sees the
+        # retained row (no duplicate visible row), and refresh_workspace_projection clears
+        # record_retired while preserving layout_hidden=True & incrementing hidden_candidates!
+        restored_envelope = DomainEnvelope(
+            envelope_id=env_id,
+            domain_pack_id="generic",
+            domain_pack_version="1.0.0",
+            extracted_objects=[restored_obj, visible_obj],
+            metadata={"validation_history": {"artifact_id": str(uuid4())}},
+        )
+        env.revision = 2
+        env.envelope_json = restored_envelope.model_dump(mode="json")
+        db.add(env)
+        db.flush()
+        materialize_restored_candidate(db, restored_envelope, 2, target_id, groups=())
+        with patch("src.lib.validation_history.record_lifecycle.retired_records", return_value=[]):
+            refresh_workspace_projection(db, restored_envelope, 2)
+        db.commit()
+
+        ws_restored = None
+        with (
+            patch("src.lib.curation_workspace.session_queries.require_visible_envelope"),
+            patch(
+                "src.lib.curation_workspace.session_queries.materialize_persisted_envelope_review_rows",
+                return_value=DomainEnvelopeReviewRowsResponse(
+                    envelope_id=env_id, envelope_revision=2, rows=[], row_count=0
+                ),
+            ),
+            patch("src.lib.curation_workspace.record_retirement_service.listing", return_value=[]),
+            patch("src.lib.curation_workspace.record_retirement_service.retirable_listing", return_value=[]),
+        ):
+            ws_restored = get_session_workspace(db, session.id, owner_sub=owner_sub).workspace
+
+        assert [c.display_label for c in ws_restored.candidates] == ["Visible Gear"]
+        assert len(ws_restored.hidden_records) == 1
+        assert ws_restored.hidden_records[0].candidate_id == str(c_retired_hidden.id)
+        assert ws_restored.hidden_records[0].layout_hidden_by.value == "Gadget"
+        assert ws_restored.session.progress.total_candidates == 1
+        assert ws_restored.session.progress.hidden_candidates == 1
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_split_adapter_same_tx_prep_selection_reuse_and_plain_configured_transitions_in_postgres():
+    """Real Postgres verification of Fixes 1, 2, and 3:
+    - Exact prep_extraction_result_id selection when two generic prep rows share the same tx now()
+    - Source-matched reusable prepared session selection prevents custom/pdf session swapping
+    - Plain -> configured handoff applies layout; configured -> plain does not short-circuit and clears layout
+    """
+
+    from datetime import timedelta
+    from src.lib.curation_workspace.bootstrap_service import (
+        _HandoffPrepGroup,
+        _find_reusable_flow_handoff_sessions,
+        _select_bootstrap_extraction_result,
+    )
+    from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
+    from src.lib.curation_workspace.workspace_layout import clear_flow_curation_layout_from_session
+    from src.schemas.curation_workspace import (
+        CurationDocumentBootstrapRequest,
+        CurationExtractionResultRecord as CurationExtractionResultRecordSchema,
+    )
+
+    db = SessionLocal()
+    owner_sub = f"layout-split-pg-{uuid4().hex[:10]}"
+    now = datetime.now(timezone.utc)
+    flow_run_id = f"run-split-pg-{uuid4().hex[:8]}"
+
+    try:
+        user = User(auth_sub=owner_sub, email=f"{owner_sub}@example.org", display_name="Split PG Tester")
+        db.add(user)
+        db.flush()
+
+        doc = new_paper(
+            id=uuid4(),
+            user_id=user.id,
+            filename=f"split_pg_{uuid4().hex[:8]}.pdf",
+            file_path="/tmp/split_pg.pdf",
+            file_hash=uuid4().hex,
+            file_size=1234,
+            page_count=4,
+        )
+        db.add(doc)
+        db.flush()
+
+        # Two upstream generic extractions: custom-profile and built-in pdf
+        ext_custom = CurationExtractionResultRecord(
+            id=uuid4(),
+            document_id=doc.id,
+            adapter_key="generic",
+            agent_key="ca_widget_split",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id=flow_run_id,
+            user_id=owner_sub,
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            extraction_metadata={"execution_context": {"step_id": "step_custom"}},
+            created_at=now,
+        )
+        ext_pdf = CurationExtractionResultRecord(
+            id=uuid4(),
+            document_id=doc.id,
+            adapter_key="generic",
+            agent_key="pdf",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id=flow_run_id,
+            user_id=owner_sub,
+            candidate_count=1,
+            payload_json={"curatable_objects": []},
+            extraction_metadata={"execution_context": {"step_id": "step_pdf"}},
+            created_at=now,
+        )
+        db.add_all([ext_custom, ext_pdf])
+        db.flush()
+
+        # Insert TWO generic prep rows in the SAME transaction with IDENTICAL created_at!
+        prep_custom = CurationExtractionResultRecord(
+            id=uuid4(),
+            document_id=doc.id,
+            adapter_key="generic",
+            agent_key=CURATION_PREP_AGENT_ID,
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id=flow_run_id,
+            user_id=owner_sub,
+            candidate_count=1,
+            payload_json={"envelope_refs": [], "review_row_count": 1, "candidates": []},
+            extraction_metadata={"source_extraction_result_ids": [str(ext_custom.id)]},
+            created_at=now,
+        )
+        prep_pdf = CurationExtractionResultRecord(
+            id=uuid4(),
+            document_id=doc.id,
+            adapter_key="generic",
+            agent_key=CURATION_PREP_AGENT_ID,
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id=flow_run_id,
+            user_id=owner_sub,
+            candidate_count=1,
+            payload_json={"envelope_refs": [], "review_row_count": 1, "candidates": []},
+            extraction_metadata={"source_extraction_result_ids": [str(ext_pdf.id)]},
+            created_at=now,
+        )
+        db.add_all([prep_custom, prep_pdf])
+        db.flush()
+
+        req = CurationDocumentBootstrapRequest(adapter_key="generic", flow_run_id=flow_run_id)
+        # Fix 1: exact prep_extraction_result_id always selects its own row despite identical created_at
+        picked_custom = _select_bootstrap_extraction_result(
+            db,
+            document_id=str(doc.id),
+            request=req,
+            current_user_id=owner_sub,
+            prep_extraction_result_id=prep_custom.id,
+        )
+        picked_pdf = _select_bootstrap_extraction_result(
+            db,
+            document_id=str(doc.id),
+            request=req,
+            current_user_id=owner_sub,
+            prep_extraction_result_id=prep_pdf.id,
+        )
+        assert picked_custom.id == prep_custom.id
+        assert picked_pdf.id == prep_pdf.id
+
+        # Create two untouched sessions: s_custom (OLDER prepared_at, has layout) and s_pdf (NEWER prepared_at, plain)
+        s_custom = CurationReviewSession(
+            id=uuid4(),
+            status=CurationSessionStatus.NEW,
+            adapter_key="generic",
+            document_id=doc.id,
+            flow_run_id=flow_run_id,
+            created_by_id=owner_sub,
+            workspace_layout={"columns": ["attributes.source"]},
+            total_candidates=1,
+            pending_candidates=1,
+            reviewed_candidates=0,
+            hidden_candidates=1,
+            prepared_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        s_pdf = CurationReviewSession(
+            id=uuid4(),
+            status=CurationSessionStatus.NEW,
+            adapter_key="generic",
+            document_id=doc.id,
+            flow_run_id=flow_run_id,
+            created_by_id=owner_sub,
+            workspace_layout=None,
+            total_candidates=1,
+            pending_candidates=1,
+            reviewed_candidates=0,
+            hidden_candidates=0,
+            prepared_at=now + timedelta(seconds=5),
+            created_at=now + timedelta(seconds=5),
+            updated_at=now + timedelta(seconds=5),
+        )
+        db.add_all([s_custom, s_pdf])
+        db.flush()
+
+        env_custom = DomainEnvelopeModel(
+            envelope_id=f"env-cust-{uuid4().hex[:8]}",
+            revision=1,
+            project_key="test",
+            domain_pack_key="generic",
+            domain_pack_version="1.0.0",
+            adapter_key="generic",
+            source_payload_hash="e" * 64,
+            status=DomainEnvelopeStatus.EXTRACTED,
+            document_id=doc.id,
+            session_id=s_custom.id,
+            flow_run_id=flow_run_id,
+            source_extraction_result_id=str(ext_custom.id),
+            envelope_json={"envelope_id": "ec", "domain_pack_id": "generic", "domain_pack_version": "1.0.0", "extracted_objects": []},
+            created_at=now,
+            updated_at=now,
+        )
+        env_pdf = DomainEnvelopeModel(
+            envelope_id=f"env-pdf-{uuid4().hex[:8]}",
+            revision=1,
+            project_key="test",
+            domain_pack_key="generic",
+            domain_pack_version="1.0.0",
+            adapter_key="generic",
+            source_payload_hash="f" * 64,
+            status=DomainEnvelopeStatus.EXTRACTED,
+            document_id=doc.id,
+            session_id=s_pdf.id,
+            flow_run_id=flow_run_id,
+            source_extraction_result_id=str(ext_pdf.id),
+            envelope_json={"envelope_id": "ep", "domain_pack_id": "generic", "domain_pack_version": "1.0.0", "extracted_objects": []},
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all([env_custom, env_pdf])
+        db.flush()
+
+        cand_custom_vis = CurationCandidate(
+            id=uuid4(),
+            session_id=s_custom.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="generic",
+            display_label="Custom Visible",
+            extraction_result_id=prep_custom.id,
+            envelope_id=env_custom.envelope_id,
+            object_id="obj-c1",
+            envelope_revision=1,
+            candidate_metadata={},
+            created_at=now,
+            updated_at=now,
+        )
+        cand_custom_hid = CurationCandidate(
+            id=uuid4(),
+            session_id=s_custom.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="generic",
+            display_label="Custom Hidden",
+            extraction_result_id=prep_custom.id,
+            envelope_id=env_custom.envelope_id,
+            object_id="obj-c2",
+            envelope_revision=1,
+            candidate_metadata={"layout_hidden": True, "layout_hidden_by": {"field": "widget_type", "operator": "equals", "value": "Gadget"}},
+            created_at=now,
+            updated_at=now,
+        )
+        cand_pdf = CurationCandidate(
+            id=uuid4(),
+            session_id=s_pdf.id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="generic",
+            display_label="PDF Record",
+            extraction_result_id=prep_pdf.id,
+            envelope_id=env_pdf.envelope_id,
+            object_id="obj-p1",
+            envelope_revision=1,
+            candidate_metadata={},
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all([cand_custom_vis, cand_custom_hid, cand_pdf])
+        db.commit()
+
+        # Fix 2: find_reusable_prepared_session matches strictly by source IDs (never swaps with newer s_pdf!)
+        reused_custom = find_reusable_prepared_session(
+            db,
+            document_id=str(doc.id),
+            adapter_key="generic",
+            flow_run_id=flow_run_id,
+            prep_extraction_result_id=prep_custom.id,
+            owner_id=owner_sub,
+            expected_source_extraction_result_ids=[str(ext_custom.id)],
+        )
+        reused_pdf = find_reusable_prepared_session(
+            db,
+            document_id=str(doc.id),
+            adapter_key="generic",
+            flow_run_id=flow_run_id,
+            prep_extraction_result_id=prep_pdf.id,
+            owner_id=owner_sub,
+            expected_source_extraction_result_ids=[str(ext_pdf.id)],
+        )
+        assert reused_custom is not None and reused_custom.session_id == str(s_custom.id)
+        assert reused_pdf is not None and reused_pdf.session_id == str(s_pdf.id)
+
+        # Fix 3: Plain handoff over s_custom (which currently has layout + hidden candidate) MUST NOT short-circuit
+        rec_custom = CurationExtractionResultRecordSchema(
+            extraction_result_id=str(ext_custom.id),
+            document_id=str(doc.id),
+            adapter_key="generic",
+            agent_key="ca_widget_split",
+            source_kind=CurationExtractionSourceKind.FLOW,
+            flow_run_id=flow_run_id,
+            candidate_count=1,
+            payload_json={},
+            metadata={},
+            created_at=now,
+        )
+        plain_group = _HandoffPrepGroup(adapter_key="generic", records=(rec_custom,), apply_layout=False)
+        assert (
+            _find_reusable_flow_handoff_sessions(
+                db,
+                extraction_results=[rec_custom],
+                document_id=str(doc.id),
+                runner_user_id=owner_sub,
+                flow_run_id=flow_run_id,
+                adapter_keys=["generic"],
+                prep_groups=[plain_group],
+                curation_layout=None,
+            )
+            is None
+        )
+
+        # Clearing layout restores s_custom to a clean full-view plain session (all 2 candidates visible)
+        clear_flow_curation_layout_from_session(db, session_id=s_custom.id)
+        db.commit()
+        db.refresh(s_custom)
+        db.refresh(cand_custom_hid)
+        assert s_custom.workspace_layout is None
+        assert s_custom.hidden_candidates == 0
+        assert s_custom.total_candidates == 2
+        assert "layout_hidden" not in (cand_custom_hid.candidate_metadata or {})
+        assert "layout_hidden_by" not in (cand_custom_hid.candidate_metadata or {})
+
+        # Now plain handoff DOES treat clean s_custom as reusable
+        assert _find_reusable_flow_handoff_sessions(
+            db,
+            extraction_results=[rec_custom],
+            document_id=str(doc.id),
+            runner_user_id=owner_sub,
+            flow_run_id=flow_run_id,
+            adapter_keys=["generic"],
+            prep_groups=[plain_group],
+            curation_layout=None,
+        ) == [str(s_custom.id)]
+    finally:
+        db.rollback()
+        db.close()

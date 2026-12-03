@@ -405,7 +405,8 @@ def materialize_restored_candidate(db, envelope, revision, target_id, *, groups)
         return
     obj = next(obj for obj in envelope.extracted_objects if obj.metadata["validation_history"]["target_id"] == target_id)
     object_id = obj.object_id or obj.pending_ref_id
-    if db.scalar(select(CurationCandidate.id).where(CurationCandidate.envelope_id == envelope.envelope_id,
+    if db.scalar(select(CurationCandidate.id).where(CurationCandidate.session_id == row.session_id,
+                                                   CurationCandidate.envelope_id == envelope.envelope_id,
                                                    CurationCandidate.object_id == object_id)) is not None:
         return
     # Called by the validator adapter while it publishes a recorded

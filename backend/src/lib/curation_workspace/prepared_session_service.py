@@ -14,6 +14,7 @@ from src.lib.curation_workspace.models import (
     CurationActionLogEntry as SessionActionLogModel,
     CurationCandidate as CandidateModel,
     CurationReviewSession as ReviewSessionModel,
+    DomainEnvelopeModel,
 )
 from src.lib.curation_workspace.session_common import _normalize_uuid
 from src.lib.curation_workspace.session_loading import PREPARED_SESSION_LOAD_OPTIONS
@@ -45,6 +46,8 @@ def find_reusable_prepared_session(
     prep_extraction_result_id: str | UUID,
     owner_id: str,
     exclude_session_ids: Sequence[str | UUID] = (),
+    expected_source_extraction_result_ids: Sequence[str] | None = None,
+    preferred_envelope_ids: Sequence[str] = (),
 ) -> ReusablePreparedSessionContext | None:
     """Return the caller's newest untouched NEW session that can be refreshed in place."""
 
@@ -75,6 +78,7 @@ def find_reusable_prepared_session(
     else:
         statement = statement.where(ReviewSessionModel.flow_run_id == flow_run_id)
 
+    eligible_sessions: list[ReviewSessionModel] = []
     for session_row in db.scalars(statement).all():
         if session_row.id in excluded_uuids:
             continue
@@ -95,13 +99,71 @@ def find_reusable_prepared_session(
             target_extraction_result_id
         }:
             continue
-        return ReusablePreparedSessionContext(
-            session_id=str(session_row.id),
-            notes=session_row.notes,
-            tags=list(session_row.tags or []),
-        )
+        eligible_sessions.append(session_row)
 
-    return None
+    if not eligible_sessions:
+        return None
+
+    expected_sources = (
+        {str(source_id) for source_id in expected_source_extraction_result_ids if str(source_id).strip()}
+        if expected_source_extraction_result_ids is not None
+        else None
+    )
+    if expected_sources:
+        all_envelope_ids = sorted(
+            {
+                candidate.envelope_id
+                for session_row in eligible_sessions
+                for candidate in session_row.candidates
+                if candidate.envelope_id is not None
+            }
+        )
+        source_by_envelope: dict[str, str] = {}
+        if all_envelope_ids:
+            for env_id, source_extraction_result_id in db.execute(
+                select(
+                    DomainEnvelopeModel.envelope_id,
+                    DomainEnvelopeModel.source_extraction_result_id,
+                ).where(DomainEnvelopeModel.envelope_id.in_(all_envelope_ids))
+            ).all():
+                if source_extraction_result_id is not None:
+                    source_by_envelope[str(env_id)] = str(source_extraction_result_id)
+
+        for session_row in eligible_sessions:
+            session_sources = {
+                source_by_envelope[candidate.envelope_id]
+                for candidate in session_row.candidates
+                if candidate.envelope_id is not None and candidate.envelope_id in source_by_envelope
+            }
+            if session_sources == expected_sources:
+                return ReusablePreparedSessionContext(
+                    session_id=str(session_row.id),
+                    notes=session_row.notes,
+                    tags=list(session_row.tags or []),
+                )
+        return None
+
+    preferred_envelopes = {str(env_id) for env_id in preferred_envelope_ids if str(env_id).strip()}
+    if preferred_envelopes and len(eligible_sessions) > 1:
+        for session_row in eligible_sessions:
+            session_envelopes = {
+                candidate.envelope_id
+                for candidate in session_row.candidates
+                if candidate.envelope_id is not None
+            }
+            if session_envelopes & preferred_envelopes:
+                return ReusablePreparedSessionContext(
+                    session_id=str(session_row.id),
+                    notes=session_row.notes,
+                    tags=list(session_row.tags or []),
+                )
+
+    session_row = eligible_sessions[0]
+    return ReusablePreparedSessionContext(
+        session_id=str(session_row.id),
+        notes=session_row.notes,
+        tags=list(session_row.tags or []),
+    )
 
 def upsert_prepared_session(
     db: Session,
@@ -116,7 +178,13 @@ def upsert_prepared_session(
         _apply_prepared_session_metadata(session_row, request)
 
         preserved_hidden_by_object: dict[tuple[str, str], dict[str, Any]] = {}
+        retained_retired_candidate_ids: set[UUID] = set()
         if not created and request.replace_existing_candidates:
+            incoming_object_keys = {
+                (candidate_input.envelope_id, candidate_input.object_id)
+                for candidate_input in request.candidates
+                if candidate_input.envelope_id is not None and candidate_input.object_id is not None
+            }
             for existing_candidate in session_row.candidates:
                 meta = existing_candidate.candidate_metadata or {}
                 if (
@@ -132,7 +200,19 @@ def upsert_prepared_session(
                     preserved_hidden_by_object[
                         (existing_candidate.envelope_id, existing_candidate.object_id)
                     ] = preserved_entry
-            _clear_prepared_session_children(db, session_row)
+                if (
+                    meta.get("record_retired", False)
+                    and existing_candidate.envelope_id is not None
+                    and existing_candidate.object_id is not None
+                    and (existing_candidate.envelope_id, existing_candidate.object_id)
+                    not in incoming_object_keys
+                ):
+                    retained_retired_candidate_ids.add(existing_candidate.id)
+            _clear_prepared_session_children(
+                db,
+                session_row,
+                retain_candidate_ids=retained_retired_candidate_ids,
+            )
 
         candidate_ids = _persist_prepared_candidates(
             db,
@@ -141,7 +221,7 @@ def upsert_prepared_session(
             prepared_at=request.prepared_at,
         )
 
-        if preserved_hidden_by_object:
+        if preserved_hidden_by_object or retained_retired_candidate_ids:
             from src.lib.curation_workspace.workspace_layout import (
                 recompute_session_visibility_and_validation_snapshot,
             )
@@ -319,8 +399,17 @@ def _apply_prepared_session_metadata(
         session_row.submitted_at = None
 
 
-def _clear_prepared_session_children(db: Session, session_row: ReviewSessionModel) -> None:
-    candidate_ids = [candidate.id for candidate in session_row.candidates]
+def _clear_prepared_session_children(
+    db: Session,
+    session_row: ReviewSessionModel,
+    *,
+    retain_candidate_ids: set[UUID] | frozenset[UUID] = frozenset(),
+) -> None:
+    candidate_ids = [
+        candidate.id
+        for candidate in session_row.candidates
+        if candidate.id not in retain_candidate_ids
+    ]
 
     _delete_session_validation_snapshots(db, session_id=session_row.id)
 
@@ -331,7 +420,11 @@ def _clear_prepared_session_children(db: Session, session_row: ReviewSessionMode
             candidate_ids=candidate_ids,
         )
 
-    session_row.candidates = []
+    session_row.candidates = [
+        candidate
+        for candidate in session_row.candidates
+        if candidate.id in retain_candidate_ids
+    ]
     session_row.validation_snapshots = []
     session_row.current_candidate_id = None
 

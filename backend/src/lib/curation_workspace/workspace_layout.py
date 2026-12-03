@@ -199,8 +199,8 @@ def _profile_field_maps(
     *,
     strict: bool,
     step_id: str,
-) -> tuple[list[str], dict[str, str], dict[str, str]]:
-    """Return (top_level_paths, field_paths_by_ref, field_labels_by_ref) for a profile receipt.
+) -> tuple[bool, list[str], dict[str, str], dict[str, str]]:
+    """Return (resolved, top_level_paths, field_paths_by_ref, field_labels_by_ref).
 
     When ``strict`` is True (for a source step configured in ``curation_layout``),
     missing or unresolvable pinned profiles raise ``RuntimeError`` rather than
@@ -213,7 +213,7 @@ def _profile_field_maps(
                 f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
                 "missing execution receipt."
             )
-        return [], {}, {}
+        return False, [], {}, {}
     try:
         receipt = AgentExecutionReceipt.model_validate(raw_receipt)
     except Exception as exc:
@@ -222,14 +222,14 @@ def _profile_field_maps(
                 f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
                 "invalid execution receipt."
             ) from exc
-        return [], {}, {}
+        return False, [], {}, {}
     if receipt.output_contract.generic_profile_ref is None:
         if strict:
             raise RuntimeError(
                 f"Curation layout could not resolve the pinned profile for source step '{step_id}': "
                 "source step has no pinned custom profile."
             )
-        return [], {}, {}
+        return False, [], {}, {}
     try:
         profile = resolve_receipt_profile(db, receipt)
     except ValueError as exc:
@@ -237,13 +237,13 @@ def _profile_field_maps(
             raise RuntimeError(
                 f"Curation layout could not resolve the pinned profile for source step '{step_id}'."
             ) from exc
-        return [], {}, {}
+        return False, [], {}, {}
     if profile is None:
         if strict:
             raise RuntimeError(
                 f"Curation layout could not resolve the pinned profile for source step '{step_id}'."
             )
-        return [], {}, {}
+        return False, [], {}, {}
 
     from src.lib.flows.curation_layout import is_top_level_profile_path
     from src.lib.flows.profile_projection import profile_projection_fields
@@ -257,7 +257,7 @@ def _profile_field_maps(
         top_level_paths.append(field.profile_path)
         field_paths_by_ref[field.row_ref] = field.profile_path
         field_labels_by_ref[field.row_ref] = field.label
-    return top_level_paths, field_paths_by_ref, field_labels_by_ref
+    return True, top_level_paths, field_paths_by_ref, field_labels_by_ref
 
 
 def _candidate_draft_field_paths(candidate: CandidateModel) -> list[str]:
@@ -415,13 +415,13 @@ def apply_flow_curation_layout_to_session(
     step_ids_for_columns = session_step_ids or [source.source_node_id for source in layout.sources]
     for step_id in dict.fromkeys((*session_step_ids, *step_ids_for_columns)):
         is_configured = step_id in layout_by_source_id
-        top_paths, paths_by_ref, labels_by_ref = _profile_field_maps(
+        resolved, top_paths, paths_by_ref, labels_by_ref = _profile_field_maps(
             db,
             receipt_by_step_id.get(step_id),
             strict=is_configured,
             step_id=step_id,
         )
-        if top_paths:
+        if resolved:
             top_level_paths_by_step[step_id] = top_paths
             field_paths_by_ref_by_step[step_id] = paths_by_ref
             field_labels_by_ref_by_step[step_id] = labels_by_ref
@@ -458,8 +458,10 @@ def apply_flow_curation_layout_to_session(
                 paths_by_ref = field_paths_by_ref_by_step[step_id]
                 step_columns = [paths_by_ref[ref] for ref in source_spec.visible_fields]
             else:
-                step_columns = list(top_level_paths_by_step.get(step_id, ()))
-                if not step_columns:
+                if step_id in top_level_paths_by_step:
+                    step_columns = list(top_level_paths_by_step[step_id])
+                else:
+                    step_columns = []
                     for candidate in ordered_candidates:
                         if candidate_step_id.get(candidate.id) == step_id:
                             step_columns.extend(_candidate_draft_field_paths(candidate))
@@ -496,3 +498,89 @@ def apply_flow_curation_layout_to_session(
 
     recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
     db.flush()
+
+
+def clear_flow_curation_layout_from_session(
+    db: Session,
+    *,
+    session_id: str | UUID,
+) -> None:
+    """Clear any stale flow Curation layout and hidden flags from a handoff session."""
+
+    normalized_session_id = _safe_uuid(session_id)
+    if normalized_session_id is None or not hasattr(db, "scalars"):
+        return
+    session_row = db.scalars(
+        select(ReviewSessionModel)
+        .where(ReviewSessionModel.id == normalized_session_id)
+        .options(
+            selectinload(ReviewSessionModel.candidates).selectinload(
+                CandidateModel.validation_snapshots
+            ),
+            selectinload(ReviewSessionModel.validation_snapshots),
+        )
+        .execution_options(populate_existing=True)
+    ).first()
+    if session_row is None:
+        return
+
+    ordered_candidates = sorted(session_row.candidates, key=lambda candidate: candidate.order)
+    had_layout_state = (
+        session_row.workspace_layout is not None
+        or int(session_row.hidden_candidates or 0) > 0
+        or any(has_persisted_layout_hidden(candidate) for candidate in ordered_candidates)
+    )
+    if not had_layout_state:
+        return
+
+    session_row.workspace_layout = None
+    for candidate in ordered_candidates:
+        meta = dict(candidate.candidate_metadata or {})
+        if "layout_hidden" in meta or "layout_hidden_by" in meta:
+            meta.pop("layout_hidden", None)
+            meta.pop("layout_hidden_by", None)
+            candidate.candidate_metadata = meta
+            db.add(candidate)
+
+    recompute_session_visibility_and_validation_snapshot(db, session_row, ordered_candidates)
+    db.flush()
+
+
+def require_visible_envelope_object_for_curator_write(
+    db: Session,
+    *,
+    envelope_id: str,
+    target_obj: Any,
+    lock_envelope: bool = False,
+) -> None:
+    """Block curator writes/retirement on any session candidate hidden by layout."""
+
+    object_ids = [
+        value
+        for value in (
+            getattr(target_obj, "object_id", None),
+            getattr(target_obj, "pending_ref_id", None),
+        )
+        if value is not None
+    ]
+    if not object_ids:
+        return
+
+    env_stmt = select(DomainEnvelopeModel).where(DomainEnvelopeModel.envelope_id == envelope_id)
+    if lock_envelope:
+        env_stmt = env_stmt.with_for_update()
+    env_row = db.scalars(env_stmt).first()
+    if env_row is None or env_row.session_id is None:
+        return
+
+    matching_candidates = list(
+        db.scalars(
+            select(CandidateModel).where(
+                CandidateModel.session_id == env_row.session_id,
+                CandidateModel.envelope_id == env_row.envelope_id,
+                CandidateModel.object_id.in_(object_ids),
+            )
+        )
+    )
+    for candidate in matching_candidates:
+        require_visible_candidate_for_curator_write(candidate)
