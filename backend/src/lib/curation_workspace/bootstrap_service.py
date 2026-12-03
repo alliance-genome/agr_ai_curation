@@ -170,6 +170,7 @@ async def run_flow_curation_handoff(
     flow_run_id: str | None,
     origin_session_id: str | None,
     conversation_summary: str | None,
+    curation_layout: Any = None,
     db: Session,
 ) -> FlowCurationHandoffResult:
     """Run curation prep and bootstrap one runner-owned session per adapter."""
@@ -206,6 +207,7 @@ async def run_flow_curation_handoff(
                 flow_run_id=flow_run_id,
                 origin_session_id=origin_session_id,
                 conversation_summary=conversation_summary,
+                curation_layout=curation_layout,
                 db=db,
                 adapter_keys=adapter_keys,
                 trace_id=trace_id,
@@ -264,6 +266,7 @@ async def _run_flow_curation_handoff_impl(
     flow_run_id: str | None,
     origin_session_id: str | None,
     conversation_summary: str | None,
+    curation_layout: Any = None,
     db: Session,
     adapter_keys: Sequence[str],
     trace_id: str | None,
@@ -327,6 +330,17 @@ async def _run_flow_curation_handoff_impl(
                 db=db,
                 manage_transaction=False,
             )
+            if curation_layout is not None:
+                from src.lib.curation_workspace.workspace_layout import (
+                    apply_flow_curation_layout_to_session,
+                )
+
+                apply_flow_curation_layout_to_session(
+                    db,
+                    session_id=bootstrap_response.session.session_id,
+                    curation_layout=curation_layout,
+                    extraction_results=extraction_results,
+                )
             review_session_ids.append(bootstrap_response.session.session_id)
 
         db.commit()

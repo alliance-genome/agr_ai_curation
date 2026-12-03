@@ -117,6 +117,54 @@ class FlowValidationAttachmentGroup(BaseModel):
     allow_opt_out: bool = False
 
 
+class CurationLayoutHideRule(BaseModel):
+    """Exact-match rule hiding records from the Curation window for one source field."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    field: str = Field(
+        ...,
+        description="Catalog ref of the top-level text or fixed-choice field to match",
+    )
+    values: List[str] = Field(
+        default_factory=list,
+        description="Exact values (case- and outer-whitespace-insensitive) to hide",
+    )
+
+
+class CurationLayoutSource(BaseModel):
+    """Curation window visibility and column-order configuration for one source step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_node_id: str = Field(
+        ...,
+        description="Flow node ID of an earlier custom-profile extraction step",
+    )
+    visible_fields: Optional[List[str]] = Field(
+        None,
+        description=(
+            "Ordered catalog refs to display after the pinned Object column, "
+            "or null to show all fields for this step"
+        ),
+    )
+    hide_rules: List[CurationLayoutHideRule] = Field(
+        default_factory=list,
+        description="Row hide rules applied to records produced by this step",
+    )
+
+
+class FlowCurationLayout(BaseModel):
+    """Saved Curation window layout attached to a Curation Handoff flow step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sources: List[CurationLayoutSource] = Field(
+        default_factory=list,
+        description="Per-source column selection and row hide rules",
+    )
+
+
 class FlowNodeData(BaseModel):
     """Configuration data for a flow node."""
 
@@ -217,6 +265,21 @@ class FlowNodeData(BaseModel):
             "grouping, JSON shape, or chat layout."
         ),
     )
+    curation_layout: Optional[FlowCurationLayout] = Field(
+        None,
+        description=(
+            "For Curation Handoff steps only. Controls visible field order and "
+            "exact-match row hide rules for custom-profile extraction steps."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_curation_layout_agent(self) -> "FlowNodeData":
+        """Restrict curation_layout to Curation Handoff flow steps."""
+
+        if self.curation_layout is not None and self.agent_id != "curation_handoff":
+            raise ValueError("curation_layout is only supported on Curation Handoff steps.")
+        return self
     # IMPORTANT: output_key pattern ensures valid Python identifier
     output_key: str = Field(
         ...,

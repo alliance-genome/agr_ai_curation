@@ -1288,10 +1288,16 @@ def _candidate_submission_readiness(
             detail=f"Curation candidate {candidate.id} is missing its draft payload",
         )
 
+    from src.lib.curation_workspace.workspace_layout import is_layout_hidden
+
     blocking_reasons: list[str] = []
     warnings: list[str] = []
     if candidate.candidate_metadata.get("record_retired", False):
         blocking_reasons.append("Record is retired and excluded from current results.")
+    if is_layout_hidden(candidate):
+        blocking_reasons.append(
+            "Record is hidden by this flow's Curation window layout and excluded from submission."
+        )
 
     receipt = candidate.execution_receipt
     if (receipt is not None
@@ -2559,10 +2565,12 @@ def submission_preview(
             mode=request.mode,
             requested_target_key=request.target_key,
         )
+    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+
     candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
     target_candidate_ids = request.candidate_ids or [
         candidate_id for candidate_id, candidate in candidate_map.items()
-        if not candidate.candidate_metadata.get("record_retired", False)
+        if is_visible_candidate(candidate)
         and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
     ]
     if target_candidate_ids or not workspace_download:
@@ -2694,10 +2702,12 @@ def execute_submission(
     session_row = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
+    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+
     candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
     target_candidate_ids = request.candidate_ids or [
         candidate_id for candidate_id, candidate in candidate_map.items()
-        if not candidate.candidate_metadata.get("record_retired", False)
+        if is_visible_candidate(candidate)
     ]
     domain_context = _build_domain_envelope_submission_context(
         db=db, user_id=actor_user_id(actor_claims),

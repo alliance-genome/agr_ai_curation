@@ -166,10 +166,35 @@ def _legacy_display_mapper(domain_pack_id: str) -> Any | None:
     return resolve_curation_legacy_display_mapper_by_id(domain_pack_id)
 
 
-def source_catalog(fields: list[dict], receipt: Any = None) -> dict:
-    declared = [*fields, *deepcopy(COMMON_FIELDS), *deepcopy(REVIEW_FIELDS)] if fields else []
-    return {"fields": declared, "execution_receipt": receipt,
-            "schema_fingerprint": catalog_fingerprint(declared, receipt)}
+def source_catalog(
+    fields: list[dict],
+    receipt: Any = None,
+    *,
+    curation_layout_supported: bool | None = None,
+    curation_layout_unsupported_reason: str | None = None,
+) -> dict:
+    if fields:
+        common = deepcopy(COMMON_FIELDS)
+        review = deepcopy(REVIEW_FIELDS)
+        if curation_layout_supported is not None:
+            for item in (*common, *review):
+                item["curation_column_eligible"] = False
+                item["curation_rule_eligible"] = False
+                item["curation_locked"] = False
+                item["curation_lock_reason"] = None
+        declared = [*fields, *common, *review]
+    else:
+        declared = []
+    catalog: dict[str, Any] = {
+        "fields": declared,
+        "execution_receipt": receipt,
+        "schema_fingerprint": catalog_fingerprint(declared, receipt),
+    }
+    if curation_layout_supported is not None:
+        catalog["curation_layout_supported"] = curation_layout_supported
+    if curation_layout_unsupported_reason is not None:
+        catalog["curation_layout_unsupported_reason"] = curation_layout_unsupported_reason
+    return catalog
 
 
 def catalog_fingerprint(declared: list[dict], receipt: Any) -> str:
@@ -177,10 +202,24 @@ def catalog_fingerprint(declared: list[dict], receipt: Any) -> str:
 
     The review fields are read from the record's validation history, not from
     the source's output, so they are no part of the source's identity: a saved
-    field layout stays current and can add them.
+    field layout stays current and can add them. Curation-layout picker flags
+    are likewise excluded so existing file-output layouts never go stale.
     """
-    identity = {"fields": [field for field in declared if field["ref"] not in _REVIEW_REFS],
-                "execution_receipt": receipt}
+    from src.lib.flows.curation_layout import CURATION_LAYOUT_FIELD_META_KEYS
+
+    def _identity_field(field: dict) -> dict:
+        if not any(key in field for key in CURATION_LAYOUT_FIELD_META_KEYS):
+            return field
+        return {
+            key: value
+            for key, value in field.items()
+            if key not in CURATION_LAYOUT_FIELD_META_KEYS
+        }
+
+    identity = {
+        "fields": [_identity_field(field) for field in declared if field["ref"] not in _REVIEW_REFS],
+        "execution_receipt": receipt,
+    }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
     return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -436,12 +475,17 @@ PROFILE_RATIONALE_EXPORT_FIELD = {
 }
 
 
-def profile_export_fields(fields: list) -> list[dict]:
+def profile_export_fields(fields: list, *, contract: Any = None) -> list[dict]:
     labels = {field.row_ref: field.label for field in fields}
-    return [{
+    exported = [{
         "ref": field.row_ref, "profile_path": field.profile_path, "label": field.label,
         "group": labels.get(field.row_ref.rsplit(".", 1)[0].replace("[]", ""), ""),
         "value_type": field.value_type, "schema_kind": field.schema_kind,
         "array_depth": field.array_depth, "required": field.required,
         "nullable": field.nullable, "enum_values": list(field.enum_values),
     } for field in fields] + [deepcopy(PROFILE_RATIONALE_EXPORT_FIELD)]
+    if contract is None:
+        return exported
+    from src.lib.flows.curation_layout import annotate_profile_export_fields
+
+    return annotate_profile_export_fields(exported, contract=contract)

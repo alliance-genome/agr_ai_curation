@@ -13,9 +13,17 @@ from src.schemas.flows import FlowDefinition
 
 def move_layouts(definition: FlowDefinition, catalogs: dict[str, dict],
                  old_receipts: dict[str, dict]) -> list[dict[str, Any]]:
-    """Selected-fields layouts follow a re-pinned source only if they were current before."""
+    """Selected-fields layouts follow a re-pinned source only if they were current before.
+
+    Curation window layouts do not store catalog fingerprints; if a re-pinned
+    source breaks any named field, choice, or locked column, refuse with the
+    layout validator's curator-facing message.
+    """
     moved = []
+    has_curation_layout = False
     for node in definition.nodes:
+        if getattr(node.data, "curation_layout", None) is not None:
+            has_curation_layout = True
         plan = node.data.projection_plan
         if not isinstance(plan, dict) or plan.get("selection_mode") != "selected_fields":
             continue
@@ -33,4 +41,14 @@ def move_layouts(definition: FlowDefinition, catalogs: dict[str, dict],
             moved.append({"output_node_id": node.id, "source_node_id": source_id,
                           "from": source["schema_fingerprint"], "to": catalog["schema_fingerprint"]})
             source["schema_fingerprint"] = catalog["schema_fingerprint"]
+    if has_curation_layout:
+        from src.lib.flows.curation_layout import validate_curation_layout_against_catalogs
+
+        layout_findings = [
+            finding
+            for finding in validate_curation_layout_against_catalogs(definition, catalogs)
+            if finding.severity == "error"
+        ]
+        if layout_findings:
+            raise ValueError(layout_findings[0].message)
     return moved

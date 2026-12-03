@@ -65,6 +65,7 @@ from src.schemas.curation_workspace import (
     CurationSubmissionRecord,
     CurationValidationSnapshot as CurationValidationSnapshotSchema,
     CurationValidationSummary,
+    CurationWorkspaceLayout,
     DomainEnvelopeProjectionRef,
     DomainEnvelopeEvidenceAnchorProjection,
     DomainEnvelopeValidationSummaryProjection,
@@ -186,6 +187,7 @@ def _session_progress(session: ReviewSessionModel) -> CurationSessionProgress:
         accepted_candidates=session.accepted_candidates,
         rejected_candidates=session.rejected_candidates,
         manual_candidates=session.manual_candidates,
+        hidden_candidates=getattr(session, "hidden_candidates", 0) or 0,
     )
 
 
@@ -706,10 +708,18 @@ def _session_detail(
     summary_payload = summary.model_dump()
     summary_payload["adapter"] = _adapter_ref(session)
 
+    raw_layout = getattr(session, "workspace_layout", None)
+    workspace_layout = (
+        CurationWorkspaceLayout.model_validate(raw_layout)
+        if raw_layout is not None
+        else None
+    )
+
     return CurationReviewSession(
         **summary_payload,
         workspace_download_formats=getattr(adapter, "workspace_download_formats", {}),
         session_version=session.session_version,
+        workspace_layout=workspace_layout,
         execution_receipts=[row.execution_receipt for row in getattr(session, "execution_revisions", [])],
         extraction_results=_extraction_records(session),
         latest_submission=latest_submission,
@@ -789,6 +799,8 @@ def build_envelope_field_patch_response(
             document_map=document_map or {},
             user_map=user_map or {},
         )
+    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+
     return CurationEnvelopeFieldPatchResponse(
         accepted=accepted,
         envelope_id=envelope_id,
@@ -808,7 +820,7 @@ def build_envelope_field_patch_response(
         candidates=[
             _candidate_payload(row)
             for row in candidates
-            if not row.candidate_metadata.get("record_retired", False)
+            if is_visible_candidate(row)
         ],
         session=response_session,
         action_log_entry=_action_log_entry(action_log_entry),

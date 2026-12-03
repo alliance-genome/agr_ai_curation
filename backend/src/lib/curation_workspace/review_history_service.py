@@ -292,6 +292,11 @@ def decide(candidate_id, *, owner_id, request, groups):
         candidate, _, envelope, scope, artifact_id = candidate_binding(
             db, candidate_id, owner_id=owner_id
         )
+        from src.lib.curation_workspace.workspace_layout import (
+            require_visible_candidate_for_curator_write,
+        )
+
+        require_visible_candidate_for_curator_write(candidate)
         targets = record_targets(db, envelope, artifact_id, candidate.object_id)
         if any(entry.decision_unit_id not in targets for entry in request.entries):
             raise store.HistoryAccessError("Decision is outside this workspace record")

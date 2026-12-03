@@ -74,10 +74,13 @@ RECOVERABLE_CODES = frozenset({
 UNAVAILABLE_CODES = frozenset({
     "missing_execution_revision", "unavailable_execution_revision", "execution_contract_mismatch",
 })
+from src.lib.flows.curation_layout import CURATION_LAYOUT_ERROR_CODES
+
 PROJECTION_CODES = frozenset({
     "invalid_profile_projection", "unavailable_projection_profile", "invalid_selected_export",
     "invalid_projection_field_reference", "undeclared_projection_field",
     "direct_export_requires_fields", "incompatible_projection_field_type",
+    *CURATION_LAYOUT_ERROR_CODES,
 })
 
 

@@ -59,6 +59,11 @@ from src.lib.curation_workspace.session_persistence import (
     _persist_candidate_evidence_records,
 )
 from src.lib.curation_workspace.session_ownership import owned_session_ids
+from src.lib.curation_workspace.workspace_layout import (
+    is_layout_hidden,
+    is_visible_candidate,
+    require_visible_candidate_for_curator_write,
+)
 from src.lib.curation_workspace.session_queries import (
     _load_sessions_by_ids,
     _session_context_maps,
@@ -214,11 +219,16 @@ def update_session(
                 changed = True
         else:
             candidate_id = _normalize_uuid(request.current_candidate_id, field_name="current_candidate_id")
-            if not any(candidate.id == candidate_id for candidate in session.candidates):
+            target_candidate = next(
+                (candidate for candidate in session.candidates if candidate.id == candidate_id),
+                None,
+            )
+            if target_candidate is None:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="current_candidate_id does not belong to this session",
                 )
+            require_visible_candidate_for_curator_write(target_candidate)
             if session.current_candidate_id != candidate_id:
                 session.current_candidate_id = candidate_id
                 session.last_worked_at = now
@@ -586,6 +596,7 @@ def update_candidate_draft(
         candidate_id=normalized_candidate_id,
         owner_sub=actor_user_id(actor_claims),
     )
+    require_visible_candidate_for_curator_write(candidate)
     draft_row = candidate.draft
     if candidate.source == CurationCandidateSource.MANUAL and candidate.envelope_id is None:
         # First validation may link a source after this request loaded the draft.
@@ -1022,6 +1033,9 @@ def patch_envelope_field(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Domain envelope has no candidate linked to the requested session",
         )
+    for envelope_candidate in envelope_candidates:
+        if envelope_candidate.object_id == request.object_id:
+            require_visible_candidate_for_curator_write(envelope_candidate)
 
     envelope = DomainEnvelope.model_validate(envelope_row.envelope_json)
     previous_revision = envelope_row.revision
@@ -1310,6 +1324,12 @@ def waive_validation_finding(
     previous_revision = envelope_row.revision
     actor = _actor_claims_payload(actor_claims)
     target = _finding_review_target(envelope, finding)
+    if target["object_id"] is not None:
+        for envelope_candidate in envelope_candidates:
+            if envelope_candidate.object_id == target["object_id"]:
+                require_visible_candidate_for_curator_write(envelope_candidate)
+    elif envelope_candidates and all(is_layout_hidden(c) for c in envelope_candidates):
+        require_visible_candidate_for_curator_write(envelope_candidates[0])
     review_action = _curator_validation_override_payload(
         envelope=envelope,
         envelope_revision=previous_revision,
@@ -2019,6 +2039,7 @@ def delete_candidate(
                 f"{normalized_session_id}"
             ),
         )
+    require_visible_candidate_for_curator_write(candidate)
     if candidate.draft is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -2055,8 +2076,10 @@ def delete_candidate(
     session.last_worked_at = now
     session.updated_at = now
     session.session_version += 1
-    _apply_candidate_progress_counts(session, [item for item in remaining_candidates
-        if not item.candidate_metadata.get("record_retired", False)])
+    _apply_candidate_progress_counts(
+        session,
+        [item for item in remaining_candidates if is_visible_candidate(item)],
+    )
 
     action_log_row = SessionActionLogModel(
         session_id=session.id,
@@ -2144,6 +2167,7 @@ def decide_candidate(
         raise HTTPException(status_code=404, detail=f"Curation candidate {candidate_id} not found in session {session_id}")
     if candidate.candidate_metadata.get("record_retired", False):
         raise HTTPException(status_code=409, detail="This record is retired. Restore it from history before editing or validating.")
+    require_visible_candidate_for_curator_write(candidate)
 
     entry, next_candidate_id = _record_decision(
         db, session, candidate, request.action, actor_claims,
@@ -2171,6 +2195,8 @@ def bulk_accept_candidates(
     entries = []
     for candidate_id, timestamp in expected.items():
         candidate = by_id.get(candidate_id)
+        if candidate is not None:
+            require_visible_candidate_for_curator_write(candidate)
         if (
             candidate is None
             or candidate.candidate_metadata.get("record_retired", False)
@@ -2192,8 +2218,10 @@ def bulk_accept_candidates(
 
 def _finish_decisions(db: Session, session: ReviewSessionModel) -> CurationReviewSession:
     session.session_version += 1
-    _apply_candidate_progress_counts(session, [item for item in session.candidates
-        if not item.candidate_metadata.get("record_retired", False)])
+    _apply_candidate_progress_counts(
+        session,
+        [item for item in session.candidates if is_visible_candidate(item)],
+    )
     db.flush()
     return _session_detail(db, session, *_session_context_maps(db, [session]))
 
@@ -2304,19 +2332,22 @@ def _current_candidate_id_after_delete(
     deleted_candidate: CurationCandidate,
     remaining_candidates: Sequence[CurationCandidate],
 ) -> UUID | None:
-    if not remaining_candidates:
+    visible_remaining = [
+        candidate for candidate in remaining_candidates if is_visible_candidate(candidate)
+    ]
+    if not visible_remaining:
         return None
 
     if (
         session.current_candidate_id is not None
         and session.current_candidate_id != deleted_candidate.id
-        and any(candidate.id == session.current_candidate_id for candidate in remaining_candidates)
+        and any(candidate.id == session.current_candidate_id for candidate in visible_remaining)
     ):
         return session.current_candidate_id
 
     following_candidates = [
         candidate
-        for candidate in remaining_candidates
+        for candidate in visible_remaining
         if candidate.order > deleted_candidate.order
     ]
     if following_candidates:
@@ -2324,13 +2355,13 @@ def _current_candidate_id_after_delete(
 
     preceding_candidates = [
         candidate
-        for candidate in remaining_candidates
+        for candidate in visible_remaining
         if candidate.order < deleted_candidate.order
     ]
     if preceding_candidates:
         return max(preceding_candidates, key=lambda candidate: candidate.order).id
 
-    return remaining_candidates[0].id
+    return visible_remaining[0].id
 
 
 def _reset_candidate_state(
@@ -2429,8 +2460,10 @@ def _next_pending_candidate_id(
     for offset in range(1, candidate_count):
         next_index = (current_index + offset) % candidate_count
         candidate_row = ordered_candidates[next_index]
-        if (candidate_row.status == CurationCandidateStatus.PENDING
-                and not candidate_row.candidate_metadata.get("record_retired", False)):
+        if (
+            candidate_row.status == CurationCandidateStatus.PENDING
+            and is_visible_candidate(candidate_row)
+        ):
             return candidate_row.id
 
     return None
