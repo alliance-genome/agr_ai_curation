@@ -293,12 +293,12 @@ describe('curationWorkspaceService envelope review rows', () => {
     })
   })
 
-  it('carries a typed refusal\'s code without showing its server text', async () => {
-    // The backend's snapshot refusal (P8b): detail {error, message}.
+  it('carries the snapshot refusal code and message', async () => {
+    const message = 'This review quotes a supplement. A Benchmark snapshot can only hold evidence from the main paper.'
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(jsonResponse(
-        { detail: { error: 'snapshot_quotes_supplement', message: 'Server text, not shown.' } },
+        { detail: { error: 'snapshot_quotes_supplement', message } },
         { status: 422 },
       )),
     )
@@ -306,7 +306,7 @@ describe('curationWorkspaceService envelope review rows', () => {
     const error = await createCurationBenchmarkSnapshot('session-1', 'env-1', { expected_revision: 1 })
       .catch((requestError: unknown) => requestError)
 
-    expect(error).toMatchObject({ status: 422, code: 'snapshot_quotes_supplement', message: 'Request failed' })
+    expect(error).toMatchObject({ status: 422, code: 'snapshot_quotes_supplement', message })
   })
 
   it('has no code for a refusal without one', async () => {
