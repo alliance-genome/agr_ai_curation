@@ -550,6 +550,7 @@ settings = (
 )
 for path in (*defaults, env_file_only, *host_overrides):
     services = json.loads(Path(path).read_text())["services"]
+    assert services["weaviate"]["environment"]["AUTOSCHEMA_ENABLED"] == "false", path
     for key, consumers, default, file_value, host_value in settings:
         if path in defaults:
             expected = default

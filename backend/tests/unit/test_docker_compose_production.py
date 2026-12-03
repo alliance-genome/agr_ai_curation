@@ -1048,10 +1048,11 @@ def _weaviate_clients(services: dict) -> dict:
     "compose_path,weaviate_service",
     [(COMPOSE_PATH, "weaviate"), (DEV_COMPOSE_PATH, "weaviate"), (TEST_COMPOSE_PATH, "weaviate-test")],
 )
-def test_every_compose_file_pins_the_same_weaviate_engine(compose_path, weaviate_service):
+def test_every_compose_file_pins_the_weaviate_engine_and_disables_auto_schema(compose_path, weaviate_service):
     services = yaml.safe_load(compose_path.read_text(encoding="utf-8"))["services"]
 
     assert services[weaviate_service]["image"] == WEAVIATE_IMAGE
+    assert services[weaviate_service]["environment"]["AUTOSCHEMA_ENABLED"] == "false"
     clients = _weaviate_clients(services)
     assert clients, "expected at least one service that connects to the search index"
     for name, env in clients.items():

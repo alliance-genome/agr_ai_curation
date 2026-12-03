@@ -793,6 +793,7 @@ services:
       log_tier: database
       log_component: weaviate
     environment:
+      AUTOSCHEMA_ENABLED: "false"
       QUERY_DEFAULTS_LIMIT: "${WEAVIATE_QUERY_DEFAULTS_LIMIT:-25}"
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "false"
       AUTHENTICATION_APIKEY_ENABLED: "true"

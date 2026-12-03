@@ -74,6 +74,11 @@ start on any other engine version. If your install runs a newer engine, set the
 image and `WEAVIATE_EXPECTED_VERSION` together in your own override before you
 deploy; do not open data written by a newer engine with 1.31.18.
 
+On upgrade to 0.13.0, Compose recreates the Weaviate container with
+`AUTOSCHEMA_ENABLED=false` and reuses its data volume. Writes to an undeclared
+collection or property now fail. The backend creates missing collections from
+its explicit schema at startup.
+
 ## Installed runtime layout
 
 The standalone installer seeds the modular runtime under

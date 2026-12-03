@@ -137,6 +137,7 @@ services:
   weaviate-test:
     image: semitechnologies/weaviate:1.31.18@sha256:9b903ac1b4d030a4939535a12a36f07fe3968ff1d9a8622d527e07e644fa4e41
     environment:
+      AUTOSCHEMA_ENABLED: "false"
       QUERY_DEFAULTS_LIMIT: ${WEAVIATE_QUERY_DEFAULTS_LIMIT:-25}
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
       PERSISTENCE_DATA_PATH: /var/lib/weaviate
