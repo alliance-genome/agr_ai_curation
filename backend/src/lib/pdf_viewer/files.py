@@ -42,6 +42,12 @@ def serves_text(file_row: PDFDocumentFile) -> bool:
     return file_row.status == FILE_STATUS_READY and file_row.display_mode == DISPLAY_MODE_TEXT
 
 
+def serves_download(file_row: PDFDocumentFile) -> bool:
+    """Whether this ready file has a locally downloadable representation."""
+
+    return file_row.status == FILE_STATUS_READY and file_row.display_mode in (DISPLAY_MODE_LOCAL_PDF, DISPLAY_MODE_TEXT)
+
+
 def find_paper_file(document: PDFDocument, file_id: UUID) -> PDFDocumentFile | None:
     """The file with this id among this paper's own files; another paper's file, or one being removed, is never found."""
 
@@ -65,6 +71,10 @@ def viewer_file_refs(document: PDFDocument) -> list[ViewerFileRef]:
             # A file that is not ready may hold a placeholder page count.
             page_count=file_row.page_count if serves_pdf(file_row) else None,
             content_url=file_content_url(document.id, file_row.id) if serves_pdf(file_row) else None,
+            download_url=(
+                f"/api/weaviate/documents/{document.id}/files/{file_row.id}/download"
+                if serves_download(file_row) else None
+            ),
             text_url=file_text_url(document.id, file_row.id) if serves_text(file_row) else None,
         )
         for file_row in sorted(document.files, key=lambda file_row: file_row.tab_order)
