@@ -39,6 +39,7 @@ class PDFProcessingReceipt:
 
     def __init__(self, *, document_id: str) -> None:
         self.document_id = document_id
+        self._figure_locator_batch_count: int | None = None
         self._started_at = _utc_now()
         self._started_monotonic = time.monotonic()
         self._receipt: dict[str, Any] = {
@@ -59,6 +60,10 @@ class PDFProcessingReceipt:
             if value is not None:
                 selected[key] = deepcopy(value)
 
+    def record_figure_locator_batch_count(self, count: int) -> None:
+        """Record the number of planned batches before any batch can fail or be cancelled."""
+        self._figure_locator_batch_count = count
+
     def record_stage(
         self,
         stage: str,
@@ -76,6 +81,8 @@ class PDFProcessingReceipt:
             "completed_at": _isoformat(completed_at),
             "duration_ms": round(max(0.0, duration_ms), 1),
         }
+        if stage == "figure_locator" and self._figure_locator_batch_count is not None:
+            self._receipt["stages"][stage]["batch_count"] = self._figure_locator_batch_count
 
     def record_external_observation(self, observation: Mapping[str, Any]) -> None:
         started_at = observation.get("started_at")

@@ -61,7 +61,7 @@ from src.lib.openai_agents.config import (
     get_document_source_request_timeout_seconds,
 )
 from src.lib.pipeline.orchestrator import DocumentPipelineOrchestrator, ProcessingResult
-from src.lib.pipeline.processing_receipt import PDF_PROCESSING_RECEIPT_KEY
+from src.lib.pipeline.processing_receipt import PDF_PROCESSING_RECEIPT_KEY, PDFProcessingReceipt
 from src.lib.pipeline.tracker import PipelineTracker
 from src.lib.weaviate_client.documents import update_document_status_detailed
 from src.lib.weaviate_helpers import get_connection
@@ -312,15 +312,16 @@ def _format_conversion_wait_duration(seconds: float) -> str:
 
 
 @dataclass
-class _ConversionExecutionState:
-    """Task-local conversion execution state used to classify bounded timeouts accurately."""
+class _ProviderExecutionState:
+    """State shared with one provider job's timeout handler."""
 
     started_at: float
     ingesting_markdown: bool = False
+    receipt: PDFProcessingReceipt | None = None
 
 
-_CONVERSION_EXECUTION_STATE: contextvars.ContextVar[_ConversionExecutionState | None] = (
-    contextvars.ContextVar("provider_conversion_execution_state", default=None)
+_PROVIDER_EXECUTION_STATE: contextvars.ContextVar[_ProviderExecutionState | None] = (
+    contextvars.ContextVar("provider_execution_state", default=None)
 )
 
 
@@ -680,6 +681,8 @@ class UploadExecutionService:
 
     async def _execute_provider_markdown_bounded(self, request: ProviderMarkdownExecutionRequest) -> None:
         timeout_seconds = get_document_source_import_timeout_seconds()
+        state = _ProviderExecutionState(started_at=time.time())
+        state_token = _PROVIDER_EXECUTION_STATE.set(state)
         try:
             await asyncio.wait_for(
                 self._execute_provider_markdown_unbounded(request),
@@ -720,7 +723,10 @@ class UploadExecutionService:
                 request,
                 message=str(timeout_error),
                 stage=ProcessingStage.FAILED.value,
+                observability_receipt=state.receipt.finalize("failed") if state.receipt else None,
             )
+        finally:
+            _PROVIDER_EXECUTION_STATE.reset(state_token)
 
     @costed_document_processing
     async def execute_provider_conversion(
@@ -732,8 +738,8 @@ class UploadExecutionService:
 
     async def _execute_provider_conversion_bounded(self, request: ProviderConversionExecutionRequest) -> None:
         timeout_seconds = get_document_source_import_timeout_seconds()
-        state = _ConversionExecutionState(started_at=time.time())
-        state_token = _CONVERSION_EXECUTION_STATE.set(state)
+        state = _ProviderExecutionState(started_at=time.time())
+        state_token = _PROVIDER_EXECUTION_STATE.set(state)
         try:
             await asyncio.wait_for(
                 self._execute_provider_conversion_unbounded(request),
@@ -789,9 +795,10 @@ class UploadExecutionService:
                 request,
                 message=str(timeout_error),
                 stage=ProcessingStage.FAILED.value,
+                observability_receipt=state.receipt.finalize("failed") if state.receipt else None,
             )
         finally:
-            _CONVERSION_EXECUTION_STATE.reset(state_token)
+            _PROVIDER_EXECUTION_STATE.reset(state_token)
 
     async def _execute_provider_conversion_unbounded(
         self,
@@ -943,7 +950,7 @@ class UploadExecutionService:
                         request,
                         selected_artifact,
                     )
-                    state = _CONVERSION_EXECUTION_STATE.get()
+                    state = _PROVIDER_EXECUTION_STATE.get()
                     if state is not None:
                         state.ingesting_markdown = True
                     await self._execute_provider_markdown_unbounded(
@@ -1160,6 +1167,7 @@ class UploadExecutionService:
             )
             return
 
+        receipt: PDFProcessingReceipt | None = None
         provider: DocumentSourceProvider | None = None
         try:
             curator_token = (request.curator_token or "").strip()
@@ -1222,6 +1230,10 @@ class UploadExecutionService:
             if pdf_job_service.is_cancel_requested(job_id=request.job_id):
                 raise PDFCancellationError("Processing cancelled by user request")
             connection = get_connection()
+            receipt = PDFProcessingReceipt(document_id=request.document_id)
+            state = _PROVIDER_EXECUTION_STATE.get()
+            if state is not None:
+                state.receipt = receipt
             ingestion_result = await self._provider_markdown_ingestion(
                 ProviderMarkdownIngestionRequest(
                     document_id=request.document_id,
@@ -1236,6 +1248,7 @@ class UploadExecutionService:
                     filename=request.filename,
                     provider_figure_metadata=figure_metadata_entries,
                     caller_reports_figure_failure=True,
+                    receipt=receipt,
                 ),
                 weaviate_client=connection,
             )
@@ -1254,6 +1267,7 @@ class UploadExecutionService:
             await self._complete_main_paper(
                 request,
                 message="Processing completed",
+                observability_receipt=receipt.finalize("completed"),
                 conversion_requested=request.conversion_requested,
                 last_answer=request.last_conversion_answer,
             )
@@ -1291,6 +1305,7 @@ class UploadExecutionService:
                 await self._mark_cancelled_and_sync_tracker(
                     request,
                     reason=str(exc),
+                    observability_receipt=receipt.finalize("cancelled") if receipt else None,
                 )
             else:
                 await self._sync_provider_markdown_sql_failure(request, exc)
@@ -1298,6 +1313,7 @@ class UploadExecutionService:
                     request,
                     message=str(exc),
                     stage=ProcessingStage.FAILED.value,
+                    observability_receipt=receipt.finalize("failed") if receipt else None,
                     supplement_failure_reason=(
                         FileReason.LOGIN_EXPIRED.value
                         if isinstance(exc, DocumentSourceLoginExpired)

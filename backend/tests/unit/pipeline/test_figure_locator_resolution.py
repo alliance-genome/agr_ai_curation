@@ -1,5 +1,6 @@
 """Unit tests for ingestion-time figure locator resolution."""
 
+import asyncio
 import json
 from contextlib import nullcontext
 from pathlib import Path
@@ -412,6 +413,170 @@ async def test_selected_chunks_split_at_configured_prompt_char_budget(
     await locator.resolve_figure_locators(chunks)
 
     assert classified_batches == [["chunk-0"], ["chunk-1"]]
+
+
+@pytest.mark.asyncio
+async def test_parallel_batches_keep_chunk_order_and_annotations(monkeypatch):
+    monkeypatch.setenv("FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY", "2")
+    chunks = [_chunk(f"chunk-{i}", f"Figure {i}") for i in range(4)]
+    monkeypatch.setenv("FIGURE_LOCATOR_RESOLUTION_BATCH_MAX_CHARS", str(
+        len(locator._classifier_prompt([(chunks[0], chunks[0].content)]))
+    ))
+    last_started = asyncio.Event()
+    finished = []
+    active = peak = 0
+
+    async def classifier(batch, **_kwargs):
+        nonlocal active, peak
+        ((chunk, text),) = batch
+        active += 1
+        peak = max(peak, active)
+        if chunk is chunks[0]:
+            await last_started.wait()
+        if chunk is chunks[-1]:
+            last_started.set()
+        finished.append(chunk.chunk_index)
+        active -= 1
+        return locator.FigureLocatorBatchOutput(candidates=[
+            locator.FigureLocatorCandidateOutput(candidate_id="c0", mentions=[
+                locator.FigureLocatorMentionOutput(
+                    text=text, cardinality="single", kind="figure", number=str(chunk.chunk_index),
+                ),
+            ]),
+        ])
+
+    monkeypatch.setattr(locator, "_call_figure_locator_classifier", classifier)
+    counts = []
+    result = await asyncio.wait_for(
+        locator.resolve_figure_locators(chunks, record_batch_count=counts.append), timeout=5,
+    )
+    assert counts == [4]
+    assert peak == 2
+    assert finished == [1, 2, 3, 0]
+    assert result is chunks
+    assert [_resolution_for(chunk).annotations[0].canonical_reference for chunk in result] == [
+        "Figure 0", "Figure 1", "Figure 2", "Figure 3",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_loop", [False, True])
+async def test_imports_share_classifier_capacity(monkeypatch, separate_loop):
+    monkeypatch.setenv("FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY", "1")
+    owner_loop = asyncio.get_running_loop()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    started = []
+
+    async def classifier(batch, **_kwargs):
+        chunk = batch[0][0]
+        started.append(chunk.id)
+        if chunk.id == "chunk-1":
+            first_started.set()
+            await release_first.wait()
+        return _batch_result(["c0"]).final_output
+
+    monkeypatch.setattr(locator, "_call_figure_locator_classifier", classifier)
+    first = asyncio.create_task(locator.resolve_figure_locators([_chunk("chunk-1", "Figure 1")]))
+    await asyncio.wait_for(first_started.wait(), timeout=5)
+
+    async def second_import():
+        second = asyncio.create_task(locator.resolve_figure_locators([_chunk("chunk-2", "Figure 2")]))
+        try:
+            # Dispatch the import, then give its classifier worker a turn to acquire a slot.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert started == ["chunk-1"]
+        finally:
+            owner_loop.call_soon_threadsafe(release_first.set)
+        await second
+
+    if separate_loop:
+        await asyncio.wait_for(asyncio.to_thread(asyncio.run, second_import()), timeout=5)
+    else:
+        await asyncio.wait_for(second_import(), timeout=5)
+    await first
+    assert started == ["chunk-1", "chunk-2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permit_granted", [False, True])
+async def test_cancelling_waiter_releases_exactly_one_slot(permit_granted):
+    slots = locator._ClassifierSlots()
+    entered = asyncio.Event()
+
+    async def waiting_import():
+        entered.set()
+        async with slots.slot(1):
+            pytest.fail("Cancelled import started a classifier")
+
+    async with slots.slot(1):
+        waiter = asyncio.create_task(waiting_import())
+        await entered.wait()
+        if not permit_granted:
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+    if permit_granted:
+        # The releasing task has granted the permit, but the waiter has not resumed.
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    async with asyncio.timeout(5), slots.slot(1):
+        another = asyncio.create_task(waiting_import())
+        await asyncio.sleep(0)
+        assert not another.done()
+        another.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await another
+
+
+@pytest.mark.asyncio
+async def test_exhausted_batch_cancels_and_drains_siblings(contract_runner, contract_reports, monkeypatch):
+    monkeypatch.setenv("FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY", "2")
+    chunks = [_chunk(f"chunk-{i}", f"Figure {i}") for i in range(3)]
+    monkeypatch.setattr(locator, "_batch_candidates", lambda candidates, **kw: [[c] for c in candidates])
+    sibling_started = asyncio.Event()
+    sibling_drained = asyncio.Event()
+    runner, _ = contract_runner
+
+    async def run(agent, prompt, **_kwargs):
+        if "Figure 0" in prompt:
+            await sibling_started.wait()
+            return _batch_result([])
+        assert "Figure 1" in prompt
+        sibling_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await asyncio.sleep(0)
+            sibling_drained.set()
+
+    runner.side_effect = run
+    counts = []
+    with pytest.raises(ValueError, match="exact candidate_id batch contract") as raised:
+        await asyncio.wait_for(locator.resolve_figure_locators(chunks, record_batch_count=counts.append), 5)
+    assert counts == [3]
+    assert sibling_drained.is_set()
+    assert runner.await_count == 3  # Two attempts on the failed batch and one cancelled sibling.
+    assert getattr(raised.value, "_ai_curation_sentry_captured", False)
+    contract_reports.assert_called_once()
+
+    # The next import can acquire both released slots.
+    runner.side_effect = None
+    runner.return_value = _batch_result(["c0"])
+    await asyncio.wait_for(locator.resolve_figure_locators(chunks), 5)
+
+
+@pytest.mark.asyncio
+async def test_no_candidates_records_zero_batches(monkeypatch):
+    classifier = AsyncMock()
+    monkeypatch.setattr(locator, "_call_figure_locator_classifier", classifier)
+    counts = []
+    await locator.resolve_figure_locators([_chunk("chunk-0", "Plain text.")], record_batch_count=counts.append)
+    assert counts == [0]
+    classifier.assert_not_awaited()
 
 
 @pytest.mark.asyncio

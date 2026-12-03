@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, get_type_hints
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -766,6 +766,7 @@ async def test_execute_provider_markdown_downloads_with_curator_token_and_marks_
         {
             "job_id": "job-provider",
             "message": "Processing completed",
+            "metadata": {"pdf_processing_receipt": ANY},
         }
     ]
 
@@ -1146,7 +1147,7 @@ async def test_execute_provider_conversion_polls_then_ingests_main_markdown(monk
             "conversion_job_id": "abc-job-1",
         }
     }
-    assert completed_events == [{"job_id": "job-conversion", "message": "Processing completed"}]
+    assert completed_events == [{"job_id": "job-conversion", "message": "Processing completed", "metadata": {"pdf_processing_receipt": ANY}}]
 
 
 @pytest.mark.asyncio
@@ -2192,9 +2193,10 @@ async def test_execute_provider_markdown_times_out_and_marks_failed(monkeypatch,
     failed_events = []
     sql_failures = []
 
-    async def _ingest(_request, *, weaviate_client):
-        del weaviate_client
-        await asyncio.sleep(10)
+    async def _ingest(request, *, weaviate_client):
+        with request.receipt.observe_stage("figure_locator"):
+            request.receipt.record_figure_locator_batch_count(3)
+            await asyncio.sleep(10)
 
     async def _sync_sql_failure(self, request, exc):
         sql_failures.append((request.document_id, str(exc)))
@@ -2246,10 +2248,16 @@ async def test_execute_provider_markdown_times_out_and_marks_failed(monkeypatch,
     assert sql_failures == [
         ("doc-provider", "Provider Markdown import exceeded 0.01 seconds")
     ]
+    receipt = failed_events[0]["metadata"]["pdf_processing_receipt"]
+    assert receipt["outcome"] == "failed"
+    assert receipt["stages"]["figure_locator"]["batch_count"] == 3
+    assert receipt["stages"]["figure_locator"]["status"] == "failed"
+    assert receipt["stages"]["embedding_storage"]["status"] == "not_started"
     assert failed_events == [
         {
             "job_id": "job-provider",
             "message": "Provider Markdown import exceeded 0.01 seconds",
+            "metadata": {"pdf_processing_receipt": receipt},
             "stage": ProcessingStage.FAILED.value,
         }
     ]
@@ -2838,6 +2846,7 @@ async def test_execute_provider_markdown_tracker_completed_failure_does_not_fail
         {
             "job_id": "job-provider",
             "message": "Processing completed",
+            "metadata": {"pdf_processing_receipt": ANY},
         }
     ]
     assert failed_events == []
@@ -3439,7 +3448,7 @@ async def test_main_import_that_abc_converts_in_eleven_minutes_completes(monkeyp
 
     assert outcomes["failed"] == []
     assert outcomes["completed"] == [
-        {"job_id": "job-conversion", "message": "Processing completed"}
+        {"job_id": "job-conversion", "message": "Processing completed", "metadata": {"pdf_processing_receipt": ANY}}
     ]
     assert ingested == ["doc-conversion"]
     # KANBAN-2191 / ALL-1725: one on-demand request (this import had not sent one),
@@ -3981,7 +3990,7 @@ async def test_a_ready_main_paper_completes_its_import_job_and_its_supplements_g
             "document_id": "doc-job-provider",
             "user_id": 42,
             "message": "Processing completed",
-            "metadata": None,
+            "metadata": {"pdf_processing_receipt": ANY},
         }
     ]
     assert [job_id for job_id, _run, _outcomes in started] == ["stage-job-1"]
@@ -5059,7 +5068,7 @@ async def test_markdown_import_completes_when_close_and_reporting_fail(monkeypat
 
     reporter.assert_called_once()
     assert reporter.call_args.kwargs["operation"] == "provider_markdown_close_failed"
-    completed.assert_called_once_with(job_id=request.job_id, message="Processing completed")
+    completed.assert_called_once_with(job_id=request.job_id, message="Processing completed", metadata={"pdf_processing_receipt": ANY})
     assert failed == []
 
 
@@ -5249,7 +5258,7 @@ async def test_main_paper_converted_text_size_boundaries(
     if should_succeed:
         assert len(ingested) == 1
         assert ingested[0][0].markdown == payload.decode("utf-8")
-        assert completed == [{"job_id": request.job_id, "message": "Processing completed"}]
+        assert completed == [{"job_id": request.job_id, "message": "Processing completed", "metadata": {"pdf_processing_receipt": ANY}}]
         assert failed == []
         assert sql_failures == []
     else:
@@ -5444,7 +5453,7 @@ async def test_main_paper_streamed_abc_download_stops_reading_past_limit(
         assert stream.reads == 2
         assert len(ingested) == 1
         assert len(ingested[0].markdown.encode("utf-8")) == 1_000_000
-        assert completed == [{"job_id": request.job_id, "message": "Processing completed"}]
+        assert completed == [{"job_id": request.job_id, "message": "Processing completed", "metadata": {"pdf_processing_receipt": ANY}}]
         assert failed == []
         assert sql_failures == []
     elif mode == "overflow_stream":

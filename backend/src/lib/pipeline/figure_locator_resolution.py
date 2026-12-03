@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -63,6 +68,51 @@ _CLASSIFIER_PROMPT_PREFIX = (
 FigureLocatorCandidate = tuple[DocumentChunk, str]
 
 
+class _ClassifierSlots:
+    """Share permits between event loops without blocking their threads."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active = 0
+        self._waiters: deque[Future[None]] = deque()
+
+    @asynccontextmanager
+    async def slot(self, limit: int) -> AsyncIterator[None]:
+        waiter = None
+        with self._lock:
+            if self._active < limit:
+                self._active += 1
+            else:
+                waiter = Future[None]()
+                self._waiters.append(waiter)
+        if waiter is not None:
+            try:
+                # Only the lock holder can cancel or grant a queued permit.
+                await asyncio.shield(asyncio.wrap_future(waiter))
+            except asyncio.CancelledError:
+                with self._lock:
+                    if waiter.done():
+                        self._release_locked()
+                    else:
+                        self._waiters.remove(waiter)
+                        waiter.cancel()
+                raise
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._release_locked()
+
+    def _release_locked(self) -> None:
+        if self._waiters:
+            self._waiters.popleft().set_result(None)
+        else:
+            self._active -= 1
+
+
+_classifier_slots = _ClassifierSlots()
+
+
 class FigureLocatorMentionOutput(BaseModel):
     """One semantic locator expression returned verbatim by the classifier.
 
@@ -94,6 +144,7 @@ async def resolve_figure_locators(
     chunks: list[DocumentChunk],
     *,
     provider_figure_metadata: Sequence[Mapping[str, object]] | None = None,
+    record_batch_count: Callable[[int], None] | None = None,
 ) -> list[DocumentChunk]:
     """Annotate final chunks before storage and return the same ordered list.
 
@@ -132,48 +183,81 @@ async def resolve_figure_locators(
         if should_classify:
             candidates.append((chunk, candidate_text))
 
-    if not candidates:
-        return chunks
+    if len({chunk.id for chunk, _ in candidates}) != len(candidates):
+        raise ValueError("figure locator input contains duplicate candidate IDs")
 
     from src.lib.openai_agents.config import (
         get_figure_locator_resolution_batch_max_chars,
+        get_figure_locator_resolution_max_concurrency,
     )
 
-    for batch in _batch_candidates(
+    batches = _batch_candidates(
         candidates,
         max_prompt_chars=get_figure_locator_resolution_batch_max_chars(),
-    ):
-        output = await _call_figure_locator_classifier(
-            batch,
-            model_name=model_name,
-            reasoning_effort=reasoning_effort,
-        )
-        outputs_by_id = _validated_outputs_by_id(output, batch)
+    )
+    if record_batch_count is not None:
+        record_batch_count(len(batches))
+    limit = get_figure_locator_resolution_max_concurrency()
+    pending = iter(batches)
+    workers: list[asyncio.Task[None]] = []
+    failure: Exception | asyncio.CancelledError | None = None
 
-        for position, (chunk, _candidate_text) in enumerate(batch):
-            result = outputs_by_id[_short_candidate_id(position)]
-            annotations = _map_mentions_to_chunk(
-                chunk.content,
-                result.mentions,
-                allowed_ranges=_provider_semantic_ranges(chunk),
-            )
-            if annotations is None:
-                _set_resolution(
-                    chunk,
-                    status="uncertain",
-                    annotations=[],
-                    model_name=model_name,
-                    reasoning_effort=reasoning_effort,
-                )
-            else:
-                _set_resolution(
-                    chunk,
-                    status="resolved",
-                    annotations=annotations,
-                    model_name=model_name,
-                    reasoning_effort=reasoning_effort,
-                )
+    async def classify_batches() -> None:
+        nonlocal failure
+        try:
+            for batch in pending:
+                async with _classifier_slots.slot(limit):
+                    await _resolve_batch(batch, model_name=model_name, reasoning_effort=reasoning_effort)
+        except (Exception, asyncio.CancelledError) as exc:
+            if failure is None:
+                failure = exc
+                # Stop siblings before yielding. Only the import owner propagates
+                # the terminal error, after the group has drained SDK cleanup.
+                for worker in workers:
+                    if worker is not asyncio.current_task() and not worker.cancelling():
+                        worker.cancel()
+
+    async with asyncio.TaskGroup() as group:
+        for _ in range(min(limit, len(batches))):
+            workers.append(group.create_task(classify_batches()))
+    if failure is not None:
+        raise failure
     return chunks
+
+
+async def _resolve_batch(
+    batch: Sequence[FigureLocatorCandidate], *, model_name: str, reasoning_effort: ReasoningEffort,
+) -> None:
+    output = await _call_figure_locator_classifier(
+        batch,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+    )
+    outputs_by_id = _validated_outputs_by_id(output, batch)
+
+    for position, (chunk, _candidate_text) in enumerate(batch):
+        result = outputs_by_id[_short_candidate_id(position)]
+        annotations = _map_mentions_to_chunk(
+            chunk.content,
+            result.mentions,
+            allowed_ranges=_provider_semantic_ranges(chunk),
+        )
+        if annotations is None:
+            _set_resolution(
+                chunk,
+                status="uncertain",
+                annotations=[],
+                model_name=model_name,
+                reasoning_effort=reasoning_effort,
+            )
+        else:
+            _set_resolution(
+                chunk,
+                status="resolved",
+                annotations=annotations,
+                model_name=model_name,
+                reasoning_effort=reasoning_effort,
+            )
 
 
 def is_figure_locator_candidate(text: str) -> bool:
@@ -197,9 +281,6 @@ async def _call_figure_locator_classifier(
         get_model_for_agent,
     )
     from src.lib.openai_agents.runner import run_agent_with_owned_openai_resources
-
-    if len({chunk.id for chunk, _ in candidates}) != len(candidates):
-        raise ValueError("figure locator input contains duplicate candidate IDs")
 
     settings = build_model_settings(
         model_name,

@@ -27,6 +27,7 @@ from src.lib.observability.sentry import application_owned_terminal_failure_capt
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.pipeline.orchestrator import ProcessingResult
+from src.lib.pipeline.processing_receipt import PDFProcessingReceipt
 from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.storage_permissions import ensure_writable_directory
 from src.models.pipeline import ProcessingStage
@@ -97,6 +98,7 @@ class ProviderMarkdownIngestionRequest:
     strategy: ChunkingStrategy | None = None
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = ()
     caller_reports_figure_failure: bool = False
+    receipt: PDFProcessingReceipt | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +156,7 @@ async def ingest_provider_markdown_document(
     stages_completed: list[ProcessingStage] = []
     strategy = request.strategy or ChunkingStrategy.get_research_strategy()
     document_id = _require_non_empty("document_id", request.document_id)
+    receipt = request.receipt or PDFProcessingReceipt(document_id=document_id)
     user_id = _require_non_empty("user_id", request.user_id)
     owner_user_id = _require_positive_int(
         "document_owner_user_id", request.document_owner_user_id
@@ -219,7 +222,8 @@ async def ingest_provider_markdown_document(
             owner_user_id=owner_user_id,
             weaviate_client=weaviate_client,
             strategy=strategy,
-            sectioning=model_sections(document_id),
+            sectioning=model_sections(document_id, receipt=receipt),
+            receipt=receipt,
             provider_figure_metadata=request.provider_figure_metadata,
             caller_reports_figure_failure=request.caller_reports_figure_failure,
         )
@@ -239,6 +243,7 @@ async def ingest_provider_markdown_document(
             total_chunks=chunk_count,
             total_embeddings=chunk_count,
             duration_seconds=duration_seconds,
+            observability_receipt=receipt.finalize("completed"),
         )
         return ProviderMarkdownIngestionResult(
             processing_result=processing_result,
@@ -270,7 +275,7 @@ async def ingest_provider_markdown_document(
 FileSectioning = Callable[[list[dict[str, Any]]], Awaitable[tuple[list[dict[str, Any]], Any]]]
 
 
-def model_sections(document_id: str) -> FileSectioning:
+def model_sections(document_id: str, *, receipt: PDFProcessingReceipt | None = None) -> FileSectioning:
     """Sections from the hierarchy model, for a paper's main file.
 
     A model or storage failure leaves the elements flat and is reported, as before.
@@ -280,7 +285,8 @@ def model_sections(document_id: str) -> FileSectioning:
         try:
             from src.lib.pipeline.hierarchy_resolution import resolve_document_hierarchy
 
-            return await resolve_document_hierarchy(elements)
+            with receipt.observe_stage("hierarchy") if receipt else nullcontext():
+                return await resolve_document_hierarchy(elements)
         except Exception as exc:
             _report_hierarchy_failure(exc, document_id)
             return elements, None
@@ -318,6 +324,7 @@ async def prepare_file_pieces(
     document_id: str,
     sectioning: FileSectioning,
     strategy: ChunkingStrategy,
+    receipt: PDFProcessingReceipt | None = None,
     stage_checkpoint: Callable[[str], Awaitable[None]] | None = None,
 ) -> PreparedFile:
     """Section and chunk one file's elements. Nothing is stored."""
@@ -332,7 +339,8 @@ async def prepare_file_pieces(
     sectioned, hierarchy_metadata = await sectioning(elements)
     if stage_checkpoint is not None:
         await stage_checkpoint("chunking")
-    chunks = await chunk_parsed_document(sectioned, strategy, document_id)
+    with receipt.observe_stage("chunking") if receipt else nullcontext():
+        chunks = await chunk_parsed_document(sectioned, strategy, document_id)
     return PreparedFile(
         elements=sectioned, chunks=chunks, text_bytes=text_bytes, hierarchy_metadata=hierarchy_metadata,
     )
@@ -348,6 +356,7 @@ async def store_file_pieces(
     added_to_finished_paper: bool,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
     caller_reports_figure_failure: bool = False,
+    receipt: PDFProcessingReceipt | None = None,
     stage_checkpoint: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[int, int]:
     """Reserve the file's piece range and store its pieces there; returns the range.
@@ -373,15 +382,20 @@ async def store_file_pieces(
         if stage_checkpoint is not None:
             await stage_checkpoint("figure_locators")
         with (
+            receipt.observe_stage("figure_locator") if receipt else nullcontext(),
             application_owned_terminal_failure_capture(sdk_exceptions=True)
             if caller_reports_figure_failure else nullcontext()
         ):
-            chunks = await resolve_figure_locators(chunks, provider_figure_metadata=provider_figure_metadata)
+            chunks = await resolve_figure_locators(
+                chunks, provider_figure_metadata=provider_figure_metadata,
+                record_batch_count=receipt.record_figure_locator_batch_count if receipt else None,
+            )
     if stage_checkpoint is not None:
         await stage_checkpoint("vector_storage")
     range_end = range_start + len(chunks) - 1
     store = store_added_file_pieces if added_to_finished_paper else store_to_weaviate
-    await store(chunks, document_id, weaviate_client, user_id, chunk_range=(range_start, range_end))
+    with receipt.observe_stage("embedding_storage") if receipt else nullcontext():
+        await store(chunks, document_id, weaviate_client, user_id, chunk_range=(range_start, range_end))
     return range_start, range_end
 
 
@@ -397,6 +411,7 @@ async def index_owned_document_elements(
     sectioning: FileSectioning,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
     caller_reports_figure_failure: bool = False,
+    receipt: PDFProcessingReceipt | None = None,
     stage_checkpoint: Callable[[str], Awaitable[None]] | None = None,
 ) -> int:
     """Index one main file of a paper: sections, chunking, figures and vector storage.
@@ -412,7 +427,7 @@ async def index_owned_document_elements(
 
     prepared = await prepare_file_pieces(
         elements, document_id=document_id, sectioning=sectioning, strategy=strategy,
-        stage_checkpoint=stage_checkpoint,
+        stage_checkpoint=stage_checkpoint, receipt=receipt,
     )
     if prepared.hierarchy_metadata:
         try:
@@ -424,7 +439,7 @@ async def index_owned_document_elements(
     await store_file_pieces(
         prepared, document_id=document_id, file_id=file_id, user_id=user_id,
         weaviate_client=weaviate_client, added_to_finished_paper=False,
-        provider_figure_metadata=provider_figure_metadata, stage_checkpoint=stage_checkpoint,
+        provider_figure_metadata=provider_figure_metadata, stage_checkpoint=stage_checkpoint, receipt=receipt,
         caller_reports_figure_failure=caller_reports_figure_failure,
     )
     await asyncio.to_thread(mark_file_ready, file_id, text_bytes=prepared.text_bytes)
