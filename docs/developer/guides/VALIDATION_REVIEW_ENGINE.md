@@ -150,7 +150,11 @@ fixtures exercise these contracts. The delivery lease defaults to 60 seconds.
 
 Packets pin original extraction, complete fact references, decisions, prerequisites
 and budget snapshots. `read_validation_history` returns canonical ASCII JSON byte
-ranges with exact SHA and continuation offset; concatenate all content pages.
+ranges. Concatenate the pages using their continuation offsets. For selected
+projections, the page SHA identifies the listed fact and every continuation uses
+that SHA. The pages contain the approved envelope, complete manifest and revision.
+The reader verifies the fact before following its checkpoint and verifies the
+reconstructed content against the checkpoint's payload SHA.
 `fact_id=baseline` reads the bound artifact's immutable original. Paging has no
 separate total-data cap and never truncates the stored body. General reviewer tool allowances and the fixed deadline still apply during an
 active review; provider usage is metered without a cumulative token ceiling.

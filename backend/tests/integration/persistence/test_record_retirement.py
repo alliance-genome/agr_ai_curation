@@ -496,6 +496,23 @@ async def test_old_publication_without_record_counts_remains_finalizable(planned
     assert exact.extracted_objects == read.extracted_objects
     assert projection.read_published_projection(item.scope, ref, finalized=True)[0] == read
 
+    # Review packet references page both generations after later saves.
+    import json
+    from src.lib.validation_review import reads
+    for reference in (ref, first):
+        chunks = []
+        offset = 0
+        while offset is not None:
+            page = reads.read(item.scope, item.ep, fact_id=reference["fact_id"],
+                              sha256=reference["body_sha256"], offset=offset)
+            assert page["sha256"] == reference["body_sha256"]
+            chunks.append(page["content"])
+            offset = page["next_offset"]
+        detail = json.loads("".join(chunks))
+        assert detail["envelope_revision"] == reference["envelope_revision"]
+        assert detail["manifest"] == manifest
+        assert detail["projection"]["extracted_objects"] == envelope.model_dump(mode="json")["extracted_objects"]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("planned", ["three"], indirect=True)

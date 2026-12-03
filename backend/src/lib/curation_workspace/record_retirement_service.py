@@ -33,14 +33,11 @@ def listing(db, session_id):
 
 
 def detail(db, envelope_id, *, owner_id, fact_id, sha256, offset):
-    from src.lib.validation_review.reads import exact_page
+    from src.lib.validation_review.reads import exact_fact_page
     from src.lib.validation_review.policy import ReviewLimits
     _, _, _, artifact_id = binding(db, envelope_id, owner_id)
     fact = store._fact(db, artifact_id, fact_id)
-    if fact.body_sha != sha256:
-        raise store.HistoryConflict("Historical reference changed")
-    return exact_page(store._content(db, fact), fact_id=fact_id, sha256=sha256,
-                      offset=offset, limit=ReviewLimits.configured().packet_bytes)
+    return exact_fact_page(db, fact, sha256=sha256, offset=offset, limit=ReviewLimits.configured().packet_bytes)
 
 
 def restore(envelope_id, *, owner_id, request, groups):

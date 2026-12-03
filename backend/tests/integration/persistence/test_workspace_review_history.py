@@ -92,6 +92,13 @@ def test_history_is_owned_paged_and_read_only(scope, scenario, candidate, monkey
             sha256=page["baseline"]["sha256"],
         )
         assert "eco:1" in baseline["content"]
+        ref = scenario.env.metadata["selected_projection"]
+        publication = history.history_detail(db, cid, owner_id=scope.owner_id,
+                                             fact_id=ref["fact_id"], sha256=ref["body_sha256"])
+        assert publication["sha256"] == ref["body_sha256"]
+        assert json.loads(publication["content"])["projection"]["extracted_objects"] == (
+            scenario.env.model_dump(mode="json")["extracted_objects"]
+        )
         assert db.scalar(select(func.count()).select_from(ValidationFact)) == before
         with pytest.raises(h.HistoryAccessError):
             history.history_page(db, cid, owner_id="another-user")

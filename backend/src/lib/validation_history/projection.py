@@ -257,8 +257,8 @@ def read_dispatch_source(binding, envelope):
         return source_envelope_in_transaction(db, binding.scope, binding.artifact_id, envelope)
 
 
-def _publication_body(db, fact):
-    body = store._content(db, fact)
+def publication_payload(db, body):
+    """Resolve the stored fact body to its immutable envelope, manifest and revision."""
     # ALL-1600: publications from before v0.13 stored the same payload inline.
     return body if "projection" in body else read_checkpoint_body(db, body["checkpoint_sha256"])
 
@@ -306,7 +306,7 @@ def pin_publication_in_transaction(
     if fact is not None:
         # An identical retry keeps its original predecessor even after a later publication.
         if fact.kind != "selected_projection" or (
-            store.snapshot_sha256(_publication_body(db, fact))
+            store.snapshot_sha256(publication_payload(db, store._shared_content(db, fact)))
             != store.snapshot_sha256(sanitize_persisted_json_value(payload, jsonb_numbers=True))
         ):
             raise store.HistoryConflict("History operation was reused with different immutable content")
@@ -351,7 +351,7 @@ def read_published_projection_in_transaction(db, scope, reference, *, current=Fa
     fact = store._fact(db, artifact_id, reference["fact_id"], kind="selected_projection")
     if fact.body_sha != reference["body_sha256"]:
         raise store.HistoryConflict("Published projection hash mismatch")
-    body = _publication_body(db, fact)
+    body = publication_payload(db, store._shared_content(db, fact))
     manifest = body["manifest"]
     if reference.get("envelope_revision") != body["envelope_revision"]:
         raise store.HistoryConflict("Published envelope revision mismatch")

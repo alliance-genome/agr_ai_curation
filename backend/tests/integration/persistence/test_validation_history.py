@@ -133,6 +133,21 @@ def test_baseline_and_inputs_are_frozen_before_call_and_survive_outer_rollback(s
         )
 
 
+def test_target_with_exponent_number_keeps_one_identity_on_exact_read_and_retry(scope):
+    import json
+    from src.lib.validation_review.reads import exact_page
+
+    aid = artifact(scope)
+    original = {"value": 1e23}
+    target_id = h.register_target(scope, aid, identity="numeric", original=original)
+    fact = h.read_fact(scope, aid, target_id)
+    page = exact_page(fact["content"], fact_id=target_id, sha256=fact["sha256"], offset=0, limit=1024)
+    assert page["next_offset"] is None
+    assert json.loads(page["content"]) == {"value": 10**23}
+    assert h.canonical(original)[0] == page["sha256"]
+    assert h.register_target(scope, aid, identity="numeric", original=original) == target_id
+
+
 def test_identical_answers_distinct_attempts_duplicate_completion_and_conflict(scope):
     aid = artifact(scope)
     tid = target(scope, aid)

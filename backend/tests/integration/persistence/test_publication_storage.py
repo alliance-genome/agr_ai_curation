@@ -160,7 +160,9 @@ def test_retirement_insertion_and_edit_do_not_copy_intervening_records(scope):
 
         # An imported full checkpoint is identified by the original input hash.
         # Its working copy has already made the JSONB round trip.
-        imported = store._body(db, before)
+        imported = store.snapshot_sha256(before)
+        db.add(ValidationBody(sha256=imported, content=before))
+        db.flush()
         working = read_checkpoint_body(db, imported)
         continued = write_checkpoint_body(db, after, previous_sha=imported, previous_payload=working)
         assert read_checkpoint_body(db, continued) == read_checkpoint_body(db, delta)

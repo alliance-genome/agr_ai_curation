@@ -67,7 +67,7 @@ class HistoryScope:
             UUID(self.document_id)
 
 
-def _canonical_json(value: Any) -> str:
+def canonical_json(value: Any) -> str:
     return json.dumps(
         value,
         sort_keys=True,
@@ -79,11 +79,16 @@ def _canonical_json(value: Any) -> str:
 
 def snapshot_sha256(value: Any) -> str:
     """Hash an already normalized JSON value without creating another snapshot."""
-    return sha256(_canonical_json(value).encode()).hexdigest()
+    return sha256(canonical_json(value).encode()).hexdigest()
+
+
+def _persisted_json(value: dict[str, Any]) -> str:
+    """Encode the representation that a JSONB round trip will return."""
+    return canonical_json(sanitize_persisted_json_value(value, jsonb_numbers=True))
 
 
 def canonical(value: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    encoded = _canonical_json(sanitize_persisted_json_value(value))
+    encoded = _persisted_json(value)
     return sha256(encoded.encode()).hexdigest(), json.loads(encoded)
 
 
@@ -302,7 +307,7 @@ def read_archived_checkpoint(scope, artifact_id, *, envelope_id, revision):
 
 
 def _body(db, value: dict[str, Any]) -> str:
-    encoded = _canonical_json(sanitize_persisted_json_value(value))
+    encoded = _persisted_json(value)
     digest = sha256(encoded.encode()).hexdigest()
     # Bind the exact serialized JSON as text. The destination column parses it
     # on insert, so SQLAlchemy need not serialize a second in-memory snapshot.
@@ -312,7 +317,7 @@ def _body(db, value: dict[str, Any]) -> str:
         .on_conflict_do_nothing()
         .returning(ValidationBody.sha256)
     )
-    if inserted is None and db.get(ValidationBody, digest).content != json.loads(encoded):
+    if inserted is None and canonical_json(db.get(ValidationBody, digest).content) != encoded:
         raise HistoryConflict("History content identity conflict")
     return digest
 
