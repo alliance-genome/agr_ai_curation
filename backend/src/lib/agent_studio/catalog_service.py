@@ -23,8 +23,9 @@ import logging
 import sys
 from pathlib import Path
 from functools import lru_cache
+from threading import Lock
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
 from datetime import datetime
 from dataclasses import dataclass, replace
 from uuid import uuid4
@@ -64,6 +65,9 @@ from .flow_agent_policy import flow_palette_show_in_palette
 from .agent_identity import (
     require_canonical_agent_identity,
 )
+
+if TYPE_CHECKING:
+    from src.lib.packages.package_runner import PackageToolRunner
 
 logger = logging.getLogger(__name__)
 _HOST_RUNTIME_SRC_DIR = Path(__file__).resolve().parents[2]
@@ -655,12 +659,28 @@ def _get_package_tool_binding(tool_id: str):
     return _load_package_tool_registry().get(tool_id)
 
 
-@lru_cache(maxsize=1)
-def _get_package_tool_runner():
-    """Create a package tool runner bound to the merged runtime registry."""
-    from src.lib.packages.package_runner import PackageToolRunner
+_package_tool_runner: "PackageToolRunner | None" = None
+_package_tool_runner_lock = Lock()
 
-    return PackageToolRunner(tool_registry=_load_package_tool_registry())
+
+def _get_package_tool_runner() -> "PackageToolRunner":
+    """Share one bounded worker pool across package-backed tools."""
+    global _package_tool_runner
+    with _package_tool_runner_lock:
+        if _package_tool_runner is None:
+            from src.lib.packages.package_runner import PackageToolRunner
+
+            _package_tool_runner = PackageToolRunner(tool_registry=_load_package_tool_registry())
+        return _package_tool_runner
+
+
+def close_package_tool_runner() -> None:
+    """Close the initialized pool without creating one during shutdown."""
+    global _package_tool_runner
+    with _package_tool_runner_lock:
+        if _package_tool_runner is not None:
+            _package_tool_runner.close()
+            _package_tool_runner = None
 
 
 def _extend_sys_path_for_package(package: Any) -> None:
@@ -865,12 +885,9 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
             else {}
         )
         request_context = _current_package_tool_request_context()
-        execute_kwargs = {
-            "kwargs": decoded_kwargs,
-            "context": {
-                **_binding_context_payload(binding, execution_context),
-                **request_context,
-            },
+        tool_context = {
+            **_binding_context_payload(binding, execution_context),
+            **request_context,
         }
         scope = (
             execution_context.user_id, execution_context.document_id,
@@ -894,7 +911,8 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
             result = await asyncio.to_thread(
                 runner.execute_tool,
                 tool_id,
-                **execute_kwargs,
+                kwargs=decoded_kwargs,
+                context=tool_context,
             )
         except (RuntimeError, OSError) as exc:
             if not _is_thread_exhaustion_error(exc):
@@ -906,7 +924,8 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
             )
             result = runner.execute_tool(
                 tool_id,
-                **execute_kwargs,
+                kwargs=decoded_kwargs,
+                context=tool_context,
             )
         if not result.ok:
             error_message = result.error.message if result.error else "Unknown package tool error"
@@ -1252,10 +1271,10 @@ TOOL_BINDINGS = _LazyDictProxy(_build_tool_bindings)
 
 def clear_package_tool_runtime_caches() -> None:
     """Reset cached package-tool loaders and lazy registries for tests/runtime refresh."""
-    for cached_func in (_load_package_tool_registry, _get_package_tool_runner):
-        cache_clear = getattr(cached_func, "cache_clear", None)
-        if callable(cache_clear):
-            cache_clear()
+    cache_clear = getattr(_load_package_tool_registry, "cache_clear", None)
+    if callable(cache_clear):
+        cache_clear()
+    close_package_tool_runner()
 
     for registry in (TOOL_REGISTRY, METHOD_TOOL_ENTRIES, TOOL_BINDINGS):
         reset = getattr(registry, "reset", None)

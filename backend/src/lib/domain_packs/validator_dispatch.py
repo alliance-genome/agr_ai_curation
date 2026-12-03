@@ -2441,10 +2441,6 @@ def _configure_accepted_finalization_stop(
 ) -> None:
     """Let the SDK finish with the result accepted by our mandatory finalizer."""
     from agents.agent import ToolsToFinalOutputResult
-    from src.lib.openai_agents.config import get_validator_stop_after_accepted_finalization
-
-    if not get_validator_stop_after_accepted_finalization():
-        return
 
     def finish_when_accepted(_context, _tool_results):
         if batch:

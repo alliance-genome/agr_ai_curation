@@ -580,14 +580,28 @@ class TestLifespan:
     @pytest.mark.asyncio
     @patch("main.WeaviateConnection")
     @patch("main.initialize_weaviate_collections")
-    async def test_cleanup_on_shutdown(self, mock_init, mock_conn_cls):
+    async def test_cleanup_on_shutdown(self, mock_init, mock_conn_cls, monkeypatch):
+        from src.lib.agent_studio import catalog_service
+        from src.lib.packages import package_runner
+
+        create_runner = MagicMock()
+        monkeypatch.setattr(package_runner, "PackageToolRunner", create_runner)
+        monkeypatch.setattr(catalog_service, "_load_package_tool_registry", MagicMock())
+        catalog_service.close_package_tool_runner()
+        create_runner.assert_not_called()
+
         connection, _ = make_connection()
         mock_conn_cls.return_value = connection
 
         app = FastAPI()
 
         async with _main_module().lifespan(app):
-            pass
+            retained = catalog_service._get_package_tool_runner()
+            assert catalog_service._get_package_tool_runner() is retained
+
+        create_runner.assert_called_once()
+        create_runner.return_value.close.assert_called_once_with()
+        assert catalog_service._package_tool_runner is None
 
         connection.close.assert_awaited_once()
 

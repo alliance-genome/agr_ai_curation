@@ -369,24 +369,9 @@ def test_package_runner_returns_execution_failure(monkeypatch, tmp_path):
 
 def test_package_runner_returns_bad_runner_response(monkeypatch, tmp_path):
     runner = _build_runner(monkeypatch, tmp_path)
-    original_run = subprocess.run
-
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        if (
-            isinstance(command, list)
-            and len(command) == 2
-            and command[1].endswith("package_runner_entrypoint.py")
-        ):
-            return subprocess.CompletedProcess(
-                args=command,
-                returncode=0,
-                stdout="not-json",
-                stderr="",
-            )
-        return original_run(*args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    entrypoint = tmp_path / "invalid_reply.py"
+    entrypoint.write_text('import sys\nfor line in sys.stdin: print("not-json", flush=True)\n')
+    runner._entrypoint_path = entrypoint
 
     result = runner.execute_tool("echo_value", kwargs={"value": "hello"})
 
@@ -398,25 +383,11 @@ def test_package_runner_returns_bad_runner_response(monkeypatch, tmp_path):
 
 def test_package_runner_returns_timeout_failure(monkeypatch, tmp_path):
     runner = _build_runner(monkeypatch, tmp_path)
-    original_run = subprocess.run
 
-    def fake_run(*args, **kwargs):
-        command = args[0]
-        if (
-            isinstance(command, list)
-            and any(
-                isinstance(part, str)
-                and part.endswith("package_runner_entrypoint.py")
-                for part in command
-            )
-        ):
-            raise subprocess.TimeoutExpired(
-                cmd=command,
-                timeout=kwargs["timeout"],
-            )
-        return original_run(*args, **kwargs)
+    def expire(*, command, timeout, **kwargs):
+        raise subprocess.TimeoutExpired(command, timeout)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(runner._worker_pool, "execute", expire)
 
     result = runner.execute_tool("echo_value", kwargs={"value": "hello"})
 
@@ -1156,7 +1127,7 @@ def test_package_runner_entrypoint_resolves_public_runtime_outside_backend_cwd(t
         check=False,
         capture_output=True,
         text=True,
-        input=encode_request(request),
+        input=encode_request(request) + "\n",
         cwd=tmp_path,
         env=env,
     )
@@ -1266,6 +1237,7 @@ class _IsolatedInterpreterEnvironmentManager:
 
         return SimpleNamespace(
             python_executable=self.python_executable,
+            fingerprint="isolated-test-interpreter",
             reused=reused,
         )
 

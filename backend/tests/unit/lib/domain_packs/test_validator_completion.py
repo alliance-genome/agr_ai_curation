@@ -42,8 +42,7 @@ class RepairThenFinalize(Model):
 
 
 @pytest.mark.asyncio
-async def test_rejected_finalizer_repairs_then_stops_with_accepted_result(monkeypatch):
-    monkeypatch.setenv("VALIDATOR_STOP_AFTER_ACCEPTED_FINALIZATION", "true")
+async def test_rejected_finalizer_repairs_then_stops_with_accepted_result():
     request = _validation_request()
     model = RepairThenFinalize(_result_payload(request))
     state = _ValidatorFinalizationState()
@@ -61,8 +60,7 @@ async def test_rejected_finalizer_repairs_then_stops_with_accepted_result(monkey
     assert result.final_output.status == "resolved"
 
 
-def test_batch_completion_preserves_typed_result_envelope(monkeypatch):
-    monkeypatch.setenv("VALIDATOR_STOP_AFTER_ACCEPTED_FINALIZATION", "true")
+def test_batch_completion_preserves_typed_result_envelope():
     agent = SimpleNamespace(tool_use_behavior="run_llm_again")
     state = _ValidatorFinalizationState()
     schema = _batch_output_schema_for_agent_output(DomainValidatorResultBase)
@@ -73,10 +71,3 @@ def test_batch_completion_preserves_typed_result_envelope(monkeypatch):
     assert result.is_final_output
     assert isinstance(result.final_output, schema)
     assert result.final_output.results == list(state.accepted_results)
-
-
-def test_experiment_does_not_change_baseline_by_default(monkeypatch):
-    monkeypatch.delenv("VALIDATOR_STOP_AFTER_ACCEPTED_FINALIZATION", raising=False)
-    agent = SimpleNamespace(tool_use_behavior="run_llm_again")
-    _configure_accepted_finalization_stop(agent, _ValidatorFinalizationState(), batch=False)
-    assert agent.tool_use_behavior == "run_llm_again"

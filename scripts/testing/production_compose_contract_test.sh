@@ -51,6 +51,10 @@ write_test_env() {
       'MAX_PARALLEL_VALIDATORS=3' \
       'AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=11000' \
       'LANGFUSE_TIMEOUT=9' \
+      'PRODUCTION_BACKEND_PIDS_LIMIT=300' \
+      'PACKAGE_RUNNER_WORKER_COUNT=4' \
+      'PACKAGE_RUNNER_TIMEOUT_SECONDS=180' \
+      'PACKAGE_RUNNER_RESPONSE_MAX_BYTES=131072' \
       'BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.5' \
       'BATCH_STREAM_POLL_INTERVAL_SECONDS=2.5' \
       'CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS=7.5' \
@@ -157,10 +161,14 @@ assert_rejected_with() {
 write_test_env
 unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES
 # The defaults render must omit these settings from both interpolation sources.
-operational_settings='^(DOCUMENT_SOURCE_IMPORT_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT)='
+operational_settings='^(PRODUCTION_BACKEND_PIDS_LIMIT|PACKAGE_RUNNER_(WORKER_COUNT|TIMEOUT_SECONDS|RESPONSE_MAX_BYTES)|DOCUMENT_SOURCE_IMPORT_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT)='
 host_overrides=(
   SENTRY_ALLOW_INSECURE_DSN=true
   DOCUMENT_SOURCE_IMPORT_CONCURRENCY=4
+  PRODUCTION_BACKEND_PIDS_LIMIT=320
+  PACKAGE_RUNNER_WORKER_COUNT=3
+  PACKAGE_RUNNER_TIMEOUT_SECONDS=90
+  PACKAGE_RUNNER_RESPONSE_MAX_BYTES=65536
   BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.25
   AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=12000
   LANGFUSE_TIMEOUT=13
@@ -547,6 +555,9 @@ env_file_only = sys.argv[3]
 host_overrides = sys.argv[4:]
 settings = (
     ("DOCUMENT_SOURCE_IMPORT_CONCURRENCY", ("backend",), "3", "2", "4"),
+    ("PACKAGE_RUNNER_WORKER_COUNT", ("backend", "benchmark_worker"), "2", "4", "3"),
+    ("PACKAGE_RUNNER_TIMEOUT_SECONDS", ("backend", "benchmark_worker"), "120", "180", "90"),
+    ("PACKAGE_RUNNER_RESPONSE_MAX_BYTES", ("backend", "benchmark_worker"), "8388608", "131072", "65536"),
     ("BATCH_CANCEL_POLL_INTERVAL_SECONDS", ("backend",), "1", "0.5", "0.25"),
     ("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", ("backend", "benchmark_worker"), "20000", "11000", "12000"),
     ("LANGFUSE_TIMEOUT", ("backend", "benchmark_worker"), "5", "9", "13"),
@@ -558,6 +569,12 @@ settings = (
 for path in (*defaults, env_file_only, *host_overrides):
     services = json.loads(Path(path).read_text())["services"]
     assert services["weaviate"]["environment"]["AUTOSCHEMA_ENABLED"] == "false", path
+    if path == defaults[0]:
+        assert services["backend"]["pids_limit"] == 256
+    elif path == env_file_only:
+        assert services["backend"]["pids_limit"] == 300
+    elif path == host_overrides[0]:
+        assert services["backend"]["pids_limit"] == 320
     for key, consumers, default, file_value, host_value in settings:
         if path in defaults:
             expected = default

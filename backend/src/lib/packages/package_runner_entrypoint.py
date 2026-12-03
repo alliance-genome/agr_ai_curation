@@ -20,22 +20,18 @@ HOST_RUNTIME_SRC_DIR = CURRENT_DIR.parent.parent
 HOST_RUNTIME_ROOT_DIR = HOST_RUNTIME_SRC_DIR.parent
 
 
-def main() -> int:
+def main() -> None:
     # Package tool calls already run in an isolated subprocess, so downstream
     # helpers can safely skip extra worker-thread offloading.
     os.environ["AGR_AI_CURATION_PACKAGE_TOOL_SUBPROCESS"] = "1"
-    if "--worker" in sys.argv[1:]:
-        for payload in sys.stdin:
-            # Each request gets an empty Context, including requests with no
-            # supplied metadata. Only imports and process-local clients survive.
-            contextvars.Context().run(_run_request, payload)
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-        return 0
-    return _run_request(sys.stdin.read())
+    for payload in sys.stdin:
+        # Only imports and process-local clients survive between requests.
+        contextvars.Context().run(_run_request, payload)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
 
-def _run_request(payload: str) -> int:
+def _run_request(payload: str) -> None:
     protocol = _load_runner_protocol()
     try:
         request = protocol["decode_request"](payload)
@@ -47,7 +43,6 @@ def _run_request(payload: str) -> int:
             result = _normalize_result(_execute_tool_target(tool_target, request))
             json.dumps(result)
         sys.stdout.write(protocol["encode_success_response"](result))
-        return 0
     except protocol["RunnerProtocolError"] as exc:
         sys.stdout.write(
             protocol["encode_error_response"](
@@ -57,7 +52,6 @@ def _run_request(payload: str) -> int:
                 )
             )
         )
-        return 1
     except (ImportError, AttributeError) as exc:
         sys.stdout.write(
             protocol["encode_error_response"](
@@ -71,7 +65,6 @@ def _run_request(payload: str) -> int:
                 )
             )
         )
-        return 1
     except Exception as exc:  # pragma: no cover - exercised via subprocess tests
         sys.stdout.write(
             protocol["encode_error_response"](
@@ -85,7 +78,6 @@ def _run_request(payload: str) -> int:
                 )
             )
         )
-        return 1
 
 
 def _load_runner_protocol() -> dict[str, Any]:
@@ -275,4 +267,4 @@ def _extend_sys_path(request) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

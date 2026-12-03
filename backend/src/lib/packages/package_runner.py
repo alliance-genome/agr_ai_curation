@@ -18,10 +18,10 @@ from .runner_protocol import (
     PROTOCOL_VERSION,
     RunnerErrorResponse,
     RunnerRequest,
-    decode_response,
     encode_request,
 )
 from .tool_registry import ToolRegistry, load_tool_registry
+from .worker_pool import InvalidWorkerResponse, PackageWorkerPool
 
 
 @dataclass(frozen=True)
@@ -64,36 +64,24 @@ class PackageToolRunner:
                 "package_runner_entrypoint.py"
             )
         )
-        # Wall-clock budget for one package tool subprocess. Env-configurable via
-        # PACKAGE_RUNNER_TIMEOUT_SECONDS (default 60); see config.py / .env.example.
-        if timeout_seconds is None:
-            from src.lib.openai_agents.config import (
-                get_package_runner_timeout_seconds,
-            )
-
-            timeout_seconds = get_package_runner_timeout_seconds()
-        self._timeout_seconds = timeout_seconds
         from src.lib.openai_agents.config import (
-            get_package_runner_reuse_workers,
-            get_package_runner_worker_count,
             get_package_runner_response_max_bytes,
+            get_package_runner_timeout_seconds,
+            get_package_runner_worker_count,
         )
-        from .worker_pool import PackageWorkerPool
 
-        self._worker_pool = (
-            PackageWorkerPool(
-                capacity=get_package_runner_worker_count(),
-                response_max_bytes=get_package_runner_response_max_bytes(),
-            )
-            if get_package_runner_reuse_workers() else None
+        self._timeout_seconds = (
+            get_package_runner_timeout_seconds() if timeout_seconds is None else timeout_seconds
         )
-        if self._worker_pool is not None:
-            weakref.finalize(self, self._worker_pool.close)
+        self._worker_pool = PackageWorkerPool(
+            capacity=get_package_runner_worker_count(),
+            response_max_bytes=get_package_runner_response_max_bytes(),
+        )
+        weakref.finalize(self, self._worker_pool.close)
 
     def close(self) -> None:
         """Release persistent workers when the owning runtime shuts down."""
-        if self._worker_pool is not None:
-            self._worker_pool.close()
+        self._worker_pool.close()
 
     def execute_tool(
         self,
@@ -162,24 +150,18 @@ class PackageToolRunner:
         )
 
         try:
-            command = [str(environment.python_executable), str(self._entrypoint_path)]
-            if self._worker_pool is not None:
-                # Environment changes require a new process. Hash only; never
-                # expose inherited credentials in diagnostics or pool keys.
-                environment_hash = hashlib.sha256(
-                    repr(sorted(os.environ.items())).encode()
-                ).hexdigest()
-                completed = self._worker_pool.execute(
-                    key=(package.package_id, package.version, str(package.package_path),
-                         environment.fingerprint, environment_hash),
-                    command=[*command, "--worker"], payload=encode_request(request),
-                    timeout=self._timeout_seconds,
-                )
-            else:
-                completed = subprocess.run(
-                    command, check=False, capture_output=True, text=True,
-                    input=encode_request(request), timeout=self._timeout_seconds,
-                )
+            # Hash inherited environment values so a changed environment starts
+            # a fresh process without retaining credentials in pool keys.
+            environment_hash = hashlib.sha256(
+                repr(sorted(os.environ.items())).encode()
+            ).hexdigest()
+            completed = self._worker_pool.execute(
+                key=(package.package_id, package.version, str(package.package_path),
+                     environment.fingerprint, environment_hash),
+                command=[str(environment.python_executable), str(self._entrypoint_path)],
+                payload=encode_request(request),
+                timeout=self._timeout_seconds,
+            )
         except subprocess.TimeoutExpired:
             return PackageToolExecutionResult(
                 ok=False,
@@ -190,7 +172,18 @@ class PackageToolRunner:
                 ),
                 environment_reused=environment.reused,
             )
-
+        except InvalidWorkerResponse as exc:
+            return PackageToolExecutionResult(
+                ok=False,
+                error=PackageRunnerError(
+                    code="bad_runner_response",
+                    message=str(exc),
+                    details={"stdout": exc.stdout.strip(), "stderr": exc.stderr.strip()},
+                ),
+                stdout=exc.stdout,
+                stderr=exc.stderr,
+                environment_reused=environment.reused,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             return PackageToolExecutionResult(
                 ok=False,
@@ -198,25 +191,7 @@ class PackageToolRunner:
                 environment_reused=environment.reused,
             )
 
-        try:
-            response = decode_response(completed.stdout)
-        except ValueError as exc:
-            return PackageToolExecutionResult(
-                ok=False,
-                error=PackageRunnerError(
-                    code="bad_runner_response",
-                    message=str(exc),
-                    details={
-                        "returncode": completed.returncode,
-                        "stdout": completed.stdout.strip(),
-                        "stderr": completed.stderr.strip(),
-                    },
-                ),
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-                environment_reused=environment.reused,
-            )
-
+        response = completed.response
         if isinstance(response, RunnerErrorResponse):
             return PackageToolExecutionResult(
                 ok=False,
@@ -224,25 +199,6 @@ class PackageToolRunner:
                     code=response.error.code,
                     message=response.error.message,
                     details=response.error.details,
-                ),
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-                environment_reused=environment.reused,
-            )
-
-        if completed.returncode != 0:
-            return PackageToolExecutionResult(
-                ok=False,
-                error=PackageRunnerError(
-                    code="bad_runner_response",
-                    message=(
-                        f"Runner exited with code {completed.returncode} despite success payload"
-                    ),
-                    details={
-                        "returncode": completed.returncode,
-                        "stdout": completed.stdout.strip(),
-                        "stderr": completed.stderr.strip(),
-                    },
                 ),
                 stdout=completed.stdout,
                 stderr=completed.stderr,

@@ -1,13 +1,17 @@
 """Persistent-worker reuse, isolation and lifecycle contracts."""
 
+import asyncio
 import concurrent.futures
 import json
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
 
+from src.lib.packages import worker_pool
 from src.lib.packages.worker_pool import PackageWorkerPool
 from .test_package_runner import _build_runner
 
@@ -35,7 +39,7 @@ for line in sys.stdin:
 
 def call(pool, command, payload=None, key=("package",), timeout=3):
     result = pool.execute(key=key, command=command, payload=json.dumps(payload or {}), timeout=timeout)
-    return json.loads(result.stdout)["result"]
+    return result.response.result
 
 
 def test_reuses_matching_process_and_bounds_total_processes(pool, command):
@@ -74,6 +78,63 @@ def test_concurrent_requests_have_exclusive_workers_and_clean_shutdown(pool, com
         call(pool, command)
 
 
+def test_close_reaps_worker_during_active_exchange(pool, command, monkeypatch):
+    started = threading.Event()
+    exchange = pool._exchange
+
+    def mark_started(*args):
+        started.set()
+        return exchange(*args)
+
+    monkeypatch.setattr(pool, "_exchange", mark_started)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        active = executor.submit(call, pool, command, {"sleep": 60})
+        assert started.wait(timeout=3)
+        process = pool._workers[0].process
+        pool.close()
+        assert process.returncode is not None
+        assert process.stdin.closed and process.stdout.closed and process.stderr.closed
+        assert not pool._workers
+        with pytest.raises((BrokenPipeError, RuntimeError)):
+            active.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acquisition_times_out", [False, True])
+async def test_tool_span_records_only_worker_acquisition_time(
+    pool, command, monkeypatch, acquisition_times_out,
+):
+    # The call starts at 10, obtains a worker (or times out) at 10.25,
+    # and reads its reply later. Use a local clock to avoid timing assertions.
+    now = 10.0
+    acquire = pool._acquire
+    exchange = pool._exchange
+
+    def timed_acquire(key, command, deadline, timeout):
+        nonlocal now
+        now += 0.25
+        if acquisition_times_out:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return acquire(key, command, deadline, timeout)
+
+    def timed_exchange(*args):
+        nonlocal now
+        now += 1.0
+        return exchange(*args)
+
+    monkeypatch.setattr(worker_pool, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(pool, "_acquire", timed_acquire)
+    monkeypatch.setattr(pool, "_exchange", timed_exchange)
+    tracer = TracerProvider().get_tracer(__name__)
+    with tracer.start_as_current_span("package-tool") as span:
+        if acquisition_times_out:
+            with pytest.raises(subprocess.TimeoutExpired):
+                await asyncio.to_thread(call, pool, command)
+        else:
+            await asyncio.to_thread(call, pool, command)
+        assert span.attributes["langfuse.observation.metadata.worker_pool_wait_ms"] == 250.0
+
+
 def test_oversized_response_discards_worker(command):
     pool = PackageWorkerPool(capacity=1, response_max_bytes=10)
     try:
@@ -85,7 +146,6 @@ def test_oversized_response_discards_worker(command):
 
 
 def test_real_entrypoint_does_not_retain_request_context(monkeypatch, tmp_path):
-    monkeypatch.setenv("PACKAGE_RUNNER_REUSE_WORKERS", "true")
     monkeypatch.setenv("PACKAGE_RUNNER_WORKER_COUNT", "1")
     runner = _build_runner(monkeypatch, tmp_path)
     try:
