@@ -1090,7 +1090,9 @@ The Alliance topic-tag builder reports `resolve_curator_mod` under
 `topic_entity_tag` when the authenticated curator has zero or multiple valid MOD
 groups. The tag cannot be finalized. The event contains a fixed error message
 and groups by operation and refusal reason. It omits request data, group names,
-curator identifiers and paper content.
+curator identifiers and paper content. The finalizer stops the run with a typed
+refusal. Chat exposes a fixed membership-specific message, and the chat, flow
+and batch failure handlers leave capture to the package.
 
 ## Sensitive Database Wrappers
 

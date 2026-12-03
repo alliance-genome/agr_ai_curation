@@ -40,6 +40,65 @@ async def run_direct(resources, agent, trace):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "specialist"])
+@pytest.mark.parametrize(("group_count", "reason", "category"), [
+    (0, "missing_mod_group", "missing_active_group"),
+    (2, "ambiguous_mod_group", "ambiguous_active_group"),
+])
+async def test_topic_tag_membership_refusal_reaches_terminal_event(
+    runtime, monkeypatch, caplog, nested, group_count, reason, category,
+):
+    from agr_ai_curation_alliance.domain_packs.topic_entity_tag import conversion
+    from agr_ai_curation_alliance.tools import topic_entity_tag_builder_tools as tools
+    from src.lib.config.groups_loader import get_valid_group_ids
+    from src.lib.openai_agents.agents.supervisor_agent import _create_streaming_tool
+    from src.lib.openai_agents.curator_errors import failure_for_event
+    from tests.sdk_tool_context_support import tool_context
+
+    captures = []
+
+    def report(error, **kwargs):
+        captures.append((error, kwargs))
+        return True
+
+    monkeypatch.setattr(conversion, "report_runtime_exception", report)
+    tagger = Agent(name="Topic tagger", tools=[tools.finalize_topic_entity_tag_extraction], model="gpt-5.6-sol")
+    tagger.authenticated_groups = (*get_valid_group_ids()[:group_count], "private-credential")
+    if nested:
+        delegate = _create_streaming_tool(
+            agent=tagger, tool_name="ask_tagger", specialist_name=tagger.name,
+            tool_description="Assess the paper.", propagate_errors=False, inline_chat_persistence=False,
+        )
+        agent = Agent(name="Supervisor", tools=[delegate], model=tagger.model)
+    else:
+        agent = tagger
+
+    class Result:
+        def __init__(self, active_agent):
+            self.agent = active_agent
+
+        async def stream_events(self):
+            tool = self.agent.tools[0]
+            args = '{"query":"private-paper"}' if tool.name == "ask_tagger" else '{"candidate_ids":[]}'
+            await tool.on_invoke_tool(tool_context(tool.name, args), args)
+            pytest.fail("An immutable membership refusal must stop the SDK tool call")
+            yield  # This simulated SDK run streams no output before refusal.
+
+    monkeypatch.setattr(runner.Runner, "run_streamed", lambda active, **_kwargs: Result(active))
+    events = await run_direct(runtime, agent, "group-refusal")
+    failure = events[-1]
+    assert failure["type"] == "RUN_ERROR"
+    assert failure_for_event(failure["data"]).category == category
+    assert failure_for_event(failure["data"]).retryable is False
+    assert not any(event["type"] in {"RUN_FINISHED", "STRUCTURED_RESULT"} for event in events)
+    (error, fields), = captures
+    assert fields["fingerprint"] == ("resolve_curator_mod", reason)
+    assert "private-" not in str(error) + repr(fields) + repr(failure["data"])
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records
+               if record.levelname == "ERROR")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("profile_bound", [False, True])
 @pytest.mark.parametrize("reviewed_chat", [False, True])
 @pytest.mark.parametrize("text_source", ["final_output", "message", "stream"])

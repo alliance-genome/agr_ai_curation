@@ -130,6 +130,7 @@ from src.lib.prompts.context import (
     fork_prompt_run,
 )
 from src.lib.alerts.tool_failure_notifier import notify_tool_failure
+from agr_ai_curation_runtime.group_errors import reported_group_refusal
 from src.lib.openai_agents.provider_errors import provider_policy_error
 from src.lib.context import (
     get_current_session_id,
@@ -5822,6 +5823,7 @@ async def _stream_specialist(
             event_type_counts,
             extra={"sentry_skip_event": (
                 terminal_failure_capture_owned() or provider_policy_error(e) is not None
+                or reported_group_refusal(e) is not None
             )},
         )
         if type(e).__name__ == "MaxTurnsExceeded" and structured_finalization_state.incomplete_payload:

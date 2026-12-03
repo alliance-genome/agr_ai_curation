@@ -13,6 +13,7 @@ from src.lib.executable_runs import (
     executable_run_manager,
 )
 from src.lib.openai_agents.config import get_chat_sse_keepalive_interval_seconds
+from agr_ai_curation_runtime.group_errors import REPORTED_GROUP_REFUSAL_CODES
 from src.lib.openai_agents.curator_errors import classify_failure, failure_for_event
 from src.lib.observability.runtime import sanitized_runtime_error
 from src.lib.observability.sentry import (
@@ -401,7 +402,10 @@ async def chat_endpoint(
                         extra={
                             "session_id": session_id,
                             "user_id": user_id,
-                            "sentry_skip_event": resolved_route.mode == "flow",
+                            "sentry_skip_event": (
+                                resolved_route.mode == "flow"
+                                or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                            ),
                         },
                     )
                     break
@@ -1075,7 +1079,10 @@ async def chat_stream_endpoint(
                                 "user_id": user_id,
                                 "trace_id": trace_id,
                                 "turn_id": current_turn_id,
-                                "sentry_skip_event": resolved_route.mode == "flow",
+                                "sentry_skip_event": (
+                                    resolved_route.mode == "flow"
+                                    or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                                ),
                             },
                         )
                         runner_error_message = failure_for_event(event_data).message

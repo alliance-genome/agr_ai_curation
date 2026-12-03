@@ -381,21 +381,22 @@ async def test_bound_builder_uses_only_the_authenticated_mod(monkeypatch, mod):
 ])
 def test_invalid_membership_refuses_and_reports_safely(bound_tools, monkeypatch, groups, reason):
     from agr_ai_curation_alliance.domain_packs.topic_entity_tag import conversion
+    from agr_ai_curation_runtime.group_errors import ReportedGroupRefusal
 
     captured = []
     monkeypatch.setattr(tools, "get_current_active_groups", lambda: groups)
     monkeypatch.setattr(conversion, "report_runtime_exception",
                         lambda exc, **kwargs: captured.append((exc, kwargs)))
     staged = tools._stage_topic_entity_tag_impl(negated=True, rationale="private-paper-content")
-    result = tools._finalize_topic_entity_tag_extraction_impl([staged.data["candidate_id"]])
-    assert result.status == "error"
-    issue, = result.data["validation_issues"]
-    assert issue["reason"] == reason
-    assert result.message == issue["message"]
-    assert "curator" in result.message
+    with pytest.raises(ReportedGroupRefusal) as caught:
+        tools._finalize_topic_entity_tag_extraction_impl([staged.data["candidate_id"]])
+    issue, = bound_tools.validation_errors
+    assert issue["reason"] == caught.value.reason == reason
+    assert str(caught.value) == issue["message"]
+    assert "curator" in str(caught.value)
     assert bound_tools.finalization is None
     (error, event), = captured
-    assert str(error) == result.message
+    assert str(error) == str(caught.value)
     assert error.__context__ is error.__cause__ is None
     assert event == {
         "component": "topic_entity_tag", "operation": "resolve_curator_mod",
@@ -403,6 +404,40 @@ def test_invalid_membership_refuses_and_reports_safely(bound_tools, monkeypatch,
     }
     assert "private-credential" not in repr(captured)
     assert "private-paper-content" not in repr(captured)
+
+
+@pytest.mark.asyncio
+async def test_sdk_refusal_stops_without_a_model_retry_or_second_sentry_event(monkeypatch, caplog):
+    from agents import Agent, RunConfig, Runner
+    from agr_ai_curation_alliance.domain_packs.topic_entity_tag import conversion
+    from agr_ai_curation_runtime.group_errors import NoEligibleActiveGroup, reported_group_refusal
+    from src.lib.observability.sentry import before_send
+    from src.lib.openai_agents.streaming_tools import _bind_run_state_into_tools
+    from tests.unit.lib.openai_agents.test_model_visible_tool_errors import ScriptedModel
+
+    captures = []
+
+    def report(error, **fields):
+        captures.append((error, fields))
+        return True
+
+    monkeypatch.setattr(conversion, "report_runtime_exception", report)
+    finalizer = tools.finalize_topic_entity_tag_extraction
+    model = ScriptedModel(finalizer.name, '{"candidate_ids":[]}')
+    agent = Agent(name="Tagger", instructions="Assess the paper.", model=model, tools=[finalizer])
+    agent.authenticated_groups = ("private-credential",)
+    _bind_run_state_into_tools(agent, evidence_records=[], builder_workspace=_workspace())
+
+    with pytest.raises(Exception) as caught:
+        await Runner.run(agent, "private-paper", run_config=RunConfig(tracing_disabled=True))
+
+    assert isinstance(reported_group_refusal(caught.value), NoEligibleActiveGroup)
+    assert model.calls == 1
+    assert len(captures) == 1
+    assert before_send({}, {"exc_info": (type(caught.value), caught.value, caught.value.__traceback__)}) is None
+    for record in caplog.records:
+        if record.levelname == "ERROR":
+            assert before_send({}, {"log_record": record}) is None, record.getMessage()
 
 
 def test_finalize_negated_proposal_without_evidence_succeeds(bound_tools):

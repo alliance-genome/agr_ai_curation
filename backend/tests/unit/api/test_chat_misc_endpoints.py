@@ -1816,7 +1816,14 @@ async def test_chat_endpoint_raises_http_401_without_user_id():
 
 
 @pytest.mark.asyncio
-async def test_chat_endpoint_raises_500_on_run_error_event(monkeypatch, caplog, failure_notice_database):
+@pytest.mark.parametrize(("error_type", "expected_reason", "reported"), [
+    ("RuntimeError", "Review the request before sending it again later", False),
+    ("NoEligibleActiveGroup", "your account has no eligible active curator group", True),
+    ("MultipleEligibleActiveGroups", "your account has multiple eligible active curator groups", True),
+])
+async def test_chat_endpoint_raises_500_on_run_error_event(
+    monkeypatch, caplog, failure_notice_database, error_type, expected_reason, reported,
+):
     commits: list[str] = []
     repository = FakeChatHistoryRepository()
     _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _db: repository)
@@ -1827,7 +1834,7 @@ async def test_chat_endpoint_raises_500_on_run_error_event(monkeypatch, caplog, 
     _patch_chat_impl(monkeypatch, "get_supervisor_tool_agent_map", lambda _active_groups=None: {})
 
     async def _stream(**_kwargs):
-        yield {"type": "RUN_ERROR", "data": {"message": "model exploded"}}
+        yield {"type": "RUN_ERROR", "data": {"message": "model exploded", "error_type": error_type}}
 
     _patch_chat_impl(monkeypatch, "run_agent_streamed", _stream)
     caplog.set_level(logging.ERROR, logger=chat.logger.name)
@@ -1839,14 +1846,19 @@ async def test_chat_endpoint_raises_500_on_run_error_event(monkeypatch, caplog, 
             db=_db_stub(commits=commits),
         )
     assert exc.value.status_code == 500
-    assert "Review the request before sending it again later" in exc.value.detail
+    assert expected_reason in exc.value.detail
     assert "model exploded" not in str(exc.value.detail)
-    assert "model exploded" in caplog.text
+    record, = [record for record in caplog.records if "Agent error during non-streaming chat" in record.message]
+    assert "model exploded" in record.message
+    assert record.sentry_skip_event is reported
     assert commits == ["commit"]
     assert [call["role"] for call in repository.append_calls] == ["user", "assistant"]
 
+    saved = repository.append_calls[-1]["payload_json"]
+    assert isinstance(saved, dict)
+    assert saved["terminal_state"] == "turn_failed"
+    assert saved["terminal_message"] == exc.value.detail
 
-    assert repository.append_calls[-1]["payload_json"]["terminal_state"] == "turn_failed"
 
 @pytest.mark.asyncio
 async def test_chat_endpoint_raises_500_when_extraction_persistence_fails(monkeypatch):

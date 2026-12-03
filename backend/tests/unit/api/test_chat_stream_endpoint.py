@@ -2130,6 +2130,16 @@ _TOOL_GROUP_CAP_MESSAGE = (
             "RuntimeError",
             "This request could not be completed. Review the request before sending it again later. If it keeps failing, report it using the feedback menu.",
         ),
+        (
+            "private tool output", "NoEligibleActiveGroup",
+            "This result cannot be created because your account has no eligible active curator group. "
+            "Contact your administrator to check your group membership.",
+        ),
+        (
+            "private tool output", "MultipleEligibleActiveGroups",
+            "This result cannot be created because your account has multiple eligible active curator groups. "
+            "Contact your administrator to confirm which group should own the result.",
+        ),
         # Written for the curator (ALL-1280 custom agent over the tool-group cap).
         (_TOOL_GROUP_CAP_MESSAGE, "ToolGroupCapError", _TOOL_GROUP_CAP_MESSAGE),
     ],
@@ -2189,7 +2199,9 @@ def test_chat_stream_endpoint_sanitizes_runner_run_error_event(
     assert events[0]["message"] == shown_message
     if runner_message != shown_message:
         assert runner_message not in json.dumps(events)
-    assert runner_message in caplog.text
+    log_record, = [record for record in caplog.records if "Agent error during streaming chat" in record.message]
+    assert runner_message in log_record.message
+    assert log_record.sentry_skip_event is (error_type in {"NoEligibleActiveGroup", "MultipleEligibleActiveGroups"})
 
 
 def test_preferred_flow_run_error_log_skips_duplicate_sentry_capture(monkeypatch, caplog):

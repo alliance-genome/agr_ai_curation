@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any
 
+from agr_ai_curation_runtime.group_errors import MultipleEligibleActiveGroups, NoEligibleActiveGroup
 from pydantic import ValidationError
 
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
@@ -142,19 +143,24 @@ def materialize_topic_entity_tag_builder_state(
     ids = tuple(value.strip() for value in candidate_ids if isinstance(value, str) and value.strip())
     mods = _topic_tag_mods().intersection(active_groups)
     if len(mods) != 1:
-        reason = "ambiguous_mod_group" if mods else "missing_mod_group"
-        message = (
-            "Cannot create a topic tag because the curator has multiple active Alliance MOD groups."
-            if mods else "Cannot create a topic tag because the curator has no active Alliance MOD group."
-        )
-        report_runtime_exception(
-            sanitized_runtime_error(message),
+        if mods:
+            refusal = MultipleEligibleActiveGroups(
+                "ambiguous_mod_group",
+                "Cannot create a topic tag because the curator has multiple active Alliance MOD groups.",
+            )
+        else:
+            refusal = NoEligibleActiveGroup(
+                "missing_mod_group",
+                "Cannot create a topic tag because the curator has no active Alliance MOD group.",
+            )
+        refusal._ai_curation_sentry_captured = report_runtime_exception(
+            sanitized_runtime_error(str(refusal)),
             component="topic_entity_tag",
             operation="resolve_curator_mod",
-            fingerprint=("resolve_curator_mod", reason),
+            fingerprint=("resolve_curator_mod", refusal.reason),
             include_request=False,
         )
-        return _failure(ids, field_path="mod_abbreviation", reason=reason, message=message)
+        raise refusal
     (mod_abbreviation,) = mods
 
     if candidate_ids and not ids:

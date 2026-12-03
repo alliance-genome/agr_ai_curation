@@ -45,6 +45,7 @@ from openai.types.responses import (
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosedError
 
+from agr_ai_curation_runtime.group_errors import reported_group_refusal
 from langfuse import propagate_attributes
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 
@@ -1788,6 +1789,7 @@ async def _run_agent_with_owned_resources(
                         "sentry_skip_event": (
                             defer_terminal_failure_capture
                             or provider_policy_error(e) is not None
+                            or reported_group_refusal(e) is not None
                         ),
                     },
                     exc_info=True,
@@ -1883,6 +1885,7 @@ async def _run_agent_with_owned_resources(
                 result.cancel()
             await sdk_task
 
+    refusal = None
     interleaved_stream = interleaved_events()
     try:
         async for event_source, event in interleaved_stream:
@@ -2335,7 +2338,9 @@ async def _run_agent_with_owned_resources(
         )
         if builder_workspace.finalization is None:
             builder_workspace.mark_aborted(reason=f"{type(exc).__name__}: {exc}")
-        raise
+        refusal = reported_group_refusal(exc)
+        if refusal is None:
+            raise
     finally:
         try:
             # async-for does not close its iterator on early exit. Keep nested SDK
@@ -2384,6 +2389,19 @@ async def _run_agent_with_owned_resources(
             if conversation_context_manager is not None:
                 conversation_context_manager.__exit__(None, None, None)
             reset_benchmark_invocation_route(benchmark_route_token)
+
+    if refusal is not None:
+        run_error_event = {
+            "type": "RUN_ERROR",
+            "data": {
+                **classify_failure(refusal).event_fields(),
+                "error_type": type(refusal).__name__,
+                "trace_id": trace_id,
+            },
+        }
+        write_stream_event(run_error_event, trace_id=trace_id)
+        yield run_error_event
+        return
 
     raise_if_provider_budget_exhausted()
 

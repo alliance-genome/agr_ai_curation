@@ -28,6 +28,8 @@ from agents.function_schema import function_schema
 from agents.tool import FunctionTool
 from pydantic import BaseModel, ValidationError
 
+from .group_errors import reported_group_refusal
+
 _DEFAULT = object()
 _ERROR_PREFIX = "An error occurred while running the tool. Please try again. Error: "
 
@@ -35,6 +37,9 @@ _ERROR_PREFIX = "An error occurred while running the tool. Please try again. Err
 def model_visible_tool_error(ctx: Any, error: Exception) -> str:
     """The message returned to the model for a failed tool call."""
 
+    refusal = reported_group_refusal(error)
+    if refusal is not None:
+        raise refusal
     return f"{_ERROR_PREFIX}{error}"
 
 

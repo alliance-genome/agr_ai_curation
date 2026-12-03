@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
+from agr_ai_curation_runtime.group_errors import REPORTED_GROUP_REFUSAL_CODES
 
 
 FLOW_OUTPUT_SEPARATOR = "\n\n"
@@ -23,6 +24,7 @@ FLOW_FAILURE_REASONS_REPORTED_UPSTREAM = {
     "extraction_persistence_failed",
     "extraction_persistence_partial_result",
     FORMATTER_OUTPUT_FAILURE_REPORTED,
+    *REPORTED_GROUP_REFUSAL_CODES,
 }
 
 
@@ -131,10 +133,7 @@ class FlowRunOutcome:
             self.failure_tool = self._machine_failure_value(event, "tool_name")
             self.failure_provider = self._machine_failure_value(event, "provider")
             self.failure_category = self._machine_failure_value(event, "failure_category")
-            self.failure_already_reported = (
-                self._machine_failure_value(event, "reason", "error_type")
-                in FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
-            )
+            self.failure_already_reported = self.failure_reported_upstream(event)
             self.final_user_visible_text = None
             self._success_output_events = self.retained_file_events()
             self._run_finished_event = None
@@ -348,6 +347,11 @@ class FlowRunOutcome:
                 if normalized:
                     return normalized
         return None
+
+    @classmethod
+    def failure_reported_upstream(cls, event: dict[str, Any]) -> bool:
+        code = cls._machine_failure_value(event, "reason", "error_type")
+        return code in FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
 
     @classmethod
     def _machine_failure_value(cls, event: dict[str, Any], *keys: str) -> str | None:
