@@ -137,3 +137,35 @@ def test_only_a_file_the_extraction_service_read_from_its_pdf_has_real_pages(
     assert file_pages_trusted(display_mode, source_markdown_path) is trusted
     file = ReadableFile("f", "paper.pdf", "main", 0, 9, "PDF", "paper.pdf", trusted, None, None)
     assert file.page_of(4) == (4 if trusted else None)
+
+
+def test_explicit_selection_uses_canonical_ready_file_ids_and_suppresses_notices(paper_file_rows, monkeypatch):
+    from uuid import uuid4
+
+    from src.lib.document_files.readable import SelectedFilesScope, resolve_readable_files
+
+    main, supplement, pending = paper_file_rows
+    document_id = str(main.document_id)
+    provider_id = str(uuid4())
+    main.source_provider_source_file_id = provider_id
+    monkeypatch.setattr("src.lib.pdf_jobs.service.supplement_wait_active", lambda *_: True)
+    all_ready = resolve_readable_files(document_id, "owner")
+    assert all_ready.files_being_added == 1 and all_ready.supplements_converting
+
+    selection = SelectedFilesScope(document_id, frozenset({provider_id, str(supplement.id), str(pending.id)}))
+    with reading_scope(selection):
+        selected = resolve_readable_files(document_id, "owner")
+    assert selected.files == (all_ready.files[1],)
+    assert selected.files[0].label == "figures.pdf (2)"
+    assert selected.files_being_added == 0 and not selected.supplements_converting
+    assert current_reading_scope() is ReadingScope.ALL_READY_FILES
+
+    for scope in (
+        SelectedFilesScope(document_id, frozenset()),
+        SelectedFilesScope(document_id, frozenset({str(pending.id), provider_id})),
+        SelectedFilesScope(str(uuid4()), frozenset({str(main.id)})),
+    ):
+        with reading_scope(scope):
+            empty = resolve_readable_files(document_id, "owner")
+        assert empty.files == ()
+        assert empty.files_being_added == 0 and not empty.supplements_converting

@@ -21,6 +21,7 @@ from sqlalchemy import delete
 from src.lib.document_files.readable import (
     ReadableFilesError,
     ReadingScope,
+    SelectedFilesScope,
     reading_scope,
     resolve_readable_files,
 )
@@ -231,6 +232,32 @@ def test_the_readable_filter_is_the_one_every_search_uses(stored_paper, weaviate
         ).objects
 
     assert sorted(obj.properties["chunkIndex"] for obj in found) == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_selected_file_ids_limit_stored_pieces_and_outlines(stored_paper, owner_id):
+    paper = stored_paper
+    document_id = paper["document_id"]
+    foreign = _paper(owner_id)
+    for selection, expected_indexes in [
+        ({paper["sheet"], paper["adding"], foreign["main"]}, {3, 4}),
+        ({foreign["main"]}, set()),
+        (set(), set()),
+    ]:
+        with reading_scope(SelectedFilesScope(document_id, frozenset(selection))):
+            binding = _bind(document_id)
+            refs._verify_source_generation(binding)
+            indexes = await chunk_reads.get_existing_chunk_indexes(
+                chunk_indexes=list(SECTIONS), user_id=TEST_USER_ID, document_id=document_id,
+                readable=binding.readable,
+            )
+            hierarchy = await chunk_reads.get_document_sections_hierarchical(
+                document_id, TEST_USER_ID, readable=binding.readable,
+            )
+        assert indexes == expected_indexes
+        assert {section["name"] for section in hierarchy["sections"]} == {
+            SECTIONS[index] for index in expected_indexes
+        }
 
 
 def _bind(document_id: str) -> refs.SourceBinding:

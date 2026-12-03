@@ -307,9 +307,9 @@ class SourceBinding:
             if selection.span_index not in issued:
                 raise UnissuedDocumentSelectionError(selection, "Read the selected span window before recording evidence")
             # Only a piece that was read can have stopped being readable since (its
-            # file removed or no longer ready); a piece never read stays "unissued".
-            if not self.readable.files:
-                # A completed paper always has a ready file; nothing to offer the model.
+            # file deselected, removed or no longer ready); a piece never read stays "unissued".
+            if not self.readable.files and self.readable.selection is None:
+                # With an enum scope, a completed paper is expected to have a readable file.
                 raise DocumentReferenceError("Document has no readable file")
             if not self.readable.contains(selection.chunk_index):
                 raise UnreadableDocumentSelectionError(selection, self.readable)
@@ -394,10 +394,11 @@ def _verify_source_generation(binding: SourceBinding) -> None:
     with SessionLocal() as db:
         if _generation(db, binding.document_id, binding.user_id) != binding.generation:
             raise DocumentReferenceError("Document changed while reading or verifying source")
-        now_readable = set(readable_files_in_session(db, binding.document_id, binding.user_id).fingerprint)
+        readable = readable_files_in_session(db, binding.document_id, binding.user_id)
+        now_readable = {file.fingerprint for file in readable.files}
     gone = [
         file for file in binding.readable.files
-        if (file.file_id, file.chunk_index_start, file.chunk_index_end) not in now_readable
+        if file.fingerprint not in now_readable
     ]
     if not gone:
         return

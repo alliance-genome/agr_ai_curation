@@ -2,8 +2,10 @@
 
 from src.lib import document_cache
 
-ONE_FILE = (("main-file", 0, 41),)
-WITH_SHEET = (("main-file", 0, 41), ("sheet-file", 42, 60))
+from tests.readable_files_support import files
+
+ONE_FILE = files("doc-1", ("main", 0, 41)).fingerprint
+WITH_SHEET = files("doc-1", ("main", 0, 41), ("sheet", 42, 60)).fingerprint
 
 
 def setup_function():

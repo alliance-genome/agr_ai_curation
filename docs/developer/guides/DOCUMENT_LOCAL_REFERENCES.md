@@ -44,12 +44,17 @@ These checks verify identity and exact source, not scientific sufficiency.
 
 A paper holds one or more files (`pdf_document_files`), and each file owns the
 piece range `chunk_index_start..chunk_index_end` of the paper's `chunk_index`
-numbers. Every document read keeps to the run's readable files
-(`src.lib.document_files.readable`, `ReadableFiles`): the paper's `ready` files,
-or only its ready main file when the run's `ReadingScope` is `MAIN_FILE_ONLY`.
-Batch runs set `MAIN_FILE_ONLY` (`lib/batch/processor.py`); chat and
-single-paper flows read every ready file. Files being added (`pending`), failed
-files and removed files are never readable.
+numbers. Every document read keeps to the run's `ReadableFiles`.
+Chat and single-paper flows default to `ReadingScope.ALL_READY_FILES`.
+Batch runs set `ReadingScope.MAIN_FILE_ONLY` in `lib/batch/processor.py`.
+Both scopes admit only ready files.
+
+Backend callers can use `with reading_scope(SelectedFilesScope(document_id, file_ids))`
+to read the selected ready files of one paper. Supply the paper UUID and a
+`frozenset` of its `PDFDocumentFile.id` UUID strings. An empty set, a different
+paper, or a set containing only missing or unready files grants zero readable
+files. File labels retain their numbering across all paper files. Explicit
+selections suppress pending-file and supplement-conversion notices.
 
 - Each document tool call resolves the readable files inside the transaction
   that binds its source generation, and exposes them as
@@ -64,8 +69,9 @@ files and removed files are never readable.
   gap left by a pending or removed file) returns `invalid_result_cursor` with
   the readable ranges, for example "this document has chunks 0 to 41" for a
   one-file paper and "0 to 41 (paper.pdf), 42 to 60 (Table S1.xlsx)" for
-  several. A missing piece inside a readable range is still a terminal
-  `DocumentReadError`.
+  several. An explicit selection with zero readable files returns
+  `invalid_result_cursor` with a message explaining that no files are readable.
+  A missing piece inside a readable range is still a terminal `DocumentReadError`.
 - A piece loaded by its storage id is checked against the ranges before use:
   `record_evidence`'s internal span-ID path treats it as a source failure, and
   history projection marks it `source_unavailable`.
@@ -75,8 +81,8 @@ files and removed files are never readable.
 - A ready file with no recorded range (the paper-files fill step has not run)
   is a named `FileRangeMissingError`; tools and history projection end with a
   `DocumentReadError`. `fill_existing --verify` must be clean before traffic.
-- The document-context cache records the readable files each outline was built
-  from; a run with other readable files builds its own.
+- The document-context cache records both the explicit selection and the readable
+  file ranges. Changing either rebuilds the outline.
 
 ## Section names are exact, within one file
 
@@ -127,10 +133,11 @@ selection. The agent must explicitly read the relevant passage with `read_chunk`
 does not fetch the missing selection, replay the tool, or save partial evidence.
 Mixed issued/unissued selections cannot alter an existing evidence record.
 
-A selection the scope has read and issued, whose `chunk_index` is no longer part of a
-readable file (its file was removed or is no longer ready since the read), returns `status:
-needs_source_read`, `error_code: unreadable_document_selection`, `saved: false`,
-the selection, and the readable ranges. Nothing is looked up or saved. Like an
+If a previously issued span's file was deselected, removed, or lost its ready
+status, `record_evidence` returns `status: needs_source_read`,
+`error_code: unreadable_document_selection`, `saved: false`, the rejected
+selection, and the readable ranges. When an explicit selection leaves no readable
+files, the message says so. Nothing is looked up or saved. Like an
 unissued selection, it is unsuccessful in tool telemetry without a Sentry event.
 The issued check runs first: a selection never read gets the unissued answer
 above whatever its piece number, so one-file papers answer exactly as before.

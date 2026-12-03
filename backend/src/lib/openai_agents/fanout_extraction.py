@@ -1238,7 +1238,7 @@ class FanoutExtraction:
         # input and handing it to the runner, and no lock held during the model call.
         try:
             with lock_readable_files(self.document_id, self.user_id, file_ids) as (db, readable):
-                current = set(readable.fingerprint)
+                current = {file.fingerprint for file in readable.files}
                 for chunk in chunks:
                     if chunk.source is not None and chunk.source.fingerprint not in current:
                         text = exact_json(files_changed_answer(PREFETCH_TOOL_NAME))

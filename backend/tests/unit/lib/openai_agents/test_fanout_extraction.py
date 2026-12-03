@@ -22,6 +22,7 @@ from agents.strict_schema import ensure_strict_json_schema
 from agr_ai_curation_runtime.function_tools import function_tool
 from openai.types.responses import ResponseFunctionToolCall
 
+from src.lib.document_files.readable import SelectedFilesScope, lock_readable_files, reading_scope, resolve_readable_files
 from src.lib.openai_agents import extraction_builder_workspace as builder
 from src.lib.openai_agents import fanout_extraction as fanout
 from src.lib.openai_agents import streaming_tools
@@ -718,6 +719,31 @@ async def test_cached_chunk_requires_the_same_file_and_range(harness, monkeypatc
     await run._prefetch_chunks([1])
     await run._prefetch_chunks([1])
     assert harness.reads == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_writer_assignment_rechecks_prefetched_chunks_against_selected_ids(harness, monkeypatch, paper_file_rows):
+    main, supplement, _ = paper_file_rows
+    agent = harness.agent(ScriptedFanoutModel({}))
+    document_id = str(main.document_id)
+    agent.cost_boundary["document_id"] = document_id
+    run = fanout.prepare_fanout_extraction(
+        agent, builder_workspace=builder.ExtractionBuilderWorkspace(run_id="selected-prefetch"),
+        specialist_name="Test Builder", input_text="x", emit_event=harness.events.append,
+        record_live_evidence=lambda _: None, evidence_records=[],
+    )
+    assert run is not None
+    run.planner_agent = agent
+    run.plan = fanout.ExtractionPlan((fanout.PlanItem("item", (1, 2)),), ())
+    monkeypatch.setattr("src.lib.document_files.readable.resolve_readable_files", resolve_readable_files)
+    monkeypatch.setattr("src.lib.document_files.readable.lock_readable_files", lock_readable_files)
+    with reading_scope(SelectedFilesScope(document_id, frozenset({str(main.id), str(supplement.id)}))):
+        prefetched = await run._prefetch_chunks([1, 2])
+    with reading_scope(SelectedFilesScope(document_id, frozenset({str(supplement.id)}))):
+        assignment = run._accept_writer_assignment(1, 1, [0], prefetched)
+        reread = await run._prefetch_chunks([1])
+    assert "passage 1" not in assignment and "passage 2" in assignment
+    assert "passage 1" not in reread[0].text
 
 
 @pytest.mark.asyncio
