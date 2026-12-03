@@ -51,7 +51,7 @@ note: "Validation runs automatically. This check runs on every experimental cond
 use_when:
   - "When you want to review how conditions on disease, phenotype, and expression annotations are confirmed."
 avoid_when:
-  - "To get conditions validated; the domain pack already runs this check automatically on every condition an extractor captures."
+  - "To get conditions validated; this check already runs automatically on every condition an extractor captures."
   - "To pull conditions out of a paper; that is the domain extractor's job."
   - "For a single chemical or ontology term on its own; use the Chemical Ontology Agent or the Ontology Term Resolver Agent."
   - "To judge whether the experiment itself was well designed; that judgment stays with you."

@@ -24,11 +24,11 @@ data_sources:
     data_types: ["PDF text chunks", "Section content", "Subsection content"]
 use_when:
   - "When you upload a paper that reports where and when genes are expressed and want each pattern captured with its quote."
-  - "At the start of a gene expression curation flow; the domain pack's validators then confirm genes, anatomy, and stage terms automatically."
+  - "At the start of a gene expression curation flow; built-in validators then confirm genes, anatomy, and stage terms automatically."
   - "When a paper uses reporters, in situ hybridization, or antibody staining to show baseline expression."
 avoid_when:
   - "For rescue-only overexpression, marker-only cell labeling or methods-only reagent descriptions without an expression finding. Measured expression changes after perturbation are in scope when supported by the paper."
-  - "To turn tissue or stage wording into official ontology IDs; the domain pack's validators do that automatically on everything this agent extracts."
+  - "To turn tissue or stage wording into official ontology IDs; built-in validators do that automatically on everything this agent extracts."
   - "To produce a downloadable file by itself; attach a CSV, TSV or JSON output branch to this extractor."
 limitations:
   - "Does NOT annotate transgenic markers used solely for strain identification (e.g., rol-6, myo-2::GFP co-injection markers)"

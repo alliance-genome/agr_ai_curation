@@ -119,7 +119,7 @@
   },
   "allele_extractor": {
     "avoid_when": [
-      "To confirm an allele against the Alliance database; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To confirm an allele against the Alliance database; built-in validators do that automatically on everything this agent extracts.",
       "For genes, diseases, or phenotypes; use the matching extraction agent.",
       "When there is no uploaded paper, since it cannot work from chat text alone."
     ],
@@ -170,13 +170,13 @@
     "summary": "Extracts experimentally supported allele and variant mentions from uploaded PDFs, distinguishing alleles from strains, transgenes, and balancers.",
     "use_when": [
       "When you upload a paper and want the alleles and variants it studies, with the quote that supports each one.",
-      "At the start of an allele curation flow; the domain pack's validators then confirm each allele automatically.",
+      "At the start of an allele curation flow; built-in validators then confirm each allele automatically.",
       "When a paper mixes alleles with strains, transgenes, and balancers and you want them sorted."
     ]
   },
   "allele_validation": {
     "avoid_when": [
-      "To get alleles validated in a flow; the domain pack already runs this check automatically on the alleles in allele records and on the allele a disease record is about.",
+      "To get alleles validated in a flow; this check already runs automatically on the alleles in allele records and on the allele a disease record is about.",
       "For genes; the Gene Validation Agent checks genes in gene, disease, gene expression, and GO records.",
       "For disease or phenotype terms; the Ontology Term Resolver Agent checks those automatically.",
       "To find the alleles a paper studies; that is the Allele/Variant Extraction Agent's job."
@@ -353,7 +353,7 @@
   },
   "controlled_vocabulary": {
     "avoid_when": [
-      "To get pick-list values validated; the domain pack already runs this check automatically on every disease, phenotype, and gene expression record an extractor produces.",
+      "To get pick-list values validated; this check already runs automatically on every disease, phenotype, and gene expression record an extractor produces.",
       "For ontology terms such as anatomy, life stage, or GO; use the Ontology Term Resolver Agent.",
       "For genes or alleles; the Gene Validation Agent checks genes in gene, disease, gene expression, and GO records, and the Allele Validation Agent checks the alleles in allele records and the allele a disease record is about.",
       "To decide whether a term is the biologically right choice for the paper; that judgment stays with you."
@@ -406,7 +406,7 @@
   },
   "controlled_vocabulary_validation": {
     "avoid_when": [
-      "To get pick-list values validated; the domain pack already runs this check automatically on every disease, phenotype, and gene expression record an extractor produces.",
+      "To get pick-list values validated; this check already runs automatically on every disease, phenotype, and gene expression record an extractor produces.",
       "For ontology terms such as anatomy, life stage, or GO; use the Ontology Term Resolver Agent.",
       "For genes or alleles; the Gene Validation Agent checks genes in gene, disease, gene expression, and GO records, and the Allele Validation Agent checks the alleles in allele records and the allele a disease record is about.",
       "To decide whether a term is the biologically right choice for the paper; that judgment stays with you."
@@ -555,7 +555,7 @@
   },
   "data_provider": {
     "avoid_when": [
-      "To get providers validated; the domain pack already runs this check automatically on every disease and gene expression record an extractor produces.",
+      "To get providers validated; this check already runs automatically on every disease and gene expression record an extractor produces.",
       "To confirm gene, allele, or model identifiers; the Gene and Allele Validation Agents check them on the kinds of record where that check is switched on, and the AGM Validation Agent checks the model a disease record is about.",
       "For the reference on a record; the Reference Validation Agent checks it automatically on gene expression and GO records.",
       "For pick-list terms or ontology terms; the Controlled Vocabulary Validation Agent and the Ontology Term Resolver Agent check those automatically."
@@ -616,7 +616,7 @@
   },
   "data_provider_validation": {
     "avoid_when": [
-      "To get providers validated; the domain pack already runs this check automatically on every disease and gene expression record an extractor produces.",
+      "To get providers validated; this check already runs automatically on every disease and gene expression record an extractor produces.",
       "To confirm gene, allele, or model identifiers; the Gene and Allele Validation Agents check them on the kinds of record where that check is switched on, and the AGM Validation Agent checks the model a disease record is about.",
       "For the reference on a record; the Reference Validation Agent checks it automatically on gene expression and GO records.",
       "For pick-list terms or ontology terms; the Controlled Vocabulary Validation Agent and the Ontology Term Resolver Agent check those automatically."
@@ -677,7 +677,7 @@
   },
   "disease_extractor": {
     "avoid_when": [
-      "To confirm disease terms against the Disease Ontology; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To confirm disease terms against the Disease Ontology; built-in validators do that automatically on everything this agent extracts.",
       "To look a disease up on its own, outside a paper; use the Ontology Term Resolver Agent.",
       "For observable traits in model organisms; those are phenotypes, so use the Phenotype Extraction Agent.",
       "When there is no uploaded paper, since it cannot work from chat text alone."
@@ -730,13 +730,13 @@
     "summary": "Extracts experimentally supported disease associations from uploaded PDFs, classifying disease roles and gene-disease relationship types for Alliance curation.",
     "use_when": [
       "When you upload a paper and want the diseases it links to genes, alleles, or models, with the evidence quote.",
-      "At the start of a disease curation flow; the domain pack's validators then confirm each disease term automatically.",
+      "At the start of a disease curation flow; built-in validators then confirm each disease term automatically.",
       "When a paper reports a disease model or a new gene to disease finding."
     ]
   },
   "experimental_condition": {
     "avoid_when": [
-      "To get conditions validated; the domain pack already runs this check automatically on every condition an extractor captures.",
+      "To get conditions validated; this check already runs automatically on every condition an extractor captures.",
       "To pull conditions out of a paper; that is the domain extractor's job.",
       "For a single chemical or ontology term on its own; use the Chemical Ontology Agent or the Ontology Term Resolver Agent.",
       "To judge whether the experiment itself was well designed; that judgment stays with you."
@@ -797,7 +797,7 @@
   },
   "experimental_condition_validation": {
     "avoid_when": [
-      "To get conditions validated; the domain pack already runs this check automatically on every condition an extractor captures.",
+      "To get conditions validated; this check already runs automatically on every condition an extractor captures.",
       "To pull conditions out of a paper; that is the domain extractor's job.",
       "For a single chemical or ontology term on its own; use the Chemical Ontology Agent or the Ontology Term Resolver Agent.",
       "To judge whether the experiment itself was well designed; that judgment stays with you."
@@ -859,7 +859,7 @@
   "gene_expression": {
     "avoid_when": [
       "For rescue-only overexpression, marker-only cell labeling or methods-only reagent descriptions without an expression finding. Measured expression changes after perturbation are in scope when supported by the paper.",
-      "To turn tissue or stage wording into official ontology IDs; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To turn tissue or stage wording into official ontology IDs; built-in validators do that automatically on everything this agent extracts.",
       "To produce a downloadable file by itself; attach a CSV, TSV or JSON output branch to this extractor."
     ],
     "capabilities": [
@@ -908,14 +908,14 @@
     "summary": "Reads an uploaded paper and pulls out where and when each gene is expressed \u2014 the tissues, cell types, developmental stages, and any sex-specific patterns \u2014 with the supporting quote, ready for the specialist validators to confirm.",
     "use_when": [
       "When you upload a paper that reports where and when genes are expressed and want each pattern captured with its quote.",
-      "At the start of a gene expression curation flow; the domain pack's validators then confirm genes, anatomy, and stage terms automatically.",
+      "At the start of a gene expression curation flow; built-in validators then confirm genes, anatomy, and stage terms automatically.",
       "When a paper uses reporters, in situ hybridization, or antibody staining to show baseline expression."
     ]
   },
   "gene_expression_extraction": {
     "avoid_when": [
       "For rescue-only overexpression, marker-only cell labeling or methods-only reagent descriptions without an expression finding. Measured expression changes after perturbation are in scope when supported by the paper.",
-      "To turn tissue or stage wording into official ontology IDs; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To turn tissue or stage wording into official ontology IDs; built-in validators do that automatically on everything this agent extracts.",
       "To produce a downloadable file by itself; attach a CSV, TSV or JSON output branch to this extractor."
     ],
     "capabilities": [
@@ -964,7 +964,7 @@
     "summary": "Reads an uploaded paper and pulls out where and when each gene is expressed \u2014 the tissues, cell types, developmental stages, and any sex-specific patterns \u2014 with the supporting quote, ready for the specialist validators to confirm.",
     "use_when": [
       "When you upload a paper that reports where and when genes are expressed and want each pattern captured with its quote.",
-      "At the start of a gene expression curation flow; the domain pack's validators then confirm genes, anatomy, and stage terms automatically.",
+      "At the start of a gene expression curation flow; built-in validators then confirm genes, anatomy, and stage terms automatically.",
       "When a paper uses reporters, in situ hybridization, or antibody staining to show baseline expression."
     ]
   },
@@ -1008,7 +1008,7 @@
   },
   "gene_extractor": {
     "avoid_when": [
-      "To confirm a gene against the Alliance database; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To confirm a gene against the Alliance database; built-in validators do that automatically on everything this agent extracts.",
       "For alleles, diseases, or phenotypes; use the matching extraction agent.",
       "When there is no uploaded paper, since it cannot work from chat text alone."
     ],
@@ -1059,7 +1059,7 @@
     "summary": "Reads an uploaded paper and proposes the genes that have real experimental support in it, with the quote that backs each one \u2014 ready for the Gene Validation Agent to confirm against the Alliance database.",
     "use_when": [
       "When you upload a paper and want the genes it studies with experimental support, each with its evidence quote.",
-      "At the start of a gene curation flow; the domain pack's validators then confirm each gene automatically.",
+      "At the start of a gene curation flow; built-in validators then confirm each gene automatically.",
       "When a paper covers several species and you want each gene assigned to the right one."
     ]
   },
@@ -1193,7 +1193,7 @@
   },
   "gene_validation": {
     "avoid_when": [
-      "To get genes validated in a flow; the domain pack already runs this check automatically on the genes in every gene, disease, gene expression, and GO record an extractor produces.",
+      "To get genes validated in a flow; this check already runs automatically on the genes in every gene, disease, gene expression, and GO record an extractor produces.",
       "For alleles or variants; the Allele Validation Agent checks the alleles in allele records and the allele a disease record is about.",
       "For disease or other ontology terms; the Ontology Term Resolver Agent checks those automatically. For chemicals, use the Chemical Ontology Agent.",
       "To find the genes a paper studies; that is the Gene Extraction Agent's job."
@@ -1398,7 +1398,7 @@
   },
   "ontology_term_validation": {
     "avoid_when": [
-      "To get ontology terms validated; the domain pack already runs this check automatically on every term an extractor supplies.",
+      "To get ontology terms validated; this check already runs automatically on every term an extractor supplies.",
       "For gene symbols; the Gene Validation Agent checks genes in gene, disease, gene expression, and GO records.",
       "For chemicals; use the Chemical Ontology Agent.",
       "For fixed pick-list values such as relations or qualifiers; the Controlled Vocabulary Validation Agent checks those automatically.",
@@ -1652,7 +1652,7 @@
   "phenotype_extractor": {
     "avoid_when": [
       "For human diseases and clinical conditions; use the Disease Extraction Agent.",
-      "To confirm the official phenotype ontology term; the domain pack's validators do that automatically on everything this agent extracts.",
+      "To confirm the official phenotype ontology term; built-in validators do that automatically on everything this agent extracts.",
       "When there is no uploaded paper, since it cannot work from chat text alone."
     ],
     "capabilities": [
@@ -1704,13 +1704,13 @@
     "summary": "Extracts experimentally supported phenotype assertions from uploaded PDFs, capturing genotype-phenotype links, polarity, severity, and supporting evidence.",
     "use_when": [
       "When you upload a paper and want the phenotypes it reports, linked to the genotype that shows them.",
-      "At the start of a phenotype curation flow; the domain pack's validators then confirm the ontology terms automatically.",
+      "At the start of a phenotype curation flow; built-in validators then confirm the ontology terms automatically.",
       "When a paper describes mutant or knockdown traits and you want polarity and severity captured."
     ]
   },
   "reference": {
     "avoid_when": [
-      "To get the reference on a gene expression or GO record validated; the domain pack already runs this check automatically.",
+      "To get the reference on a gene expression or GO record validated; this check already runs automatically.",
       "To read or summarize the paper's content; use the General PDF Extraction Agent.",
       "To confirm the genes, alleles, or disease terms the paper reports; their own validators check them on the kinds of record where that check is switched on.",
       "To add a paper that is missing from the Alliance literature database."
@@ -1765,7 +1765,7 @@
   },
   "reference_validation": {
     "avoid_when": [
-      "To get the reference on a gene expression or GO record validated; the domain pack already runs this check automatically.",
+      "To get the reference on a gene expression or GO record validated; this check already runs automatically.",
       "To read or summarize the paper's content; use the General PDF Extraction Agent.",
       "To confirm the genes, alleles, or disease terms the paper reports; their own validators check them on the kinds of record where that check is switched on.",
       "To add a paper that is missing from the Alliance literature database."
@@ -1820,7 +1820,7 @@
   },
   "rgd_go_evidence_policy": {
     "avoid_when": [
-      "To get recommendations checked against the policy; the GO domain pack already runs this check automatically for RGD curators.",
+      "To get recommendations checked against the policy; GO curation already runs this check automatically for RGD curators.",
       "For curators outside RGD; the check applies only to the RGD group.",
       "To look up gene identity or search the paper for evidence; use the RGD GO Paper Curator.",
       "To submit GO annotations; that step stays with you."
@@ -1860,7 +1860,7 @@
   },
   "rgd_go_evidence_policy_validation": {
     "avoid_when": [
-      "To get recommendations checked against the policy; the GO domain pack already runs this check automatically for RGD curators.",
+      "To get recommendations checked against the policy; GO curation already runs this check automatically for RGD curators.",
       "For curators outside RGD; the check applies only to the RGD group.",
       "To look up gene identity or search the paper for evidence; use the RGD GO Paper Curator.",
       "To submit GO annotations; that step stays with you."

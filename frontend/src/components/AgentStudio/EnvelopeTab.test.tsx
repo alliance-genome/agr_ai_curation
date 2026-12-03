@@ -81,6 +81,12 @@ function buildDiseaseLikeMetadata() {
 }
 
 describe('EnvelopeTab', () => {
+  it('explains when the curation schema defines no records', () => {
+    render(<EnvelopeTab metadata={buildDomainEnvelopeMetadata({ object_definitions: [] })} />)
+
+    expect(screen.getByText('This curation schema defines no structured output records.')).toBeInTheDocument()
+  })
+
   it('selects the object that holds a focused field and marks its row', () => {
     render(<EnvelopeTab metadata={buildDiseaseLikeMetadata()} focus={{ objectType: 'Term', fieldPath: 'curie' }} />)
 

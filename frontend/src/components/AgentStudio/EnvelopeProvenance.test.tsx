@@ -52,12 +52,12 @@ describe('EnvelopeProvenance', () => {
 
     const toggle = screen.getByRole('button', { name: 'Schema and provenance' })
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
-    expect(screen.queryByText('Domain pack')).not.toBeInTheDocument()
+    expect(screen.queryByText('Curation schema')).not.toBeInTheDocument()
 
     fireEvent.click(toggle)
     expect(toggle).toHaveAttribute('aria-expanded', 'true')
 
-    expect(screen.getByText('Domain pack')).toBeInTheDocument()
+    expect(screen.getByText('Curation schema')).toBeInTheDocument()
     expect(screen.getByText('example.pack')).toBeInTheDocument()
     expect(screen.getByText(/v0\.1\.0, active/)).toBeInTheDocument()
 
