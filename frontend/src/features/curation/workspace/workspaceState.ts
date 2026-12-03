@@ -1,6 +1,7 @@
 import type {
   CurationActionLogEntry,
   CurationCandidate,
+  CurationBulkAcceptResponse,
   CurationCandidateDraftUpdateResponse,
   CurationEnvelopeFieldPatchResponse,
   CurationDraftField,
@@ -262,6 +263,30 @@ export function buildWorkspaceExpectedEnvelopeRevisions(
 
     return revisions
   }, {})
+}
+
+export function mergeDecisionsIntoWorkspace(
+  workspace: CurationWorkspace,
+  response: CurationBulkAcceptResponse,
+): CurationWorkspace {
+  const logged = new Set(workspace.action_log.map((entry) => entry.action_id))
+  const newEntries = response.action_log.filter((entry) => !logged.has(entry.action_id))
+  // A background refresh can receive the committed batch before its POST returns.
+  if (newEntries.length === 0) return workspace
+
+  const candidates = new Map(response.candidates.map((item) => [item.candidate_id, item]))
+  const entityTags = new Map(response.entity_tags.map((item) => [item.tag_id, item]))
+  const session = response.session.session_version >= workspace.session.session_version
+    ? response.session
+    : workspace.session
+  return {
+    ...workspace,
+    session,
+    active_candidate_id: session.current_candidate_id,
+    candidates: workspace.candidates.map((item) => candidates.get(item.candidate_id) ?? item),
+    entity_tags: workspace.entity_tags.map((item) => entityTags.get(item.tag_id) ?? item),
+    action_log: [...workspace.action_log, ...newEntries],
+  }
 }
 
 export function mergeSubmissionExecutionIntoWorkspace(

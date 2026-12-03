@@ -28,6 +28,7 @@ from src.lib.domain_envelopes.patches import (
 from src.lib.domain_envelopes.persistence import (
     DomainEnvelopeCheckpointRequest,
     DomainEnvelopePersistenceError,
+    lock_projection_artifact,
     write_domain_envelope_checkpoint,
 )
 from src.lib.domain_packs.materialization import validation_finding_projection_id
@@ -37,6 +38,7 @@ from src.lib.curation_workspace.models import (
     CurationActionLogEntry as SessionActionLogModel,
     CurationCandidate,
     CurationDraft as DraftModel,
+    DomainEnvelopeModel,
     CurationReviewSession as ReviewSessionModel,
 )
 from src.lib.curation_workspace.session_common import (
@@ -56,6 +58,7 @@ from src.lib.curation_workspace.session_persistence import (
     _draft_field_payload,
     _persist_candidate_evidence_records,
 )
+from src.lib.curation_workspace.session_ownership import owned_session_ids
 from src.lib.curation_workspace.session_queries import (
     _load_sessions_by_ids,
     _session_context_maps,
@@ -68,6 +71,7 @@ from src.lib.curation_workspace.session_queries import (
 from src.lib.curation_workspace.session_serializers import (
     _action_log_entry,
     _candidate_payload,
+    _entity_tag_payload,
     _draft_payload,
     _session_detail,
     build_action_log_entry,
@@ -86,6 +90,8 @@ from src.lib.curation_workspace.session_validation_service import (
 from src.lib.domain_packs.registry import LoadedDomainPack
 from src.lib.domain_packs.resolvable_values import is_curator_override
 from src.schemas.curation_workspace import (
+    CurationBulkAcceptRequest,
+    CurationBulkAcceptResponse,
     CurationActionType,
     CurationActorType,
     CurationCandidateAction,
@@ -103,6 +109,7 @@ from src.schemas.curation_workspace import (
     CurationEvidenceSource,
     CurationManualCandidateCreateRequest,
     CurationManualCandidateCreateResponse,
+    CurationReviewSession,
     CurationSessionStatus,
     CurationSessionUpdateRequest,
     CurationSessionUpdateResponse,
@@ -2003,16 +2010,9 @@ def delete_candidate(
     """Delete a candidate and flush without committing the supplied session."""
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
     normalized_candidate_id = _normalize_uuid(candidate_id, field_name="candidate_id")
-    sessions = _load_sessions_by_ids(
-        db, [normalized_session_id], detailed=True, owner_sub=actor_user_id(actor_claims)
+    session = _lock_candidate_mutation_session(
+        db, normalized_session_id, [normalized_candidate_id], actor_user_id(actor_claims),
     )
-    if not sessions:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Curation review session {normalized_session_id} not found",
-        )
-
-    session = sessions[0]
     candidate = next(
         (
             session_candidate
@@ -2100,57 +2100,126 @@ def delete_candidate(
         action_log_entry=action_log_entry,
     )
 
+
+def _lock_candidate_mutation_session(
+    db: Session, session_id: UUID, candidate_ids: Sequence[UUID], owner_sub: str | None,
+) -> ReviewSessionModel:
+    # Follow publication lock order: history artifacts, candidate rows, then the
+    # session whose progress we recount. Only hydrate the graph after locking.
+    targets = select(CurationCandidate.id).where(
+        CurationCandidate.session_id == session_id,
+        CurationCandidate.session_id.in_(owned_session_ids(owner_sub)),
+        CurationCandidate.id.in_(candidate_ids),
+    )
+    history_id = DomainEnvelopeModel.envelope_json["metadata"]["validation_history"]["artifact_id"].as_string()
+    artifact_ids = set(db.scalars(
+        select(history_id)
+        .join(CurationCandidate, CurationCandidate.envelope_id == DomainEnvelopeModel.envelope_id)
+        .where(CurationCandidate.id.in_(targets), history_id.is_not(None))
+        .distinct()
+    ))
+    for artifact_id in sorted(artifact_ids):
+        lock_projection_artifact(db, artifact_id)
+    db.execute(targets.order_by(CurationCandidate.id).with_for_update()).all()
+    sessions = _load_sessions_by_ids(db, [session_id], detailed=True, owner_sub=owner_sub, for_update=True)
+    if not sessions:
+        raise HTTPException(status_code=404, detail=f"Curation review session {session_id} not found")
+    session = sessions[0]
+    targets_by_id = set(candidate_ids)
+    for candidate in session.candidates:
+        if candidate.id not in targets_by_id or candidate.envelope_id is None:
+            continue
+        envelope = candidate.domain_envelope
+        if envelope is None:
+            raise HTTPException(status_code=409, detail=f"Record {candidate.id} envelope is unavailable")
+        history = envelope.envelope_json.get("metadata", {}).get("validation_history")
+        if history is not None and history["artifact_id"] not in artifact_ids:
+            # A formerly unlinked draft acquired a history while waiting. Taking
+            # its artifact lock now would invert publication lock order.
+            raise HTTPException(status_code=409, detail=f"Record {candidate.id} changed. Refresh the workspace and try again.")
+    return session
+
+
 def decide_candidate(
     db: Session,
     candidate_id: str | UUID,
     request: CurationCandidateDecisionRequest,
     actor_claims: dict[str, Any],
 ) -> CurationCandidateDecisionResponse:
-    """Record a candidate decision without committing the supplied session."""
-    normalized_candidate_id = _normalize_uuid(candidate_id, field_name="candidate_id")
-    normalized_session_id = _normalize_uuid(request.session_id, field_name="session_id")
-    sessions = _load_sessions_by_ids(
-        db, [normalized_session_id], detailed=True, owner_sub=actor_user_id(actor_claims)
-    )
-    if not sessions:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Curation review session {normalized_session_id} not found",
-        )
-
-    session = sessions[0]
-    candidate = next(
-        (
-            session_candidate
-            for session_candidate in session.candidates
-            if session_candidate.id == normalized_candidate_id
-        ),
-        None,
-    )
+    candidate_id = _normalize_uuid(candidate_id, field_name="candidate_id")
+    session_id = _normalize_uuid(request.session_id, field_name="session_id")
+    session = _lock_candidate_mutation_session(db, session_id, [candidate_id], actor_user_id(actor_claims))
+    candidate = next((item for item in session.candidates if item.id == candidate_id), None)
     if candidate is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=(
-                f"Curation candidate {normalized_candidate_id} not found in session "
-                f"{normalized_session_id}"
-            ),
-        )
+        raise HTTPException(status_code=404, detail=f"Curation candidate {candidate_id} not found in session {session_id}")
+    if candidate.candidate_metadata.get("record_retired", False):
+        raise HTTPException(status_code=409, detail="This record is retired. Restore it from history before editing or validating.")
 
-    from .record_retirement_service import require_active_candidate_for_write
-    require_active_candidate_for_write(db, candidate)
-    db.refresh(session)
-    db.scalars(select(CurationCandidate).where(CurationCandidate.session_id == session.id)
-        .execution_options(populate_existing=True)).all()
+    entry, next_candidate_id = _record_decision(
+        db, session, candidate, request.action, actor_claims,
+        advance_queue=request.advance_queue, reason=_normalize_optional_reason(request.reason),
+    )
+    session.current_candidate_id = next_candidate_id or candidate.id
+    detail = _finish_decisions(db, session)
+    payload = _candidate_payload(candidate)
+    return CurationCandidateDecisionResponse(
+        candidate=payload,
+        session=detail,
+        entity_tag=_entity_tag_payload(payload),
+        next_candidate_id=str(next_candidate_id) if next_candidate_id else None,
+        action_log_entry=build_action_log_entry(entry),
+    )
 
+
+def bulk_accept_candidates(
+    db: Session, session_id: UUID, request: CurationBulkAcceptRequest, actor_claims: dict[str, Any],
+) -> CurationBulkAcceptResponse:
+    expected = request.expected_updated_at
+    session = _lock_candidate_mutation_session(db, session_id, list(expected), actor_user_id(actor_claims))
+    by_id = {candidate.id: candidate for candidate in session.candidates}
+    selected = []
+    entries = []
+    for candidate_id, timestamp in expected.items():
+        candidate = by_id.get(candidate_id)
+        if (
+            candidate is None
+            or candidate.candidate_metadata.get("record_retired", False)
+            or candidate.status != CurationCandidateStatus.PENDING
+            or candidate.updated_at != timestamp
+        ):
+            raise HTTPException(status_code=409, detail=f"Record {candidate_id} changed. Refresh the workspace and try again.")
+        selected.append(candidate)
+        entry, _ = _record_decision(db, session, candidate, CurationCandidateAction.ACCEPT, actor_claims)
+        entries.append(entry)
+    detail = _finish_decisions(db, session)
+    candidates = [_candidate_payload(candidate) for candidate in selected]
+    return CurationBulkAcceptResponse(
+        session=detail, candidates=candidates,
+        entity_tags=[tag for item in candidates if (tag := _entity_tag_payload(item)) is not None],
+        action_log=[build_action_log_entry(entry) for entry in entries],
+    )
+
+
+def _finish_decisions(db: Session, session: ReviewSessionModel) -> CurationReviewSession:
+    session.session_version += 1
+    _apply_candidate_progress_counts(session, [item for item in session.candidates
+        if not item.candidate_metadata.get("record_retired", False)])
+    db.flush()
+    return _session_detail(db, session, *_session_context_maps(db, [session]))
+
+
+def _record_decision(
+    db: Session, session: ReviewSessionModel, candidate: CurationCandidate, action: CurationCandidateAction,
+    actor_claims: dict[str, Any], *, advance_queue: bool = False, reason: str | None = None,
+) -> tuple[SessionActionLogModel, UUID | None]:
     now = datetime.now(timezone.utc)
     previous_candidate_status = candidate.status
     previous_session_status = session.status
-    reason = _normalize_optional_reason(request.reason)
     changed_field_keys: list[str] = []
     removed_manual_evidence_ids: list[str] = []
     notes_reset = False
 
-    if request.action == CurationCandidateAction.RESET:
+    if action == CurationCandidateAction.RESET:
         (
             changed_field_keys,
             removed_manual_evidence_ids,
@@ -2158,33 +2227,28 @@ def decide_candidate(
         ) = _reset_candidate_state(candidate, db, occurred_at=now)
         candidate.status = CurationCandidateStatus.PENDING
     else:
-        candidate.status = _decision_candidate_status(request.action)
+        candidate.status = _decision_candidate_status(action)
 
     if session.status == CurationSessionStatus.NEW:
         session.status = CurationSessionStatus.IN_PROGRESS
 
     next_candidate_uuid = (
-        _next_pending_candidate_id(session, normalized_candidate_id)
-        if request.advance_queue and request.action != CurationCandidateAction.RESET
+        _next_pending_candidate_id(session, candidate.id)
+        if advance_queue and action != CurationCandidateAction.RESET
         else None
     )
 
-    session.current_candidate_id = next_candidate_uuid or normalized_candidate_id
     session.last_worked_at = now
     session.updated_at = now
-    session.session_version += 1
 
     candidate.last_reviewed_at = now
     candidate.updated_at = now
-
-    _apply_candidate_progress_counts(session, [item for item in session.candidates
-        if not item.candidate_metadata.get("record_retired", False)])
 
     action_log_row = SessionActionLogModel(
         session_id=session.id,
         candidate_id=candidate.id,
         draft_id=candidate.draft.id if candidate.draft is not None else None,
-        action_type=_decision_action_type(request.action),
+        action_type=_decision_action_type(action),
         actor_type=CurationActorType.USER,
         actor=_actor_claims_payload(actor_claims),
         occurred_at=now,
@@ -2199,30 +2263,17 @@ def decide_candidate(
         changed_field_keys=changed_field_keys,
         evidence_anchor_ids=removed_manual_evidence_ids,
         reason=reason,
-        message=_decision_action_message(request.action, candidate.status),
+        message=_decision_action_message(action, candidate.status),
         action_metadata={
-            "advance_queue": request.advance_queue,
+            "advance_queue": advance_queue,
             "next_candidate_id": str(next_candidate_uuid) if next_candidate_uuid else None,
             "manual_evidence_removed_count": len(removed_manual_evidence_ids),
             "notes_reset": notes_reset,
         },
     )
 
-    db.add(session)
-    db.add(candidate)
-    if candidate.draft is not None:
-        db.add(candidate.draft)
     db.add(action_log_row)
-    db.flush()
-
-    response = CurationCandidateDecisionResponse(
-        candidate=get_candidate_detail(db, candidate.id, session_id=session.id),
-        session=get_session_detail(db, session.id, owner_sub=actor_user_id(actor_claims)),
-        next_candidate_id=str(next_candidate_uuid) if next_candidate_uuid else None,
-        action_log_entry=build_action_log_entry(action_log_row),
-    )
-    db.flush()
-    return response
+    return action_log_row, next_candidate_uuid
 
 
 def _decision_candidate_status(action: CurationCandidateAction) -> CurationCandidateStatus:
@@ -2396,6 +2447,7 @@ def _next_pending_candidate_id(
 
 __all__ = [
     "create_manual_candidate",
+    "bulk_accept_candidates",
     "decide_candidate",
     "delete_candidate",
     "update_candidate_draft",

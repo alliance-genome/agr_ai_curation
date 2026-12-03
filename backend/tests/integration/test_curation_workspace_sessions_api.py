@@ -874,6 +874,8 @@ def test_another_curators_session_is_hidden_on_every_kind_of_route(
                 "action": "accept",
             },
         ),
+        client.post(f"/api/curation-workspace/sessions/{hidden_session_id}/bulk-accept",
+                    json={"expected_updated_at": {hidden_candidate_id: "2026-03-02T10:05:00Z"}}),
         client.get(f"/api/curation-workspace/candidates/{hidden_candidate_id}/review-operation"),
         client.get(
             "/api/curation-workspace/sessions/next",
@@ -1288,6 +1290,68 @@ def test_post_candidate_decision_updates_status_and_writes_action_log(
 
     assert len(action_logs) == 1
     assert action_logs[0].action_type.value == "candidate_accepted"
+
+
+def test_bulk_accept_conflict_rolls_back_then_confirmed_batch_matches_reload(
+    client, seeded_review_sessions, test_db, monkeypatch,
+):
+    from unittest.mock import Mock
+    from src.lib.curation_workspace import session_mutation_service
+    from src.lib.curation_workspace.models import CurationCandidate
+    from src.schemas.curation_workspace import CurationCandidateStatus
+
+    session_id = seeded_review_sessions["session_beta_id"]
+    first = test_db.get(CurationCandidate, UUID(seeded_review_sessions["candidate_beta_id"]))
+    second = test_db.get(CurationCandidate, UUID(seeded_review_sessions["candidate_alpha_id"]))
+    first.status = CurationCandidateStatus.PENDING
+    second.session_id = first.session_id
+    second.order = 1
+    test_db.commit()
+
+    path = f"/api/curation-workspace/sessions/{session_id}"
+
+    def workspace():
+        response = client.get(path, params={"include_workspace": "true"})
+        assert response.status_code == 200, response.text
+        return response.json()["workspace"]
+
+    before = workspace()
+    timestamps = {item["candidate_id"]: item["updated_at"] for item in before["candidates"]}
+    second_id = str(second.id)
+    for conflict_id in (second_id, str(uuid4())):
+        response = client.post(path + "/bulk-accept", json={"expected_updated_at": {
+            str(first.id): timestamps[str(first.id)], conflict_id: "2020-01-01T00:00:00Z",
+        }})
+        assert response.status_code == 409, response.text
+        assert conflict_id in response.json()["detail"]
+        assert workspace() == before
+
+    load = Mock(wraps=session_mutation_service._load_sessions_by_ids)
+    monkeypatch.setattr(session_mutation_service, "_load_sessions_by_ids", load)
+    response = client.post(path + "/bulk-accept", json={"expected_updated_at": timestamps})
+    assert response.status_code == 200, response.text
+    load.assert_called_once()
+    saved = response.json()
+    assert saved["session"]["session_version"] == before["session"]["session_version"] + 1
+    assert saved["session"]["progress"]["accepted_candidates"] == 2
+    assert [row["candidate_id"] for row in saved["action_log"]] == list(timestamps)
+    assert [tag["decision"] for tag in saved["entity_tags"]] == ["accepted"]
+    assert workspace() == {**before, **saved, "action_log": before["action_log"] + saved["action_log"]}
+
+    before = workspace()
+    first_id = str(first.id)
+    decision = client.post(f"/api/curation-workspace/candidates/{first_id}/decision", json={
+        "session_id": session_id, "candidate_id": first_id, "action": "reject", "advance_queue": False,
+    })
+    assert decision.status_code == 200, decision.text
+    saved = decision.json()
+    assert saved["entity_tag"]["decision"] == "rejected"
+    assert workspace() == {
+        **before, "session": saved["session"], "active_candidate_id": first_id,
+        "candidates": [saved["candidate"], before["candidates"][1]],
+        "entity_tags": [saved["entity_tag"]],
+        "action_log": [*before["action_log"], saved["action_log_entry"]],
+    }
 
 
 def test_delete_review_candidate_removes_candidate_children_and_invalidates_session_validation(

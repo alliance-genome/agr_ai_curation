@@ -390,6 +390,10 @@ def _service_calls(world):
             db, session_id, construct("CurationValidationFindingWaiveRequest", envelope_id="env-their-svc"), claims),
         "delete_candidate": lambda: mutation.delete_candidate(
             db, session_id, candidate_id, actor_claims=claims),
+        "bulk_accept_candidates": lambda: mutation.bulk_accept_candidates(
+            db, world["theirs"].id, schemas.CurationBulkAcceptRequest(expected_updated_at={
+                candidate.id: candidate.updated_at,
+            }), claims),
         "decide_candidate": lambda: mutation.decide_candidate(
             db, candidate_id, construct("CurationCandidateDecisionRequest", candidate_id=candidate_id), claims),
         "recompute_evidence": lambda: evidence_service.recompute_evidence(
@@ -429,7 +433,7 @@ def _service_calls(world):
 
 SERVICE_ENTRY_POINTS = [
     "update_session", "create_manual_candidate", "update_candidate_draft", "patch_envelope_field",
-    "waive_validation_finding", "delete_candidate", "decide_candidate", "recompute_evidence",
+    "waive_validation_finding", "delete_candidate", "decide_candidate", "bulk_accept_candidates", "recompute_evidence",
     "create_manual_evidence", "resolve_evidence", "submission_preview", "execute_submission",
     "retry_submission", "get_submission", "get_session_detail", "get_session_workspace",
     "validate_session", "validate_candidate", "require_document_can_be_linked",

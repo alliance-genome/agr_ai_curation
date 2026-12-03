@@ -4,6 +4,9 @@ import type { CurationWorkspace, DomainEnvelopeReviewRowsResponse } from '@/feat
 import {
   buildCurationWorkspaceEnvelopeReviewRowsRequests,
   buildDomainEnvelopeReviewRowsPath,
+  bulkAcceptCurationCandidates,
+  submitCurationCandidateDecision,
+  fetchCurationWorkspace,
   buildFlowRunSetAsideRecordsPath,
   CurationWorkspaceRequestError,
   createCurationBenchmarkSnapshot,
@@ -20,6 +23,8 @@ import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
 function buildWorkspace(): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status: 'in_progress',
@@ -165,6 +170,25 @@ function jsonResponse(payload: unknown, init: ResponseInit = {}) {
 describe('curationWorkspaceService envelope review rows', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('uses exactly one HTTP request for opening, accepting, rejecting, and batch accepting', async () => {
+    const workspace = buildWorkspace()
+    const fetch = vi.fn().mockResolvedValueOnce(jsonResponse({ workspace }))
+    vi.stubGlobal('fetch', fetch)
+    expect(await fetchCurationWorkspace('session-1')).toEqual(workspace)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    for (const action of ['accept', 'reject'] as const) {
+      fetch.mockClear().mockResolvedValueOnce(jsonResponse({}))
+      await submitCurationCandidateDecision({ session_id: 'session-1', candidate_id: 'a', action })
+      expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/curation-workspace/candidates/a/decision',
+        expect.objectContaining({ method: 'POST' }))
+    }
+    fetch.mockClear().mockResolvedValueOnce(jsonResponse({}))
+    const timestamps = { a: workspace.candidates[0].updated_at, b: workspace.candidates[1].updated_at }
+    await bulkAcceptCurationCandidates('session-1', timestamps)
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/curation-workspace/sessions/session-1/bulk-accept',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ expected_updated_at: timestamps }) }))
   })
 
   it('builds the persisted domain-envelope review-row endpoint path', () => {

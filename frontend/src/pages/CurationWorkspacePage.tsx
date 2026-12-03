@@ -33,6 +33,7 @@ import {
 } from '@/features/curation/services/curationQueueNavigationService'
 import { SubmissionPreviewDialog } from '@/features/curation/submission'
 import {
+  bulkAcceptCurationCandidates,
   createManualCurationCandidate,
   executeCurationSubmission,
   fetchCurationWorkspace,
@@ -80,6 +81,7 @@ import {
 } from '@/features/curation/workspace/workPaneToolbar'
 import {
   buildWorkspaceExpectedEnvelopeRevisions,
+  mergeDecisionsIntoWorkspace,
   mergeSubmissionExecutionIntoWorkspace,
   updateWorkspaceActiveCandidate,
 } from '@/features/curation/workspace/workspaceState'
@@ -225,7 +227,7 @@ function CurationWorkspacePageContent({
   const [submissionWipDialogOpen, setSubmissionWipDialogOpen] = useState(false)
   const [benchmarkSnapshotDialogOpen, setBenchmarkSnapshotDialogOpen] = useState(false)
   const [tableError, setTableError] = useState<string | null>(null)
-  const [decidingCandidateIds, setDecidingCandidateIds] = useState<Set<string>>(new Set())
+  const [decisionPending, setDecisionPending] = useState(false)
   const envelopeRowsQueryOptions = useMemo(
     () => curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace),
     [workspace],
@@ -234,6 +236,11 @@ function CurationWorkspacePageContent({
   const envelopeRowsQuery = useQuery({
     queryKey: envelopeRowsQueryOptions.queryKey,
     queryFn: envelopeRowsQueryOptions.queryFn,
+    initialData: () => envelopeRowsQueryOptions.requests.every((request) =>
+      workspace.review_rows.some((rows) => rows.envelope_id === request.envelope_id
+        && rows.envelope_revision === request.envelope_revision))
+      ? workspace.review_rows
+      : undefined,
     enabled: hasEnvelopeObjectRows,
     staleTime: WORKSPACE_STALE_TIME_MS,
   })
@@ -285,12 +292,6 @@ function CurationWorkspacePageContent({
   )
   const pendingCandidateCount = useMemo(
     () => candidates.filter((candidate) => candidate.status === 'pending').length,
-    [candidates],
-  )
-  const validatedPendingCandidateIds = useMemo(
-    () => candidates
-      .filter(isValidatedPendingCandidate)
-      .map((candidate) => candidate.candidate_id),
     [candidates],
   )
   const validatedPendingCount = useMemo(
@@ -411,118 +412,52 @@ function CurationWorkspacePageContent({
   })
   const backgroundReviewError = useWorkspaceReviewCompletion(workspace.session.session_id, refreshAfterReview)
 
-  const setCandidateBusy = useCallback((
-    setter: typeof setDecidingCandidateIds,
-    candidateId: string,
-    busy: boolean,
-  ) => {
-    setter((current) => {
-      const next = new Set(current)
-      if (busy) {
-        next.add(candidateId)
-      } else {
-        next.delete(candidateId)
-      }
-      return next
-    })
-  }, [])
-
-  const handleAcceptTag = useCallback(async (tagId: string) => {
+  const handleDecision = async (candidateId: string, action: 'accept' | 'reject') => {
     setTableError(null)
-    setCandidateBusy(setDecidingCandidateIds, tagId, true)
-
+    setDecisionPending(true)
     try {
-      const draftSaved = await autosave.flush()
-      if (!draftSaved) {
+      if (!await autosave.flush()) {
         throw new Error('Unable to save the current draft before updating this entity.')
       }
-
-      await submitCurationCandidateDecision({
+      const response = await submitCurationCandidateDecision({
         session_id: workspace.session.session_id,
-        candidate_id: tagId,
-        action: 'accept',
+        candidate_id: candidateId,
+        action,
         advance_queue: false,
       })
-      await refreshWorkspace(activeCandidateId)
+      setWorkspace((current) => mergeDecisionsIntoWorkspace(current, {
+        candidates: [response.candidate],
+        entity_tags: response.entity_tag ? [response.entity_tag] : [],
+        session: response.session,
+        action_log: [response.action_log_entry],
+      }))
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to accept this entity.'
-      setTableError(message)
+      setTableError(error instanceof Error ? error.message : `Unable to ${action} this entity.`)
     } finally {
-      setCandidateBusy(setDecidingCandidateIds, tagId, false)
+      setDecisionPending(false)
     }
-  }, [activeCandidateId, autosave, refreshWorkspace, setCandidateBusy, workspace.session.session_id])
+  }
 
-  const handleRejectTag = useCallback(async (tagId: string) => {
+  const handleAcceptAllValidated = async () => {
+    const selected = candidates.filter(isValidatedPendingCandidate)
+    if (!selected.length) return
     setTableError(null)
-    setCandidateBusy(setDecidingCandidateIds, tagId, true)
-
+    setDecisionPending(true)
     try {
-      const draftSaved = await autosave.flush()
-      if (!draftSaved) {
-        throw new Error('Unable to save the current draft before updating this entity.')
-      }
-
-      await submitCurationCandidateDecision({
-        session_id: workspace.session.session_id,
-        candidate_id: tagId,
-        action: 'reject',
-        advance_queue: false,
-      })
-      await refreshWorkspace(activeCandidateId)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to reject this entity.'
-      setTableError(message)
-    } finally {
-      setCandidateBusy(setDecidingCandidateIds, tagId, false)
-    }
-  }, [activeCandidateId, autosave, refreshWorkspace, setCandidateBusy, workspace.session.session_id])
-
-  const handleAcceptAllValidated = useCallback(async (tagIds: string[]) => {
-    setTableError(null)
-
-    if (tagIds.length === 0) {
-      return
-    }
-
-    try {
-      const draftSaved = await autosave.flush()
-      if (!draftSaved) {
+      if (!await autosave.flush()) {
         throw new Error('Unable to save the current draft before updating these entities.')
       }
-
-      const decisionResults = await Promise.allSettled(tagIds.map((tagId) =>
-        submitCurationCandidateDecision({
-          session_id: workspace.session.session_id,
-          candidate_id: tagId,
-          action: 'accept',
-          advance_queue: false,
-        })))
-
-      const rejectedResults = decisionResults.filter(
-        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      const response = await bulkAcceptCurationCandidates(
+        workspace.session.session_id,
+        Object.fromEntries(selected.map((candidate) => [candidate.candidate_id, candidate.updated_at])),
       )
-      const fulfilledCount = decisionResults.length - rejectedResults.length
-
-      if (fulfilledCount > 0) {
-        await refreshWorkspace(activeCandidateId)
-      }
-
-      if (rejectedResults.length > 0) {
-        const firstError = rejectedResults[0].reason
-        const firstErrorMessage = firstError instanceof Error
-          ? firstError.message
-          : 'Unknown workspace mutation error.'
-
-        throw new Error(
-          `Accepted ${fulfilledCount} of ${tagIds.length} validated entities. First error: ${firstErrorMessage}`,
-        )
-      }
+      setWorkspace((current) => mergeDecisionsIntoWorkspace(current, response))
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to accept all validated entities.'
-      setTableError(message)
-      throw error
+      setTableError(error instanceof Error ? error.message : 'Unable to accept all validated entities.')
+    } finally {
+      setDecisionPending(false)
     }
-  }, [activeCandidateId, autosave, refreshWorkspace, workspace.session.session_id])
+  }
 
   const handleCreateManualTag = useCallback(async (tag: ManualObjectDraft) => {
     setTableError(null)
@@ -637,21 +572,21 @@ function CurationWorkspacePageContent({
                 width: "100%"
               }}>
                 <WorkPaneToolbar
+                  decisionPending={decisionPending}
                   isPdfVisible={isPdfVisible}
                   selectedDecision={selectedCandidate ? {
                     label: selectedCandidate.display_label ?? selectedCandidate.candidate_id,
                     status: selectedCandidate.status,
                     canAccept: canAcceptPendingCandidate(selectedCandidate),
-                    isBusy: decidingCandidateIds.has(selectedCandidate.candidate_id),
-                    onAccept: () => void handleAcceptTag(selectedCandidate.candidate_id),
-                    onReject: () => void handleRejectTag(selectedCandidate.candidate_id),
+                    onAccept: () => void handleDecision(selectedCandidate.candidate_id, 'accept'),
+                    onReject: () => void handleDecision(selectedCandidate.candidate_id, 'reject'),
                   } : null}
                   totalCount={candidates.length}
                   pendingCount={pendingCandidateCount}
                   validationCounts={validationCounts}
                   validatedPendingCount={validatedPendingCount}
                   onAcceptAllValidated={() => {
-                    void handleAcceptAllValidated(validatedPendingCandidateIds)
+                    void handleAcceptAllValidated()
                   }}
                   onAddObject={() => setManualObjectDialogOpen(true)}
                   onTogglePdf={isPdfVisible ? focusGrid : showPdf}
@@ -836,7 +771,10 @@ function CurationWorkspacePage() {
         throw new Error('Missing curation session identifier.')
       }
 
-      return fetchCurationWorkspace(workspaceSessionId)
+      const loaded = await fetchCurationWorkspace(workspaceSessionId)
+      const { queryKey } = curationWorkspaceEnvelopeReviewRowsQueryOptions(loaded)
+      queryClient.setQueryData(queryKey, loaded.review_rows)
+      return loaded
     },
     enabled: workspaceSessionId !== null,
     staleTime: WORKSPACE_STALE_TIME_MS,

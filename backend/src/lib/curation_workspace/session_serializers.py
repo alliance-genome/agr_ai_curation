@@ -873,10 +873,6 @@ def _find_entity_field(
     return None
 
 
-def _candidate_has_entity_tag_fields(candidate: CurationCandidatePayload) -> bool:
-    return isinstance(candidate.draft.metadata.get("entity_tag"), Mapping)
-
-
 def _read_required_entity_string(
     field: CurationDraftFieldSchema,
     candidate_id: str,
@@ -1064,7 +1060,9 @@ def _entity_evidence(
     )
 
 
-def _entity_tag_payload(candidate: CurationCandidatePayload) -> CurationEntityTagPayload:
+def _entity_tag_payload(candidate: CurationCandidatePayload) -> CurationEntityTagPayload | None:
+    if not isinstance(candidate.draft.metadata.get("entity_tag"), Mapping):
+        return None
     entity_field = _resolve_entity_name_field(candidate)
 
     return CurationEntityTagPayload(

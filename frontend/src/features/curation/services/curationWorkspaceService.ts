@@ -4,6 +4,7 @@ import type {
   CurationBenchmarkHandoffResponse,
   CurationBenchmarkSnapshotCreateRequest,
   CurationBenchmarkSnapshotCreateResponse,
+  CurationBulkAcceptResponse,
   CurationCandidateDecisionRequest,
   CurationCandidateDecisionResponse,
   CurationDocumentReferenceResult,
@@ -273,6 +274,16 @@ export async function waiveCurationValidationFinding(
       body: JSON.stringify(request),
       keepalive: options.keepalive,
     },
+  )
+}
+
+export function bulkAcceptCurationCandidates(
+  sessionId: string,
+  expectedUpdatedAt: Record<string, string>,
+): Promise<CurationBulkAcceptResponse> {
+  return fetchCurationWorkspaceJson<CurationBulkAcceptResponse>(
+    `/api/curation-workspace/sessions/${encodeURIComponent(sessionId)}/bulk-accept`,
+    { method: 'POST', body: JSON.stringify({ expected_updated_at: expectedUpdatedAt }) },
   )
 }
 

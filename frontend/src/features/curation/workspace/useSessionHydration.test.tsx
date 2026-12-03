@@ -30,6 +30,8 @@ vi.mock('@/features/curation/services/curationWorkspaceService', () => ({
 
 function buildWorkspace(): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status: 'in_progress',

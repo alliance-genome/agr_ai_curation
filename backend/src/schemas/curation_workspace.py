@@ -1947,6 +1947,7 @@ class CurationReviewSession(CurationSessionSummary):
 class CurationWorkspace(CurationWorkspaceBaseModel):
     """Hydrated workspace payload consumed by page shells and detail endpoints."""
 
+    review_rows: list[DomainEnvelopeReviewRowsResponse] = Field(default_factory=list)
     retired_records: list[dict[str, Any]] = Field(default_factory=list)
     session: CurationReviewSession = Field(description="Detailed review session payload")
     entity_tags: list[CurationEntityTag] = Field(
@@ -2463,6 +2464,7 @@ class CurationCandidateDecisionRequest(CurationWorkspaceBaseModel):
 class CurationCandidateDecisionResponse(CurationWorkspaceBaseModel):
     """Response contract for candidate decision mutations."""
 
+    entity_tag: CurationEntityTag | None
     candidate: CurationCandidate = Field(description="Updated candidate payload")
     session: CurationReviewSession = Field(description="Updated session payload")
     next_candidate_id: Optional[str] = Field(
@@ -2472,6 +2474,19 @@ class CurationCandidateDecisionResponse(CurationWorkspaceBaseModel):
     action_log_entry: CurationActionLogEntry = Field(
         description="Action-log entry emitted by the decision",
     )
+
+
+class CurationBulkAcceptRequest(CurationWorkspaceBaseModel):
+    """Candidate IDs and the modification timestamps visible to the curator."""
+
+    expected_updated_at: dict[UUID, datetime] = Field(min_length=1)
+
+
+class CurationBulkAcceptResponse(CurationWorkspaceBaseModel):
+    session: CurationReviewSession
+    candidates: list[CurationCandidate]
+    entity_tags: list[CurationEntityTag]
+    action_log: list[CurationActionLogEntry]
 
 
 class CurationCandidateDeleteResponse(CurationWorkspaceBaseModel):
@@ -2970,6 +2985,8 @@ __all__ = [
     "CurationCandidate",
     "CurationCandidateAction",
     "CurationCandidateDeleteResponse",
+    "CurationBulkAcceptRequest",
+    "CurationBulkAcceptResponse",
     "CurationCandidateDecisionRequest",
     "CurationCandidateDecisionResponse",
     "CurationCandidateDraftUpdateRequest",

@@ -228,6 +228,8 @@ function buildCandidate(overrides: Partial<CurationCandidate> = {}): CurationCan
 
 function buildWorkspace(candidate = buildCandidate()): CurationWorkspace {
   return {
+    entity_tags: [],
+    review_rows: [],
     session: {
       session_id: 'session-1',
       status: 'in_progress',

@@ -183,7 +183,7 @@ def test_exempt_list_names_only_existing_routes():
 
 def test_route_inventory_is_complete():
     # A new route must be classified above; this count makes the change visible.
-    assert sum(len(route.methods) for route in _routes()) == 51
+    assert sum(len(route.methods) for route in _routes()) == 52
 
 
 @pytest.fixture

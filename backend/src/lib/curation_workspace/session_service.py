@@ -16,6 +16,7 @@ from src.lib.curation_workspace.session_common import (
 from src.lib.curation_workspace.session_mutation_service import (
     RejectedEnvelopeFieldPatchError,
     create_manual_candidate,
+    bulk_accept_candidates,
     decide_candidate,
     delete_candidate,
     patch_envelope_field,
@@ -81,6 +82,7 @@ __all__ = [
     "build_actor_claims_payload",
     "build_evidence_record",
     "create_manual_candidate",
+    "bulk_accept_candidates",
     "decide_candidate",
     "delete_candidate",
     "execute_submission",

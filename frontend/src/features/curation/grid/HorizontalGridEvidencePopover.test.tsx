@@ -434,6 +434,8 @@ describe('InteractiveHorizontalCurationGrid evidence popover file wiring', () =>
     }
 
     const workspace: CurationWorkspace = {
+      entity_tags: [],
+      review_rows: [],
       session: {
         session_id: 'session-1',
         status: 'in_progress',

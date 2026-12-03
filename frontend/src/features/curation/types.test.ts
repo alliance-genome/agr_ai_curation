@@ -109,6 +109,8 @@ describe('curation workspace substrate types', () => {
   it('mirrors the backend workspace payload shape', () => {
     const workspaceResponse: CurationWorkspaceResponse = {
       workspace: {
+        entity_tags: [],
+        review_rows: [],
         session: {
           session_id: 'session-1',
           status: 'in_progress',
