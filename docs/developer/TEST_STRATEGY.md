@@ -216,10 +216,12 @@ including one in a file the change did not touch. (`Frontend Build` is
 `vite build`, which strips types without checking them, and vitest does not type
 check.) Fix every error the check reports.
 
-Two additional pull request checks run from `frontend/`. `Frontend ESLint`
-runs `npm run lint` across `src/` and fails on errors. `Frontend Build Config
-Type Check` runs `npm run type-check:config` on the main Vite, cost-dashboard
-Vite, and Vitest configuration files.
+Two additional blocking pull request checks run in the `Unit Tests` workflow
+from `frontend/` whenever `Unit Tests` triggers on matching paths, and are
+awaited by `Agent PR Gate`. `Frontend ESLint` runs `npm run lint` across `src/`
+and fails on errors. `Frontend Build Config Type Check` runs
+`npm run type-check:config` on the main Vite, cost-dashboard Vite, and Vitest
+configuration files.
 
 ## Local Curator UI/API Smoke Pilot
 
