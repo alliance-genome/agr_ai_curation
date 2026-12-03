@@ -623,7 +623,9 @@ has an underlying exception class to record. All three use fixed, chain-free
 errors and omit paths, identifiers, and stored content. These reports drop
 the SDK's HTTP request metadata because the URL contains both the document
 and file identifiers. Companion warnings skip log promotion. Ordinary file
-lookup and readiness failures stay quiet.
+lookup and readiness failures stay quiet. The per-file attachment route uses
+the same reporting policy for a missing ready PDF or converted Markdown
+artifact, with operation `paper_download_artifact_missing` and HTTP 404.
 
 Canonical agent history reports failed writes, searches, reads and integrity
 checks with component `agent_history` and operations `write_failed`,
