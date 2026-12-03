@@ -8,6 +8,9 @@ from agents.models.openai_responses import ResponsesWebSocketError
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from agr_ai_curation_runtime.document_errors import document_read_failure
+from agr_ai_curation_runtime.group_errors import (
+    MultipleEligibleActiveGroups, NoEligibleActiveGroup, reported_group_refusal,
+)
 
 from .config import is_reasoning_input_refusal, is_tool_namespace_refusal
 from .provider_errors import PROVIDER_POLICY_CHAT_MESSAGE, provider_policy_error
@@ -26,6 +29,8 @@ class CuratorFailure:
 
 
 _FAILURES = {
+    "missing_active_group": CuratorFailure("missing_active_group", "This result cannot be created because your account has no eligible active curator group. Contact your administrator to check your group membership.", False),
+    "ambiguous_active_group": CuratorFailure("ambiguous_active_group", "This result cannot be created because your account has multiple eligible active curator groups. Contact your administrator to confirm which group should own the result.", False),
     "pdf_read_failed": CuratorFailure("pdf_read_failed", "There was an error reading the PDF. We couldn't continue the extraction.", False),
     "history_unavailable": CuratorFailure("history_unavailable", "This run stopped because the request grew too large while its history could not be saved. Completed actions were not repeated. You can send the request again later.", True),
     "protected_context_limit": CuratorFailure("protected_context_limit", "This run stopped before required context would be lost. Please split the task into smaller requests. Completed actions were not repeated.", False),
@@ -41,6 +46,8 @@ _FAILURES = {
     "result_quotes_removed_file": CuratorFailure("result_quotes_removed_file", "A file of this paper was removed while this run was working, so its results could not be prepared for review. Run it again to use the paper's current files.", True),
 }
 _EVENT_CATEGORIES = {
+    NoEligibleActiveGroup.__name__: "missing_active_group",
+    MultipleEligibleActiveGroups.__name__: "ambiguous_active_group",
     "DocumentReadError": "pdf_read_failed",
     "HistoryStorageUnavailable": "history_unavailable",
     "ContextRecoveryError": "protected_context_limit",
@@ -72,6 +79,9 @@ def failure_for_event(data: Mapping[str, Any]) -> CuratorFailure:
 
 def classify_failure(error: BaseException) -> CuratorFailure:
     """Inspect typed causes, including SDK tool wrappers, without matching prose."""
+    refusal = reported_group_refusal(error)
+    if refusal is not None:
+        return failure_for_event({"error_type": type(refusal).__name__})
     if document_read_failure(error) is not None:
         return _FAILURES["pdf_read_failed"]
     if provider_policy_error(error) is not None:

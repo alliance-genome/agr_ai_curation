@@ -2,15 +2,18 @@
 
 Thin domain adapter over the shared builder workspace and ``finalize_builder_extraction``.
 The tools accept only what the agent decides: ``negated``, its ``rationale`` and evidence.
-The topic and data provider come from the pack's configuration, and the paper's ABC
-reference comes from the document record. One paper gets one proposal.
+The pack sets the topic, the authenticated curator supplies the data provider,
+and the document record supplies the ABC reference. One paper gets one proposal.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
+from agr_ai_curation_runtime.group_errors import ReportedGroupRefusal
+from agr_ai_curation_runtime.request_context import get_current_active_groups
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -108,6 +111,22 @@ def _emit(
     )
 
 
+def _emit_validation_failure(
+    message: str,
+    issue_list: list[dict[str, Any]],
+    *,
+    action: str,
+    attempted_query: Optional[dict[str, Any]],
+) -> None:
+    _emit(
+        "topic_entity_tag_builder.validation_failed",
+        action=action,
+        input_summary=attempted_query,
+        output_summary={"message": message, "validation_issues": issue_list},
+        validation={"status": "failed", "issues": issue_list},
+    )
+
+
 def _invalid(
     message: str,
     issues: Sequence[Mapping[str, Any]],
@@ -116,13 +135,7 @@ def _invalid(
     attempted_query: Optional[dict[str, Any]],
 ) -> AgrQueryResult:
     issue_list = [dict(issue) for issue in issues]
-    _emit(
-        "topic_entity_tag_builder.validation_failed",
-        action=action,
-        input_summary=attempted_query,
-        output_summary={"message": message, "validation_issues": issue_list},
-        validation={"status": "failed", "issues": issue_list},
-    )
+    _emit_validation_failure(message, issue_list, action=action, attempted_query=attempted_query)
     return AgrQueryResult(
         status="error",
         data={"validation_issues": issue_list},
@@ -458,18 +471,29 @@ def _finalize_topic_entity_tag_extraction_impl(candidate_ids: List[str]) -> AgrQ
     # an explicitly bound empty registry remains valid.
     evidence_records = get_active_evidence_records_snapshot()
 
-    outcome = finalize_builder_extraction(
-        workspace=workspace,
-        candidate_ids=candidate_ids,
-        materialize=materialize_topic_entity_tag_builder_state,
-        evidence_records=evidence_records,
-        materialized_candidate_prefix="topic-entity-tag-envelope",
-        # The materializer applies the rule: only a positive proposal requires evidence.
-        require_evidence_record_ids=False,
-    )
+    try:
+        outcome = finalize_builder_extraction(
+            workspace=workspace,
+            candidate_ids=candidate_ids,
+            materialize=partial(
+                materialize_topic_entity_tag_builder_state, active_groups=get_current_active_groups(),
+            ),
+            evidence_records=evidence_records,
+            materialized_candidate_prefix="topic-entity-tag-envelope",
+            # The materializer applies the rule: only a positive proposal requires evidence.
+            require_evidence_record_ids=False,
+        )
+    except ReportedGroupRefusal as refusal:
+        issue = {"field_path": "mod_abbreviation", "reason": refusal.reason, "message": str(refusal)}
+        workspace.record_validation_failure(errors=[issue], candidate_ids=candidate_ids)
+        _emit_validation_failure(str(refusal), [issue], action="finalize", attempted_query=attempted_query)
+        raise
     if not outcome.ok:
+        message = f"finalize_topic_entity_tag_extraction {outcome.message}"
+        if outcome.materialization_issues:
+            message = outcome.materialization_issues[0]["message"]
         return _invalid(
-            f"finalize_topic_entity_tag_extraction {outcome.message}",
+            message,
             list(outcome.issues),
             action="finalize",
             attempted_query=attempted_query,

@@ -130,11 +130,14 @@ from src.lib.prompts.context import (
     fork_prompt_run,
 )
 from src.lib.alerts.tool_failure_notifier import notify_tool_failure
+from agr_ai_curation_runtime.group_errors import reported_group_refusal
 from src.lib.openai_agents.provider_errors import provider_policy_error
 from src.lib.context import (
     get_current_session_id,
     get_current_trace_id,
     get_current_user_id,
+    reset_current_active_groups,
+    set_current_active_groups,
 )
 from src.lib.observability.sentry import (
     gen_ai_conversation_scope,
@@ -3305,6 +3308,7 @@ def _build_run_state_bound_tool(
     *,
     builder_workspace: ExtractionBuilderWorkspace,
     evidence_records: List[Dict[str, Any]],
+    active_groups: tuple[str, ...],
 ) -> Any:
     """Rebuild a package tool so the run-scoped state is bound INSIDE the tool's worker
     thread via a per-run closure.
@@ -3334,9 +3338,11 @@ def _build_run_state_bound_tool(
     def _run_state_bound(*args: Any, **kwargs: Any) -> Any:
         ev_token = set_active_evidence_records(evidence_records)
         bw_token = set_active_extraction_builder_workspace(builder_workspace)
+        groups_token = set_current_active_groups(active_groups)
         try:
             result = raw_func(*args, **kwargs)
         finally:
+            reset_current_active_groups(groups_token)
             reset_active_extraction_builder_workspace(bw_token)
             reset_active_evidence_records(ev_token)
         return result
@@ -3370,6 +3376,7 @@ def _bind_run_state_into_tools(
             _build_run_state_bound_tool(
                 raw_func,
                 tool,
+                active_groups=tuple(getattr(agent, "authenticated_groups", ())),
                 builder_workspace=builder_workspace,
                 evidence_records=evidence_records,
             )
@@ -5816,6 +5823,7 @@ async def _stream_specialist(
             event_type_counts,
             extra={"sentry_skip_event": (
                 terminal_failure_capture_owned() or provider_policy_error(e) is not None
+                or reported_group_refusal(e) is not None
             )},
         )
         if type(e).__name__ == "MaxTurnsExceeded" and structured_finalization_state.incomplete_payload:

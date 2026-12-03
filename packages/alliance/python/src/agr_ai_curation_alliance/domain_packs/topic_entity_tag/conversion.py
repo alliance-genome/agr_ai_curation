@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
+from agr_ai_curation_runtime.group_errors import MultipleEligibleActiveGroups, NoEligibleActiveGroup
 from pydantic import ValidationError
 
+from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.schemas.domain_envelope import (
     CuratableObjectEnvelope,
     DefinitionState,
@@ -16,12 +19,13 @@ from src.schemas.domain_envelope import (
 from src.schemas.evidence_workspace import normalize_workspace_records
 from src.schemas.models.domain_envelope_extraction import DomainEnvelopeExtractionResult
 
+from ..loader import get_alliance_domain_pack
 from .constants import (
     ABC_LITERATURE_SERVICE_COMMIT,
     TOPIC_ENTITY_TAG_DEFINITION_NOTES,
+    TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
     TOPIC_ENTITY_TAG_MATERIALIZER_ID,
     TOPIC_ENTITY_TAG_MODEL_ID,
-    TOPIC_ENTITY_TAG_MOD_ABBREVIATION,
     TOPIC_ENTITY_TAG_OBJECT_ROLE,
     TOPIC_ENTITY_TAG_OBJECT_TYPE,
     TOPIC_ENTITY_TAG_PENDING_REF_ID,
@@ -34,6 +38,13 @@ from .constants import (
 )
 
 _DISCARDED = "discarded"
+
+
+@cache
+def _topic_tag_mods() -> frozenset[str]:
+    pack = get_alliance_domain_pack(TOPIC_ENTITY_TAG_DOMAIN_PACK_ID)
+    enum = next(item for item in pack.metadata.enum_definitions if item.enum_id == "TopicEntityTagMod")
+    return frozenset(item.value for item in enum.values)
 
 
 def _schema_ref() -> SchemaRef:
@@ -122,6 +133,7 @@ def _output_payload(
 def materialize_topic_entity_tag_builder_state(
     *,
     workspace: Any,
+    active_groups: Sequence[str],
     candidate_ids: Sequence[str],
     evidence_records: Sequence[Mapping[str, Any]] | None = None,
     produced_by: str = "gene_expression_topic_tag",
@@ -129,6 +141,28 @@ def materialize_topic_entity_tag_builder_state(
     """Build the single proposal for this paper, or an empty result for an empty finalize."""
 
     ids = tuple(value.strip() for value in candidate_ids if isinstance(value, str) and value.strip())
+    mods = _topic_tag_mods().intersection(active_groups)
+    if len(mods) != 1:
+        if mods:
+            refusal = MultipleEligibleActiveGroups(
+                "ambiguous_mod_group",
+                "Cannot create a topic tag because the curator has multiple active Alliance MOD groups.",
+            )
+        else:
+            refusal = NoEligibleActiveGroup(
+                "missing_mod_group",
+                "Cannot create a topic tag because the curator has no active Alliance MOD group.",
+            )
+        refusal._ai_curation_sentry_captured = report_runtime_exception(
+            sanitized_runtime_error(str(refusal)),
+            component="topic_entity_tag",
+            operation="resolve_curator_mod",
+            fingerprint=("resolve_curator_mod", refusal.reason),
+            include_request=False,
+        )
+        raise refusal
+    (mod_abbreviation,) = mods
+
     if candidate_ids and not ids:
         return _failure(
             ids,
@@ -210,7 +244,7 @@ def materialize_topic_entity_tag_builder_state(
         payload: dict[str, Any] = {
             "topic": TOPIC_ENTITY_TAG_TOPIC,
             "topic_name": TOPIC_ENTITY_TAG_TOPIC_NAME,
-            "mod_abbreviation": TOPIC_ENTITY_TAG_MOD_ABBREVIATION,
+            "mod_abbreviation": mod_abbreviation,
             "negated": negated,
             "rationale": rationale.strip(),
         }

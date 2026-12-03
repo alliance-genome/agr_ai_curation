@@ -1,4 +1,4 @@
-"""WormBase scope rules and 0.12.0 disabled-state policy for gene_expression_topic_tag."""
+"""Shared topic-tag criteria, WormBase overlay, access and release visibility."""
 
 from __future__ import annotations
 
@@ -74,11 +74,15 @@ def test_wormbase_scope_lives_in_wb_rules_not_the_shared_prompt():
     assert "<wormbase_scope>" in wb_rules
     assert "</wormbase_scope>" in wb_rules
     assert "C. elegans" in wb_rules
-    for wormbase_only in ("<wormbase_scope>", "C. elegans", "WormBase"):
+    for criterion in ("low-throughput", "data not shown", "localization only", "RNA-seq", "microarray", "SAGE", "borderline"):
+        assert criterion in base_prompt
+        assert criterion not in wb_rules
+    for wormbase_only in ("<wormbase_scope>", "C. elegans", "him-5", "him-8", "another nematode"):
+        assert wormbase_only in wb_rules
         assert wormbase_only not in base_prompt
 
 
-def test_topic_tag_agent_is_disabled_for_0120_across_routing_palette_and_access(
+def test_topic_tag_agent_allows_all_mods_but_is_hidden_from_routing_and_palette(
     monkeypatch,
 ):
     try:
@@ -87,7 +91,7 @@ def test_topic_tag_agent_is_disabled_for_0120_across_routing_palette_and_access(
 
         assert agent.supervisor_routing.enabled is False
         assert agent.frontend.show_in_palette is False
-        assert agent.access.allowed_group_ids == ["WB"]
+        assert agent.access.allowed_group_ids == []
         assert agent.curation.launchable is True
 
         supervisor_tools = agent_loader.get_supervisor_tools()
@@ -104,16 +108,11 @@ def test_topic_tag_agent_is_disabled_for_0120_across_routing_palette_and_access(
         assert entry["frontend"]["show_in_palette"] is False
         assert flow_palette_show_in_palette("gene_expression_topic_tag", entry) is False
 
-        assert is_resource_access_allowed(
-            visibility_allowed=True,
-            allowed_group_ids=agent.access.allowed_group_ids,
-            active_group_ids=["WB"],
-        )
-        for active_groups in ([], ["FB"], ["MGI"], ["RGD"], ["SGD"], ["ZFIN"]):
-            assert not is_resource_access_allowed(
+        for group_id in yaml.safe_load((REPO_ROOT / "alliance_config/groups.yaml").read_text())["groups"]:
+            assert is_resource_access_allowed(
                 visibility_allowed=True,
                 allowed_group_ids=agent.access.allowed_group_ids,
-                active_group_ids=active_groups,
+                active_group_ids=[group_id],
             )
     finally:
         agent_loader.reset_cache()
@@ -135,7 +134,7 @@ def test_topic_tag_agent_is_excluded_from_agent_studio_templates(monkeypatch):
         topic_row = next(r for r in rows if r.agent_key == "gene_expression_topic_tag")
         assert topic_row.supervisor_enabled is False
         assert topic_row.show_in_palette is False
-        assert topic_row.allowed_group_ids == ["WB"]
+        assert topic_row.allowed_group_ids == []
         assert topic_row.is_active is True
 
         filtered_columns: list[str] = []
@@ -184,7 +183,7 @@ def test_topic_tag_agent_is_excluded_from_agent_studio_templates(monkeypatch):
         agent_loader.reset_cache()
 
 
-def test_get_prompt_diagnostic_hides_topic_tag_from_non_wb_and_allows_wb(monkeypatch):
+def test_get_prompt_diagnostic_allows_non_wb_and_wb(monkeypatch):
     import src.api.agent_studio as api_module
     from src.lib.agent_studio import catalog_service, diagnostic_tools
     from src.lib.agent_studio.diagnostic_tools import tool_definitions
@@ -249,11 +248,10 @@ def test_get_prompt_diagnostic_hides_topic_tag_from_non_wb_and_allows_wb(monkeyp
         )
         monkeypatch.setattr(catalog_service, "get_prompt_catalog", lambda: fake_catalog)
 
-        # Tool contract description sent to Studio chat hides topic tag for non-WB callers.
         non_wb_desc, _ = tool_definitions._get_prompt_diagnostic_contract(
             active_group_ids=["FB"]
         )
-        assert "gene_expression_topic_tag" not in non_wb_desc
+        assert "gene_expression_topic_tag" in non_wb_desc
         assert "gene_extractor" in non_wb_desc
 
         wb_desc, _ = tool_definitions._get_prompt_diagnostic_contract(
@@ -266,7 +264,7 @@ def test_get_prompt_diagnostic_hides_topic_tag_from_non_wb_and_allows_wb(monkeyp
                 t["name"]: t
                 for t in api_module._get_all_opus_tools(ChatContext(active_tab="agents"))
             }
-        assert "gene_expression_topic_tag" not in fb_tools["get_prompt"]["description"]
+        assert "gene_expression_topic_tag" in fb_tools["get_prompt"]["description"]
 
         with tool_definitions.scoped_diagnostic_active_groups(["WB"]):
             wb_tools = {
@@ -286,9 +284,8 @@ def test_get_prompt_diagnostic_hides_topic_tag_from_non_wb_and_allows_wb(monkeyp
                 active_group_ids=["FB"],
             )
         )
-        assert fb_result["status"] == "error"
-        assert "gene_expression_topic_tag" not in fb_result["available_agents"]
-        assert "gene_extractor" in fb_result["available_agents"]
+        assert fb_result["status"] == "ok"
+        assert fb_result["agent_id"] == "gene_expression_topic_tag"
 
         wb_result = asyncio.run(
             api_module._execute_tool_call(
@@ -307,7 +304,7 @@ def test_get_prompt_diagnostic_hides_topic_tag_from_non_wb_and_allows_wb(monkeyp
         agent_loader.reset_cache()
 
 
-def test_get_domain_pack_validation_plan_enforces_wb_access_for_topic_tag(monkeypatch):
+def test_get_domain_pack_validation_plan_allows_wb_and_fb_for_topic_tag(monkeypatch):
     from src.lib.agent_studio import catalog_service, domain_envelope_tools
 
     try:
@@ -327,14 +324,9 @@ def test_get_domain_pack_validation_plan_enforces_wb_access_for_topic_tag(monkey
             agent_id="unknown_agent",
             active_group_ids=["FB"],
         )
-        assert non_wb_plan == {
-            "success": False,
-            "error": "Agent gene_expression_topic_tag was not found.",
-        }
-        assert non_wb_with_pack == {
-            "success": False,
-            "error": "Agent gene_expression_topic_tag was not found.",
-        }
+        for plan in (non_wb_plan, non_wb_with_pack):
+            assert plan["success"] is True
+            assert plan["domain_pack_id"] == "agr.alliance.topic_entity_tag"
         assert unknown_plan == {
             "success": False,
             "error": "Agent unknown_agent was not found.",
@@ -382,7 +374,7 @@ def test_registry_metadata_omits_topic_tag_domain_format_and_marks_hidden(monkey
         fb_metadata = asyncio.run(
             api_module.get_registry_metadata(user=fb_user, db=SimpleNamespace())
         )
-        assert "gene_expression_topic_tag" not in fb_metadata.agents
+        assert fb_metadata.agents["gene_expression_topic_tag"].show_in_palette is False
     finally:
         agent_loader.reset_cache()
 

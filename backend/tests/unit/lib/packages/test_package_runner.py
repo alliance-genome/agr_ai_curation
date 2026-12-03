@@ -123,6 +123,7 @@ def test_package_runner_hydrates_backend_context_for_static_sdk_tool(monkeypatch
     result = runner.execute_tool(
         "sdk_static_context_probe",
         context={
+            "active_groups": ["team-a"],
             "trace_id": "trace-123",
             "session_id": "session-456",
             "user_id": "user-789",
@@ -132,11 +133,16 @@ def test_package_runner_hydrates_backend_context_for_static_sdk_tool(monkeypatch
 
     assert result.ok is True
     assert result.result == {
+        "active_groups": ["team-a"],
         "trace_id": "trace-123",
         "session_id": "session-456",
         "user_id": "user-789",
         "output_filename_stem": "focus_genes_publication",
     }
+
+    next_call = runner.execute_tool("sdk_static_context_probe", context={"user_id": "another-user"})
+    assert next_call.ok
+    assert next_call.result["active_groups"] == []
 
 
 def test_package_runner_executes_context_factory_sdk_style_tool(monkeypatch, tmp_path):

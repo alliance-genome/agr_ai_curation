@@ -307,6 +307,7 @@ def _bound_tool(name, raw):
     return _build_run_state_bound_tool(
         raw,
         existing,
+        active_groups=(),
         builder_workspace=builder.ExtractionBuilderWorkspace(run_id="r", document_id="doc-1"),
         evidence_records=[],
     )

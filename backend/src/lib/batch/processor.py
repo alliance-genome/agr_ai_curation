@@ -31,7 +31,7 @@ from src.models.sql.file_output import FileOutput
 from src.models.sql.pdf_document import PDFDocument
 from src.lib.document_files.readable import ReadingScope, reading_scope
 from src.lib.observability.background_tasks import report_background_task_exception
-from src.lib.flows.outcome import FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
+from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from src.lib.openai_agents.config import (
     get_batch_cancel_poll_interval_seconds,
@@ -804,10 +804,7 @@ async def _execute_flow_for_document(
                     or "Flow execution failed."
                 )
                 if not flow_failure_event_seen:
-                    flow_failure_already_reported = (
-                        failure_details.get("reason")
-                        in FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
-                    )
+                    flow_failure_already_reported = FlowRunOutcome.failure_reported_upstream(event)
                     flow_failure_event_seen = True
 
             # Log supervisor completion for debugging

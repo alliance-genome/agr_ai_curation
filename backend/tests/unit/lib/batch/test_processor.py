@@ -717,15 +717,16 @@ def test_process_batch_task_reports_swallowed_document_exception(monkeypatch, ca
     assert matching_records[0].sentry_skip_event is True
 
 
-def test_execute_flow_for_document_marks_reported_persistence_flow_error(monkeypatch):
+@pytest.mark.parametrize("event", [
+    {
+        "type": "FLOW_ERROR",
+        "details": {"reason": "extraction_persistence_failed", "message": "Failed to persist extraction results"},
+    },
+    {"type": "RUN_ERROR", "data": {"error_type": "NoEligibleActiveGroup", "message": "No eligible group."}},
+])
+def test_execute_flow_for_document_marks_upstream_reported_failure(monkeypatch, event):
     async def _fake_execute_flow(**_kwargs):
-        yield {
-            "type": "FLOW_ERROR",
-            "details": {
-                "reason": "extraction_persistence_failed",
-                "message": "Failed to persist extraction results",
-            },
-        }
+        yield event
 
     published_events = []
     monkeypatch.setattr(
@@ -756,7 +757,7 @@ def test_execute_flow_for_document_marks_reported_persistence_flow_error(monkeyp
 
     assert exc_info.value.sentry_already_reported is True
     assert published_events
-    assert published_events[0]["type"] == "FLOW_ERROR"
+    assert published_events[0]["type"] == event["type"]
 
 
 def test_execute_flow_for_document_keeps_first_failure_capture_owner(monkeypatch):

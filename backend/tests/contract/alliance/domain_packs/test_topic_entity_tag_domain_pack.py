@@ -7,10 +7,12 @@ writes to ABC; a curator signs off and ALL-1463 owns submission.
 
 from __future__ import annotations
 
+import json
 import sys
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -41,7 +43,6 @@ from agr_ai_curation_alliance.domain_packs import (  # noqa: E402
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (  # noqa: E402
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
     TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
-    TOPIC_ENTITY_TAG_MOD_ABBREVIATION,
     TOPIC_ENTITY_TAG_OBJECT_TYPE,
     TOPIC_ENTITY_TAG_TOPIC,
     materialize_topic_entity_tag_builder_state,
@@ -95,6 +96,7 @@ def _workspace(run_id: str = "topic-tag-run") -> ExtractionBuilderWorkspace:
 @pytest.fixture
 def bound_tools(monkeypatch):
     workspace = _workspace()
+    monkeypatch.setattr(tools, "get_current_active_groups", lambda: ("WB",))
     monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
     monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
     token = set_active_evidence_records([])
@@ -124,6 +126,7 @@ def _finalized_object(bound_workspace, **stage_args) -> dict[str, Any]:
     staged = tools._stage_topic_entity_tag_impl(**stage_args)
     assert staged.status == "ok", staged.message
     result = materialize_topic_entity_tag_builder_state(
+        active_groups=["WB"],
         workspace=bound_workspace,
         candidate_ids=[staged.data["candidate_id"]],
         evidence_records=_evidence_records(),
@@ -188,7 +191,7 @@ def test_positive_proposal_keeps_evidence_and_abc_values(bound_tools):
     assert curatable_object["object_type"] == TOPIC_ENTITY_TAG_OBJECT_TYPE
     assert curatable_object["evidence_record_ids"] == ["evidence-1"]
     assert curatable_object["payload"]["topic"] == TOPIC_ENTITY_TAG_TOPIC == "ATP:0000041"
-    assert curatable_object["payload"]["mod_abbreviation"] == TOPIC_ENTITY_TAG_MOD_ABBREVIATION == "WB"
+    assert curatable_object["payload"]["mod_abbreviation"] == "WB"
     assert curatable_object["payload"]["negated"] is False
 
 
@@ -243,6 +246,7 @@ def test_materializer_rejects_positive_proposal_without_evidence():
     )
 
     result = materialize_topic_entity_tag_builder_state(
+        active_groups=["WB"],
         workspace=workspace, candidate_ids=["candidate-1"], evidence_records=[]
     )
 
@@ -295,6 +299,7 @@ def test_materializer_rejects_two_candidates():
         )
 
     result = materialize_topic_entity_tag_builder_state(
+        active_groups=["WB"],
         workspace=workspace,
         candidate_ids=["candidate-1", "candidate-2"],
         evidence_records=_evidence_records(),
@@ -315,6 +320,7 @@ def test_materializer_rejects_unknown_evidence_record():
     )
 
     result = materialize_topic_entity_tag_builder_state(
+        active_groups=["WB"],
         workspace=workspace,
         candidate_ids=["candidate-1"],
         evidence_records=_evidence_records(),
@@ -341,6 +347,97 @@ def test_unbound_evidence_workspace_prevents_finalization(bound_tools, stage_neg
 
     assert bound_tools.finalization is None
     assert bound_tools.candidates == before
+
+
+@pytest.mark.parametrize("mod", ["WB", "FB", "MGI", "ZFIN", "RGD", "SGD", "HGNC", "XB"])
+@pytest.mark.asyncio
+async def test_bound_builder_uses_only_the_authenticated_mod(monkeypatch, mod):
+    from src.lib.openai_agents.streaming_tools import _bind_run_state_into_tools
+    from tests.sdk_tool_context_support import tool_context
+
+    workspace = _workspace()
+    monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
+    agent = SimpleNamespace(
+        authenticated_groups=("other-role", mod, mod),
+        tools=[tools.stage_topic_entity_tag, tools.finalize_topic_entity_tag_extraction],
+    )
+    stage, finalize = _bind_run_state_into_tools(
+        agent, evidence_records=[], builder_workspace=workspace,
+    ).tools
+    args = json.dumps({"negated": True, "rationale": "Curator review."})
+    await stage.on_invoke_tool(tool_context(stage.name, args), args)
+    candidate_id, = workspace.candidates
+    args = json.dumps({"candidate_ids": [candidate_id]})
+    await finalize.on_invoke_tool(tool_context(finalize.name, args), args)
+    assert workspace.finalization is not None
+    tag = workspace.finalization.payload["curatable_objects"][0]["payload"]
+    assert tag["mod_abbreviation"] == mod
+
+
+@pytest.mark.parametrize(("groups", "reason"), [
+    ((), "missing_mod_group"),
+    (("private-credential",), "missing_mod_group"),
+    (("FB", "WB", "private-credential"), "ambiguous_mod_group"),
+])
+def test_invalid_membership_refuses_and_reports_safely(bound_tools, monkeypatch, groups, reason):
+    from agr_ai_curation_alliance.domain_packs.topic_entity_tag import conversion
+    from agr_ai_curation_runtime.group_errors import ReportedGroupRefusal
+
+    captured = []
+    monkeypatch.setattr(tools, "get_current_active_groups", lambda: groups)
+    monkeypatch.setattr(conversion, "report_runtime_exception",
+                        lambda exc, **kwargs: captured.append((exc, kwargs)))
+    staged = tools._stage_topic_entity_tag_impl(negated=True, rationale="private-paper-content")
+    with pytest.raises(ReportedGroupRefusal) as caught:
+        tools._finalize_topic_entity_tag_extraction_impl([staged.data["candidate_id"]])
+    issue, = bound_tools.validation_errors
+    assert issue["reason"] == caught.value.reason == reason
+    assert str(caught.value) == issue["message"]
+    assert "curator" in str(caught.value)
+    assert bound_tools.finalization is None
+    (error, event), = captured
+    assert str(error) == str(caught.value)
+    assert error.__context__ is error.__cause__ is None
+    assert event == {
+        "component": "topic_entity_tag", "operation": "resolve_curator_mod",
+        "include_request": False, "fingerprint": ("resolve_curator_mod", reason),
+    }
+    assert "private-credential" not in repr(captured)
+    assert "private-paper-content" not in repr(captured)
+
+
+@pytest.mark.asyncio
+async def test_sdk_refusal_stops_without_a_model_retry_or_second_sentry_event(monkeypatch, caplog):
+    from agents import Agent, RunConfig, Runner
+    from agr_ai_curation_alliance.domain_packs.topic_entity_tag import conversion
+    from agr_ai_curation_runtime.group_errors import NoEligibleActiveGroup, reported_group_refusal
+    from src.lib.observability.sentry import before_send
+    from src.lib.openai_agents.streaming_tools import _bind_run_state_into_tools
+    from tests.unit.lib.openai_agents.test_model_visible_tool_errors import ScriptedModel
+
+    captures = []
+
+    def report(error, **fields):
+        captures.append((error, fields))
+        return True
+
+    monkeypatch.setattr(conversion, "report_runtime_exception", report)
+    finalizer = tools.finalize_topic_entity_tag_extraction
+    model = ScriptedModel(finalizer.name, '{"candidate_ids":[]}')
+    agent = Agent(name="Tagger", instructions="Assess the paper.", model=model, tools=[finalizer])
+    agent.authenticated_groups = ("private-credential",)
+    _bind_run_state_into_tools(agent, evidence_records=[], builder_workspace=_workspace())
+
+    with pytest.raises(Exception) as caught:
+        await Runner.run(agent, "private-paper", run_config=RunConfig(tracing_disabled=True))
+
+    assert isinstance(reported_group_refusal(caught.value), NoEligibleActiveGroup)
+    assert model.calls == 1
+    assert len(captures) == 1
+    assert before_send({}, {"exc_info": (type(caught.value), caught.value, caught.value.__traceback__)}) is None
+    for record in caplog.records:
+        if record.levelname == "ERROR":
+            assert before_send({}, {"log_record": record}) is None, record.getMessage()
 
 
 def test_finalize_negated_proposal_without_evidence_succeeds(bound_tools):
@@ -463,7 +560,9 @@ def test_pack_pins_the_abc_and_atp_contract():
         "curie": TOPIC_ENTITY_TAG_TOPIC,
         "name": "gene expression in wild type",
     }
-    assert contract["mod_abbreviation"] == TOPIC_ENTITY_TAG_MOD_ABBREVIATION
+    assert "mod_abbreviation" not in contract
+    mod_enum = next(e for e in pack["enum_definitions"] if e["enum_id"] == "TopicEntityTagMod")
+    assert {v["value"] for v in mod_enum["values"]} == {"FB", "WB", "MGI", "ZFIN", "RGD", "SGD", "HGNC", "XB"}
     assert set(contract["post_request_mapping"]) <= ABC_POST_FIELDS
     assert {"reference_curie", "topic", "negated", "tag_source_id"} <= set(
         contract["post_request_mapping"]
@@ -491,7 +590,7 @@ def test_agent_declares_builder_tools_and_curation_routing_without_lookups():
     # Disabled for 0.12.0 (ALL-1754); revert these three flags when re-enabling in 0.13.0.
     assert agent["frontend"]["show_in_palette"] is False
     assert agent["supervisor_routing"]["enabled"] is False
-    assert agent["access"] == {"allowed_group_ids": ["WB"]}
+    assert "access" not in agent
     assert {"stage_topic_entity_tag", "finalize_topic_entity_tag_extraction"} <= set(agent["tools"])
     assert "agr_literature_reference_lookup" not in agent["tools"]
 

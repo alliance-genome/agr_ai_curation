@@ -165,6 +165,9 @@ def _apply_backend_request_context(context: dict[str, Any]) -> None:
     from src.lib.observability.cost_context import set_cost_context
     set_cost_context(context.get("cost_context") or {})
 
+    if "active_groups" in context:
+        context_module.set_current_active_groups(tuple(context["active_groups"]))
+
     trace_id = _normalize_context_value(context.get("trace_id"))
     if trace_id is not None:
         context_module.set_current_trace_id(trace_id)

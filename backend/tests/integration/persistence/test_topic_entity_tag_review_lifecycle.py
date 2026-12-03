@@ -50,6 +50,7 @@ async def test_review_of_a_proposal_without_validators_reaches_a_ready_state(
         run_id=f"topic-tag-{uuid4()}", agent_id="gene_expression_topic_tag"
     )
     monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
+    monkeypatch.setattr(tools, "get_current_active_groups", lambda: ("WB",))
     monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
     monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
     staged = tools._stage_topic_entity_tag_impl(negated=True, rationale="No expression data.")
@@ -148,6 +149,7 @@ async def test_negated_proposal_opens_as_a_curation_session_and_can_be_signed_of
         run_id=f"topic-tag-{uuid4()}", agent_id="gene_expression_topic_tag"
     )
     monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
+    monkeypatch.setattr(tools, "get_current_active_groups", lambda: ("WB",))
     monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
     monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
     staged = tools._stage_topic_entity_tag_impl(negated=True, rationale="No expression data.")
