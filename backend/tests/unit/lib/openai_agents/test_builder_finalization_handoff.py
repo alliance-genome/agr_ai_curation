@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import pytest
 
+from src.lib.config.groups_loader import get_valid_group_ids
+
 from src.api import chat_common
 from src.lib.openai_agents import extraction_builder_workspace as builder
 from src.lib.openai_agents import streaming_tools
@@ -1657,6 +1659,8 @@ async def test_explicit_empty_finalizer_reaches_chat_handoff(monkeypatch, domain
     from src.schemas.curation_workspace import CurationExtractionResultRecord
 
     tools = import_module(f"agr_ai_curation_alliance.tools.{tools_module}")
+    if domain == "topic_entity_tag":
+        monkeypatch.setattr(tools, "get_current_active_groups", lambda: get_valid_group_ids()[:1])
     finalize = getattr(tools, f"_finalize_{domain}_extraction_impl")
     specialist_name = f"{domain.replace('_', ' ').title()} Extractor"
     tool_name = f"ask_{domain}_extractor_specialist"

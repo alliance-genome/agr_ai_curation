@@ -888,6 +888,7 @@ def _resolve_package_tool(tool_id: str, execution_context: "ToolExecutionContext
         tool_context = {
             **_binding_context_payload(binding, execution_context),
             **request_context,
+            "active_groups": list(execution_context.active_groups),
         }
         scope = (
             execution_context.user_id, execution_context.document_id,
@@ -1325,6 +1326,7 @@ class ToolExecutionContext:
     formatter_agent_id: Optional[str] = None
     formatter_projection_plan: Optional[Any] = None
     formatter_include_evidence: Optional[bool] = None
+    active_groups: tuple[str, ...] = ()
 
 
 def _resolve_runtime_formatter_tool(
@@ -1902,6 +1904,7 @@ def _build_tool_execution_context(
         user_id=user_id,
         database_url=database_url,
         tool_tracker=tool_tracker,
+        active_groups=tuple(kwargs.get("authenticated_groups") or ()),
         formatter_bundle=kwargs.get("formatter_bundle"),
         formatter_output_format=formatter_output_format,
         formatter_agent_id=formatter_agent_id,

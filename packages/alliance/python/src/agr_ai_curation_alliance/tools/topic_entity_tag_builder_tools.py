@@ -2,15 +2,17 @@
 
 Thin domain adapter over the shared builder workspace and ``finalize_builder_extraction``.
 The tools accept only what the agent decides: ``negated``, its ``rationale`` and evidence.
-The topic and data provider come from the pack's configuration, and the paper's ABC
-reference comes from the document record. One paper gets one proposal.
+The pack sets the topic, the authenticated curator supplies the data provider,
+and the document record supplies the ABC reference. One paper gets one proposal.
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
+from src.lib.context import get_current_active_groups
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -461,15 +463,20 @@ def _finalize_topic_entity_tag_extraction_impl(candidate_ids: List[str]) -> AgrQ
     outcome = finalize_builder_extraction(
         workspace=workspace,
         candidate_ids=candidate_ids,
-        materialize=materialize_topic_entity_tag_builder_state,
+        materialize=partial(
+            materialize_topic_entity_tag_builder_state, active_groups=get_current_active_groups(),
+        ),
         evidence_records=evidence_records,
         materialized_candidate_prefix="topic-entity-tag-envelope",
         # The materializer applies the rule: only a positive proposal requires evidence.
         require_evidence_record_ids=False,
     )
     if not outcome.ok:
+        message = f"finalize_topic_entity_tag_extraction {outcome.message}"
+        if outcome.materialization_issues:
+            message = outcome.materialization_issues[0]["message"]
         return _invalid(
-            f"finalize_topic_entity_tag_extraction {outcome.message}",
+            message,
             list(outcome.issues),
             action="finalize",
             attempted_query=attempted_query,

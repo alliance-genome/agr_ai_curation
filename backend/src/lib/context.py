@@ -29,6 +29,7 @@ from typing import Any, Optional
 _current_trace_id: ContextVar[Optional[str]] = ContextVar('trace_id', default=None)
 _current_session_id: ContextVar[Optional[str]] = ContextVar('session_id', default=None)
 _current_user_id: ContextVar[Optional[str]] = ContextVar('user_id', default=None)
+_current_active_groups: ContextVar[tuple[str, ...]] = ContextVar("active_groups", default=())
 _current_output_filename_stem: ContextVar[Optional[str]] = ContextVar(
     'output_filename_stem',
     default=None,
@@ -104,6 +105,19 @@ def get_current_user_id() -> Optional[str]:
     return _current_user_id.get()
 
 
+def set_current_active_groups(groups: tuple[str, ...]) -> Token[tuple[str, ...]]:
+    return _current_active_groups.set(groups)
+
+
+def get_current_active_groups() -> tuple[str, ...]:
+    """Canonical group IDs from the authenticated caller of this tool run."""
+    return _current_active_groups.get()
+
+
+def reset_current_active_groups(token: Token[tuple[str, ...]]) -> None:
+    _current_active_groups.reset(token)
+
+
 def set_current_output_filename_stem(
     filename_stem: Optional[str],
 ) -> Token[Optional[str]]:
@@ -175,6 +189,7 @@ def clear_context() -> None:
     _current_trace_id.set(None)
     _current_session_id.set(None)
     _current_user_id.set(None)
+    _current_active_groups.set(())
     _current_output_filename_stem.set(None)
     _current_flow_output_attachment.set(None)
     _current_run_config.set(None)

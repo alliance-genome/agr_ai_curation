@@ -9,7 +9,6 @@
 #   1. In this file (packages/alliance/agents/gene_expression_topic_tag/agent.yaml):
 #      - Set supervisor_routing.enabled: true
 #      - Set frontend.show_in_palette: true
-#      - Update or remove access.allowed_group_ids per the 0.13.0 rollout scope.
 #   2. In packages/alliance/agents/gene_expression_topic_tag/docs.yaml:
 #      - Restore use_when and the 4th limitations bullet from the YAML comments there.
 #   3. In packages/alliance/config/agent_studio_system_prompt.md (line 43):
@@ -36,11 +35,6 @@ description: >
 
 category: "Extraction"
 subcategory: "PDF Extraction"
-
-# Disabled for 0.12.0 (ALL-1754): restrict access to WormBase curators.
-# See top-of-file comment block for full 0.13.0 re-enable steps.
-access:
-  allowed_group_ids: [WB]
 
 supervisor_routing:
   enabled: false  # Disabled for 0.12.0 (ALL-1754); set to true to re-enable in 0.13.0

@@ -1043,8 +1043,8 @@
       }
     ],
     "limitations": [
-      "Covers one topic, gene expression in wild type, for WormBase.",
-      "For WormBase curators it looks for where or when a C. elegans gene or its protein is found in wild-type C. elegans, including where it sits inside a cell, and it leans toward yes when the evidence is borderline. It does not count data from other organisms, RNA-seq, microarray or SAGE data, changes in how much of a gene's product there is, expression seen only in mutant or treated animals, a known pattern shown again only as a control, or a reporter used only as a marker or readout.",
+      "Covers one topic, gene expression in wild type, and assigns the proposal to the curator's sole active Alliance MOD group.",
+      "Looks for low-throughput results on where or when genes or proteins are expressed in wild type, including locations inside a cell. Borderline findings get a positive proposal with an explanation. High-throughput surveys, changes in level alone, mutant-only results, and known patterns shown only as controls or markers do not qualify on their own. WormBase proposals cover C. elegans.",
       "Proposes one tag per paper.",
       "This agent is not offered to curators in release 0.12.0 while its rules and ABC workflow are being finished.",
       "Nothing is written to ABC by this agent."

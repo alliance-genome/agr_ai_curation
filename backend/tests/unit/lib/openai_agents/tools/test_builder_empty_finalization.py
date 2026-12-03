@@ -7,6 +7,8 @@ Disease and allele carry their own copies of these checks
 from importlib import import_module
 
 import pytest
+
+from src.lib.config.groups_loader import get_valid_group_ids
 from pydantic import ValidationError
 
 from src.lib.openai_agents import extraction_builder_workspace as builder
@@ -34,6 +36,8 @@ DOMAINS = [
 def domain(request, monkeypatch):
     name, module, input_model, agent_id, summary = request.param
     tools = import_module(f"agr_ai_curation_alliance.tools.{module}")
+    if name == "topic_entity_tag":
+        monkeypatch.setattr(tools, "get_current_active_groups", lambda: get_valid_group_ids()[:1])
     state = ExtractionBuilderWorkspace(run_id=f"{name}-empty", agent_id=agent_id)
     monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: state)
     monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: [])
@@ -113,7 +117,9 @@ def test_nonempty_candidate_still_requires_evidence(domain):
 def test_only_an_explicitly_empty_selection_materializes_as_no_findings(name):
     conversion = import_module(f"agr_ai_curation_alliance.domain_packs.{name}.conversion")
     materialize = getattr(conversion, f"materialize_{name}_builder_state")
+    context = {"active_groups": get_valid_group_ids()[:1]} if name == "topic_entity_tag" else {}
     empty = materialize(
+        **context,
         workspace=ExtractionBuilderWorkspace(run_id=f"empty-{name}"),
         candidate_ids=[], evidence_records=[],
     )
@@ -126,6 +132,7 @@ def test_only_an_explicitly_empty_selection_materializes_as_no_findings(name):
     # A nonempty malformed selection must not normalize into an empty success.
     for candidate_ids in ([" "], ["unknown-candidate"]):
         rejected = materialize(
+            **context,
             workspace=ExtractionBuilderWorkspace(run_id=f"invalid-{name}"),
             candidate_ids=candidate_ids, evidence_records=[],
         )

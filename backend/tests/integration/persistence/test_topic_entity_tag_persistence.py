@@ -62,6 +62,7 @@ def _proposal_payload(monkeypatch, *, run_evidence=EVIDENCE, **stage_args):
         run_id=f"topic-tag-{uuid4()}", agent_id="gene_expression_topic_tag"
     )
     monkeypatch.setattr(tools, "get_active_extraction_builder_workspace", lambda: workspace)
+    monkeypatch.setattr(tools, "get_current_active_groups", lambda: ("WB",))
     monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", lambda: run_evidence)
     monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_event: None)
     staged = tools._stage_topic_entity_tag_impl(**stage_args)

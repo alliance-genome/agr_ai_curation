@@ -1,7 +1,7 @@
 """Constants for the Alliance topic-entity-tag proposal domain pack.
 
 LinkML has no topic/entity-tag model. The contract is ABC's topic-entity-tag API plus
-ATP terms, pinned here. WB with ``ATP:0000041`` is the first target.
+ATP terms, pinned here. The first topic is ``ATP:0000041``.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ TOPIC_ENTITY_TAG_PENDING_REF_ID = "topic-entity-tag-1"
 
 TOPIC_ENTITY_TAG_TOPIC = "ATP:0000041"
 TOPIC_ENTITY_TAG_TOPIC_NAME = "gene expression in wild type"
-TOPIC_ENTITY_TAG_MOD_ABBREVIATION = "WB"
 
 ABC_LITERATURE_SERVICE_COMMIT = "c4b6436c849aff86c6b7b3914f364b75c606dee5"
 ATP_ONTOLOGY_COMMIT = "74b358e69d4660d0c6bfce80eac6d486774cedaa"
@@ -45,7 +44,6 @@ __all__ = [
     "TOPIC_ENTITY_TAG_DOMAIN_PACK_VERSION",
     "TOPIC_ENTITY_TAG_MATERIALIZER_ID",
     "TOPIC_ENTITY_TAG_MODEL_ID",
-    "TOPIC_ENTITY_TAG_MOD_ABBREVIATION",
     "TOPIC_ENTITY_TAG_OBJECT_ROLE",
     "TOPIC_ENTITY_TAG_OBJECT_TYPE",
     "TOPIC_ENTITY_TAG_PENDING_REF_ID",

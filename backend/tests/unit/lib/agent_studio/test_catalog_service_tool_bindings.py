@@ -232,9 +232,15 @@ def test_build_tool_execution_context_uses_canonical_database_url(monkeypatch):
     monkeypatch.setattr(catalog_service, "get_curation_resolver", lambda: resolver)
 
     context = catalog_service._build_tool_execution_context(
-        {"document_id": "doc-1", "user_id": "user-1"}
+        {
+            "document_id": "doc-1",
+            "user_id": "user-1",
+            "authenticated_groups": ["team-a"],
+            "active_groups": ["prompt-overlay"],
+        }
     )
 
+    assert context.active_groups == ("team-a",)
     assert context.document_id == "doc-1"
     assert context.user_id == "user-1"
     assert context.database_url == "postgresql://example/db"
@@ -709,7 +715,7 @@ async def test_resolve_package_tool_executes_through_package_runner(monkeypatch)
     assert result == {
         "tool_id": "agr_curation_query",
         "kwargs": {"method": "search_genes"},
-        "context": {},
+        "context": {"active_groups": []},
     }
 
 
@@ -750,7 +756,7 @@ async def test_resolve_package_tool_forwards_runtime_request_context(monkeypatch
 
     resolved = catalog_service._resolve_package_tool(
         "agr_curation_query",
-        catalog_service.ToolExecutionContext(user_id="catalog-user"),
+        catalog_service.ToolExecutionContext(user_id="catalog-user", active_groups=("team-a",)),
     )
 
     result = await resolved.on_invoke_tool(
@@ -759,6 +765,7 @@ async def test_resolve_package_tool_forwards_runtime_request_context(monkeypatch
     )
 
     assert result == {
+        "active_groups": ["team-a"],
         "trace_id": "trace-123",
         "session_id": "session-456",
         "user_id": "runtime-user",

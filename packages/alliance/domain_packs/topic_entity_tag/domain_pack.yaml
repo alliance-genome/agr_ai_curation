@@ -15,8 +15,22 @@ enum_definitions:
     display_name: Data provider
     description: ABC data provider the tag belongs to.
     values:
+      - value: FB
+        label: FB
       - value: WB
         label: WB
+      - value: MGI
+        label: MGI
+      - value: ZFIN
+        label: ZFIN
+      - value: RGD
+        label: RGD
+      - value: SGD
+        label: SGD
+      - value: HGNC
+        label: HGNC
+      - value: XB
+        label: XB
 model_definitions:
   - model_id: TopicEntityTagPayload
     display_name: Topic entity tag payload
@@ -133,11 +147,10 @@ metadata:
     topic:
       curie: ATP:0000041
       name: gene expression in wild type
-    mod_abbreviation: WB
     field_mapping:
       reference_curie: Server document record.
       topic: This pack's configuration.
-      mod_abbreviation: This pack's configuration.
+      mod_abbreviation: The curator's sole active Alliance MOD group.
       negated: The agent proposes it; the curator decides.
       note: Optional curator entry.
     ai_curation_only:
