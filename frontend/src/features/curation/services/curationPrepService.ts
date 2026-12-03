@@ -1,4 +1,5 @@
 import { LIBRARY_REMOVE_TEXT } from '@/components/weaviate/paperFileReasonText'
+import type { RetirableRecord, RetiredRecord } from '@/features/curation/types'
 
 import {
   RESULT_QUOTES_REMOVED_FILE_ERROR_CODE,
@@ -6,6 +7,12 @@ import {
   readCurationApiErrorWithCode,
 } from './api'
 import { CurationWorkspaceRequestError } from './curationWorkspaceService'
+
+export interface PendingPrepRecord extends RetirableRecord {
+  label: string
+  reason?: string | null
+  adapter_key?: string | null
+}
 
 export interface CurationPrepPreview {
   ready: boolean
@@ -18,6 +25,8 @@ export interface CurationPrepPreview {
   adapter_keys: string[]
   discussed_adapter_keys: string[]
   blocking_reasons: string[]
+  pending_records?: PendingPrepRecord[]
+  retired_records?: RetiredRecord[]
 }
 
 export interface CurationPrepRunRequest {

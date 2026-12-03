@@ -1,7 +1,15 @@
+import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@/test/test-utils'
+import { fireEvent, render, screen, waitFor, within } from '@/test/test-utils'
 
+import type { CurationPrepPreview } from '@/features/curation/services/curationPrepService'
+import { retireRecord } from '@/features/curation/services/validationHistoryService'
 import PrepScopeConfirmationDialog from './PrepScopeConfirmationDialog'
+
+vi.mock('@/features/curation/services/validationHistoryService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/curation/services/validationHistoryService')>(),
+  retireRecord: vi.fn(),
+}))
 
 describe('PrepScopeConfirmationDialog', () => {
   it('shows adapter scope without special-casing reference adapters', () => {
@@ -119,5 +127,112 @@ describe('PrepScopeConfirmationDialog', () => {
 
     expect(screen.getByText('Messages')).toBeInTheDocument()
     expect(screen.getByText('5')).toBeInTheDocument()
+  })
+
+  it('lets a curator remove a blocking pending record before prep and unlocks Start Prep', async () => {
+    vi.mocked(retireRecord).mockResolvedValue({ decision: 'retire', retired: true, publication: { ready: true } })
+
+    const blockedPreview: CurationPrepPreview = {
+      ready: false,
+      summary_text: '1 extracted record is still pending review. Remove any record that does not belong to prepare the remaining records.',
+      candidate_count: 3,
+      unscoped_candidate_count: 0,
+      preparable_candidate_count: 0,
+      extraction_result_count: 1,
+      conversation_message_count: 4,
+      adapter_keys: [],
+      discussed_adapter_keys: ['gene'],
+      blocking_reasons: [
+        '1 extracted record is still pending review. Remove any record that does not belong to prepare the remaining records.',
+      ],
+      pending_records: [{
+        envelope_id: 'env-pre-prep',
+        object_id: 'obj-3',
+        target_id: 'target-3',
+        version: 0,
+        review: 'pending',
+        label: 'Control mention',
+        reason: 'Mentioned as a historical control.',
+        adapter_key: 'gene',
+      }],
+      retired_records: [],
+    }
+
+    const unlockedPreview: CurationPrepPreview = {
+      ready: true,
+      summary_text: 'You discussed 3 candidate annotations in gene adapter. 2 evidence-verified candidate annotations in gene adapter are ready to prepare for curation review.',
+      candidate_count: 3,
+      unscoped_candidate_count: 0,
+      preparable_candidate_count: 2,
+      extraction_result_count: 1,
+      conversation_message_count: 4,
+      adapter_keys: ['gene'],
+      discussed_adapter_keys: ['gene'],
+      blocking_reasons: [],
+      pending_records: [],
+      retired_records: [{
+        envelope_id: 'env-pre-prep',
+        object_id: 'obj-3',
+        target_id: 'target-3',
+        version: 1,
+        reason: 'Not part of this experiment',
+        retired_by: 'curator',
+        actor: { type: 'curator', id: 'curator-1' },
+        original: { fact_id: 'target-3', sha256: 'a' },
+        proposal: null,
+        retirement: { fact_id: 'ret-1', sha256: 'b' },
+      }],
+    }
+
+    const onRefreshPreview = vi.fn()
+
+    function Harness() {
+      const [preview, setPreview] = useState<CurationPrepPreview>(blockedPreview)
+      return (
+        <PrepScopeConfirmationDialog
+          open={true}
+          preview={preview}
+          loading={false}
+          submitting={false}
+          error={null}
+          onClose={vi.fn()}
+          onConfirm={vi.fn()}
+          onRefreshPreview={async () => {
+            onRefreshPreview()
+            setPreview(unlockedPreview)
+          }}
+        />
+      )
+    }
+
+    render(<Harness />)
+
+    expect(screen.getByRole('button', { name: 'Start Prep' })).toBeDisabled()
+    expect(screen.getByText('Pending records blocking preparation (1)')).toBeInTheDocument()
+    expect(screen.getByText('Control mention')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Control mention' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const removeDialog = screen.getByRole('dialog', { name: 'Remove record' })
+    fireEvent.change(within(removeDialog).getByLabelText(/Reason for removing/i), {
+      target: { value: 'Not part of this experiment' },
+    })
+    fireEvent.click(within(removeDialog).getByRole('button', { name: 'Remove record' }))
+
+    await waitFor(() => expect(onRefreshPreview).toHaveBeenCalledOnce())
+    expect(retireRecord).toHaveBeenCalledWith(
+      'env-pre-prep',
+      'target-3',
+      0,
+      'Not part of this experiment',
+      expect.any(String),
+    )
+
+    expect(screen.getByRole('button', { name: 'Start Prep' })).toBeEnabled()
+    expect(screen.getByText('Retired records (1)')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Retired records (1)'))
+    expect(screen.getByText('Not part of this experiment')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Curator decision' })).toBeInTheDocument()
   })
 })

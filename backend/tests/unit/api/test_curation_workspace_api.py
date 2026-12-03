@@ -1740,9 +1740,11 @@ def test_retire_workspace_record_rejects_blank_reason():
 @pytest.mark.parametrize("error_kind,status,detail", [
     ("access", 403, "Workspace review unavailable"),
     ("conflict", 409, 'Record "Construct A" still refers to this record; remove that record first, or keep this record'),
+    ("stale", 409, "Workspace envelope changed; refresh and try again"),
     ("system", 500, None),
 ])
 async def test_retire_workspace_record_maps_errors_cleanly(monkeypatch, error_kind, status, detail):
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
     from src.lib.validation_history.store import HistoryAccessError, HistoryConflict
     from src.lib.validation_review.admission import (
         REVIEW_SYSTEM_ERROR_DETAIL, ReviewStopped, SOURCE_PROJECTION_INVALID,
@@ -1757,6 +1759,9 @@ async def test_retire_workspace_record_maps_errors_cleanly(monkeypatch, error_ki
             raise HistoryAccessError("denied")
         if error_kind == "conflict":
             raise HistoryConflict(expected_detail)
+        if error_kind == "stale":
+            raise StaleDomainEnvelopeRevisionError(
+                envelope_id='envelope-1', expected_revision=1, actual_revision=2)
         raise ReviewStopped(SOURCE_PROJECTION_INVALID)
 
     monkeypatch.setattr('src.lib.curation_workspace.record_retirement_service.retire', fake_retire)
@@ -1765,6 +1770,25 @@ async def test_retire_workspace_record_maps_errors_cleanly(monkeypatch, error_ki
             request_id=uuid4(), target_id=uuid4(), expected_version=1, reason='Exclude record'),
             user={'sub': 'user-1'})
     assert (caught.value.status_code, caught.value.detail) == (status, expected_detail)
+
+
+@pytest.mark.asyncio
+async def test_restore_workspace_record_maps_stale_envelope_revision_to_409(monkeypatch):
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
+    from src.schemas.workspace_review import WorkspaceRecordRestoreRequest
+
+    monkeypatch.setattr(module, 'provision_user_async', AsyncMock(return_value=None))
+
+    def fake_restore(*args, **kwargs):
+        raise StaleDomainEnvelopeRevisionError(
+            envelope_id='envelope-1', expected_revision=1, actual_revision=2)
+
+    monkeypatch.setattr('src.lib.curation_workspace.record_retirement_service.restore', fake_restore)
+    with pytest.raises(module.HTTPException) as caught:
+        await module.restore_workspace_record('envelope-1', WorkspaceRecordRestoreRequest(
+            request_id=uuid4(), target_id=uuid4(), expected_version=1, reason='Bring back'),
+            user={'sub': 'user-1'})
+    assert (caught.value.status_code, caught.value.detail) == (409, 'Workspace envelope changed; refresh and try again')
 
 
 @pytest.mark.asyncio

@@ -33,13 +33,16 @@ export default function RemoveRecordDialog({
 }: RemoveRecordDialogProps) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const pendingRef = useRef<{ id: string; reason: string } | null>(null)
+  const inFlightRef = useRef(false)
+  const pendingRef = useRef<{ id: string; reason: string; version: number } | null>(null)
 
   const trimmedReason = reason.trim()
+  const actionPending = busy || refreshing
 
   const handleClose = () => {
-    if (busy) return
+    if (actionPending) return
     pendingRef.current = null
     setError(null)
     onClose()
@@ -52,28 +55,50 @@ export default function RemoveRecordDialog({
     }
   }
 
+  const handleRefresh = async () => {
+    if (inFlightRef.current || actionPending) return
+    inFlightRef.current = true
+    setRefreshing(true)
+    setError(null)
+    try {
+      await onChanged()
+      pendingRef.current = null
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Unable to refresh record state.')
+    } finally {
+      inFlightRef.current = false
+      setRefreshing(false)
+    }
+  }
+
   const handleSubmit = async () => {
-    if (busy || !trimmedReason) return
+    if (inFlightRef.current || actionPending || !trimmedReason) return
+    inFlightRef.current = true
     setBusy(true)
     setError(null)
     try {
-      if (!pendingRef.current) {
+      if (
+        !pendingRef.current
+        || pendingRef.current.version !== record.version
+        || pendingRef.current.reason !== reason
+      ) {
         await beforeChange()
-        pendingRef.current = { id: crypto.randomUUID(), reason }
+        pendingRef.current = { id: crypto.randomUUID(), reason, version: record.version }
       }
       await retireRecord(
         record.envelope_id,
         record.target_id,
-        record.version,
+        pendingRef.current.version,
         pendingRef.current.reason,
         pendingRef.current.id,
       )
-      pendingRef.current = null
       await onChanged()
+      pendingRef.current = null
       onClose()
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Unable to remove this record.')
     } finally {
+      inFlightRef.current = false
       setBusy(false)
     }
   }
@@ -99,26 +124,41 @@ export default function RemoveRecordDialog({
           </Typography>
           <TextField
             autoFocus
-            disabled={busy}
+            disabled={actionPending}
             fullWidth
             label="Reason for removing"
             minRows={3}
             multiline
             onChange={(event) => handleReasonChange(event.target.value)}
-            placeholder="e.g. Background allele mentioned in discussion, not from this study."
             required
             value={reason}
           />
-          {error ? <Alert severity="error">{error}</Alert> : null}
+          {error ? (
+            <Alert
+              severity="error"
+              action={(
+                <Button
+                  color="inherit"
+                  disabled={actionPending}
+                  onClick={() => void handleRefresh()}
+                  size="small"
+                >
+                  {refreshing ? 'Refreshing...' : 'Refresh'}
+                </Button>
+              )}
+            >
+              {error}
+            </Alert>
+          ) : null}
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button disabled={busy} onClick={handleClose}>
+        <Button disabled={actionPending} onClick={handleClose}>
           Cancel
         </Button>
         <Button
           color="error"
-          disabled={busy || !trimmedReason}
+          disabled={actionPending || !trimmedReason}
           onClick={() => void handleSubmit()}
           variant="contained"
         >

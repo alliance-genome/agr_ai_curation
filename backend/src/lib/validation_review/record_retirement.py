@@ -383,6 +383,9 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
     artifact_id = ep.artifact_id
     if context.actor_type != "curator" or context.actor_id != context.history_scope.owner_id:
         raise store.HistoryAccessError("Retirement requires the authenticated curator")
+    artifact = store._artifact(db, artifact_id, context.history_scope)
+    if artifact.subject_kind == "curator_authored":
+        raise store.HistoryConflict("Manually added records cannot be removed with this action")
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Retirement reason")
     actor = {"type": "curator", "id": context.actor_id}

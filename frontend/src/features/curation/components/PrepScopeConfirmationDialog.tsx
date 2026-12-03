@@ -1,17 +1,29 @@
+import { useState } from 'react'
+import MoreVertIcon from '@mui/icons-material/MoreVert'
 import {
   Alert,
   Box,
   Button,
+  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  IconButton,
+  Menu,
+  MenuItem,
+  Stack,
   Typography,
 } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 
-import type { CurationPrepPreview } from '@/features/curation/services/curationPrepService'
+import RemoveRecordDialog from '@/features/curation/grid/RemoveRecordDialog'
+import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
+import type {
+  CurationPrepPreview,
+  PendingPrepRecord,
+} from '@/features/curation/services/curationPrepService'
 
 interface PrepScopeConfirmationDialogProps {
   open: boolean
@@ -23,6 +35,7 @@ interface PrepScopeConfirmationDialogProps {
   error: string | null
   onClose: () => void
   onConfirm: () => Promise<void> | void
+  onRefreshPreview?: () => Promise<void> | void
 }
 function humanizeScopeValue(value: string) {
   return value
@@ -80,7 +93,21 @@ function PrepScopeConfirmationDialog({
   error,
   onClose,
   onConfirm,
+  onRefreshPreview,
 }: PrepScopeConfirmationDialogProps) {
+  const [menuTarget, setMenuTarget] = useState<{
+    anchorEl: HTMLElement
+    record: PendingPrepRecord
+  } | null>(null)
+  const [removeTarget, setRemoveTarget] = useState<PendingPrepRecord | null>(null)
+
+  const pendingRecords = preview?.pending_records ?? []
+  const retiredRecords = preview?.retired_records ?? []
+  const hasRecordSections = pendingRecords.length > 0 || retiredRecords.length > 0
+  const activeRemoveRecord = removeTarget
+    ? pendingRecords.find((record) => record.target_id === removeTarget.target_id) ?? removeTarget
+    : null
+
   const confirmDisabled = loading || submitting || !preview?.ready
   const showsPartialPrepScope = Boolean(
     preview
@@ -96,151 +123,266 @@ function PrepScopeConfirmationDialog({
       : preview?.conversation_message_count ?? 0
   )
 
+  const refreshPreview = async () => {
+    await onRefreshPreview?.()
+  }
+
   return (
-    <Dialog
-      open={open}
-      onClose={submitting ? undefined : onClose}
-      maxWidth="sm"
-      fullWidth
-      slotProps={{
-        paper: {
-          sx: {
-            backgroundColor: 'background.paper',
-            color: 'text.primary',
-          },
-        }
-      }}
-    >
-      <DialogTitle>Prepare for Curation</DialogTitle>
-      <DialogContent>
-        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
-          {error && <Alert severity="error">{error}</Alert>}
+    <>
+      <Dialog
+        open={open}
+        onClose={submitting ? undefined : onClose}
+        maxWidth={hasRecordSections ? 'md' : 'sm'}
+        fullWidth
+        slotProps={{
+          paper: {
+            sx: {
+              backgroundColor: 'background.paper',
+              color: 'text.primary',
+            },
+          }
+        }}
+      >
+        <DialogTitle>Prepare for Curation</DialogTitle>
+        <DialogContent dividers={hasRecordSections}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 1 }}>
+            {error && <Alert severity="error">{error}</Alert>}
 
-          {loading ? (
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 2 }}>
-              <CircularProgress size={20} />
-              <Typography>Loading curation scope...</Typography>
-            </Box>
-          ) : preview ? (
-            <>
-              <Typography>{preview.summary_text}</Typography>
-
-              <Box
-                sx={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
-                  gap: 1.25,
-                }}
-              >
-                <Box>
-                  <Typography sx={metricLabelSx}>
-                    {showsPartialPrepScope ? 'Ready candidates' : 'Candidates'}
-                  </Typography>
-                  <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
-                    {preview.preparable_candidate_count}
-                  </Typography>
-                </Box>
-                {showsPartialPrepScope && (
-                  <Box>
-                    <Typography sx={metricLabelSx}>
-                      Discussed
-                    </Typography>
-                    <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
-                      {preview.candidate_count}
-                    </Typography>
-                  </Box>
-                )}
-                {preview.unscoped_candidate_count > 0 && (
-                  <Box>
-                    <Typography sx={metricLabelSx}>
-                      Unscoped
-                    </Typography>
-                    <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
-                      {preview.unscoped_candidate_count}
-                    </Typography>
-                  </Box>
-                )}
-                <Box>
-                  <Typography sx={metricLabelSx}>
-                    Extraction runs
-                  </Typography>
-                  <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
-                    {preview.extraction_result_count}
-                  </Typography>
-                </Box>
-                <Box>
-                  <Typography sx={metricLabelSx}>
-                    Messages
-                  </Typography>
-                  <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
-                    {displayedConversationMessageCount}
-                  </Typography>
-                </Box>
+            {loading ? (
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 2 }}>
+                <CircularProgress size={20} />
+                <Typography>Loading curation scope...</Typography>
               </Box>
+            ) : preview ? (
+              <>
+                <Typography>{preview.summary_text}</Typography>
 
-              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
-                <ScopePill
-                  label={showsPartialPrepScope ? 'Ready adapters' : 'Adapters'}
-                  values={preview.adapter_keys}
-                />
-                {showsPartialPrepScope ? (
-                  <ScopePill label="Discussed adapters" values={preview.discussed_adapter_keys} />
+                <Box
+                  sx={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+                    gap: 1.25,
+                  }}
+                >
+                  <Box>
+                    <Typography sx={metricLabelSx}>
+                      {showsPartialPrepScope ? 'Ready candidates' : 'Candidates'}
+                    </Typography>
+                    <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                      {preview.preparable_candidate_count}
+                    </Typography>
+                  </Box>
+                  {showsPartialPrepScope && (
+                    <Box>
+                      <Typography sx={metricLabelSx}>
+                        Discussed
+                      </Typography>
+                      <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                        {preview.candidate_count}
+                      </Typography>
+                    </Box>
+                  )}
+                  {preview.unscoped_candidate_count > 0 && (
+                    <Box>
+                      <Typography sx={metricLabelSx}>
+                        Unscoped
+                      </Typography>
+                      <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                        {preview.unscoped_candidate_count}
+                      </Typography>
+                    </Box>
+                  )}
+                  <Box>
+                    <Typography sx={metricLabelSx}>
+                      Extraction runs
+                    </Typography>
+                    <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                      {preview.extraction_result_count}
+                    </Typography>
+                  </Box>
+                  <Box>
+                    <Typography sx={metricLabelSx}>
+                      Messages
+                    </Typography>
+                    <Typography sx={{ fontSize: '1.1rem', fontWeight: 600 }}>
+                      {displayedConversationMessageCount}
+                    </Typography>
+                  </Box>
+                </Box>
+
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
+                  <ScopePill
+                    label={showsPartialPrepScope ? 'Ready adapters' : 'Adapters'}
+                    values={preview.adapter_keys}
+                  />
+                  {showsPartialPrepScope ? (
+                    <ScopePill label="Discussed adapters" values={preview.discussed_adapter_keys} />
+                  ) : null}
+                </Box>
+
+                {supplementalNotice ? (
+                  <Alert severity="warning">{supplementalNotice}</Alert>
                 ) : null}
-              </Box>
 
-              {supplementalNotice ? (
-                <Alert severity="warning">{supplementalNotice}</Alert>
-              ) : null}
+                {!preview.ready && preview.blocking_reasons.length > 0 && (
+                  preview.blocking_reasons[0] !== preview.summary_text
+                    ? <Alert severity="warning">{preview.blocking_reasons[0]}</Alert>
+                    : null
+                )}
 
-              {!preview.ready && preview.blocking_reasons.length > 0 && (
-                preview.blocking_reasons[0] !== preview.summary_text
-                  ? <Alert severity="warning">{preview.blocking_reasons[0]}</Alert>
-                  : null
-              )}
-            </>
-          ) : (
-            <Typography>Unable to load the current curation scope.</Typography>
-          )}
-        </Box>
-      </DialogContent>
-      <DialogActions sx={{ px: 3, pb: 2 }}>
-        <Button
-          onClick={onClose}
-          disabled={submitting}
-          sx={{
-            color: 'text.secondary',
-            '&:hover': {
-              backgroundColor: 'action.hover',
-            },
+                {pendingRecords.length > 0 ? (
+                  <Box
+                    component="section"
+                    aria-label="Pending records blocking preparation"
+                    sx={{
+                      border: 1,
+                      borderColor: 'divider',
+                      borderRadius: 1,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <Box
+                      sx={{
+                        px: 1.5,
+                        py: 1,
+                        borderBottom: 1,
+                        borderColor: 'divider',
+                        bgcolor: (theme) => alpha(theme.palette.warning.main, 0.1),
+                      }}
+                    >
+                      <Typography variant="subtitle2">
+                        Pending records blocking preparation ({pendingRecords.length})
+                      </Typography>
+                    </Box>
+                    <Stack divider={<Box sx={{ borderBottom: 1, borderColor: 'divider' }} />}>
+                      {pendingRecords.map((record) => (
+                        <Box
+                          key={`${record.envelope_id}:${record.target_id}`}
+                          sx={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            gap: 1.5,
+                            px: 1.5,
+                            py: 1.25,
+                          }}
+                        >
+                          <Stack spacing={0.5} sx={{ minWidth: 0, flex: 1 }}>
+                            <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                                {record.label}
+                              </Typography>
+                              <Chip color="warning" label="Pending" size="small" variant="outlined" />
+                            </Stack>
+                            {record.reason ? (
+                              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                                {record.reason}
+                              </Typography>
+                            ) : null}
+                          </Stack>
+                          <IconButton
+                            aria-expanded={menuTarget?.record.target_id === record.target_id ? 'true' : undefined}
+                            aria-haspopup="menu"
+                            aria-label={`More actions for ${record.label}`}
+                            disabled={submitting}
+                            onClick={(event) => {
+                              setMenuTarget({ anchorEl: event.currentTarget, record })
+                            }}
+                            size="small"
+                            title="More actions"
+                          >
+                            <MoreVertIcon fontSize="small" />
+                          </IconButton>
+                        </Box>
+                      ))}
+                    </Stack>
+                  </Box>
+                ) : null}
+
+                {retiredRecords.length > 0 ? (
+                  <RetiredRecordsPanel
+                    records={retiredRecords}
+                    beforeChange={async () => {}}
+                    onChanged={refreshPreview}
+                  />
+                ) : null}
+              </>
+            ) : (
+              <Typography>Unable to load the current curation scope.</Typography>
+            )}
+          </Box>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button
+            onClick={onClose}
+            disabled={submitting}
+            sx={{
+              color: 'text.secondary',
+              '&:hover': {
+                backgroundColor: 'action.hover',
+              },
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={onConfirm}
+            variant="contained"
+            disabled={confirmDisabled}
+            sx={{
+              backgroundColor: 'success.main',
+              '&:hover': {
+                backgroundColor: 'success.dark',
+              },
+              '&:disabled': {
+                backgroundColor: 'action.disabledBackground',
+              },
+            }}
+          >
+            {submitting ? (
+              <>
+                <CircularProgress size={18} sx={{ mr: 1, color: 'inherit' }} />
+                Preparing...
+              </>
+            ) : (
+              'Start Prep'
+            )}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Menu
+        anchorEl={menuTarget?.anchorEl ?? null}
+        anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
+        onClose={() => setMenuTarget(null)}
+        open={menuTarget !== null}
+        transformOrigin={{ horizontal: 'right', vertical: 'top' }}
+      >
+        <MenuItem
+          onClick={() => {
+            if (!menuTarget) return
+            const target = menuTarget.record
+            setMenuTarget(null)
+            setRemoveTarget(target)
           }}
+          sx={{ color: 'error.main' }}
         >
-          Cancel
-        </Button>
-        <Button
-          onClick={onConfirm}
-          variant="contained"
-          disabled={confirmDisabled}
-          sx={{
-            backgroundColor: 'success.main',
-            '&:hover': {
-              backgroundColor: 'success.dark',
-            },
-            '&:disabled': {
-              backgroundColor: 'action.disabledBackground',
-            },
-          }}
-        >
-          {submitting ? (
-            <>
-              <CircularProgress size={18} sx={{ mr: 1, color: 'inherit' }} />
-              Preparing...
-            </>
-          ) : (
-            'Start Prep'
-          )}
-        </Button>
-      </DialogActions>
-    </Dialog>
+          Remove record...
+        </MenuItem>
+      </Menu>
+
+      {activeRemoveRecord ? (
+        <RemoveRecordDialog
+          beforeChange={async () => {}}
+          key={activeRemoveRecord.target_id}
+          onChanged={refreshPreview}
+          onClose={() => setRemoveTarget(null)}
+          open
+          record={activeRemoveRecord}
+          recordLabel={activeRemoveRecord.label}
+        />
+      ) : null}
+    </>
   );
 }
 

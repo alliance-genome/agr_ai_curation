@@ -1703,4 +1703,86 @@ describe('InteractiveHorizontalCurationGrid', () => {
     renderGrid({ workspace: buildWorkspace() })
     expect(screen.queryByRole('button', { name: /More actions for/ })).not.toBeInTheDocument()
   })
+
+  it('disambiguates retirable records whose envelope_id and object_id collide when joined with colons', async () => {
+    const user = userEvent.setup()
+    const autosave = createAutosave()
+    const onReviewChanged = vi.fn().mockResolvedValue(undefined)
+    serviceMocks.retireRecord.mockResolvedValue({ retired: true, publication: { ready: true } })
+
+    const firstCandidate = buildCandidate()
+    firstCandidate.candidate_id = 'candidate-1'
+    firstCandidate.projection_ref = { envelope_id: 'a:b', object_id: 'c', envelope_revision: 1 }
+
+    const secondCandidate = buildCandidate()
+    secondCandidate.candidate_id = 'candidate-2'
+    secondCandidate.display_label = 'Reference two'
+    secondCandidate.projection_ref = { envelope_id: 'a', object_id: 'b:c', envelope_revision: 1 }
+
+    const baseModel = buildModel()
+    const rowOne = {
+      ...baseModel.rows[0],
+      candidateId: 'candidate-1',
+      contextCell: {
+        ...baseModel.rows[0].contextCell,
+        value: {
+          ...baseModel.rows[0].contextCell.value,
+          candidateId: 'candidate-1',
+          envelopeId: 'a:b',
+          objectId: 'c',
+          identityLabel: 'Record Alpha',
+        },
+      },
+    }
+    const rowTwo = {
+      ...baseModel.rows[0],
+      candidateId: 'candidate-2',
+      contextCell: {
+        ...baseModel.rows[0].contextCell,
+        value: {
+          ...baseModel.rows[0].contextCell.value,
+          candidateId: 'candidate-2',
+          envelopeId: 'a',
+          objectId: 'b:c',
+          identityLabel: 'Record Beta',
+        },
+      },
+    }
+    const twoRowModel: HorizontalGridModel = {
+      columns: baseModel.columns,
+      rows: [rowOne, rowTwo],
+    }
+
+    const baseWorkspace = buildWorkspace(firstCandidate)
+    const workspace: CurationWorkspace = {
+      ...baseWorkspace,
+      candidates: [firstCandidate, secondCandidate],
+      retirable_records: [
+        { envelope_id: 'a:b', object_id: 'c', target_id: 'target-alpha', version: 2, review: 'pending' },
+        { envelope_id: 'a', object_id: 'b:c', target_id: 'target-beta', version: 7, review: 'pending' },
+      ],
+    }
+
+    renderGrid({ autosave, model: twoRowModel, onReviewChanged, workspace })
+
+    const betaMenuButton = screen.getByRole('button', { name: 'More actions for Record Beta' })
+    expect(betaMenuButton).not.toHaveAttribute('aria-expanded', 'true')
+    await user.click(betaMenuButton)
+    expect(betaMenuButton).toHaveAttribute('aria-expanded', 'true')
+    await user.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
+
+    const dialog = screen.getByRole('dialog', { name: 'Remove record' })
+    expect(within(dialog).getByText('Record Beta')).toBeInTheDocument()
+    await user.type(within(dialog).getByLabelText(/Reason for removing/i), 'Exclude beta')
+    await user.click(within(dialog).getByRole('button', { name: 'Remove record' }))
+
+    await waitFor(() => expect(onReviewChanged).toHaveBeenCalledOnce())
+    expect(serviceMocks.retireRecord).toHaveBeenCalledWith(
+      'a',
+      'target-beta',
+      7,
+      'Exclude beta',
+      expect.any(String),
+    )
+  })
 })

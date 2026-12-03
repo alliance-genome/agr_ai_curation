@@ -136,7 +136,7 @@ interface RemoveRecordTarget {
 }
 
 function retirableRecordKey(envelopeId: string, objectId: string): string {
-  return `${envelopeId}:${objectId}`
+  return JSON.stringify([envelopeId, objectId])
 }
 
 export default function InteractiveHorizontalCurationGrid({
@@ -442,7 +442,7 @@ export default function InteractiveHorizontalCurationGrid({
     return (
       <Stack
         direction="row"
-        spacing={0.5}
+        spacing={1}
         sx={{ alignItems: 'center', justifyContent: 'center' }}
       >
         <HorizontalGridValidationPreviewRowActions
@@ -473,6 +473,7 @@ export default function InteractiveHorizontalCurationGrid({
         />
         {retirableRecord ? (
           <IconButton
+            aria-expanded={rowMenuTarget?.record.target_id === retirableRecord.target_id ? 'true' : undefined}
             aria-haspopup="menu"
             aria-label={`More actions for ${identityLabel}`}
             onClick={(event) => {
@@ -485,7 +486,7 @@ export default function InteractiveHorizontalCurationGrid({
               })
             }}
             size="small"
-            sx={{ color: 'text.secondary', p: 0.25 }}
+            sx={{ color: 'text.secondary', p: 0.25, position: 'relative', zIndex: 1 }}
             title="More actions"
           >
             <MoreVertIcon fontSize="small" />
@@ -493,7 +494,7 @@ export default function InteractiveHorizontalCurationGrid({
         ) : null}
       </Stack>
     )
-  }, [model, retirableByKey, selectCandidate])
+  }, [model, retirableByKey, rowMenuTarget, selectCandidate])
 
   return (
     <>
@@ -603,13 +604,20 @@ export default function InteractiveHorizontalCurationGrid({
               throw new Error('Save your current edits before removing a record.')
             }
           }}
-          key={`${removeTarget.record.target_id}:${removeTarget.record.version}`}
+          key={removeTarget.record.target_id}
           onChanged={async () => {
             await onReviewChanged?.()
           }}
           onClose={() => setRemoveTarget(null)}
           open
-          record={removeTarget.record}
+          record={
+            retirableByKey.get(
+              retirableRecordKey(
+                removeTarget.record.envelope_id,
+                removeTarget.record.object_id,
+              ),
+            ) ?? removeTarget.record
+          }
           recordLabel={removeTarget.label}
         />
       ) : null}

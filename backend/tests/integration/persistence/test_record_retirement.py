@@ -934,3 +934,239 @@ async def test_curator_retire_works_with_curator_authority_and_closed_round_and_
     with store.SessionLocal() as db:
         assert store._current(db, item.aid, target)["active"] is False
         assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+
+    # Retiring an already-retired record is refused cleanly.
+    with pytest.raises(store.HistoryConflict, match="This record is already removed from the results"):
+        retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+               request=WorkspaceRecordRetireRequest(
+                   request_id=uuid4(), target_id=UUID(target), expected_version=2, reason="Try again"))
+
+
+def test_curator_retire_excludes_curator_authored_artifacts_but_allows_curator_edited_extracted_records(
+    planned, scope, monkeypatch,
+):
+    """Manual curator_authored artifacts are excluded from retirement; curator-edited extracted records remain retirable."""
+    from datetime import datetime, timezone
+    from uuid import UUID, uuid4
+    from src.lib.curation_workspace.models import CurationReviewSession, DomainEnvelopeModel
+    from src.lib.curation_workspace.record_retirement_service import retirable_listing, retire
+    from src.lib.domain_envelopes.persistence import DomainEnvelopeCheckpointRequest, write_domain_envelope_checkpoint
+    from src.lib.domain_packs.validator_dispatch import ValidatorRuntimeContext, prepare_validator_dispatch
+    from src.lib.validation_history import runtime
+    from src.lib.validation_review import admission
+    from src.lib.validation_review.validator_adapter import save_plan
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+    from src.schemas.workspace_review import WorkspaceRecordRetireRequest
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    extracted_target = item.plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+    monkeypatch.setattr("src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+                        lambda _: item.pack)
+
+    # Build a manual curator_authored envelope with a saved review plan in the same session.
+    manual_envelope = DomainEnvelope(
+        envelope_id=uuid4().hex, domain_pack_id=item.pack.pack_id,
+        extracted_objects=[CuratableObjectEnvelope(
+            object_type="Annotation", pending_ref_id="manual-1",
+            payload={"term": "manual", "curie": "ECO:1", "note": "curator added"})],
+    )
+    manual_envelope = runtime.capture_extraction(
+        scope=item.scope, producer_id="manual:" + uuid4().hex,
+        envelope=manual_envelope, typed=manual_envelope.model_dump(mode="json"),
+        provenance={"source": "curator_manual"}, subject_kind="curator_authored",
+    )
+    runtime_context = ValidatorRuntimeContext(
+        user_id=item.scope.owner_id, document_id=item.scope.document_id, authenticated_groups=())
+    manual_plan = prepare_validator_dispatch(manual_envelope, item.pack, runtime_context=runtime_context)
+    save_plan(manual_plan, context=runtime_context)
+    manual_aid = manual_plan.history_binding.artifact_id
+    manual_ep = manual_plan.envelope.metadata["review_episode_id"]
+    manual_sid = admission.create_scope(item.scope, operation_id=uuid4().hex, kind="document_run", targets=1, episodes=1)
+    admission.attach_episode(item.scope, artifact_id=manual_aid, episode_id=manual_ep, scope_id=manual_sid)
+    manual_target = manual_plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+
+    with store.SessionLocal.begin() as db:
+        session = CurationReviewSession(
+            adapter_key="fixture", document_id=UUID(item.scope.document_id),
+            created_by_id=item.scope.owner_id, prepared_at=datetime.now(timezone.utc))
+        db.add(session)
+        db.flush()
+        sid = session.id
+        write_domain_envelope_checkpoint(db, checkpoint_provider(item)())
+        db.get(DomainEnvelopeModel, item.plan.envelope.envelope_id).session_id = sid
+        write_domain_envelope_checkpoint(db, DomainEnvelopeCheckpointRequest(
+            project_key="fixture", envelope=manual_plan.envelope, expected_revision=0,
+            document_id=item.scope.document_id, session_id=sid, adapter_key="fixture"))
+        # Record a real curator_value overlay edit on the extracted record (still subject_kind="extracted").
+        from src.lib.validation_history import curator_authority
+        curator_authority.record_patch(
+            db, item.scope, item.aid, event_id="curator-edit-extracted", actor_id=item.scope.owner_id,
+            body={
+                "target_id": extracted_target, "object_id": "one", "action": "edit", "atomic": False,
+                "changes": [{"target_id": extracted_target, "path": "note",
+                             "anchor": {"target_id": extracted_target, "suffix": ["note"]},
+                             "present": True, "value": "edited by curator"}],
+            },
+        )
+
+    with store.SessionLocal() as db:
+        listed = retirable_listing(db, sid)
+        assert [entry["target_id"] for entry in listed] == [extracted_target]
+
+    # Manual curator_authored record is refused by retire().
+    with pytest.raises(store.HistoryConflict, match="Manually added records cannot be removed with this action"):
+        retire(manual_plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+               request=WorkspaceRecordRetireRequest(
+                   request_id=uuid4(), target_id=UUID(manual_target), expected_version=0, reason="Try removing manual"))
+
+    # Curator-edited extracted record remains retirable.
+    retired = retire(item.plan.envelope.envelope_id, owner_id=item.scope.owner_id, groups=(),
+                     request=WorkspaceRecordRetireRequest(
+                         request_id=uuid4(), target_id=UUID(extracted_target), expected_version=0,
+                         reason="Edited extracted record is out of scope"))
+    assert retired["retired"] is True
+
+
+@pytest.mark.parametrize("referrer_count,expected_message", [
+    (1, 'Record "Ref One" still refers to this record; remove that record first, or keep this record'),
+    (2, 'Records "Ref One" and "Ref Two" still refer to this record; remove those records first, or keep this record'),
+])
+def test_curator_retire_refuses_removing_referenced_record_with_plain_wording(
+    planned, monkeypatch, referrer_count, expected_message,
+):
+    """Curator refusal message is plain and handles singular and plural referring records."""
+    from src.lib.validation_history.projection import without_records
+    from src.lib.validation_review import record_retirement
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope, ObjectRef
+
+    target_obj = CuratableObjectEnvelope(
+        object_type="Annotation", pending_ref_id="target-ref",
+        payload={"term": "Base"}, metadata={"validation_history": {"target_id": "t-target"}})
+    referrers = [
+        CuratableObjectEnvelope(
+            object_type="Annotation", pending_ref_id="ref-1",
+            payload={"term": "Ref One"}, object_refs=[ObjectRef(pending_ref_id="target-ref")],
+            metadata={"validation_history": {"target_id": "t-ref-1"}}),
+        CuratableObjectEnvelope(
+            object_type="Annotation", pending_ref_id="ref-2",
+            payload={"term": "Ref Two"}, object_refs=[ObjectRef(pending_ref_id="target-ref")],
+            metadata={"validation_history": {"target_id": "t-ref-2"}}),
+    ][:referrer_count]
+    source = DomainEnvelope(
+        envelope_id="env-refs", domain_pack_id=planned.pack.pack_id,
+        extracted_objects=[target_obj, *referrers])
+    updated = without_records(source.model_copy(deep=True), {"t-target"})
+    monkeypatch.setattr(record_retirement, "_record_label", lambda _pack_id, entry: entry.payload["term"])
+
+    with pytest.raises(store.HistoryConflict) as caught:
+        record_retirement._refuse_retiring_referenced(
+            source, updated, {"t-target"}, approval=False, curator=True)
+    assert str(caught.value) == expected_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned", ["three"], indirect=True)
+async def test_chat_prep_preview_surfaces_pending_records_and_unlocks_after_curator_removal(planned, monkeypatch):
+    """Chat prep preview surfaces pending records before a workspace exists and unlocks after curator removal."""
+    from dataclasses import replace
+    from uuid import UUID, uuid4
+    from src.lib.curation_workspace import curation_prep_invocation
+    from src.lib.curation_workspace.models import CurationExtractionResultRecord
+    from src.lib.curation_workspace.record_retirement_service import retire
+    from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
+    from src.lib.domain_packs.materialization import DomainPackMetadataReviewRowMaterializer
+    from src.lib.validation_review import decisions
+    from src.schemas.curation_workspace import CurationExtractionSourceKind
+    from src.schemas.workspace_review import WorkspaceRecordRetireRequest
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider, entries_for
+    from tests.unit.lib.domain_packs.test_validator_dispatch import _result_payload
+
+    item = planned
+    monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_runner",
+        lambda: lambda request, binding, **kw: {**_result_payload(request, resolved_values={"curie": "ECO:correct"}), "resolved_objects": []})
+    monkeypatch.setattr("src.lib.validation_review.validator_adapter._default_package_scoped_validator_batch_runner",
+        lambda: lambda *a, **k: pytest.fail("Unexpected batch"))
+    monkeypatch.setattr("src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+        lambda _: item.pack)
+    materializer = DomainPackMetadataReviewRowMaterializer(item.pack.metadata)
+    monkeypatch.setattr("src.lib.domain_packs.materialization._registered_materializer_for",
+        lambda _: materializer)
+    monkeypatch.setattr("src.lib.curation_workspace.curation_prep_service._review_row_materializer_for_extraction_result",
+        lambda *a, **kw: materializer)
+    monkeypatch.setattr(curation_prep_invocation, "count_session_text_messages", lambda **_kwargs: 2)
+
+    await item.adapter.initial()
+    targets = [obj.metadata["validation_history"]["target_id"] for obj in item.plan.envelope.extracted_objects]
+    pending_root = targets[2]
+    chat_session_id = f"chat-pre-prep-{uuid4().hex}"
+
+    with store.SessionLocal.begin() as db:
+        source_record = CurationExtractionResultRecord(
+            document_id=UUID(item.scope.document_id), adapter_key="fixture",
+            agent_key="fixture_extractor", source_kind=CurationExtractionSourceKind.CHAT,
+            origin_session_id=chat_session_id, user_id=item.scope.owner_id, candidate_count=3,
+            payload_json=item.plan.envelope.model_dump(mode="json"),
+            extraction_metadata={"chat_review": {
+                "history_scope_id": item.scope.session_id,
+                "artifact_id": item.aid,
+                "episode_id": item.ep,
+            }})
+        db.add(source_record)
+        db.flush()
+        source_id = source_record.id
+
+    base_checkpoint = checkpoint_provider(item)
+    with store.SessionLocal.begin() as db:
+        write_domain_envelope_checkpoint(
+            db, replace(base_checkpoint(), adapter_key="fixture", source_extraction_result_id=str(source_id)))
+
+    # Accept the first two records and leave the third pending (no CurationReviewSession exists).
+    all_entries = entries_for(item, "accept")
+    with store.SessionLocal() as db:
+        keep_entries = [
+            entry for entry in all_entries
+            if pending_root not in store._target_lineage(db, item.aid, entry["decision_unit_id"])
+        ]
+    decisions.record_decisions(
+        ReviewContext(item.scope, item.ep, "supervisor"),
+        checkpoint_request=replace(base_checkpoint(), adapter_key="fixture", source_extraction_result_id=str(source_id)),
+        operation_id="accept-two-for-chat-preview",
+        entries=keep_entries,
+    )
+
+    with store.SessionLocal() as db:
+        blocked = curation_prep_invocation.build_chat_curation_prep_preview(
+            session_id=chat_session_id, user_id=item.scope.owner_id, db=db)
+    assert blocked.ready is False
+    assert blocked.retired_records == []
+    assert len(blocked.pending_records) == 1
+    pending = blocked.pending_records[0]
+    assert pending["envelope_id"] == item.plan.envelope.envelope_id
+    assert pending["target_id"] == pending_root
+    assert pending["version"] == 0
+    assert pending["label"]
+
+    # Remove the pending record using the exact fields from the preview.
+    retire(
+        pending["envelope_id"],
+        owner_id=item.scope.owner_id,
+        groups=(),
+        request=WorkspaceRecordRetireRequest(
+            request_id=uuid4(),
+            target_id=UUID(pending["target_id"]),
+            expected_version=pending["version"],
+            reason="Out-of-scope background mention",
+        ),
+    )
+
+    with store.SessionLocal() as db:
+        unlocked = curation_prep_invocation.build_chat_curation_prep_preview(
+            session_id=chat_session_id, user_id=item.scope.owner_id, db=db)
+    assert unlocked.ready is True
+    assert unlocked.pending_records == []
+    assert unlocked.preparable_candidate_count == 2
+    assert len(unlocked.retired_records) == 1
+    assert unlocked.retired_records[0]["target_id"] == pending_root
+    assert unlocked.retired_records[0]["retired_by"] == "curator"
+    assert unlocked.retired_records[0]["reason"] == "Out-of-scope background mention"
