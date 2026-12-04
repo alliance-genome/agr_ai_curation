@@ -1765,8 +1765,8 @@ describe('DocumentDetailsDialog', () => {
                 provider_display_label: 'Genome Archive',
                 reference_curie: 'ARCHIVE:101',
                 reference_source: 'imported',
-                eligible_groups: ['WB'],
-                default_group: 'WB',
+                eligible_groups: ['GROUP_A'],
+                default_group: 'GROUP_A',
                 default_checked: true,
                 unavailable_reason: null,
               },
@@ -1794,7 +1794,7 @@ describe('DocumentDetailsDialog', () => {
       const uploadDialog = await screen.findByRole('dialog', { name: 'Upload supplemental file' });
       expect(within(uploadDialog).getByText('provider.pdf')).toBeInTheDocument();
       expect(
-        await within(uploadDialog).findByRole('checkbox', { name: 'Also save to GA (WB)' }),
+        await within(uploadDialog).findByRole('checkbox', { name: 'Also save to GA (GROUP_A)' }),
       ).toBeChecked();
     });
   });

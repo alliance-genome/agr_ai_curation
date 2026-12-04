@@ -61,8 +61,8 @@ function makeUploadOptions(
       provider_display_label: 'Alliance Bibliography Central',
       reference_curie: 'AGRKB:101000000123',
       reference_source: 'imported',
-      eligible_groups: ['WB'],
-      default_group: 'WB',
+      eligible_groups: ['GROUP_A'],
+      default_group: 'GROUP_A',
       default_checked: true,
       unavailable_reason: null,
     },
@@ -132,7 +132,7 @@ describe('UploadSupplementDialog', () => {
     expect(await screen.findByText('Could not load upload options for this paper.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
 
-    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
     expect(checkbox).toBeChecked();
     expect(
       screen.getByText(/Supported formats: \.pdf, \.xlsx, \.docx, \.csv, \.tsv, \.txt, \.md/),
@@ -159,8 +159,8 @@ describe('UploadSupplementDialog', () => {
               provider_display_label: 'Genome Archive',
               reference_curie: 'GA:42',
               reference_source: 'imported',
-              eligible_groups: ['ZFIN'],
-              default_group: 'ZFIN',
+              eligible_groups: ['GROUP_C'],
+              default_group: 'GROUP_C',
               default_checked: true,
               unavailable_reason: null,
             },
@@ -171,7 +171,7 @@ describe('UploadSupplementDialog', () => {
 
     renderDialog();
 
-    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to GA (ZFIN)' });
+    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to GA (GROUP_C)' });
     expect(checkbox).toBeChecked();
     expect(screen.queryByText(/ABC/)).not.toBeInTheDocument();
   });
@@ -237,7 +237,7 @@ describe('UploadSupplementDialog', () => {
                 provider_display_label: 'Alliance Bibliography Central',
                 reference_curie: 'AGRKB:101',
                 reference_source: 'linked',
-                eligible_groups: ['FB', 'WB'],
+                eligible_groups: ['GROUP_B', 'GROUP_A'],
                 default_group: null,
                 default_checked: false,
                 unavailable_reason: null,
@@ -272,7 +272,7 @@ describe('UploadSupplementDialog', () => {
     expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
 
     await userEvent.click(screen.getByRole('combobox', { name: 'Group' }));
-    await userEvent.click(await screen.findByRole('option', { name: 'FB' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'GROUP_B' }));
 
     const uploadButton = screen.getByRole('button', { name: 'Upload' });
     expect(uploadButton).toBeEnabled();
@@ -283,7 +283,7 @@ describe('UploadSupplementDialog', () => {
       {
         file: 'Table_S1.csv',
         save_to_provider: 'true',
-        group_id: 'FB',
+        group_id: 'GROUP_B',
       },
     ]);
     expect(onUploaded).toHaveBeenCalledWith(expect.objectContaining(readyResponse), 'Table_S1.csv');
@@ -369,7 +369,7 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
 
     // Legacy .xls
     chooseFile(new File(['legacy'], 'Table_S1.xls', { type: 'application/vnd.ms-excel' }));
@@ -436,7 +436,7 @@ describe('UploadSupplementDialog', () => {
                 detail: {
                   error: 'provider_upload_rejected',
                   code: 'provider_upload_rejected',
-                  message: 'ABC rejected the file because this paper is not in the WB corpus.',
+                  message: 'ABC rejected the file because this paper is not in the GROUP_A corpus.',
                   can_retry_local_only: true,
                   provider: 'abc_literature',
                   provider_status_code: 422,
@@ -463,24 +463,24 @@ describe('UploadSupplementDialog', () => {
     );
 
     const { onUploaded } = renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
 
     chooseFile(new File(['gene\tscore\ndaf-16\t1\n'], 'Table_S2.tsv', { type: 'text/tab-separated-values' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
 
     // 422 error keeps file intact and offers BOTH actions.
     expect(
-      await screen.findByText('ABC rejected the file because this paper is not in the WB corpus.'),
+      await screen.findByText('ABC rejected the file because this paper is not in the GROUP_A corpus.'),
     ).toBeInTheDocument();
     expect(screen.getByTestId('selected-supplement-file')).toHaveTextContent('Table_S2.tsv');
 
-    // First try "Retry with ABC" -> re-submits with save_to_provider='true' & group_id='WB'.
+    // First try "Retry with ABC" -> re-submits with save_to_provider='true' & group_id='GROUP_A'.
     await userEvent.click(screen.getByRole('button', { name: 'Retry with ABC' }));
     await waitFor(() => expect(submissions).toHaveLength(2));
     expect(submissions[1]).toEqual({
       file: 'Table_S2.tsv',
       saveToProvider: 'true',
-      groupId: 'WB',
+      groupId: 'GROUP_A',
     });
 
     // Now click "Upload locally only" -> re-submits the exact same file with save_to_provider='false' & no group_id.
@@ -540,7 +540,7 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    const checkbox = await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
     chooseFile(new File(['hello'], 'readme.txt', { type: 'text/plain' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
 
@@ -603,7 +603,7 @@ describe('UploadSupplementDialog', () => {
     );
 
     const { onClose, onUploaded } = renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
 
     chooseFile(new File(['%PDF-1.4'], 'Supplement_S1.pdf', { type: 'application/pdf' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
@@ -636,7 +636,7 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
 
     const input = screen.getByLabelText('Choose supplemental file') as HTMLInputElement;
     const dropzone = screen.getByTestId('supplement-upload-dropzone');
@@ -705,9 +705,9 @@ describe('UploadSupplementDialog', () => {
                 detail: {
                   error: 'unauthorized_group',
                   code: 'unauthorized_group',
-                  message: 'Your WB group is not authorized here; choose another eligible group.',
+                  message: 'Your GROUP_A group is not authorized here; choose another eligible group.',
                   can_retry_local_only: false,
-                  eligible_groups: ['FB', 'ZFIN'],
+                  eligible_groups: ['GROUP_B', 'GROUP_C'],
                 },
               },
               403,
@@ -731,31 +731,31 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
     chooseFile(new File(['a,b\n1,2\n'], 'Table_S3.csv', { type: 'text/csv' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
 
-    // Server returned updated eligible_groups ['FB', 'ZFIN']: Select appears, selectedGroup resets to ''.
+    // Server returned updated eligible_groups ['GROUP_B', 'GROUP_C']: Select appears, selectedGroup resets to ''.
     expect(
-      await screen.findByText('Your WB group is not authorized here; choose another eligible group.'),
+      await screen.findByText('Your GROUP_A group is not authorized here; choose another eligible group.'),
     ).toBeInTheDocument();
     const groupSelect = screen.getByRole('combobox', { name: 'Group' });
     expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
 
-    // Choosing 'ZFIN' clears uploadError WITHOUT causing the Group Select to vanish.
+    // Choosing 'GROUP_C' clears uploadError WITHOUT causing the Group Select to vanish.
     await userEvent.click(groupSelect);
-    await userEvent.click(await screen.findByRole('option', { name: 'ZFIN' }));
-    expect(screen.getByRole('combobox', { name: 'Group' })).toHaveTextContent('ZFIN');
+    await userEvent.click(await screen.findByRole('option', { name: 'GROUP_C' }));
+    expect(screen.getByRole('combobox', { name: 'Group' })).toHaveTextContent('GROUP_C');
     expect(screen.queryByText(/not authorized/)).not.toBeInTheDocument();
 
-    // Submitting sends the newly selected group_id 'ZFIN'.
+    // Submitting sends the newly selected group_id 'GROUP_C'.
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
     expect(
       await screen.findByText(/"Table_S3\.csv" was added to this paper\. Also saved to ABC\./),
     ).toBeInTheDocument();
     expect(submissions).toEqual([
-      { saveToProvider: 'true', groupId: 'WB' },
-      { saveToProvider: 'true', groupId: 'ZFIN' },
+      { saveToProvider: 'true', groupId: 'GROUP_A' },
+      { saveToProvider: 'true', groupId: 'GROUP_C' },
     ]);
   });
 
@@ -810,7 +810,7 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
     chooseFile(new File(['%PDF-1.4'], 'Supp.pdf', { type: 'application/pdf' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
 
@@ -873,14 +873,14 @@ describe('UploadSupplementDialog', () => {
     );
 
     renderDialog();
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' });
     chooseFile(new File(['a,b\n1,2\n'], 'Table_S4.csv', { type: 'text/csv' }));
     await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
 
     expect(
       await screen.findByText('No eligible ABC upload group is available for your account.'),
     ).toBeInTheDocument();
-    // Checkbox is unchecked and disabled (no fallback to stale WB), and Retry with ABC is disabled.
+    // Checkbox is unchecked and disabled (no fallback to stale GROUP_A), and Retry with ABC is disabled.
     const checkbox = screen.getByRole('checkbox', { name: 'Also save to ABC' });
     expect(checkbox).not.toBeChecked();
     expect(checkbox).toBeDisabled();
@@ -895,7 +895,7 @@ describe('UploadSupplementDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Upload locally only' }));
     expect(await screen.findByText('"Table_S4.csv" was added to this paper.')).toBeInTheDocument();
     expect(submissions).toEqual([
-      { saveToProvider: 'true', groupId: 'WB' },
+      { saveToProvider: 'true', groupId: 'GROUP_A' },
       { saveToProvider: 'false', groupId: null },
     ]);
   });

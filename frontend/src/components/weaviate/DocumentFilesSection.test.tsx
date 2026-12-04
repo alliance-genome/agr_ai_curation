@@ -4996,8 +4996,8 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
             provider_display_label: 'Alliance Bibliography Central',
             reference_curie: 'AGRKB:101',
             reference_source: 'imported',
-            eligible_groups: ['WB'],
-            default_group: 'WB',
+            eligible_groups: ['GROUP_A'],
+            default_group: 'GROUP_A',
             default_checked: true,
             unavailable_reason: null,
           },
@@ -5030,7 +5030,7 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
     await screen.findByRole('list', { name: 'Files in this paper' })
 
     await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' })
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' })
     const input = screen.getByLabelText('Choose supplemental file')
     fireEvent.change(input, {
       target: {
@@ -5302,8 +5302,8 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
             provider_display_label: 'Alliance Bibliography Central',
             reference_curie: 'AGRKB:101',
             reference_source: 'imported',
-            eligible_groups: ['WB'],
-            default_group: 'WB',
+            eligible_groups: ['GROUP_A'],
+            default_group: 'GROUP_A',
             default_checked: true,
             unavailable_reason: null,
           },
@@ -5346,7 +5346,7 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
     expect(await screen.findByText(`Could not check ${PROVIDER} for this paper's files.`)).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
-    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' })
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' })
     fireEvent.change(screen.getByLabelText('Choose supplemental file'), {
       target: { files: [new File(['%PDF-1.4'], 'Local_Outage.pdf', { type: 'application/pdf' })] },
     })

@@ -1674,8 +1674,8 @@ describe('weaviate service', () => {
           provider_display_label: 'Alliance Bibliography Central',
           reference_curie: 'AGRKB:101',
           reference_source: 'imported',
-          eligible_groups: ['WB'],
-          default_group: 'WB',
+          eligible_groups: ['GROUP_A'],
+          default_group: 'GROUP_A',
           default_checked: true,
           unavailable_reason: null,
         },
@@ -1743,7 +1743,7 @@ describe('weaviate service', () => {
       const result = await uploadDocumentSupplement('doc-123', {
         file,
         saveToProvider: true,
-        groupId: 'WB',
+        groupId: 'GROUP_A',
       });
 
       expect(result).toEqual(responsePayload);
@@ -1754,7 +1754,7 @@ describe('weaviate service', () => {
       const formData = init.body as FormData;
       expect((formData.get('file') as File).name).toBe('Table_S1.csv');
       expect(formData.get('save_to_provider')).toBe('true');
-      expect(formData.get('group_id')).toBe('WB');
+      expect(formData.get('group_id')).toBe('GROUP_A');
     });
 
     it('omits group_id when saveToProvider is false and requires valid job on 202 processing response', async () => {
@@ -1796,7 +1796,7 @@ describe('weaviate service', () => {
       const result = await uploadDocumentSupplement('doc-123', {
         file,
         saveToProvider: false,
-        groupId: 'WB',
+        groupId: 'GROUP_A',
       });
 
       expect(result.status).toBe('processing');
@@ -1992,7 +1992,7 @@ describe('weaviate service', () => {
 
       const file = new File(['a,b'], 'Table_S1.csv', { type: 'text/csv' });
       await expect(
-        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'WB' }),
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'GROUP_A' }),
       ).rejects.toMatchObject({
         name: 'UploadDocumentSupplementError',
         httpStatus: 422,
@@ -2020,7 +2020,7 @@ describe('weaviate service', () => {
       );
 
       await expect(
-        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'WB' }),
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'GROUP_A' }),
       ).rejects.toBeInstanceOf(UploadDocumentSupplementError);
     });
   });
