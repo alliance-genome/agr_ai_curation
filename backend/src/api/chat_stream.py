@@ -182,6 +182,8 @@ async def chat_endpoint(
         turn_id = prepared_turn.turn_id
         effective_user_message = prepared_turn.effective_user_message
     except HTTPException:
+        if hasattr(db, "rollback"):
+            db.rollback()
         await _release_non_stream_turn_claim()
         raise
     except ValueError as exc:
@@ -310,105 +312,106 @@ async def chat_endpoint(
             document_present=bool(document_id),
             input_preview=effective_user_message,
         ) as sentry_transaction:
-            async for event in _run_resolved_chat_route(
-                route=resolved_route,
-                outcome=flow_outcome,
-                db=db,
-                db_user_id=db_user.id,
-                context_messages=context_messages,
-                user_id=user_id,
-                session_id=session_id,
-                turn_id=turn_id,
-                document_id=document_id,
-                document_name=document_name,
-                active_groups=active_groups,
-                supervisor_model=chat_message.model,
-                specialist_model=chat_message.specialist_model,
-                supervisor_temperature=chat_message.supervisor_temperature,
-                specialist_temperature=chat_message.specialist_temperature,
-                supervisor_reasoning=chat_message.supervisor_reasoning,
-                specialist_reasoning=chat_message.specialist_reasoning,
-                inspection_context=inspection_context,
-            ):
-                event_type = event.get("type")
-                event_data = event.get("data", {}) or {}
+            with reading_scope(prepared_turn.reading_scope):
+                async for event in _run_resolved_chat_route(
+                    route=resolved_route,
+                    outcome=flow_outcome,
+                    db=db,
+                    db_user_id=db_user.id,
+                    context_messages=context_messages,
+                    user_id=user_id,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    document_id=document_id,
+                    document_name=document_name,
+                    active_groups=active_groups,
+                    supervisor_model=chat_message.model,
+                    specialist_model=chat_message.specialist_model,
+                    supervisor_temperature=chat_message.supervisor_temperature,
+                    specialist_temperature=chat_message.specialist_temperature,
+                    supervisor_reasoning=chat_message.supervisor_reasoning,
+                    specialist_reasoning=chat_message.specialist_reasoning,
+                    inspection_context=inspection_context,
+                ):
+                    event_type = event.get("type")
+                    event_data = event.get("data", {}) or {}
 
-                if event_type == "RUN_STARTED" and "trace_id" in event_data:
-                    trace_id = event_data.get("trace_id")
-                    set_sentry_transaction_identifiers(trace_id=trace_id)
-                    trace_id_hash = hash_sentry_identifier(trace_id)
-                    if trace_id_hash:
+                    if event_type == "RUN_STARTED" and "trace_id" in event_data:
+                        trace_id = event_data.get("trace_id")
+                        set_sentry_transaction_identifiers(trace_id=trace_id)
+                        trace_id_hash = hash_sentry_identifier(trace_id)
+                        if trace_id_hash:
+                            set_redacted_ai_span_data(
+                                sentry_transaction,
+                                "ai_curation.trace.id_hash",
+                                trace_id_hash,
+                            )
+
+                    if str(event_type or "").endswith("_ERROR"):
+                        sentry_error_event_count += 1
                         set_redacted_ai_span_data(
                             sentry_transaction,
-                            "ai_curation.trace.id_hash",
-                            trace_id_hash,
+                            "ai_curation.error.detail",
+                            {
+                                "event_type": event_type,
+                                "details": event.get("details") or event_data,
+                            },
                         )
 
-                if str(event_type or "").endswith("_ERROR"):
-                    sentry_error_event_count += 1
-                    set_redacted_ai_span_data(
-                        sentry_transaction,
-                        "ai_curation.error.detail",
-                        {
-                            "event_type": event_type,
-                            "details": event.get("details") or event_data,
-                        },
+                    persisted_ref = _build_persisted_extraction_result_ref_from_tool_event(
+                        event,
+                        tool_agent_map=tool_agent_map,
+                        fallback_agent_key=(
+                            resolved_route.target_id
+                            if resolved_route.mode == "agent"
+                            else None
+                        ),
                     )
+                    if persisted_ref:
+                        persisted_extraction_refs.append(persisted_ref)
 
-                persisted_ref = _build_persisted_extraction_result_ref_from_tool_event(
-                    event,
-                    tool_agent_map=tool_agent_map,
-                    fallback_agent_key=(
-                        resolved_route.target_id
-                        if resolved_route.mode == "agent"
-                        else None
-                    ),
-                )
-                if persisted_ref:
-                    persisted_extraction_refs.append(persisted_ref)
-
-                candidate = _build_extraction_candidate_from_tool_event(
-                    event,
-                    tool_agent_map=tool_agent_map,
-                    conversation_summary=effective_user_message,
-                    metadata={"document_name": document_name} if document_name else None,
-                    fallback_agent_key=(
-                        resolved_route.target_id
-                        if resolved_route.mode == "agent"
-                        else None
-                    ),
-                )
-                if candidate:
-                    extraction_candidates.append(candidate)
-
-                if event_type == "TEXT_MESSAGE_CONTENT" and not run_finished:
-                    # Match the visible turn buffer. On failure no RUN_FINISHED
-                    # arrives, so these deltas are the only recoverable text.
-                    delta = event_data.get("content") or event_data.get("delta")
-                    if isinstance(delta, str):
-                        full_response = delta if event_data.get("observer_reconcile") else full_response + delta
-
-                if event_type == "RUN_FINISHED":
-                    validation_review = event_data.get("validation_review")
-                    full_response = event_data.get("response", "")
-                    run_finished = True
-                    continue
-                elif event_type == "RUN_ERROR":
-                    # Capture error and stop processing
-                    error_message = failure_for_event(event_data).message
-                    logger.error(
-                        "Agent error during non-streaming chat: %s",
-                        event_data.get("message", event_data.get("error_type")),
-                        extra={
-                            "session_id": session_id,
-                            "user_id": user_id,
-                            "sentry_skip_event": (
-                                resolved_route.mode == "flow"
-                                or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
-                            ),
-                        },
+                    candidate = _build_extraction_candidate_from_tool_event(
+                        event,
+                        tool_agent_map=tool_agent_map,
+                        conversation_summary=effective_user_message,
+                        metadata={"document_name": document_name} if document_name else None,
+                        fallback_agent_key=(
+                            resolved_route.target_id
+                            if resolved_route.mode == "agent"
+                            else None
+                        ),
                     )
-                    break
+                    if candidate:
+                        extraction_candidates.append(candidate)
+
+                    if event_type == "TEXT_MESSAGE_CONTENT" and not run_finished:
+                        # Match the visible turn buffer. On failure no RUN_FINISHED
+                        # arrives, so these deltas are the only recoverable text.
+                        delta = event_data.get("content") or event_data.get("delta")
+                        if isinstance(delta, str):
+                            full_response = delta if event_data.get("observer_reconcile") else full_response + delta
+
+                    if event_type == "RUN_FINISHED":
+                        validation_review = event_data.get("validation_review")
+                        full_response = event_data.get("response", "")
+                        run_finished = True
+                        continue
+                    elif event_type == "RUN_ERROR":
+                        # Capture error and stop processing
+                        error_message = failure_for_event(event_data).message
+                        logger.error(
+                            "Agent error during non-streaming chat: %s",
+                            event_data.get("message", event_data.get("error_type")),
+                            extra={
+                                "session_id": session_id,
+                                "user_id": user_id,
+                                "sentry_skip_event": (
+                                    resolved_route.mode == "flow"
+                                    or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                                ),
+                            },
+                        )
+                        break
 
             set_redacted_ai_span_data(
                 sentry_transaction,
@@ -701,6 +704,8 @@ async def chat_stream_endpoint(
             user_message=prepared_turn.effective_user_message,
         )
     except HTTPException:
+        if hasattr(db, "rollback"):
+            db.rollback()
         await stream_lifecycle.cleanup()
         raise
     except ValueError as exc:
@@ -885,210 +890,211 @@ async def chat_stream_endpoint(
             return events
 
         try:
-            async with aclosing(_run_resolved_chat_route(
-                route=resolved_route,
-                outcome=flow_outcome,
-                db=db,
-                db_user_id=db_user.id,
-                context_messages=[
-                    {"role": "user", "content": prepared_turn.effective_user_message}
-                ],
-                user_id=user_id,
-                session_id=current_session_id,
-                turn_id=current_turn_id,
-                document_id=document_id,
-                document_name=document_name,
-                active_groups=active_groups,
-                supervisor_model=chat_message.model,
-                specialist_model=chat_message.specialist_model,
-                supervisor_temperature=chat_message.supervisor_temperature,
-                specialist_temperature=chat_message.specialist_temperature,
-                supervisor_reasoning=chat_message.supervisor_reasoning,
-                specialist_reasoning=chat_message.specialist_reasoning,
-                inspection_context=inspection_context,
-            )) as route_events:
-                async for event in route_events:
-                    # The runtime may have committed this result before cancellation.
-                    # Retain its reference even when this is the first event we stop on.
-                    persisted_ref = _build_persisted_extraction_result_ref_from_tool_event(
-                        event,
-                        tool_agent_map=tool_agent_map,
-                        fallback_agent_key=(
-                            resolved_route.target_id
-                            if resolved_route.mode == "agent"
-                            else None
-                        ),
-                    )
-                    if persisted_ref:
-                        persisted_extraction_refs.append(persisted_ref)
-
-                    if cancel_event.is_set() or await check_cancel_signal(current_session_id):
-                        interrupted_message = "The request was stopped. You can send the request again later."
-                        logger.info(
-                            "Chat stream cancelled for session %s",
-                            current_session_id,
-                            extra={
-                                "session_id": current_session_id,
-                                "user_id": user_id,
-                                "trace_id": trace_id,
-                                "turn_id": current_turn_id,
-                                "sentry_skip_event": resolved_route.mode == "flow",
-                            },
-                        )
-                        break
-
-                    event_type = event.get("type")
-                    event_data = event.get("data", {}) or {}
-
-                    if "trace_id" in event_data:
-                        trace_id = event_data.get("trace_id")
-                        set_sentry_transaction_identifiers(trace_id=trace_id)
-                        trace_id_hash = hash_sentry_identifier(trace_id)
-                        if trace_id_hash:
-                            set_redacted_ai_span_data(
-                                sentry_transaction,
-                                "ai_curation.trace.id_hash",
-                                trace_id_hash,
-                            )
-
-                    flat_event = _stream_event_payload(
-                        str(event_type),
-                        session_id=current_session_id,
-                        turn_id=current_turn_id,
-                        trace_id=trace_id,
-                    )
-                    flat_event.update(event_data)
-                    flat_event["session_id"] = current_session_id
-                    flat_event["turn_id"] = current_turn_id
-
-                    if "timestamp" in event:
-                        flat_event["timestamp"] = event["timestamp"]
-                    if "details" in event:
-                        flat_event["details"] = event["details"]
-
-                    if str(event_type or "").endswith("_ERROR"):
-                        sentry_error_event_count += 1
-                        set_redacted_ai_span_data(
-                            sentry_transaction,
-                            "ai_curation.error.detail",
-                            {
-                                "event_type": event_type,
-                                "details": event.get("details") or event_data,
-                            },
-                        )
-                        if event_type == "SPECIALIST_ERROR":
-                            set_redacted_ai_span_data(
-                                sentry_transaction,
-                                "ai_curation.validation.status",
-                                "warning",
-                            )
-
-                    if event_type == "CHUNK_PROVENANCE":
-                        for key in ["chunk_id", "doc_items", "message_id", "source_tool"]:
-                            if key in event and key not in flat_event:
-                                flat_event[key] = event[key]
-
-                    if event_type == "evidence_summary":
-                        event_evidence_records = _extract_evidence_records(event.get("evidence_records"))
-                        if not event_evidence_records:
-                            event_evidence_records = _extract_evidence_records(
-                                (event.get("details") or {}).get("evidence_records", [])
-                            )
-                        evidence_curation_metadata = _build_evidence_curation_metadata(
-                            event=event,
+            with reading_scope(prepared_turn.reading_scope):
+                async with aclosing(_run_resolved_chat_route(
+                    route=resolved_route,
+                    outcome=flow_outcome,
+                    db=db,
+                    db_user_id=db_user.id,
+                    context_messages=[
+                        {"role": "user", "content": prepared_turn.effective_user_message}
+                    ],
+                    user_id=user_id,
+                    session_id=current_session_id,
+                    turn_id=current_turn_id,
+                    document_id=document_id,
+                    document_name=document_name,
+                    active_groups=active_groups,
+                    supervisor_model=chat_message.model,
+                    specialist_model=chat_message.specialist_model,
+                    supervisor_temperature=chat_message.supervisor_temperature,
+                    specialist_temperature=chat_message.specialist_temperature,
+                    supervisor_reasoning=chat_message.supervisor_reasoning,
+                    specialist_reasoning=chat_message.specialist_reasoning,
+                    inspection_context=inspection_context,
+                )) as route_events:
+                    async for event in route_events:
+                        # The runtime may have committed this result before cancellation.
+                        # Retain its reference even when this is the first event we stop on.
+                        persisted_ref = _build_persisted_extraction_result_ref_from_tool_event(
+                            event,
                             tool_agent_map=tool_agent_map,
+                            fallback_agent_key=(
+                                resolved_route.target_id
+                                if resolved_route.mode == "agent"
+                                else None
+                            ),
                         )
-                        if event_evidence_records:
-                            evidence_records = event_evidence_records
-                            evidence_summary_event_received = True
-                        if "evidence_records" not in flat_event:
+                        if persisted_ref:
+                            persisted_extraction_refs.append(persisted_ref)
+
+                        if cancel_event.is_set() or await check_cancel_signal(current_session_id):
+                            interrupted_message = "The request was stopped. You can send the request again later."
+                            logger.info(
+                                "Chat stream cancelled for session %s",
+                                current_session_id,
+                                extra={
+                                    "session_id": current_session_id,
+                                    "user_id": user_id,
+                                    "trace_id": trace_id,
+                                    "turn_id": current_turn_id,
+                                    "sentry_skip_event": resolved_route.mode == "flow",
+                                },
+                            )
+                            break
+
+                        event_type = event.get("type")
+                        event_data = event.get("data", {}) or {}
+
+                        if "trace_id" in event_data:
+                            trace_id = event_data.get("trace_id")
+                            set_sentry_transaction_identifiers(trace_id=trace_id)
+                            trace_id_hash = hash_sentry_identifier(trace_id)
+                            if trace_id_hash:
+                                set_redacted_ai_span_data(
+                                    sentry_transaction,
+                                    "ai_curation.trace.id_hash",
+                                    trace_id_hash,
+                                )
+
+                        flat_event = _stream_event_payload(
+                            str(event_type),
+                            session_id=current_session_id,
+                            turn_id=current_turn_id,
+                            trace_id=trace_id,
+                        )
+                        flat_event.update(event_data)
+                        flat_event["session_id"] = current_session_id
+                        flat_event["turn_id"] = current_turn_id
+
+                        if "timestamp" in event:
+                            flat_event["timestamp"] = event["timestamp"]
+                        if "details" in event:
+                            flat_event["details"] = event["details"]
+
+                        if str(event_type or "").endswith("_ERROR"):
+                            sentry_error_event_count += 1
+                            set_redacted_ai_span_data(
+                                sentry_transaction,
+                                "ai_curation.error.detail",
+                                {
+                                    "event_type": event_type,
+                                    "details": event.get("details") or event_data,
+                                },
+                            )
+                            if event_type == "SPECIALIST_ERROR":
+                                set_redacted_ai_span_data(
+                                    sentry_transaction,
+                                    "ai_curation.validation.status",
+                                    "warning",
+                                )
+
+                        if event_type == "CHUNK_PROVENANCE":
+                            for key in ["chunk_id", "doc_items", "message_id", "source_tool"]:
+                                if key in event and key not in flat_event:
+                                    flat_event[key] = event[key]
+
+                        if event_type == "evidence_summary":
+                            event_evidence_records = _extract_evidence_records(event.get("evidence_records"))
+                            if not event_evidence_records:
+                                event_evidence_records = _extract_evidence_records(
+                                    (event.get("details") or {}).get("evidence_records", [])
+                                )
+                            evidence_curation_metadata = _build_evidence_curation_metadata(
+                                event=event,
+                                tool_agent_map=tool_agent_map,
+                            )
                             if event_evidence_records:
-                                flat_event["evidence_records"] = event_evidence_records
-                            elif "evidence_records" in event:
-                                flat_event["evidence_records"] = event["evidence_records"]
-                            elif "evidence_records" in (event.get("details") or {}):
-                                flat_event["evidence_records"] = event["details"]["evidence_records"]
-                        for key, value in evidence_curation_metadata.items():
-                            flat_event[key] = value
-                        yield _stream_event_sse(flat_event)
-                        continue
+                                evidence_records = event_evidence_records
+                                evidence_summary_event_received = True
+                            if "evidence_records" not in flat_event:
+                                if event_evidence_records:
+                                    flat_event["evidence_records"] = event_evidence_records
+                                elif "evidence_records" in event:
+                                    flat_event["evidence_records"] = event["evidence_records"]
+                                elif "evidence_records" in (event.get("details") or {}):
+                                    flat_event["evidence_records"] = event["details"]["evidence_records"]
+                            for key, value in evidence_curation_metadata.items():
+                                flat_event[key] = value
+                            yield _stream_event_sse(flat_event)
+                            continue
 
-                    reviewable_extraction = _reviewable_extraction_curation_metadata(event)
-                    if reviewable_extraction is not None:
-                        reviewable_extractions.append(reviewable_extraction)
+                        reviewable_extraction = _reviewable_extraction_curation_metadata(event)
+                        if reviewable_extraction is not None:
+                            reviewable_extractions.append(reviewable_extraction)
 
-                    candidate = _build_extraction_candidate_from_tool_event(
-                        event,
-                        tool_agent_map=tool_agent_map,
-                        conversation_summary=prepared_turn.effective_user_message,
-                        metadata={"document_name": document_name} if document_name else None,
-                        fallback_agent_key=(
-                            resolved_route.target_id
-                            if resolved_route.mode == "agent"
-                            else None
-                        ),
-                    )
-                    if candidate:
-                        extraction_candidates.append(candidate)
-
-                    if event_type == INTERNAL_EXTRACTION_RESULT_EVENT_TYPE:
-                        continue
-
-                    if not evidence_summary_event_received:
-                        evidence_record = _build_evidence_record_from_tool_event(event)
-                        if evidence_record:
-                            evidence_records.append(evidence_record)
-
-                    if event_type == "TEXT_MESSAGE_CONTENT" and not run_finished:
-                        # Match the visible turn buffer. On failure no RUN_FINISHED
-                        # arrives, so these deltas are the only recoverable text.
-                        delta = event_data.get("content") or event_data.get("delta")
-                        if isinstance(delta, str):
-                            full_response = delta if event_data.get("observer_reconcile") else full_response + delta
-
-                    if event_type == "RUN_FINISHED":
-                        validation_review = event_data.get("validation_review")
-                        if validation_review is not None:
-                            yield _stream_event_sse(_stream_event_payload(
-                                "VALIDATION_REVIEW_STATUS", session_id=current_session_id,
-                                turn_id=current_turn_id, trace_id=trace_id,
-                                validation_review=validation_review))
-                        full_response = event_data.get("response", "")
-                        run_finished = True
-                        continue
-
-                    if event_type == "RUN_ERROR":
-                        runner_error_message = event_data.get("message")
-                        runner_error_type = event_data.get("error_type")
-                        if not runner_error_message:
-                            logger.error(
-                                "Agent sent RUN_ERROR without message field",
-                                extra={"session_id": current_session_id, "turn_id": current_turn_id},
-                            )
-                            runner_error_message = "Agent error (no details provided)"
-                        if not runner_error_type:
-                            logger.error(
-                                "Agent sent RUN_ERROR without error_type field",
-                                extra={"session_id": current_session_id, "turn_id": current_turn_id},
-                            )
-                        logger.error(
-                            "Agent error during streaming chat: %s",
-                            runner_error_message,
-                            extra={
-                                "session_id": current_session_id,
-                                "user_id": user_id,
-                                "trace_id": trace_id,
-                                "turn_id": current_turn_id,
-                                "sentry_skip_event": (
-                                    resolved_route.mode == "flow"
-                                    or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
-                                ),
-                            },
+                        candidate = _build_extraction_candidate_from_tool_event(
+                            event,
+                            tool_agent_map=tool_agent_map,
+                            conversation_summary=prepared_turn.effective_user_message,
+                            metadata={"document_name": document_name} if document_name else None,
+                            fallback_agent_key=(
+                                resolved_route.target_id
+                                if resolved_route.mode == "agent"
+                                else None
+                            ),
                         )
-                        runner_error_message = failure_for_event(event_data).message
-                        break
+                        if candidate:
+                            extraction_candidates.append(candidate)
 
-                    yield _stream_event_sse(flat_event)
+                        if event_type == INTERNAL_EXTRACTION_RESULT_EVENT_TYPE:
+                            continue
+
+                        if not evidence_summary_event_received:
+                            evidence_record = _build_evidence_record_from_tool_event(event)
+                            if evidence_record:
+                                evidence_records.append(evidence_record)
+
+                        if event_type == "TEXT_MESSAGE_CONTENT" and not run_finished:
+                            # Match the visible turn buffer. On failure no RUN_FINISHED
+                            # arrives, so these deltas are the only recoverable text.
+                            delta = event_data.get("content") or event_data.get("delta")
+                            if isinstance(delta, str):
+                                full_response = delta if event_data.get("observer_reconcile") else full_response + delta
+
+                        if event_type == "RUN_FINISHED":
+                            validation_review = event_data.get("validation_review")
+                            if validation_review is not None:
+                                yield _stream_event_sse(_stream_event_payload(
+                                    "VALIDATION_REVIEW_STATUS", session_id=current_session_id,
+                                    turn_id=current_turn_id, trace_id=trace_id,
+                                    validation_review=validation_review))
+                            full_response = event_data.get("response", "")
+                            run_finished = True
+                            continue
+
+                        if event_type == "RUN_ERROR":
+                            runner_error_message = event_data.get("message")
+                            runner_error_type = event_data.get("error_type")
+                            if not runner_error_message:
+                                logger.error(
+                                    "Agent sent RUN_ERROR without message field",
+                                    extra={"session_id": current_session_id, "turn_id": current_turn_id},
+                                )
+                                runner_error_message = "Agent error (no details provided)"
+                            if not runner_error_type:
+                                logger.error(
+                                    "Agent sent RUN_ERROR without error_type field",
+                                    extra={"session_id": current_session_id, "turn_id": current_turn_id},
+                                )
+                            logger.error(
+                                "Agent error during streaming chat: %s",
+                                runner_error_message,
+                                extra={
+                                    "session_id": current_session_id,
+                                    "user_id": user_id,
+                                    "trace_id": trace_id,
+                                    "turn_id": current_turn_id,
+                                    "sentry_skip_event": (
+                                        resolved_route.mode == "flow"
+                                        or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                                    ),
+                                },
+                            )
+                            runner_error_message = failure_for_event(event_data).message
+                            break
+
+                        yield _stream_event_sse(flat_event)
 
             if interrupted_message:
                 sentry_terminal_status = "cancelled"

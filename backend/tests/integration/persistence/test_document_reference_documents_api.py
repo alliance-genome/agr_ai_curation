@@ -160,7 +160,8 @@ def _session_logs(session_id):
 
 def test_migration_f2241_schema_and_forward_only_downgrade(alembic_config):
     scripts = ScriptDirectory.from_config(alembic_config)
-    assert scripts.get_current_head() == "f2241a1b2c3d"
+    assert scripts.get_revision("f2241a1b2c3d") is not None
+    assert len(scripts.get_heads()) == 1
     with pytest.raises(RuntimeError, match="forward-only"):
         scripts.get_revision("f2241a1b2c3d").module.downgrade()
 

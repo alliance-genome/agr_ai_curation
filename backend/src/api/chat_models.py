@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 from ..lib.chat_history_repository import ChatMessageRecord
+from ..lib.document_files.readable import ReadingScope, SelectedFilesScope
 
 
 class LoadDocumentRequest(BaseModel):
@@ -79,6 +80,9 @@ class SessionResponse(BaseModel):
     title: Optional[str] = None
     active_document_id: Optional[str] = None
     active_document: Optional[ActiveDocument] = None
+    reading_customized: bool = False
+    reading_document_id: Optional[str] = None
+    reading_file_ids: Optional[List[str]] = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -94,6 +98,9 @@ class ChatSessionSummaryResponse(BaseModel):
     chat_kind: str
     title: Optional[str] = None
     active_document_id: Optional[str] = None
+    reading_customized: bool = False
+    reading_document_id: Optional[str] = None
+    reading_file_ids: Optional[List[str]] = None
     created_at: datetime
     updated_at: datetime
     last_message_at: Optional[datetime] = None
@@ -180,6 +187,34 @@ class RenameSessionResponse(BaseModel):
     session: ChatSessionSummaryResponse
 
 
+class UpdateSessionReadingFilesRequest(BaseModel):
+    """Update or reset the persisted Reading file selection for one chat session."""
+
+    reading_file_ids: Optional[List[str]] = None
+    reading_customized: Optional[bool] = None
+    document_id: Optional[str] = None
+    record_notice: bool = False
+
+    @model_validator(mode="after")
+    def validate_reading_selection_mode(self) -> "UpdateSessionReadingFilesRequest":
+        if self.reading_customized is True and self.reading_file_ids is None:
+            raise ValueError("reading_file_ids is required when reading_customized is true")
+        if self.reading_customized is False and self.reading_file_ids is not None:
+            raise ValueError(
+                "reading_file_ids must be null or omitted when resetting reading_customized to false"
+            )
+        if self.reading_customized is None:
+            self.reading_customized = self.reading_file_ids is not None
+        return self
+
+
+class UpdateSessionReadingFilesResponse(BaseModel):
+    """Response payload for updating a session's persisted Reading file selection."""
+
+    session: ChatSessionSummaryResponse
+    notice_message: Optional[ChatSessionMessageResponse] = None
+
+
 class BulkDeleteSessionsRequest(BaseModel):
     """Bulk soft-delete payload for durable chat sessions."""
 
@@ -253,6 +288,7 @@ class PreparedChatStreamTurn:
     route: ResolvedChatRoute | None
     user_turn_created: bool
     replay_assistant_turn: ChatMessageRecord | None = None
+    reading_scope: ReadingScope | SelectedFilesScope = ReadingScope.ALL_READY_FILES
 
 
 @dataclass(frozen=True)
@@ -265,6 +301,7 @@ class PreparedExecuteFlowTurn:
     replay_events: List[Dict[str, Any]]
     replay_assistant_message: str | None = None
     resume_trace_id: str | None = None
+    reading_scope: ReadingScope | SelectedFilesScope = ReadingScope.ALL_READY_FILES
 
 
 @dataclass(frozen=True)

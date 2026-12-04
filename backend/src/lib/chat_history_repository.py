@@ -9,7 +9,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 from uuid import UUID
 
 from sqlalchemy import REAL, and_, cast, func, or_, select, update
@@ -88,6 +88,9 @@ class ChatSessionRecord:
     last_message_at: datetime | None
     deleted_at: datetime | None
     chat_kind: str | None
+    reading_customized: bool = False
+    reading_document_id: UUID | None = None
+    reading_file_ids: tuple[str, ...] | None = None
 
     @property
     def effective_title(self) -> str | None:
@@ -298,7 +301,26 @@ def _validate_page_size(limit: int, *, field_name: str, max_value: int) -> int:
     return limit
 
 
+def _resolve_session_reading_state(
+    session: ChatSessionModel,
+) -> tuple[bool, UUID | None, tuple[str, ...] | None]:
+    raw_customized = bool(getattr(session, "reading_customized", False))
+    raw_document_id = getattr(session, "reading_document_id", None)
+    raw_file_ids = getattr(session, "reading_file_ids", None)
+    if not raw_customized:
+        return False, None, None
+    normalized_file_ids = (
+        tuple(str(file_id) for file_id in raw_file_ids)
+        if isinstance(raw_file_ids, (list, tuple))
+        else ()
+    )
+    return True, raw_document_id, normalized_file_ids
+
+
 def _session_record(session: ChatSessionModel) -> ChatSessionRecord:
+    reading_customized, reading_document_id, reading_file_ids = (
+        _resolve_session_reading_state(session)
+    )
     return ChatSessionRecord(
         session_id=session.session_id,
         user_auth_sub=session.user_auth_sub,
@@ -310,6 +332,9 @@ def _session_record(session: ChatSessionModel) -> ChatSessionRecord:
         last_message_at=session.last_message_at,
         deleted_at=session.deleted_at,
         chat_kind=_resolve_session_chat_kind(session),
+        reading_customized=reading_customized,
+        reading_document_id=reading_document_id,
+        reading_file_ids=reading_file_ids,
     )
 
 
@@ -686,6 +711,47 @@ class ChatHistoryRepository:
             return None
 
         session.title = _normalize_required_text(title, field_name="title")
+        self._db.flush()
+        self._db.refresh(session)
+        return _session_record(session)
+
+    def update_session_reading_files(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        reading_customized: bool,
+        reading_document_id: UUID | None,
+        reading_file_ids: Sequence[str] | None,
+        bind_active_document_id: UUID | None = None,
+    ) -> ChatSessionRecord | None:
+        """Persist or reset the Reading file selection for one visible session."""
+
+        session = self._get_active_session_for_kind(
+            session_id=session_id,
+            user_auth_sub=user_auth_sub,
+            chat_kind=chat_kind,
+        )
+        if session is None:
+            return None
+
+        if reading_customized:
+            if reading_document_id is None:
+                raise ValueError("reading_document_id is required when reading_customized is true")
+            if reading_file_ids is None:
+                raise ValueError("reading_file_ids is required when reading_customized is true")
+            normalized_ids = [str(UUID(str(file_id))) for file_id in reading_file_ids]
+            session.reading_customized = True
+            session.reading_document_id = reading_document_id
+            session.reading_file_ids = normalized_ids
+            if bind_active_document_id is not None and session.active_document_id is None:
+                session.active_document_id = bind_active_document_id
+        else:
+            session.reading_customized = False
+            session.reading_document_id = None
+            session.reading_file_ids = None
+
         self._db.flush()
         self._db.refresh(session)
         return _session_record(session)

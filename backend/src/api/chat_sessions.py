@@ -58,6 +58,15 @@ async def create_session(
         title=session.title,
         active_document_id=str(session.active_document_id) if session.active_document_id else None,
         active_document=active_document,
+        reading_customized=session.reading_customized,
+        reading_document_id=(
+            str(session.reading_document_id) if session.reading_document_id else None
+        ),
+        reading_file_ids=(
+            list(session.reading_file_ids)
+            if session.reading_customized and session.reading_file_ids is not None
+            else None
+        ),
     )
 
 @router.get("/chat/status")
@@ -200,8 +209,17 @@ async def get_session_history(
             user_id=user_id,
             preferred_generated_title=generated_title,
         )
+    reading_override = reconcile_session_reading_summary(
+        db,
+        session=detail.session,
+        user_auth_sub=user_id,
+    )
     return ChatSessionDetailResponse(
-        session=_serialize_session(detail.session, title_override=generated_title),
+        session=_serialize_session(
+            detail.session,
+            title_override=generated_title,
+            reading_override=reading_override,
+        ),
         active_document=active_document,
         messages=_serialize_transcript_messages(detail.messages, db, user_id),
         message_limit=message_limit,
@@ -313,6 +331,26 @@ async def get_all_sessions_stats(
                 user_id=user_id,
             )
 
+    customized_document_ids = {
+        session.active_document_id
+        for session in page.items
+        if (
+            session.reading_customized
+            and session.active_document_id is not None
+            and session.reading_document_id == session.active_document_id
+            and session.reading_file_ids
+        )
+    }
+    ready_ids_by_document = (
+        list_ready_file_ids_by_document(
+            db,
+            document_ids=customized_document_ids,
+            user_auth_sub=user_id,
+        )
+        if customized_document_ids
+        else {}
+    )
+
     return ChatSessionListResponse(
         chat_kind=chat_kind,
         total_sessions=total_sessions,
@@ -320,7 +358,18 @@ async def get_all_sessions_stats(
         query=normalized_query,
         document_id=str(active_document_id) if active_document_id else None,
         next_cursor=_encode_session_cursor(page.next_cursor),
-        sessions=[_serialize_session(session) for session in page.items],
+        sessions=[
+            _serialize_session(
+                session,
+                reading_override=reconcile_session_reading_summary(
+                    db,
+                    session=session,
+                    user_auth_sub=user_id,
+                    ready_ids_by_document=ready_ids_by_document,
+                ),
+            )
+            for session in page.items
+        ],
     )
 
 
@@ -373,6 +422,183 @@ async def rename_session(
         )
 
     return RenameSessionResponse(session=_serialize_session(session))
+
+
+@router.patch(
+    "/chat/session/{session_id}/reading-files",
+    response_model=UpdateSessionReadingFilesResponse,
+)
+async def update_session_reading_files(
+    session_id: str,
+    request: UpdateSessionReadingFilesRequest,
+    db: Session = Depends(get_db),
+    user: Dict[str, Any] = get_auth_dependency(),
+) -> UpdateSessionReadingFilesResponse:
+    """Persist or reset the active paper's Reading file selection for one chat session."""
+
+    user_id = _require_user_sub(user)
+    if not session_id.strip():
+        raise HTTPException(status_code=400, detail="session_id is required")
+    repository = _get_chat_history_repository(db)
+
+    try:
+        existing_session = repository.get_session(
+            session_id=session_id,
+            user_auth_sub=user_id,
+        )
+        if (
+            existing_session is None
+            or existing_session.chat_kind != ASSISTANT_CHAT_KIND
+        ):
+            raise HTTPException(status_code=404, detail="Chat session not found")
+
+        previous_reading = reconcile_session_reading_summary(
+            db,
+            session=existing_session,
+            user_auth_sub=user_id,
+        )
+
+        selected_files = []
+        target_document_id: UUID | None = None
+        if request.reading_customized:
+            if request.document_id is not None:
+                parsed_document_id = _parse_document_filter(request.document_id)
+                assert parsed_document_id is not None
+                if (
+                    existing_session.active_document_id is not None
+                    and existing_session.active_document_id != parsed_document_id
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="document_id does not match the session's active document",
+                    )
+                target_document_id = parsed_document_id
+            elif existing_session.active_document_id is not None:
+                target_document_id = existing_session.active_document_id
+            else:
+                target_document_id, _ = _resolve_session_create_active_document(
+                    repository=repository,
+                    user_id=user_id,
+                )
+
+            if target_document_id is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot set reading files without an active document for this session",
+                )
+
+            visible_document_id = repository.get_visible_document_id(
+                document_id=target_document_id,
+                user_auth_sub=user_id,
+            )
+            if visible_document_id is None:
+                raise HTTPException(status_code=404, detail="Document not found")
+
+            try:
+                selected_files = validate_and_order_selected_file_ids(
+                    db,
+                    document_id=visible_document_id,
+                    user_auth_sub=user_id,
+                    requested_file_ids=request.reading_file_ids or [],
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            selected_file_ids = [item.file_id for item in selected_files]
+            updated_session = repository.update_session_reading_files(
+                session_id=session_id,
+                user_auth_sub=user_id,
+                chat_kind=ASSISTANT_CHAT_KIND,
+                reading_customized=True,
+                reading_document_id=visible_document_id,
+                reading_file_ids=selected_file_ids,
+                bind_active_document_id=(
+                    visible_document_id
+                    if existing_session.active_document_id is None
+                    else None
+                ),
+            )
+            new_reading = (True, str(visible_document_id), selected_file_ids)
+        else:
+            updated_session = repository.update_session_reading_files(
+                session_id=session_id,
+                user_auth_sub=user_id,
+                chat_kind=ASSISTANT_CHAT_KIND,
+                reading_customized=False,
+                reading_document_id=None,
+                reading_file_ids=None,
+            )
+            new_reading = (False, None, None)
+
+        if updated_session is None:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Chat session not found")
+
+        notice_record: ChatMessageRecord | None = None
+        if request.record_notice and new_reading != previous_reading:
+            prior_message_count = repository.count_messages(
+                session_id=session_id,
+                user_auth_sub=user_id,
+                chat_kind=ASSISTANT_CHAT_KIND,
+                excluded_message_types={
+                    CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                    APPLICATION_EVENT_MESSAGE_TYPE,
+                    READING_CHANGED_MESSAGE_TYPE,
+                },
+            )
+            if prior_message_count > 0:
+                notice_content, notice_payload = build_reading_changed_notice(
+                    document_id=(
+                        target_document_id
+                        if request.reading_customized
+                        else updated_session.active_document_id
+                    ),
+                    reading_customized=bool(request.reading_customized),
+                    selected_files=selected_files,
+                )
+                notice_record = repository.append_message(
+                    session_id=session_id,
+                    user_auth_sub=user_id,
+                    chat_kind=ASSISTANT_CHAT_KIND,
+                    role="assistant",
+                    message_type=READING_CHANGED_MESSAGE_TYPE,
+                    content=notice_content,
+                    payload_json=notice_payload,
+                ).message
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except ValueError as exc:
+        _rollback_and_raise(
+            db,
+            status_code=400,
+            detail="Invalid reading file selection",
+            exc=exc,
+            log_message=f"Failed to update reading files for chat session {session_id}",
+            level=logging.WARNING,
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to update reading files for chat session %s",
+            session_id,
+            extra={"session_id": session_id, "user_id": user_id},
+            exc_info=True,
+        )
+        _rollback_and_raise(
+            db,
+            status_code=500,
+            detail="Failed to update reading file selection",
+            exc=exc,
+        )
+
+    return UpdateSessionReadingFilesResponse(
+        session=_serialize_session(updated_session, reading_override=new_reading),
+        notice_message=(
+            _serialize_message(notice_record) if notice_record is not None else None
+        ),
+    )
 
 
 @router.delete("/chat/session/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

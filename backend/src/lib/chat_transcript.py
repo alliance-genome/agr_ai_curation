@@ -18,6 +18,7 @@ from src.models.sql.database import SessionLocal
 
 FLOW_SUMMARY_MESSAGE_TYPE = "flow_summary"
 FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY = "_assistant_message"
+READING_CHANGED_MESSAGE_TYPE = "reading_changed"
 
 
 def extract_flow_assistant_message(message: ChatMessageRecord) -> str | None:
@@ -186,6 +187,7 @@ def latest_assistant_trace_for_session(*, session_id: str, user_id: str) -> str 
         except ChatHistorySessionNotFoundError:
             return None
     # At most the current user turn may follow the completed assistant turn.
+    messages = [m for m in messages if m.message_type != READING_CHANGED_MESSAGE_TYPE]
     if messages and messages[-1].role == "user":
         messages = messages[:-1]
     if not messages:
@@ -199,6 +201,7 @@ def latest_assistant_trace_for_session(*, session_id: str, user_id: str) -> str 
 __all__ = [
     "FLOW_SUMMARY_MESSAGE_TYPE",
     "FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY",
+    "READING_CHANGED_MESSAGE_TYPE",
     "collect_durable_text_exchanges",
     "count_session_text_messages",
     "extract_flow_assistant_message",

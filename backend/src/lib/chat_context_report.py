@@ -11,7 +11,7 @@ from src.lib.chat_history_repository import (
     ChatMessageCursor,
     ChatMessageRecord,
 )
-from src.lib.chat_transcript import extract_flow_assistant_message
+from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE, extract_flow_assistant_message
 from src.lib.runtime_payload_budget import classify_threshold, estimate_tokens_from_chars, json_size
 
 
@@ -106,6 +106,10 @@ def _message_report(message: ChatMessageRecord) -> dict[str, Any]:
         model_live = True
         model_live_source = "_assistant_message"
         replay_content_chars = len(flow_replay_text)
+    elif message.message_type == READING_CHANGED_MESSAGE_TYPE:
+        model_live = False
+        model_live_source = None
+        replay_content_chars = 0
     else:
         model_live = message.role in {"user", "assistant"}
         model_live_source = "content" if model_live else None

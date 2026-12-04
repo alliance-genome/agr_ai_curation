@@ -18,7 +18,7 @@ from src.lib.chat_history_repository import (
     ChatMessageRecord,
     MAX_MESSAGE_PAGE_SIZE,
 )
-from src.lib.chat_transcript import extract_flow_assistant_message
+from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE, extract_flow_assistant_message
 from src.models.sql.chat_message import ChatMessage as ChatMessageModel
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
 from src.models.sql.database import SessionLocal
@@ -341,7 +341,10 @@ class DurableChatHistorySession(Session):
                 chat_kind=self.chat_kind,
                 limit=MAX_MESSAGE_PAGE_SIZE,
                 cursor=cursor,
-                excluded_message_types={CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE},
+                excluded_message_types={
+                    CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                    READING_CHANGED_MESSAGE_TYPE,
+                },
                 after_created_at=after,
             )
             messages.extend(page.items)

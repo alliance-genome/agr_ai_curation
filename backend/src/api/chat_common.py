@@ -48,7 +48,17 @@ from ..lib.chat_history_repository import (
     encode_chat_session_cursor,
     encode_chat_message_cursor,
 )
+from ..lib.chat_reading_files import (
+    EMPTY_READING_SELECTION_ERROR_DETAIL,
+    READING_CHANGED_MESSAGE_TYPE,
+    build_reading_changed_notice,
+    list_ready_file_ids_by_document,
+    reconcile_session_reading_summary,
+    resolve_session_reading,
+    validate_and_order_selected_file_ids,
+)
 from ..lib.chat_state import document_state
+from ..lib.document_files.readable import ReadingScope, SelectedFilesScope, reading_scope
 from ..lib.chat_transcript import (
     FLOW_SUMMARY_MESSAGE_TYPE,
     FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY,
@@ -787,7 +797,10 @@ def _build_title_sources_from_messages(
 
     title_sources: List[ChatTitleSource] = []
     for message in messages:
-        if message.message_type == CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE:
+        if message.message_type in {
+            CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+            READING_CHANGED_MESSAGE_TYPE,
+        }:
             continue
         normalized_content = (message.content or "").strip()
         if message.role == "flow":
@@ -946,12 +959,28 @@ def _serialize_session(
     record: ChatSessionRecord,
     *,
     title_override: str | None = None,
+    reading_override: tuple[bool, str | None, list[str] | None] | None = None,
 ) -> ChatSessionSummaryResponse:
     """Convert a repository session record into the API summary payload."""
 
     effective_title = title_override
     if effective_title is None:
         effective_title = record.effective_title
+
+    if reading_override is not None:
+        reading_customized, reading_document_id, reading_file_ids = reading_override
+    elif (
+        record.reading_customized
+        and record.active_document_id is not None
+        and record.reading_document_id == record.active_document_id
+    ):
+        reading_customized = True
+        reading_document_id = str(record.reading_document_id)
+        reading_file_ids = list(record.reading_file_ids or ())
+    else:
+        reading_customized = False
+        reading_document_id = None
+        reading_file_ids = None
 
     return ChatSessionSummaryResponse(
         session_id=record.session_id,
@@ -962,6 +991,9 @@ def _serialize_session(
         ),
         title=effective_title,
         active_document_id=str(record.active_document_id) if record.active_document_id else None,
+        reading_customized=reading_customized,
+        reading_document_id=reading_document_id,
+        reading_file_ids=reading_file_ids,
         created_at=record.created_at,
         updated_at=record.updated_at,
         last_message_at=record.last_message_at,
@@ -1599,7 +1631,7 @@ def _prepare_chat_stream_turn(
     turn_id = requested_turn_id or uuid.uuid4().hex
     effective_user_message = user_message
 
-    repository.get_or_create_session(
+    session_record = repository.get_or_create_session(
         session_id=session_id,
         user_auth_sub=user_id,
         chat_kind=ASSISTANT_CHAT_KIND,
@@ -1616,6 +1648,41 @@ def _prepare_chat_stream_turn(
         if requested_turn_id
         else None
     )
+    if existing_user_turn is not None:
+        effective_user_message = existing_user_turn.content
+        replay_assistant_turn = repository.get_message_by_turn_id(
+            session_id=session_id,
+            user_auth_sub=user_id,
+            turn_id=turn_id,
+            role="assistant",
+        )
+        if replay_assistant_turn is not None:
+            db.commit()
+            logger.info(
+                "Returning durable replay for streaming chat turn %s",
+                turn_id,
+                extra={"session_id": session_id, "user_id": user_id, "turn_id": turn_id},
+            )
+            return PreparedChatStreamTurn(
+                turn_id=turn_id,
+                effective_user_message=effective_user_message,
+                route=None,
+                user_turn_created=False,
+                replay_assistant_turn=replay_assistant_turn,
+            )
+
+    resolved_reading = resolve_session_reading(
+        db,
+        session=session_record,
+        document_id=active_document_id,
+        user_auth_sub=user_id,
+    )
+    if resolved_reading.is_empty_selection:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
+        )
+
     if existing_user_turn is None:
         route = _new_chat_route(
             db=db,
@@ -1684,6 +1751,7 @@ def _prepare_chat_stream_turn(
         effective_user_message=effective_user_message,
         route=route,
         user_turn_created=user_turn.created,
+        reading_scope=resolved_reading.scope,
     )
 
 
