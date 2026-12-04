@@ -548,7 +548,7 @@ def test_process_batch_task_does_not_double_count_failed_documents(monkeypatch):
     def _fake_get_db_session():
         yield db
 
-    def _fake_process_single_document(db, batch, batch_doc, flow, cognito_sub, **_kwargs):
+    def _fake_process_single_document(_db, _batch, _batch_doc, _flow, _cognito_sub, **_kwargs):
         batch_doc.status = BatchDocumentStatus.FAILED
         batch_doc.error_message = "Flow completed without FILE_READY output"
         batch_doc.processed_at = datetime.now(timezone.utc)
@@ -635,12 +635,18 @@ def test_recovered_batch_processes_only_pending_document(monkeypatch):
         flow=flow,
         user=SimpleNamespace(id=batch.user_id, auth_sub="auth-sub"),
     )
+    @contextmanager
+    def _fake_get_db_session():
+        yield db
+
     processed: list[Any] = []
 
-    def process_pending(_db, _batch, document, _flow, _sub, **_kwargs):
-        processed.append(document)
-        document.status = BatchDocumentStatus.COMPLETED
+    def process_pending(_db, _batch, _document, _flow, _sub, **kwargs):
+        assert kwargs["batch_doc_id"] == pending_document.id
+        processed.append(pending_document)
+        pending_document.status = BatchDocumentStatus.COMPLETED
 
+    monkeypatch.setattr(processor, "get_db_session", _fake_get_db_session)
     monkeypatch.setattr(processor, "_process_single_document", process_pending)
 
     processor._process_claimed_batch(
@@ -672,7 +678,7 @@ def test_process_batch_task_does_not_report_already_reported_flow_failure(monkey
     def _fake_get_db_session():
         yield db
 
-    def _fake_process_single_document(db, batch, batch_doc, flow, cognito_sub, **_kwargs):
+    def _fake_process_single_document(_db, _batch, _batch_doc, _flow, _cognito_sub, **_kwargs):
         batch_doc.status = BatchDocumentStatus.FAILED
         batch_doc.error_message = "Flow extraction persistence failed"
         batch_doc.processed_at = datetime.now(timezone.utc)
@@ -1504,12 +1510,18 @@ def test_claimed_batch_skips_skipped_documents_without_running_them(monkeypatch)
         flow=flow,
         user=SimpleNamespace(id=batch.user_id, auth_sub="auth-sub"),
     )
+    @contextmanager
+    def _fake_get_db_session():
+        yield db
+
     processed: list[Any] = []
 
-    def process_pending(_db, _batch, document, _flow, _sub, **_kwargs):
-        processed.append(document)
-        document.status = BatchDocumentStatus.COMPLETED
+    def process_pending(_db, _batch, _document, _flow, _sub, **kwargs):
+        assert kwargs["batch_doc_id"] == pending_doc.id
+        processed.append(pending_doc)
+        pending_doc.status = BatchDocumentStatus.COMPLETED
 
+    monkeypatch.setattr(processor, "get_db_session", _fake_get_db_session)
     monkeypatch.setattr(processor, "_process_single_document", process_pending)
 
     processor._process_claimed_batch(db, BatchService(db), batch, lease_owner)
