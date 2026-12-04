@@ -531,7 +531,7 @@ async def test_fake_service_models_unfiltered_metadata_and_download_access_gate(
     ]
 
 
-def test_client_does_not_expose_reference_create_or_file_upload_operations() -> None:
+def test_client_does_not_expose_reference_create_operations() -> None:
     client = ABCLiteratureClient(
         ABCLiteratureClientConfig(base_url="https://literature.example/api"),
         http_client=FakeAsyncClient(),  # type: ignore[arg-type]
@@ -539,8 +539,176 @@ def test_client_does_not_expose_reference_create_or_file_upload_operations() -> 
 
     assert not hasattr(client, "create_reference")
     assert not hasattr(client, "add_reference")
-    assert not hasattr(client, "upload_file")
-    assert not hasattr(client, "file_upload")
+
+
+@pytest.mark.asyncio
+async def test_upload_supplement_referencefile_sends_exact_scrum_6526_contract() -> None:
+    fake_http = FakeAsyncClient(
+        [
+            json_response(
+                201,
+                [
+                    {
+                        "referencefile_id": 4812345,
+                        "display_name": "Table_S1",
+                        "file_class": "supplement",
+                        "file_extension": "xlsx",
+                        "file_publication_status": "final",
+                        "md5sum": "abc123",
+                    }
+                ],
+            )
+        ]
+    )
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(
+            base_url="https://literature.example/api/",
+            auth_mode=ABCLiteratureAuthMode.STATIC_BEARER,
+            bearer_token="service-token-must-not-be-used",
+            upload_timeout_seconds=75.0,
+        ),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+
+    rows = await client.upload_supplement_referencefile(
+        reference_curie="AGRKB:101000000055784",
+        display_name="Table_S1",
+        file_extension="XLSX",
+        mod_abbreviation="FB",
+        filename="Table_S1.xlsx",
+        content=b"fake-xlsx-bytes",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        request_bearer_token="curator-jwt-token",
+    )
+
+    assert rows[0]["referencefile_id"] == 4812345
+    assert len(fake_http.requests) == 1
+    req = fake_http.requests[0]
+    assert req["method"] == "POST"
+    assert req["url"] == "https://literature.example/api/reference/referencefile/file_upload/"
+    assert req["headers"] == {"Authorization": "Bearer curator-jwt-token"}
+    assert req["params"] == {
+        "reference_curie": "AGRKB:101000000055784",
+        "display_name": "Table_S1",
+        "file_extension": "xlsx",
+        "file_class": "supplement",
+        "file_publication_status": "final",
+        "mod_abbreviation": "FB",
+    }
+    assert "pdf_type" not in req["params"]
+    assert req["files"] == {
+        "file": (
+            "Table_S1.xlsx",
+            b"fake-xlsx-bytes",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    }
+    assert req["data"] == {"metadata_file": ""}
+
+
+@pytest.mark.asyncio
+async def test_upload_supplement_referencefile_never_falls_back_to_service_token() -> None:
+    fake_http = FakeAsyncClient([json_response(201, [{"referencefile_id": 1}])])
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(
+            base_url="https://literature.example/api",
+            auth_mode=ABCLiteratureAuthMode.STATIC_BEARER,
+            bearer_token="service-token",
+        ),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ABCLiteratureConfigError, match="Curator bearer token"):
+        await client.upload_supplement_referencefile(
+            reference_curie="AGRKB:101",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            mod_abbreviation="FB",
+            filename="Table_S1.xlsx",
+            content=b"bytes",
+            request_bearer_token="   ",
+        )
+    assert fake_http.requests == []
+
+
+@pytest.mark.asyncio
+async def test_upload_supplement_referencefile_propagates_422_and_401_sanitized() -> None:
+    secret_body = "internal-abc-secret-detail"
+    fake_http = FakeAsyncClient(
+        [
+            json_response(422, {"detail": secret_body}),
+            json_response(401, {"detail": secret_body}),
+        ]
+    )
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(base_url="https://literature.example/api"),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ABCLiteratureHTTPError) as exc_422:
+        await client.upload_supplement_referencefile(
+            reference_curie="AGRKB:101",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            mod_abbreviation="FB",
+            filename="Table_S1.xlsx",
+            content=b"bytes",
+            request_bearer_token="curator-token",
+        )
+    assert exc_422.value.status_code == 422
+    assert secret_body not in str(exc_422.value)
+
+    with pytest.raises(ABCLiteratureHTTPError) as exc_401:
+        await client.upload_supplement_referencefile(
+            reference_curie="AGRKB:101",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            mod_abbreviation="FB",
+            filename="Table_S1.xlsx",
+            content=b"bytes",
+            request_bearer_token="curator-token",
+        )
+    assert exc_401.value.status_code == 401
+    assert secret_body not in str(exc_401.value)
+
+
+@pytest.mark.asyncio
+async def test_upload_supplement_referencefile_requires_201_and_non_empty_json_list() -> None:
+    fake_http = FakeAsyncClient(
+        [
+            json_response(200, [{"referencefile_id": 1}]),
+            json_response(201, {"referencefile_id": 1}),
+            json_response(201, []),
+        ]
+    )
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(base_url="https://literature.example/api"),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ABCLiteratureHTTPError) as exc_200:
+        await client.upload_supplement_referencefile(
+            reference_curie="AGRKB:101",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            mod_abbreviation="FB",
+            filename="Table_S1.xlsx",
+            content=b"bytes",
+            request_bearer_token="curator-token",
+        )
+    assert exc_200.value.status_code == 200
+
+    for _ in range(2):
+        with pytest.raises(ABCLiteratureResponseError, match="non-empty JSON array"):
+            await client.upload_supplement_referencefile(
+                reference_curie="AGRKB:101",
+                display_name="Table_S1",
+                file_extension="xlsx",
+                mod_abbreviation="FB",
+                filename="Table_S1.xlsx",
+                content=b"bytes",
+                request_bearer_token="curator-token",
+            )
 
 
 @pytest.mark.asyncio

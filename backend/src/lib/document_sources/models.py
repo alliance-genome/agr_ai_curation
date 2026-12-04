@@ -64,6 +64,25 @@ class DocumentSourceArtifactTooLarge(DocumentSourceError):
         self.max_bytes = max_bytes
 
 
+class DocumentSourceUploadRejected(DocumentSourceError):
+    """The provider rejected an uploaded file (for example HTTP 422).
+
+    ``can_retry_local_only`` indicates the curator may still upload the file
+    locally without saving it to the upstream document source.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 422,
+        can_retry_local_only: bool = True,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.can_retry_local_only = can_retry_local_only
+
+
 class SourceAccessScope(str, Enum):
     """Who may import a provider artifact.
 
@@ -232,6 +251,17 @@ class SourceConversionResult:
     converted_classes: tuple[str, ...] = ()
     per_file_progress: tuple[Mapping[str, Any], ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSupplementUploadResult:
+    """Provider-normalized result of uploading a supplementary file."""
+
+    provider: str
+    artifact: SourceArtifact
+    reference_curie: str
+    group_id: str
+    will_provider_convert: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,4 +444,27 @@ class DocumentSourceProvider(Protocol):
 
     async def health(self) -> DocumentSourceHealth:
         """Return sanitized provider readiness information."""
+        raise NotImplementedError
+
+
+class SupplementUploadDocumentSourceProvider(DocumentSourceProvider, Protocol):
+    """Optional provider capability for uploading curator-supplied supplements."""
+
+    def will_convert_uploaded_supplement(self, file_extension: str) -> bool:
+        """Return whether the provider converts an uploaded supplement with ``file_extension``."""
+        raise NotImplementedError
+
+    async def upload_supplement_artifact(
+        self,
+        *,
+        reference_curie: str,
+        filename: str,
+        display_name: str,
+        file_extension: str,
+        content: bytes,
+        content_type: str,
+        group_id: str,
+        request_bearer_token: str,
+    ) -> SourceSupplementUploadResult:
+        """Upload a supplementary file to the upstream document source as the curator."""
         raise NotImplementedError

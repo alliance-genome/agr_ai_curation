@@ -37,6 +37,15 @@ def get_document_source_provider_metadata(provider_id: str) -> dict[str, Any] | 
     return registered.registration.presentation.as_public_dict()
 
 
+def get_document_source_provider_capabilities(provider_id: str) -> dict[str, bool]:
+    """Return declared boolean capabilities for a registered provider."""
+
+    registered = _registered_provider(provider_id.strip().lower())
+    if registered is None:
+        return {}
+    return dict(registered.registration.capabilities)
+
+
 def _resolve_provider_id(provider_id: str | None) -> str:
     selected_provider_id = (provider_id or get_document_source_provider()).strip().lower()
     if selected_provider_id == LOCAL_PDF_PROVIDER_ID:

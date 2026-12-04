@@ -31,9 +31,10 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from ..config import get_pdf_storage_path
 from ..lib.curation_workspace.document_reference import (
@@ -120,7 +121,11 @@ from ..schemas.curation_workspace import (
     CurationDocumentReferenceResult,
     CurationDocumentReferenceStatus,
 )
-from ..schemas.document_files import AddFilesRequest
+from ..schemas.document_files import (
+    AddFilesRequest,
+    SupplementUploadOptionsResponse,
+    SupplementUploadResponse,
+)
 from ..schemas.documents import DocumentUpdateRequest, DocumentUpdateResponse
 from ..services.document_access import require_owned_document
 from ..services.processing_status_policy import (
@@ -2505,6 +2510,239 @@ async def add_files_to_paper_endpoint(
         tags={"document_id": str(document_uuid), "job_id": job.job_id},
     )
     return job
+
+
+async def _optional_document_source_context(
+    *,
+    request: Request,
+    user: dict[str, Any],
+):
+    """Build document-source request context without failing local-only supplement flows."""
+    from ..lib.document_sources.access import DocumentSourceRequestContext
+
+    try:
+        return await build_document_source_request_context(
+            request=request,
+            user_claims=user,
+        )
+    except DevelopmentReaderUnavailable:
+        return DocumentSourceRequestContext(
+            provider_groups=(),
+            authorized_group_ids=(),
+            bearer_kind=ProviderBearerKind.SERVICE,
+            curator_token=None,
+        )
+
+
+@router.get(
+    "/documents/{document_id}/files/upload-options",
+    response_model=SupplementUploadOptionsResponse,
+)
+async def get_supplement_upload_options_endpoint(
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+):
+    """Return manual supplement upload eligibility, allowed formats, limits, and upstream save state."""
+    from ..lib.document_files.supplement_upload import get_supplement_upload_options
+
+    document_uuid = _parse_document_uuid(document_id)
+    try:
+        db_user = await provision_user_async(principal_from_claims(user))
+        context = await _optional_document_source_context(request=request, user=user)
+        options = await get_supplement_upload_options(
+            document_id=document_uuid,
+            owner_user_id=db_user.id,
+            context=context,
+        )
+        return SupplementUploadOptionsResponse.model_validate(options.to_dict())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = "Failed to load supplement upload options"
+        logger.error("%s (%s)", message, type(exc).__name__, extra={"sentry_skip_event": True})
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="document_files",
+                operation="manual_supplement_upload_options_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=message) from None
+
+
+def _parse_multipart_bool(raw_value: Any, *, field_name: str) -> bool:
+    if raw_value is None:
+        return False
+    if not isinstance(raw_value, str):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "invalid_upload_request",
+                "code": "invalid_upload_request",
+                "message": f"Form field '{field_name}' must be a boolean string.",
+            },
+        )
+    normalized = raw_value.strip().lower()
+    if normalized in {"", "false", "0", "no", "off"}:
+        return False
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "error": "invalid_upload_request",
+            "code": "invalid_upload_request",
+            "message": f"Form field '{field_name}' must be a valid boolean value.",
+        },
+    )
+
+
+@router.post(
+    "/documents/{document_id}/files/upload",
+    response_model=SupplementUploadResponse,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {
+                            "file": {"type": "string", "format": "binary"},
+                            "save_to_provider": {"type": "boolean", "default": False},
+                            "group_id": {"type": "string", "nullable": True},
+                        },
+                    }
+                }
+            },
+        }
+    },
+)
+async def upload_supplement_file_endpoint(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+):
+    """Upload a local supplementary file onto a completed owned paper.
+
+    Verifies ownership and paper readiness BEFORE parsing the multipart upload
+    body so unauthorized or ineligible requests never buffer uploaded files.
+    Non-PDF formats indexed locally return HTTP 201 with ``status="ready"`` and
+    the new ``ViewerFileRef``. Local PDFs (extracted via PDFX) and upstream-converted
+    formats return HTTP 202 with ``status="processing"`` and a durable ``job``.
+    """
+    from ..lib.document_files.supplement_upload import (
+        ManualSupplementUploadError,
+        preflight_manual_supplement_upload,
+        upload_manual_supplement,
+    )
+
+    document_uuid = _parse_document_uuid(document_id)
+
+    try:
+        db_user = await provision_user_async(principal_from_claims(user))
+        snapshot = await preflight_manual_supplement_upload(
+            document_id=document_uuid,
+            owner_user_id=db_user.id,
+        )
+        try:
+            form = await request.form()
+        except (ValueError, RuntimeError):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "invalid_upload_request",
+                    "code": "invalid_upload_request",
+                    "message": "Invalid multipart form upload payload.",
+                },
+            ) from None
+        try:
+            raw_file = form.get("file")
+            if not isinstance(raw_file, StarletteUploadFile):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "missing_file",
+                        "code": "missing_file",
+                        "message": "A supplementary file must be provided in the 'file' field.",
+                    },
+                )
+            save_to_provider = _parse_multipart_bool(
+                form.get("save_to_provider"),
+                field_name="save_to_provider",
+            )
+            raw_group_id = form.get("group_id")
+            if raw_group_id is not None and not isinstance(raw_group_id, str):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "invalid_upload_request",
+                        "code": "invalid_upload_request",
+                        "message": "Form field 'group_id' must be a string.",
+                    },
+                )
+            effective_group_id = (raw_group_id or "").strip() or None
+            context = await _optional_document_source_context(request=request, user=user)
+            result = await upload_manual_supplement(
+                document_id=document_uuid,
+                owner_user_id=db_user.id,
+                owner_subject=db_user.auth_sub,
+                file=raw_file,  # type: ignore[arg-type]
+                save_to_provider=save_to_provider,
+                group_id=effective_group_id,
+                context=context,
+                background_tasks=background_tasks,
+                preloaded_snapshot=snapshot,
+            )
+        finally:
+            await form.close()
+        return JSONResponse(
+            status_code=result.http_status_code,
+            content=result.to_dict(),
+        )
+    except ManualSupplementUploadError as refused:
+        if refused.status_code >= 500:
+            message = f"Manual supplement upload upstream error ({refused.code})"
+            logger.error(message, extra={"sentry_skip_event": True})
+            try:
+                report_runtime_exception(
+                    sanitized_runtime_error(message),
+                    component="document_files",
+                    operation="manual_supplement_provider_outage",
+                    context={
+                        "error_code": refused.code,
+                        "status_code": refused.status_code,
+                    },
+                    include_request=False,
+                )
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=refused.status_code,
+            detail=refused.to_http_detail(),
+        ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = "Failed to upload supplementary file"
+        logger.error("%s (%s)", message, type(exc).__name__, extra={"sentry_skip_event": True})
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="document_files",
+                operation="manual_supplement_upload_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=message) from None
 
 
 @router.get("/documents/{document_id}/files/{file_id}/removal-check")

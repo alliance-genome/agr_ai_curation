@@ -16,8 +16,10 @@ from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceArtifactNotFound,
     DocumentSourceArtifactTooLarge,
+    DocumentSourceConfigError,
     DocumentSourceError,
     DocumentSourceUnavailable,
+    DocumentSourceUploadRejected,
     DocumentSourceReferenceNotFound,
     DocumentSourceHealth,
     DocumentSourceLoginExpired,
@@ -29,6 +31,7 @@ from src.lib.document_sources.models import (
     SourceArtifactFormat,
     SourceArtifactRole,
     SourceArtifactStatus,
+    SourceSupplementUploadResult,
     SupplementFileCategory,
     SourceConversionFileStatus,
     SourceConversionResult,
@@ -43,6 +46,7 @@ from src.lib.observability.sentry import hash_sentry_identifier
 from agr_ai_curation_alliance.literature.client import (
     ABCLiteratureClient,
     ABCLiteratureClientError,
+    ABCLiteratureConfigError,
     ABCLiteratureHTTPError,
 )
 
@@ -911,6 +915,110 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             _raise_if_login_refused(exc, "ABC Literature conversion request failed")
             raise DocumentSourceError("ABC Literature conversion request failed") from exc
         return _map_conversion_result(payload, provider=self.provider_id)
+
+    def will_convert_uploaded_supplement(self, file_extension: str) -> bool:
+        """Return whether ABC converts a final supplement with ``file_extension``."""
+        normalized_ext = str(file_extension or "").strip().lower().lstrip(".")
+        return normalized_ext in _CONVERTIBLE_SUPPLEMENT_EXTENSIONS
+
+    async def upload_supplement_artifact(
+        self,
+        *,
+        reference_curie: str,
+        filename: str,
+        display_name: str,
+        file_extension: str,
+        content: bytes,
+        content_type: str,
+        group_id: str,
+        request_bearer_token: str,
+    ) -> SourceSupplementUploadResult:
+        """Upload a final supplementary file to ABC Literature as the authenticated curator."""
+        normalized_curie = str(reference_curie or "").strip()
+        normalized_display = str(display_name or "").strip()
+        normalized_ext = str(file_extension or "").strip().lower().lstrip(".")
+        normalized_mod = str(group_id or "").strip()
+        token = str(request_bearer_token or "").strip()
+        if not token:
+            raise DocumentSourceLoginExpired("Curator sign-in is required to upload supplements to ABC Literature")
+        if not normalized_curie:
+            raise DocumentSourceConfigError("reference_curie is required for ABC supplement upload")
+        if not normalized_mod:
+            raise DocumentSourceConfigError("mod_abbreviation is required for ABC supplement upload")
+
+        try:
+            rows = await self._client.upload_supplement_referencefile(
+                reference_curie=normalized_curie,
+                display_name=normalized_display,
+                file_extension=normalized_ext,
+                mod_abbreviation=normalized_mod,
+                filename=filename,
+                content=content,
+                content_type=content_type,
+                request_bearer_token=token,
+            )
+        except ABCLiteratureConfigError as exc:
+            raise DocumentSourceConfigError(str(exc)) from exc
+        except ABCLiteratureHTTPError as exc:
+            _raise_if_login_refused(exc, "ABC Literature supplement upload failed")
+            if exc.status_code == 403:
+                raise DocumentSourceAccessDenied(
+                    "ABC Literature denied permission to upload a supplement to this reference."
+                ) from exc
+            if exc.status_code == 422:
+                raise DocumentSourceUploadRejected(
+                    "ABC Literature could not accept this supplement for the reference "
+                    "(the paper may not be in your MOD's corpus or a classification/extraction "
+                    "job may currently be running in ABC). You can retry or upload locally to "
+                    "AI Curation only.",
+                    status_code=422,
+                    can_retry_local_only=True,
+                ) from exc
+            if exc.status_code in _UNAVAILABLE_HTTP_STATUSES or 500 <= exc.status_code < 600:
+                raise DocumentSourceUnavailable(
+                    "ABC Literature is temporarily unavailable for supplement uploads."
+                ) from exc
+            raise DocumentSourceError("ABC Literature supplement upload failed") from exc
+        except ABCLiteratureClientError as exc:
+            raise DocumentSourceError("ABC Literature supplement upload failed") from exc
+
+        selected_row = next(
+            (
+                row
+                for row in rows
+                if str(row.get("file_class") or "").strip().casefold() == _SUPPLEMENT_FILE_CLASS
+                and _first_string(row, "referencefile_id", "id")
+            ),
+            None,
+        )
+        if selected_row is None:
+            raise DocumentSourceError(
+                "ABC Literature supplement upload returned no valid supplement file record"
+            )
+        enriched_row = dict(selected_row)
+        for key, fallback in (
+            ("file_class", _SUPPLEMENT_FILE_CLASS),
+            ("file_extension", normalized_ext),
+            ("file_publication_status", _PUBLISHED_STATUS),
+            ("display_name", normalized_display),
+            ("reference_curie", normalized_curie),
+        ):
+            if not enriched_row.get(key):
+                enriched_row[key] = fallback
+        if not enriched_row.get("referencefile_mods"):
+            enriched_row["referencefile_mods"] = [{"mod_abbreviation": normalized_mod}]
+        artifact = self._map_referencefile(
+            enriched_row,
+            reference=normalized_curie,
+            default_available_when_status_missing=True,
+        )
+        return SourceSupplementUploadResult(
+            provider=self.provider_id,
+            artifact=artifact,
+            reference_curie=normalized_curie,
+            group_id=normalized_mod,
+            will_provider_convert=self.will_convert_uploaded_supplement(normalized_ext),
+        )
 
     async def health(self) -> DocumentSourceHealth:
         try:

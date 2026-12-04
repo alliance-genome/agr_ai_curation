@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 from src.lib.packages import (
@@ -34,6 +35,31 @@ def _document_source_request_timeout_seconds() -> float:
     return max(0.1, timeout_seconds)
 
 
+def _document_source_upload_timeout_seconds() -> float:
+    """Read the shared supplement-upload HTTP timeout without importing backend config."""
+
+    raw_timeout = os.getenv("DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS")
+    if raw_timeout is None:
+        return 60.0
+    try:
+        timeout_seconds = float(raw_timeout)
+    except ValueError:
+        logger.warning(
+            "Invalid float value for DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS: %s, "
+            "using default 60.0",
+            raw_timeout,
+        )
+        return 60.0
+    if not math.isfinite(timeout_seconds):
+        logger.warning(
+            "Non-finite float value for DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS: %s, "
+            "using default 60.0",
+            raw_timeout,
+        )
+        return 60.0
+    return max(0.1, timeout_seconds)
+
+
 def _build_abc_literature_client_config():
     """Build ABC client configuration entirely from Alliance package settings."""
 
@@ -61,6 +87,7 @@ def _build_abc_literature_client_config():
         base_url=base_url,
         auth_mode=auth_mode,
         timeout_seconds=_document_source_request_timeout_seconds(),
+        upload_timeout_seconds=_document_source_upload_timeout_seconds(),
         bearer_token=os.getenv("ABC_LITERATURE_BEARER_TOKEN"),
         cognito_token_url=os.getenv("ABC_LITERATURE_COGNITO_TOKEN_URL"),
         cognito_client_id=os.getenv("ABC_LITERATURE_COGNITO_CLIENT_ID"),
@@ -128,6 +155,7 @@ def get_document_source_provider_registrations(
                 "checksum_lookup": True,
                 "conversion_requests": True,
                 "provider_pdf_proxy": True,
+                "supplement_upload": True,
             },
         ),
     )

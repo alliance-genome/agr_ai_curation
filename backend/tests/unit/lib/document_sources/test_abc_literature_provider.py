@@ -3320,3 +3320,186 @@ async def test_sidecar_rediscovery_preserves_open_access_reference_for_no_mod_ca
     )
 
     assert prov_id == "5003"
+
+
+def test_abc_registration_declares_supplement_upload_capability() -> None:
+    registration = get_document_source_provider_registrations()[0]
+    assert registration.capabilities["supplement_upload"] is True
+
+
+@pytest.mark.asyncio
+async def test_upload_supplement_artifact_maps_201_and_errors() -> None:
+    from src.lib.document_sources.models import (
+        DocumentSourceLoginExpired,
+        DocumentSourceUnavailable,
+        DocumentSourceUploadRejected,
+        SupplementFileCategory,
+    )
+
+    fake_client = FakeABCLiteratureClient()
+    captured: list[dict[str, Any]] = []
+
+    async def _upload(**kwargs: Any):
+        captured.append(kwargs)
+        return [
+            {
+                "referencefile_id": 99001,
+                "reference_curie": "AGRKB:101",
+                "display_name": "Table_S1",
+                "file_class": "supplement",
+                "file_extension": "xlsx",
+                "file_publication_status": "final",
+                "md5sum": "deadbeef" * 4,
+                "referencefile_mods": [{"mod_abbreviation": "FB"}],
+            }
+        ]
+
+    fake_client.upload_supplement_referencefile = _upload  # type: ignore[attr-defined]
+    provider = provider_from_fake(fake_client)
+
+    result = await provider.upload_supplement_artifact(
+        reference_curie="AGRKB:101",
+        filename="Table_S1.xlsx",
+        display_name="Table_S1",
+        file_extension="xlsx",
+        content=b"xlsx-bytes",
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        group_id="FB",
+        request_bearer_token="curator-jwt",
+    )
+    assert result.provider == "abc_literature"
+    assert result.artifact.artifact_id == "99001"
+    assert result.reference_curie == "AGRKB:101"
+    assert result.group_id == "FB"
+    assert result.will_provider_convert is True
+    assert provider.will_convert_uploaded_supplement("xlsx") is True
+    assert provider.will_convert_uploaded_supplement("pdf") is True
+    assert provider.will_convert_uploaded_supplement("csv") is False
+    assert provider.supplement_file_category(result.artifact) is SupplementFileCategory.CONVERTIBLE
+    assert captured[0]["mod_abbreviation"] == "FB"
+    assert captured[0]["request_bearer_token"] == "curator-jwt"
+
+    async def _upload_with_explicit_nulls(**_kwargs: Any):
+        return [
+            {
+                "referencefile_id": 99002,
+                "display_name": None,
+                "file_class": "supplement",
+                "file_extension": None,
+                "file_publication_status": None,
+                "referencefile_mods": None,
+            }
+        ]
+
+    fake_client.upload_supplement_referencefile = _upload_with_explicit_nulls  # type: ignore[attr-defined]
+    null_result = await provider.upload_supplement_artifact(
+        reference_curie="AGRKB:101",
+        filename="Table_S2.xlsx",
+        display_name="Table_S2",
+        file_extension="xlsx",
+        content=b"xlsx-bytes",
+        content_type="application/octet-stream",
+        group_id="FB",
+        request_bearer_token="curator-jwt",
+    )
+    assert null_result.artifact.artifact_id == "99002"
+    assert null_result.artifact.display_name == "Table_S2"
+    assert null_result.artifact.metadata["file_class"] == "supplement"
+    assert null_result.artifact.metadata["file_extension"] == "xlsx"
+    assert null_result.artifact.access_policy.group_ids == ("FB",)
+    assert null_result.will_provider_convert is True
+    assert provider.supplement_file_category(null_result.artifact) is SupplementFileCategory.CONVERTIBLE
+
+    async def _upload_non_supplement_row(**_kwargs: Any):
+        return [{"referencefile_id": 99003, "file_class": "main", "file_extension": "pdf"}]
+
+    fake_client.upload_supplement_referencefile = _upload_non_supplement_row  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceError, match="no valid supplement file record"):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S3.pdf",
+            display_name="Table_S3",
+            file_extension="pdf",
+            content=b"%PDF-1.7",
+            content_type="application/pdf",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
+
+    async def _upload_missing_id(**_kwargs: Any):
+        return [{"referencefile_id": None, "file_class": "supplement", "file_extension": "xlsx"}]
+
+    fake_client.upload_supplement_referencefile = _upload_missing_id  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceError, match="no valid supplement file record"):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S4.xlsx",
+            display_name="Table_S4",
+            file_extension="xlsx",
+            content=b"xlsx-bytes",
+            content_type="application/octet-stream",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
+
+    async def _fail_422(**_kwargs: Any):
+        raise ABCLiteratureHTTPError(
+            "ABC Literature returned HTTP 422",
+            status_code=422,
+            endpoint="/reference/referencefile/file_upload/",
+        )
+
+    fake_client.upload_supplement_referencefile = _fail_422  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceUploadRejected) as exc_422:
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S1.xlsx",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            content=b"xlsx-bytes",
+            content_type="application/octet-stream",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
+    assert exc_422.value.status_code == 422
+    assert exc_422.value.can_retry_local_only is True
+
+    async def _fail_401(**_kwargs: Any):
+        raise ABCLiteratureHTTPError(
+            "ABC Literature returned HTTP 401",
+            status_code=401,
+            endpoint="/reference/referencefile/file_upload/",
+        )
+
+    fake_client.upload_supplement_referencefile = _fail_401  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceLoginExpired):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S1.xlsx",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            content=b"xlsx-bytes",
+            content_type="application/octet-stream",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
+
+    async def _fail_503(**_kwargs: Any):
+        raise ABCLiteratureHTTPError(
+            "ABC Literature returned HTTP 503",
+            status_code=503,
+            endpoint="/reference/referencefile/file_upload/",
+        )
+
+    fake_client.upload_supplement_referencefile = _fail_503  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceUnavailable):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S1.xlsx",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            content=b"xlsx-bytes",
+            content_type="application/octet-stream",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
