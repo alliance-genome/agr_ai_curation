@@ -9,7 +9,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 from uuid import UUID
 
 from sqlalchemy import REAL, and_, cast, func, or_, select, update
@@ -17,7 +17,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.models.sql.chat_message import ChatMessage as ChatMessageModel
-from src.models.sql.pdf_document import PDFDocument as PDFDocumentModel
+from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
+    PDFDocument as PDFDocumentModel,
+)
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
 from src.models.sql.user import User as UserModel
 from src.lib.openai_agents.config import (
@@ -88,6 +91,9 @@ class ChatSessionRecord:
     last_message_at: datetime | None
     deleted_at: datetime | None
     chat_kind: str | None
+    reading_customized: bool = False
+    reading_document_id: UUID | None = None
+    reading_file_ids: tuple[str, ...] | None = None
 
     @property
     def effective_title(self) -> str | None:
@@ -298,7 +304,26 @@ def _validate_page_size(limit: int, *, field_name: str, max_value: int) -> int:
     return limit
 
 
+def _resolve_session_reading_state(
+    session: ChatSessionModel,
+) -> tuple[bool, UUID | None, tuple[str, ...] | None]:
+    raw_customized = bool(getattr(session, "reading_customized", False))
+    raw_document_id = getattr(session, "reading_document_id", None)
+    raw_file_ids = getattr(session, "reading_file_ids", None)
+    if not raw_customized:
+        return False, None, None
+    normalized_file_ids = (
+        tuple(str(file_id) for file_id in raw_file_ids)
+        if isinstance(raw_file_ids, (list, tuple))
+        else ()
+    )
+    return True, raw_document_id, normalized_file_ids
+
+
 def _session_record(session: ChatSessionModel) -> ChatSessionRecord:
+    reading_customized, reading_document_id, reading_file_ids = (
+        _resolve_session_reading_state(session)
+    )
     return ChatSessionRecord(
         session_id=session.session_id,
         user_auth_sub=session.user_auth_sub,
@@ -310,6 +335,9 @@ def _session_record(session: ChatSessionModel) -> ChatSessionRecord:
         last_message_at=session.last_message_at,
         deleted_at=session.deleted_at,
         chat_kind=_resolve_session_chat_kind(session),
+        reading_customized=reading_customized,
+        reading_document_id=reading_document_id,
+        reading_file_ids=reading_file_ids,
     )
 
 
@@ -407,6 +435,7 @@ class ChatHistoryRepository:
             .join(UserModel, UserModel.id == PDFDocumentModel.user_id)
             .where(
                 PDFDocumentModel.id == document_id,
+                PDFDocumentModel.document_kind == DOCUMENT_KIND_LIBRARY,
                 UserModel.auth_sub == normalized_user_auth_sub,
             )
         )
@@ -546,6 +575,7 @@ class ChatHistoryRepository:
         limit: int = 20,
         cursor: ChatSessionCursor | None = None,
         active_document_id: UUID | None = None,
+        excluded_message_types: set[str] | None = None,
     ) -> ChatSessionPage:
         """Search active sessions ordered by full-text relevance, then recent activity."""
 
@@ -576,6 +606,14 @@ class ChatHistoryRepository:
             ChatSessionModel.deleted_at.is_(None),
             ChatSessionModel.search_vector.op("@@")(search_query),
         )
+
+        if excluded_message_types:
+            stmt = stmt.where(
+                self._session_matches_visible_search(
+                    search_query=search_query,
+                    excluded_message_types=excluded_message_types,
+                )
+            )
 
         if active_document_id is not None:
             stmt = stmt.where(
@@ -635,6 +673,7 @@ class ChatHistoryRepository:
         query: str | None = None,
         active_document_id: UUID | None = None,
         require_messages: bool = False,
+        excluded_message_types: set[str] | None = None,
     ) -> int:
         """Count visible sessions for the authenticated user and optional filters."""
 
@@ -654,11 +693,17 @@ class ChatHistoryRepository:
 
         if query is not None:
             normalized_query = _normalize_required_text(query, field_name="query")
+            search_query = func.websearch_to_tsquery("english", normalized_query)
             stmt = stmt.where(
-                ChatSessionModel.search_vector.op("@@")(
-                    func.websearch_to_tsquery("english", normalized_query)
-                )
+                ChatSessionModel.search_vector.op("@@")(search_query)
             )
+            if excluded_message_types:
+                stmt = stmt.where(
+                    self._session_matches_visible_search(
+                        search_query=search_query,
+                        excluded_message_types=excluded_message_types,
+                    )
+                )
 
         if active_document_id is not None:
             stmt = stmt.where(
@@ -686,6 +731,80 @@ class ChatHistoryRepository:
             return None
 
         session.title = _normalize_required_text(title, field_name="title")
+        self._db.flush()
+        self._db.refresh(session)
+        return _session_record(session)
+
+    def lock_session_for_update(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+    ) -> ChatSessionRecord | None:
+        """Lock and return one active owned session row for serialized updates."""
+
+        normalized_session_id = _normalize_required_text(
+            session_id,
+            field_name="session_id",
+        )
+        normalized_user_auth_sub = _normalize_required_text(
+            user_auth_sub,
+            field_name="user_auth_sub",
+        )
+        normalized_chat_kind = _normalize_chat_kind(chat_kind)
+        session = self._db.scalar(
+            select(ChatSessionModel)
+            .where(
+                ChatSessionModel.session_id == normalized_session_id,
+                ChatSessionModel.user_auth_sub == normalized_user_auth_sub,
+                ChatSessionModel.chat_kind == normalized_chat_kind,
+                ChatSessionModel.deleted_at.is_(None),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if session is None:
+            return None
+        return _session_record(session)
+
+    def update_session_reading_files(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        reading_customized: bool,
+        reading_document_id: UUID | None,
+        reading_file_ids: Sequence[str] | None,
+        bind_active_document_id: UUID | None = None,
+    ) -> ChatSessionRecord | None:
+        """Persist or reset the Reading file selection for one visible session."""
+
+        session = self._get_active_session_for_kind(
+            session_id=session_id,
+            user_auth_sub=user_auth_sub,
+            chat_kind=chat_kind,
+        )
+        if session is None:
+            return None
+
+        if reading_customized:
+            if reading_document_id is None:
+                raise ValueError("reading_document_id is required when reading_customized is true")
+            if reading_file_ids is None:
+                raise ValueError("reading_file_ids is required when reading_customized is true")
+            normalized_ids = [str(UUID(str(file_id))) for file_id in reading_file_ids]
+            session.reading_customized = True
+            session.reading_document_id = reading_document_id
+            session.reading_file_ids = normalized_ids
+            if bind_active_document_id is not None and session.active_document_id is None:
+                session.active_document_id = bind_active_document_id
+        else:
+            session.reading_customized = False
+            session.reading_document_id = None
+            session.reading_file_ids = None
+
         self._db.flush()
         self._db.refresh(session)
         return _session_record(session)
@@ -1344,6 +1463,29 @@ class ChatHistoryRepository:
             ChatMessageModel.session_id == ChatSessionModel.session_id,
             ChatMessageModel.chat_kind == ChatSessionModel.chat_kind,
         ).exists()
+
+    @staticmethod
+    def _session_matches_visible_search(*, search_query, excluded_message_types: set[str]):
+        """Match a session's title or at least one non-hidden message for search."""
+        title_vector = func.to_tsvector(
+            "english",
+            func.coalesce(
+                ChatSessionModel.title,
+                ChatSessionModel.generated_title,
+                "",
+            ),
+        )
+        visible_message_match = (
+            select(ChatMessageModel.message_id)
+            .where(
+                ChatMessageModel.session_id == ChatSessionModel.session_id,
+                ChatMessageModel.chat_kind == ChatSessionModel.chat_kind,
+                ChatMessageModel.message_type.notin_(excluded_message_types),
+                ChatMessageModel.search_vector.op("@@")(search_query),
+            )
+            .exists()
+        )
+        return or_(title_vector.op("@@")(search_query), visible_message_match)
 
     def _list_sessions(
         self,

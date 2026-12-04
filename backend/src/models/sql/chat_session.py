@@ -5,8 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func, text
-from sqlalchemy.dialects.postgresql import TSVECTOR, UUID as PostgresUUID
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, func, text
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID as PostgresUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.models.sql.database import Base
@@ -25,6 +25,21 @@ class ChatSession(Base):
     active_document_id: Mapped[UUID | None] = mapped_column(
         PostgresUUID(as_uuid=True),
         ForeignKey("pdf_documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reading_customized: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    reading_document_id: Mapped[UUID | None] = mapped_column(
+        PostgresUUID(as_uuid=True),
+        ForeignKey("pdf_documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reading_file_ids: Mapped[list[str] | None] = mapped_column(
+        JSONB(none_as_null=True),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -67,6 +82,15 @@ class ChatSession(Base):
             "generated_title IS NULL OR btrim(generated_title) <> ''",
             name="ck_chat_sessions_generated_title_not_empty",
         ),
+        CheckConstraint(
+            "reading_file_ids IS NULL OR jsonb_typeof(reading_file_ids) = 'array'",
+            name="ck_chat_sessions_reading_file_ids_array",
+        ),
+        CheckConstraint(
+            "(reading_customized = false AND reading_document_id IS NULL AND reading_file_ids IS NULL) "
+            "OR (reading_customized = true AND reading_file_ids IS NOT NULL)",
+            name="ck_chat_sessions_reading_customized_state",
+        ),
         Index(
             "ix_chat_sessions_user_auth_sub",
             "user_auth_sub",
@@ -85,6 +109,11 @@ class ChatSession(Base):
             "ix_chat_sessions_active_document_id",
             "active_document_id",
             postgresql_where=text("active_document_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_chat_sessions_reading_document_id",
+            "reading_document_id",
+            postgresql_where=text("reading_document_id IS NOT NULL"),
         ),
         Index(
             "ix_chat_sessions_search_vector_assistant_chat",

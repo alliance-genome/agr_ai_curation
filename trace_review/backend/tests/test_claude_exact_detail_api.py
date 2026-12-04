@@ -584,6 +584,77 @@ async def test_trace_summary_exposes_bounded_files_read_and_pages_large_lists():
 
 
 @pytest.mark.asyncio
+async def test_trace_summary_exposes_reading_scope_and_bounded_selected_file_ids():
+    analyzed = _large_analysis(call_count=1)
+    analyzed["analysis"]["summary"] = {"trace_id": TRACE_ID, "trace_name": "reading summary"}
+
+    # Pre-0.13.0 trace without reading_scope / selected_file_ids stays None.
+    analyzed["analysis"]["trace_summary"] = {
+        "has_errors": False,
+        "reading_scope": None,
+        "selected_file_ids": None,
+    }
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        older = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert older.data["reading_scope"] is None
+    assert older.data["selected_file_ids"] is None
+
+    # Normal run returns reading_scope and selected_file_ids inline with complete=True.
+    analyzed["analysis"]["trace_summary"] = {
+        "has_errors": False,
+        "reading_scope": "selected_files",
+        "selected_file_ids": ["file-1", "file-2"],
+    }
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        normal = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert normal.data["reading_scope"] == "selected_files"
+    assert normal.data["selected_file_ids"] == {
+        "total_items": 2,
+        "items": ["file-1", "file-2"],
+        "complete": True,
+        "next_call": None,
+    }
+
+    # Oversized selected_file_ids list stays bounded and continues via get_trace_view.
+    many_ids = [f"file-{index}" for index in range(12)]
+    analyzed["analysis"]["trace_summary"] = {
+        "has_errors": False,
+        "reading_scope": "all_ready_files",
+        "selected_file_ids": many_ids,
+    }
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        summary = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+        assert summary.data["selected_file_ids"]["total_items"] == 12
+        assert summary.data["selected_file_ids"]["complete"] is False
+        next_call = summary.data["selected_file_ids"]["next_call"]
+        assert next_call == {
+            "trace_id": TRACE_ID,
+            "view_name": "trace_summary",
+            "section": "selected_file_ids",
+            "offset": claude.TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+            "limit": claude.TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+        }
+        replayed = list(summary.data["selected_file_ids"]["items"])
+        while next_call is not None:
+            page = await claude.get_trace_view(request=Mock(), source="local", **next_call)
+            replayed.extend(page.data["page"]["items"])
+            next_call = page.data["page"]["next_call"]
+        assert replayed == many_ids
+
+    # Malformed values return explicit error dicts.
+    analyzed["analysis"]["trace_summary"] = {
+        "has_errors": False,
+        "reading_scope": 123,
+        "selected_file_ids": ["file-1", ""],
+    }
+    with patch("src.api.claude._ensure_trace_analyzed", new=AsyncMock(return_value=analyzed)):
+        bad = await claude.get_trace_summary(TRACE_ID, Mock(), source="local")
+    assert bad.data["reading_scope"]["status"] == "error"
+    assert bad.data["selected_file_ids"]["status"] == "error"
+    assert bad.data["selected_file_ids"]["complete"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["input", "tool_result"])
 async def test_large_tool_call_fields_reconstruct_exactly_with_stable_hashes(
     field: Literal["input", "tool_result"],

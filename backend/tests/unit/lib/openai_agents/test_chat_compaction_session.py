@@ -199,7 +199,10 @@ def test_durable_session_get_items_fetches_only_rows_after_projection(monkeypatc
             "chat_kind": module.ASSISTANT_CHAT_KIND,
             "limit": module.MAX_MESSAGE_PAGE_SIZE,
             "cursor": None,
-            "excluded_message_types": {module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE},
+            "excluded_message_types": {
+                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                module.READING_CHANGED_MESSAGE_TYPE,
+            },
             "after_created_at": projection_created_at,
         }
     ]
@@ -368,7 +371,10 @@ def test_durable_session_recreates_projection_so_replay_cutoff_advances(monkeypa
             "chat_kind": module.ASSISTANT_CHAT_KIND,
             "limit": module.MAX_MESSAGE_PAGE_SIZE,
             "cursor": None,
-            "excluded_message_types": {module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE},
+            "excluded_message_types": {
+                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                module.READING_CHANGED_MESSAGE_TYPE,
+            },
             "after_created_at": latest_projection.created_at,
         }
     ]

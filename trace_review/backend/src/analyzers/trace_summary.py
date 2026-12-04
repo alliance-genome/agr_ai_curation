@@ -205,6 +205,10 @@ class TraceSummaryAnalyzer:
             # The paper files whose text the model was shown in this run (ids and names);
             # None for traces recorded before files were recorded.
             "files_read": trace_metadata.get("files_read"),
+            # Configured reading scope and selected PDFDocumentFile IDs for this run;
+            # None for traces recorded before per-session reading selection metadata.
+            "reading_scope": trace_metadata.get("reading_scope"),
+            "selected_file_ids": trace_metadata.get("selected_file_ids"),
             "response_preview": response_preview,
             "response_length": len(response_text) if response_text else 0,
             "timing": timing,

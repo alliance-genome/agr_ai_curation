@@ -1325,14 +1325,27 @@ class TraceSummaryFilesReadTests(unittest.TestCase):
     def test_files_read_are_shown(self):
         files_read = [{"file_id": "file-1", "file_name": "Table_S1.xlsx"}]
 
-        summary = TraceSummaryAnalyzer.analyze(self._trace({"files_read": files_read}), [])
+        summary = TraceSummaryAnalyzer.analyze(
+            self._trace(
+                {
+                    "files_read": files_read,
+                    "reading_scope": "selected_files",
+                    "selected_file_ids": ["file-1"],
+                }
+            ),
+            [],
+        )
 
         self.assertEqual(summary["files_read"], files_read)
+        self.assertEqual(summary["reading_scope"], "selected_files")
+        self.assertEqual(summary["selected_file_ids"], ["file-1"])
 
     def test_an_older_trace_without_files_read_still_parses(self):
         summary = TraceSummaryAnalyzer.analyze(self._trace({"supervisor_agent": "supervisor"}), [])
 
         self.assertIsNone(summary["files_read"])
+        self.assertIsNone(summary["reading_scope"])
+        self.assertIsNone(summary["selected_file_ids"])
 
 
 if __name__ == "__main__":

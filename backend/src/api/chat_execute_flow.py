@@ -562,6 +562,7 @@ def _prepare_execute_flow_turn(
     user_message: str,
     requested_turn_id: Optional[str],
     active_document_id: UUID | None,
+    flow_document_id: UUID | None = None,
 ) -> PreparedExecuteFlowTurn:
     """Persist the durable execute-flow user turn and detect completed replays."""
 
@@ -569,12 +570,59 @@ def _prepare_execute_flow_turn(
     flow_run_id = str(uuid.uuid4())
     effective_user_message = user_message
 
-    repository.get_or_create_session(
+    session_record = repository.get_or_create_session(
         session_id=session_id,
         user_auth_sub=user_id,
         chat_kind=ASSISTANT_CHAT_KIND,
         active_document_id=active_document_id,
     )
+    if requested_turn_id:
+        existing_user_turn = repository.get_message_by_turn_id(
+            session_id=session_id,
+            user_auth_sub=user_id,
+            turn_id=turn_id,
+            role="user",
+        )
+        if existing_user_turn is not None:
+            replay = _build_execute_flow_turn_replay(
+                repository.list_messages_for_turn(
+                    session_id=session_id,
+                    user_auth_sub=user_id,
+                    chat_kind=ASSISTANT_CHAT_KIND,
+                    turn_id=turn_id,
+                )
+            )
+            if replay is not None:
+                stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
+                    existing_user_turn.payload_json,
+                )
+                replay_events, replay_assistant_message = replay
+                logger.info(
+                    "Returning durable replay for execute-flow turn %s",
+                    turn_id,
+                    extra={"session_id": session_id, "user_id": user_id, "turn_id": turn_id},
+                )
+                return PreparedExecuteFlowTurn(
+                    turn_id=turn_id,
+                    flow_run_id=stored_flow_run_id or flow_run_id,
+                    effective_user_message=existing_user_turn.content,
+                    replay_events=replay_events,
+                    replay_assistant_message=replay_assistant_message,
+                    resume_trace_id=stored_trace_id,
+                )
+
+    resolved_reading = resolve_session_reading(
+        db,
+        session=session_record,
+        document_id=flow_document_id,
+        user_auth_sub=user_id,
+    )
+    if resolved_reading.is_empty_selection:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
+        )
+
     user_turn = repository.append_message(
         session_id=session_id,
         user_auth_sub=user_id,
@@ -598,6 +646,7 @@ def _prepare_execute_flow_turn(
             flow_run_id=flow_run_id,
             effective_user_message=effective_user_message,
             replay_events=[],
+            reading_scope=resolved_reading.scope,
         )
 
     effective_user_message = user_turn.message.content
@@ -674,6 +723,7 @@ def _prepare_execute_flow_turn(
         effective_user_message=effective_user_message,
         replay_events=[],
         resume_trace_id=stored_trace_id,
+        reading_scope=resolved_reading.scope,
     )
 
 
@@ -931,11 +981,14 @@ async def execute_flow_endpoint(
             user_message=history_user_message,
             requested_turn_id=request.turn_id,
             active_document_id=active_document_id,
+            flow_document_id=request.document_id,
         )
         generated_title_candidate = _generate_title_from_turn(
             user_message=prepared_turn.effective_user_message,
         )
     except HTTPException:
+        if hasattr(db, "rollback"):
+            db.rollback()
         await stream_lifecycle.cleanup()
         raise
     except ValueError as exc:
@@ -1009,170 +1062,171 @@ async def execute_flow_endpoint(
         )
 
         try:
-            async with aclosing(execute_flow(
-                flow=flow,
-                user_id=user_id,
-                session_id=current_session_id,
-                db_user_id=db_user.id,
-                document_id=str(request.document_id) if request.document_id else None,
-                document_name=document_name,
-                user_query=request.user_query,
-                active_groups=active_groups,
-                flow_run_id=prepared_turn.flow_run_id,
-                cost_run_id=current_turn_id,
-                on_incomplete_review=incomplete_review.update,
-                trace_context=(
-                    {"trace_id": prepared_turn.resume_trace_id}
-                    if prepared_turn.resume_trace_id
-                    else None
-                ),
-            )) as flow_stream:
-                async for event in flow_stream:
-                    if cancel_event.is_set() or await check_cancel_signal(current_session_id):
-                        logger.info(
-                            "Flow execution cancelled for session %s",
-                            current_session_id,
-                            extra={
-                                "session_id": current_session_id,
-                                "user_id": user_id,
-                                "trace_id": trace_id,
-                                "turn_id": current_turn_id,
-                            },
-                        )
-                        user_stop = True
-                        raise asyncio.CancelledError()
+            with reading_scope(prepared_turn.reading_scope):
+                async with aclosing(execute_flow(
+                    flow=flow,
+                    user_id=user_id,
+                    session_id=current_session_id,
+                    db_user_id=db_user.id,
+                    document_id=str(request.document_id) if request.document_id else None,
+                    document_name=document_name,
+                    user_query=request.user_query,
+                    active_groups=active_groups,
+                    flow_run_id=prepared_turn.flow_run_id,
+                    cost_run_id=current_turn_id,
+                    on_incomplete_review=incomplete_review.update,
+                    trace_context=(
+                        {"trace_id": prepared_turn.resume_trace_id}
+                        if prepared_turn.resume_trace_id
+                        else None
+                    ),
+                )) as flow_stream:
+                    async for event in flow_stream:
+                        if cancel_event.is_set() or await check_cancel_signal(current_session_id):
+                            logger.info(
+                                "Flow execution cancelled for session %s",
+                                current_session_id,
+                                extra={
+                                    "session_id": current_session_id,
+                                    "user_id": user_id,
+                                    "trace_id": trace_id,
+                                    "turn_id": current_turn_id,
+                                },
+                            )
+                            user_stop = True
+                            raise asyncio.CancelledError()
 
-                    event_type = event.get("type")
-                    event_data = event.get("data", {}) or {}
-                    event_details = event.get("details", {}) or {}
+                        event_type = event.get("type")
+                        event_data = event.get("data", {}) or {}
+                        event_details = event.get("details", {}) or {}
 
-                    if event_type == INTERNAL_EXTRACTION_RESULT_EVENT_TYPE:
-                        continue
-
-                    if event_type == "RUN_STARTED" and "trace_id" in event_data:
-                        trace_id = event_data.get("trace_id")
-                        set_sentry_transaction_identifiers(trace_id=trace_id)
-                        _persist_execute_flow_runtime_state(
-                            session_id=current_session_id,
-                            user_id=user_id,
-                            turn_id=current_turn_id,
-                            flow_run_id=prepared_turn.flow_run_id,
-                            trace_id=trace_id,
-                        )
-
-                    if event_type == "RUN_FINISHED":
-                        agents_used.extend([
-                            str(agent_name) for agent_name in (event_data.get("agents_used") or [])
-                            if agent_name
-                        ])
-                    elif event_type == "CREW_START":
-                        crew_name = event_details.get("crewDisplayName") or event_details.get("crewName")
-                        if crew_name:
-                            agents_used.append(str(crew_name))
-                    elif event_type == "DOMAIN_WARNING":
-                        domain_warning_count += 1
-                    elif event_type == "FILE_READY":
-                        if not _append_deduped_file_output(file_outputs, dict(event_details)):
+                        if event_type == INTERNAL_EXTRACTION_RESULT_EVENT_TYPE:
                             continue
-                    elif event_type == "FLOW_FINISHED":
-                        extraction_result_refs = [
-                            dict(ref)
-                            for ref in (event_data.get("extraction_result_refs") or [])
-                            if isinstance(ref, dict)
-                        ]
-                        review_session_ids = [
-                            str(ref)
-                            for ref in (event_data.get("review_session_ids") or [])
-                            if ref
-                        ]
-                        adapter_keys = [
-                            str(ref)
-                            for ref in (event_data.get("adapter_keys") or [])
-                            if ref
-                        ]
 
-                    flat_event = {
-                        "type": event_type,
-                        "session_id": current_session_id,
-                        "turn_id": current_turn_id,
-                    }
-                    flat_event.update(event_data)
-
-                    if "timestamp" in event:
-                        flat_event["timestamp"] = event["timestamp"]
-                    if "details" in event:
-                        flat_event["details"] = event["details"]
-
-                    if event_type == "FLOW_STEP_EVIDENCE":
-                        for source in (event, event_details):
-                            for key in (
-                                "flow_id",
-                                "flow_name",
-                                "flow_run_id",
-                                "step",
-                                "tool_name",
-                                "agent_id",
-                                "agent_name",
-                                "evidence_preview",
-                                "evidence_records",
-                                "evidence_count",
-                                "total_evidence_records",
-                            ):
-                                if key in source and key not in flat_event:
-                                    flat_event[key] = source[key]
-
-                    if event_type == "RUN_STARTED":
-                        run_started_event = dict(flat_event)
-                    elif event_type == "RUN_ERROR":
-                        raw_message = str(flat_event.get("message") or "").strip()
-                        if raw_message:
-                            logger.error(
-                                "Flow runner emitted RUN_ERROR: %s",
-                                raw_message,
-                                extra={
-                                    "session_id": current_session_id,
-                                    "user_id": user_id,
-                                    "trace_id": trace_id,
-                                    "turn_id": current_turn_id,
-                                    "sentry_skip_event": True,
-                                },
+                        if event_type == "RUN_STARTED" and "trace_id" in event_data:
+                            trace_id = event_data.get("trace_id")
+                            set_sentry_transaction_identifiers(trace_id=trace_id)
+                            _persist_execute_flow_runtime_state(
+                                session_id=current_session_id,
+                                user_id=user_id,
+                                turn_id=current_turn_id,
+                                flow_run_id=prepared_turn.flow_run_id,
+                                trace_id=trace_id,
                             )
-                        else:
-                            logger.error(
-                                "Flow runner emitted RUN_ERROR without message field",
-                                extra={
-                                    "session_id": current_session_id,
-                                    "user_id": user_id,
-                                    "trace_id": trace_id,
-                                    "turn_id": current_turn_id,
-                                    "sentry_skip_event": True,
-                                },
-                            )
-                        flat_event.update(failure_for_event(flat_event).event_fields())
-                        details = flat_event.get("details")
-                        if isinstance(details, dict) and "error" in details:
-                            flat_event["details"] = {**details, "error": flat_event["message"]}
 
-                    outcome.observe(flat_event)
+                        if event_type == "RUN_FINISHED":
+                            agents_used.extend([
+                                str(agent_name) for agent_name in (event_data.get("agents_used") or [])
+                                if agent_name
+                            ])
+                        elif event_type == "CREW_START":
+                            crew_name = event_details.get("crewDisplayName") or event_details.get("crewName")
+                            if crew_name:
+                                agents_used.append(str(crew_name))
+                        elif event_type == "DOMAIN_WARNING":
+                            domain_warning_count += 1
+                        elif event_type == "FILE_READY":
+                            if not _append_deduped_file_output(file_outputs, dict(event_details)):
+                                continue
+                        elif event_type == "FLOW_FINISHED":
+                            extraction_result_refs = [
+                                dict(ref)
+                                for ref in (event_data.get("extraction_result_refs") or [])
+                                if isinstance(ref, dict)
+                            ]
+                            review_session_ids = [
+                                str(ref)
+                                for ref in (event_data.get("review_session_ids") or [])
+                                if ref
+                            ]
+                            adapter_keys = [
+                                str(ref)
+                                for ref in (event_data.get("adapter_keys") or [])
+                                if ref
+                            ]
 
-                    if event_type in {
-                        "TEXT_MESSAGE_START",
-                        "TEXT_MESSAGE_CONTENT",
-                        "TEXT_MESSAGE_END",
-                        "RUN_FINISHED",
-                        "CHAT_OUTPUT_READY",
-                        "FILE_READY",
-                        "CURATION_HANDOFF_READY",
-                        "RUN_ERROR",
-                        "FLOW_FINISHED",
-                    }:
-                        continue
+                        flat_event = {
+                            "type": event_type,
+                            "session_id": current_session_id,
+                            "turn_id": current_turn_id,
+                        }
+                        flat_event.update(event_data)
 
-                    transcript_row = _build_execute_flow_transcript_row_from_event(flat_event)
-                    if transcript_row is not None:
-                        transcript_rows.append(transcript_row)
+                        if "timestamp" in event:
+                            flat_event["timestamp"] = event["timestamp"]
+                        if "details" in event:
+                            flat_event["details"] = event["details"]
 
-                    yield _stream_event_sse(flat_event)
+                        if event_type == "FLOW_STEP_EVIDENCE":
+                            for source in (event, event_details):
+                                for key in (
+                                    "flow_id",
+                                    "flow_name",
+                                    "flow_run_id",
+                                    "step",
+                                    "tool_name",
+                                    "agent_id",
+                                    "agent_name",
+                                    "evidence_preview",
+                                    "evidence_records",
+                                    "evidence_count",
+                                    "total_evidence_records",
+                                ):
+                                    if key in source and key not in flat_event:
+                                        flat_event[key] = source[key]
+
+                        if event_type == "RUN_STARTED":
+                            run_started_event = dict(flat_event)
+                        elif event_type == "RUN_ERROR":
+                            raw_message = str(flat_event.get("message") or "").strip()
+                            if raw_message:
+                                logger.error(
+                                    "Flow runner emitted RUN_ERROR: %s",
+                                    raw_message,
+                                    extra={
+                                        "session_id": current_session_id,
+                                        "user_id": user_id,
+                                        "trace_id": trace_id,
+                                        "turn_id": current_turn_id,
+                                        "sentry_skip_event": True,
+                                    },
+                                )
+                            else:
+                                logger.error(
+                                    "Flow runner emitted RUN_ERROR without message field",
+                                    extra={
+                                        "session_id": current_session_id,
+                                        "user_id": user_id,
+                                        "trace_id": trace_id,
+                                        "turn_id": current_turn_id,
+                                        "sentry_skip_event": True,
+                                    },
+                                )
+                            flat_event.update(failure_for_event(flat_event).event_fields())
+                            details = flat_event.get("details")
+                            if isinstance(details, dict) and "error" in details:
+                                flat_event["details"] = {**details, "error": flat_event["message"]}
+
+                        outcome.observe(flat_event)
+
+                        if event_type in {
+                            "TEXT_MESSAGE_START",
+                            "TEXT_MESSAGE_CONTENT",
+                            "TEXT_MESSAGE_END",
+                            "RUN_FINISHED",
+                            "CHAT_OUTPUT_READY",
+                            "FILE_READY",
+                            "CURATION_HANDOFF_READY",
+                            "RUN_ERROR",
+                            "FLOW_FINISHED",
+                        }:
+                            continue
+
+                        transcript_row = _build_execute_flow_transcript_row_from_event(flat_event)
+                        if transcript_row is not None:
+                            transcript_rows.append(transcript_row)
+
+                        yield _stream_event_sse(flat_event)
 
             if outcome.terminal:
                 terminal_events = outcome.events_for_persistence()

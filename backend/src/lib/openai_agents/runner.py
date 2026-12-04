@@ -164,6 +164,11 @@ from src.lib.prompts.context import (
 )
 from src.lib.prompts.service import PromptService
 from src.lib.document_files.files_read import files_read_for_result
+from src.lib.document_files.readable import (
+    ReadingScope,
+    SelectedFilesScope,
+    current_reading_scope,
+)
 from src.models.sql.database import SessionLocal
 
 # Request-scoped context for tools (trace_id captured via closure)
@@ -544,6 +549,42 @@ set_default_openai_client(_default_client)
 install_model_request_measurement()
 
 
+def _reading_scope_label(scope: ReadingScope | SelectedFilesScope) -> str:
+    """Return a stable, non-sensitive trace label for the active reading scope."""
+
+    if isinstance(scope, SelectedFilesScope):
+        return "selected_files"
+    return scope.value
+
+
+def _selected_file_ids_for_trace(
+    *,
+    document_id: Optional[str],
+    doc_context: Optional["DocumentContext"] = None,
+) -> Optional[List[str]]:
+    """Return sanitized PDFDocumentFile IDs selected for this run's Langfuse trace."""
+
+    if not document_id:
+        return None
+    scope = current_reading_scope()
+    doc_context_ids = getattr(doc_context, "readable_file_ids", None)
+    if isinstance(scope, SelectedFilesScope):
+        try:
+            normalized_doc_id = str(uuid.UUID(str(document_id)))
+        except ValueError:
+            return []
+        if scope.document_id != normalized_doc_id:
+            return []
+        if isinstance(doc_context_ids, (list, tuple)):
+            ordered = [str(file_id) for file_id in doc_context_ids if str(file_id) in scope.file_ids]
+            remaining = sorted(scope.file_ids - set(ordered))
+            return [*ordered, *remaining]
+        return sorted(scope.file_ids)
+    if isinstance(doc_context_ids, (list, tuple)):
+        return [str(file_id) for file_id in doc_context_ids]
+    return None
+
+
 def _build_agents_run_config(
     *,
     model_provider: Any,
@@ -553,26 +594,37 @@ def _build_agents_run_config(
     user_id: str,
     document_id: Optional[str],
     document_name: Optional[str],
+    selected_file_ids: Optional[List[str]] = None,
 ) -> RunConfig:
     """Create a RunConfig that captures full SDK traces when Langfuse is wired."""
     sdk_tracing_enabled = is_openai_agents_tracing_enabled()
+    resolved_selected_file_ids = (
+        list(selected_file_ids)
+        if selected_file_ids is not None
+        else _selected_file_ids_for_trace(document_id=document_id)
+    )
+    trace_metadata: Dict[str, Any] = {
+        "langfuse_trace_id": trace_id,
+        "session_id": session_id,
+        "user_id": user_id,
+        "document_id": document_id,
+        "document_name": document_name,
+        "agent_name": getattr(agent, "name", None),
+        "openai_agents_tracing": (
+            "langfuse_openinference" if sdk_tracing_enabled else "disabled"
+        ),
+    }
+    if document_id is not None:
+        trace_metadata["reading_scope"] = _reading_scope_label(current_reading_scope())
+        if resolved_selected_file_ids is not None:
+            trace_metadata["selected_file_ids"] = resolved_selected_file_ids
     return RunConfig(
         model_provider=model_provider,
         tracing_disabled=not sdk_tracing_enabled,
         trace_include_sensitive_data=True,
         workflow_name="AI Curation chat",
         group_id=session_id,
-        trace_metadata={
-            "langfuse_trace_id": trace_id,
-            "session_id": session_id,
-            "user_id": user_id,
-            "document_id": document_id,
-            "document_name": document_name,
-            "agent_name": getattr(agent, "name", None),
-            "openai_agents_tracing": (
-                "langfuse_openinference" if sdk_tracing_enabled else "disabled"
-            ),
-        },
+        trace_metadata=trace_metadata,
     )
 
 
@@ -1194,6 +1246,7 @@ async def _run_agent_with_groq_retry(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Run tracing stream with Groq-specific retry on transient tool-call parse failures."""
     max_retries = get_groq_tool_call_max_retries() if _is_groq_runtime_model(getattr(agent, "model", None)) else 0
@@ -1216,6 +1269,7 @@ async def _run_agent_with_groq_retry(
                 sentry_span_data=sentry_span_data,
                 defer_terminal_failure_capture=defer_terminal_failure_capture,
                 direct_chat_context=direct_chat_context,
+                selected_file_ids=selected_file_ids,
             )
             try:
                 async for event in tracing_stream:
@@ -1418,6 +1472,7 @@ async def _run_agent_with_tracing(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Run one request while owning its OpenAI resources for the full lifetime."""
 
@@ -1437,6 +1492,7 @@ async def _run_agent_with_tracing(
         sentry_span_data=sentry_span_data,
         defer_terminal_failure_capture=defer_terminal_failure_capture,
         direct_chat_context=direct_chat_context,
+        selected_file_ids=selected_file_ids,
     )
     try:
         async for event in request_events:
@@ -1467,6 +1523,7 @@ async def _run_agent_with_owned_resources(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Internal generator that runs the agent within Langfuse trace context.
@@ -1529,6 +1586,7 @@ async def _run_agent_with_owned_resources(
         user_id=user_id,
         document_id=document_id,
         document_name=document_name,
+        selected_file_ids=selected_file_ids,
     )
     # Make the per-request RunConfig available to deeply nested runs invoked outside
     # the SDK tool-context path. Chat helpers can reuse its warm provider directly;
@@ -3034,12 +3092,19 @@ async def run_agent_streamed(
             extra={"user_id": user_id, "session_id": session_id},
         )
 
+    # Compute selected reading file IDs once so all execution paths (Langfuse,
+    # span-init fallback, and Langfuse-disabled) record consistent SDK trace metadata.
+    selected_file_ids = _selected_file_ids_for_trace(
+        document_id=document_id,
+        doc_context=doc_context,
+    )
+
     traced_runtime_exception: Optional[Exception] = None
     if langfuse:
         # Use start_as_current_observation() to SET THE ACTIVE CONTEXT
         # All OpenAI calls inside will automatically be nested under this span
         try:
-            # Build trace metadata with optional hierarchy
+            # Build trace metadata with optional hierarchy and selected reading files
             resolved_trace_metadata = {
                 "supervisor_agent": agent.name,
                 "supervisor_model": agent.model,
@@ -3048,6 +3113,12 @@ async def run_agent_streamed(
                 "document_name": document_name,
                 "active_groups": active_groups or [],  # Group-specific rules applied to this session
             }
+            if document_id is not None:
+                resolved_trace_metadata["reading_scope"] = _reading_scope_label(
+                    current_reading_scope()
+                )
+                if selected_file_ids is not None:
+                    resolved_trace_metadata["selected_file_ids"] = list(selected_file_ids)
             if chat_route_mode is not None:
                 resolved_trace_metadata["chat_route_mode"] = chat_route_mode
             if chat_route_target_id is not None:
@@ -3183,6 +3254,7 @@ async def run_agent_streamed(
                         sentry_span_data=sentry_span_data,
                         defer_terminal_failure_capture=propagate_runtime_exceptions,
                         direct_chat_context=direct_chat_context,
+                        selected_file_ids=selected_file_ids,
                     )
                     try:
                         with (
@@ -3485,6 +3557,7 @@ async def run_agent_streamed(
                     sentry_span_data=sentry_span_data,
                     defer_terminal_failure_capture=propagate_runtime_exceptions,
                     direct_chat_context=direct_chat_context,
+                    selected_file_ids=selected_file_ids,
                 )
                 try:
                     with (
@@ -3549,6 +3622,7 @@ async def run_agent_streamed(
                 sentry_span_data=sentry_span_data,
                 defer_terminal_failure_capture=propagate_runtime_exceptions,
                 direct_chat_context=direct_chat_context,
+                selected_file_ids=selected_file_ids,
             )
             try:
                 with (

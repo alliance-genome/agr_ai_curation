@@ -32,12 +32,15 @@ from src.lib.chat_history_repository import (
     encode_chat_session_cursor,
     encode_chat_message_cursor,
 )
+from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE
 from src.lib.openai_agents.chat_compaction_session import CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
 
 AGENT_STUDIO_SEEDED_SESSION_PREFIX = "agent-studio-seed:"
 AGENT_STUDIO_HIDDEN_MESSAGE_TYPES = frozenset({
-    CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE, APPLICATION_EVENT_MESSAGE_TYPE,
+    CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+    APPLICATION_EVENT_MESSAGE_TYPE,
+    READING_CHANGED_MESSAGE_TYPE,
 })
 
 
@@ -207,6 +210,7 @@ def get_chat_session_page_payload(
             query=query,
             limit=limit,
             cursor=session_cursor,
+            excluded_message_types=set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES),
         )
         tool_name = "search_chat_history"
 
@@ -216,6 +220,7 @@ def get_chat_session_page_payload(
     }
     if query is not None:
         count_arguments["query"] = query
+        count_arguments["excluded_message_types"] = set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES)
     total_sessions = repository.count_sessions(
         **count_arguments,
     )

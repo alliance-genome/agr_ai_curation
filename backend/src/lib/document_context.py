@@ -45,6 +45,7 @@ class DocumentContext:
     document_name: Optional[str] = None
     hierarchy: Optional[Dict[str, Any]] = None
     sections: Optional[List[str]] = field(default=None)
+    readable_file_ids: Optional[tuple[str, ...]] = None
 
     @classmethod
     async def fetch(
@@ -108,6 +109,11 @@ class DocumentContext:
             document_name=document_name,
             hierarchy=hierarchy,
             sections=sections,
+            readable_file_ids=(
+                tuple(item.file_id for item in readable.files)
+                if readable is not None
+                else None
+            ),
         )
 
     @staticmethod

@@ -804,6 +804,69 @@ def _files_read_projection(values: Any, *, trace_id: str) -> Optional[Dict[str, 
     }
 
 
+def _reading_scope_projection(value: Any) -> Optional[Any]:
+    """Return a bounded reading_scope label, or None on pre-v0.13.0 traces."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        return {
+            "status": "error",
+            "error": "Malformed reading_scope metadata: expected a non-empty string.",
+        }
+    return _bounded_summary(value.strip())
+
+
+def _selected_file_ids_projection(values: Any, *, trace_id: str) -> Optional[Dict[str, Any]]:
+    """Return a bounded summary of selected PDFDocumentFile IDs configured for the trace."""
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        return {
+            "status": "error",
+            "error": "Malformed selected_file_ids metadata: expected a list of non-empty file ID strings.",
+            "complete": False,
+            "next_call": None,
+        }
+    validated: List[str] = []
+    for index, item in enumerate(values):
+        if not isinstance(item, str) or not item.strip():
+            return {
+                "status": "error",
+                "error": (
+                    f"Malformed selected_file_ids entry at index {index}: "
+                    "expected a non-empty file ID string."
+                ),
+                "complete": False,
+                "next_call": None,
+            }
+        validated.append(item)
+
+    preview: List[str] = []
+    truncated_item = False
+    for entry in validated[:TRACE_REVIEW_AGGREGATE_PAGE_SIZE]:
+        bounded = _bounded_summary(entry)
+        if bounded != entry:
+            truncated_item = True
+        preview.append(bounded)
+    complete = len(validated) <= TRACE_REVIEW_AGGREGATE_PAGE_SIZE and not truncated_item
+    return {
+        "total_items": len(validated),
+        "items": preview,
+        "complete": complete,
+        "next_call": (
+            None
+            if complete
+            else {
+                "trace_id": trace_id,
+                "view_name": "trace_summary",
+                "section": "selected_file_ids",
+                "offset": 0 if truncated_item else TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+                "limit": TRACE_REVIEW_AGGREGATE_PAGE_SIZE,
+            }
+        ),
+    }
+
+
 def _tool_call_metadata_projection(
     tool_call: Mapping[str, Any],
     *,
@@ -2424,7 +2487,7 @@ def _tool_calls_rollup_projection(
 
     Includes: trace name, duration, cost, token counts, tool call count,
     whole-trace tool_calls_rollup, error status, context overflow detection,
-    files_read.
+    reading_scope, selected_file_ids, files_read.
     """
 )
 async def get_trace_summary(
@@ -2457,6 +2520,13 @@ async def get_trace_summary(
         ),
         "tool_calls_rollup": _tool_calls_rollup_projection(
             tool_calls_data,
+            trace_id=trace_id,
+        ),
+        "reading_scope": _reading_scope_projection(
+            trace_summary.get("reading_scope"),
+        ),
+        "selected_file_ids": _selected_file_ids_projection(
+            trace_summary.get("selected_file_ids"),
             trace_id=trace_id,
         ),
         "files_read": _files_read_projection(
