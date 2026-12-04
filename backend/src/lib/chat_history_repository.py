@@ -17,7 +17,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.models.sql.chat_message import ChatMessage as ChatMessageModel
-from src.models.sql.pdf_document import PDFDocument as PDFDocumentModel
+from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
+    PDFDocument as PDFDocumentModel,
+)
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
 from src.models.sql.user import User as UserModel
 from src.lib.openai_agents.config import (
@@ -432,6 +435,7 @@ class ChatHistoryRepository:
             .join(UserModel, UserModel.id == PDFDocumentModel.user_id)
             .where(
                 PDFDocumentModel.id == document_id,
+                PDFDocumentModel.document_kind == DOCUMENT_KIND_LIBRARY,
                 UserModel.auth_sub == normalized_user_auth_sub,
             )
         )
@@ -713,6 +717,39 @@ class ChatHistoryRepository:
         session.title = _normalize_required_text(title, field_name="title")
         self._db.flush()
         self._db.refresh(session)
+        return _session_record(session)
+
+    def lock_session_for_update(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+    ) -> ChatSessionRecord | None:
+        """Lock and return one active owned session row for serialized updates."""
+
+        normalized_session_id = _normalize_required_text(
+            session_id,
+            field_name="session_id",
+        )
+        normalized_user_auth_sub = _normalize_required_text(
+            user_auth_sub,
+            field_name="user_auth_sub",
+        )
+        normalized_chat_kind = _normalize_chat_kind(chat_kind)
+        session = self._db.scalar(
+            select(ChatSessionModel)
+            .where(
+                ChatSessionModel.session_id == normalized_session_id,
+                ChatSessionModel.user_auth_sub == normalized_user_auth_sub,
+                ChatSessionModel.chat_kind == normalized_chat_kind,
+                ChatSessionModel.deleted_at.is_(None),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if session is None:
+            return None
         return _session_record(session)
 
     def update_session_reading_files(

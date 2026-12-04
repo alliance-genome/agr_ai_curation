@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,12 +14,19 @@ import pytest
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 
 from src.api import chat, chat_common, chat_execute_flow, chat_sessions, chat_stream
 from src.api.chat_models import (
     ChatMessage,
     CreateSessionRequest,
+    RenameSessionRequest,
     UpdateSessionReadingFilesRequest,
+)
+from src.lib import http_errors
+from src.lib.agent_studio.chat_session import (
+    get_chat_conversation_payload,
+    get_chat_turn_payload,
 )
 from src.lib.chat_context_report import build_chat_context_report
 from src.lib.chat_history_repository import (
@@ -142,6 +151,89 @@ class _InMemoryChatRepo:
 
     def get_session(self, *, session_id: str, user_auth_sub: str) -> ChatSessionRecord | None:
         return self.sessions.get((user_auth_sub, session_id))
+
+    def lock_session_for_update(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+    ) -> ChatSessionRecord | None:
+        session = self.sessions.get((user_auth_sub, session_id))
+        if session is None or session.chat_kind != chat_kind:
+            return None
+        return session
+
+    def rename_session(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        title: str,
+    ) -> ChatSessionRecord | None:
+        existing = self.sessions.get((user_auth_sub, session_id))
+        if existing is None or existing.chat_kind != chat_kind:
+            return None
+        updated = ChatSessionRecord(
+            session_id=existing.session_id,
+            user_auth_sub=existing.user_auth_sub,
+            chat_kind=existing.chat_kind,
+            title=title,
+            generated_title=existing.generated_title,
+            active_document_id=existing.active_document_id,
+            created_at=existing.created_at,
+            updated_at=_now(),
+            last_message_at=existing.last_message_at,
+            deleted_at=existing.deleted_at,
+            reading_customized=existing.reading_customized,
+            reading_document_id=existing.reading_document_id,
+            reading_file_ids=existing.reading_file_ids,
+        )
+        self.sessions[(user_auth_sub, session_id)] = updated
+        return updated
+
+    def get_message_by_id(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        message_id: UUID,
+        excluded_message_types=None,
+    ) -> ChatMessageRecord | None:
+        excluded = excluded_message_types or set()
+        for msg in self.messages:
+            if (
+                msg.session_id == session_id
+                and msg.chat_kind == chat_kind
+                and msg.message_id == message_id
+                and msg.message_type not in excluded
+            ):
+                return msg
+        return None
+
+    def list_messages_for_turn_page(
+        self,
+        *,
+        session_id: str,
+        user_auth_sub: str,
+        chat_kind: str,
+        turn_id: str,
+        limit: int = 100,
+        cursor=None,
+        excluded_message_types=None,
+    ) -> ChatMessagePage:
+        excluded = excluded_message_types or set()
+        rows = [
+            msg
+            for msg in self.messages
+            if msg.session_id == session_id
+            and msg.chat_kind == chat_kind
+            and msg.turn_id == turn_id
+            and msg.message_type not in excluded
+        ]
+        return ChatMessagePage(items=rows[:limit], next_cursor=None)
 
     def get_visible_document_id(self, *, document_id: UUID, user_auth_sub: str) -> UUID | None:
         return document_id if document_id in self.visible_documents else None
@@ -333,6 +425,7 @@ def _reset_stream_registries(monkeypatch):
     _patch_chat(monkeypatch, "set_current_user_id", lambda _uid: None)
     _patch_chat(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat(monkeypatch, "get_supervisor_tool_agent_map", lambda _groups: {})
+    _patch_chat(monkeypatch, "exclude_benchmark_document", lambda *_a, **_kw: None)
     yield
     chat._LOCAL_NON_STREAM_TURN_OWNERS.clear()
     chat._LOCAL_CANCEL_EVENTS.clear()
@@ -634,6 +727,8 @@ async def test_chat_and_chat_stream_enforce_selected_scope_and_reject_empty_with
     async def _fake_run_agent_streamed(**_kwargs):
         observed_scopes.append(current_reading_scope())
         yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-1"}}
+        await asyncio.sleep(0)
+        observed_scopes.append(current_reading_scope())
         yield {"type": "RUN_FINISHED", "data": {"response": "ok"}}
 
     _patch_chat(monkeypatch, "run_agent_streamed", _fake_run_agent_streamed)
@@ -662,17 +757,18 @@ async def test_chat_and_chat_stream_enforce_selected_scope_and_reject_empty_with
     assert observed_scopes == []
     assert repo.append_calls == []
 
-    # 3) /chat with subset -> runs under SelectedFilesScope(doc_id, {supp_id}).
+    # 3) /chat with subset -> runs under SelectedFilesScope(doc_id, {supp_id}) across yields.
+    expected_scope = SelectedFilesScope(str(doc_id), frozenset({supp_id}))
     resp = await chat_stream.chat_endpoint(
         ChatMessage(message="Read supplement", session_id="sess-subset"),
         user={"sub": "user-1", "cognito:groups": []},
         db=_db_stub(),
     )
     assert resp.response == "ok"
-    assert observed_scopes == [SelectedFilesScope(str(doc_id), frozenset({supp_id}))]
+    assert observed_scopes == [expected_scope, expected_scope]
     assert current_reading_scope() is ReadingScope.ALL_READY_FILES
 
-    # 4) /chat/stream with subset -> runs under SelectedFilesScope(doc_id, {supp_id}).
+    # 4) /chat/stream with subset -> runs under SelectedFilesScope(doc_id, {supp_id}) across yields.
     _patch_chat(
         monkeypatch,
         "_persist_completed_chat_stream_turn",
@@ -696,10 +792,7 @@ async def test_chat_and_chat_stream_enforce_selected_scope_and_reject_empty_with
     )
     events = await _consume_sse(stream_resp)
     assert any(event.get("type") == "turn_completed" for event in events)
-    assert observed_scopes == [
-        SelectedFilesScope(str(doc_id), frozenset({supp_id})),
-        SelectedFilesScope(str(doc_id), frozenset({supp_id})),
-    ]
+    assert observed_scopes == [expected_scope] * 4
     assert current_reading_scope() is ReadingScope.ALL_READY_FILES
 
 
@@ -933,3 +1026,343 @@ async def test_runner_records_both_selected_file_ids_and_files_read_in_langfuse_
     ]
     assert captured_start_metadata[0]["reading_scope"] == "all_ready_files"
     assert captured_start_metadata[0]["selected_file_ids"] == [main_id, supp_id]
+
+
+@pytest.mark.asyncio
+async def test_chat_uses_single_owner_validated_document_snapshot_when_state_switches_mid_request(
+    monkeypatch,
+):
+    doc_a = uuid4()
+    doc_b = uuid4()
+    supp_b = str(uuid4())
+    session = _session(
+        session_id="sess-race",
+        user_auth_sub="user-1",
+        active_document_id=doc_b,
+        reading_customized=True,
+        reading_document_id=doc_b,
+        reading_file_ids=(supp_b,),
+    )
+    repo = _InMemoryChatRepo(sessions=[session], visible_documents={doc_a, doc_b})
+    _patch_chat(monkeypatch, "_get_chat_history_repository", lambda _db: repo)
+    monkeypatch.setattr(
+        "src.lib.chat_reading_files.list_ready_paper_files",
+        lambda *_a, **_kw: [
+            ReadyPaperFile(file_id=supp_b, display_name="S1_B.xlsx", role="supplement"),
+        ],
+    )
+
+    state = {"current": {"id": str(doc_a), "filename": "paper-a.pdf"}}
+    read_count = 0
+
+    def _get_doc(_uid):
+        nonlocal read_count
+        read_count += 1
+        return state["current"]
+
+    async def _provision_switching_doc(principal):
+        # Another tab switches active document to doc_b while this request awaits provisioning.
+        state["current"] = {"id": str(doc_b), "filename": "paper-b.pdf"}
+        return SimpleNamespace(id=7, auth_sub=principal.raw_claims.get("sub"))
+
+    _patch_chat(monkeypatch, "document_state", SimpleNamespace(get_document=_get_doc))
+    _patch_chat(monkeypatch, "provision_user_async", _provision_switching_doc)
+
+    captured_runs: list[tuple[str | None, str | None, ReadingScope | SelectedFilesScope]] = []
+
+    async def _fake_stream(**kwargs):
+        captured_runs.append((kwargs.get("document_id"), kwargs.get("document_name"), current_reading_scope()))
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-race"}}
+        yield {"type": "RUN_FINISHED", "data": {"response": "ok"}}
+
+    _patch_chat(monkeypatch, "run_agent_streamed", _fake_stream)
+
+    resp = await chat_stream.chat_endpoint(
+        ChatMessage(message="Check paper", session_id="sess-race"),
+        user={"sub": "user-1", "cognito:groups": []},
+        db=_db_stub(),
+    )
+    assert resp.response == "ok"
+    assert read_count == 1
+    assert captured_runs == [
+        (str(doc_b), "paper-b.pdf", SelectedFilesScope(str(doc_b), frozenset({supp_b}))),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_stream_chat_closes_route_generator_inside_reading_scope_on_early_error(monkeypatch):
+    doc_id = uuid4()
+    supp_id = str(uuid4())
+    session = _session(
+        session_id="sess-close",
+        user_auth_sub="user-1",
+        active_document_id=doc_id,
+        reading_customized=True,
+        reading_document_id=doc_id,
+        reading_file_ids=(supp_id,),
+    )
+    repo = _InMemoryChatRepo(sessions=[session], visible_documents={doc_id})
+    _patch_chat(monkeypatch, "_get_chat_history_repository", lambda _db: repo)
+    _patch_chat(
+        monkeypatch,
+        "document_state",
+        SimpleNamespace(get_document=lambda _uid: {"id": str(doc_id), "filename": "paper.pdf"}),
+    )
+    monkeypatch.setattr(
+        "src.lib.chat_reading_files.list_ready_paper_files",
+        lambda *_a, **_kw: [
+            ReadyPaperFile(file_id=supp_id, display_name="Table S1.xlsx", role="supplement"),
+        ],
+    )
+    _patch_chat(monkeypatch, "_persist_failure_notice", lambda **_kw: ("turn_failed", "boom"))
+
+    finalizer_scopes: list[ReadingScope | SelectedFilesScope] = []
+
+    async def _failing_route(**_kwargs):
+        try:
+            yield {"type": "RUN_ERROR", "data": {"message": "provider failed", "error_type": "Err"}}
+            yield {"type": "RUN_FINISHED", "data": {"response": "never"}}
+        finally:
+            finalizer_scopes.append(current_reading_scope())
+
+    _patch_chat(monkeypatch, "_run_resolved_chat_route", _failing_route)
+
+    with pytest.raises(HTTPException) as exc:
+        await chat_stream.chat_endpoint(
+            ChatMessage(message="Trigger error", session_id="sess-close"),
+            user={"sub": "user-1", "cognito:groups": []},
+            db=_db_stub(),
+        )
+    assert exc.value.status_code == 500
+    assert finalizer_scopes == [SelectedFilesScope(str(doc_id), frozenset({supp_id}))]
+    assert current_reading_scope() is ReadingScope.ALL_READY_FILES
+
+
+@pytest.mark.asyncio
+async def test_patch_reading_files_rejects_frozen_benchmark_document_even_for_empty_list(monkeypatch):
+    doc_id = uuid4()
+    session = _session(session_id="sess-bench", user_auth_sub="owner-1", active_document_id=doc_id)
+    repo = _InMemoryChatRepo(sessions=[session], visible_documents={doc_id})
+    _patch_chat(monkeypatch, "_get_chat_history_repository", lambda _db: repo)
+    _patch_chat(monkeypatch, "reconcile_session_reading_summary", lambda *_a, **_kw: (False, None, None))
+
+    def _reject_benchmark(_db, target_doc_id):
+        assert target_doc_id == doc_id
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    _patch_chat(monkeypatch, "exclude_benchmark_document", _reject_benchmark)
+
+    with pytest.raises(HTTPException) as exc:
+        await chat_sessions.update_session_reading_files(
+            "sess-bench",
+            UpdateSessionReadingFilesRequest(reading_file_ids=[]),
+            db=_db_stub(),
+            user={"sub": "owner-1"},
+        )
+    assert exc.value.status_code == 404
+    assert exc.value.detail == "Document not found"
+
+
+@pytest.mark.asyncio
+async def test_patch_reading_files_sanitizes_db_errors_for_logs_and_sentry(monkeypatch, caplog):
+    doc_id = uuid4()
+    private_session = "private-session-redaction-8841"
+    private_user = "private-user-redaction-7732"
+    private_filename = "Private_Unpublished_Manuscript_2026.pdf"
+    session = _session(
+        session_id=private_session,
+        user_auth_sub=private_user,
+        active_document_id=doc_id,
+    )
+    repo = _InMemoryChatRepo(sessions=[session], visible_documents={doc_id})
+
+    class _FakePsycopgFailure(Exception):
+        pass
+
+    def _explode(**_kwargs):
+        orig = _FakePsycopgFailure(
+            f"constraint failed for {private_filename} / {private_session} / {private_user}"
+        )
+        raise IntegrityError("UPDATE chat_sessions ...", {"filename": private_filename}, orig)
+
+    repo.update_session_reading_files = _explode
+    _patch_chat(monkeypatch, "_get_chat_history_repository", lambda _db: repo)
+    _patch_chat(monkeypatch, "reconcile_session_reading_summary", lambda *_a, **_kw: (False, None, None))
+    _patch_chat(monkeypatch, "validate_and_order_selected_file_ids", lambda *_a, **_kw: [])
+
+    reported: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(
+        http_errors,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    db = _db_stub()
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(HTTPException) as exc_info:
+            await chat_sessions.update_session_reading_files(
+                private_session,
+                UpdateSessionReadingFilesRequest(reading_file_ids=[]),
+                db=db,
+                user={"sub": private_user},
+            )
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to update reading file selection"
+    assert db.rollbacks == ["rollback"]
+    assert len(reported) == 1
+    reported_exc, _kwargs = reported[0]
+    assert isinstance(reported_exc, chat_sessions._ChatReadingFilesDatabaseError)
+    assert reported_exc.__traceback__ is not None
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "_FakePsycopgFailure" in str(reported_exc)
+    for sensitive in (private_filename, private_session, private_user):
+        assert sensitive not in str(reported_exc)
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_rename_session_reconciles_reading_file_ids(monkeypatch):
+    doc_id = uuid4()
+    main_id = str(uuid4())
+    removed_id = str(uuid4())
+    session = _session(
+        session_id="sess-rename",
+        user_auth_sub="user-1",
+        active_document_id=doc_id,
+        reading_customized=True,
+        reading_document_id=doc_id,
+        reading_file_ids=(main_id, removed_id),
+    )
+    repo = _InMemoryChatRepo(sessions=[session], visible_documents={doc_id})
+    _patch_chat(monkeypatch, "_get_chat_history_repository", lambda _db: repo)
+    monkeypatch.setattr(
+        "src.lib.chat_reading_files.list_ready_paper_files",
+        lambda *_a, **_kw: [
+            ReadyPaperFile(file_id=main_id, display_name="paper.pdf", role="main"),
+        ],
+    )
+
+    response = await chat_sessions.rename_session(
+        "sess-rename",
+        RenameSessionRequest(title="Renamed chat"),
+        db=_db_stub(),
+        user={"sub": "user-1"},
+    )
+    assert response.session.title == "Renamed chat"
+    assert response.session.reading_customized is True
+    assert response.session.reading_file_ids == [main_id]
+
+
+@pytest.mark.asyncio
+async def test_reading_changed_divider_excluded_from_model_recall_and_agent_studio_inventory(monkeypatch):
+    from src.lib.openai_agents import supervisor_context_tools as recall_tools
+
+    user_msg = ChatMessageRecord(
+        message_id=uuid4(),
+        session_id="sess-recall",
+        chat_kind=ASSISTANT_CHAT_KIND,
+        turn_id="turn-1",
+        role="user",
+        message_type="text",
+        content="Summarize paper",
+        payload_json=None,
+        trace_id=None,
+        created_at=_now(),
+    )
+    divider_msg = ChatMessageRecord(
+        message_id=uuid4(),
+        session_id="sess-recall",
+        chat_kind=ASSISTANT_CHAT_KIND,
+        turn_id=None,
+        role="assistant",
+        message_type=READING_CHANGED_MESSAGE_TYPE,
+        content="Now reading: Secret_Supplement_Title.xlsx",
+        payload_json={"reading_customized": True, "reading_file_ids": []},
+        trace_id=None,
+        created_at=_now(),
+    )
+    session = _session(session_id="sess-recall", user_auth_sub="user-1")
+    repo = _InMemoryChatRepo(sessions=[session], messages=[user_msg, divider_msg])
+
+    # 1) Agent Studio conversation inventory excludes reading_changed dividers.
+    convo = get_chat_conversation_payload(
+        repository=repo,
+        session_id="sess-recall",
+        user_auth_sub="user-1",
+        cursor=None,
+        limit=20,
+    )
+    assert convo["success"] is True
+    assert [m["message_type"] for m in convo["messages"]] == ["text"]
+    assert convo["total_message_count"] == 1
+
+    # Direct turn/field lookup also excludes reading_changed.
+    turn_payload = get_chat_turn_payload(
+        repository=repo,
+        session_id="sess-recall",
+        turn_id="turn-1",
+        user_auth_sub="user-1",
+        cursor=None,
+        limit=20,
+        message_id=str(divider_msg.message_id),
+        field="content",
+        start=0,
+        max_chars=100,
+        field_hash="deadbeef",
+    )
+    assert turn_payload["success"] is False
+
+    # 2) Supervisor recall_chat_history helpers exclude reading_changed across all paths.
+    monkeypatch.setattr(recall_tools, "_list_session_messages", lambda **_kw: [user_msg, divider_msg])
+    assert [m.message_id for m in recall_tools._recall_visible_messages(session_id="sess-recall", user_id="user-1")] == [
+        user_msg.message_id
+    ]
+    assert [m.message_id for m in recall_tools._exclude_compaction_messages([user_msg, divider_msg])] == [
+        user_msg.message_id
+    ]
+
+    class _DummyDB:
+        def close(self):
+            return None
+
+    monkeypatch.setattr(recall_tools, "SessionLocal", lambda: _DummyDB())
+    monkeypatch.setattr(recall_tools, "ChatHistoryRepository", lambda _db: repo)
+    assert (
+        recall_tools._direct_recall_turn_messages(
+            session_id="sess-recall",
+            user_id="user-1",
+            turn_ref=str(divider_msg.message_id),
+        )
+        == []
+    )
+    detail_raw = await recall_tools._recall_message_detail(
+        session_id="sess-recall",
+        user_id="user-1",
+        message_id=str(divider_msg.message_id),
+        message_field="content",
+        content_cursor=None,
+    )
+    assert json.loads(detail_raw)["status"] == "not_found"
+
+
+def test_build_agents_run_config_wires_selected_file_ids_consistently():
+    doc_id = str(uuid4())
+    file_a = str(uuid4())
+    file_b = str(uuid4())
+    fake_agent = SimpleNamespace(name="Test Supervisor")
+
+    run_config = runner._build_agents_run_config(
+        model_provider=object(),
+        agent=fake_agent,
+        trace_id="trace-cfg",
+        session_id="sess-cfg",
+        user_id="user-1",
+        document_id=doc_id,
+        document_name="paper.pdf",
+        selected_file_ids=[file_a, file_b],
+    )
+    assert run_config.trace_metadata["reading_scope"] == "all_ready_files"
+    assert run_config.trace_metadata["selected_file_ids"] == [file_a, file_b]
+

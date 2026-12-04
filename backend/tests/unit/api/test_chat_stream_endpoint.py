@@ -118,10 +118,16 @@ def _stub_stream_turn_persistence(monkeypatch):
         "provision_user_async",
         AsyncMock(side_effect=lambda principal: SimpleNamespace(id=7, auth_sub=principal.raw_claims.get('sub'))),
     )
+    def _stub_resolve_active_document(*, repository, user_id):
+        payload = chat_common.document_state.get_document(user_id)
+        if not isinstance(payload, dict) or not payload.get("id"):
+            return None, None
+        return payload["id"], chat_common._build_active_document(payload)
+
     _patch_chat_impl(
         monkeypatch,
         "_resolve_session_create_active_document",
-        lambda **_kwargs: (None, None),
+        _stub_resolve_active_document,
     )
     _patch_chat_impl(
         monkeypatch,

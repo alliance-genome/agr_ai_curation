@@ -1115,14 +1115,20 @@ def _resolve_session_create_active_document(
     """Resolve the loaded chat document into a durable, user-visible session reference."""
 
     active_document_payload = document_state.get_document(user_id)
-    active_document = (
-        _build_active_document(active_document_payload)
-        if isinstance(active_document_payload, dict) and active_document_payload.get("id")
-        else None
-    )
+    if not isinstance(active_document_payload, dict):
+        return None, None
 
-    active_document_id = _active_document_uuid_from_state(user_id)
-    if active_document_id is None:
+    raw_document_id = str(active_document_payload.get("id") or "").strip()
+    if not raw_document_id:
+        return None, None
+
+    try:
+        active_document_id = UUID(raw_document_id)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid active document id while creating durable chat session",
+            extra={"user_id": user_id, "document_id": raw_document_id},
+        )
         return None, None
 
     visible_document_id = repository.get_visible_document_id(
@@ -1136,7 +1142,7 @@ def _resolve_session_create_active_document(
         )
         return None, None
 
-    return visible_document_id, active_document
+    return visible_document_id, _build_active_document(active_document_payload)
 
 
 async def _load_session_active_document(

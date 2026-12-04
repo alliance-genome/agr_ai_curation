@@ -139,7 +139,8 @@ def test_recall_chat_history_search_finds_early_turn_trimmed_from_live_context(
             assert kwargs["chat_kind"] == ASSISTANT_CHAT_KIND
             assert kwargs["query"] == "alpha-ced-3-zygote"
             assert kwargs["excluded_message_types"] == {
-                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
+                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                module.READING_CHANGED_MESSAGE_TYPE,
             }
             return [early_message]
 
@@ -252,7 +253,8 @@ def test_recall_chat_history_search_returns_exact_current_session_results(monkey
             assert kwargs["chat_kind"] == ASSISTANT_CHAT_KIND
             assert kwargs["query"] == "alpha beta"
             assert kwargs["excluded_message_types"] == {
-                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
+                module.CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+                module.READING_CHANGED_MESSAGE_TYPE,
             }
             return [
                 matching,

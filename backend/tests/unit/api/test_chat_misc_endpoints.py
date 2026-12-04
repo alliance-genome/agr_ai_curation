@@ -1080,10 +1080,11 @@ async def test_chat_endpoint_keeps_sentry_transaction_open_for_non_stream(monkey
     _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _db: repository)
     _patch_chat_impl(monkeypatch, "set_current_session_id", lambda _sid: None)
     _patch_chat_impl(monkeypatch, "set_current_user_id", lambda _uid: None)
+    doc_non_stream_id = "8b7be2ce-2f34-4c30-8f47-26a8cb5cd1a8"
     _patch_chat_impl(
         monkeypatch,
         "document_state",
-        SimpleNamespace(get_document=lambda _uid: {"id": "doc-non-stream", "filename": "paper.pdf"}),
+        SimpleNamespace(get_document=lambda _uid: {"id": doc_non_stream_id, "filename": "paper.pdf"}),
     )
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(monkeypatch, "get_supervisor_tool_agent_map", lambda _active_groups=None: {})
@@ -1112,7 +1113,7 @@ async def test_chat_endpoint_keeps_sentry_transaction_open_for_non_stream(monkey
             "name": "/api/chat",
             "workflow": "assistant_chat",
             "conversation_id": "session-non-stream-sentry",
-            "document_id": "doc-non-stream",
+            "document_id": doc_non_stream_id,
             "document_present": True,
             "input_preview": "What genes are involved?",
         },
@@ -1870,7 +1871,12 @@ async def test_chat_endpoint_raises_500_when_extraction_persistence_fails(monkey
     _patch_chat_impl(
         monkeypatch,
         "document_state",
-        SimpleNamespace(get_document=lambda _uid: {"id": "doc-1", "filename": "paper.pdf"}),
+        SimpleNamespace(
+            get_document=lambda _uid: {
+                "id": "8b7be2ce-2f34-4c30-8f47-26a8cb5cd1a8",
+                "filename": "paper.pdf",
+            }
+        ),
     )
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(
@@ -1969,7 +1975,12 @@ async def test_chat_endpoint_raises_500_when_tool_map_resolution_fails(monkeypat
     _patch_chat_impl(
         monkeypatch,
         "document_state",
-        SimpleNamespace(get_document=lambda _uid: {"id": "doc-1", "filename": "paper.pdf"}),
+        SimpleNamespace(
+            get_document=lambda _uid: {
+                "id": "8b7be2ce-2f34-4c30-8f47-26a8cb5cd1a8",
+                "filename": "paper.pdf",
+            }
+        ),
     )
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(

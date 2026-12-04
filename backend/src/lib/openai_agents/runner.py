@@ -1240,6 +1240,7 @@ async def _run_agent_with_groq_retry(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Run tracing stream with Groq-specific retry on transient tool-call parse failures."""
     max_retries = get_groq_tool_call_max_retries() if _is_groq_runtime_model(getattr(agent, "model", None)) else 0
@@ -1262,6 +1263,7 @@ async def _run_agent_with_groq_retry(
                 sentry_span_data=sentry_span_data,
                 defer_terminal_failure_capture=defer_terminal_failure_capture,
                 direct_chat_context=direct_chat_context,
+                selected_file_ids=selected_file_ids,
             )
             try:
                 async for event in tracing_stream:
@@ -1464,6 +1466,7 @@ async def _run_agent_with_tracing(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Run one request while owning its OpenAI resources for the full lifetime."""
 
@@ -1483,6 +1486,7 @@ async def _run_agent_with_tracing(
         sentry_span_data=sentry_span_data,
         defer_terminal_failure_capture=defer_terminal_failure_capture,
         direct_chat_context=direct_chat_context,
+        selected_file_ids=selected_file_ids,
     )
     try:
         async for event in request_events:
@@ -1513,6 +1517,7 @@ async def _run_agent_with_owned_resources(
     sentry_span_data: Optional[Dict[str, Any]] = None,
     defer_terminal_failure_capture: bool = False,
     direct_chat_context: _DirectBuilderChatContext | None = None,
+    selected_file_ids: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Internal generator that runs the agent within Langfuse trace context.
@@ -1575,6 +1580,7 @@ async def _run_agent_with_owned_resources(
         user_id=user_id,
         document_id=document_id,
         document_name=document_name,
+        selected_file_ids=selected_file_ids,
     )
     # Make the per-request RunConfig available to deeply nested runs invoked outside
     # the SDK tool-context path. Chat helpers can reuse its warm provider directly;
@@ -3236,6 +3242,7 @@ async def run_agent_streamed(
                         sentry_span_data=sentry_span_data,
                         defer_terminal_failure_capture=propagate_runtime_exceptions,
                         direct_chat_context=direct_chat_context,
+                        selected_file_ids=selected_file_ids,
                     )
                     try:
                         with (

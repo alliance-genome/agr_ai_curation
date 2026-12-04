@@ -10,7 +10,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import delete, inspect
+from sqlalchemy import delete, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from src.lib.chat_context_report import build_chat_context_report
@@ -35,6 +35,7 @@ from src.models.sql.database import SessionLocal, engine
 from src.models.sql.pdf_document import (
     DISPLAY_MODE_LOCAL_PDF,
     DISPLAY_MODE_TEXT,
+    DOCUMENT_KIND_BENCHMARK_FROZEN,
     FILE_ROLE_MAIN,
     FILE_ROLE_SUPPLEMENT,
     FILE_STATUS_PENDING,
@@ -44,6 +45,7 @@ from src.models.sql.pdf_document import (
     PDFDocumentFile,
 )
 from src.models.sql.user import User
+from src.services.document_access import exclude_benchmark_document
 
 
 @pytest.fixture
@@ -449,3 +451,142 @@ async def test_reading_changed_notice_persists_without_entering_llm_context(read
         assert len(notice_rows) == 1
         assert notice_rows[0]["model_live"] is False
         assert notice_rows[0]["replay_content_chars"] == 0
+
+
+def test_reset_reading_selection_writes_sql_null_and_reloads_uncustomized(reading_fixture):
+    """Regression: JSONB(none_as_null=True) writes SQL NULL (not JSON 'null') on reset."""
+
+    owner_sub = reading_fixture["owner_sub"]
+    doc_a = reading_fixture["doc_a"]
+    main_a = reading_fixture["main_a"]
+    session_id = f"reading-reset-{uuid4().hex}"
+
+    # 1) Create session and customize Reading to [main_a].
+    with SessionLocal() as db, db.begin():
+        repo = ChatHistoryRepository(db)
+        repo.create_session(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            active_document_id=doc_a,
+        )
+        locked = repo.lock_session_for_update(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+        )
+        assert locked is not None
+        updated = repo.update_session_reading_files(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            reading_customized=True,
+            reading_document_id=doc_a,
+            reading_file_ids=[str(main_a)],
+        )
+        assert updated is not None
+        assert updated.reading_customized is True
+        assert updated.reading_file_ids == (str(main_a),)
+
+    # 2) Reset to default -> must write SQL NULL (not JSONB 'null') and pass DB check constraints.
+    with SessionLocal() as db, db.begin():
+        repo = ChatHistoryRepository(db)
+        reset = repo.update_session_reading_files(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            reading_customized=False,
+            reading_document_id=None,
+            reading_file_ids=None,
+        )
+        assert reset is not None
+        assert reset.reading_customized is False
+        assert reset.reading_document_id is None
+        assert reset.reading_file_ids is None
+
+    # 3) Reload in a fresh session and verify raw SQL IS NULL + ALL_READY_FILES behavior.
+    with SessionLocal() as db:
+        is_sql_null = db.scalar(
+            text(
+                "SELECT reading_file_ids IS NULL FROM chat_sessions WHERE session_id = :sid"
+            ),
+            {"sid": session_id},
+        )
+        assert is_sql_null is True
+        reloaded = ChatHistoryRepository(db).get_session(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+        )
+        assert reloaded is not None
+        assert reloaded.reading_customized is False
+        assert reloaded.reading_document_id is None
+        assert reloaded.reading_file_ids is None
+        resolved = resolve_session_reading(
+            db,
+            session=reloaded,
+            document_id=doc_a,
+            user_auth_sub=owner_sub,
+        )
+        assert resolved.customized is False
+        assert resolved.scope is ReadingScope.ALL_READY_FILES
+
+
+def test_frozen_benchmark_document_is_excluded_from_chat_reading_visibility(reading_fixture):
+    from fastapi import HTTPException
+
+    owner_sub = reading_fixture["owner_sub"]
+    owner_id = reading_fixture["owner_id"]
+    suffix = uuid4().hex
+    frozen_doc_id = uuid4()
+    frozen_file_id = uuid4()
+
+    with SessionLocal() as db, db.begin():
+        frozen_doc = PDFDocument(
+            id=frozen_doc_id,
+            filename="frozen-paper.pdf",
+            user_id=owner_id,
+            status="completed",
+            document_kind=DOCUMENT_KIND_BENCHMARK_FROZEN,
+            next_chunk_index=10,
+        )
+        db.add(frozen_doc)
+        db.flush()
+        db.add(
+            PDFDocumentFile(
+                id=frozen_file_id,
+                document_id=frozen_doc_id,
+                role=FILE_ROLE_MAIN,
+                display_name="frozen-paper.pdf",
+                status=FILE_STATUS_READY,
+                tab_order=0,
+                display_mode=DISPLAY_MODE_LOCAL_PDF,
+                file_path=f"/tmp/{suffix}-frozen.pdf",
+                file_hash=f"{suffix}99"[:64].ljust(64, "f"),
+                file_size=1024,
+                page_count=2,
+                chunk_index_start=0,
+                chunk_index_end=9,
+                chunk_count=10,
+            )
+        )
+
+    with SessionLocal() as db:
+        repo = ChatHistoryRepository(db)
+        assert (
+            repo.get_visible_document_id(
+                document_id=frozen_doc_id,
+                user_auth_sub=owner_sub,
+            )
+            is None
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            exclude_benchmark_document(db, frozen_doc_id)
+        assert exc_info.value.status_code == 404
+        with pytest.raises(ValueError, match="ready files"):
+            validate_and_order_selected_file_ids(
+                db,
+                document_id=frozen_doc_id,
+                user_auth_sub=owner_sub,
+                requested_file_ids=[str(frozen_file_id)],
+            )
+

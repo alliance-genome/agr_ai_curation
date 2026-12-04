@@ -27,6 +27,7 @@ from src.lib.chat_history_repository import ChatSessionRecord
 from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE
 from src.lib.document_files.readable import ReadingScope, SelectedFilesScope
 from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
     FILE_STATUS_READY,
     PDFDocument,
     PDFDocumentFile,
@@ -84,6 +85,7 @@ def list_ready_paper_files(
         .where(
             PDFDocumentFile.document_id == document_id,
             PDFDocumentFile.status == FILE_STATUS_READY,
+            PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
             User.auth_sub == user_auth_sub,
         )
         .order_by(PDFDocumentFile.tab_order.asc(), PDFDocumentFile.id.asc())
@@ -117,6 +119,7 @@ def list_ready_file_ids_by_document(
         .where(
             PDFDocumentFile.document_id.in_(unique_doc_ids),
             PDFDocumentFile.status == FILE_STATUS_READY,
+            PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
             User.auth_sub == user_auth_sub,
         )
         .order_by(
@@ -255,6 +258,7 @@ def validate_and_order_selected_file_ids(
             PDFDocumentFile.document_id == document_id,
             PDFDocumentFile.id.in_(parsed_ids),
             PDFDocumentFile.status == FILE_STATUS_READY,
+            PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
             User.auth_sub == user_auth_sub,
         )
         .order_by(PDFDocumentFile.tab_order.asc(), PDFDocumentFile.id.asc())

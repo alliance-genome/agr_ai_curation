@@ -6,6 +6,24 @@ from ..lib.chat_context_report import build_chat_context_report
 from ..lib.openai_agents.chat_compaction_session import CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
 from ..lib.agent_studio.application_events import APPLICATION_EVENT_MESSAGE_TYPE
 from ..lib.chat_history_repository import BENCHMARK_ASSISTANT_CHAT_KIND
+from ..services.document_access import exclude_benchmark_document
+
+
+class _ChatReadingFilesDatabaseError(RuntimeError):
+    """Sanitized database failure safe for logs and Sentry."""
+
+
+def _sanitized_reading_files_db_error(exc: Exception) -> _ChatReadingFilesDatabaseError:
+    orig = getattr(exc, "orig", None)
+    orig_type_name = type(orig).__name__ if orig is not None else type(exc).__name__
+    try:
+        raise _ChatReadingFilesDatabaseError(
+            f"Chat reading-file selection update failed ({orig_type_name})"
+        ) from None
+    except _ChatReadingFilesDatabaseError as sanitized:
+        sanitized.__context__ = None
+        sanitized.__cause__ = None
+        return sanitized
 
 
 @router.post("/chat/session", response_model=SessionResponse)
@@ -421,7 +439,14 @@ async def rename_session(
             exc=exc,
         )
 
-    return RenameSessionResponse(session=_serialize_session(session))
+    reading_override = reconcile_session_reading_summary(
+        db,
+        session=session,
+        user_auth_sub=user_id,
+    )
+    return RenameSessionResponse(
+        session=_serialize_session(session, reading_override=reading_override)
+    )
 
 
 @router.patch(
@@ -442,14 +467,12 @@ async def update_session_reading_files(
     repository = _get_chat_history_repository(db)
 
     try:
-        existing_session = repository.get_session(
+        existing_session = repository.lock_session_for_update(
             session_id=session_id,
             user_auth_sub=user_id,
+            chat_kind=ASSISTANT_CHAT_KIND,
         )
-        if (
-            existing_session is None
-            or existing_session.chat_kind != ASSISTANT_CHAT_KIND
-        ):
+        if existing_session is None:
             raise HTTPException(status_code=404, detail="Chat session not found")
 
         previous_reading = reconcile_session_reading_summary(
@@ -487,6 +510,7 @@ async def update_session_reading_files(
                     detail="Cannot set reading files without an active document for this session",
                 )
 
+            exclude_benchmark_document(db, target_document_id)
             visible_document_id = repository.get_visible_document_id(
                 document_id=target_document_id,
                 user_auth_sub=user_id,
@@ -565,6 +589,12 @@ async def update_session_reading_files(
                     content=notice_content,
                     payload_json=notice_payload,
                 ).message
+                reloaded_session = repository.get_session(
+                    session_id=session_id,
+                    user_auth_sub=user_id,
+                )
+                if reloaded_session is not None:
+                    updated_session = reloaded_session
 
         db.commit()
     except HTTPException:
@@ -576,21 +606,18 @@ async def update_session_reading_files(
             status_code=400,
             detail="Invalid reading file selection",
             exc=exc,
-            log_message=f"Failed to update reading files for chat session {session_id}",
+            log_message="Failed to update reading file selection",
             level=logging.WARNING,
         )
     except Exception as exc:
-        logger.error(
-            "Failed to update reading files for chat session %s",
-            session_id,
-            extra={"session_id": session_id, "user_id": user_id},
-            exc_info=True,
-        )
-        _rollback_and_raise(
-            db,
+        db.rollback()
+        sanitized_exc = _sanitized_reading_files_db_error(exc)
+        raise_sanitized_http_exception(
+            logger,
             status_code=500,
             detail="Failed to update reading file selection",
-            exc=exc,
+            log_message="Failed to update reading file selection",
+            exc=sanitized_exc,
         )
 
     return UpdateSessionReadingFilesResponse(

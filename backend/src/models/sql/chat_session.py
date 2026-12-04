@@ -39,7 +39,7 @@ class ChatSession(Base):
         nullable=True,
     )
     reading_file_ids: Mapped[list[str] | None] = mapped_column(
-        JSONB,
+        JSONB(none_as_null=True),
         nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(

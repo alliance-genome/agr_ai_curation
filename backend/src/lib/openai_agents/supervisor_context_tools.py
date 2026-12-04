@@ -23,7 +23,7 @@ from src.lib.chat_history_repository import (
     ChatHistorySessionNotFoundError,
     ChatMessageRecord,
 )
-from src.lib.chat_transcript import extract_flow_assistant_message
+from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE, extract_flow_assistant_message
 from src.lib.context import (
     get_current_session_id,
     get_current_trace_id,
@@ -57,6 +57,10 @@ _TEXT_PREVIEW_LIMIT = get_supervisor_text_preview_limit()
 _FIELD_TEXT_LIMIT = get_supervisor_field_text_limit()
 _MAX_LIST_LIMIT = get_supervisor_max_list_limit()
 _MAX_TRACE_INVENTORY_MESSAGES = 5000
+_NON_RECALL_MESSAGE_TYPES = frozenset({
+    CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE,
+    READING_CHANGED_MESSAGE_TYPE,
+})
 
 
 def _tool_response(status: str, message: str, **extra: Any) -> str:
@@ -125,7 +129,7 @@ def _recall_visible_messages(*, session_id: str, user_id: str) -> list[ChatMessa
     return [
         message
         for message in _list_session_messages(session_id=session_id, user_id=user_id)
-        if message.message_type != CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
+        if message.message_type not in _NON_RECALL_MESSAGE_TYPES
     ]
 
 
@@ -168,7 +172,7 @@ def _exclude_compaction_messages(
     return [
         message
         for message in messages
-        if message.message_type != CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
+        if message.message_type not in _NON_RECALL_MESSAGE_TYPES
     ]
 
 
@@ -196,7 +200,7 @@ def _direct_recall_turn_messages(
                 chat_kind=ASSISTANT_CHAT_KIND,
                 message_id=message_id,
             )
-            if message is not None and message.message_type != CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE:
+            if message is not None and message.message_type not in _NON_RECALL_MESSAGE_TYPES:
                 if message.turn_id:
                     return _exclude_compaction_messages(
                         repository.list_messages_for_turn(
@@ -302,7 +306,7 @@ async def _recall_message_detail(
             user_auth_sub=user_id,
             chat_kind=ASSISTANT_CHAT_KIND,
             message_id=parsed_id,
-            excluded_message_types={CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE},
+            excluded_message_types=set(_NON_RECALL_MESSAGE_TYPES),
         )
     except ChatHistorySessionNotFoundError:
         message = None
@@ -505,7 +509,7 @@ async def recall_chat_history(
                 chat_kind=ASSISTANT_CHAT_KIND,
                 query=normalized_query,
                 limit=bounded_limit,
-                excluded_message_types={CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE},
+                excluded_message_types=set(_NON_RECALL_MESSAGE_TYPES),
             )
         except ChatHistorySessionNotFoundError:
             results = []
