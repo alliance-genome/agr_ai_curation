@@ -757,9 +757,21 @@ def validate_session(
         candidate_validations.append(validation_snapshot)
         changed |= candidate_changed
 
+    from src.lib.curation_workspace.workspace_layout import is_visible_candidate
+
+    summary_candidate_validations = (
+        [
+            snapshot
+            for snapshot in candidate_validations
+            if snapshot.candidate_id in candidate_map
+            and is_visible_candidate(candidate_map[snapshot.candidate_id])
+        ]
+        if not request.candidate_ids
+        else candidate_validations
+    )
     session_snapshot_input = _aggregate_session_validation_snapshot(
         session_row=session_row,
-        candidate_validations=candidate_validations,
+        candidate_validations=summary_candidate_validations,
         validated_at=validated_at,
     )
 

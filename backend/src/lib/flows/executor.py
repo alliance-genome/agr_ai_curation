@@ -2118,8 +2118,11 @@ def _runtime_custom_entries(
     flow: CurationFlow, *, db_user_id: int | None, active_groups: list[str] | None,
 ) -> dict[str, dict[str, Any] | None]:
     """Authorize every custom node before constructing any flow specialist."""
-    if not any(str(node.get("data", {}).get("agent_id", "")).startswith("ca_")
-               for node in flow.flow_definition.get("nodes", [])):
+    if not any(
+        str(node.get("data", {}).get("agent_id", "")).startswith("ca_")
+        or node.get("data", {}).get("curation_layout") is not None
+        for node in flow.flow_definition.get("nodes", [])
+    ):
         return {}
     definition = FlowDefinition.model_validate(flow.flow_definition)
     with SessionLocal() as db:
@@ -3123,6 +3126,7 @@ def get_all_agent_tools(
                 *,
                 current_step_goal: Optional[str],
                 current_custom_instructions: Optional[str],
+                current_curation_layout: Optional[dict[str, Any]],
             ):
                 @function_tool(
                     name_override=tool_name,
@@ -3161,6 +3165,7 @@ def get_all_agent_tools(
                             flow_run_id=flow_run_id,
                             origin_session_id=session_id,
                             conversation_summary=flow_conversation_summary,
+                            curation_layout=current_curation_layout,
                             db=handoff_db,
                         )
                     except Exception:
@@ -3186,6 +3191,7 @@ def get_all_agent_tools(
             raw_streaming_tool = _make_curation_handoff_tool(
                 current_step_goal=data.get("step_goal"),
                 current_custom_instructions=data.get("custom_instructions"),
+                current_curation_layout=data.get("curation_layout"),
             )
         else:
             custom_instr = data.get("custom_instructions")

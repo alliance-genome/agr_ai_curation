@@ -1435,6 +1435,7 @@ def test_delete_review_candidate_removes_candidate_children_and_invalidates_sess
         "accepted_candidates": 0,
         "rejected_candidates": 0,
         "manual_candidates": 0,
+        "hidden_candidates": 0,
     }
     assert payload["session"]["validation"] is None
     assert payload["action_log_entry"]["action_type"] == "candidate_deleted"

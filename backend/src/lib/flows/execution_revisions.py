@@ -46,7 +46,11 @@ def flow_execution_revision_findings(
 ) -> list[dict[str, Any]]:
     """HTTP/pre-run adapter: report safe contract findings before starting work."""
     if not any(isinstance(node, dict) and isinstance(node.get("data"), dict)
-               and (str(node["data"].get("agent_id", "")).startswith("ca_") or (node["data"].get("projection_plan") or {}).get("selection_mode") == "selected_fields")
+               and (
+                   str(node["data"].get("agent_id", "")).startswith("ca_")
+                   or (node["data"].get("projection_plan") or {}).get("selection_mode") == "selected_fields"
+                   or node["data"].get("curation_layout") is not None
+               )
                for node in definition.get("nodes", [])):
         return []
     try:

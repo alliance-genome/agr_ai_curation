@@ -1,0 +1,56 @@
+"""Add workspace_layout and hidden_candidates to curation_review_sessions (KANBAN-2008).
+
+Stores the resolved Curation window column layout applied at flow handoff and
+the count of candidates hidden by row-filter rules so progress counts cover
+visible records only while hidden records remain read-only.
+
+Revision ID: f2008a1b2c3d
+Revises: f1649a1b2c3d
+Create Date: 2026-12-03
+"""
+
+from __future__ import annotations
+
+from typing import Sequence, Union
+
+import sqlalchemy as sa
+from alembic import op
+from sqlalchemy.dialects import postgresql
+
+revision: str = "f2008a1b2c3d"
+down_revision: Union[str, Sequence[str], None] = "f1649a1b2c3d"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    op.add_column(
+        "curation_review_sessions",
+        sa.Column(
+            "workspace_layout",
+            postgresql.JSONB(astext_type=sa.Text()),
+            nullable=True,
+        ),
+    )
+    op.add_column(
+        "curation_review_sessions",
+        sa.Column(
+            "hidden_candidates",
+            sa.Integer(),
+            nullable=False,
+            server_default="0",
+        ),
+    )
+    op.create_check_constraint(
+        "ck_curation_review_sessions_hidden_nonnegative",
+        "curation_review_sessions",
+        "hidden_candidates >= 0",
+    )
+
+
+def downgrade() -> None:
+    raise RuntimeError(
+        "Curation window layout persistence (workspace_layout and hidden_candidates) is "
+        "forward-only; dropping these columns would leave layout_hidden candidates and "
+        "visible-only session progress inconsistent"
+    )

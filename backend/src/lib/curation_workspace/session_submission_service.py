@@ -54,7 +54,9 @@ from src.lib.curation_workspace.session_serializers import (
     _submission_record,
 )
 from src.lib.curation_workspace.session_validation_service import (
+    _aggregate_session_validation_snapshot,
     _load_session_for_validation,
+    _prepared_validation_snapshot_schema,
     validate_session,
 )
 from src.lib.curation_workspace.submission_adapters import (
@@ -1188,14 +1190,29 @@ def _build_domain_envelope_submission_context(
             )))
         object_contexts[candidate_id] = context
         if row.revision == expected_revision and envelope_id not in envelope_snapshots:
+            from src.lib.curation_workspace.workspace_layout import (
+                has_persisted_layout_hidden,
+                is_visible_candidate,
+            )
+
+            hidden_object_ids = {
+                str(item.object_id)
+                for item in candidates.values()
+                if item.envelope_id == envelope_id
+                and item.object_id is not None
+                and has_persisted_layout_hidden(item)
+            }
             envelope_snapshots[envelope_id] = _domain_envelope_snapshot(
                 envelope_row=row,
                 envelope=envelope,
                 selected_object_ids=[
                     str(item.object_id)
                     for item in domain_candidates
-                    if item.envelope_id == envelope_id and item.object_id is not None
+                    if item.envelope_id == envelope_id
+                    and item.object_id is not None
+                    and is_visible_candidate(item)
                 ],
+                excluded_object_ids=hidden_object_ids,
             )
 
     return _DomainEnvelopeSubmissionContext(
@@ -1209,13 +1226,16 @@ def _domain_envelope_snapshot(
     envelope_row: DomainEnvelopeModel,
     envelope: DomainEnvelope,
     selected_object_ids: Sequence[str],
+    excluded_object_ids: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> dict[str, Any]:
-    selected = set(selected_object_ids)
+    excluded = set(excluded_object_ids)
+    selected = set(selected_object_ids) - excluded
     object_id_by_ref = _object_id_by_ref(envelope)
     included_object_ids = _selected_object_ids_with_references(
         envelope,
         selected,
         object_id_by_ref,
+        excluded_object_ids=excluded,
     )
     selected_objects = [
         domain_object.model_dump(mode="json")
@@ -1248,13 +1268,17 @@ def _selected_object_ids_with_references(
     envelope: DomainEnvelope,
     selected_object_ids: set[str],
     object_id_by_ref: dict[tuple[str, str], str],
+    *,
+    excluded_object_ids: set[str] | frozenset[str] = frozenset(),
 ) -> set[str]:
     objects_by_id = {
         _stable_object_id(domain_object): domain_object
         for domain_object in envelope.extracted_objects
     }
     included = {
-        object_id for object_id in selected_object_ids if object_id in objects_by_id
+        object_id
+        for object_id in selected_object_ids
+        if object_id in objects_by_id and object_id not in excluded_object_ids
     }
     pending = list(included)
 
@@ -1269,7 +1293,11 @@ def _selected_object_ids_with_references(
             for field_ref in domain_object.field_refs
         )
         for referenced_id in referenced_ids:
-            if referenced_id is not None and referenced_id not in included:
+            if (
+                referenced_id is not None
+                and referenced_id not in excluded_object_ids
+                and referenced_id not in included
+            ):
                 included.add(referenced_id)
                 pending.append(referenced_id)
 
@@ -1288,10 +1316,16 @@ def _candidate_submission_readiness(
             detail=f"Curation candidate {candidate.id} is missing its draft payload",
         )
 
+    from src.lib.curation_workspace.workspace_layout import is_layout_hidden
+
     blocking_reasons: list[str] = []
     warnings: list[str] = []
     if candidate.candidate_metadata.get("record_retired", False):
         blocking_reasons.append("Record is retired and excluded from current results.")
+    if is_layout_hidden(candidate):
+        blocking_reasons.append(
+            "Record is hidden by this flow's Curation window layout and excluded from submission."
+        )
 
     receipt = candidate.execution_receipt
     if (receipt is not None
@@ -2525,6 +2559,43 @@ def _execute_direct_submission_attempt(
     return response_submission, action_log_entry
 
 
+def _resolve_submission_target_candidate_ids(
+    session_row: ReviewSessionModel,
+    requested_candidate_ids: Sequence[str] | None,
+    *,
+    workspace_download: bool = False,
+) -> tuple[dict[str, CurationCandidate], list[str]]:
+    """Resolve submission target candidates, rejecting explicit hidden IDs with 409."""
+
+    from src.lib.curation_workspace.workspace_layout import (
+        is_visible_candidate,
+        require_visible_candidate_for_curator_write,
+    )
+
+    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
+    if requested_candidate_ids:
+        unknown_candidate_ids = [
+            candidate_id
+            for candidate_id in requested_candidate_ids
+            if candidate_id not in candidate_map
+        ]
+        if unknown_candidate_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown candidate(s) for session: {', '.join(sorted(unknown_candidate_ids))}",
+            )
+        for candidate_id in requested_candidate_ids:
+            require_visible_candidate_for_curator_write(candidate_map[candidate_id])
+        return candidate_map, list(requested_candidate_ids)
+
+    return candidate_map, [
+        candidate_id
+        for candidate_id, candidate in candidate_map.items()
+        if is_visible_candidate(candidate)
+        and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
+    ]
+
+
 def submission_preview(
     db: Session,
     session_id: str | UUID,
@@ -2559,19 +2630,18 @@ def submission_preview(
             mode=request.mode,
             requested_target_key=request.target_key,
         )
-    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
-    target_candidate_ids = request.candidate_ids or [
-        candidate_id for candidate_id, candidate in candidate_map.items()
-        if not candidate.candidate_metadata.get("record_retired", False)
-        and (not workspace_download or candidate.status == CurationCandidateStatus.ACCEPTED)
-    ]
-    if target_candidate_ids or not workspace_download:
+    candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+        session_row,
+        request.candidate_ids,
+        workspace_download=workspace_download,
+    )
+    if target_candidate_ids:
         validation_response = validate_session(
             db,
             normalized_session_id,
             CurationSessionValidationRequest(
                 session_id=request.session_id,
-                candidate_ids=target_candidate_ids if workspace_download else request.candidate_ids,
+                candidate_ids=target_candidate_ids,
                 force=False,
             ),
             user_id=actor_user_id(actor_claims),
@@ -2579,8 +2649,28 @@ def submission_preview(
         )
         session_validation = validation_response.session_validation
         validations = {item.candidate_id: item for item in validation_response.candidate_validations}
-    else:
+        session_row = _load_session_for_validation(
+            db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
+        )
+        candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+            session_row,
+            request.candidate_ids,
+            workspace_download=workspace_download,
+        )
+    elif workspace_download:
         session_validation = None
+        validations = {}
+    else:
+        empty_snapshot = _aggregate_session_validation_snapshot(
+            session_row=session_row,
+            candidate_validations=[],
+            validated_at=datetime.now(timezone.utc),
+        )
+        session_validation = _prepared_validation_snapshot_schema(
+            session_id=session_row.id,
+            candidate_id=None,
+            snapshot=empty_snapshot,
+        )
         validations = {}
     domain_context = _build_domain_envelope_submission_context(
         db=db, user_id=actor_user_id(actor_claims),
@@ -2679,12 +2769,24 @@ def execute_submission(
             detail="Submit endpoint only supports mode 'direct_submit'",
         )
 
+    precheck_session = _load_session_for_validation(
+        db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
+    )
+    _, resolved_target_candidate_ids = _resolve_submission_target_candidate_ids(
+        precheck_session, request.candidate_ids
+    )
+    if not resolved_target_candidate_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No eligible candidates are ready for direct submission",
+        )
+
     validation_response = validate_session(
         db,
         normalized_session_id,
         CurationSessionValidationRequest(
             session_id=request.session_id,
-            candidate_ids=request.candidate_ids,
+            candidate_ids=resolved_target_candidate_ids,
             force=False,
         ),
         user_id=actor_user_id(actor_claims),
@@ -2694,11 +2796,9 @@ def execute_submission(
     session_row = _load_session_for_validation(
         db, session_id=normalized_session_id, owner_sub=actor_user_id(actor_claims)
     )
-    candidate_map = {str(candidate.id): candidate for candidate in session_row.candidates}
-    target_candidate_ids = request.candidate_ids or [
-        candidate_id for candidate_id, candidate in candidate_map.items()
-        if not candidate.candidate_metadata.get("record_retired", False)
-    ]
+    candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
+        session_row, request.candidate_ids
+    )
     domain_context = _build_domain_envelope_submission_context(
         db=db, user_id=actor_user_id(actor_claims),
         candidates=candidate_map,

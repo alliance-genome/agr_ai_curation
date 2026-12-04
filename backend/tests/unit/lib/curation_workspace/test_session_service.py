@@ -1895,6 +1895,7 @@ def test_decide_candidate_accepts_and_advances_to_next_pending(db_session):
         "accepted_candidates": 1,
         "rejected_candidates": 0,
         "manual_candidates": 0,
+        "hidden_candidates": 0,
     }
     assert response.action_log_entry.action_type == CurationActionType.CANDIDATE_ACCEPTED
     assert response.action_log_entry.previous_candidate_status == CurationCandidateStatus.PENDING
@@ -1985,6 +1986,7 @@ def test_delete_candidate_removes_candidate_children_and_updates_session(db_sess
         "accepted_candidates": 0,
         "rejected_candidates": 0,
         "manual_candidates": 0,
+        "hidden_candidates": 0,
     }
     assert response.action_log_entry.action_type == CurationActionType.CANDIDATE_DELETED
     assert response.action_log_entry.previous_candidate_status == CurationCandidateStatus.PENDING

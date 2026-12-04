@@ -631,10 +631,15 @@ def get_session_workspace(
             detail=f"Curation review session {normalized_session_id} not found",
         )
 
+    from .workspace_layout import hidden_records_payload, is_visible_candidate
+
     session = sessions[0]
     document_map, user_map = _session_context_maps(db, [session])
-    candidate_payloads = [_candidate_payload(candidate) for candidate in session.candidates
-                          if not candidate.candidate_metadata.get("record_retired", False)]
+    visible_candidates = [
+        candidate for candidate in session.candidates if is_visible_candidate(candidate)
+    ]
+    candidate_payloads = [_candidate_payload(candidate) for candidate in visible_candidates]
+    hidden_records = hidden_records_payload(session.candidates)
     from .record_retirement_service import listing, retirable_listing
     retired = listing(db, session.id)
     retirable = retirable_listing(db, session.id)
@@ -649,9 +654,16 @@ def get_session_workspace(
         review_rows.append(materialize_persisted_envelope_review_rows(
             db, envelope_id, revision=revision, active_group_ids=active_group_ids, user_id=user_id,
         ))
+    active_candidate_id = (
+        str(session.current_candidate_id)
+        if session.current_candidate_id is not None
+        and any(candidate.id == session.current_candidate_id for candidate in visible_candidates)
+        else None
+    )
     workspace = CurationWorkspacePayload(
         review_rows=review_rows,
         retired_records=retired,
+        hidden_records=hidden_records,
         retirable_records=retirable,
         session=_session_detail(db, session, document_map, user_map),
         entity_tags=[
@@ -662,14 +674,10 @@ def get_session_workspace(
             candidate_payloads
         ),
         validation_summary_projections=_workspace_validation_summary_projections(
-            session.candidates,
+            visible_candidates,
             candidate_payloads,
         ),
-        active_candidate_id=(
-            str(session.current_candidate_id)
-            if session.current_candidate_id is not None
-            else None
-        ),
+        active_candidate_id=active_candidate_id,
         queue_context=None,
         action_log=[
             action_log_entry

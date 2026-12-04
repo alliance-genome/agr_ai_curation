@@ -159,6 +159,17 @@ class CurationReviewSession(Base):
         default=0,
         server_default="0",
     )
+    hidden_candidates: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    workspace_layout: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True),
+        nullable=True,
+        default=None,
+    )
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     warnings: Mapped[list[str]] = mapped_column(
         JSONB,
@@ -221,6 +232,10 @@ class CurationReviewSession(Base):
             "AND accepted_candidates >= 0 AND rejected_candidates >= 0 "
             "AND manual_candidates >= 0",
             name="ck_curation_review_sessions_progress_nonnegative",
+        ),
+        CheckConstraint(
+            "hidden_candidates >= 0",
+            name="ck_curation_review_sessions_hidden_nonnegative",
         ),
         Index("ix_curation_sessions_status", "status"),
         Index("ix_curation_sessions_adapter_key", "adapter_key"),

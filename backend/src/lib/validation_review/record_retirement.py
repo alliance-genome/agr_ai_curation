@@ -519,6 +519,15 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
                if obj.metadata["validation_history"]["target_id"] == root.id]
     if len(matches) != 1:
         raise store.HistoryConflict("Retirement entry is not in the current source")
+    from src.lib.curation_workspace.workspace_layout import (
+        require_visible_envelope_object_for_curator_write,
+    )
+    require_visible_envelope_object_for_curator_write(
+        db,
+        envelope_id=source_envelope.envelope_id,
+        target_obj=matches[0],
+        lock_envelope=True,
+    )
     episode = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
     family = _family_removal(db, context, artifact_id, episode, source_envelope, [root.id],
                              groups=groups, origin="curator")

@@ -68,6 +68,18 @@ def listing(db, session_id):
 
 def retirable_listing(db, session_id):
     """Active extracted records in this session that have a saved review plan and can be retired."""
+    from .models import CurationCandidate
+    from .workspace_layout import has_persisted_layout_hidden
+
+    hidden_object_keys = {
+        (candidate.envelope_id, candidate.object_id)
+        for candidate in db.scalars(
+            select(CurationCandidate).where(CurationCandidate.session_id == session_id)
+        )
+        if candidate.envelope_id is not None
+        and candidate.object_id is not None
+        and has_persisted_layout_hidden(candidate)
+    }
     result = []
     for row in db.scalars(select(DomainEnvelopeModel).where(DomainEnvelopeModel.session_id == session_id)):
         ref = row.envelope_json.get("metadata", {}).get("validation_history")
@@ -87,6 +99,8 @@ def retirable_listing(db, session_id):
         if plan_id is None:
             continue
         for record in active_records(db, artifact_id):
+            if (row.envelope_id, record["object_id"]) in hidden_object_keys:
+                continue
             result.append({
                 "envelope_id": row.envelope_id,
                 "object_id": record["object_id"],
@@ -330,6 +344,40 @@ def restore(envelope_id, *, owner_id, request, groups):
 
 
 def retire(envelope_id, *, owner_id, request, groups):
+    from .models import CurationCandidate
+    from .workspace_layout import require_visible_candidate_for_curator_write
+
+    with store.SessionLocal() as db:
+        row, envelope, _, _ = binding(db, envelope_id, owner_id)
+        if row is not None and row.session_id is not None:
+            target_id_str = str(request.target_id)
+            target_obj = next(
+                (
+                    obj
+                    for obj in envelope.extracted_objects
+                    if str(((obj.metadata or {}).get("validation_history") or {}).get("target_id") or "")
+                    == target_id_str
+                ),
+                None,
+            )
+            if target_obj is not None:
+                object_ids = [
+                    value
+                    for value in (target_obj.object_id, target_obj.pending_ref_id)
+                    if value is not None
+                ]
+                if object_ids:
+                    matching_candidates = list(
+                        db.scalars(
+                            select(CurationCandidate).where(
+                                CurationCandidate.session_id == row.session_id,
+                                CurationCandidate.envelope_id == row.envelope_id,
+                                CurationCandidate.object_id.in_(object_ids),
+                            )
+                        )
+                    )
+                    for candidate in matching_candidates:
+                        require_visible_candidate_for_curator_write(candidate)
     return _run_curator_lifecycle(
         envelope_id,
         owner_id=owner_id,
@@ -357,7 +405,8 @@ def materialize_restored_candidate(db, envelope, revision, target_id, *, groups)
         return
     obj = next(obj for obj in envelope.extracted_objects if obj.metadata["validation_history"]["target_id"] == target_id)
     object_id = obj.object_id or obj.pending_ref_id
-    if db.scalar(select(CurationCandidate.id).where(CurationCandidate.envelope_id == envelope.envelope_id,
+    if db.scalar(select(CurationCandidate.id).where(CurationCandidate.session_id == row.session_id,
+                                                   CurationCandidate.envelope_id == envelope.envelope_id,
                                                    CurationCandidate.object_id == object_id)) is not None:
         return
     # Called by the validator adapter while it publishes a recorded

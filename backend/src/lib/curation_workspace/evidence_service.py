@@ -80,8 +80,20 @@ def recompute_evidence(
     The supplied session is flushed but never committed or rolled back here.
     """
 
+    from src.lib.curation_workspace.workspace_layout import (
+        is_visible_candidate,
+        require_visible_candidate_for_curator_write,
+    )
+
     session = _load_session_for_mutation(db, request.session_id, owner_sub=current_user_id)
     target_candidates = _selected_candidates(session, request.candidate_ids)
+    if request.candidate_ids:
+        for candidate in target_candidates:
+            require_visible_candidate_for_curator_write(candidate)
+    else:
+        target_candidates = [
+            candidate for candidate in target_candidates if is_visible_candidate(candidate)
+        ]
     now = datetime.now(timezone.utc)
 
     updated_rows: list[EvidenceRecordModel] = []
@@ -182,6 +194,11 @@ def create_manual_evidence(
 
     session = _load_session_for_mutation(db, request.session_id, owner_sub=actor_user_id(actor_claims))
     candidate = _candidate_in_session(session, request.candidate_id)
+    from src.lib.curation_workspace.workspace_layout import (
+        require_visible_candidate_for_curator_write,
+    )
+
+    require_visible_candidate_for_curator_write(candidate)
     field_keys = _normalized_string_list(request.field_keys, field_name="field_keys")
     field_group_keys = _normalized_string_list(
         request.field_group_keys,
@@ -273,6 +290,11 @@ def resolve_evidence(
 
     session = _load_session_for_mutation(db, request.session_id, owner_sub=current_user_id)
     candidate = _candidate_in_session(session, request.candidate_id)
+    from src.lib.curation_workspace.workspace_layout import (
+        require_visible_candidate_for_curator_write,
+    )
+
+    require_visible_candidate_for_curator_write(candidate)
     field_key = _normalized_optional_string(request.field_key, field_name="field_key")
 
     if request.replace_existing and field_key is None:

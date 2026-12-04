@@ -695,6 +695,7 @@ class CurationSessionProgress(CurationWorkspaceBaseModel):
     accepted_candidates: int = Field(default=0, ge=0)
     rejected_candidates: int = Field(default=0, ge=0)
     manual_candidates: int = Field(default=0, ge=0)
+    hidden_candidates: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def validate_progress(self) -> "CurationSessionProgress":
@@ -1928,6 +1929,44 @@ class CurationSessionSummary(CurationWorkspaceBaseModel):
     )
 
 
+class CurationWorkspaceLayout(CurationWorkspaceBaseModel):
+    """Resolved column layout persisted on a review session at flow handoff."""
+
+    columns: list[str] = Field(
+        default_factory=list,
+        description="Ordered grid field paths displayed after the pinned Object column",
+    )
+
+
+class CurationLayoutHiddenBy(CurationWorkspaceBaseModel):
+    """Exact-match rule that hid a candidate during flow handoff."""
+
+    field_label: str = Field(description="Curator-facing field label of the matching rule")
+    value: str = Field(description="Rule value that matched this record")
+
+
+class CurationHiddenRecord(CurationWorkspaceBaseModel):
+    """Read-only summary of a candidate hidden by the flow's Curation window layout."""
+
+    candidate_id: str = Field(description="Hidden candidate identifier")
+    display_label: Optional[str] = Field(
+        default=None,
+        description="Object label shown in the read-only hidden records list",
+    )
+    layout_hidden_by: Optional[CurationLayoutHiddenBy] = Field(
+        default=None,
+        description="Rule label and value that hid this record",
+    )
+    envelope_id: Optional[str] = Field(
+        default=None,
+        description="Source domain envelope identifier, preserved for benchmark export options",
+    )
+    envelope_revision: Optional[int] = Field(
+        default=None,
+        description="Source domain envelope revision",
+    )
+
+
 class CurationReviewSession(CurationSessionSummary):
     """Detailed review session payload used by workspace responses and mutations."""
 
@@ -1936,6 +1975,10 @@ class CurationReviewSession(CurationSessionSummary):
         description="Export target keys and format labels available from the review workspace",
     )
     session_version: int = Field(default=1, ge=1, description="Monotonic session version")
+    workspace_layout: Optional[CurationWorkspaceLayout] = Field(
+        default=None,
+        description="Resolved column layout applied at flow handoff, or null for the default full view",
+    )
     execution_receipts: list[AgentExecutionReceipt] = Field(default_factory=list)
     extraction_results: list[CurationExtractionResultRecord] = Field(
         default_factory=list,
@@ -1964,6 +2007,7 @@ class CurationWorkspace(CurationWorkspaceBaseModel):
 
     review_rows: list[DomainEnvelopeReviewRowsResponse] = Field(default_factory=list)
     retired_records: list[dict[str, Any]] = Field(default_factory=list)
+    hidden_records: list[CurationHiddenRecord] = Field(default_factory=list)
     retirable_records: list[dict[str, Any]] = Field(default_factory=list)
     session: CurationReviewSession = Field(description="Detailed review session payload")
     entity_tags: list[CurationEntityTag] = Field(

@@ -15,7 +15,33 @@ from src.lib.flows.profile_projection import profile_projection_fields
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
 from src.schemas.flows import FlowDefinition
 from src.lib.flows.export_fields import packaged_export_fields, profile_export_fields, source_catalog
+from src.lib.flows.curation_layout import (
+    CURATION_HANDOFF_AGENT_ID,
+    CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
+    CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON,
+    curation_layout_findings,
+)
 from src.lib.flows.selected_export import selection_errors
+
+
+def _is_system_extraction_agent(agent_id: str) -> bool:
+    """True when a built-in system agent can produce structured extraction results."""
+
+    if agent_id in {"task_input", CURATION_HANDOFF_AGENT_ID, "curation_prep"}:
+        return False
+    from src.lib.config.agent_loader import canonical_system_agent_key, list_agents
+
+    for agent in list_agents():
+        if agent_id not in {canonical_system_agent_key(agent), agent.agent_id}:
+            continue
+        category = str(agent.category or "").strip().lower()
+        subcategory = str(agent.subcategory or "").strip().lower()
+        if "extract" in category or "extract" in subcategory:
+            return True
+        if agent.curation and (agent.curation.adapter_key or agent.curation.domain_pack_id):
+            return True
+        return False
+    return False
 
 
 def profile_projection_findings(
@@ -26,6 +52,7 @@ def profile_projection_findings(
     graph = project_executable_flow_graph(definition, raise_on_invalid=False)
     nodes = {node.id: node for node in definition.nodes}
     findings: list[AuthoringValidationFinding] = []
+    resolved_profiles: dict[str, Any] = {}
 
     def finding(output_id: str, code: str, message: str, severity: FindingSeverity = "error") -> None:
         findings.append(AuthoringValidationFinding(
@@ -50,7 +77,11 @@ def profile_projection_findings(
                 packaged = not nodes[source_id].data.agent_id.startswith("ca_") or packaged
                 if packaged:
                     fields = packaged_export_fields(nodes[source_id].data.agent_id)
-                    source_catalogs[source_id] = source_catalog(fields)
+                    source_catalogs[source_id] = source_catalog(
+                        fields,
+                        curation_layout_supported=False,
+                        curation_layout_unsupported_reason=CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
+                    )
                 continue
             receipt = AgentExecutionReceipt.model_validate(entry["execution_receipt"])
             if receipt.output_contract.output_mode == "unprofiled_generic":
@@ -58,8 +89,18 @@ def profile_projection_findings(
             if receipt.output_contract.output_mode == "domain":
                 packaged = True
             if receipt.output_contract.generic_profile_ref is None:
+                is_domain = receipt.output_contract.output_mode == "domain"
                 fields = packaged_export_fields(nodes[source_id].data.agent_id, entry) if packaged else []
-                source_catalogs[source_id] = source_catalog(fields, entry["execution_receipt"])
+                source_catalogs[source_id] = source_catalog(
+                    fields,
+                    entry["execution_receipt"],
+                    curation_layout_supported=False,
+                    curation_layout_unsupported_reason=(
+                        CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON
+                        if is_domain
+                        else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                    ),
+                )
                 if fields:
                     entry["projection_catalog"] = source_catalogs[source_id]
                     entry["projection_fields"] = source_catalogs[source_id]["fields"]
@@ -71,8 +112,16 @@ def profile_projection_findings(
                 profile = resolve_receipt_profile(db, receipt)
                 if profile is None:
                     raise ValueError("Saved profile is unavailable")
-                fields = profile_export_fields(profile_projection_fields(profile.contract))
-                source_catalogs[source_id] = source_catalog(fields, entry["execution_receipt"])
+                resolved_profiles[source_id] = profile
+                fields = profile_export_fields(
+                    profile_projection_fields(profile.contract),
+                    contract=profile.contract,
+                )
+                source_catalogs[source_id] = source_catalog(
+                    fields,
+                    entry["execution_receipt"],
+                    curation_layout_supported=True,
+                )
                 entry["projection_catalog"] = source_catalogs[source_id]
                 entry["projection_fields"] = source_catalogs[source_id]["fields"]
                 for field in fields:
@@ -150,4 +199,104 @@ def profile_projection_findings(
                             "The selected sources are checked before export; profile-bound sources must declare a scalar number.", "warning")
                 else:
                     finding(output.id, "incompatible_projection_field_type", f"Numeric predicate field '{filter_spec.field_ref}' is not a scalar number in the saved profile.")
+
+    handoff_nodes = [
+        node for node in definition.nodes
+        if node.data.agent_id == CURATION_HANDOFF_AGENT_ID
+    ]
+    if handoff_nodes:
+        ordered_control = list(graph.ordered_control_node_ids)
+        handoff_catalogs: dict[str, dict[str, Any]] = {}
+        handoff_source_kinds: dict[str, str] = {}
+        earlier_candidate_ids: list[str] = []
+        seen_earlier: set[str] = set()
+        for handoff in handoff_nodes:
+            if handoff.id not in ordered_control:
+                continue
+            for candidate_id in ordered_control[: ordered_control.index(handoff.id)]:
+                if candidate_id not in seen_earlier:
+                    seen_earlier.add(candidate_id)
+                    earlier_candidate_ids.append(candidate_id)
+
+        for source_id in earlier_candidate_ids:
+            source_node = nodes.get(source_id)
+            if source_node is None:
+                continue
+            agent_id = source_node.data.agent_id
+            if agent_id in {"task_input", CURATION_HANDOFF_AGENT_ID, "curation_prep"}:
+                continue
+
+            if agent_id.startswith("ca_"):
+                entry = entries.get(source_id)
+                if not entry:
+                    handoff_source_kinds[source_id] = "custom_profile_unavailable"
+                    continue
+                receipt = AgentExecutionReceipt.model_validate(entry["execution_receipt"])
+                if receipt.output_contract.output_state != "structured_extraction":
+                    continue
+                if (
+                    receipt.output_contract.output_mode == "profile_bound_generic"
+                    and receipt.output_contract.generic_profile_ref is not None
+                ):
+                    try:
+                        profile = resolved_profiles.get(source_id)
+                        if profile is None:
+                            if db is None:
+                                raise ValueError("Saved profile database is unavailable")
+                            profile = resolve_receipt_profile(db, receipt)
+                            if profile is None:
+                                raise ValueError("Saved profile is unavailable")
+                            resolved_profiles[source_id] = profile
+                        fields = profile_export_fields(
+                            profile_projection_fields(profile.contract),
+                            contract=profile.contract,
+                        )
+                        catalog = source_catalog(
+                            fields,
+                            entry["execution_receipt"],
+                            curation_layout_supported=True,
+                        )
+                        entry["projection_catalog"] = catalog
+                        entry["projection_fields"] = catalog["fields"]
+                        handoff_catalogs[source_id] = catalog
+                        handoff_source_kinds[source_id] = "custom_profile"
+                    except ValueError:
+                        handoff_source_kinds[source_id] = "custom_profile_unavailable"
+                else:
+                    is_domain = receipt.output_contract.output_mode == "domain"
+                    fields = packaged_export_fields(agent_id, entry) if is_domain else []
+                    catalog = source_catalog(
+                        fields,
+                        entry["execution_receipt"],
+                        curation_layout_supported=False,
+                        curation_layout_unsupported_reason=(
+                            CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON
+                            if is_domain
+                            else CURATION_LAYOUT_UNPROFILED_UNSUPPORTED_REASON
+                        ),
+                    )
+                    handoff_catalogs[source_id] = catalog
+                    handoff_source_kinds[source_id] = (
+                        "built_in" if is_domain else "unprofiled_generic"
+                    )
+            elif _is_system_extraction_agent(agent_id):
+                fields = packaged_export_fields(agent_id)
+                catalog = source_catalog(
+                    fields,
+                    curation_layout_supported=False,
+                    curation_layout_unsupported_reason=CURATION_LAYOUT_BUILT_IN_UNSUPPORTED_REASON,
+                )
+                handoff_catalogs[source_id] = catalog
+                handoff_source_kinds[source_id] = "built_in"
+
+        if catalogs is not None:
+            catalogs.update(handoff_catalogs)
+        findings.extend(
+            curation_layout_findings(
+                definition,
+                graph=graph,
+                source_catalogs=handoff_catalogs,
+                source_kinds=handoff_source_kinds,
+            )
+        )
     return findings

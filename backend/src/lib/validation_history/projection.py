@@ -825,12 +825,16 @@ def refresh_workspace_projection(db, envelope, revision):
     from src.lib.curation_workspace.session_persistence import _apply_candidate_progress_counts
     from src.lib.curation_workspace.models import CurationCandidate
     from src.lib.curation_workspace.session_ownership import load_session_for_system
+    from src.lib.curation_workspace.workspace_layout import (
+        count_hidden_candidates,
+        is_visible_candidate,
+    )
     session = load_session_for_system(db, row.session_id)
     candidates = list(db.scalars(select(CurationCandidate).where(CurationCandidate.session_id == row.session_id)))
-    _apply_candidate_progress_counts(session, [item for item in candidates
-        if not item.candidate_metadata.get("record_retired", False)])
+    _apply_candidate_progress_counts(session, [item for item in candidates if is_visible_candidate(item)])
+    session.hidden_candidates = count_hidden_candidates(candidates)
     if session.current_candidate_id is not None and not any(
-            item.id == session.current_candidate_id and not item.candidate_metadata.get("record_retired", False)
+            item.id == session.current_candidate_id and is_visible_candidate(item)
             for item in candidates):
         session.current_candidate_id = None
     db.flush()
