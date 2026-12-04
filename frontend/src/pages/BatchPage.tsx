@@ -360,7 +360,7 @@ export function mapBatchDocument(doc: BatchDocumentResponse): BatchDocument {
 
 const BATCH_LIFECYCLE_STATUSES = ['pending', 'running', 'completed', 'cancelled'] as const;
 
-function parseCreatedBatchResponse(value: unknown): BatchResponse {
+export function parseCreatedBatchResponse(value: unknown): BatchResponse {
   if (!isRecord(value)) {
     throw new Error('Batch creation response omitted required batch details');
   }
@@ -370,6 +370,31 @@ function parseCreatedBatchResponse(value: unknown): BatchResponse {
   if (!Array.isArray(value.documents)) {
     throw new Error('Batch creation response omitted or corrupted the canonical documents field');
   }
+  const documents: BatchDocumentResponse[] = value.documents.map((rawDoc, index) => {
+    const rowContext = `Batch creation response document[${index}]`;
+    if (!isRecord(rawDoc)) {
+      throw new Error(`${rowContext} must be an object`);
+    }
+    const rowId = requireBatchEventString(rawDoc.id, 'id', rowContext);
+    const rowDocumentId = requireBatchEventString(rawDoc.document_id, 'document_id', rowContext);
+    const rowPosition = requireBatchEventNumber(rawDoc.position, 'position', rowContext);
+    const rowStatus = requireBatchEventEnum(rawDoc.status, DOCUMENT_STATUSES, 'status', rowContext);
+    const rowResultFiles = requireBatchResultFiles(rawDoc.result_files, rowDocumentId);
+    if (
+      rawDoc.output_branches !== undefined
+      && !(Array.isArray(rawDoc.output_branches) && rawDoc.output_branches.every(isBatchOutputBranch))
+    ) {
+      throw new Error(`${rowContext} has corrupted output_branches`);
+    }
+    return {
+      ...(rawDoc as unknown as BatchDocumentResponse),
+      id: rowId,
+      document_id: rowDocumentId,
+      position: rowPosition,
+      status: rowStatus,
+      result_files: rowResultFiles,
+    };
+  });
   const totalDocuments = requireBatchEventNumber(value.total_documents, 'total_documents', 'Batch creation response');
   const completedDocuments = requireBatchEventNumber(value.completed_documents, 'completed_documents', 'Batch creation response');
   const failedDocuments = requireBatchEventNumber(value.failed_documents, 'failed_documents', 'Batch creation response');
@@ -389,7 +414,7 @@ function parseCreatedBatchResponse(value: unknown): BatchResponse {
     review_pending_documents: reviewPendingDocuments,
     review_exhausted_documents: reviewExhaustedDocuments,
     interrupted_documents: interruptedDocuments,
-    documents: value.documents as BatchDocumentResponse[],
+    documents,
   };
 }
 
@@ -470,11 +495,24 @@ const BatchPage: React.FC = () => {
     totalCount: selectedDocuments.length,
   });
 
+  // Keep latest hydrated documents available to SSE audit handlers without tearing down EventSource
+  const batchDocumentsRef = useRef<BatchDocument[]>(batchState.documents);
+  batchDocumentsRef.current = batchState.documents;
+
   // Per-paper ready files & Reading selection state in Batch Setup
   const [filesByDocId, setFilesByDocId] = useState<Record<string, SetupDocumentFilesState>>({});
   const [selectedFileIdsByDocId, setSelectedFileIdsByDocId] = useState<Record<string, string[]>>({});
   const [clearedBySupplementsOnlyDocIds, setClearedBySupplementsOnlyDocIds] = useState<Set<string>>(() => new Set());
   const [isStartingBatch, setIsStartingBatch] = useState(false);
+
+  // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
+  const recentBatchRequestSeqRef = useRef(0);
+  const recentBatchAbortControllerRef = useRef<AbortController | null>(null);
+  const invalidatePendingRecentBatchRequest = useCallback(() => {
+    recentBatchRequestSeqRef.current += 1;
+    recentBatchAbortControllerRef.current?.abort();
+    recentBatchAbortControllerRef.current = null;
+  }, []);
 
   // Expanded "Read:" provenance rows keyed by batch document ID
   const [expandedReadDocIds, setExpandedReadDocIds] = useState<Record<string, boolean>>({});
@@ -527,8 +565,9 @@ const BatchPage: React.FC = () => {
       }
       controllers.clear();
       requestedIds.clear();
+      invalidatePendingRecentBatchRequest();
     };
-  }, []);
+  }, [invalidatePendingRecentBatchRequest]);
 
   const loadDocumentFiles = useCallback(async (docId: string) => {
     const existingController = fileFetchControllersRef.current.get(docId);
@@ -921,7 +960,8 @@ const BatchPage: React.FC = () => {
             const docStatus = requireBatchEventEnum(data.status, DOCUMENT_STATUSES, 'status', data.type);
             const docId = requireBatchEventString(data.document_id, 'document_id', data.type);
             const docPosition = requireBatchEventNumber(data.position, 'position', data.type);
-            const docTitle = `Document ${docPosition + 1}`; // Default title
+            const docTitle = batchDocumentsRef.current.find((doc) => doc.document_id === docId)?.title
+              || `Document ${docPosition + 1}`;
             const resultFiles = requireBatchResultFiles(data.result_files, docId);
             const branches = data.output_branches;
             if (branches !== undefined && !(Array.isArray(branches) && branches.every(isBatchOutputBranch))) {
@@ -1280,6 +1320,7 @@ const BatchPage: React.FC = () => {
       selected_file_ids: selectedFileIdsByDocId[doc.document_id] ?? [],
     }));
 
+    invalidatePendingRecentBatchRequest();
     setIsStartingBatch(true);
 
     try {
@@ -1519,14 +1560,26 @@ const BatchPage: React.FC = () => {
     if (isStartingBatch) {
       return;
     }
+    invalidatePendingRecentBatchRequest();
+    const requestSeq = recentBatchRequestSeqRef.current;
+    const controller = new AbortController();
+    recentBatchAbortControllerRef.current = controller;
+
     try {
       const response = await fetch(`/api/batches/${batchId}`, {
         credentials: 'include',
+        signal: controller.signal,
       });
+      if (requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       if (!response.ok) {
         throw new Error('Failed to load batch');
       }
       const batch: BatchResponse = await response.json();
+      if (requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
 
       setExpandedReadDocIds({});
       // Set the active batch ID for downloads
@@ -1550,12 +1603,19 @@ const BatchPage: React.FC = () => {
       // Load saved audit events from localStorage
       replaceAuditEvents(loadAuditEventsFromStorage(batchId));
     } catch (error) {
+      if (requestSeq !== recentBatchRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
       console.error('Error loading batch:', error);
       setSnackbar({
         open: true,
         message: 'Failed to load batch details',
         severity: 'error',
       });
+    } finally {
+      if (recentBatchAbortControllerRef.current === controller) {
+        recentBatchAbortControllerRef.current = null;
+      }
     }
   };
 
@@ -2342,6 +2402,7 @@ const BatchPage: React.FC = () => {
           variant="outlined"
           startIcon={<AddIcon />}
           onClick={() => {
+            invalidatePendingRecentBatchRequest();
             setActiveBatchId(null);
             setExpandedReadDocIds({});
             setFilesByDocId({});

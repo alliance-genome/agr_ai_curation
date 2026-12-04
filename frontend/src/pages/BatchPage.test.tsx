@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import BatchPage, { mapBatchDocument, readBatchSetAside, requireBatchResultFiles } from './BatchPage'
+import BatchPage, { mapBatchDocument, parseCreatedBatchResponse, readBatchSetAside, requireBatchResultFiles } from './BatchPage'
 import { DEFAULT_FLOW_LIST_PAGE_SIZE } from '@/services/agentStudioService'
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache'
 import { submitFeedback } from '@/services/feedbackService'
@@ -974,7 +974,7 @@ describe('BatchPage', () => {
       })
 
       expect(await screen.findByTestId('audit-warning'))
-        .toHaveTextContent('Document 1: 1 record set aside by review, not in the file')
+        .toHaveTextContent('Alpha paper: 1 record set aside by review, not in the file')
       expect(await screen.findByText('Finished, 1 record set aside, not in the file')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '1 record set aside' })).toBeInTheDocument()
       expect(screen.queryByText(/set aside in \d+ papers/)).not.toBeInTheDocument()
@@ -1562,7 +1562,7 @@ describe('BatchPage', () => {
 
       expect(screen.queryByTestId('audit-event-DOMAIN_SKIPPED')).not.toBeInTheDocument()
       expect(screen.getByTestId('audit-event-TOOL_COMPLETE')).toHaveTextContent(
-        'Skipped: Document 2 (No files selected)',
+        'Skipped: Beta paper (No files selected)',
       )
 
       // 2) Omitted files_read in document_provenance preserves existing Read: summary,
@@ -1721,6 +1721,156 @@ describe('BatchPage', () => {
 
       expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
       expect(screen.getByText('Flow: Authoritative Server Flow')).toBeInTheDocument()
+    })
+
+    it('invalidates an in-flight Recent Batch GET when Start Batch begins so a stale response cannot overwrite the new batch', async () => {
+      let resolveRecentBatch!: (response: Response) => void
+      const recentBatchPromise = new Promise<Response>((resolve) => {
+        resolveRecentBatch = resolve
+      })
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [{
+              id: 'flow-1', user_id: 7, name: 'Evidence Flow', description: 'Flow 1',
+              step_count: 2, execution_count: 1, last_executed_at: null,
+              created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+            }],
+            total: 1, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-1/validate-batch') {
+          return Promise.resolve(jsonResponse({ valid: true, errors: [] }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          return Promise.resolve(jsonResponse({
+            id: 'batch-fresh-run',
+            flow_id: 'flow-1',
+            flow_name: 'Evidence Flow',
+            status: 'running',
+            total_documents: 1,
+            completed_documents: 0,
+            failed_documents: 0,
+            skipped_documents: 0,
+            review_pending_documents: 0,
+            review_exhausted_documents: 0,
+            interrupted_documents: 0,
+            created_at: '2026-04-03T00:00:00Z',
+            started_at: '2026-04-03T00:00:01Z',
+            completed_at: null,
+            documents: [{
+              id: 'bd-fresh', document_id: 'doc-1', document_title: 'Alpha paper', position: 0,
+              status: 'pending', selected_file_ids: ['doc-1-main'], files_read: null, skip_reason: null, result_files: [],
+            }],
+          }))
+        }
+        if (url === '/api/batches') {
+          return Promise.resolve(jsonResponse({
+            batches: [{
+              id: 'batch-stale-history', flow_id: 'flow-old', flow_name: 'Stale History Run', status: 'completed',
+              total_documents: 1, completed_documents: 1, failed_documents: 0, skipped_documents: 0,
+              review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
+              created_at: '2026-04-01T00:00:00Z',
+            }],
+          }))
+        }
+        if (url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        if (url === '/api/batches/batch-stale-history') {
+          return recentBatchPromise
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+      expect(await screen.findByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
+      await selectValidFlow()
+
+      // Click a recent batch (leaves GET /api/batches/batch-stale-history in flight), then click Start Batch
+      fireEvent.click(await screen.findByText('Stale History Run'))
+      fireEvent.click(screen.getByRole('button', { name: 'Start Batch' }))
+
+      expect(await screen.findByText('Progress')).toBeInTheDocument()
+      expect(screen.getByText('Alpha paper')).toBeInTheDocument()
+      expect(screen.getByTestId('audit-event-SUPERVISOR_START')).toHaveTextContent(
+        'Starting batch processing: 1 documents',
+      )
+
+      // Stale recent-batch GET now resolves — must be ignored cleanly
+      await act(async () => {
+        resolveRecentBatch(jsonResponse({
+          id: 'batch-stale-history',
+          flow_id: 'flow-old',
+          flow_name: 'Stale History Run',
+          status: 'completed',
+          total_documents: 1,
+          completed_documents: 1,
+          failed_documents: 0,
+          skipped_documents: 0,
+          review_pending_documents: 0,
+          review_exhausted_documents: 0,
+          interrupted_documents: 0,
+          created_at: '2026-04-01T00:00:00Z',
+          documents: [{
+            id: 'bd-stale', document_id: 'doc-stale', document_title: 'Stale paper', position: 0,
+            status: 'completed', result_files: [],
+          }],
+        }))
+      })
+
+      expect(screen.getByText('Progress')).toBeInTheDocument()
+      expect(screen.getByText('Alpha paper')).toBeInTheDocument()
+      expect(screen.queryByText('Stale paper')).not.toBeInTheDocument()
+      expect(screen.queryByText('Batch Complete')).not.toBeInTheDocument()
+      expect(screen.getByTestId('audit-event-SUPERVISOR_START')).toHaveTextContent(
+        'Starting batch processing: 1 documents',
+      )
+    })
+
+    it('validates each document row inside parseCreatedBatchResponse and rejects malformed rows', () => {
+      const validBase = {
+        id: 'batch-1',
+        flow_id: 'flow-1',
+        status: 'pending',
+        total_documents: 1,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        documents: [{
+          id: 'bd-1',
+          document_id: 'doc-1',
+          position: 0,
+          status: 'pending',
+          result_files: [],
+        }],
+      }
+
+      expect(parseCreatedBatchResponse(validBase).documents).toHaveLength(1)
+
+      expect(() => parseCreatedBatchResponse({
+        ...validBase,
+        documents: [{ id: 'bd-1', document_id: 'doc-1', position: 0, status: 'pending' }],
+      })).toThrow('omitted or corrupted the canonical result_files manifest')
+
+      expect(() => parseCreatedBatchResponse({
+        ...validBase,
+        documents: [{ id: 'bd-1', document_id: 'doc-1', position: 0, status: 'bogus', result_files: [] }],
+      })).toThrow('Batch creation response document[0] event omitted or corrupted the canonical status field')
+
+      expect(() => parseCreatedBatchResponse({
+        ...validBase,
+        documents: [null],
+      })).toThrow('Batch creation response document[0] must be an object')
     })
   })
 })
