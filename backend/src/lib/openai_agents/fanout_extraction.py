@@ -783,6 +783,9 @@ class FanoutExtraction:
         else:
             run_input = list(self._planner_result.to_input_list())
         run_input.append({"role": "user", "content": message})
+        from .stable_prompts import require_measurement_wrapper_installed
+
+        require_measurement_wrapper_installed(self.planner_agent)
         with tool_surface_trace_attributes(self.surface):
             result = Runner.run_streamed(
                 self.planner_agent,

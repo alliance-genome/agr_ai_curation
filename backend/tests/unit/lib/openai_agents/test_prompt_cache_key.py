@@ -313,7 +313,9 @@ def test_specialist_validator_and_formatter_key_is_stable_across_documents(monke
     first = build("doc-1")
     second = build("doc-2")
 
-    assert first.instructions != second.instructions
+    assert first.instructions == second.instructions
+    assert first.run_developer_context == "Document doc-1"
+    assert second.run_developer_context == "Document doc-2"
     assert _key(first.model_settings) == _key(second.model_settings)
     assert _key(first.model_settings).startswith("allele_validation:")
 

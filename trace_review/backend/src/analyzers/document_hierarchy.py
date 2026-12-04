@@ -7,7 +7,7 @@ to show how the document was structured for search/retrieval.
 """
 import re
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +33,6 @@ class DocumentHierarchyAnalyzer:
             - sections: Detailed section breakdown with subsections
             - raw_hierarchy_text: The raw hierarchy text from instructions
         """
-        # Extract raw_trace if wrapped
-        raw_trace = trace.get("raw_trace", trace)
-
         # Find PDF specialist generation to extract instructions
         pdf_instructions = cls._find_pdf_specialist_instructions(observations)
 
@@ -73,20 +70,66 @@ class DocumentHierarchyAnalyzer:
         }
 
     @classmethod
-    def _find_pdf_specialist_instructions(cls, observations: List[Dict]) -> Optional[str]:
-        """Find and return PDF specialist instructions from observations.
+    def _extract_developer_texts(cls, obs: Dict) -> List[str]:
+        """Extract text from developer-role input messages (Layout U, v0.13.0+)."""
+        obs_input = obs.get("input")
+        if isinstance(obs_input, dict):
+            obs_input = obs_input.get("input") or obs_input.get("messages")
+        if not isinstance(obs_input, list):
+            return []
 
-        Uses two-pass strategy:
+        texts: List[str] = []
+        for item in obs_input:
+            if not isinstance(item, dict) or item.get("role") != "developer":
+                continue
+            content = item.get("content")
+            if isinstance(content, str) and content.strip():
+                texts.append(content)
+            elif isinstance(content, list):
+                block_texts = [
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text").strip()
+                ]
+                if block_texts:
+                    texts.append("\n".join(block_texts))
+        return texts
+
+    @classmethod
+    def _observation_context_text(cls, obs: Dict) -> str:
+        """Combine Layout U developer input messages with instructions fallback."""
+        meta = obs.get("metadata") or {}
+        instructions = meta.get("instructions")
+        parts: List[str] = list(cls._extract_developer_texts(obs))
+        if isinstance(instructions, str) and instructions.strip():
+            parts.append(instructions)
+        return "\n\n".join(parts)
+
+    @classmethod
+    def _has_document_context(cls, text: str) -> bool:
+        return bool(
+            text and (
+                "## Document Structure" in text
+                or "## Document Sections" in text
+            )
+        )
+
+    @classmethod
+    def _find_pdf_specialist_instructions(cls, observations: List[Dict]) -> Optional[str]:
+        """Find and return PDF specialist document context from observations.
+
+        Uses two-pass strategy across Layout U developer input messages and the
+        historical ``metadata.instructions`` fallback:
         1. First pass: Look for observations with PDF specialist tools (most reliable)
-        2. Second pass: Fall back to checking instructions content
+        2. Second pass: Fall back to checking developer input / instructions content
         """
         # First pass: Look for PDF specialist by tools (most reliable)
+        first_pdf_context: Optional[str] = None
         for obs in observations:
             if obs.get("type") != "GENERATION":
                 continue
 
             meta = obs.get("metadata") or {}
-            instructions = meta.get("instructions", "")
 
             # Check for PDF specialist tools
             tools = meta.get("tools") or []
@@ -94,19 +137,23 @@ class DocumentHierarchyAnalyzer:
 
             # PDF specialist has search_document and read_section tools
             if "search_document" in tool_names or "read_section" in tool_names:
-                return instructions
+                context_text = cls._observation_context_text(obs)
+                if cls._has_document_context(context_text):
+                    return context_text
+                if first_pdf_context is None and context_text:
+                    first_pdf_context = context_text
 
-        # Second pass: Fall back to instructions content check
+        if first_pdf_context is not None:
+            return first_pdf_context
+
+        # Second pass: Fall back to developer input / instructions content check
         for obs in observations:
             if obs.get("type") != "GENERATION":
                 continue
 
-            meta = obs.get("metadata") or {}
-            instructions = meta.get("instructions", "")
-
-            # Check for Document Structure section in instructions
-            if instructions and "## Document Structure" in instructions:
-                return instructions
+            context_text = cls._observation_context_text(obs)
+            if cls._has_document_context(context_text):
+                return context_text
 
         return None
 

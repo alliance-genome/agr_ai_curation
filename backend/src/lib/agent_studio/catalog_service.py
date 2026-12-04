@@ -47,6 +47,7 @@ from src.lib.prompts.assembly import (
     prompt_templates_for_bundle,
 )
 from src.lib.prompts.context import bind_prompt_run, set_pending_prompts
+from src.lib.openai_agents.stable_prompts import StablePromptAgent
 from src.lib.openai_agents.tool_result_bounds import RESULT_VIEW_ARGUMENTS, bounded_json_result, canonical_json, full_tool_results_are_requested, invalid_cursor, result_view_schema_properties
 
 # Config-driven registry builder (loads metadata from YAML definitions)
@@ -2032,9 +2033,6 @@ def _build_runtime_context(
         if context_text:
             parts.append(context_text)
 
-    if "record_evidence" in canonical_tool_ids:
-        parts.append(_RECORD_EVIDENCE_RUNTIME_NOTE)
-
     parts.extend(_additional_runtime_contexts(runtime_kwargs))
 
     return "\n\n".join(part.strip() for part in parts if part and str(part).strip())
@@ -2095,13 +2093,14 @@ def validate_active_agent_output_schemas(db: Any) -> None:
 
 
 @dataclass(eq=False)
-class CatalogAgent(Agent):
+class CatalogAgent(StablePromptAgent):
     """SDK agent built from an agents-table row.
 
     Tools read the running agent's identity through ``ToolContext.agent``,
     which is a clone whenever the run's starting agent is cloned (Sentry's
     runner wrappers clone it). ``Agent.clone()`` keeps only dataclass fields,
-    so that identity is declared here. ``eq=False`` keeps the SDK's equality.
+    so that identity (and ``run_developer_context`` via ``StablePromptAgent``)
+    is declared here. ``eq=False`` keeps the SDK's equality.
     """
 
     agent_key: str | None = None
@@ -2196,6 +2195,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
     from src.lib.openai_agents.config import (
         PromptCacheIdentity,
         get_model_for_agent,
+        get_stable_prompts_layout_u_enabled,
         build_model_settings,
         normalize_reasoning_effort,
         resolve_model_provider,
@@ -2305,6 +2305,10 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
     else:
         tools = []
 
+    static_notes: List[str] = []
+    if "record_evidence" in canonical_tool_id_set:
+        static_notes.append(_RECORD_EVIDENCE_RUNTIME_NOTE)
+
     if system_snapshot is not None:
         from src.lib.benchmarks.system_snapshot import system_runtime_prompt
 
@@ -2320,7 +2324,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
         if "get_agent_contract" in canonical_tool_id_set:
             from src.lib.agent_contracts import custom_agent_contract_runtime_note
 
-            runtime_context += "\n\n" + custom_agent_contract_runtime_note(str(db_agent.agent_key))
+            static_notes.append(custom_agent_contract_runtime_note(str(db_agent.agent_key)))
         if execution_snapshot.output_contract.output_mode == "profile_bound_generic":
             from src.lib.agent_studio.profile_tools import configure_profile_tools, profile_runtime_instruction
 
@@ -2328,7 +2332,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
                 raise ValueError("Profile-bound execution requires its authorized immutable profile")
             resolved_profile.require_receipt(execution_snapshot.output_contract.generic_profile_ref.model_dump(mode="json"))
             tools = configure_profile_tools(tools, resolved_profile)
-            runtime_context += "\n\n" + profile_runtime_instruction(resolved_profile)
+            static_notes.append(profile_runtime_instruction(resolved_profile))
 
         prompt_bundle = saved_runtime_prompt_bundle(
             execution_snapshot,
@@ -2341,7 +2345,26 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
             runtime_kwargs=runtime_kwargs,
             canonical_tool_ids=canonical_tool_ids,
         )
-    instructions = prompt_bundle.render()
+
+    static_prefix = prompt_bundle.static_prefix()
+    runtime_suffix = (
+        prompt_bundle.runtime_suffix()
+        if hasattr(prompt_bundle, "runtime_suffix")
+        else ""
+    )
+    static_instructions = "\n\n".join(
+        part.strip() for part in (static_prefix, *static_notes) if part and part.strip()
+    )
+    if get_stable_prompts_layout_u_enabled():
+        instructions = static_instructions
+        run_developer_context = runtime_suffix.strip() or None
+    else:
+        instructions = "\n\n".join(
+            part.strip()
+            for part in (prompt_bundle.render(), *static_notes)
+            if part and part.strip()
+        )
+        run_developer_context = None
 
     model_id_override = str(kwargs.get("model_id_override") or "").strip()
     from src.lib.config.models_loader import resolve_model_id
@@ -2384,7 +2407,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
         provider_override=model_provider,
         prompt_cache=PromptCacheIdentity(
             agent_key=str(db_agent.agent_key),
-            static_prompt=prompt_bundle.static_prefix(),
+            static_prompt=static_instructions or static_prefix,
         ),
     )
 
@@ -2396,6 +2419,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
         tools=tools,
         output_type=output_schema,
         output_guardrails=output_guardrails,
+        run_developer_context=run_developer_context,
     )
     if uses_runtime_formatter_tools:
         # Packaged formatters and custom agents built from them end the run once

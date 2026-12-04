@@ -734,6 +734,32 @@ def _build_json_only_instruction(output_type: Any) -> str:
     )
 
 
+def _append_agent_runtime_developer_context(
+    runtime_agent: Agent,
+    source_agent: Agent,
+    *,
+    context: str,
+    layer_id_suffix: str,
+    title: str,
+    source_ref: str,
+) -> Agent:
+    """Append per-run developer context (Layout U) and keep pending assembly metadata aligned."""
+    from .stable_prompts import append_run_developer_context
+
+    if runtime_agent is source_agent:
+        runtime_agent = fork_prompt_run(source_agent, copy.copy(source_agent))
+    append_run_developer_context(runtime_agent, context)
+    append_pending_prompt_runtime_context(
+        source_agent,
+        layer_id_suffix=layer_id_suffix,
+        title=title,
+        content=context,
+        source_ref=source_ref,
+        target_agent=runtime_agent,
+    )
+    return runtime_agent
+
+
 def _append_agent_runtime_instruction(
     runtime_agent: Agent,
     source_agent: Agent,
@@ -2782,13 +2808,29 @@ def _append_structured_specialist_finalization_instruction(
                 "from a query filter, CURIE prefix, species, or another candidate. This applies to "
                 "candidate records, resolved_objects and resolved_values."
             )
+    from .config import get_stable_prompts_layout_u_enabled
+
+    layout_u = get_stable_prompts_layout_u_enabled()
+    per_run_context: str | None = None
     if compact_runtime is not None:
-        from src.lib.domain_packs.compact_runtime import compact_finalization_instruction
-        instruction = compact_finalization_instruction(compact_runtime, tool_name=finalization_state.tool_name)
+        from src.lib.domain_packs.compact_runtime import (
+            compact_finalization_instruction,
+            compact_finalization_runtime_context,
+            compact_finalization_static_instruction,
+        )
+        if layout_u:
+            instruction = compact_finalization_static_instruction(
+                compact_runtime, tool_name=finalization_state.tool_name,
+            )
+            per_run_context = compact_finalization_runtime_context(compact_runtime)
+        else:
+            instruction = compact_finalization_instruction(
+                compact_runtime, tool_name=finalization_state.tool_name,
+            )
     if compact_runtime is None and is_domain_validator_result_schema(getattr(source_agent, "output_type", None)):
         from src.lib.domain_packs.validator_guidance import VALIDATOR_FOLLOW_UP_GUIDANCE
         instruction += "\n" + VALIDATOR_FOLLOW_UP_GUIDANCE
-    return _append_agent_runtime_instruction(
+    runtime_agent = _append_agent_runtime_instruction(
         runtime_agent,
         source_agent,
         instruction=instruction,
@@ -2796,6 +2838,16 @@ def _append_structured_specialist_finalization_instruction(
         title="Structured specialist finalization runtime instruction",
         source_ref="src.lib.openai_agents.streaming_tools:structured_specialist_finalization",
     )
+    if per_run_context:
+        runtime_agent = _append_agent_runtime_developer_context(
+            runtime_agent,
+            source_agent,
+            context=per_run_context,
+            layer_id_suffix="structured_specialist_finalization_context",
+            title="Structured specialist finalization runtime context",
+            source_ref="src.lib.openai_agents.streaming_tools:structured_specialist_finalization_context",
+        )
+    return runtime_agent
 
 
 def _configure_structured_specialist_finalization(
@@ -4894,14 +4946,26 @@ async def _stream_specialist(
 
     efficiency_instruction = _build_tool_efficiency_instruction(agent, input_text)
     if efficiency_instruction:
-        runtime_agent = _append_agent_runtime_instruction(
-            runtime_agent,
-            agent,
-            instruction=efficiency_instruction,
-            layer_id_suffix="tool_efficiency",
-            title="Tool efficiency runtime instruction",
-            source_ref="src.lib.openai_agents.streaming_tools:tool_efficiency",
-        )
+        from .config import get_stable_prompts_layout_u_enabled
+
+        if get_stable_prompts_layout_u_enabled():
+            runtime_agent = _append_agent_runtime_developer_context(
+                runtime_agent,
+                agent,
+                context=efficiency_instruction,
+                layer_id_suffix="tool_efficiency",
+                title="Tool efficiency runtime instruction",
+                source_ref="src.lib.openai_agents.streaming_tools:tool_efficiency",
+            )
+        else:
+            runtime_agent = _append_agent_runtime_instruction(
+                runtime_agent,
+                agent,
+                instruction=efficiency_instruction,
+                layer_id_suffix="tool_efficiency",
+                title="Tool efficiency runtime instruction",
+                source_ref="src.lib.openai_agents.streaming_tools:tool_efficiency",
+            )
         logger.info(
             "%s applying tool-efficiency instruction for large list workload",
             specialist_name,
@@ -5233,6 +5297,9 @@ async def _stream_specialist(
             )
             events = result.stream_events()
         else:
+            from .stable_prompts import require_measurement_wrapper_installed
+
+            require_measurement_wrapper_installed(runtime_agent)
             with tool_surface_trace_attributes(tool_surface):
                 result = Runner.run_streamed(
                     runtime_agent,

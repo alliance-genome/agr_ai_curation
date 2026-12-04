@@ -3762,22 +3762,31 @@ def create_flow_supervisor(
 
     # Build supervisor instructions with document awareness if applicable
     # Pass created_tool_names so instructions only reference tools that exist
+    from src.lib.openai_agents.config import get_stable_prompts_layout_u_enabled
+    from src.lib.openai_agents.stable_prompts import StablePromptAgent
+
+    layout_u = get_stable_prompts_layout_u_enabled()
+    supervisor_dev_parts: list[str] = []
+
     if frozen_supervisor is not None:
         instructions = (frozen_supervisor.instructions_with_document if has_document
                         else frozen_supervisor.instructions)
     else:
         instructions = build_supervisor_instructions(
-            flow, has_document=has_document, document_name=document_name,
+            flow, has_document=has_document,
+            document_name=None if layout_u else document_name,
             available_tools=created_tool_names,
             db_user_id=db_user_id, active_groups=active_groups,
+        )
+    if has_document and document_name and layout_u:
+        supervisor_dev_parts.append(
+            f"Document Available ('{document_name}'): A document is loaded for this flow execution."
         )
     if benchmark_routes is None:
         instructions += INSPECTION_GUIDANCE + "\n" + EXPORT_ACCOUNTING_GUIDANCE
     if inspection_context is not None:
         refs = "\n".join(f"- {result_ref}" for result_ref in inspection_context.result_refs)
-        instructions += f"""
-
-Preferred-flow follow-up inspection context:
+        inspection_block = f"""Preferred-flow follow-up inspection context:
 - The server authorized these persisted results from the same conversation,
   saved flow, and document:
 {refs}
@@ -3791,15 +3800,20 @@ Preferred-flow follow-up inspection context:
 - A failed or unauthorized inspection is not completion proof. Continue with
   the strict flow or allow the run to fail; never claim inspection success.
 """
+        if layout_u:
+            supervisor_dev_parts.append(inspection_block.strip())
+        else:
+            instructions += f"\n\n{inspection_block}"
 
     # Create flow supervisor agent
-    supervisor = Agent(
+    supervisor = StablePromptAgent(
         name=f"Flow Supervisor: {flow.name}",
         instructions=instructions,
         tools=tools,
         model=model,
         model_settings=model_settings,
         tool_use_behavior=partial(_finish_after_output_delivery, execution_state, unavailable_steps),
+        run_developer_context="\n\n".join(supervisor_dev_parts) or None,
     )
     setattr(supervisor, "_flow_unavailable_steps", unavailable_steps)
     # ALL-1280: runtime key for the tool loading policy; the surface is

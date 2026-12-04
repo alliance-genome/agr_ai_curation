@@ -53,6 +53,7 @@ _EVENT_CATEGORIES = {
     "ContextRecoveryError": "protected_context_limit",
     "ModelRequestBlockedError": "context_limit",
     "PayloadContractViolation": "context_limit",
+    "StablePromptContextError": "provider_configuration",
     "SpecialistOutputError": "invalid_result",
     "StructuredFinalizationFailed": "invalid_result",
     "BuilderFinalizationMissing": "invalid_result",

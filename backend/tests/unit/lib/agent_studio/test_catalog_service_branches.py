@@ -428,21 +428,13 @@ def test_group_rules_runtime_and_agent_lookup_paths(monkeypatch):
     assert captured_assembly["group_id"] == ["WB"]
     assert "CTX" in captured_assembly["runtime_context"]
     assert runtime_text.startswith('You are helping the user with the document: "Paper A"')
-    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." in runtime_text
-
-    runtime_text_with_evidence = catalog_service._build_runtime_instructions(
-        db_agent=db_agent,
-        runtime_kwargs={
-            "active_groups": ["WB"],
-            "hierarchy": {},
-            "sections": [],
-            "document_name": "Paper A",
-        },
-        canonical_tool_ids=["search_document", "record_evidence"],
-    ).render()
-    assert "Use multiple evidence records when one evidence unit alone does not fully support" in runtime_text_with_evidence
-    assert "Pass the entity label and `selections`; do not write source evidence text yourself." in runtime_text_with_evidence
-    assert "Source quote, source span IDs, source fragments, chunk IDs, page, and section provenance are backend-owned" in runtime_text_with_evidence
+    # Static evidence rules stay in static instructions (added by _create_db_agent),
+    # not in per-run runtime context (KANBAN-2085).
+    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." not in runtime_text
+    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Use multiple evidence records when one evidence unit alone does not fully support" in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Pass the entity label and `selections`; do not write source evidence text yourself." in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Source quote, source span IDs, source fragments, chunk IDs, page, and section provenance are backend-owned" in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
 
     formatter_runtime_text = catalog_service._build_runtime_instructions(
         db_agent=db_agent,

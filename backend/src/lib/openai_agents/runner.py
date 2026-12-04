@@ -666,6 +666,9 @@ async def run_agent_with_owned_openai_resources(
     """Run one non-streaming agent with provider cleanup before loop shutdown."""
 
     from src.lib.openai_agents.run_history import prepare_history_run
+    from src.lib.openai_agents.stable_prompts import require_measurement_wrapper_installed
+
+    require_measurement_wrapper_installed(agent)
     # Validators may already have a compiled surface; retain its exact tool policy.
     surface = getattr(agent, "tool_surface", None)
     supplied_config = run_kwargs.get("run_config") or RunConfig()
@@ -722,6 +725,9 @@ def run_agent_sync_with_owned_openai_resources(
 ) -> Any:
     """Run owned native/compatible resources and close them before loop shutdown."""
     from src.lib.batch.cancellation import current_document, run_document_child
+    from src.lib.openai_agents.stable_prompts import require_measurement_wrapper_installed
+
+    require_measurement_wrapper_installed(agent)
 
     agent_model = getattr(agent, "model", None)
     if (
@@ -1709,6 +1715,9 @@ async def _run_agent_with_owned_resources(
         commit_pending_prompts(runtime_agent)
         if sdk_session is not None:
             await sdk_session.acquire_run()
+        from src.lib.openai_agents.stable_prompts import require_measurement_wrapper_installed
+
+        require_measurement_wrapper_installed(runtime_agent)
         with tool_surface_trace_attributes(tool_surface):
             result = Runner.run_streamed(
                 runtime_agent,

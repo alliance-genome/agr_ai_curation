@@ -5053,3 +5053,14 @@ def get_workspace_review_concurrency() -> int:
     if value <= 0:
         raise ValueError("WORKSPACE_REVIEW_CONCURRENCY must be positive")
     return value
+
+
+def get_stable_prompts_layout_u_enabled() -> bool:
+    """Feature kill-switch for Layout U stable prompt caching (STABLE_PROMPTS_LAYOUT_U_ENABLED).
+
+    When true (default), core agents keep ``instructions`` byte-identical across
+    runs and deliver per-run context as a developer message after the leading
+    user message(s) via ``MeasuredModel``. Set to false to append per-run
+    context back into ``instructions`` without a redeploy.
+    """
+    return _get_env_bool("STABLE_PROMPTS_LAYOUT_U_ENABLED", True)

@@ -108,6 +108,23 @@ class PromptLayerBundle:
             layer.content for layer in self.layers[:first_runtime] if layer.content
         )
 
+    def runtime_suffix(self, separator: str = "\n\n") -> str:
+        """Render the per-run runtime context layers after the static prefix.
+
+        Counterpart of ``static_prefix()``: validates that no static layer
+        follows runtime context, and returns the per-run content (empty string
+        when no runtime context layers are present).
+        """
+        kinds = self.layer_order
+        first_runtime = kinds.index("runtime_context") if "runtime_context" in kinds else len(kinds)
+        if any(kind != "runtime_context" for kind in kinds[first_runtime:]):
+            raise ValueError(
+                f"Prompt bundle '{self.agent_id}' places static layers after runtime context"
+            )
+        return separator.join(
+            layer.content for layer in self.layers[first_runtime:] if layer.content
+        )
+
     def to_manifest(self) -> dict[str, Any]:
         """Return a JSON-serializable bundle manifest."""
         return {

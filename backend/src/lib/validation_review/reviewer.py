@@ -195,6 +195,8 @@ def create_supervisor_phase(
         output_type=None,
         **_review_model_overrides(supervisor, shared_prompt),
     )
+    if hasattr(agent, "run_developer_context"):
+        agent.run_developer_context = None
     identity = get_agent_cost_identity(supervisor)
     attach_agent_cost_identity(
         agent, {**identity, "agent_id": context.actor_id, "agent_name": agent.name}

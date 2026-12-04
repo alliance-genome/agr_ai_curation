@@ -4557,9 +4557,10 @@ class TestCreateFlowSupervisorNoTools:
         assert supervisor._flow_execution_state["inspected_result_refs"] == {
             result_ref
         }
-        assert result_ref in supervisor.instructions
-        assert "do not call any configured" in supervisor.instructions
-        assert "flow-step tool" in supervisor.instructions
+        assert result_ref not in supervisor.instructions
+        assert result_ref in supervisor.run_developer_context
+        assert "do not call any configured" in supervisor.run_developer_context
+        assert "flow-step tool" in supervisor.run_developer_context
 
         for action in ("help", "Help", " HELP ", "", "   "):
             supervisor._flow_execution_state["inspected_result_refs"].clear()
