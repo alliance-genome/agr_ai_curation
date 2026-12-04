@@ -15,6 +15,7 @@ For ABC Literature imports, a ZFIN publication identifier such as `ZDB-PUB-20022
 | Choose, add, or remove supplemental files | [Work with supplemental files](GETTING_STARTED.md#work-with-supplemental-files) |
 | Decide what to ask and assess the results | [Best practices](BEST_PRACTICES.md) |
 | See which extractors and lookup agents are available | [Available agents](AVAILABLE_AGENTS.md) |
+| Review gene-expression topic tags | [Gene expression topic tag](AVAILABLE_AGENTS.md#gene-expression-topic-tag-agent) |
 | Create or edit an agent, or get help from AI Chat | [Agent Studio](AGENT_STUDIO.md) |
 | Understand checked values, list columns and saved-flow changes | [Workshop results and outputs](WORKSHOP_OUTPUT_GUIDE.md) |
 | Extract my own set of details, such as stocks or reagents | [Custom output structures](CUSTOM_OUTPUT_STRUCTURES.md) |
