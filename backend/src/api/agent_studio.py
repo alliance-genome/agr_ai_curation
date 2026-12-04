@@ -3077,7 +3077,7 @@ async def _execute_tool_call(
             if cursor is not None and not isinstance(cursor, str):
                 raise ValueError("cursor must be a string")
             return _with_chat_history_repository(
-                lambda repository: _get_chat_session_page_payload(
+                lambda repository, _db: _get_chat_session_page_payload(
                     repository=repository,
                     user_auth_sub=user_auth_sub,
                     chat_kind=chat_kind,
@@ -3100,7 +3100,7 @@ async def _execute_tool_call(
             if cursor is not None and not isinstance(cursor, str):
                 raise ValueError("cursor must be a string")
             return _with_chat_history_repository(
-                lambda repository: _get_chat_session_page_payload(
+                lambda repository, _db: _get_chat_session_page_payload(
                     repository=repository,
                     user_auth_sub=user_auth_sub,
                     chat_kind=chat_kind,
@@ -3131,8 +3131,9 @@ async def _execute_tool_call(
             if cursor is not None and not isinstance(cursor, str):
                 raise ValueError("cursor must be a string")
             return _with_chat_history_repository(
-                lambda repository: _get_chat_conversation_payload(
+                lambda repository, db: _get_chat_conversation_payload(
                     repository=repository,
+                    db=db,
                     session_id=session_id,
                     user_auth_sub=user_auth_sub,
                     cursor=cursor,
@@ -3162,8 +3163,9 @@ async def _execute_tool_call(
             if cursor is not None and not isinstance(cursor, str):
                 raise ValueError("cursor must be a string")
             return _with_chat_history_repository(
-                lambda repository: _get_chat_turn_payload(
+                lambda repository, db: _get_chat_turn_payload(
                     repository=repository,
+                    db=db,
                     session_id=session_id,
                     turn_id=turn_id,
                     user_auth_sub=user_auth_sub,
@@ -3545,7 +3547,7 @@ def _json_safe(value: Any) -> Any:
 def _serialize_chat_history_session(
     record: ChatSessionRecord,
     *,
-    db: Session | None = None,
+    db: Session,
 ) -> Dict[str, Any]:
     return agent_studio_chat_session.serialize_chat_history_session(record, db=db)
 
@@ -3591,7 +3593,7 @@ def _optional_tool_int_mapping(value: Any, field_name: str) -> Dict[str, int] | 
 
 
 def _with_chat_history_repository(
-    callback: Callable[[ChatHistoryRepository], Dict[str, Any]],
+    callback: Callable[[ChatHistoryRepository, Session], Dict[str, Any]],
 ) -> Dict[str, Any]:
     return agent_studio_chat_session.with_chat_history_repository(
         callback,
@@ -3603,6 +3605,7 @@ def _with_chat_history_repository(
 def _get_chat_conversation_payload(
     *,
     repository: ChatHistoryRepository,
+    db: Session,
     session_id: str,
     user_auth_sub: str,
     cursor: str | None,
@@ -3610,6 +3613,7 @@ def _get_chat_conversation_payload(
 ) -> Dict[str, Any]:
     return agent_studio_chat_session.get_chat_conversation_payload(
         repository=repository,
+        db=db,
         session_id=session_id,
         user_auth_sub=user_auth_sub,
         cursor=cursor,
@@ -3640,6 +3644,7 @@ def _get_chat_session_page_payload(
 def _get_chat_turn_payload(
     *,
     repository: ChatHistoryRepository,
+    db: Session,
     session_id: str,
     turn_id: str,
     user_auth_sub: str,
@@ -3653,6 +3658,7 @@ def _get_chat_turn_payload(
 ) -> Dict[str, Any]:
     return agent_studio_chat_session.get_chat_turn_payload(
         repository=repository,
+        db=db,
         session_id=session_id,
         turn_id=turn_id,
         user_auth_sub=user_auth_sub,

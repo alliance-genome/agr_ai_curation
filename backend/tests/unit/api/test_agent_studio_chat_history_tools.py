@@ -733,11 +733,12 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
         serialize_chat_history_session,
     )
 
+    fake_db = MagicMock()
     default_record = _session_record(
         session_id="sess-default",
         chat_kind=ASSISTANT_CHAT_KIND,
     )
-    default_serialized = serialize_chat_history_session(default_record)
+    default_serialized = serialize_chat_history_session(default_record, db=fake_db)
     assert default_serialized["reading_customized"] is False
     assert default_serialized["reading_document_id"] is None
     assert default_serialized["reading_file_ids"] is None
@@ -761,7 +762,15 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
         deleted_at=None,
         chat_kind=ASSISTANT_CHAT_KIND,
     )
-    custom_serialized = serialize_chat_history_session(custom_record)
+    monkeypatch.setattr(
+        chat_reading_files,
+        "list_ready_paper_files",
+        lambda _db, *, document_id, user_auth_sub: [
+            SimpleNamespace(file_id=str(file_a)),
+            SimpleNamespace(file_id=file_b),
+        ],
+    )
+    custom_serialized = serialize_chat_history_session(custom_record, db=fake_db)
     assert custom_serialized["active_document_id"] == str(doc_uuid)
     assert custom_serialized["reading_customized"] is True
     assert custom_serialized["reading_document_id"] == str(doc_uuid)
@@ -785,7 +794,7 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
         deleted_at=None,
         chat_kind=ASSISTANT_CHAT_KIND,
     )
-    empty_serialized = serialize_chat_history_session(empty_selected, db=MagicMock())
+    empty_serialized = serialize_chat_history_session(empty_selected, db=fake_db)
     assert empty_serialized["reading_customized"] is True
     assert empty_serialized["reading_document_id"] == str(doc_uuid)
     assert empty_serialized["reading_file_ids"] == []
@@ -823,15 +832,12 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
         chat_kind=ASSISTANT_CHAT_KIND,
     )
     for stale in (deleted_paper, mismatched_paper):
-        for db_arg in (None, MagicMock()):
-            serialized_stale = serialize_chat_history_session(stale, db=db_arg)
-            assert serialized_stale["reading_customized"] is False
-            assert serialized_stale["reading_document_id"] is None
-            assert serialized_stale["reading_file_ids"] is None
+        serialized_stale = serialize_chat_history_session(stale, db=fake_db)
+        assert serialized_stale["reading_customized"] is False
+        assert serialized_stale["reading_document_id"] is None
+        assert serialized_stale["reading_file_ids"] is None
 
-    # When db is available (including via get_chat_conversation_payload repository._db),
-    # removed supplements are reconciled out of reading_file_ids.
-    fake_db = MagicMock()
+    # Removed supplements are reconciled out of reading_file_ids using the explicit db session.
     monkeypatch.setattr(
         chat_reading_files,
         "list_ready_paper_files",
@@ -861,7 +867,6 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
         chat_kind=ASSISTANT_CHAT_KIND,
     )
     fake_repo = SimpleNamespace(
-        _db=fake_db,
         get_session_detail=lambda **_kw: ChatSessionDetail(
             session=removed_only,
             messages=[],
@@ -871,6 +876,7 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeyp
     )
     convo = get_chat_conversation_payload(
         repository=fake_repo,
+        db=fake_db,
         session_id="sess-removed-supp",
         user_auth_sub="auth-sub-1",
         cursor=None,
