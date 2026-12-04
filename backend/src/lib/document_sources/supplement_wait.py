@@ -19,7 +19,6 @@ task, so the next paper of the request starts meanwhile.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -338,8 +337,7 @@ async def run_supplement_stage(
 
         add_allowed = True
         try:
-            listing = await _call_listing(
-                list_files,
+            listing = await list_files(
                 UUID(document_id),
                 owner_user_id=owner_user_id,
                 provider=provider,
@@ -522,25 +520,6 @@ async def run_supplement_stage(
         raise
 
 
-def _call_listing(
-    listing_fn: Callable[..., Awaitable[FileListing]],
-    *args: Any,
-    conversion_result: SourceConversionResult | None = None,
-    **kwargs: Any,
-) -> Awaitable[FileListing]:
-    if conversion_result is not None:
-        try:
-            params = inspect.signature(listing_fn).parameters
-            if "conversion_result" in params or any(
-                param.kind is inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            ):
-                kwargs["conversion_result"] = conversion_result
-        except (TypeError, ValueError):
-            pass
-    return listing_fn(*args, **kwargs)
-
-
 async def _poll_until_done(
     *,
     stage: _Stage,
@@ -625,8 +604,7 @@ async def _poll_until_done(
             failed_reads = 0
             continue
         try:
-            listing = await _call_listing(
-                list_files_from_artifacts,
+            listing = await list_files_from_artifacts(
                 UUID(document_id),
                 owner_user_id=owner_user_id,
                 provider=provider,
@@ -693,8 +671,7 @@ async def _poll_until_done(
                         return True, None
             if latest_artifacts is not None:
                 try:
-                    listing = await _call_listing(
-                        list_files_from_artifacts,
+                    listing = await list_files_from_artifacts(
                         UUID(document_id),
                         owner_user_id=owner_user_id,
                         provider=provider,

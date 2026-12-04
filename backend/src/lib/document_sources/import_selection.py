@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-import inspect
 import logging
 from typing import Any, cast
 
@@ -520,30 +519,14 @@ def page_provenance_artifact_for_converted_text(
         Callable[..., SourceArtifact | None],
         resolver,
     )
-    kwargs: dict[str, Any] = {
-        "source_artifact": source_artifact,
-        "converted_artifact": converted_artifact,
-        "artifacts": artifacts,
-        "conversion_result": conversion_result,
-    }
-    require_source_binding = bearer_kind is ProviderBearerKind.SERVICE
-    try:
-        params = inspect.signature(typed_resolver).parameters
-        has_var_keyword = any(
-            param.kind is inspect.Parameter.VAR_KEYWORD
-            for param in params.values()
-        )
-        if authorized_group_ids is not None and (
-            "authorized_group_ids" in params or has_var_keyword
-        ):
-            kwargs["authorized_group_ids"] = authorized_group_ids
-        if require_source_binding and (
-            "require_source_binding" in params or has_var_keyword
-        ):
-            kwargs["require_source_binding"] = True
-    except (TypeError, ValueError):
-        pass
-    candidate = typed_resolver(**kwargs)
+    candidate = typed_resolver(
+        source_artifact=source_artifact,
+        converted_artifact=converted_artifact,
+        artifacts=artifacts,
+        conversion_result=conversion_result,
+        authorized_group_ids=authorized_group_ids,
+        require_source_binding=bearer_kind is ProviderBearerKind.SERVICE,
+    )
     if not isinstance(candidate, SourceArtifact):
         return None
     if bearer_kind is ProviderBearerKind.SERVICE and not artifact_is_bound_to_source(

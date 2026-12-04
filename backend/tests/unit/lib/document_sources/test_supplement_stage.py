@@ -903,7 +903,16 @@ async def test_a_stage_ended_by_a_delete_mid_listing_is_not_a_stage_failure(job,
     class _DeletedPaper:
         listings = 0
 
-        async def list_files(self, document_id, *, owner_user_id, provider, context, caller_reports_download_outages):
+        async def list_files(
+            self,
+            document_id,
+            *,
+            owner_user_id,
+            provider,
+            context,
+            caller_reports_download_outages,
+            conversion_result=None,
+        ):
             job.status = "cancelled"  # the delete ended the stage's job first
             from fastapi import HTTPException
 
@@ -1715,7 +1724,16 @@ async def test_stage_with_initial_listing_failure_leaves_queued_files_out_withou
     client, provider = _plain_provider()
 
     class _UnavailablePaper(_Paper):
-        async def list_files(self, document_id, *, owner_user_id, provider, context, caller_reports_download_outages):
+        async def list_files(
+            self,
+            document_id,
+            *,
+            owner_user_id,
+            provider,
+            context,
+            caller_reports_download_outages,
+            conversion_result=None,
+        ):
             self.listings += 1
             raise DocumentSourceUnavailable("provider unavailable")
 

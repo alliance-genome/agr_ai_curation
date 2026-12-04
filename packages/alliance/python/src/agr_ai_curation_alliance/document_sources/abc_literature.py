@@ -1451,11 +1451,7 @@ def _provenance_source_id(artifact: SourceArtifact) -> str | None:
 def _abc_display_name(artifact: SourceArtifact) -> str | None:
     """Return ABC's explicit ``display_name`` without falling back to ``filename``/``name``."""
 
-    if "abc_display_name" in artifact.metadata:
-        return _string_or_none(artifact.metadata.get("abc_display_name"))
-    if "display_name" in artifact.metadata:
-        return _string_or_none(artifact.metadata.get("display_name"))
-    return _string_or_none(artifact.display_name)
+    return _string_or_none(artifact.metadata.get("abc_display_name"))
 
 
 def _conversion_page_provenance_id(
