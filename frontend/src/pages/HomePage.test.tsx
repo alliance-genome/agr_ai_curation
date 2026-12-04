@@ -122,6 +122,13 @@ function renderHomePageWithOptions(
   initialEntry: HomeInitialEntry = '/',
   options: { strictMode?: boolean } = {},
 ): ReturnType<typeof render> {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+      },
+    },
+  })
   const content = (
     <ThemeProvider theme={theme}>
       <MemoryRouter initialEntries={[initialEntry]}>
@@ -140,7 +147,13 @@ function renderHomePageWithOptions(
     </ThemeProvider>
   )
 
-  return render(options.strictMode ? <StrictMode>{content}</StrictMode> : content)
+  return render(options.strictMode ? <StrictMode>{content}</StrictMode> : content, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>
+        {children}
+      </QueryClientProvider>
+    ),
+  })
 }
 
 describe('HomePage durable session bootstrap', () => {
@@ -2035,6 +2048,205 @@ describe('flow document selection', () => {
     await act(async () => { pendingDocument.resolve(jsonResponse({ active: true, document: selectedDocument })) })
     await act(async () => { await runFlow() })
     expect(chatStreamStub.executeFlow).toHaveBeenCalledWith('flow-1', 'session-new', undefined)
+  })
+
+  it('awaits pending Reading PATCH before launching a flow and aborts when the PATCH fails', async () => {
+    const suppFile = {
+      ...singleMainTextFile({ documentId: 'selected-paper', displayName: 'Table_S1.csv' }),
+      file_id: '22222222-0000-0000-0000-000000000002',
+      role: 'supplement' as const,
+      tab_order: 1,
+    }
+    const twoFiles = [
+      singleMainPdfFile({ documentId: 'selected-paper', displayName: 'selected.pdf', pageCount: 3 }),
+      suppFile,
+    ]
+    let patchDeferred = deferred<Response>()
+    const original = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === '/api/pdf-viewer/documents/selected-paper/files') {
+        return Promise.resolve(jsonResponse({ document_id: 'selected-paper', files: twoFiles }))
+      }
+      if (url === '/api/chat/session/session-a/reading-files' && init?.method === 'PATCH') {
+        return patchDeferred.promise
+      }
+      return original(input, init)
+    })
+
+    await openChat()
+    const readingButton = await screen.findByRole('button', { name: /Reading: Both files/i })
+    fireEvent.click(readingButton)
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+
+    // Launch flow while narrowing PATCH is still in flight -> must wait!
+    const firstFlowRun = runFlow()
+    await Promise.resolve()
+    expect(chatStreamStub.executeFlow).not.toHaveBeenCalled()
+
+    // PATCH succeeds -> executeFlow now runs!
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({
+        session: {
+          session_id: 'session-a',
+          chat_kind: 'assistant_chat',
+          active_document_id: 'selected-paper',
+          reading_customized: true,
+          reading_document_id: 'selected-paper',
+          reading_file_ids: [MAIN_FILE_ID],
+          created_at: '2026-12-04T00:00:00Z',
+          updated_at: '2026-12-04T00:01:00Z',
+          recent_activity_at: '2026-12-04T00:01:00Z',
+        },
+        notice_message: null,
+      }))
+    })
+    await act(async () => { await firstFlowRun })
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledWith('flow-1', 'session-a', 'selected-paper')
+
+    // Now test failing PATCH -> flow launch aborts with an error instead of running on stale scope!
+    patchDeferred = deferred<Response>()
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+    const failingFlowRun = runFlow()
+    const failingFlowExpectation = expect(failingFlowRun).rejects.toThrow(
+      'Reading update failed on server',
+    )
+    await Promise.resolve()
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({ detail: 'Reading update failed on server' }, 500))
+    })
+    await failingFlowExpectation
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+  })
+
+  it('prevents a queued chat send from appending a ghost user message when a flow wins the same Reading PATCH', async () => {
+    const suppFile = {
+      ...singleMainTextFile({ documentId: 'selected-paper', displayName: 'Table_S1.csv' }),
+      file_id: '22222222-0000-0000-0000-000000000002',
+      role: 'supplement' as const,
+      tab_order: 1,
+    }
+    const twoFiles = [
+      singleMainPdfFile({ documentId: 'selected-paper', displayName: 'selected.pdf', pageCount: 3 }),
+      suppFile,
+    ]
+    const patchDeferred = deferred<Response>()
+    const flowRunning = deferred<void>()
+    chatStreamStub.executeFlow.mockImplementation(() => flowRunning.promise)
+    const original = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === '/api/pdf-viewer/documents/selected-paper/files') {
+        return Promise.resolve(jsonResponse({ document_id: 'selected-paper', files: twoFiles }))
+      }
+      if (url === '/api/chat/session/session-a/reading-files' && init?.method === 'PATCH') {
+        return patchDeferred.promise
+      }
+      return original(input, init)
+    })
+
+    await openChat()
+    fireEvent.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+    fireEvent.keyDown(screen.getByRole('menu', { name: 'Reading files' }), { key: 'Escape' })
+
+    // Queue Flow Run first, then queue Chat Send on the same pending PATCH.
+    const flowPromise = runFlow()
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    fireEvent.change(textarea, { target: { value: 'Should not ghost-append' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({
+        session: {
+          session_id: 'session-a',
+          chat_kind: 'assistant_chat',
+          active_document_id: 'selected-paper',
+          reading_customized: true,
+          reading_document_id: 'selected-paper',
+          reading_file_ids: [MAIN_FILE_ID],
+          created_at: '2026-12-04T00:00:00Z',
+          updated_at: '2026-12-04T00:01:00Z',
+          recent_activity_at: '2026-12-04T00:01:00Z',
+        },
+        notice_message: null,
+      }))
+    })
+
+    await waitFor(() => {
+      expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+    })
+    expect(chatStreamStub.sendMessage).not.toHaveBeenCalled()
+    expect(
+      screen.getByTestId('messages-container').textContent,
+    ).not.toContain('Should not ghost-append')
+    expect(textarea).toHaveValue('Should not ghost-append')
+
+    await act(async () => {
+      flowRunning.resolve()
+      await flowPromise
+    })
+  })
+
+  it('allows Stop to cancel a flow waiting on a pending Reading PATCH without calling executeFlow', async () => {
+    const suppFile = {
+      ...singleMainTextFile({ documentId: 'selected-paper', displayName: 'Table_S1.csv' }),
+      file_id: '22222222-0000-0000-0000-000000000002',
+      role: 'supplement' as const,
+      tab_order: 1,
+    }
+    const twoFiles = [
+      singleMainPdfFile({ documentId: 'selected-paper', displayName: 'selected.pdf', pageCount: 3 }),
+      suppFile,
+    ]
+    const patchDeferred = deferred<Response>()
+    const original = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === '/api/pdf-viewer/documents/selected-paper/files') {
+        return Promise.resolve(jsonResponse({ document_id: 'selected-paper', files: twoFiles }))
+      }
+      if (url === '/api/chat/session/session-a/reading-files' && init?.method === 'PATCH') {
+        return patchDeferred.promise
+      }
+      return original(input, init)
+    })
+
+    await openChat()
+    fireEvent.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+
+    // Start flow (waiting on pending PATCH), then immediately invoke Stop!
+    const flowPromise = runFlow()
+    await Promise.resolve()
+    const onStop = rightPanelRenderSpy.mock.calls.at(-1)![0].onStop
+    act(() => { onStop() })
+
+    // Flow promise resolves immediately without waiting for PATCH and without launching!
+    await expect(flowPromise).resolves.toBeUndefined()
+    expect(chatStreamStub.executeFlow).not.toHaveBeenCalled()
+
+    // Even when PATCH later succeeds, executeFlow is never called.
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({
+        session: {
+          session_id: 'session-a',
+          chat_kind: 'assistant_chat',
+          active_document_id: 'selected-paper',
+          reading_customized: true,
+          reading_document_id: 'selected-paper',
+          reading_file_ids: [MAIN_FILE_ID],
+          created_at: '2026-12-04T00:00:00Z',
+          updated_at: '2026-12-04T00:01:00Z',
+          recent_activity_at: '2026-12-04T00:01:00Z',
+        },
+        notice_message: null,
+      }))
+    })
+    expect(chatStreamStub.executeFlow).not.toHaveBeenCalled()
   })
 
 })

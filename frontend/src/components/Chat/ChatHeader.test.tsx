@@ -1,13 +1,19 @@
 import { describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
 
 import { render, screen } from '@/test/test-utils'
+import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
-import ChatHeader from './ChatHeader'
+import ChatHeader, { type ChatHeaderReadingControl } from './ChatHeader'
 
-function renderHeader(activeDocument: { id: string; filename?: string | null } | null) {
+function renderHeader(
+  activeDocument: { id: string; filename?: string | null } | null,
+  reading: ChatHeaderReadingControl | null = null,
+) {
   return render(
     <ChatHeader
       activeDocument={activeDocument}
+      reading={reading}
       conversationStatus={null}
       normalizedSessionId={null}
       sessionIdCopied={false}
@@ -36,5 +42,65 @@ describe('ChatHeader wording', () => {
     renderHeader(null)
 
     expect(screen.getByText('No paper loaded')).toBeInTheDocument()
+  })
+
+  it('keeps Active paper visible alongside the Reading menu and surfaces Reading errors', async () => {
+    const user = userEvent.setup()
+    const onRetryLoadFiles = vi.fn()
+    const mainFile = singleMainPdfFile({
+      documentId: 'doc-1',
+      displayName: 'paper.pdf',
+      pageCount: 5,
+    })
+
+    const view = renderHeader(
+      { id: 'doc-1', filename: 'paper.pdf' },
+      {
+        readyFiles: [mainFile],
+        selectedFileIds: [mainFile.file_id],
+        isLoadingFiles: false,
+        filesError: null,
+        saveError: 'Failed to save Reading selection.',
+        disabled: false,
+        onChange: vi.fn(),
+        onRetryLoadFiles,
+      },
+    )
+
+    expect(screen.getByText('Active paper: paper.pdf')).toBeInTheDocument()
+    expect(screen.getByText('Reading:')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Reading: Main paper/i })).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to save Reading selection.')
+
+    view.rerender(
+      <ChatHeader
+        activeDocument={{ id: 'doc-1', filename: 'paper.pdf' }}
+        reading={{
+          readyFiles: [],
+          selectedFileIds: [],
+          isLoadingFiles: false,
+          filesError: 'Failed to fetch paper files',
+          saveError: null,
+          disabled: false,
+          onChange: vi.fn(),
+          onRetryLoadFiles,
+        }}
+        conversationStatus={null}
+        normalizedSessionId={null}
+        sessionIdCopied={false}
+        isResetting={false}
+        isUnloadingPDF={false}
+        prepButtonDisabled={false}
+        prepButtonLabel="Prepare for Curation"
+        onCopySessionId={vi.fn()}
+        onResetConversation={vi.fn()}
+        onUnloadPDF={vi.fn()}
+        onOpenPrepDialog={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to fetch paper files')
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(onRetryLoadFiles).toHaveBeenCalledTimes(1)
   })
 })

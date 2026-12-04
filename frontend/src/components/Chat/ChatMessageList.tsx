@@ -12,7 +12,10 @@ import FlowRunProgressBar from './FlowRunProgressBar'
 import FlowStepEvidenceCard from './FlowStepEvidenceCard'
 import MessageActions from './MessageActions'
 import { buildAssistantNoticeStyle } from './chatStyles'
-import { getAssistantStatusNotice } from './chatMessageUtils'
+import {
+  formatReadingChangedNoticeDisplay,
+  getAssistantStatusNotice,
+} from './chatMessageUtils'
 import type { FlowRunProgress } from './flowRunProgress'
 import type { ChatCssVariables, Message } from './types'
 
@@ -84,6 +87,23 @@ function ChatMessageList({
             : message.evidenceCurationSupported === false
               ? onUnsupportedEvidenceReview
               : null
+
+          if (message.type === 'reading_changed') {
+            const noticeDisplay = formatReadingChangedNoticeDisplay(message)
+            return (
+              <div
+                key={message.id || index}
+                className="chat-reading-divider"
+                role="status"
+                data-testid="reading-changed-divider"
+                title={noticeDisplay.tooltip}
+              >
+                <span className="chat-reading-divider__line" aria-hidden="true" />
+                <span className="chat-reading-divider__label">{noticeDisplay.label}</span>
+                <span className="chat-reading-divider__line" aria-hidden="true" />
+              </div>
+            )
+          }
 
           if (message.role === 'flow' && message.flowStepEvidence) {
             return (

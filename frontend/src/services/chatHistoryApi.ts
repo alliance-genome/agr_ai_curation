@@ -26,10 +26,26 @@ export interface ChatHistorySessionSummary {
   chat_kind: PersistedChatHistoryKind
   title?: string | null
   active_document_id?: string | null
+  reading_customized?: boolean
+  reading_document_id?: string | null
+  reading_file_ids?: string[] | null
   created_at: string
   updated_at: string
   last_message_at?: string | null
   recent_activity_at: string
+}
+
+export interface ReadingChangedNoticeFile {
+  fileId: string
+  displayName: string
+  role: 'main' | 'supplement'
+}
+
+export interface ReadingChangedNotice {
+  documentId: string | null
+  readingCustomized: boolean
+  readingFileIds: string[] | null
+  files: ReadingChangedNoticeFile[]
 }
 
 export interface ChatHistoryMessage {
@@ -58,8 +74,9 @@ export interface RestorableChatMessage {
   timestamp: string
   traceIds?: string[]
   turnId?: string
-  type?: 'text' | 'file_download'
+  type?: 'text' | 'file_download' | 'reading_changed'
   fileData?: FileInfo
+  readingNotice?: ReadingChangedNotice
   flowStepEvidence?: FlowStepEvidenceDetails
   evidenceRecords?: EvidenceRecord[]
   evidenceCurationSupported?: boolean | null
@@ -108,6 +125,27 @@ export interface RenameChatSessionRequest {
 
 export interface RenameChatSessionResponse {
   session: ChatHistorySessionSummary
+}
+
+export type UpdateChatSessionReadingFilesRequest =
+  | {
+      sessionId: string
+      readingCustomized: true
+      readingFileIds: string[]
+      documentId: string
+      recordNotice?: boolean
+    }
+  | {
+      sessionId: string
+      readingCustomized: false
+      readingFileIds?: null
+      documentId?: string | null
+      recordNotice?: boolean
+    }
+
+export interface UpdateChatSessionReadingFilesResponse {
+  session: ChatHistorySessionSummary
+  notice_message?: ChatHistoryMessage | null
 }
 
 export interface DeleteChatSessionRequest {
@@ -251,11 +289,45 @@ export function extractEvidenceCurationSupport(value: unknown): EvidenceCuration
   }
 }
 
+function extractReadingChangedNotice(
+  payload: Record<string, unknown> | null,
+): ReadingChangedNotice | undefined {
+  if (!payload || typeof payload.reading_customized !== 'boolean') {
+    return undefined
+  }
+
+  const readingFileIds = Array.isArray(payload.reading_file_ids)
+    ? payload.reading_file_ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : null
+
+  const files: ReadingChangedNoticeFile[] = Array.isArray(payload.files)
+    ? payload.files.flatMap((entry) => {
+        if (!isRecord(entry)) {
+          return []
+        }
+        const fileId = readString(entry.file_id)
+        const displayName = typeof entry.display_name === 'string' ? entry.display_name : null
+        const role = entry.role === 'main' || entry.role === 'supplement' ? entry.role : null
+        if (!fileId || displayName === null || !role) {
+          return []
+        }
+        return [{ fileId, displayName, role }]
+      })
+    : []
+
+  return {
+    documentId: readString(payload.document_id),
+    readingCustomized: payload.reading_customized,
+    readingFileIds,
+    files,
+  }
+}
+
 function toRestorableRole(
   message: ChatHistoryMessage,
   options: RestorableChatMessageOptions,
 ): RestorableChatMessageRole | null {
-  if (message.message_type === 'file_download') {
+  if (message.message_type === 'file_download' || message.message_type === 'reading_changed') {
     return 'assistant'
   }
 
@@ -299,6 +371,16 @@ function toRestorableChatMessage(
 
   const baseMessage = buildRestorableChatMessageBase(message, role)
   const payload = isRecord(message.payload_json) ? message.payload_json : null
+
+  if (message.message_type === 'reading_changed') {
+    return {
+      ...baseMessage,
+      role: 'assistant',
+      type: 'reading_changed',
+      readingNotice: extractReadingChangedNotice(payload),
+    }
+  }
+
   const fileData = extractFileData(payload)
 
   if (message.message_type === 'file_download' && fileData) {
@@ -470,6 +552,31 @@ export async function renameChatSession(
     {
       method: 'PATCH',
       body: JSON.stringify({ title: request.title }),
+    },
+  )
+}
+
+export async function updateChatSessionReadingFiles(
+  request: UpdateChatSessionReadingFilesRequest,
+): Promise<UpdateChatSessionReadingFilesResponse> {
+  const body: Record<string, unknown> = request.readingCustomized
+    ? {
+        reading_customized: true,
+        reading_file_ids: request.readingFileIds,
+        document_id: request.documentId,
+        record_notice: Boolean(request.recordNotice),
+      }
+    : {
+        reading_customized: false,
+        reading_file_ids: null,
+        record_notice: Boolean(request.recordNotice),
+      }
+
+  return fetchChatHistoryJson<UpdateChatSessionReadingFilesResponse>(
+    `/api/chat/session/${encodeSessionId(request.sessionId)}/reading-files`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
     },
   )
 }

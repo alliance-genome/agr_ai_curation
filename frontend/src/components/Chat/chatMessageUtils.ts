@@ -1,3 +1,5 @@
+import { truncateReadingFilename } from '@/components/documents/FileReadingMenu'
+import { UNNAMED_FILE_LABEL } from '@/components/pdfViewer/viewerFiles'
 import { isEvidenceRecord } from '@/features/curation/evidenceRecordGuard'
 import type { OutputSetAsideNotice } from '@/features/curation/setAside/setAsideSummary'
 import { debug } from '@/utils/env'
@@ -170,10 +172,53 @@ export function mergeTraceIds(existingTraceIds?: string[], traceId?: string | nu
   return nextTraceIds
 }
 
+export function formatReadingChangedNoticeDisplay(
+  message: Pick<Message, 'content' | 'readingNotice'>,
+): { label: string; tooltip: string } {
+  const notice = message.readingNotice
+  if (!notice) {
+    const fallbackText = message.content.startsWith('Now reading:')
+      ? message.content
+      : `Now reading: ${message.content}`
+    return { label: fallbackText, tooltip: fallbackText }
+  }
+
+  const tooltip = notice.readingCustomized && notice.files.length > 0
+    ? `Now reading: ${notice.files
+        .map((file) => {
+          const name = file.displayName || UNNAMED_FILE_LABEL
+          return file.role === 'main' ? `${name} (main paper)` : name
+        })
+        .join(', ')}`
+    : message.content
+
+  if (!notice.readingCustomized) {
+    return { label: 'Now reading: All ready files', tooltip }
+  }
+
+  if (notice.files.length === 0) {
+    return { label: 'Now reading: Nothing selected', tooltip }
+  }
+
+  if (notice.files.length === 1) {
+    const onlyFile = notice.files[0]!
+    if (onlyFile.role === 'main') {
+      return { label: 'Now reading: Main paper', tooltip }
+    }
+    const displayName = onlyFile.displayName || UNNAMED_FILE_LABEL
+    return { label: `Now reading: ${truncateReadingFilename(displayName)}`, tooltip }
+  }
+
+  return {
+    label: `Now reading: ${notice.files.length} files`,
+    tooltip,
+  }
+}
+
 export function findAssistantMessageIndex(messages: Message[], turnId: string): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message.role === 'assistant' && message.turnId === turnId) {
+    if (message.role === 'assistant' && message.type !== 'reading_changed' && message.turnId === turnId) {
       return index
     }
   }
@@ -197,7 +242,7 @@ export function withTraceIdOnAssistantTurn(
     targetIndex = findAssistantMessageIndex(nextMessages, turnId)
   } else {
     for (let index = nextMessages.length - 1; index >= 0; index -= 1) {
-      if (nextMessages[index].role === 'assistant') {
+      if (nextMessages[index].role === 'assistant' && nextMessages[index].type !== 'reading_changed') {
         targetIndex = index
         break
       }
@@ -491,6 +536,7 @@ export function withEvidenceRecords(
     const message = messages[index]
     if (
       message.role !== 'assistant'
+      || message.type === 'reading_changed'
       || (options?.turnId && message.turnId !== options.turnId)
     ) {
       continue

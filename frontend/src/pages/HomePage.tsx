@@ -8,10 +8,14 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import Chat from '@/components/Chat'
 import type { RestoredChatTranscript } from '@/components/Chat/types'
+import type {
+  ChatReadingSummary,
+  SessionReadingPreference,
+} from '@/components/documents/FileReadingMenu'
 import RightPanel from '@/components/RightPanel'
 import { INITIAL_TABS } from '@/types/ComponentProps'
 import { useAuth } from '@/contexts/AuthContext'
-import { useChatStream } from '@/hooks/useChatStream'
+import { type SendChatMessageOptions, useChatStream } from '@/hooks/useChatStream'
 import {
   getChatLocalStorageKeys,
   pruneChatMessageCacheMessages,
@@ -117,6 +121,9 @@ interface DurableChatSessionResponse {
   title?: string | null
   active_document_id?: string | null
   active_document?: ChatHistoryActiveDocument | null
+  reading_customized?: boolean
+  reading_document_id?: string | null
+  reading_file_ids?: string[] | null
 }
 
 interface LoadForChatRouteDocument {
@@ -166,12 +173,19 @@ function HomePage() {
   const [sessionBootstrapError, setSessionBootstrapError] = useState<string | null>(null)
   const [isStartingNewChat, setIsStartingNewChat] = useState(false)
   const [restoredTranscript, setRestoredTranscript] = useState<RestoredChatTranscript | null>(null)
+  const [restoredSessionReading, setRestoredSessionReading] = useState<SessionReadingPreference | null>(null)
+  const [chatReadingSummary, setChatReadingSummary] = useState<ChatReadingSummary | null>(null)
 
   const documentContextRef = useRef<ChatDocumentContext | null>(null)
+  const chatReadingSummaryRef = useRef<ChatReadingSummary | null>(null)
   const currentUserIdRef = useRef(user?.uid)
   currentUserIdRef.current = user?.uid
   const handleDocumentContextChange = useCallback((context: ChatDocumentContext | null) => {
     documentContextRef.current = context
+  }, [])
+  const handleReadingSummaryChange = useCallback((summary: ChatReadingSummary | null) => {
+    chatReadingSummaryRef.current = summary
+    setChatReadingSummary(summary)
   }, [])
 
   // Document loading overlay state
@@ -225,6 +239,59 @@ function HomePage() {
     stopStream,
     executeFlow,
   } = useChatStream(sessionId)
+
+  const isLoadingRef = useRef(isLoading)
+  isLoadingRef.current = isLoading
+  const activeTurnLauncherRef = useRef<'chat' | 'flow' | null>(null)
+  const pendingFlowLaunchRef = useRef<{
+    token: symbol
+    canceled: boolean
+    cancelWait: () => void
+  } | null>(null)
+
+  const canStartChatTurn = useCallback(
+    () => (
+      !isLoadingRef.current
+      && activeTurnLauncherRef.current === null
+      && pendingFlowLaunchRef.current === null
+    ),
+    [],
+  )
+
+  const handleChatSendMessage = useCallback(async (
+    message: string,
+    targetSessionId: string,
+    options?: SendChatMessageOptions,
+  ) => {
+    if (
+      isLoadingRef.current
+      || activeTurnLauncherRef.current !== null
+      || pendingFlowLaunchRef.current !== null
+    ) {
+      return
+    }
+    activeTurnLauncherRef.current = 'chat'
+    try {
+      await sendMessage(message, targetSessionId, options)
+    } finally {
+      if (activeTurnLauncherRef.current === 'chat') {
+        activeTurnLauncherRef.current = null
+      }
+    }
+  }, [sendMessage])
+
+  const handleStopStream = useCallback(() => {
+    let canceledPendingLaunch = false
+    if (pendingFlowLaunchRef.current) {
+      pendingFlowLaunchRef.current.canceled = true
+      pendingFlowLaunchRef.current.cancelWait()
+      pendingFlowLaunchRef.current = null
+      canceledPendingLaunch = true
+    }
+    if (sessionIdRef.current && (!canceledPendingLaunch || isLoadingRef.current)) {
+      void stopStream(sessionIdRef.current)
+    }
+  }, [stopStream])
 
   const clearDocumentLoadingTimeout = useCallback(() => {
     if (documentLoadingTimeoutIdRef.current === null) {
@@ -476,6 +543,9 @@ function HomePage() {
   // Read the committed Chat selection, never the PDF viewer's restoration cache.
   // Recheck after awaiting the session: a load/unload/navigation can supersede it.
   const handleExecuteFlow = useCallback(async (flowId: string) => {
+    if (isLoadingRef.current || activeTurnLauncherRef.current !== null || pendingFlowLaunchRef.current !== null) {
+      throw new Error('A chat turn or flow is already running.')
+    }
     const selection = documentContextRef.current
     const isCurrent = () => Boolean(
       selection
@@ -488,11 +558,62 @@ function HomePage() {
       if (!isCurrent()) throw new Error(
         'Document selection is not ready. Wait for the paper to finish loading, or load it again from Documents.',
       )
+      if (chatReadingSummaryRef.current?.isEmptySelection) throw new Error(
+        'Select at least one file in Reading to run a flow.',
+      )
+      if (chatReadingSummaryRef.current?.filesError) throw new Error(
+        chatReadingSummaryRef.current.filesError,
+      )
     }
     requireCurrent()
-    const currentSessionId = await ensureSession()
-    requireCurrent()
-    await executeFlow(flowId, currentSessionId, selection!.documentId)
+
+    let resolveCancel!: () => void
+    const cancelPromise = new Promise<'canceled'>((resolve) => {
+      resolveCancel = () => resolve('canceled')
+    })
+    const launchToken = {
+      token: Symbol('flow-launch'),
+      canceled: false,
+      cancelWait: resolveCancel,
+    }
+    pendingFlowLaunchRef.current = launchToken
+
+    try {
+      const currentSessionId = await ensureSession()
+      if (launchToken.canceled || pendingFlowLaunchRef.current !== launchToken) {
+        return
+      }
+      requireCurrent()
+      const waitForPendingSave = chatReadingSummaryRef.current?.waitForPendingSave
+      if (waitForPendingSave) {
+        const raceResult = await Promise.race([
+          waitForPendingSave(currentSessionId, selection!.documentId ?? null),
+          cancelPromise,
+        ])
+        if (raceResult === 'canceled' || launchToken.canceled || pendingFlowLaunchRef.current !== launchToken) {
+          return
+        }
+        requireCurrent()
+        if (!raceResult.ok) {
+          throw new Error(raceResult.error || 'Failed to save Reading file selection.')
+        }
+      }
+      if (isLoadingRef.current || activeTurnLauncherRef.current !== null) {
+        throw new Error('A chat turn is already running.')
+      }
+      activeTurnLauncherRef.current = 'flow'
+      try {
+        await executeFlow(flowId, currentSessionId, selection!.documentId)
+      } finally {
+        if (activeTurnLauncherRef.current === 'flow') {
+          activeTurnLauncherRef.current = null
+        }
+      }
+    } finally {
+      if (pendingFlowLaunchRef.current === launchToken) {
+        pendingFlowLaunchRef.current = null
+      }
+    }
   }, [ensureSession, executeFlow])
 
   useEffect(() => {
@@ -509,6 +630,7 @@ function HomePage() {
       setMissingSessionId(null)
       setSessionBootstrapError(null)
       setRestoredTranscript(null)
+      setRestoredSessionReading(null)
 
       try {
         const storedSession = !requestedSessionId && chatStorageKeys
@@ -540,6 +662,13 @@ function HomePage() {
           const restoredMessages = buildRestorableChatMessages(detail.messages)
           persistSessionId(activeSessionId)
           setRestoredTranscript({ sessionId: activeSessionId, messages: restoredMessages })
+          setRestoredSessionReading({
+            sessionId: activeSessionId,
+            boundDocumentId: detail.session.active_document_id ?? null,
+            customized: Boolean(detail.session.reading_customized),
+            documentId: detail.session.reading_document_id ?? null,
+            fileIds: detail.session.reading_file_ids ?? null,
+          })
           persistSessionMessages(activeSessionId, restoredMessages)
           // A stored session keeps its current document context; only an
           // explicit resume switches the chat to the session's document.
@@ -558,11 +687,18 @@ function HomePage() {
           return
         }
 
-        const createdSession = latestCreatedSessionRef.current
+        const createdSession = latestCreatedSessionRef.current?.session_id === activeSessionId
+          ? latestCreatedSessionRef.current
+          : null
+        setRestoredSessionReading({
+          sessionId: activeSessionId,
+          boundDocumentId: createdSession?.active_document_id ?? null,
+          customized: Boolean(createdSession?.reading_customized),
+          documentId: createdSession?.reading_document_id ?? null,
+          fileIds: createdSession?.reading_file_ids ?? null,
+        })
         await rehydrateDocumentContext(
-          createdSession?.session_id === activeSessionId
-            ? createdSession.active_document
-            : null,
+          createdSession ? createdSession.active_document : null,
           documentOperation,
         )
 
@@ -796,6 +932,7 @@ function HomePage() {
     setSessionBootstrapError(null)
     setLoadingError(null)
     setRestoredTranscript(null)
+    setRestoredSessionReading(null)
 
     try {
       const createdSession = await createSession()
@@ -805,6 +942,13 @@ function HomePage() {
       persistSessionId(createdSession.session_id)
       clearPersistedMessages()
       latestCreatedSessionRef.current = createdSession
+      setRestoredSessionReading({
+        sessionId: createdSession.session_id,
+        boundDocumentId: createdSession.active_document_id ?? null,
+        customized: Boolean(createdSession.reading_customized),
+        documentId: createdSession.reading_document_id ?? null,
+        fileIds: createdSession.reading_file_ids ?? null,
+      })
       await rehydrateDocumentContext(createdSession.active_document, documentOperation)
 
       if (!operation.ownsLatest()) {
@@ -836,6 +980,13 @@ function HomePage() {
   const handleSessionChange = useCallback((newSessionId: string) => {
     debug.log('🔄 [HomePage] Session ID changed:', newSessionId)
     persistSessionId(newSessionId)
+    setRestoredSessionReading({
+      sessionId: newSessionId,
+      boundDocumentId: null,
+      customized: false,
+      documentId: null,
+      fileIds: null,
+    })
     if (chatStorageKeys) {
       safeRemoveItem(() => window.localStorage, chatStorageKeys.messages, {
         owner: 'chat',
@@ -918,11 +1069,14 @@ function HomePage() {
               onSessionChange={handleSessionChange}
               onDocumentContextChange={handleDocumentContextChange}
               restoredTranscript={restoredTranscript}
+              restoredSessionReading={restoredSessionReading}
+              onReadingSummaryChange={handleReadingSummaryChange}
+              canStartChatTurn={canStartChatTurn}
               events={events}
               eventStreamVersion={eventStreamVersion}
               processedEventCount={processedEventCount}
               isLoading={isLoading}
-              sendMessage={sendMessage}
+              sendMessage={handleChatSendMessage}
               markEventsProcessed={markEventsProcessed}
             />
           </Box>
@@ -942,9 +1096,10 @@ function HomePage() {
               sseEvents={events}
               eventStreamVersion={eventStreamVersion}
               durableReconciliationVersion={durableReconciliationVersion}
-              onStop={() => sessionId && stopStream(sessionId)}
+              onStop={handleStopStream}
               isStreaming={isLoading}
               onExecuteFlow={handleExecuteFlow}
+              readingSummary={chatReadingSummary}
               activeTabIndex={rightPanelTab}
               onTabChange={handleRightPanelTabChange}
             />

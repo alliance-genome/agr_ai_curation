@@ -10,6 +10,9 @@ interface ChatNoticeBarsProps {
   refineText: string
   weaviateConnected: boolean
   showCurationDbWarning: boolean
+  isLoading?: boolean
+  isReadingSelectionEmpty?: boolean
+  isReadingBlocked?: boolean
   onRefineTextChange: (value: string) => void
   onRefineSubmit: () => void
   onSendQuickMessage: (text: string) => void
@@ -23,6 +26,9 @@ function ChatNoticeBars({
   refineText,
   weaviateConnected,
   showCurationDbWarning,
+  isLoading = false,
+  isReadingSelectionEmpty = false,
+  isReadingBlocked = false,
   onRefineTextChange,
   onRefineSubmit,
   onSendQuickMessage,
@@ -30,6 +36,7 @@ function ChatNoticeBars({
 }: ChatNoticeBarsProps) {
   const theme = useTheme()
   const prepStatusStyle = prepStatus ? buildNoticeStyle(theme, prepStatus.kind) : undefined
+  const quickSendDisabled = isLoading || isReadingSelectionEmpty || isReadingBlocked
 
   return (
     <>
@@ -98,39 +105,45 @@ function ChatNoticeBars({
             />
             <button
               onClick={onRefineSubmit}
+              disabled={quickSendDisabled || !refineText.trim()}
               style={{
                 padding: '6px 12px',
                 borderRadius: '4px',
                 border: `1px solid ${theme.palette.error.main}`,
                 background: theme.palette.error.main,
                 color: theme.palette.error.contrastText,
-                cursor: 'pointer',
+                cursor: quickSendDisabled || !refineText.trim() ? 'not-allowed' : 'pointer',
+                opacity: quickSendDisabled || !refineText.trim() ? 0.6 : 1,
               }}
             >
               Send
             </button>
             <button
               onClick={() => onSendQuickMessage('Use limit 50 and add a species/provider filter.')}
+              disabled={quickSendDisabled}
               style={{
                 padding: '4px 10px',
                 borderRadius: '4px',
                 border: `1px solid ${theme.palette.error.main}`,
                 background: theme.palette.error.main,
                 color: theme.palette.error.contrastText,
-                cursor: 'pointer',
+                cursor: quickSendDisabled ? 'not-allowed' : 'pointer',
+                opacity: quickSendDisabled ? 0.6 : 1,
               }}
             >
               Proceed with limit 50
             </button>
             <button
               onClick={() => onSendQuickMessage('Use limit 100 and add a species/provider filter.')}
+              disabled={quickSendDisabled}
               style={{
                 padding: '4px 10px',
                 borderRadius: '4px',
                 border: `1px solid ${theme.palette.error.main}`,
                 background: 'transparent',
                 color: theme.palette.error.main,
-                cursor: 'pointer',
+                cursor: quickSendDisabled ? 'not-allowed' : 'pointer',
+                opacity: quickSendDisabled ? 0.6 : 1,
               }}
             >
               Proceed with limit 100

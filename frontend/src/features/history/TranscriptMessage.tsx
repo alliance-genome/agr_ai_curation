@@ -4,10 +4,12 @@ import type { Theme } from '@mui/material/styles'
 
 import type { OutputSetAsideNotice } from '@/features/curation/setAside/setAsideSummary'
 import ChatTableOutputs from '@/components/Chat/ChatTableOutputs'
+import { formatReadingChangedNoticeDisplay } from '@/components/Chat/chatMessageUtils'
 import EvidenceCard from '@/components/Chat/EvidenceCard'
 import FileDownloadCard, { type FileInfo } from '@/components/Chat/FileDownloadCard'
 import FlowStepEvidenceCard from '@/components/Chat/FlowStepEvidenceCard'
 import type { EvidenceRecord } from '@/features/curation/types'
+import type { ReadingChangedNotice } from '@/services/chatHistoryApi'
 import type { FlowStepEvidenceDetails } from '@/types/AuditEvent'
 
 export type TranscriptMessageRole = 'user' | 'assistant' | 'flow'
@@ -18,7 +20,8 @@ export interface TranscriptMessageRecord {
   role: TranscriptMessageRole
   content: string
   timestamp?: string | Date | null
-  type?: 'text' | 'file_download'
+  type?: 'text' | 'file_download' | 'reading_changed'
+  readingNotice?: ReadingChangedNotice
   setAsideNotices?: OutputSetAsideNotice[]
   fileData?: FileInfo | null
   flowStepEvidence?: FlowStepEvidenceDetails | null
@@ -110,6 +113,40 @@ function getBubbleStyles(
 
 export default function TranscriptMessage({ message }: TranscriptMessageProps) {
   const theme = useTheme()
+
+  if (message.type === 'reading_changed') {
+    const noticeDisplay = formatReadingChangedNoticeDisplay(message)
+    return (
+      <Box
+        data-testid="transcript-reading-changed-divider"
+        role="status"
+        title={noticeDisplay.tooltip}
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 1,
+          width: '100%',
+          color: 'text.secondary',
+          fontSize: '12px',
+          lineHeight: 1.3,
+        }}
+      >
+        <Box sx={{ flex: 1, height: '1px', bgcolor: 'divider' }} aria-hidden="true" />
+        <Box
+          component="span"
+          sx={{
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            maxWidth: '75%',
+          }}
+        >
+          {noticeDisplay.label}
+        </Box>
+        <Box sx={{ flex: 1, height: '1px', bgcolor: 'divider' }} aria-hidden="true" />
+      </Box>
+    )
+  }
 
   if (message.role === 'flow' && message.flowStepEvidence) {
     return (

@@ -35,6 +35,7 @@ function Chat(props: ChatProps) {
     >
       <ChatHeader
         activeDocument={controller.activeDocument}
+        reading={controller.headerReadingControl}
         conversationStatus={controller.conversationStatus}
         normalizedSessionId={controller.normalizedSessionId}
         sessionIdCopied={controller.sessionIdCopied}
@@ -55,6 +56,9 @@ function Chat(props: ChatProps) {
         refineText={controller.refineText}
         weaviateConnected={controller.weaviateConnected}
         showCurationDbWarning={controller.showCurationDbWarning}
+        isLoading={controller.isLoading}
+        isReadingSelectionEmpty={controller.isReadingSelectionEmpty}
+        isReadingBlocked={controller.isReadingSendBlocked}
         onRefineTextChange={controller.setRefineText}
         onRefineSubmit={controller.handleRefineSubmit}
         onSendQuickMessage={controller.handleSendQuickMessage}
@@ -82,6 +86,8 @@ function Chat(props: ChatProps) {
         textareaRef={controller.textareaRef}
         inputMessage={controller.inputMessage}
         isLoading={controller.isLoading}
+        isReadingSelectionEmpty={controller.isReadingSelectionEmpty}
+        readingFilesError={controller.readingFilesError}
         onInputChange={controller.handleInputChange}
         onKeyPress={controller.handleKeyPress}
         onSendMessage={controller.handleSendMessage}

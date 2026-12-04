@@ -202,6 +202,29 @@ describe('TranscriptMessage', () => {
     expect(screen.queryByRole('button', { name: /review & curate/i })).not.toBeInTheDocument()
   })
 
+  it('renders reading_changed rows as centered dividers without assistant controls', () => {
+    renderTranscriptMessage({
+      role: 'assistant',
+      type: 'reading_changed',
+      content: 'Now reading: main.pdf, Table_S1.csv',
+      readingNotice: {
+        documentId: 'doc-1',
+        readingCustomized: true,
+        readingFileIds: ['file-main', 'file-supp-1'],
+        files: [
+          { fileId: 'file-main', displayName: 'main.pdf', role: 'main' },
+          { fileId: 'file-supp-1', displayName: 'Table_S1.csv', role: 'supplement' },
+        ],
+      },
+    })
+
+    const divider = screen.getByTestId('transcript-reading-changed-divider')
+    expect(divider).toHaveTextContent('Now reading: 2 files')
+    expect(divider).toHaveAttribute('title', 'Now reading: main.pdf (main paper), Table_S1.csv')
+    expect(screen.queryByText('AI Assistant')).not.toBeInTheDocument()
+    expect(screen.queryAllByRole('button')).toHaveLength(0)
+  })
+
   it('throws for unsupported transcript message roles', () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
 
