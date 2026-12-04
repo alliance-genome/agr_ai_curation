@@ -10,7 +10,10 @@ import type {
   DomainEnvelopeValidationStatus,
   DomainEnvelopeValidationSummaryProjection,
 } from '@/features/curation/types'
-import type { WorkspaceEnvelopeObjectReviewRow } from '@/features/curation/workspace/envelopeObjectReviewRows'
+import {
+  buildWorkspaceEnvelopeObjectReviewRows,
+  type WorkspaceEnvelopeObjectReviewRow,
+} from '@/features/curation/workspace/envelopeObjectReviewRows'
 import {
   buildHorizontalGridModel,
   HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
@@ -1776,5 +1779,364 @@ describe('buildHorizontalGridModel', () => {
     })).toThrow(
       "Envelope review row references candidate 'candidate-generic' without an envelope projection",
     )
+  })
+
+  describe('workspace_layout column ordering and returning Needs attention columns', () => {
+    function widgetCandidate({
+      id,
+      objectId,
+      order,
+      typeFieldOverrides = {},
+      candidateValidation = null,
+    }: {
+      id: string
+      objectId: string
+      order: number
+      typeFieldOverrides?: Partial<CurationDraftField>
+      candidateValidation?: CurationCandidate['validation']
+    }): CurationCandidate {
+      const built = candidate({
+        id,
+        objectId,
+        order,
+        adapterKey: 'generic',
+        displayLabel: `Sample ${id}`,
+        fields: [
+          draftField({
+            fieldKey: 'attributes.widget_names',
+            label: 'Names used in paper',
+            order: 0,
+            value: `Name ${id}`,
+          }),
+          draftField({
+            fieldKey: 'attributes.source',
+            label: 'Source',
+            order: 1,
+            value: 'Lab stock',
+          }),
+          draftField({
+            fieldKey: 'attributes.associated_target',
+            label: 'Associated target',
+            order: 2,
+            value: 'Target-1',
+          }),
+          {
+            ...draftField({
+              fieldKey: 'attributes.widget_type',
+              label: 'Widget type',
+              order: 3,
+              value: 'Standard kit',
+            }),
+            validation_result: {
+              status: 'skipped',
+              resolver: null,
+              candidate_matches: [],
+              warnings: [],
+            },
+            ...typeFieldOverrides,
+          },
+        ],
+      })
+      built.validation = candidateValidation
+      return built
+    }
+
+    it('applies configured column order after Object, omits unlisted columns, and preserves default behavior when layout is null', () => {
+      const visible = widgetCandidate({ id: 'cand-1', objectId: 'obj-1', order: 0 })
+      const row = workspaceRow({ candidate: visible })
+
+      const defaultModel = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows: [row],
+        workspaceLayout: null,
+      })
+      expect(defaultModel.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.widget_names',
+        'attributes.source',
+        'attributes.associated_target',
+        'attributes.widget_type',
+      ])
+      expect(defaultModel.columns.every((column) => column.needsAttention === undefined)).toBe(true)
+
+      const configuredModel = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows: [row],
+        workspaceLayout: {
+          columns: [
+            'attributes.associated_target',
+            'attributes.widget_names',
+            'attributes.source',
+          ],
+        },
+      })
+      expect(configuredModel.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.associated_target',
+        'attributes.widget_names',
+        'attributes.source',
+      ])
+      expect(configuredModel.rows[0]!.cells.map((cell) => cell.fieldPath)).toEqual([
+        'attributes.associated_target',
+        'attributes.widget_names',
+        'attributes.source',
+      ])
+    })
+
+    it('keeps evidence for omitted columns reachable on row contextCell.evidence', () => {
+      const visible = widgetCandidate({ id: 'cand-1', objectId: 'obj-1', order: 0 })
+      const omittedEvidence = evidenceProjection({
+        id: 'anchor-omitted-type',
+        fieldPath: 'attributes.widget_type',
+      })
+      const visibleEvidence = evidenceProjection({
+        id: 'anchor-visible-source',
+        fieldPath: 'attributes.source',
+      })
+      const row = workspaceRow({
+        candidate: visible,
+        evidence: [omittedEvidence, visibleEvidence],
+      })
+
+      const model = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows: [row],
+        workspaceLayout: {
+          columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
+        },
+      })
+
+      expect(model.rows[0]!.contextCell.evidence.map((anchor) => anchor.anchor_id)).toEqual([
+        'anchor-omitted-type',
+      ])
+      expect(model.rows[0]!.unmappedEvidence.map((anchor) => anchor.anchor_id)).toEqual([
+        'anchor-omitted-type',
+      ])
+    })
+
+    it.each([
+      {
+        label: 'blocking validation_result.status (invalid_format)',
+        typeFieldOverrides: {
+          value: '',
+          validation_result: {
+            status: 'invalid_format' as const,
+            resolver: null,
+            candidate_matches: [],
+            warnings: ['Value is empty'],
+          },
+        },
+      },
+      {
+        label: 'blocking validation_result.status (ambiguous)',
+        typeFieldOverrides: {
+          validation_result: {
+            status: 'ambiguous' as const,
+            resolver: 'lookup',
+            candidate_matches: [],
+            warnings: [],
+          },
+        },
+      },
+      {
+        label: 'validation_result warning on a skipped field',
+        typeFieldOverrides: {
+          validation_result: {
+            status: 'skipped' as const,
+            resolver: null,
+            candidate_matches: [],
+            warnings: ['Unrecognized value'],
+          },
+        },
+      },
+      {
+        label: 'stale_validation flag on the field',
+        typeFieldOverrides: {
+          stale_validation: true,
+        },
+      },
+      {
+        label: 'candidate validation stale_field_keys',
+        typeFieldOverrides: {},
+        candidateValidation: {
+          state: 'stale' as const,
+          counts: {
+            validated: 0,
+            ambiguous: 0,
+            not_found: 0,
+            invalid_format: 0,
+            conflict: 0,
+            unresolved: 0,
+            skipped: 4,
+            overridden: 0,
+          },
+          stale_field_keys: ['attributes.widget_type'],
+          warnings: [],
+        },
+      },
+    ])(
+      'surfaces a removed column after chosen columns with needsAttention when a visible record has $label, and removes it once fixed',
+      ({ typeFieldOverrides, candidateValidation }) => {
+        const layout = {
+          columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
+        }
+        const problemCandidate = widgetCandidate({
+          id: 'cand-1',
+          objectId: 'obj-1',
+          order: 0,
+          typeFieldOverrides,
+          candidateValidation: candidateValidation ?? null,
+        })
+
+        const withProblem = buildHorizontalGridModel({
+          candidates: [problemCandidate],
+          envelopeReviewRows: [workspaceRow({ candidate: problemCandidate })],
+          workspaceLayout: layout,
+        })
+
+        expect(withProblem.columns.map((column) => column.fieldPath)).toEqual([
+          null,
+          'attributes.associated_target',
+          'attributes.widget_names',
+          'attributes.source',
+          'attributes.widget_type',
+        ])
+        expect(withProblem.columns.at(-1)).toMatchObject({
+          fieldPath: 'attributes.widget_type',
+          label: 'Widget type',
+          needsAttention: true,
+        })
+        expect(withProblem.columns[1]!.needsAttention).toBeUndefined()
+        // Returning column cell behaves as a normal editable cell.
+        expect(withProblem.rows[0]!.cells.at(-1)).toMatchObject({
+          fieldPath: 'attributes.widget_type',
+          hasField: true,
+          readOnly: false,
+        })
+
+        const fixedCandidate = widgetCandidate({
+          id: 'cand-1',
+          objectId: 'obj-1',
+          order: 0,
+          typeFieldOverrides: {
+            value: 'Standard kit',
+            stale_validation: false,
+            validation_result: {
+              status: 'validated',
+              resolver: 'lookup',
+              candidate_matches: [],
+              warnings: [],
+            },
+          },
+        })
+        const afterFix = buildHorizontalGridModel({
+          candidates: [fixedCandidate],
+          envelopeReviewRows: [workspaceRow({ candidate: fixedCandidate })],
+          workspaceLayout: layout,
+        })
+        expect(afterFix.columns.map((column) => column.fieldPath)).toEqual([
+          null,
+          'attributes.associated_target',
+          'attributes.widget_names',
+          'attributes.source',
+        ])
+      },
+    )
+
+    it('surfaces a removed column when a visible record has an open validation finding on that field or nested path', () => {
+      const layout = {
+        columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
+      }
+      const visible = widgetCandidate({ id: 'cand-1', objectId: 'obj-1', order: 0 })
+      const openSummary = validationProjection({
+        id: 'summary-open',
+        fieldPath: 'attributes.widget_type',
+        status: 'unresolved',
+        findings: 1,
+        openFindings: 1,
+      })
+
+      const withOpenFinding = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows: [workspaceRow({ candidate: visible, validation: [openSummary] })],
+        workspaceLayout: layout,
+      })
+      expect(withOpenFinding.columns.at(-1)).toMatchObject({
+        fieldPath: 'attributes.widget_type',
+        needsAttention: true,
+      })
+
+      const waivedSummary = validationProjection({
+        id: 'summary-waived',
+        fieldPath: 'attributes.widget_type',
+        status: 'waived',
+        findings: 1,
+        openFindings: 0,
+      })
+      const afterWaived = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows: [workspaceRow({ candidate: visible, validation: [waivedSummary] })],
+        workspaceLayout: layout,
+      })
+      expect(afterWaived.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.associated_target',
+        'attributes.widget_names',
+        'attributes.source',
+      ])
+    })
+
+    it('drops a hidden candidate envelope review row without breaking buildHorizontalGridModel or triggering a returning column', () => {
+      const visible = widgetCandidate({ id: 'cand-visible', objectId: 'obj-visible', order: 0 })
+      const hiddenReviewRow = reviewRow('obj-hidden', 'Hidden Widget')
+      const visibleReviewRow = reviewRow('obj-visible', 'Visible Widget')
+
+      const hiddenOpenFinding: DomainEnvelopeValidationSummaryProjection = {
+        summary_id: 'summary-hidden-open',
+        envelope_id: 'envelope-1',
+        object_id: 'obj-hidden',
+        object_type: 'FixtureObject',
+        field_path: 'attributes.widget_type',
+        envelope_revision: 4,
+        status: 'unresolved',
+        highest_severity: 'blocker',
+        finding_count: 1,
+        open_finding_count: 1,
+        finding_ids: ['finding-hidden-1'],
+        codes: ['invalid_format'],
+        messages: ['Widget type is empty'],
+        findings: [],
+      }
+
+      const envelopeReviewRows = buildWorkspaceEnvelopeObjectReviewRows({
+        candidates: [visible],
+        reviewRowResponses: [
+          {
+            envelope_id: 'envelope-1',
+            envelope_revision: 4,
+            row_count: 2,
+            rows: [visibleReviewRow, hiddenReviewRow],
+          },
+        ],
+        validationSummaryProjections: [hiddenOpenFinding],
+      })
+
+      const model = buildHorizontalGridModel({
+        candidates: [visible],
+        envelopeReviewRows,
+        workspaceLayout: {
+          columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
+        },
+      })
+
+      expect(model.rows).toHaveLength(1)
+      expect(model.rows[0]!.candidateId).toBe('cand-visible')
+      expect(model.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.associated_target',
+        'attributes.widget_names',
+        'attributes.source',
+      ])
+    })
   })
 })

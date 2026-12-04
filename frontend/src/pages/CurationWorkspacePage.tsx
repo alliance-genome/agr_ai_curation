@@ -1,3 +1,4 @@
+import HiddenRecordsPanel from '@/features/curation/grid/HiddenRecordsPanel'
 import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
 import { useWorkspaceReviewCompletion } from '@/features/curation/workspace/useWorkspaceReviewCompletion'
 import RevalidationControls from '@/features/curation/grid/RevalidationControls'
@@ -280,12 +281,24 @@ function CurationWorkspacePageContent({
     () => buildWorkspaceExpectedEnvelopeRevisions(candidates),
     [candidates],
   )
-  const benchmarkEnvelopeOptions = useMemo(
-    () => Object.entries(expectedEnvelopeRevisions)
+  const benchmarkEnvelopeOptions = useMemo(() => {
+    const revisionsByEnvelopeId: Record<string, number> = { ...expectedEnvelopeRevisions }
+    for (const hiddenRecord of workspace.hidden_records ?? []) {
+      const envelopeId = hiddenRecord.envelope_id
+      const revision = Number(hiddenRecord.envelope_revision)
+      if (!envelopeId || !Number.isInteger(revision) || revision < 1) {
+        continue
+      }
+      if (revisionsByEnvelopeId[envelopeId] === undefined) {
+        revisionsByEnvelopeId[envelopeId] = revision
+      } else if (!(envelopeId in expectedEnvelopeRevisions)) {
+        revisionsByEnvelopeId[envelopeId] = Math.max(revisionsByEnvelopeId[envelopeId], revision)
+      }
+    }
+    return Object.entries(revisionsByEnvelopeId)
       .map(([envelopeId, revision]) => ({ envelopeId, revision }))
-      .sort((left, right) => left.envelopeId.localeCompare(right.envelopeId)),
-    [expectedEnvelopeRevisions],
-  )
+      .sort((left, right) => left.envelopeId.localeCompare(right.envelopeId))
+  }, [expectedEnvelopeRevisions, workspace.hidden_records])
   const hasUnsavedEnvelopeChanges = autosave.isDirty || candidates.some(
     (candidate) => candidate.draft.fields.some((field) => field.dirty),
   )
@@ -293,8 +306,12 @@ function CurationWorkspacePageContent({
   const horizontalGridModel = useMemo(
     () => hasUnresolvedReviewRows
       ? null
-      : buildHorizontalGridModel({ candidates, envelopeReviewRows: envelopeObjectRows }),
-    [candidates, envelopeObjectRows, hasUnresolvedReviewRows],
+      : buildHorizontalGridModel({
+          candidates,
+          envelopeReviewRows: envelopeObjectRows,
+          workspaceLayout: workspace.session.workspace_layout ?? null,
+        }),
+    [candidates, envelopeObjectRows, hasUnresolvedReviewRows, workspace.session.workspace_layout],
   )
   const pendingCandidateCount = useMemo(
     () => candidates.filter((candidate) => candidate.status === 'pending').length,
@@ -558,6 +575,7 @@ function CurationWorkspacePageContent({
 
       <RetiredRecordsPanel records={workspace.retired_records ?? []} onChanged={refreshAfterReview}
         beforeChange={async () => { if (!await autosave.flush()) throw new Error('Save your edits before restoring a record.') }} />
+      <HiddenRecordsPanel records={workspace.hidden_records ?? []} />
       {backgroundReviewError && <Alert severity="error">{backgroundReviewError}</Alert>}
       {tableError ? (
         <Alert severity="error">

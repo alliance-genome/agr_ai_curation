@@ -111,6 +111,18 @@ describe('curation workspace substrate types', () => {
       workspace: {
         entity_tags: [],
         review_rows: [],
+        hidden_records: [
+          {
+            candidate_id: 'candidate-hidden-1',
+            display_label: 'Widget Alpha',
+            layout_hidden_by: {
+              field_label: 'Widget type',
+              value: 'Archived prototype',
+            },
+            envelope_id: 'env-1',
+            envelope_revision: 1,
+          },
+        ],
         session: {
           session_id: 'session-1',
           status: 'in_progress',
@@ -137,6 +149,7 @@ describe('curation workspace substrate types', () => {
             accepted_candidates: 1,
             rejected_candidates: 0,
             manual_candidates: 0,
+            hidden_candidates: 1,
           },
           validation: {
             state: 'completed',
@@ -179,6 +192,9 @@ describe('curation workspace substrate types', () => {
           warnings: [],
           tags: ['priority'],
           session_version: 2,
+          workspace_layout: {
+            columns: ['attributes.target', 'attributes.label'],
+          },
           extraction_results: [
             {
               extraction_result_id: 'extract-1',

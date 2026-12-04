@@ -312,6 +312,7 @@ export interface CurationSessionProgress {
   accepted_candidates: number
   rejected_candidates: number
   manual_candidates: number
+  hidden_candidates?: number
 }
 
 export interface CurationCandidateSubmissionReadiness {
@@ -614,10 +615,28 @@ export interface CurationSessionSummary {
   tags: string[]
 }
 
+export interface CurationWorkspaceLayout {
+  columns: string[]
+}
+
+export interface CurationLayoutHiddenBy {
+  field_label: string
+  value: string
+}
+
+export interface CurationHiddenRecord {
+  candidate_id: string
+  display_label?: string | null
+  layout_hidden_by?: CurationLayoutHiddenBy | null
+  envelope_id?: string | null
+  envelope_revision?: number | null
+}
+
 export interface CurationReviewSession extends CurationSessionSummary {
   workspace_download_formats?: Record<string, string>
   execution_receipts?: AgentExecutionReceipt[]
   session_version: number
+  workspace_layout?: CurationWorkspaceLayout | null
   extraction_results: CurationExtractionResultRecord[]
   latest_submission?: CurationSubmissionRecord | null
   submitted_at?: string | null
@@ -652,6 +671,7 @@ export interface CurationWorkspace {
   review_rows: DomainEnvelopeReviewRowsResponse[]
   entity_tags: EntityTag[]
   retired_records?: RetiredRecord[]
+  hidden_records?: CurationHiddenRecord[]
   retirable_records?: RetirableRecord[]
   session: CurationReviewSession
   candidates: CurationCandidate[]

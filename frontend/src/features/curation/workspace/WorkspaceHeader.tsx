@@ -60,6 +60,7 @@ export default function WorkspaceHeader({
 }: WorkspaceHeaderProps) {
   const adapterChipColor = getAdapterChipColor(session.adapter)
   const statusChipColor = getStatusChipColor(session.status)
+  const hiddenCandidates = session.progress.hidden_candidates ?? 0
 
   return (
     <Box
@@ -189,6 +190,14 @@ export default function WorkspaceHeader({
             variant="outlined"
             sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
           />
+          {hiddenCandidates > 0 ? (
+            <Chip
+              label={`${hiddenCandidates} hidden`}
+              size="small"
+              variant="outlined"
+              sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
+            />
+          ) : null}
           <Chip
             color={statusChipColor}
             label={getStatusLabel(session.status)}

@@ -572,4 +572,37 @@ describe('HorizontalCurationGrid', () => {
       expect(computed.height).not.toBe('100%')
     }
   })
+
+  it('shows the Needs attention header note only on returning columns', () => {
+    const attentionColumns: HorizontalGridColumn[] = [
+      columns[0]!,
+      columns[1]!,
+      {
+        ...columns[2]!,
+        needsAttention: true,
+      },
+    ]
+    const gridRow = row()
+    const attentionModel: HorizontalGridModel = {
+      columns: attentionColumns,
+      rows: [
+        {
+          ...gridRow,
+          cells: gridRow.cells.slice(0, 2),
+        },
+      ],
+    }
+
+    renderGrid(attentionModel)
+
+    const headers = screen.getAllByRole('columnheader')
+    const alphaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:alpha')
+    const betaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:beta')
+
+    expect(alphaHeader).not.toHaveAttribute('data-needs-attention')
+    expect(within(alphaHeader!).queryByText('Needs attention')).not.toBeInTheDocument()
+
+    expect(betaHeader).toHaveAttribute('data-needs-attention', 'true')
+    expect(within(betaHeader!).getByText('Needs attention')).toBeInTheDocument()
+  })
 })

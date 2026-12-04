@@ -2073,4 +2073,256 @@ describe('CurationWorkspacePage', () => {
     expect(cached?.active_candidate_id).toBe('candidate-accepted')
     expect(screen.getByText('Retired records (1)')).toBeInTheDocument()
   })
+
+  it('applies workspace_layout column order, surfaces returning Needs attention columns, renders HiddenRecordsPanel, and shows visible-only progress', async () => {
+    const workspace = buildWorkspace()
+    workspace.session.workspace_layout = {
+      columns: ['attributes.associated_target', 'attributes.widget_names'],
+    }
+    workspace.session.progress = {
+      total_candidates: 1,
+      reviewed_candidates: 0,
+      pending_candidates: 1,
+      accepted_candidates: 0,
+      rejected_candidates: 0,
+      manual_candidates: 0,
+      hidden_candidates: 2,
+    }
+    workspace.hidden_records = [
+      {
+        candidate_id: 'cand-hidden-1',
+        display_label: 'Widget Archive 1',
+        layout_hidden_by: { field_label: 'Widget type', value: 'Archived prototype' },
+        envelope_id: 'env-hidden-only',
+        envelope_revision: 2,
+      },
+      {
+        candidate_id: 'cand-hidden-2',
+        display_label: 'Widget Archive 2',
+        layout_hidden_by: { field_label: 'Widget type', value: 'Placeholder kit' },
+        envelope_id: 'env-hidden-only',
+        envelope_revision: 2,
+      },
+    ]
+    workspace.candidates = [
+      {
+        ...workspace.candidates[1]!,
+        candidate_id: 'candidate-visible-1',
+        status: 'pending',
+        display_label: 'Visible Widget',
+        draft: {
+          ...workspace.candidates[1]!.draft,
+          candidate_id: 'candidate-visible-1',
+          fields: [
+            {
+              field_key: 'attributes.widget_names',
+              label: 'Names used in paper',
+              value: 'Widget-X',
+              seed_value: 'Widget-X',
+              field_type: 'string',
+              order: 0,
+              required: true,
+              read_only: false,
+              dirty: false,
+              stale_validation: false,
+              evidence_anchor_ids: [],
+              validation_result: {
+                status: 'validated',
+                resolver: 'lookup',
+                candidate_matches: [],
+                warnings: [],
+              },
+              metadata: { source_field_path: 'attributes.widget_names' },
+            },
+            {
+              field_key: 'attributes.associated_target',
+              label: 'Associated target',
+              value: 'Target-A',
+              seed_value: 'Target-A',
+              field_type: 'string',
+              order: 1,
+              required: false,
+              read_only: false,
+              dirty: false,
+              stale_validation: false,
+              evidence_anchor_ids: [],
+              validation_result: {
+                status: 'validated',
+                resolver: 'lookup',
+                candidate_matches: [],
+                warnings: [],
+              },
+              metadata: { source_field_path: 'attributes.associated_target' },
+            },
+            {
+              field_key: 'attributes.widget_type',
+              label: 'Widget type',
+              value: '',
+              seed_value: '',
+              field_type: 'string',
+              order: 2,
+              required: true,
+              read_only: false,
+              dirty: false,
+              stale_validation: false,
+              evidence_anchor_ids: [],
+              validation_result: {
+                status: 'invalid_format',
+                resolver: null,
+                candidate_matches: [],
+                warnings: ['Value is empty'],
+              },
+              metadata: { source_field_path: 'attributes.widget_type' },
+            },
+          ],
+        },
+        validation: {
+          state: 'completed',
+          counts: {
+            validated: 2,
+            ambiguous: 0,
+            not_found: 0,
+            invalid_format: 1,
+            conflict: 0,
+            unresolved: 0,
+            skipped: 0,
+            overridden: 0,
+          },
+          stale_field_keys: [],
+          warnings: ['Value is empty'],
+        },
+      },
+    ]
+    workspace.active_candidate_id = 'candidate-visible-1'
+    workspace.session.current_candidate_id = 'candidate-visible-1'
+
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    renderPage('/curation/session-1')
+
+    const header = await screen.findByTestId('workspace-header')
+    expect(within(header).getByText('1 record')).toBeInTheDocument()
+    expect(within(header).getByText('0/1')).toBeInTheDocument()
+    expect(within(header).getByText('2 hidden')).toBeInTheDocument()
+
+    // Grid column order follows workspace_layout, with returning column placed after chosen columns.
+    const table = screen.getByTestId('horizontal-grid-table')
+    const fieldHeaders = within(table)
+      .getAllByRole('columnheader')
+      .filter((col) => col.getAttribute('data-column-key')?.startsWith('field:'))
+    expect(fieldHeaders.map((col) => col.getAttribute('data-column-key'))).toEqual([
+      'field:attributes.associated_target',
+      'field:attributes.widget_names',
+      'field:attributes.widget_type',
+    ])
+    expect(fieldHeaders[2]).toHaveAttribute('data-needs-attention', 'true')
+    expect(within(fieldHeaders[2]!).getByText('Needs attention')).toBeInTheDocument()
+
+    // HiddenRecordsPanel starts collapsed and displays read-only rows on expand.
+    const hiddenButton = screen.getByRole('button', {
+      name: "Hidden by this flow's layout (2)",
+    })
+    expect(hiddenButton).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(hiddenButton)
+    expect(screen.getByText('Widget Archive 1')).toBeInTheDocument()
+    expect(screen.getByText('Widget type: Archived prototype')).toBeInTheDocument()
+    expect(screen.getByText('Widget Archive 2')).toBeInTheDocument()
+    expect(screen.getByText('Widget type: Placeholder kit')).toBeInTheDocument()
+
+    // Benchmark snapshot dialog still offers envelopes that only have hidden records.
+    fireEvent.click(screen.getByRole('button', { name: 'Send snapshot to Benchmark' }))
+    const benchmarkDialog = await screen.findByRole('dialog', { name: 'Send snapshot to Benchmark' })
+    expect(within(benchmarkDialog).getByText(/env-hidden-only/i)).toBeInTheDocument()
+  })
+
+  it('excludes hidden records from Accept all validated bulk-accept calls', async () => {
+    const workspace = buildWorkspace()
+    workspace.candidates = [
+      {
+        ...workspace.candidates[1]!,
+        candidate_id: 'candidate-visible-validated',
+        status: 'pending',
+        display_label: 'Validated Visible Widget',
+        validation: {
+          state: 'completed',
+          counts: {
+            validated: 1,
+            ambiguous: 0,
+            not_found: 0,
+            invalid_format: 0,
+            conflict: 0,
+            unresolved: 0,
+            skipped: 0,
+            overridden: 0,
+          },
+          stale_field_keys: [],
+          warnings: [],
+        },
+      },
+    ]
+    workspace.session.progress = {
+      total_candidates: 1,
+      reviewed_candidates: 0,
+      pending_candidates: 1,
+      accepted_candidates: 0,
+      rejected_candidates: 0,
+      manual_candidates: 0,
+      hidden_candidates: 3,
+    }
+    workspace.hidden_records = [
+      {
+        candidate_id: 'candidate-hidden-1',
+        display_label: 'Hidden Widget',
+        layout_hidden_by: { field_label: 'Widget type', value: 'Archived prototype' },
+        envelope_id: 'env-1',
+        envelope_revision: 1,
+      },
+    ]
+    workspace.active_candidate_id = 'candidate-visible-validated'
+    workspace.session.current_candidate_id = 'candidate-visible-validated'
+
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.bulkAcceptCurationCandidates.mockResolvedValue({
+      candidates: [{ ...workspace.candidates[0]!, status: 'accepted' }],
+      entity_tags: [],
+      session: {
+        ...workspace.session,
+        session_version: 2,
+        progress: {
+          ...workspace.session.progress,
+          reviewed_candidates: 1,
+          pending_candidates: 0,
+          accepted_candidates: 1,
+        },
+      },
+      action_log: [
+        {
+          action_id: 'action-bulk-1',
+          session_id: 'session-1',
+          candidate_id: 'candidate-visible-validated',
+          action_type: 'candidate_accepted',
+          actor_type: 'user',
+          occurred_at: '2026-03-20T12:10:00Z',
+          changed_field_keys: [],
+          evidence_anchor_ids: [],
+          metadata: {},
+        },
+      ],
+    })
+
+    renderPage('/curation/session-1')
+
+    const acceptAllButton = await screen.findByRole('button', { name: 'Accept all validated' })
+    expect(acceptAllButton).toBeEnabled()
+    fireEvent.click(acceptAllButton)
+
+    await waitFor(() => {
+      expect(serviceMocks.bulkAcceptCurationCandidates).toHaveBeenCalledTimes(1)
+    })
+    expect(serviceMocks.bulkAcceptCurationCandidates).toHaveBeenCalledWith(
+      'session-1',
+      { 'candidate-visible-validated': workspace.candidates[0]!.updated_at },
+    )
+    expect(screen.getByText('1/1')).toBeInTheDocument()
+    expect(screen.getByText('3 hidden')).toBeInTheDocument()
+  })
 })

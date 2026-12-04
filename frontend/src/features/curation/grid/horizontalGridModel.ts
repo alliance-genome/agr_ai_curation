@@ -9,6 +9,7 @@ import type {
   CurationCandidateSource,
   CurationCandidateStatus,
   CurationDraftField,
+  CurationWorkspaceLayout,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeProjectionRef,
   DomainEnvelopeReviewFieldResolution,
@@ -18,6 +19,7 @@ import type {
   DomainEnvelopeValidationStatus,
   DomainEnvelopeValidationSummaryProjection,
   FieldValidationResult,
+  FieldValidationStatus,
 } from '@/features/curation/types'
 import type { WorkspaceEnvelopeObjectReviewRow } from '@/features/curation/workspace/envelopeObjectReviewRows'
 import { objectSelectorLabel } from '@/features/curation/workspace/objectSelector'
@@ -43,6 +45,7 @@ export interface HorizontalGridColumn {
   readOnly: boolean
   groupKey: string | null
   groupLabel: string | null
+  needsAttention?: boolean
 }
 
 export interface HorizontalGridValidationProjection {
@@ -143,6 +146,7 @@ export interface HorizontalGridModel {
 export interface BuildHorizontalGridModelInput {
   candidates: readonly CurationCandidate[]
   envelopeReviewRows: readonly WorkspaceEnvelopeObjectReviewRow[]
+  workspaceLayout?: CurationWorkspaceLayout | null
 }
 
 interface HorizontalGridSourceRow {
@@ -155,6 +159,7 @@ interface HorizontalGridSourceRow {
 }
 
 interface FieldOccurrence {
+  row: HorizontalGridSourceRow
   candidate: CurationCandidate
   field: CurationDraftField
   fieldPath: string
@@ -163,6 +168,14 @@ interface FieldOccurrence {
   groupKey: string | null
   groupLabel: string | null
 }
+
+const BLOCKING_FIELD_VALIDATION_STATUSES: ReadonlySet<FieldValidationStatus> = new Set([
+  'ambiguous',
+  'not_found',
+  'invalid_format',
+  'conflict',
+  'unresolved',
+])
 
 function divergenceTargetPath(field: CurationDraftField): string | null {
   if (resolveRenderAs(field) !== 'divergence') {
@@ -335,13 +348,15 @@ function adapterLayoutForField(
 }
 
 function fieldOccurrence(
-  candidate: CurationCandidate,
+  row: HorizontalGridSourceRow,
   field: CurationDraftField,
 ): FieldOccurrence {
+  const candidate = row.candidate
   const fieldPath = resolveEnvelopeFieldPath(field)
   const adapterLayout = adapterLayoutForField(candidate, fieldPath)
 
   return {
+    row,
     candidate,
     field,
     fieldPath,
@@ -362,8 +377,61 @@ function compareOccurrences(left: FieldOccurrence, right: FieldOccurrence): numb
   )
 }
 
+function fieldPathMatchesOrDescendsFrom(
+  projectionPath: string | null | undefined,
+  fieldPath: string,
+): boolean {
+  const normalized = normalizeFieldPath(projectionPath)
+  if (normalized === null) {
+    return false
+  }
+  return (
+    normalized === fieldPath
+    || normalized.startsWith(`${fieldPath}.`)
+    || normalized.startsWith(`${fieldPath}[`)
+  )
+}
+
+function rowHasOpenFindingOnFieldPath(
+  row: HorizontalGridSourceRow,
+  fieldPath: string,
+): boolean {
+  return row.validationSummaries.some((summary) => (
+    fieldPathMatchesOrDescendsFrom(summary.field_path, fieldPath)
+    && (
+      summary.open_finding_count > 0
+      || summary.findings.some((finding) => finding.finding_status === 'open')
+    )
+  ))
+}
+
+function occurrenceNeedsAttention(occurrence: FieldOccurrence): boolean {
+  const { field, fieldPath, row } = occurrence
+  if (field.stale_validation) {
+    return true
+  }
+
+  const staleFieldKeys = row.candidate.validation?.stale_field_keys ?? []
+  if (staleFieldKeys.includes(field.field_key) || staleFieldKeys.includes(fieldPath)) {
+    return true
+  }
+
+  const validationResult = field.validation_result
+  if (validationResult) {
+    if (BLOCKING_FIELD_VALIDATION_STATUSES.has(validationResult.status)) {
+      return true
+    }
+    if (validationResult.warnings.length > 0) {
+      return true
+    }
+  }
+
+  return rowHasOpenFindingOnFieldPath(row, fieldPath)
+}
+
 function buildFieldColumns(
   rows: readonly HorizontalGridSourceRow[],
+  workspaceLayout?: CurationWorkspaceLayout | null,
 ): HorizontalGridColumn[] {
   const occurrencesByPath = new Map<string, FieldOccurrence[]>()
 
@@ -376,14 +444,14 @@ function buildFieldColumns(
       if (!isGridColumnField(row, field)) {
         continue
       }
-      const occurrence = fieldOccurrence(row.candidate, field)
+      const occurrence = fieldOccurrence(row, field)
       const occurrences = occurrencesByPath.get(occurrence.fieldPath) ?? []
       occurrences.push(occurrence)
       occurrencesByPath.set(occurrence.fieldPath, occurrences)
     }
   }
 
-  return [...occurrencesByPath.entries()]
+  const defaultColumns = [...occurrencesByPath.entries()]
     .map(([fieldPath, occurrences]) => {
       const orderedOccurrences = [...occurrences].sort(compareOccurrences)
       const representative = orderedOccurrences[0]
@@ -404,6 +472,47 @@ function buildFieldColumns(
       }
     })
     .sort((left, right) => left.order - right.order || compareStrings(left.fieldPath, right.fieldPath))
+
+  if (!workspaceLayout) {
+    return defaultColumns
+  }
+
+  const columnsByPath = new Map(
+    defaultColumns.map((column) => [column.fieldPath, column]),
+  )
+  const chosenColumns: HorizontalGridColumn[] = []
+  const chosenPaths = new Set<string>()
+
+  for (const rawPath of workspaceLayout.columns) {
+    const fieldPath = rawPath.trim()
+    if (!fieldPath || chosenPaths.has(fieldPath)) {
+      continue
+    }
+    const column = columnsByPath.get(fieldPath)
+    if (!column) {
+      continue
+    }
+    chosenPaths.add(fieldPath)
+    chosenColumns.push(column)
+  }
+
+  const returningColumns: HorizontalGridColumn[] = []
+  for (const column of defaultColumns) {
+    if (chosenPaths.has(column.fieldPath)) {
+      continue
+    }
+    const occurrences = occurrencesByPath.get(column.fieldPath) ?? []
+    const needsAttention = occurrences.some(occurrenceNeedsAttention)
+      || rows.some((row) => rowHasOpenFindingOnFieldPath(row, column.fieldPath))
+    if (needsAttention) {
+      returningColumns.push({
+        ...column,
+        needsAttention: true,
+      })
+    }
+  }
+
+  return [...chosenColumns, ...returningColumns]
 }
 
 function compareEvidence(
@@ -832,7 +941,7 @@ export function buildHorizontalGridModel(
   input: BuildHorizontalGridModelInput,
 ): HorizontalGridModel {
   const orderedRows = sourceRows(input).sort(compareRows)
-  const fieldColumns = buildFieldColumns(orderedRows)
+  const fieldColumns = buildFieldColumns(orderedRows, input.workspaceLayout ?? null)
 
   return {
     columns: [
