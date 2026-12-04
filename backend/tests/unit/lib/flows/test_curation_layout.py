@@ -1033,7 +1033,7 @@ class TestRepinAndPreRunBlocking:
             "flow_execution_revision_findings",
             lambda db, definition, *, user_id, active_group_ids: [stale_finding],
         )
-        monkeypatch.setattr(batch_api, "add_observed_background_task", _fail_if_started)
+        monkeypatch.setattr(batch_api, "start_batch_processing_thread", _fail_if_started)
 
         with pytest.raises(HTTPException) as batch_exc:
             await batch_api.create_batch(
@@ -1041,7 +1041,6 @@ class TestRepinAndPreRunBlocking:
                     flow_id=fake_flow.id,
                     documents=[BatchDocumentInput(document_id=uuid4(), selected_file_ids=[uuid4()])],
                 ),
-                background_tasks=Mock(),
                 user={"sub": "curator-1", "cognito:groups": []},
                 db=db_mock,
             )

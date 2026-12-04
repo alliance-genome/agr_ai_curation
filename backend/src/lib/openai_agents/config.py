@@ -223,6 +223,38 @@ def get_batch_recovery_max_concurrency() -> int:
     return max(1, _get_env_int_with_fallback("BATCH_RECOVERY_MAX_CONCURRENCY", 4))
 
 
+def get_batch_max_parallel_papers() -> int:
+    """Process-wide cap on batch papers executing concurrently across all batches.
+
+    Controlled by BATCH_MAX_PARALLEL_PAPERS (minimum 1, default 1 for dark-launch).
+    """
+    return max(1, _get_env_int_with_fallback("BATCH_MAX_PARALLEL_PAPERS", 1))
+
+
+def get_main_loop_lag_check_interval_seconds() -> float:
+    """Seconds between main asyncio event-loop lag monitor checks."""
+    value = _get_env_float_with_fallback("MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS", 1.0)
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "Invalid MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS=%s; using default 1.0",
+            value,
+        )
+        return 1.0
+    return value
+
+
+def get_main_loop_lag_warn_ms() -> float:
+    """Main asyncio event-loop lag warning threshold in milliseconds."""
+    value = _get_env_float_with_fallback("MAIN_LOOP_LAG_WARN_MS", 100.0)
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "Invalid MAIN_LOOP_LAG_WARN_MS=%s; using default 100.0",
+            value,
+        )
+        return 100.0
+    return value
+
+
 def get_submission_attempt_retention_days() -> int:
     """Days to retain terminal direct-submission attempts for audit and deduplication."""
     return max(1, _get_env_int_with_fallback("SUBMISSION_ATTEMPT_RETENTION_DAYS", 90))
@@ -2962,11 +2994,12 @@ def get_figure_locator_resolution_batch_max_chars() -> int:
 # --- Validator dispatch ---
 
 def get_max_parallel_validators() -> int:
-    """Validator dispatch fan-out and process-wide review worker capacity.
+    """Validator dispatch fan-out and process-wide validator worker pool capacity.
 
-    MAX_PARALLEL_VALIDATORS bounds each dispatch and the shared synchronous
-    review-validator pool across chat, flows and workspace operations. Pool
-    capacity is read at process startup; restart after changing it. Running
+    MAX_PARALLEL_VALIDATORS bounds each dispatch as well as the shared
+    process-wide extraction validator-dispatch pool and synchronous
+    review-validator pool across chat, flows, batches, and workspace review.
+    Pool capacity is read lazily/at startup; restart after changing it. Running
     calls retain their slots across event loops until they finish, including
     late answers after cancellation. Higher increases provider/DB load; lower
     reduces parallelism without limiting scientific records. Default 8.

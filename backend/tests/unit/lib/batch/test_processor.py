@@ -53,6 +53,47 @@ def _build_batch_context() -> tuple[Any, Any, Any]:
     return batch, batch_doc, flow
 
 
+def _checkpoint_factory(batch: Any, batch_doc: Any, *, execute_side_effect=None):
+    """Return a short-lived checkpoint session factory for unit tests."""
+    state = {"commits": 0, "opened": 0, "active": 0}
+
+    class _CheckpointDB:
+        def __init__(self):
+            self.closed = False
+            state["opened"] += 1
+            state["active"] += 1
+
+        def get(self, model, _identifier):
+            if model is processor.Batch:
+                return batch
+            if model is processor.BatchDocument:
+                return batch_doc
+            return None
+
+        def refresh(self, _obj, **_kwargs):
+            return None
+
+        def commit(self):
+            state["commits"] += 1
+
+        def rollback(self):
+            return None
+
+        def execute(self, *args, **kwargs):
+            if execute_side_effect is not None:
+                return execute_side_effect(*args, **kwargs)
+            return Mock()
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                state["active"] -= 1
+
+    factory = lambda: _CheckpointDB()  # noqa: E731
+    factory.state = state
+    return factory
+
+
 @pytest.fixture(autouse=True)
 def mocked_batch_persistence(monkeypatch):
     """Keep processor unit doubles focused on orchestration, not SQL shapes."""
@@ -85,7 +126,12 @@ def mocked_batch_persistence(monkeypatch):
 
     def claim(service, _batch_id, owner, _seconds):
         batch = service.db.batch
-        if batch.status != BatchStatus.PENDING:
+        recoverable_running = (
+            batch.status == BatchStatus.RUNNING
+            and batch.lease_expires_at is not None
+            and batch.lease_expires_at <= datetime.now(timezone.utc)
+        )
+        if batch.status != BatchStatus.PENDING and not recoverable_running:
             return None
         batch.status = BatchStatus.RUNNING
         batch.lease_owner = owner
@@ -120,7 +166,6 @@ def mocked_batch_persistence(monkeypatch):
 
 
 def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
     published_events = []
 
@@ -138,11 +183,12 @@ def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
 
     with pytest.raises(RuntimeError, match="flow finished without a saved file"):
         processor._process_single_document(
-            db=db,
-            batch=batch,
-            batch_doc=batch_doc,
+            batch_id=batch.id,
+            batch_doc_id=batch_doc.id,
             flow=flow,
             cognito_sub="auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=_checkpoint_factory(batch, batch_doc),
         )
 
     assert batch_doc.status == BatchDocumentStatus.FAILED
@@ -178,8 +224,8 @@ def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
 ])
 def test_batch_finalized_empty_outcome_requires_successful_terminal_contract(monkeypatch, case):
     """Drive the real batch event consumer and persistence path, not just a predicate."""
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
+    sessions = _checkpoint_factory(batch, batch_doc)
     published = []
     branch = {
         "source_node_id": "extract",
@@ -221,7 +267,14 @@ def test_batch_finalized_empty_outcome_requires_successful_terminal_contract(mon
         publish_sync=lambda _batch_id, event: published.append(event)))
 
     if case == "empty":
-        processor._process_single_document(db, batch, batch_doc, flow, "auth-sub")
+        processor._process_single_document(
+            batch.id,
+            batch_doc.id,
+            flow,
+            "auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=sessions,
+        )
         assert batch_doc.status == BatchDocumentStatus.COMPLETED
         assert batch.completed_documents == 1
         assert batch.failed_documents == 0
@@ -237,17 +290,25 @@ def test_batch_finalized_empty_outcome_requires_successful_terminal_contract(mon
         assert status["status"] == "completed"
         assert status["result_files"] == []
         assert status["output_branches"] == branches
-        db.commit.assert_called()
+        assert sessions.state["commits"] >= 2
+        assert sessions.state["active"] == 0
     else:
         with pytest.raises(processor.BatchFlowExecutionError):
-            processor._process_single_document(db, batch, batch_doc, flow, "auth-sub")
+            processor._process_single_document(
+                batch.id,
+                batch_doc.id,
+                flow,
+                "auth-sub",
+                stop_signal=processor._BatchStopSignal(batch.id),
+                session_factory=sessions,
+            )
         assert batch_doc.status == BatchDocumentStatus.FAILED
         assert batch.failed_documents == 1
         assert batch.completed_documents == 0
+        assert sessions.state["active"] == 0
 
 
 def test_batch_processor_rechecks_agents_against_trusted_group_snapshot(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
     flow.flow_definition = {"nodes": [{"data": {"agent_id": "rgd-only"}}]}
     observed = {}
@@ -264,11 +325,12 @@ def test_batch_processor_rechecks_agents_against_trusted_group_snapshot(monkeypa
 
     with pytest.raises(RuntimeError, match="authenticated group snapshot"):
         processor._process_single_document(
-            db=db,
-            batch=batch,
-            batch_doc=batch_doc,
+            batch_id=batch.id,
+            batch_doc_id=batch_doc.id,
             flow=flow,
             cognito_sub="auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=_checkpoint_factory(batch, batch_doc),
         )
 
     assert observed["user_id"] == batch.user_id
@@ -277,20 +339,27 @@ def test_batch_processor_rechecks_agents_against_trusted_group_snapshot(monkeypa
 
 
 def test_batch_lease_heartbeat_retries_after_session_error(monkeypatch, caplog):
+    from src.lib.observability.loop_monitor import PeakThreadTracker
+
     batch_id = uuid4()
     lease_owner = uuid4()
     heartbeat_calls = 0
+    renewed_calls = 0
 
     class FakeEvent:
         def __init__(self):
             self.wait_calls = 0
+            self._set = False
+
+        def is_set(self):
+            return self._set
 
         def wait(self, _seconds):
             self.wait_calls += 1
             return self.wait_calls > 2
 
         def set(self):
-            pass
+            self._set = True
 
     class InlineThread:
         def __init__(self, *, target, **_kwargs):
@@ -302,6 +371,17 @@ def test_batch_lease_heartbeat_retries_after_session_error(monkeypatch, caplog):
         def join(self):
             pass
 
+    class FakeTimer:
+        def __init__(self, _interval, _function):
+            self.daemon = False
+            self.name = ""
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
     @contextmanager
     def heartbeat_session():
         nonlocal heartbeat_calls
@@ -310,25 +390,38 @@ def test_batch_lease_heartbeat_retries_after_session_error(monkeypatch, caplog):
             raise RuntimeError("temporary database outage")
         yield object()
 
+    def _fake_heartbeat(*_args, **_kwargs):
+        nonlocal renewed_calls
+        renewed_calls += 1
+        return True
+
     monkeypatch.setattr(processor.threading, "Event", FakeEvent)
     monkeypatch.setattr(processor.threading, "Thread", InlineThread)
+    monkeypatch.setattr(processor.threading, "Timer", FakeTimer)
     monkeypatch.setattr(processor, "get_db_session", heartbeat_session)
-    monkeypatch.setattr(
-        BatchService,
-        "heartbeat_batch_lease",
-        lambda *_args, **_kwargs: True,
-    )
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0)
+    monkeypatch.setattr(processor, "get_batch_cancel_poll_interval_seconds", lambda: 0.01)
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(BatchService, "heartbeat_batch_lease", _fake_heartbeat)
 
+    stop_signal = processor._BatchStopSignal(batch_id)
+    thread_observer = processor._BatchThreadObserver(PeakThreadTracker())
     with caplog.at_level(logging.WARNING):
-        with _maintain_batch_lease(batch_id, lease_owner):
+        with _maintain_batch_lease(
+            batch_id,
+            lease_owner,
+            stop_signal=stop_signal,
+            thread_observer=thread_observer,
+        ):
             pass
 
     assert heartbeat_calls == 2
+    assert renewed_calls == 1
+    assert not stop_signal.is_stopped
     assert "renewal will retry on the next interval" in caplog.text
 
 
 def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
     captured = {}
     expected_files_read = [
@@ -372,11 +465,12 @@ def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
     monkeypatch.setattr(processor, "files_read_for_result", _fake_files_read)
 
     processor._process_single_document(
-        db=db,
-        batch=batch,
-        batch_doc=batch_doc,
+        batch_id=batch.id,
+        batch_doc_id=batch_doc.id,
         flow=flow,
         cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, batch_doc),
     )
 
     assert batch_doc.status == BatchDocumentStatus.COMPLETED
@@ -408,7 +502,6 @@ def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
 
 
 def test_batch_processor_succeeds_on_curation_handoff(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
 
     async def _fake_execute_flow_for_document(**_kwargs):
@@ -417,11 +510,12 @@ def test_batch_processor_succeeds_on_curation_handoff(monkeypatch):
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
 
     processor._process_single_document(
-        db=db,
-        batch=batch,
-        batch_doc=batch_doc,
+        batch_id=batch.id,
+        batch_doc_id=batch_doc.id,
         flow=flow,
         cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, batch_doc),
     )
 
     assert batch_doc.status == BatchDocumentStatus.COMPLETED
@@ -432,7 +526,6 @@ def test_batch_processor_succeeds_on_curation_handoff(monkeypatch):
 
 
 def test_batch_processor_does_not_persist_success_when_cancelled_during_flow(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
 
     async def _cancel_during_flow(**_kwargs):
@@ -443,11 +536,12 @@ def test_batch_processor_does_not_persist_success_when_cancelled_during_flow(mon
 
     with pytest.raises(processor.BatchCancelled):
         processor._process_single_document(
-            db=db,
-            batch=batch,
-            batch_doc=batch_doc,
+            batch_id=batch.id,
+            batch_doc_id=batch_doc.id,
             flow=flow,
             cognito_sub="auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=_checkpoint_factory(batch, batch_doc),
         )
 
     assert batch.status == BatchStatus.CANCELLED
@@ -548,7 +642,7 @@ def test_process_batch_task_does_not_double_count_failed_documents(monkeypatch):
     def _fake_get_db_session():
         yield db
 
-    def _fake_process_single_document(db, batch, batch_doc, flow, cognito_sub, **_kwargs):
+    def _fake_process_single_document(*_args, **_kwargs):
         batch_doc.status = BatchDocumentStatus.FAILED
         batch_doc.error_message = "Flow completed without FILE_READY output"
         batch_doc.processed_at = datetime.now(timezone.utc)
@@ -628,27 +722,28 @@ def test_recovered_batch_processes_only_pending_document(monkeypatch):
     batch.status = BatchStatus.RUNNING
     lease_owner = uuid4()
     batch.lease_owner = lease_owner
-    batch.lease_expires_at = datetime.max.replace(tzinfo=timezone.utc)
+    batch.lease_expires_at = datetime.min.replace(tzinfo=timezone.utc)
     db = _DummyDB(
         batch=batch,
         batch_doc=pending_document,
         flow=flow,
         user=SimpleNamespace(id=batch.user_id, auth_sub="auth-sub"),
     )
+    @contextmanager
+    def _fake_get_db_session():
+        yield db
+
     processed: list[Any] = []
 
-    def process_pending(_db, _batch, document, _flow, _sub, **_kwargs):
-        processed.append(document)
-        document.status = BatchDocumentStatus.COMPLETED
+    def process_pending(*_args, **kwargs):
+        assert kwargs["batch_doc_id"] == pending_document.id
+        processed.append(pending_document)
+        pending_document.status = BatchDocumentStatus.COMPLETED
 
+    monkeypatch.setattr(processor, "get_db_session", _fake_get_db_session)
     monkeypatch.setattr(processor, "_process_single_document", process_pending)
 
-    processor._process_claimed_batch(
-        db,
-        BatchService(db),
-        batch,
-        lease_owner,
-    )
+    processor.process_batch_task(batch.id)
 
     assert processed == [pending_document]
     assert completed_document.result_files[0]["filename"] == "completed.json"
@@ -672,7 +767,7 @@ def test_process_batch_task_does_not_report_already_reported_flow_failure(monkey
     def _fake_get_db_session():
         yield db
 
-    def _fake_process_single_document(db, batch, batch_doc, flow, cognito_sub, **_kwargs):
+    def _fake_process_single_document(*_args, **_kwargs):
         batch_doc.status = BatchDocumentStatus.FAILED
         batch_doc.error_message = "Flow extraction persistence failed"
         batch_doc.processed_at = datetime.now(timezone.utc)
@@ -723,7 +818,7 @@ def test_process_batch_task_reports_swallowed_document_exception(monkeypatch, ca
     def _fake_get_db_session():
         yield db
 
-    def _raise_process_single_document(db, batch, batch_doc, flow, cognito_sub, **_kwargs):
+    def _raise_process_single_document(*_args, **_kwargs):
         raise RuntimeError("batch document failed")
 
     monkeypatch.setattr(processor, "get_db_session", _fake_get_db_session)
@@ -1289,8 +1384,8 @@ def test_batch_required_pdf_read_failure_has_safe_message():
 
 def test_batch_pdf_read_failure_marks_document_failed_and_publishes_safe_error(monkeypatch):
     from agr_ai_curation_runtime.document_errors import DocumentReadError
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
+    sessions = _checkpoint_factory(batch, batch_doc)
     published = []
     error = RuntimeError("PRIVATE PDF SOURCE")
     error.__cause__ = DocumentReadError("read_chunk")
@@ -1304,7 +1399,14 @@ def test_batch_pdf_read_failure_marks_document_failed_and_publishes_safe_error(m
     monkeypatch.setattr(processor, "get_batch_broadcaster", lambda: SimpleNamespace(
         publish_sync=lambda _batch, event: published.append(event)))
     with pytest.raises(RuntimeError) as caught:
-        processor._process_single_document(db, batch, batch_doc, flow, "auth-sub")
+        processor._process_single_document(
+            batch.id,
+            batch_doc.id,
+            flow,
+            "auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=sessions,
+        )
     assert caught.value is error
     assert batch_doc.status == BatchDocumentStatus.FAILED
     assert batch.failed_documents == 1
@@ -1317,7 +1419,6 @@ def test_batch_pdf_read_failure_marks_document_failed_and_publishes_safe_error(m
 
 @pytest.mark.parametrize('status', ['review_pending', 'review_exhausted', 'interrupted'])
 def test_review_stop_retains_source_without_success_or_error_alert(monkeypatch, status):
-    db = Mock()
     batch, document, flow = _build_batch_context()
     published = []
     async def execute(**kwargs):
@@ -1327,7 +1428,14 @@ def test_review_stop_retains_source_without_success_or_error_alert(monkeypatch, 
     monkeypatch.setattr('src.lib.flows.executor.execute_flow', execute)
     monkeypatch.setattr(processor, 'get_batch_broadcaster', lambda: SimpleNamespace(
         publish_sync=lambda _, event: published.append(event)))
-    processor._process_single_document(db, batch, document, flow, 'auth-sub')
+    processor._process_single_document(
+        batch.id,
+        document.id,
+        flow,
+        'auth-sub',
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, document),
+    )
     assert document.status.value == status
     assert document.review_details['episode_id'] == 'episode'
     assert document.review_details['result_ref'] == 'saved-source'
@@ -1380,7 +1488,6 @@ def test_execute_flow_for_document_keeps_the_set_aside_summary_of_a_completed_ru
 
 
 def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch):
-    db = Mock()
     batch, batch_doc, flow = _build_batch_context()
     result_file = {"file_id": "00000000-0000-0000-0000-000000000123", "filename": "genes.tsv",
                    "download_url": "/api/files/00000000-0000-0000-0000-000000000123/download",
@@ -1390,7 +1497,14 @@ def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch
         return ([result_file], [], "complete", [], SET_ASIDE_SUMMARY, None)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
-    processor._process_single_document(db=db, batch=batch, batch_doc=batch_doc, flow=flow, cognito_sub="auth-sub")
+    processor._process_single_document(
+        batch_id=batch.id,
+        batch_doc_id=batch_doc.id,
+        flow=flow,
+        cognito_sub="auth-sub",
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, batch_doc),
+    )
 
     assert batch_doc.status == BatchDocumentStatus.COMPLETED
     assert batch_doc.result_files == [result_file]
@@ -1406,8 +1520,12 @@ def test_cancel_stops_validator_in_its_own_loop_and_fences_later_work(monkeypatc
     started, cancelled = Event(), Event()
     late_call = Mock()
 
+    batch_id = uuid4()
+    stop_signal = processor._BatchStopSignal(batch_id)
+
     async def fake_model(*args, **kwargs):
         started.set()
+        stop_signal.trigger_cancelled()
         try:
             await asyncio.wait_for(asyncio.Event().wait(), timeout=5)
         except asyncio.CancelledError:
@@ -1425,10 +1543,14 @@ def test_cancel_stops_validator_in_its_own_loop_and_fences_later_work(monkeypatc
 
     monkeypatch.setattr(runner.Runner, "run", fake_model)
     monkeypatch.setattr(processor, "_execute_flow_for_document", run_document)
-    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: started.is_set())
-    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
     with pytest.raises(processor.BatchCancelled):
-        asyncio.run(processor._run_document_until_cancelled(batch_id=uuid4()))
+        asyncio.run(
+            processor._run_document_until_cancelled(
+                batch_id=batch_id,
+                stop_signal=stop_signal,
+            )
+        )
+    assert started.is_set()
     assert cancelled.is_set()
     late_call.assert_not_called()
 
@@ -1452,20 +1574,25 @@ def test_batch_review_cleanup_reports_sanitized_failure(monkeypatch):
 def test_failed_flow_cleanup_is_reported_without_replacing_cancellation(monkeypatch):
     secret = "fake private failure during provider teardown"
     capture = Mock(return_value=True)
+    batch_id = uuid4()
+    stop_signal = processor._BatchStopSignal(batch_id)
 
     async def failing_cleanup(**kwargs):
+        asyncio.get_running_loop().call_soon(stop_signal.trigger_cancelled)
         try:
             await asyncio.Event().wait()
         finally:
             raise RuntimeError(secret)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", failing_cleanup)
-    checks = iter((False, True))
-    monkeypatch.setattr(BatchService, "is_batch_cancelled", lambda *_: next(checks))
-    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
     monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
     with pytest.raises(processor.BatchCancelled):
-        asyncio.run(processor._run_document_until_cancelled(batch_id=uuid4()))
+        asyncio.run(
+            processor._run_document_until_cancelled(
+                batch_id=batch_id,
+                stop_signal=stop_signal,
+            )
+        )
     capture.assert_called_once()
     (safe,), _ = capture.call_args
     assert secret not in str(safe)
@@ -1497,22 +1624,28 @@ def test_claimed_batch_skips_skipped_documents_without_running_them(monkeypatch)
     batch.status = BatchStatus.RUNNING
     lease_owner = uuid4()
     batch.lease_owner = lease_owner
-    batch.lease_expires_at = datetime.max.replace(tzinfo=timezone.utc)
+    batch.lease_expires_at = datetime.min.replace(tzinfo=timezone.utc)
     db = _DummyDB(
         batch=batch,
         batch_doc=pending_doc,
         flow=flow,
         user=SimpleNamespace(id=batch.user_id, auth_sub="auth-sub"),
     )
+    @contextmanager
+    def _fake_get_db_session():
+        yield db
+
     processed: list[Any] = []
 
-    def process_pending(_db, _batch, document, _flow, _sub, **_kwargs):
-        processed.append(document)
-        document.status = BatchDocumentStatus.COMPLETED
+    def process_pending(*_args, **kwargs):
+        assert kwargs["batch_doc_id"] == pending_doc.id
+        processed.append(pending_doc)
+        pending_doc.status = BatchDocumentStatus.COMPLETED
 
+    monkeypatch.setattr(processor, "get_db_session", _fake_get_db_session)
     monkeypatch.setattr(processor, "_process_single_document", process_pending)
 
-    processor._process_claimed_batch(db, BatchService(db), batch, lease_owner)
+    processor.process_batch_task(batch.id)
 
     assert processed == [pending_doc]
     assert skipped_doc.status == BatchDocumentStatus.SKIPPED
@@ -1525,8 +1658,7 @@ def test_resolve_reading_scope_fails_naming_removed_file_without_sentry_capture(
     removed_supp_id = uuid4()
     batch_doc.selected_file_ids = [str(main_id), str(removed_supp_id)]
 
-    db = Mock()
-    db.execute.side_effect = [
+    execute_results = iter([
         SimpleNamespace(first=lambda: SimpleNamespace(id=batch_doc.document_id, filename="paper.pdf")),
         SimpleNamespace(
             all=lambda: [
@@ -1534,7 +1666,12 @@ def test_resolve_reading_scope_fails_naming_removed_file_without_sentry_capture(
                 SimpleNamespace(id=removed_supp_id, display_name="Table S1.xlsx", status="removed"),
             ]
         ),
-    ]
+    ])
+    sessions = _checkpoint_factory(
+        batch,
+        batch_doc,
+        execute_side_effect=lambda *_args, **_kwargs: next(execute_results),
+    )
     published = []
     report_calls = []
     monkeypatch.setattr(
@@ -1554,7 +1691,14 @@ def test_resolve_reading_scope_fails_naming_removed_file_without_sentry_capture(
     )
 
     with pytest.raises(processor.BatchSelectedFileUnavailableError, match="Table S1.xlsx") as exc_info:
-        processor._process_single_document(db, batch, batch_doc, flow, "auth-sub")
+        processor._process_single_document(
+            batch.id,
+            batch_doc.id,
+            flow,
+            "auth-sub",
+            stop_signal=processor._BatchStopSignal(batch.id),
+            session_factory=sessions,
+        )
 
     assert batch_doc.status == BatchDocumentStatus.FAILED
     assert "Table S1.xlsx" in (batch_doc.error_message or "")
@@ -1581,7 +1725,6 @@ def test_resolve_reading_scope_never_falls_back_when_selected_file_ids_empty():
 
 
 def test_review_stop_captures_and_persists_files_read_from_run_trace(monkeypatch):
-    db = Mock()
     batch, document, flow = _build_batch_context()
     expected_files_read = [
         {
@@ -1618,7 +1761,14 @@ def test_review_stop_captures_and_persists_files_read_from_run_trace(monkeypatch
         lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
     )
 
-    processor._process_single_document(db, batch, document, flow, "auth-sub")
+    processor._process_single_document(
+        batch.id,
+        document.id,
+        flow,
+        "auth-sub",
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, document),
+    )
 
     assert document.status == BatchDocumentStatus.REVIEW_PENDING
     assert document.files_read == expected_files_read
@@ -1684,10 +1834,14 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
     batch_doc = _ExpiringBatchDoc(raw_batch_doc)
     batch.documents = [batch_doc]
 
-    class _FailingCommitDB:
+    commit_state = {"commits": 0, "opened": 0, "active": 0}
+
+    class _FailingCommitCheckpointSession:
         def __init__(self):
-            self.commit_count = 0
-            self.rollbacks = 0
+            self._uncommitted = False
+            self._closed = False
+            commit_state["opened"] += 1
+            commit_state["active"] += 1
 
         def get(self, model, _identifier):
             if model is processor.Batch:
@@ -1702,19 +1856,21 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
             return None
 
         def commit(self):
-            self.commit_count += 1
-            if self.commit_count >= 2:
+            commit_state["commits"] += 1
+            if commit_state["commits"] >= 2:
+                self._uncommitted = True
                 raise db_exc
 
-        def rollback(self):
-            self.rollbacks += 1
-            if self.commit_count >= 1:
-                raw_batch_doc.status = BatchDocumentStatus.PROCESSING
-            batch_doc.expire()
-
-    db = _FailingCommitDB()
+        def close(self):
+            if not self._closed:
+                self._closed = True
+                commit_state["active"] -= 1
+                if self._uncommitted:
+                    raw_batch_doc.status = BatchDocumentStatus.PROCESSING
+                batch_doc.expire()
 
     async def _fake_execute_flow_for_document(**_kwargs):
+        assert commit_state["active"] == 0
         return (
             [
                 {
@@ -1740,15 +1896,18 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
     caplog.set_level(logging.ERROR, logger=processor.logger.name)
 
     processor._process_claimed_document(
-        db=db,
-        service=BatchService(db),
-        batch=batch,
-        batch_doc=batch_doc,
+        batch_id=batch.id,
+        batch_doc_id=batch_doc.id,
+        document_id=batch_doc.document_id,
         flow=flow,
         cognito_sub="auth-sub",
         lease_owner=None,
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_FailingCommitCheckpointSession,
     )
 
+    assert commit_state["opened"] >= 4
+    assert commit_state["active"] == 0
     assert sentry_calls
     for reported_exc, reported_kwargs in sentry_calls:
         assert isinstance(reported_exc, RuntimeError)
@@ -1817,25 +1976,6 @@ def test_files_read_lookup_failure_fails_document_without_masking_provenance(
     batch, document, flow = _build_batch_context()
     private_name = "private_provenance_table_s4.xlsx"
 
-    class _SimpleDB:
-        def get(self, model, _identifier):
-            if model is processor.Batch:
-                return batch
-            if model is processor.BatchDocument:
-                return document
-            return None
-
-        def refresh(self, _obj, **_kwargs):
-            return None
-
-        def commit(self):
-            return None
-
-        def rollback(self):
-            return None
-
-    db = _SimpleDB()
-
     async def execute(**_kwargs):
         yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-files-read-err"}}
         if outcome_mode == "review_pending":
@@ -1899,13 +2039,14 @@ def test_files_read_lookup_failure_fails_document_without_masking_provenance(
     caplog.set_level(logging.ERROR, logger=processor.logger.name)
 
     processor._process_claimed_document(
-        db=db,
-        service=BatchService(db),
-        batch=batch,
-        batch_doc=document,
+        batch_id=batch.id,
+        batch_doc_id=document.id,
+        document_id=document.document_id,
         flow=flow,
         cognito_sub="auth-sub",
         lease_owner=None,
+        stop_signal=processor._BatchStopSignal(batch.id),
+        session_factory=_checkpoint_factory(batch, document),
     )
 
     assert document.status == BatchDocumentStatus.FAILED
@@ -1962,3 +2103,24 @@ def test_execute_flow_for_document_closes_generator_inside_reading_scope(monkeyp
             )
 
     assert scope_at_close == [expected_scope]
+
+
+def test_report_document_failure_respects_ai_curation_sentry_captured_flag(monkeypatch, caplog):
+    report_calls = []
+    monkeypatch.setattr(
+        processor,
+        "report_background_task_exception",
+        lambda *args, **kwargs: report_calls.append((args, kwargs)),
+    )
+    error = RuntimeError("sensitive original error already captured by review facade")
+    setattr(error, "_ai_curation_sentry_captured", True)
+
+    caplog.set_level(logging.WARNING, logger=processor.logger.name)
+    processor._report_document_failure(error, uuid4(), uuid4(), uuid4())
+
+    assert report_calls == []
+    assert "sensitive original error" not in caplog.text
+    assert any(
+        "upstream Sentry reporting" in record.getMessage() and record.sentry_skip_event is True
+        for record in caplog.records
+    )

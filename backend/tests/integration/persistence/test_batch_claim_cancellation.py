@@ -309,12 +309,13 @@ def test_missing_flow_stale_worker_cannot_cancel_takeover_owner():
         )
         assert claimed is not None
 
-        processor._process_claimed_batch(
+        plan = processor._prepare_claimed_batch_plan(
             original_db,
             BatchService(original_db),
             stale_batch,
             original_owner,
         )
+        assert plan is None
 
         takeover_db.expire_all()
         current_batch = takeover_db.get(Batch, batch_id)

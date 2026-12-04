@@ -420,6 +420,31 @@ class BatchService:
         self.db.commit()
         return renewed_id is not None
 
+    def release_batch_lease_for_recovery(
+        self,
+        batch_id: UUID,
+        lease_owner: UUID,
+    ) -> bool:
+        """Expire an owned running lease on graceful shutdown so restart recovery reclaims immediately."""
+        now = datetime.now(timezone.utc)
+        released_id = self.db.execute(
+            update(Batch)
+            .where(
+                Batch.id == batch_id,
+                Batch.status == BatchStatus.RUNNING,
+                Batch.lease_owner == lease_owner,
+            )
+            .values(
+                lease_owner=None,
+                lease_expires_at=now,
+                lease_heartbeat_at=now,
+            )
+            .returning(Batch.id)
+            .execution_options(synchronize_session=False)
+        ).scalar_one_or_none()
+        self.db.commit()
+        return released_id is not None
+
     def list_recoverable_batch_ids(self) -> list[UUID]:
         """Return durable pending and expired-running work for startup dispatch."""
         now = datetime.now(timezone.utc)

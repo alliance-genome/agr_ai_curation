@@ -12,7 +12,7 @@ import logging
 from typing import Any, Dict
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -25,10 +25,9 @@ from ..lib.batch.service import BatchService, BatchValidationError
 from ..lib.batch.download import prepare_batch_zip
 from ..lib.batch.summaries import BatchFilter, BatchQueryError, terminal_summaries, lookup_summaries
 from ..lib.batch.validation import validate_flow_for_batch
-from ..lib.batch.processor import process_batch_task
+from ..lib.batch.processor import start_batch_processing_thread
 from ..lib.batch.streaming import BatchProgressResponse, verify_batch_owner
 from ..models.sql import get_db, CurationFlow
-from ..lib.observability.background_tasks import add_observed_background_task
 from ..lib.group_rules import get_groups_from_provider_groups
 from ..lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from ..lib.flows.execution_revisions import flow_execution_revision_findings, resolve_flow_execution_revisions
@@ -55,18 +54,17 @@ flow_validation_router = APIRouter(prefix="/api/flows")
 @router.post("", response_model=BatchResponse, status_code=201)
 async def create_batch(
     request: BatchCreateRequest,
-    background_tasks: BackgroundTasks,
     user: Dict[str, Any] = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> BatchResponse:
     """Create and start a new batch processing job.
 
     Validates the flow exists and is batch-compatible, creates batch records,
-    and begins sequential document processing in the background.
+    and launches a tracked detached batch worker thread so HTTP responses return
+    immediately and Uvicorn shutdown reaches lifespan teardown cleanly.
 
     Args:
         request: Batch creation request with flow_id and per-document file selections
-        background_tasks: FastAPI background tasks for async processing
         user: Authenticated user from Cognito JWT
         db: Database session
 
@@ -147,18 +145,10 @@ async def create_batch(
             exc=safe_error,
         )
 
-    # Start background processing
-    logger.info("Starting background task for batch_id=%s", batch.id)
-    add_observed_background_task(
-        background_tasks,
-        process_batch_task,
-        batch.id,
-        task_name="batch.process_batch",
-        tags={
-            "component": "batch",
-            "batch_id": batch.id,
-        },
-    )
+    # Start detached tracked batch worker (outside FastAPI BackgroundTasks so
+    # graceful shutdown reaches lifespan teardown instead of waiting on long batches).
+    logger.info("Starting tracked batch worker for batch_id=%s", batch.id)
+    start_batch_processing_thread(batch.id)
 
     # Return created batch (flow name already known from validation)
     return service.batch_to_response(batch, flow_name=flow.name)

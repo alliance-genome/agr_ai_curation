@@ -535,8 +535,12 @@ async def lifespan(app: FastAPI):
         logger.error("The application cannot start without Weaviate database connection!")
         raise  # Fail fast - don't start if DB isn't ready
 
+    from src.lib.batch.processor import reopen_batch_paper_pool
     from src.lib.batch.recovery import schedule_startup_batch_recovery
+    from src.lib.domain_packs.validator_dispatch import reopen_extraction_validator_pool
 
+    reopen_batch_paper_pool()
+    reopen_extraction_validator_pool()
     recovered_batch_count = schedule_startup_batch_recovery()
     logger.info("Batch recovery startup scan dispatched %d batch(es)", recovered_batch_count)
 
@@ -556,16 +560,25 @@ async def lifespan(app: FastAPI):
     logger.info("Submission attempt retention cleanup scheduled")
 
     from src.lib.config.connections_monitor import ConnectionsHealthMonitor
+    from src.lib.observability.loop_monitor import MainLoopLagMonitor
 
     from src.lib.curation_workspace import review_worker
     review_worker.start()
     app.state.connections_health_monitor = ConnectionsHealthMonitor()
+    app.state.main_loop_lag_monitor = MainLoopLagMonitor()
+    app.state.main_loop_lag_monitor.start()
     try:
         yield
     finally:
         from src.lib.agent_studio.catalog_service import close_package_tool_runner
+        from src.lib.batch.processor import shutdown_batch_paper_pool
+        from src.lib.domain_packs.validator_dispatch import shutdown_extraction_validator_pool
 
         try:
+            await app.state.main_loop_lag_monitor.close()
+            # Stop and join active parallel batches before tearing down shared
+            # validator/tool pools or closing Weaviate.
+            await asyncio.to_thread(shutdown_batch_paper_pool)
             await review_worker.stop()
             await app.state.connections_health_monitor.close()
             from src.lib.document_sources.supplement_wait import stop_supplement_stages
@@ -580,6 +593,8 @@ async def lifespan(app: FastAPI):
             # Waits for a running text clean-up without blocking the loop.
             await asyncio.to_thread(shutdown_text_cleanup)
         finally:
+            await asyncio.to_thread(shutdown_batch_paper_pool)
+            await asyncio.to_thread(shutdown_extraction_validator_pool)
             await asyncio.to_thread(close_package_tool_runner)
         logger.info("Shutting down Weaviate Control Panel API...")
         try:

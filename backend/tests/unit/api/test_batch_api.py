@@ -13,7 +13,7 @@ from uuid import uuid4
 import zipfile
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
@@ -48,18 +48,19 @@ async def test_batch_contract_preflight_stops_before_work(monkeypatch, operation
     finding = {"code": "missing_execution_revision", "node_id": "custom_node", "severity": "error"}
     monkeypatch.setattr(batch_api, "flow_execution_revision_findings", lambda *args, **kwargs: [finding])
     monkeypatch.setattr(batch_api, "BatchService", lambda *_args: pytest.fail("Started batch before preflight"))
-    tasks = BackgroundTasks()
+    started_batches = []
+    monkeypatch.setattr(batch_api, "start_batch_processing_thread", lambda bid: started_batches.append(bid))
     with pytest.raises(HTTPException) as error:
         if operation == "create":
             await batch_api.create_batch(
-                BatchCreateRequest(flow_id=flow.id, documents=[_doc_input()]), tasks,
+                BatchCreateRequest(flow_id=flow.id, documents=[_doc_input()]),
                 {"sub": "user"}, db,
             )
         else:
             await batch_api.validate_flow_for_batch_endpoint(flow.id, {"sub": "user"}, db)
     assert error.value.status_code == 422
     assert error.value.detail == {"code": "flow_execution_contract_invalid", "findings": [finding]}
-    assert tasks.tasks == []
+    assert started_batches == []
 
 
 def _mock_auth(monkeypatch, user_id=11):
@@ -194,13 +195,14 @@ async def test_create_batch_success(monkeypatch):
     )
 
     create_kwargs = {}
+    started_batches = []
     service = SimpleNamespace(
         create_batch=lambda **kwargs: create_kwargs.update(kwargs) or SimpleNamespace(id=batch_id),
         batch_to_response=lambda *_args, **_kwargs: _make_batch_response(batch_id=batch_id, flow_id=flow_id),
     )
     monkeypatch.setattr(batch_api, "BatchService", lambda _db: service)
+    monkeypatch.setattr(batch_api, "start_batch_processing_thread", lambda bid: started_batches.append(bid) or True)
 
-    background_tasks = BackgroundTasks()
     request = BatchCreateRequest(
         flow_id=flow_id,
         documents=[
@@ -210,16 +212,12 @@ async def test_create_batch_success(monkeypatch):
     )
     result = await batch_api.create_batch(
         request,
-        background_tasks,
         {"sub": "u-1", "cognito:groups": ["provider-a"]},
         db,
     )
 
     assert result.id == batch_id
-    assert len(background_tasks.tasks) == 1
-    assert getattr(background_tasks.tasks[0].func, "__observability_original_task__") is batch_api.process_batch_task
-    assert getattr(background_tasks.tasks[0].func, "__observability_task_name__") == "batch.process_batch"
-    assert background_tasks.tasks[0].args == (batch_id,)
+    assert started_batches == [batch_id]
     assert create_kwargs["active_group_ids"] == ["group-a"]
     assert create_kwargs["documents"] == request.documents
 
@@ -253,7 +251,6 @@ async def test_create_batch_rejects_inaccessible_flow_agents(monkeypatch):
     with pytest.raises(HTTPException) as exc_info:
         await batch_api.create_batch(
             BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()]),
-            BackgroundTasks(),
             {"sub": "u-1", "cognito:groups": ["provider-group-a"]},
             db,
         )
@@ -274,7 +271,6 @@ async def test_create_batch_rejects_missing_flow(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
             BatchCreateRequest(flow_id=flow_id, documents=[_doc_input(doc_id)]),
-            BackgroundTasks(),
             {"sub": "u-1"},
             db,
         )
@@ -299,7 +295,6 @@ async def test_create_batch_rejects_incompatible_flow(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
             BatchCreateRequest(flow_id=flow_id, documents=[_doc_input(doc_id)]),
-            BackgroundTasks(),
             {"sub": "u-1"},
             db,
         )
@@ -319,7 +314,7 @@ async def test_create_batch_rejects_empty_documents(monkeypatch):
 
     request = BatchCreateRequest.model_construct(flow_id=flow_id, documents=[])
     with pytest.raises(HTTPException) as exc:
-        await batch_api.create_batch(request, BackgroundTasks(), {"sub": "u-1"}, db)
+        await batch_api.create_batch(request, {"sub": "u-1"}, db)
     assert exc.value.status_code == 400
     assert "At least one document" in exc.value.detail
 
@@ -343,20 +338,20 @@ async def test_create_batch_maps_batch_validation_error_to_400(monkeypatch):
         lambda _db: SimpleNamespace(create_batch=_raise_validation),
     )
 
-    background_tasks = BackgroundTasks()
+    started_batches = []
+    monkeypatch.setattr(batch_api, "start_batch_processing_thread", lambda bid: started_batches.append(bid) or True)
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
             BatchCreateRequest(
                 flow_id=flow_id,
                 documents=[BatchDocumentInput(document_id=uuid4(), selected_file_ids=[])],
             ),
-            background_tasks,
             {"sub": "u-1"},
             db,
         )
     assert exc.value.status_code == 400
     assert "all documents have no files selected" in exc.value.detail
-    assert background_tasks.tasks == []
+    assert started_batches == []
 
 
 @pytest.mark.asyncio
@@ -395,11 +390,11 @@ async def test_create_batch_sanitizes_db_write_error_without_leaking_filenames(m
     )
     caplog.set_level(logging.ERROR, logger=batch_api.logger.name)
 
-    background_tasks = BackgroundTasks()
+    started_batches = []
+    monkeypatch.setattr(batch_api, "start_batch_processing_thread", lambda bid: started_batches.append(bid) or True)
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
             BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()]),
-            background_tasks,
             {"sub": "u-1"},
             db,
         )
@@ -407,7 +402,7 @@ async def test_create_batch_sanitizes_db_write_error_without_leaking_filenames(m
     assert exc.value.status_code == 500
     assert exc.value.detail == "Failed to create batch"
     assert rollbacks == [True]
-    assert background_tasks.tasks == []
+    assert started_batches == []
     assert len(sentry_reports) == 1
     reported_exc, reported_kwargs = sentry_reports[0]
     assert reported_exc.__cause__ is None
