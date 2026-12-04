@@ -8,7 +8,10 @@ import logging
 import re
 from typing import Any, Self, TypeGuard
 
-from src.lib.document_sources.import_selection import source_artifact_is_authorized
+from src.lib.document_sources.import_selection import (
+    artifact_is_bound_to_source,
+    source_artifact_is_authorized,
+)
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceArtifactNotFound,
@@ -553,6 +556,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         artifacts: Sequence[SourceArtifact] = (),
         conversion_result: SourceConversionResult | None = None,
         authorized_group_ids: tuple[str, ...] | list[str] | set[str] | None = None,
+        require_source_binding: bool = False,
     ) -> SourceArtifact | None:
         """Return the ABC page-provenance JSON sidecar for a PDF-converted Markdown artifact.
 
@@ -561,10 +565,11 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         PMC XML and pre-SCRUM-6977 conversions remain page-less), and otherwise
         matches ``FINAL`` ``converted_page_provenance_main`` /
         ``converted_page_provenance_supplement`` rows from ``show_all`` by exact
-        ``display_name`` match with ``converted_artifact`` and non-conflicting
-        source PDF binding. Caller group authorization is applied before
-        selecting the newest candidate. Exact Markdown and PDF SHA-256
-        verification still runs at ingestion time.
+        ABC ``display_name`` match with ``converted_artifact`` and non-conflicting
+        source PDF binding. Caller group authorization and (under ``SERVICE``
+        bearers) source-PDF binding are applied before selecting the newest
+        candidate. Exact Markdown and PDF SHA-256 verification still runs at
+        ingestion time.
         """
         if source_artifact.artifact_format is not SourceArtifactFormat.PDF:
             return None
@@ -600,6 +605,10 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                     None,
                 )
                 if listed is not None:
+                    if require_source_binding and not artifact_is_bound_to_source(
+                        listed, source_artifact
+                    ):
+                        return None
                     if authorized_group_ids is not None and not source_artifact_is_authorized(
                         listed,
                         authorized_group_ids=authorized_group_ids,
@@ -621,6 +630,10 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                         "file_publication_status": _PUBLISHED_STATUS,
                     },
                 )
+                if require_source_binding and not artifact_is_bound_to_source(
+                    synthesized, source_artifact
+                ):
+                    return None
                 if authorized_group_ids is not None and not source_artifact_is_authorized(
                     synthesized,
                     authorized_group_ids=authorized_group_ids,
@@ -628,7 +641,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                     return None
                 return synthesized
 
-        converted_display_name = str(converted_artifact.display_name or "").strip()
+        converted_display_name = _abc_display_name(converted_artifact)
         if not converted_display_name:
             return None
         converted_source_id = _provenance_source_id(converted_artifact)
@@ -649,7 +662,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 or not _same_reference(converted_artifact, artifact)
             ):
                 continue
-            if str(artifact.display_name or "").strip() != converted_display_name:
+            if _abc_display_name(artifact) != converted_display_name:
                 continue
             cand_source_id = _provenance_source_id(artifact)
             if cand_source_id is not None and (
@@ -661,6 +674,10 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             ):
                 continue
             if is_supplement and cand_source_id != source_artifact.artifact_id:
+                continue
+            if require_source_binding and not artifact_is_bound_to_source(
+                artifact, source_artifact
+            ):
                 continue
             if authorized_group_ids is not None and not source_artifact_is_authorized(
                 artifact,
@@ -685,8 +702,14 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 reference_lookup,
                 request_bearer_token=request_bearer_token,
             )
-        except ABCLiteratureClientError as exc:
+        except ABCLiteratureHTTPError as exc:
             _raise_if_login_refused(exc, "ABC Literature artifact listing failed")
+            if exc.status_code in _UNAVAILABLE_HTTP_STATUSES or 500 <= exc.status_code < 600:
+                raise DocumentSourceUnavailable(
+                    "ABC Literature artifact listing failed"
+                ) from exc
+            raise DocumentSourceError("ABC Literature artifact listing failed") from exc
+        except ABCLiteratureClientError as exc:
             raise DocumentSourceError("ABC Literature artifact listing failed") from exc
         files = _extract_referencefiles(payload)
         # ``show_all`` is one flat row per file. A converted text row names the
@@ -920,16 +943,20 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
     def _map_reference(self, payload: Mapping[str, Any]) -> SourceReference:
         reference_id = _first_string(payload, "reference_id", "id")
         reference_curie = _first_string(payload, "reference_curie", "curie")
+        metadata = _compact_metadata(
+            payload,
+            exclude={"abstract", "full_text", "files", "referencefiles"},
+        )
+        raw_open_access = metadata.get("copyright_license_open_access")
+        open_access = raw_open_access if isinstance(raw_open_access, bool) else None
         return SourceReference(
             provider=self.provider_id,
             reference_id=reference_id,
             reference_curie=reference_curie,
             title=_first_string(payload, "title", "display_name"),
             external_ids=_extract_external_ids(payload),
-            metadata=_compact_metadata(
-                payload,
-                exclude={"abstract", "full_text", "files", "referencefiles"},
-            ),
+            metadata=metadata,
+            open_access=open_access,
         )
 
     def _map_referencefile(
@@ -990,6 +1017,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         source_referencefile_id = _source_referencefile_id(payload)
         if source_referencefile_id is not None:
             metadata["source_referencefile_id"] = source_referencefile_id
+        metadata["abc_display_name"] = _first_string(payload, "display_name")
 
         return SourceArtifact(
             provider=self.provider_id,
@@ -1283,7 +1311,11 @@ def _license_access(
         return _LicenseAccess.MOD_RULE
     if reference is None:
         return _LicenseAccess.REFUSED
-    open_access = reference.metadata.get("copyright_license_open_access")
+    open_access = (
+        reference.open_access
+        if reference.open_access is not None
+        else reference.metadata.get("copyright_license_open_access")
+    )
     if open_access is True:
         return _LicenseAccess.OPEN
     if open_access is False or (
@@ -1414,6 +1446,16 @@ def _provenance_source_id(artifact: SourceArtifact) -> str | None:
     return artifact.parent_artifact_id or _string_or_none(
         artifact.metadata.get("source_referencefile_id")
     )
+
+
+def _abc_display_name(artifact: SourceArtifact) -> str | None:
+    """Return ABC's explicit ``display_name`` without falling back to ``filename``/``name``."""
+
+    if "abc_display_name" in artifact.metadata:
+        return _string_or_none(artifact.metadata.get("abc_display_name"))
+    if "display_name" in artifact.metadata:
+        return _string_or_none(artifact.metadata.get("display_name"))
+    return _string_or_none(artifact.display_name)
 
 
 def _conversion_page_provenance_id(

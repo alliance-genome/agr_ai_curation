@@ -1286,6 +1286,9 @@ async def test_intake_upload_preserves_conversion_answer_and_authoritative_null_
     assert provider_request.page_provenance_artifact_id is None
     assert provider_request.expected_pdf_sha256 == "sha256-sync-conv"
     assert provider_request.authorized_group_ids == ("MGI",)
+    assert provider_request.source_reference is not None
+    assert provider_request.source_reference.reference_curie == "AGRKB:101"
+    assert provider_request.source_reference.open_access is False
 
 
 @pytest.mark.asyncio

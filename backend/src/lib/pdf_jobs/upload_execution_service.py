@@ -45,6 +45,7 @@ from src.lib.document_sources.models import (
     SourceArtifact,
     SourceConversionResult,
     SourceConversionStatus,
+    SourceReference,
 )
 from src.lib.document_sources.registry import (
     get_configured_document_source_provider,
@@ -259,6 +260,7 @@ class ProviderMarkdownExecutionRequest:
     page_provenance_resolved: bool = False
     expected_pdf_sha256: str | None = None
     authorized_group_ids: tuple[str, ...] | None = None
+    source_reference: SourceReference | None = None
     supplements: SupplementPlan | None = None
     # The curator's login expiry (epoch seconds); ``None`` for the machine reader.
     login_expires_at: float | None = None
@@ -285,6 +287,7 @@ class ProviderConversionExecutionRequest:
     figure_metadata_artifact_ids: tuple[str, ...] = ()
     expected_pdf_sha256: str | None = None
     authorized_group_ids: tuple[str, ...] | None = None
+    source_reference: SourceReference | None = None
     supplements: SupplementPlan | None = None
     login_expires_at: float | None = None
     # The provider's answer to the import's own on-demand request, when it sent one.
@@ -982,6 +985,7 @@ class UploadExecutionService:
                             page_provenance_resolved=True,
                             expected_pdf_sha256=request.expected_pdf_sha256,
                             authorized_group_ids=request.authorized_group_ids,
+                            source_reference=request.source_reference,
                             file_path=request.file_path,
                             supplements=request.supplements,
                             login_expires_at=request.login_expires_at,
@@ -1125,7 +1129,7 @@ class UploadExecutionService:
         sidecars_out: dict[str, str | None] | None = None,
     ) -> tuple[SourceArtifact | None, tuple[str, ...]]:
         artifacts = await provider.list_artifacts(
-            request.reference,
+            request.source_reference or request.reference,
             request_bearer_token=curator_token,
         )
         reference_key = str(request.reference or "").strip()
@@ -2142,20 +2146,32 @@ async def _sidecar_artifact_ids_for_markdown_request(
 
     try:
         artifacts = await provider.list_artifacts(
-            reference,
+            request.source_reference or reference,
             request_bearer_token=request_bearer_token,
         )
     except DocumentSourceLoginExpired:
         raise
-    except DocumentSourceError as exc:
+    except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
         if needs_figure_metadata:
             raise RuntimeError("Provider figure metadata discovery failed") from exc
         logger.warning(
-            "Provider page provenance discovery failed for document %s (%s); "
+            "Provider page provenance discovery unavailable for document %s (%s); "
             "continuing without page numbers",
             request.document_id,
             type(exc).__name__,
             extra={"sentry_skip_event": True},
+        )
+        return _dedupe_strings(artifact_ids), page_provenance_artifact_id
+    except DocumentSourceError as exc:
+        if needs_figure_metadata:
+            raise RuntimeError("Provider figure metadata discovery failed") from exc
+        _report_secondary_failure(
+            "Provider page provenance discovery failed; continuing without page numbers",
+            operation="provider_page_provenance_discovery_failed",
+            context={
+                "document_id": request.document_id,
+                "exception_type": type(exc).__name__,
+            },
         )
         return _dedupe_strings(artifact_ids), page_provenance_artifact_id
     except Exception as exc:

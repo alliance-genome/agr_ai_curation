@@ -23,6 +23,7 @@ from src.lib.document_sources.models import (
     SourceArtifactStatus,
     SourceConversionResult,
     SourceConversionStatus,
+    SourceReference,
 )
 
 logger = logging.getLogger(__name__)
@@ -287,8 +288,18 @@ async def select_checksum_import_candidate(
         log_provider_conversion_details(conversion_result)
         conversion_metadata = _conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
+            listing_reference: SourceReference | str = (
+                SourceReference(
+                    provider=provider.provider_id,
+                    reference_id=source_artifact.reference_id,
+                    reference_curie=source_artifact.reference_curie,
+                    open_access=True,
+                )
+                if source_artifact.access_policy.scope is SourceAccessScope.GLOBAL
+                else _reference_lookup_value(source_artifact)
+            )
             refreshed_artifacts = await provider.list_artifacts(
-                _reference_lookup_value(source_artifact),
+                listing_reference,
                 request_bearer_token=request_bearer_token,
             )
             converted_artifact, ambiguous_count = _select_reference_markdown_artifact(
@@ -515,16 +526,23 @@ def page_provenance_artifact_for_converted_text(
         "artifacts": artifacts,
         "conversion_result": conversion_result,
     }
-    if authorized_group_ids is not None:
-        try:
-            params = inspect.signature(typed_resolver).parameters
-            if "authorized_group_ids" in params or any(
-                param.kind is inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            ):
-                kwargs["authorized_group_ids"] = authorized_group_ids
-        except (TypeError, ValueError):
-            pass
+    require_source_binding = bearer_kind is ProviderBearerKind.SERVICE
+    try:
+        params = inspect.signature(typed_resolver).parameters
+        has_var_keyword = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in params.values()
+        )
+        if authorized_group_ids is not None and (
+            "authorized_group_ids" in params or has_var_keyword
+        ):
+            kwargs["authorized_group_ids"] = authorized_group_ids
+        if require_source_binding and (
+            "require_source_binding" in params or has_var_keyword
+        ):
+            kwargs["require_source_binding"] = True
+    except (TypeError, ValueError):
+        pass
     candidate = typed_resolver(**kwargs)
     if not isinstance(candidate, SourceArtifact):
         return None

@@ -176,10 +176,14 @@ def resolve_provider_page_provenance(
         if isinstance(expected_pdf_sha256, str) and expected_pdf_sha256.strip()
         else None
     )
-    if (
-        normalized_expected_pdf_sha256 is not None
-        and resolved.pdf_sha256.lower() != normalized_expected_pdf_sha256
-    ):
+    if normalized_expected_pdf_sha256 is None:
+        logger.warning(
+            "Ignoring provider page provenance for %s: missing expected PDF SHA-256",
+            context_id or "document",
+            extra={"sentry_skip_event": True},
+        )
+        return None
+    if resolved.pdf_sha256.lower() != normalized_expected_pdf_sha256:
         logger.warning(
             "Ignoring provider page provenance for %s: PDF SHA-256 mismatch",
             context_id or "document",

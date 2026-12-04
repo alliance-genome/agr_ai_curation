@@ -185,6 +185,7 @@ class SourceReference:
     title: str | None = None
     external_ids: Mapping[str, str | Sequence[str]] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    open_access: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

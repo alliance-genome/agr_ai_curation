@@ -1273,6 +1273,7 @@ async def test_provider_markdown_with_page_provenance_handles_images_and_figure_
         markdown,
         (figure_entry,),
         page_provenance=provenance_raw,
+        expected_pdf_sha256=hashlib.sha256(b"pdf-bytes").hexdigest(),
         context_id="doc-prov-1",
     )
 
@@ -1437,12 +1438,37 @@ def test_strip_image_assets_preserves_crlf_boundary_and_appendix_alignment() -> 
     assert legend["metadata"]["page_number"] == 3
 
 
+def test_provider_page_provenance_fails_closed_when_expected_pdf_sha256_missing(
+    caplog,
+) -> None:
+    markdown = "# Results\n\nSignal from cells.\n"
+    encoded = markdown.encode("utf-8")
+    provenance_raw = _make_page_provenance_json(
+        encoded,
+        [(0, len(encoded), 2, "direct")],
+    )
+
+    with caplog.at_level("WARNING", logger=ingestion.__name__):
+        elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
+            markdown,
+            (),
+            page_provenance=provenance_raw,
+            expected_pdf_sha256=None,
+            context_id="doc-missing-pdf-sha",
+        )
+
+    assert elements
+    assert all(el["metadata"]["page_number"] is None for el in elements)
+    assert any("missing expected PDF SHA-256" in rec.getMessage() for rec in caplog.records)
+
+
 def test_markdown_to_pipeline_elements_rejects_mismatched_line_offset_length() -> None:
     markdown = "# Heading\n\nBody.\n"
     encoded = markdown.encode("utf-8")
     provenance = ingestion.resolve_provider_page_provenance(
         _make_page_provenance_json(encoded, [(0, len(encoded), 1, "direct")]),
         markdown=markdown,
+        expected_pdf_sha256=hashlib.sha256(b"pdf-bytes").hexdigest(),
     )
 
     with pytest.raises(ValueError, match="line_content_byte_offsets length"):

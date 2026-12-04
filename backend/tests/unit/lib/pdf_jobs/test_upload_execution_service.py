@@ -5852,7 +5852,10 @@ async def test_execute_provider_markdown_reports_outage_once_and_propagates_logi
 async def test_sidecar_discovery_checks_page_provenance_with_figure_ids_and_respects_authoritative_null(
     monkeypatch,
 ):
-    from src.lib.document_sources.models import DocumentSourceUnavailable
+    from src.lib.document_sources.models import (
+        DocumentSourceArtifactNotFound,
+        DocumentSourceUnavailable,
+    )
 
     source_pdf = SourceArtifact(
         provider="abc_literature",
@@ -5940,7 +5943,17 @@ async def test_sidecar_discovery_checks_page_provenance_with_figure_ids_and_resp
     assert prov_id == "prov-99"
     assert len(provider.list_artifact_calls) == 1
 
-    # Case 2: provenance-only list_artifacts raises DocumentSourceUnavailable -> degrades cleanly to None.
+    # Case 2: provenance-only list_artifacts raises DocumentSourceUnavailable ->
+    # reports once via _report_secondary_failure and degrades cleanly to None.
+    reported: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        service_module,
+        "_report_secondary_failure",
+        lambda message, *, operation, context=None: reported.append(
+            {"message": message, "operation": operation, "context": context}
+        ),
+    )
+
     async def _fail_list(*_args, **_kwargs):
         raise DocumentSourceUnavailable("temporary outage")
 
@@ -5952,6 +5965,24 @@ async def test_sidecar_discovery_checks_page_provenance_with_figure_ids_and_resp
     )
     assert fig_ids_2 == ("meta-1",)
     assert prov_id_2 is None
+    assert len(reported) == 1
+    assert reported[0]["operation"] == "provider_page_provenance_discovery_failed"
+
+    # Case 2b: 404/403 degrades cleanly without outage reporting.
+    reported.clear()
+
+    async def _missing_list(*_args, **_kwargs):
+        raise DocumentSourceArtifactNotFound("not found")
+
+    provider.list_artifacts = _missing_list  # type: ignore[assignment]
+    fig_ids_2b, prov_id_2b = await service_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider,
+        request=base_request,
+        request_bearer_token="curator-token",
+    )
+    assert fig_ids_2b == ("meta-1",)
+    assert prov_id_2b is None
+    assert reported == []
 
     # Case 3: last_conversion_answer authoritatively declares null -> does NOT call list_artifacts or reverse null.
     provider_null = _Provider()
@@ -5983,3 +6014,86 @@ async def test_sidecar_discovery_checks_page_provenance_with_figure_ids_and_resp
     assert fig_ids_3 == ("meta-1",)
     assert prov_id_3 is None
     assert provider_null.list_artifact_calls == []
+
+
+@pytest.mark.asyncio
+async def test_sidecar_rediscovery_forwards_source_reference_to_list_artifacts() -> None:
+    """Resolved source_reference is forwarded to list_artifacts during sidecar rediscovery."""
+    from src.lib.document_sources.models import SourceReference
+
+    source_pdf = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="source-pdf-1",
+        role=SourceArtifactRole.SOURCE_PDF,
+        artifact_format=SourceArtifactFormat.PDF,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+    )
+    converted_md = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="markdown-88",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        parent_artifact_id="source-pdf-1",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+    )
+    prov_artifact = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="prov-99",
+        role=SourceArtifactRole.PAGE_PROVENANCE,
+        artifact_format=SourceArtifactFormat.JSON,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        parent_artifact_id="source-pdf-1",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+    )
+    provider = _Provider()
+    provider.artifacts = [source_pdf, converted_md, prov_artifact]
+    provider.page_provenance_artifact_for_converted_text = (  # type: ignore[attr-defined]
+        lambda **_kwargs: prov_artifact
+    )
+
+    open_reference = SourceReference(
+        provider="fake_provider",
+        reference_id="101",
+        reference_curie="REF:101",
+        open_access=True,
+    )
+    request = ProviderMarkdownExecutionRequest(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        document_id="doc-oa",
+        job_id="job-oa",
+        user_id="user-1",
+        owner_user_id=42,
+        filename="paper.pdf",
+        file_path=Path("/tmp/paper.pdf"),
+        converted_artifact_id="markdown-88",
+        curator_token="curator-token",
+        source_provenance={
+            "provider": "fake_provider",
+            "reference_curie": "REF:101",
+            "pdf_artifact_id": "source-pdf-1",
+            "access_scope": "global",
+        },
+        authorized_group_ids=(),
+        source_reference=open_reference,
+        page_provenance_artifact_id=None,
+        page_provenance_resolved=False,
+    )
+
+    _fig_ids, prov_id = await service_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider,
+        request=request,
+        request_bearer_token="curator-token",
+    )
+
+    assert prov_id == "prov-99"
+    assert provider.list_artifact_calls == [
+        {"reference": open_reference, "request_bearer_token": "curator-token"}
+    ]

@@ -59,8 +59,10 @@ from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceProvider,
     ProviderBearerKind,
+    SourceAccessScope,
     SourceArtifact,
     SourceConversionResult,
+    SourceReference,
     ViewerMode,
 )
 from src.lib.document_sources.provenance import (
@@ -205,6 +207,7 @@ class ProviderChecksumImportPlan:
     page_provenance_artifact_id: str | None = None
     page_provenance_resolved: bool = False
     authorized_group_ids: tuple[str, ...] = ()
+    source_reference: SourceReference | None = None
     # The provider's answer when the checksum decision sent its on-demand request,
     # and when it was sent.
     conversion_answer: SourceConversionResult | None = None
@@ -579,6 +582,7 @@ class UploadIntakeService:
                 page_provenance_resolved=provider_import_plan.page_provenance_resolved,
                 expected_pdf_sha256=raw_checksum,
                 authorized_group_ids=provider_import_plan.authorized_group_ids,
+                source_reference=provider_import_plan.source_reference,
                 file_path=saved_path,
                 conversion_requested=provider_import_plan.conversion_answer is not None,
                 last_conversion_answer=provider_import_plan.conversion_answer,
@@ -606,6 +610,7 @@ class UploadIntakeService:
                     figure_metadata_artifact_ids=provider_import_plan.figure_metadata_artifact_ids,
                     expected_pdf_sha256=raw_checksum,
                     authorized_group_ids=provider_import_plan.authorized_group_ids,
+                    source_reference=provider_import_plan.source_reference,
                     file_path=saved_path,
                     conversion_answer=provider_import_plan.conversion_answer,
                 ),
@@ -823,6 +828,18 @@ class UploadIntakeService:
                 }
             )
 
+        source_reference: SourceReference | None = None
+        if source_provenance.get("reference_curie") or source_provenance.get("reference_id"):
+            source_reference = SourceReference(
+                provider=decision.provider,
+                reference_id=source_provenance.get("reference_id"),
+                reference_curie=source_provenance.get("reference_curie"),
+                open_access=(
+                    decision.selected.source_artifact.access_policy.scope
+                    is SourceAccessScope.GLOBAL
+                ),
+            )
+
         return ProviderChecksumImportPlan(
             provider=decision.provider,
             checksum=decision.checksum,
@@ -846,6 +863,7 @@ class UploadIntakeService:
                 or decision.conversion_answer is not None
             ),
             authorized_group_ids=tuple(document_source_context.authorized_group_ids),
+            source_reference=source_reference,
             conversion_answer=decision.conversion_answer,
             conversion_requested_at=decision.conversion_requested_at,
         )
