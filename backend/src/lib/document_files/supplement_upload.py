@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import shutil
 import time
 import uuid
@@ -42,7 +43,6 @@ from src.lib.document_files.service import (
     DocumentFileError,
     FileRangeMissingError,
     mark_files_ready,
-    remove_stored_files,
 )
 from src.lib.document_files.supplement_converter import (
     ConvertedSupplementMarkdown,
@@ -96,7 +96,6 @@ from src.lib.document_sources.models import (
     SourceConversionResult,
     SourceConversionStatus,
     SourceSupplementUploadResult,
-    SupplementFileCategory,
 )
 from src.lib.document_sources.registry import (
     get_configured_document_source_provider,
@@ -137,7 +136,7 @@ from src.lib.openai_agents.config import (
 from src.lib.pdf_jobs import service as pdf_job_service
 from src.lib.pdf_jobs.upload_intake_service import external_document_source_import_enabled
 from src.lib.pdf_viewer.files import viewer_file_refs
-from src.lib.pipeline.pdfx_parser import markdown_to_pipeline_elements, parse_pdf_document
+from src.lib.pipeline.pdfx_parser import PDFXParser, markdown_to_pipeline_elements
 from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.storage_permissions import ensure_writable_directory
 from src.lib.weaviate_client.connection import get_connection
@@ -611,7 +610,14 @@ def _assessment_refusal_message(assessment: FileAssessment) -> str:
 def _write_spooled_pdf(file_id: UUID, content: bytes) -> Path:
     spool_dir = _spool_directory()
     target = spool_dir / f"{file_id}.pdf"
-    target.write_bytes(content)
+    tmp_path = spool_dir / f".{file_id}.pdf.tmp"
+    try:
+        tmp_path.write_bytes(content)
+        os.replace(tmp_path, target)
+    except BaseException:
+        _safe_unlink(tmp_path)
+        _safe_unlink(target)
+        raise
     return target
 
 
@@ -620,8 +626,33 @@ def _safe_unlink(path: Path | None) -> None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Could not remove spooled supplement file", extra={"sentry_skip_event": True})
+    except OSError as exc:
+        logger.warning(
+            "Could not remove spooled supplement file (%s)",
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
+
+
+async def _parse_supplement_pdf(
+    file_path: Path,
+    document_id: str,
+    user_id: str,
+    *,
+    progress_callback: Any = None,
+    process_id_callback: Any = None,
+    cancel_requested_callback: Any = None,
+) -> dict[str, Any]:
+    """Parse a supplement PDF through PDFX without overwriting main-paper JSON artifacts."""
+    return await PDFXParser().parse_pdf_document(
+        file_path=file_path,
+        document_id=document_id,
+        user_id=user_id,
+        progress_callback=progress_callback,
+        process_id_callback=process_id_callback,
+        cancel_requested_callback=cancel_requested_callback,
+        save_artifacts=False,
+    )
 
 
 def _start_manual_supplement_job(
@@ -632,6 +663,8 @@ def _start_manual_supplement_job(
     upload_mode: str,
     provider_file_id: str | None = None,
     provider: str | None = None,
+    expected_reference_curie: str | None = None,
+    expected_reference_provider: str | None = None,
 ) -> PdfJobResponse:
     """Lock the paper row, verify readiness and capacity, and create a ``supplement_add`` job."""
     max_files = get_document_max_files_per_paper()
@@ -643,7 +676,13 @@ def _start_manual_supplement_job(
                 "import_in_progress",
                 "Another operation on this paper is currently in progress. Please try again shortly.",
             )
-        paper = require_owned_document(session, document_id, owner_user_id, for_update=True)
+        paper = require_owned_document(
+            session,
+            document_id,
+            owner_user_id,
+            include_reference_link=expected_reference_curie is not None,
+            for_update=True,
+        )
         if paper.status != PAPER_STATUS_COMPLETED:
             session.rollback()
             raise ManualSupplementUploadError(
@@ -651,6 +690,27 @@ def _start_manual_supplement_job(
                 "paper_not_completed",
                 "Supplements can only be uploaded after the paper finishes processing.",
             )
+        if expected_reference_curie is not None:
+            effective_ref = effective_document_reference(paper)
+            if paper.source_provider_reference_curie:
+                ref_provider = paper.source_provider
+            elif paper.reference_link is not None:
+                ref_provider = paper.reference_link.provider
+            else:
+                ref_provider = None
+            provider_matches = (
+                expected_reference_provider is None
+                or ref_provider is None
+                or ref_provider.strip().lower() == expected_reference_provider.strip().lower()
+            )
+            if effective_ref is None or effective_ref.curie != expected_reference_curie or not provider_matches:
+                session.rollback()
+                raise ManualSupplementUploadError(
+                    422,
+                    "paper_missing_reference_link",
+                    "Link this paper to an upstream reference before saving supplements to the document source.",
+                    can_retry_local_only=True,
+                )
         live = sum(1 for row in paper.files if row.status not in _NOT_LIVE)
         if live + 1 > max_files:
             session.rollback()
@@ -663,7 +723,11 @@ def _start_manual_supplement_job(
             )
         if provider_file_id:
             if any(
-                row.status == FILE_STATUS_REMOVED and row.source_provider_source_file_id == provider_file_id
+                row.status == FILE_STATUS_REMOVED
+                and (
+                    row.source_provider_source_file_id == provider_file_id
+                    or row.source_provider_pdf_artifact_id == provider_file_id
+                )
                 for row in paper.files
             ):
                 session.rollback()
@@ -720,6 +784,67 @@ def _start_manual_supplement_job(
                 "import_in_progress",
                 "Another operation on this paper is currently in progress. Please try again shortly.",
             ) from None
+
+
+async def _create_manual_supplement_job_shielded(
+    created_holder: list[PdfJobResponse],
+    **kwargs: Any,
+) -> PdfJobResponse:
+    """Create a durable ``supplement_add`` job uninterruptibly and record it in ``created_holder``."""
+
+    async def _create() -> PdfJobResponse:
+        job = await asyncio.to_thread(_start_manual_supplement_job, **kwargs)
+        created_holder.append(job)
+        return job
+
+    return await _finish_mutation(
+        _create(),
+        operation="manual_supplement_job_creation_cancelled_failed",
+        message="Manual supplement job creation failed during cancellation",
+    )
+
+
+async def _finalize_aborted_job(
+    job: PdfJobResponse | None,
+    *,
+    document_id: UUID,
+    cancelled: bool,
+    error_code: str,
+    message: str,
+) -> None:
+    """Mark a reserved job cancelled or failed before propagating an abort/error."""
+    if job is None:
+        return
+    job_id = UUID(job.job_id)
+    if cancelled:
+        await _drain_after_cancel(
+            asyncio.to_thread(
+                _write_job_terminal_state,
+                lambda: pdf_job_service.mark_cancelled(
+                    job_id=job_id,
+                    document_id=document_id,
+                    reconcile_document=False,
+                ),
+            ),
+            operation="manual_supplement_cancelled_job_status_failed",
+            message="Manual supplement job cancellation status write failed",
+        )
+    else:
+        await _finish_mutation(
+            asyncio.to_thread(
+                _write_job_terminal_state,
+                lambda: pdf_job_service.mark_failed(
+                    job_id=job_id,
+                    document_id=document_id,
+                    message=message,
+                    stage="failed",
+                    metadata={"error_code": error_code},
+                    reconcile_document=False,
+                ),
+            ),
+            operation="manual_supplement_job_status_failed",
+            message="Manual supplement failure status write failed",
+        )
 
 
 def _load_failed_supplement_leftovers(document_id: UUID, owner_user_id: int) -> tuple[_Leftover, ...]:
@@ -896,23 +1021,13 @@ def _load_viewer_file_ref(document_id: UUID, owner_user_id: int, file_id: UUID) 
     raise DocumentFileError(f"Committed file {file_id} not found on document {document_id}")
 
 
-async def _commit_text_supplement_sync(
+async def _prepare_local_markdown_supplement(
     *,
     document_id: UUID,
-    owner_user_id: int,
-    owner_subject: str,
     name: ValidatedSupplementName,
     converted: ConvertedSupplementMarkdown,
-    provider_upload: SourceSupplementUploadResult | None,
-    raw_content_md5: str | None,
-    weaviate_client: Any,
-) -> tuple[ViewerFileRef, tuple[str, ...]]:
-    """Assess, chunk, store, and commit a locally converted non-PDF supplement synchronously.
-
-    Acquires a durable ``supplement_add`` job for the duration of the write so concurrent
-    paper deletes, file removals, and stale sweeps observe the active operation, and commits
-    the ``ready`` file row and ``completed`` job row in the same Postgres transaction.
-    """
+) -> tuple[UUID, Any, tuple[str, ...]]:
+    """Run R1-R7 assessment, element extraction, page stripping, and chunk preparation."""
     limits = current_file_check_limits()
     profile = FileProfile(single_title_required=converted.single_title_required)
     assessment = assess_converted_file(converted.markdown_bytes, profile, limits)
@@ -959,19 +1074,40 @@ async def _commit_text_supplement_sync(
             "empty_content",
             "Uploaded supplement produced no indexable chunks.",
         )
+    return file_id, prepared, tuple(warnings)
+
+
+async def _commit_text_supplement_sync(
+    *,
+    document_id: UUID,
+    owner_user_id: int,
+    owner_subject: str,
+    name: ValidatedSupplementName,
+    converted: ConvertedSupplementMarkdown,
+    provider_upload: SourceSupplementUploadResult | None,
+    raw_content_md5: str | None,
+    weaviate_client: Any,
+    reserved_job: PdfJobResponse | None = None,
+    pre_prepared: tuple[UUID, Any, tuple[str, ...]] | None = None,
+) -> tuple[ViewerFileRef, tuple[str, ...]]:
+    """Assess, chunk, store, and commit a locally converted non-PDF supplement synchronously.
+
+    Uses ``reserved_job`` (or acquires a new durable ``supplement_add`` job) so concurrent
+    paper deletes, file removals, and stale sweeps observe the active operation, and commits
+    the ``ready`` file row and ``completed`` job row in the same Postgres transaction.
+    """
+    if pre_prepared is not None:
+        file_id, prepared, warnings = pre_prepared
+    else:
+        file_id, prepared, warnings = await _prepare_local_markdown_supplement(
+            document_id=document_id,
+            name=name,
+            converted=converted,
+        )
 
     provider_file_id = provider_upload.artifact.artifact_id if provider_upload is not None else None
     provider_id = provider_upload.artifact.provider if provider_upload is not None else None
-    job = await asyncio.to_thread(
-        _start_manual_supplement_job,
-        document_id=document_id,
-        owner_user_id=owner_user_id,
-        filename=name.filename,
-        upload_mode="provider_raw_local_markdown" if provider_upload is not None else "local_markdown",
-        provider_file_id=provider_file_id,
-        provider=provider_id,
-    )
-    job_id = UUID(job.job_id)
+    created_job_holder: list[PdfJobResponse] = [reserved_job] if reserved_job is not None else []
 
     markdown_path = f"{owner_subject}/source_markdown/{file_id}.md"
     processed_path = f"{owner_subject}/processed_json/{file_id}.json"
@@ -1016,36 +1152,49 @@ async def _commit_text_supplement_sync(
     )
 
     committed = False
-    row_inserted = False
-
-    async def _commit_ready_and_job() -> None:
-        nonlocal committed
-        completion_metadata: dict[str, Any] = {"uploaded_file_id": str(file_id)}
-        if provider_file_id is not None:
-            completion_metadata["supplements"] = [
-                _supplement_job_entry(
-                    provider_file_id=provider_file_id,
-                    display_name=name.filename,
-                    state=SupplementState.ADDED,
-                    file_id=file_id,
-                )
-            ]
-        complete_cb = _complete_job_in_session_callback(
-            job_id=job_id,
-            document_id=document_id,
-            message=f"Uploaded supplement {name.filename}.",
-            metadata=completion_metadata,
-        )
-        await asyncio.to_thread(
-            mark_files_ready,
-            {file_id: prepared.text_bytes},
-            on_ready_in_session=complete_cb,
-        )
-        committed = True
+    write_started = False
 
     try:
+        if not created_job_holder:
+            await _create_manual_supplement_job_shielded(
+                created_job_holder,
+                document_id=document_id,
+                owner_user_id=owner_user_id,
+                filename=name.filename,
+                upload_mode="provider_raw_local_markdown" if provider_upload is not None else "local_markdown",
+                provider_file_id=provider_file_id,
+                provider=provider_id,
+            )
+        job_id = UUID(created_job_holder[0].job_id)
+
+        async def _commit_ready_and_job() -> None:
+            nonlocal committed
+            completion_metadata: dict[str, Any] = {"uploaded_file_id": str(file_id)}
+            if provider_file_id is not None:
+                completion_metadata["supplements"] = [
+                    _supplement_job_entry(
+                        provider_file_id=provider_file_id,
+                        display_name=name.filename,
+                        state=SupplementState.ADDED,
+                        file_id=file_id,
+                    )
+                ]
+            complete_cb = _complete_job_in_session_callback(
+                job_id=job_id,
+                document_id=document_id,
+                message=f"Uploaded supplement {name.filename}.",
+                metadata=completion_metadata,
+            )
+            await asyncio.to_thread(
+                mark_files_ready,
+                {file_id: prepared.text_bytes},
+                on_ready_in_session=complete_cb,
+            )
+            committed = True
+
         await _cleanup_failed_supplement_leftovers(document_id, owner_user_id, owner_subject)
 
+        write_started = True
         await _finish_mutation(
             asyncio.to_thread(
                 _insert_supplement_row_atomic,
@@ -1055,7 +1204,6 @@ async def _commit_text_supplement_sync(
                 text_bytes=prepared.text_bytes,
             )
         )
-        row_inserted = True
 
         saved_md = await _finish_mutation(
             _save_source_markdown(
@@ -1084,7 +1232,7 @@ async def _commit_text_supplement_sync(
         await _finish_mutation(_commit_ready_and_job())
     except (asyncio.CancelledError, PDFCancellationError) as cancel_exc:
         if not committed:
-            if row_inserted:
+            if write_started:
                 await _drain_after_cancel(
                     _undo(
                         document_id,
@@ -1096,24 +1244,14 @@ async def _commit_text_supplement_sync(
                     operation="manual_supplement_cancelled_rollback_failed",
                     message="Manual supplement rollback failed during cancellation",
                 )
-            else:
-                await _drain_after_cancel(
-                    asyncio.to_thread(remove_stored_files, planned_paths, owner_subject=owner_subject),
-                    operation="manual_supplement_cancelled_file_cleanup_failed",
-                    message="Manual supplement file cleanup failed during cancellation",
+            if created_job_holder:
+                await _finalize_aborted_job(
+                    created_job_holder[0],
+                    document_id=document_id,
+                    cancelled=True,
+                    error_code="upload_cancelled",
+                    message="Supplement upload was cancelled.",
                 )
-            await _drain_after_cancel(
-                asyncio.to_thread(
-                    _write_job_terminal_state,
-                    lambda: pdf_job_service.mark_cancelled(
-                        job_id=job_id,
-                        document_id=document_id,
-                        reconcile_document=False,
-                    ),
-                ),
-                operation="manual_supplement_cancelled_job_status_failed",
-                message="Manual supplement job cancellation status write failed",
-            )
         if isinstance(cancel_exc, PDFCancellationError):
             raise ManualSupplementUploadError(
                 409,
@@ -1132,32 +1270,36 @@ async def _commit_text_supplement_sync(
 
             async def _rollback_and_fail() -> None:
                 try:
-                    if row_inserted:
-                        await _undo(
-                            document_id,
-                            owner_subject,
-                            [file_id],
-                            planned_paths,
-                            caller_reports_failure=True,
-                        )
-                    else:
-                        await asyncio.to_thread(
-                            remove_stored_files,
-                            planned_paths,
-                            owner_subject=owner_subject,
-                        )
+                    if write_started:
+                        try:
+                            await _undo(
+                                document_id,
+                                owner_subject,
+                                [file_id],
+                                planned_paths,
+                                caller_reports_failure=True,
+                            )
+                        except Exception as rollback_exc:  # noqa: BLE001
+                            _report_supplement_failure(
+                                rollback_exc,
+                                operation="manual_supplement_rollback_failed",
+                                message="Manual supplement rollback failed",
+                                extra_context={"document_id": str(document_id)},
+                            )
                 finally:
-                    await asyncio.to_thread(
-                        _write_job_terminal_state,
-                        lambda: pdf_job_service.mark_failed(
-                            job_id=job_id,
-                            document_id=document_id,
-                            message=error_message,
-                            stage="failed",
-                            metadata={"error_code": error_code},
-                            reconcile_document=False,
-                        ),
-                    )
+                    if created_job_holder:
+                        active_job_id = UUID(created_job_holder[0].job_id)
+                        await asyncio.to_thread(
+                            _write_job_terminal_state,
+                            lambda: pdf_job_service.mark_failed(
+                                job_id=active_job_id,
+                                document_id=document_id,
+                                message=error_message,
+                                stage="failed",
+                                metadata={"error_code": error_code},
+                                reconcile_document=False,
+                            ),
+                        )
 
             try:
                 await _finish_mutation(
@@ -1187,7 +1329,7 @@ async def _commit_text_supplement_sync(
         )
 
     viewer_ref = await asyncio.to_thread(_load_viewer_file_ref, document_id, owner_user_id, file_id)
-    return viewer_ref, tuple(warnings)
+    return viewer_ref, warnings
 
 
 def _copy_spooled_pdf_to_storage(spooled_pdf_path: Path, relative_path: str) -> None:
@@ -1212,6 +1354,31 @@ async def upload_manual_supplement(
     """Validate, optionally upload to the configured provider, and attach a supplement."""
     resolve_weaviate = weaviate_client_factory or (lambda: get_connection(caller_reports_failure=True))
     resolve_provider = provider_factory or get_configured_document_source_provider
+
+    # Authorize ownership and verify paper readiness BEFORE reading or parsing upload bytes.
+    snapshot = await asyncio.to_thread(_load_paper_upload_snapshot, document_id, owner_user_id)
+    if snapshot.status != PAPER_STATUS_COMPLETED:
+        raise ManualSupplementUploadError(
+            409,
+            "paper_not_completed",
+            "Supplements can only be uploaded after the paper finishes processing.",
+        )
+    if snapshot.has_active_job:
+        raise ManualSupplementUploadError(
+            409,
+            "import_in_progress",
+            "Another operation on this paper is currently in progress. Please try again shortly.",
+        )
+    max_files = get_document_max_files_per_paper()
+    if snapshot.live_file_count + 1 > max_files:
+        raise ManualSupplementUploadError(
+            422,
+            "paper_file_limit",
+            f"This paper already has the maximum of {max_files} files.",
+            measured_value=snapshot.live_file_count + 1,
+            limit_value=max_files,
+        )
+
     try:
         name = validate_supplement_filename(file.filename)
     except SupplementValidationError as exc:
@@ -1222,6 +1389,39 @@ async def upload_manual_supplement(
             measured_value=exc.measured_value,
             limit_value=exc.limit_value,
         ) from None
+
+    provider_options: ProviderUploadOptionState | None = None
+    resolved_group: str | None = None
+    if save_to_provider:
+        provider_options = _compute_provider_upload_options(snapshot, context)
+        if not provider_options.supported:
+            status_code = (
+                503
+                if provider_options.unavailable_reason == "document_source_import_disabled"
+                else 422
+            )
+            raise ManualSupplementUploadError(
+                status_code,
+                provider_options.unavailable_reason or "provider_upload_unsupported",
+                "Uploading supplements to the upstream document source is not enabled.",
+            )
+        if not provider_options.reference_curie:
+            raise ManualSupplementUploadError(
+                422,
+                "paper_missing_reference_link",
+                "Link this paper to an upstream reference before saving supplements to the document source.",
+                can_retry_local_only=True,
+            )
+        if context.bearer_kind is not ProviderBearerKind.CURATOR or not (context.curator_token or "").strip():
+            raise ManualSupplementUploadError(
+                401,
+                "document_source_curator_token_unavailable",
+                "Your curator sign-in is required to upload supplements to the upstream document source.",
+            )
+        resolved_group = _resolve_upload_group_id(
+            requested_group_id=group_id,
+            eligible_groups=provider_options.eligible_groups,
+        )
 
     max_bytes = max_upload_bytes_for_extension(name.extension)
     content = await _read_upload_bytes_bounded(file, max_bytes=max_bytes, extension=name.extension)
@@ -1248,38 +1448,15 @@ async def upload_manual_supplement(
             limit_value=exc.limit_value,
         ) from None
 
-    snapshot = await asyncio.to_thread(_load_paper_upload_snapshot, document_id, owner_user_id)
-    if snapshot.status != PAPER_STATUS_COMPLETED:
-        raise ManualSupplementUploadError(
-            409,
-            "paper_not_completed",
-            "Supplements can only be uploaded after the paper finishes processing.",
-        )
-    if snapshot.has_active_job:
-        raise ManualSupplementUploadError(
-            409,
-            "import_in_progress",
-            "Another operation on this paper is currently in progress. Please try again shortly.",
-        )
-    max_files = get_document_max_files_per_paper()
-    if snapshot.live_file_count + 1 > max_files:
-        raise ManualSupplementUploadError(
-            422,
-            "paper_file_limit",
-            f"This paper already has the maximum of {max_files} files.",
-            measured_value=snapshot.live_file_count + 1,
-            limit_value=max_files,
-        )
-
     if not save_to_provider:
         if name.extension == "pdf":
             assert validated_pdf is not None
             file_id = uuid.uuid4()
             spooled_path = await asyncio.to_thread(_write_spooled_pdf, file_id, content)
-            job: PdfJobResponse | None = None
+            created_local_jobs: list[PdfJobResponse] = []
             try:
-                job = await asyncio.to_thread(
-                    _start_manual_supplement_job,
+                job = await _create_manual_supplement_job_shielded(
+                    created_local_jobs,
                     document_id=document_id,
                     owner_user_id=owner_user_id,
                     filename=name.filename,
@@ -1303,21 +1480,19 @@ async def upload_manual_supplement(
                     task_name="manual_supplement_local_pdfx",
                     tags={"document_id": str(document_id), "job_id": job.job_id},
                 )
-            except BaseException:
-                if job is not None:
-                    created_job_id = UUID(job.job_id)
-                    await asyncio.to_thread(
-                        _write_job_terminal_state,
-                        lambda: pdf_job_service.mark_failed(
-                            job_id=created_job_id,
-                            document_id=document_id,
-                            message="Could not schedule supplement processing.",
-                            stage="failed",
-                            metadata={"error_code": "task_schedule_failed"},
-                            reconcile_document=False,
-                        ),
-                    )
-                await asyncio.to_thread(_safe_unlink, spooled_path)
+            except BaseException as exc:
+                await _finalize_aborted_job(
+                    created_local_jobs[0] if created_local_jobs else None,
+                    document_id=document_id,
+                    cancelled=isinstance(exc, asyncio.CancelledError),
+                    error_code="task_schedule_failed",
+                    message="Could not schedule supplement processing.",
+                )
+                await _drain_after_cancel(
+                    asyncio.to_thread(_safe_unlink, spooled_path),
+                    operation="manual_pdf_supplement_spool_cleanup_failed",
+                    message="Manual PDF supplement spool cleanup failed",
+                )
                 raise
             return ManualSupplementUploadResult(
                 document_id=document_id,
@@ -1328,7 +1503,12 @@ async def upload_manual_supplement(
                 job=job,
             )
 
-        assert converted_md is not None
+        if converted_md is None:
+            raise ManualSupplementUploadError(
+                422,
+                "unsupported_file_type",
+                "Uploaded file could not be converted locally.",
+            )
         viewer_ref, warnings = await _commit_text_supplement_sync(
             document_id=document_id,
             owner_user_id=owner_user_id,
@@ -1350,38 +1530,14 @@ async def upload_manual_supplement(
         )
 
     # Upstream provider upload path (Option A).
-    provider_options = _compute_provider_upload_options(snapshot, context)
-    if not provider_options.supported:
-        status_code = (
-            503
-            if provider_options.unavailable_reason == "document_source_import_disabled"
-            else 422
-        )
-        raise ManualSupplementUploadError(
-            status_code,
-            provider_options.unavailable_reason or "provider_upload_unsupported",
-            "Uploading supplements to the upstream document source is not enabled.",
-        )
-    if not provider_options.reference_curie:
-        raise ManualSupplementUploadError(
-            422,
-            "paper_missing_reference_link",
-            "Link this paper to an upstream reference before saving supplements to the document source.",
-            can_retry_local_only=True,
-        )
-    if context.bearer_kind is not ProviderBearerKind.CURATOR or not (context.curator_token or "").strip():
-        raise ManualSupplementUploadError(
-            401,
-            "document_source_curator_token_unavailable",
-            "Your curator sign-in is required to upload supplements to the upstream document source.",
-        )
-    resolved_group = _resolve_upload_group_id(
-        requested_group_id=group_id,
-        eligible_groups=provider_options.eligible_groups,
-    )
-
+    assert provider_options is not None and provider_options.reference_curie is not None
+    assert resolved_group is not None
     raw_md5 = validated_pdf.md5 if validated_pdf is not None else hashlib.md5(content).hexdigest()
     provider: DocumentSourceProvider | None = None
+    reserved_provider_jobs: list[PdfJobResponse] = []
+    job_handed_off = False
+    spooled_pdf_path: Path | None = None
+
     try:
         try:
             provider = resolve_provider()
@@ -1393,44 +1549,54 @@ async def upload_manual_supplement(
                 can_retry_local_only=True,
             ) from None
         upload_fn = getattr(provider, "upload_supplement_artifact", None)
-        if not callable(upload_fn):
+        will_convert_fn = getattr(provider, "will_convert_uploaded_supplement", None)
+        if not callable(upload_fn) or not callable(will_convert_fn):
             raise ManualSupplementUploadError(
                 422,
                 "provider_upload_unsupported",
                 "The configured document source does not support supplement uploads.",
             )
 
-        # For formats the provider stores without converting, verify local R1-R7
-        # readability BEFORE sending bytes upstream so rejected files are not uploaded.
-        probe_artifact = SourceArtifact(
-            provider=provider.provider_id,
-            artifact_id="probe",
-            metadata={
-                "file_class": "supplement",
-                "file_extension": name.extension,
-                "file_publication_status": "final",
-            },
-        )
-        provider_converts = (
-            provider.supplement_file_category(probe_artifact)
-            is SupplementFileCategory.CONVERTIBLE
-        )
-        if not provider_converts:
-            assert converted_md is not None
-            assessment = assess_converted_file(
-                converted_md.markdown_bytes,
-                FileProfile(single_title_required=converted_md.single_title_required),
-                current_file_check_limits(),
-            )
-            if assessment.refused:
-                assert assessment.reason is not None
+        provider_id = provider.provider_id
+        provider_converts_pre = bool(will_convert_fn(name.extension))
+        pre_prepared: tuple[UUID, Any, tuple[str, ...]] | None = None
+        if not provider_converts_pre:
+            if converted_md is None:
                 raise ManualSupplementUploadError(
                     422,
-                    assessment.reason.value,
-                    _assessment_refusal_message(assessment),
-                    measured_value=assessment.measured_value,
-                    limit_value=assessment.limit_value,
+                    "provider_conversion_required",
+                    "This file format cannot be indexed without upstream conversion.",
                 )
+            # Verify R1-R7 readability AND paper text-size limit BEFORE reserving a job
+            # or sending bytes to the upstream provider.
+            pre_prepared = await _prepare_local_markdown_supplement(
+                document_id=document_id,
+                name=name,
+                converted=converted_md,
+            )
+            max_paper_text_bytes = get_document_paper_max_text_bytes()
+            projected_text_bytes = snapshot.ready_text_bytes + pre_prepared[1].text_bytes
+            if projected_text_bytes > max_paper_text_bytes:
+                raise ManualSupplementUploadError(
+                    422,
+                    "paper_text_limit",
+                    f"Adding this file would exceed the paper's text limit ({max_paper_text_bytes} bytes).",
+                    measured_value=projected_text_bytes,
+                    limit_value=max_paper_text_bytes,
+                )
+
+        # Reserve the paper's durable supplement_add job BEFORE sending bytes upstream so
+        # concurrent requests cannot both mutate the upstream repository before one loses 409.
+        reserved_job = await _create_manual_supplement_job_shielded(
+            reserved_provider_jobs,
+            document_id=document_id,
+            owner_user_id=owner_user_id,
+            filename=name.filename,
+            upload_mode="provider_conversion" if provider_converts_pre else "provider_raw_local_markdown",
+            provider=provider_id,
+            expected_reference_curie=provider_options.reference_curie,
+            expected_reference_provider=provider_id,
+        )
 
         try:
             upload_result: SourceSupplementUploadResult = await upload_fn(
@@ -1441,7 +1607,7 @@ async def upload_manual_supplement(
                 content=content,
                 content_type=name.content_type,
                 group_id=resolved_group,
-                request_bearer_token=context.curator_token.strip(),
+                request_bearer_token=(context.curator_token or "").strip(),
             )
         except DocumentSourceLoginExpired:
             raise ManualSupplementUploadError(
@@ -1456,7 +1622,7 @@ async def upload_manual_supplement(
                 str(rejected),
                 can_retry_local_only=rejected.can_retry_local_only,
                 details={
-                    "provider": provider.provider_id,
+                    "provider": provider_id,
                     "provider_status_code": rejected.status_code,
                 },
             ) from None
@@ -1466,7 +1632,7 @@ async def upload_manual_supplement(
                 "provider_access_denied",
                 str(denied),
                 can_retry_local_only=True,
-                details={"provider": provider.provider_id},
+                details={"provider": provider_id},
             ) from None
         except DocumentSourceUnavailable as unavailable:
             raise ManualSupplementUploadError(
@@ -1474,7 +1640,7 @@ async def upload_manual_supplement(
                 "provider_unavailable",
                 str(unavailable),
                 can_retry_local_only=True,
-                details={"provider": provider.provider_id},
+                details={"provider": provider_id},
             ) from None
         except (DocumentSourceConfigError, DocumentSourceError):
             raise ManualSupplementUploadError(
@@ -1483,56 +1649,51 @@ async def upload_manual_supplement(
                 "Uploading this supplement to the upstream document source failed. "
                 "You can retry or upload locally only.",
                 can_retry_local_only=True,
-                details={"provider": provider.provider_id},
+                details={"provider": provider_id},
             ) from None
 
         uploaded_artifact = upload_result.artifact
         provider_file_id = uploaded_artifact.artifact_id
-        provider_converts = (
-            provider.supplement_file_category(uploaded_artifact)
-            is SupplementFileCategory.CONVERTIBLE
-        )
-        provider_id = provider.provider_id
-    finally:
-        await _close_provider(provider)
+        provider_converts = bool(upload_result.will_provider_convert)
 
-    if provider_file_id in snapshot.live_provider_file_ids:
-        raise ManualSupplementUploadError(
-            409,
-            "already_in_paper",
-            "This file is already attached to this paper.",
-            details={"provider_file_id": provider_file_id, "provider": provider_id},
-        )
-    if provider_file_id in snapshot.removed_provider_file_ids:
-        raise ManualSupplementUploadError(
-            409,
-            "file_removal_unfinished",
-            "An earlier removal of this file has not finished yet. Try again shortly.",
-            details={"provider_file_id": provider_file_id, "provider": provider_id},
-        )
-
-    if provider_converts:
-        file_id = uuid.uuid4()
-        spooled_pdf_path: Path | None = None
-        if name.extension == "pdf":
-            assert validated_pdf is not None
-            spooled_pdf_path = await asyncio.to_thread(_write_spooled_pdf, file_id, content)
-        provider_job: PdfJobResponse | None = None
-        try:
-            provider_job = await asyncio.to_thread(
-                _start_manual_supplement_job,
-                document_id=document_id,
-                owner_user_id=owner_user_id,
-                filename=name.filename,
-                upload_mode="provider_conversion",
-                provider_file_id=provider_file_id,
-                provider=provider_id,
+        if provider_file_id in snapshot.live_provider_file_ids:
+            raise ManualSupplementUploadError(
+                409,
+                "already_in_paper",
+                "This file is already attached to this paper.",
+                details={"provider_file_id": provider_file_id, "provider": provider_id},
             )
+        if provider_file_id in snapshot.removed_provider_file_ids:
+            raise ManualSupplementUploadError(
+                409,
+                "file_removal_unfinished",
+                "An earlier removal of this file has not finished yet. Try again shortly.",
+                details={"provider_file_id": provider_file_id, "provider": provider_id},
+            )
+
+        queued_entry = _supplement_job_entry(
+            provider_file_id=provider_file_id,
+            display_name=name.filename,
+            state=SupplementState.QUEUED,
+        )
+        updated_job = await asyncio.to_thread(
+            pdf_job_service.update_progress,
+            job_id=UUID(reserved_job.job_id),
+            document_id=document_id,
+            metadata={"supplements": [queued_entry]},
+        )
+        effective_job = updated_job if updated_job is not None else reserved_job
+
+        if provider_converts:
+            file_id = uuid.uuid4()
+            if name.extension == "pdf":
+                assert validated_pdf is not None
+                spooled_pdf_path = await asyncio.to_thread(_write_spooled_pdf, file_id, content)
             add_observed_background_task(
                 background_tasks,
                 run_provider_uploaded_supplement_job,
                 ProviderUploadedSupplementJobRequest(
-                    job_id=UUID(provider_job.job_id),
+                    job_id=UUID(effective_job.job_id),
                     document_id=document_id,
                     file_id=file_id,
                     user_id=owner_subject,
@@ -1549,57 +1710,77 @@ async def upload_manual_supplement(
                     pdf_page_count=validated_pdf.page_count if validated_pdf is not None else None,
                 ),
                 task_name="manual_supplement_provider_conversion",
-                tags={"document_id": str(document_id), "job_id": provider_job.job_id},
+                tags={"document_id": str(document_id), "job_id": effective_job.job_id},
             )
-        except BaseException:
-            if provider_job is not None:
-                created_provider_job_id = UUID(provider_job.job_id)
-                await asyncio.to_thread(
-                    _write_job_terminal_state,
-                    lambda: pdf_job_service.mark_failed(
-                        job_id=created_provider_job_id,
-                        document_id=document_id,
-                        message="Could not schedule supplement processing.",
-                        stage="failed",
-                        metadata={"error_code": "task_schedule_failed"},
-                        reconcile_document=False,
-                    ),
-                )
-            await asyncio.to_thread(_safe_unlink, spooled_pdf_path)
-            raise
+            job_handed_off = True
+            return ManualSupplementUploadResult(
+                document_id=document_id,
+                status="processing",
+                filename=name.filename,
+                conversion_source="provider_conversion",
+                saved_to_provider=True,
+                provider=provider_id,
+                provider_file_id=provider_file_id,
+                job=effective_job,
+            )
+
+        if converted_md is None:
+            raise ManualSupplementUploadError(
+                422,
+                "provider_conversion_required",
+                "This file format cannot be indexed without upstream conversion.",
+            )
+        job_handed_off = True
+        viewer_ref, warnings = await _commit_text_supplement_sync(
+            document_id=document_id,
+            owner_user_id=owner_user_id,
+            owner_subject=owner_subject,
+            name=name,
+            converted=converted_md,
+            provider_upload=upload_result,
+            raw_content_md5=raw_md5,
+            weaviate_client=resolve_weaviate(),
+            reserved_job=effective_job,
+            pre_prepared=pre_prepared,
+        )
         return ManualSupplementUploadResult(
             document_id=document_id,
-            status="processing",
+            status="ready",
             filename=name.filename,
-            conversion_source="provider_conversion",
+            conversion_source="local_markdown",
             saved_to_provider=True,
             provider=provider_id,
             provider_file_id=provider_file_id,
-            job=provider_job,
+            file=viewer_ref,
+            warnings=warnings,
         )
-
-    assert converted_md is not None
-    viewer_ref, warnings = await _commit_text_supplement_sync(
-        document_id=document_id,
-        owner_user_id=owner_user_id,
-        owner_subject=owner_subject,
-        name=name,
-        converted=converted_md,
-        provider_upload=upload_result,
-        raw_content_md5=raw_md5,
-        weaviate_client=resolve_weaviate(),
-    )
-    return ManualSupplementUploadResult(
-        document_id=document_id,
-        status="ready",
-        filename=name.filename,
-        conversion_source="local_markdown",
-        saved_to_provider=True,
-        provider=provider_id,
-        provider_file_id=provider_file_id,
-        file=viewer_ref,
-        warnings=warnings,
-    )
+    except BaseException as exc:
+        if not job_handed_off:
+            await _finalize_aborted_job(
+                reserved_provider_jobs[0] if reserved_provider_jobs else None,
+                document_id=document_id,
+                cancelled=isinstance(exc, asyncio.CancelledError),
+                error_code=(
+                    exc.code if isinstance(exc, ManualSupplementUploadError) else "provider_upload_aborted"
+                ),
+                message=(
+                    exc.message
+                    if isinstance(exc, ManualSupplementUploadError)
+                    else "Uploading this supplement to the upstream document source did not complete."
+                ),
+            )
+            await _drain_after_cancel(
+                asyncio.to_thread(_safe_unlink, spooled_pdf_path),
+                operation="manual_provider_supplement_spool_cleanup_failed",
+                message="Provider supplement spool cleanup failed",
+            )
+        raise
+    finally:
+        await _drain_after_cancel(
+            _close_provider(provider),
+            operation="manual_provider_supplement_provider_cleanup_failed",
+            message="Provider supplement provider cleanup failed",
+        )
 
 
 def _complete_job_in_session_callback(
@@ -1640,7 +1821,7 @@ async def run_local_pdf_supplement_job(
 ) -> None:
     """Extract a manually uploaded PDF supplement through PDFX and attach it to the paper."""
     resolve_weaviate = weaviate_client_factory or (lambda: get_connection(caller_reports_failure=True))
-    resolve_pdf_parser = pdf_parser or parse_pdf_document
+    resolve_pdf_parser = pdf_parser or _parse_supplement_pdf
     job_id = request.job_id
     document_id = request.document_id
     file_id = request.file_id
@@ -1650,8 +1831,25 @@ async def run_local_pdf_supplement_job(
     pdf_rel_path = f"{subject}/{document_id}/supplement_pdf/{file_id}.pdf"
     processed_rel_path = f"{subject}/processed_json/{file_id}.json"
     planned_paths = [pdf_rel_path, processed_rel_path]
-    row_inserted = False
+    write_started = False
     committed = False
+
+    async def _rollback_safely() -> None:
+        if not (write_started and not committed):
+            return
+        try:
+            await _finish_mutation(
+                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
+                operation="manual_pdf_supplement_rollback_failed",
+                message="Manual PDF supplement rollback failed",
+            )
+        except Exception as rollback_exc:  # noqa: BLE001
+            _report_supplement_failure(
+                rollback_exc,
+                operation="manual_pdf_supplement_rollback_failed",
+                message="Manual PDF supplement rollback failed",
+                extra_context={"document_id": str(document_id)},
+            )
 
     async def _cancel_requested() -> bool:
         return await asyncio.to_thread(
@@ -1688,7 +1886,6 @@ async def run_local_pdf_supplement_job(
             progress_callback=_on_progress,
             process_id_callback=_on_process_id,
             cancel_requested_callback=_cancel_requested,
-            save_artifacts=False,
         )
         elements = parse_result.get("elements") or []
         if not elements:
@@ -1736,6 +1933,7 @@ async def run_local_pdf_supplement_job(
             source_file_extension="pdf",
             source_import_status=None,
         )
+        write_started = True
         await _finish_mutation(
             asyncio.to_thread(
                 _insert_supplement_row_atomic,
@@ -1745,7 +1943,6 @@ async def run_local_pdf_supplement_job(
                 text_bytes=prepared.text_bytes,
             )
         )
-        row_inserted = True
 
         await _finish_mutation(
             asyncio.to_thread(_copy_spooled_pdf_to_storage, request.spooled_pdf_path, pdf_rel_path)
@@ -1801,7 +1998,7 @@ async def run_local_pdf_supplement_job(
                 extra_context={"document_id": str(document_id)},
             )
     except asyncio.CancelledError:
-        if row_inserted and not committed:
+        if write_started and not committed:
             await _drain_after_cancel(
                 _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
                 operation="manual_pdf_supplement_cancelled_rollback_failed",
@@ -1822,7 +2019,7 @@ async def run_local_pdf_supplement_job(
             )
         raise
     except PDFCancellationError:
-        if row_inserted and not committed:
+        if write_started and not committed:
             await _drain_after_cancel(
                 _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
                 operation="manual_pdf_supplement_cancelled_rollback_failed",
@@ -1844,12 +2041,7 @@ async def run_local_pdf_supplement_job(
     except ManualSupplementUploadError as refused:
         refused_message = refused.message
         refused_code = refused.code
-        if row_inserted and not committed:
-            await _finish_mutation(
-                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
-                operation="manual_pdf_supplement_rollback_failed",
-                message="Manual PDF supplement rollback failed",
-            )
+        await _rollback_safely()
         if not committed:
             await _finish_mutation(
                 asyncio.to_thread(
@@ -1867,12 +2059,7 @@ async def run_local_pdf_supplement_job(
                 message="Manual PDF supplement failure status write failed",
             )
     except Exception as exc:  # noqa: BLE001
-        if row_inserted and not committed:
-            await _finish_mutation(
-                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
-                operation="manual_pdf_supplement_rollback_failed",
-                message="Manual PDF supplement rollback failed",
-            )
+        await _rollback_safely()
         if not committed:
             await _finish_mutation(
                 asyncio.to_thread(
@@ -1989,10 +2176,27 @@ async def run_provider_uploaded_supplement_job(
     planned_paths = [markdown_path, processed_path] + ([pdf_path] if pdf_path else [])
 
     provider: DocumentSourceProvider | None = None
-    row_inserted = False
+    write_started = False
     committed = False
 
-    def fail_with_reason(
+    async def _rollback_safely() -> None:
+        if not (write_started and not committed):
+            return
+        try:
+            await _finish_mutation(
+                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
+                operation="manual_provider_supplement_rollback_failed",
+                message="Provider-converted supplement rollback failed",
+            )
+        except Exception as rollback_exc:  # noqa: BLE001
+            _report_supplement_failure(
+                rollback_exc,
+                operation="manual_provider_supplement_rollback_failed",
+                message="Provider-converted supplement rollback failed",
+                extra_context={"document_id": str(document_id)},
+            )
+
+    async def fail_with_reason(
         reason: FileReason,
         message: str,
         *,
@@ -2007,20 +2211,25 @@ async def run_provider_uploaded_supplement_job(
             measured_value=measured_value,
             limit_value=limit_value,
         )
-        _write_job_terminal_state(
-            lambda: pdf_job_service.mark_failed(
-                job_id=job_id,
-                document_id=document_id,
-                message=message,
-                stage="failed",
-                metadata={"error_code": reason.value, "supplements": [entry]},
-                reconcile_document=False,
-            )
+        await _finish_mutation(
+            asyncio.to_thread(
+                _write_job_terminal_state,
+                lambda: pdf_job_service.mark_failed(
+                    job_id=job_id,
+                    document_id=document_id,
+                    message=message,
+                    stage="failed",
+                    metadata={"error_code": reason.value, "supplements": [entry]},
+                    reconcile_document=False,
+                ),
+            ),
+            operation="manual_provider_supplement_job_status_failed",
+            message="Provider-converted supplement failure status write failed",
         )
 
     try:
         if not token:
-            fail_with_reason(
+            await fail_with_reason(
                 FileReason.LOGIN_EXPIRED,
                 "Your sign-in is required before conversion can continue.",
             )
@@ -2035,10 +2244,10 @@ async def run_provider_uploaded_supplement_job(
                 request_bearer_token=token,
             )
         except DocumentSourceLoginExpired:
-            fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
+            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
             return
         except DocumentSourceError:
-            fail_with_reason(
+            await fail_with_reason(
                 FileReason.SOURCE_UNAVAILABLE,
                 "The upstream document source could not start conversion for this supplement.",
             )
@@ -2050,10 +2259,10 @@ async def run_provider_uploaded_supplement_job(
                 request_bearer_token=token,
             )
         except DocumentSourceLoginExpired:
-            fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
+            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
             return
         except DocumentSourceError:
-            fail_with_reason(
+            await fail_with_reason(
                 FileReason.SOURCE_UNAVAILABLE,
                 "The upstream document source could not resolve this reference.",
             )
@@ -2076,19 +2285,19 @@ async def run_provider_uploaded_supplement_job(
                 artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
                 failed_reads = 0
             except DocumentSourceLoginExpired:
-                fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
+                await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
                 return
             except DocumentSourceError:
                 failed_reads += 1
                 if failed_reads >= max_failed_reads:
-                    fail_with_reason(
+                    await fail_with_reason(
                         FileReason.SOURCE_UNAVAILABLE,
                         "The upstream document source became unavailable while waiting for conversion.",
                     )
                     return
                 remaining = deadline - clock()
                 if remaining <= 0:
-                    fail_with_reason(
+                    await fail_with_reason(
                         FileReason.NOT_CONVERTED_IN_TIME,
                         "The uploaded supplement was not converted before the wait limit elapsed.",
                     )
@@ -2108,12 +2317,12 @@ async def run_provider_uploaded_supplement_job(
             if conversion_answer.status in _FINAL_CONVERSION_STATUSES:
                 file_statuses = provider.conversion_file_statuses(conversion_answer)
                 if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:
-                    fail_with_reason(
+                    await fail_with_reason(
                         FileReason.PROVIDER_CONVERSION_FAILED,
                         "The upstream document source could not convert this supplement.",
                     )
                 else:
-                    fail_with_reason(
+                    await fail_with_reason(
                         FileReason.PROVIDER_NOT_CONVERTED,
                         "The upstream document source finished without producing converted text for this supplement.",
                     )
@@ -2121,7 +2330,7 @@ async def run_provider_uploaded_supplement_job(
 
             remaining = deadline - clock()
             if remaining <= 0:
-                fail_with_reason(
+                await fail_with_reason(
                     FileReason.NOT_CONVERTED_IN_TIME,
                     "The uploaded supplement was not converted before the wait limit elapsed.",
                 )
@@ -2129,12 +2338,22 @@ async def run_provider_uploaded_supplement_job(
             await sleep(min(poll_seconds, remaining))
 
         await checkpoint(pdf_job_service.ADDING_SUPPLEMENTS_STAGE)
+        expected_converted_md5 = normalize_md5(converted_artifact.md5sum)
+        if not expected_converted_md5:
+            await fail_with_reason(
+                FileReason.FILE_NOT_TICKABLE,
+                "The upstream document source did not provide a valid checksum for the converted supplement text.",
+            )
+            return
+
         download_cap = get_document_file_max_converted_text_bytes()
         limits = current_file_check_limits()
         single_title_required = provider.converted_text_has_single_title(source_artifact)
         profile = FileProfile(single_title_required=single_title_required)
 
         def _assess(content_bytes: bytes):
+            if hashlib.md5(content_bytes).hexdigest() != expected_converted_md5:
+                return None
             return (
                 content_bytes,
                 hashlib.sha256(content_bytes).hexdigest(),
@@ -2150,10 +2369,10 @@ async def run_provider_uploaded_supplement_job(
                 use=_assess,
             )
         except DocumentSourceLoginExpired:
-            fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired while downloading converted text.")
+            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired while downloading converted text.")
             return
         except DocumentSourceError:
-            fail_with_reason(FileReason.SOURCE_DOWNLOAD_FAILED, "Could not download converted supplement text.")
+            await fail_with_reason(FileReason.SOURCE_DOWNLOAD_FAILED, "Could not download converted supplement text.")
             return
 
         if outcome.failure is not None:
@@ -2163,18 +2382,24 @@ async def run_provider_uploaded_supplement_job(
                 ProviderFileDownloadFailure.UNAVAILABLE: FileReason.SOURCE_UNAVAILABLE,
                 ProviderFileDownloadFailure.ACCESS_DENIED: FileReason.ACCESS_DENIED,
             }
-            fail_with_reason(
+            await fail_with_reason(
                 failure_map[outcome.failure],
                 "Could not download converted supplement text from the upstream document source.",
                 limit_value=outcome.limit_value,
             )
             return
 
-        assert outcome.result is not None
+        if outcome.result is None:
+            await fail_with_reason(
+                FileReason.FILE_CHANGED_SINCE_LISTED,
+                "The converted supplement text changed before download completed.",
+            )
+            return
+
         converted_bytes, markdown_sha256, assessment = outcome.result
         if assessment.refused:
             assert assessment.reason is not None
-            fail_with_reason(
+            await fail_with_reason(
                 assessment.reason,
                 _assessment_refusal_message(assessment),
                 measured_value=assessment.measured_value,
@@ -2224,7 +2449,7 @@ async def run_provider_uploaded_supplement_job(
                     log_id=request.provider_file_id,
                 )
         except DocumentSourceMarkdownValidationError:
-            fail_with_reason(FileReason.MARKDOWN_INVALID, "Provider converted Markdown failed validation.")
+            await fail_with_reason(FileReason.MARKDOWN_INVALID, "Provider converted Markdown failed validation.")
             return
 
         if request.spooled_pdf_path is None:
@@ -2241,7 +2466,7 @@ async def run_provider_uploaded_supplement_job(
             stage_checkpoint=checkpoint,
         )
         if not prepared.chunks:
-            fail_with_reason(
+            await fail_with_reason(
                 FileReason.MARKDOWN_INVALID,
                 "Provider converted Markdown produced no indexable chunks.",
             )
@@ -2294,6 +2519,7 @@ async def run_provider_uploaded_supplement_job(
             source_access_scope=source_artifact.access_policy.scope.value,
             source_access_group_ids=list(source_artifact.access_policy.group_ids),
         )
+        write_started = True
         await _finish_mutation(
             asyncio.to_thread(
                 _insert_supplement_row_atomic,
@@ -2303,7 +2529,6 @@ async def run_provider_uploaded_supplement_job(
                 text_bytes=prepared.text_bytes,
             )
         )
-        row_inserted = True
 
         saved_md = await _finish_mutation(
             _save_source_markdown(markdown=markdown_text, file_id=file_id, user_id=subject)
@@ -2365,7 +2590,7 @@ async def run_provider_uploaded_supplement_job(
                 extra_context={"document_id": str(document_id)},
             )
     except asyncio.CancelledError:
-        if row_inserted and not committed:
+        if write_started and not committed:
             await _drain_after_cancel(
                 _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
                 operation="manual_provider_supplement_cancelled_rollback_failed",
@@ -2386,7 +2611,7 @@ async def run_provider_uploaded_supplement_job(
             )
         raise
     except PDFCancellationError:
-        if row_inserted and not committed:
+        if write_started and not committed:
             await _drain_after_cancel(
                 _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
                 operation="manual_provider_supplement_cancelled_rollback_failed",
@@ -2406,53 +2631,28 @@ async def run_provider_uploaded_supplement_job(
                 message="Provider-converted supplement job cancellation status write failed",
             )
     except DocumentSourceLoginExpired:
-        if row_inserted and not committed:
-            await _finish_mutation(
-                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
-                operation="manual_provider_supplement_rollback_failed",
-                message="Provider-converted supplement rollback failed",
-            )
+        await _rollback_safely()
         if not committed:
-            await _finish_mutation(
-                asyncio.to_thread(
-                    fail_with_reason,
-                    FileReason.LOGIN_EXPIRED,
-                    "Your sign-in expired before the uploaded supplement finished processing.",
-                ),
-                operation="manual_provider_supplement_job_status_failed",
-                message="Provider-converted supplement failure status write failed",
+            await fail_with_reason(
+                FileReason.LOGIN_EXPIRED,
+                "Your sign-in expired before the uploaded supplement finished processing.",
             )
     except ManualSupplementUploadError as refused:
-        if row_inserted and not committed:
-            await _finish_mutation(
-                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
-                operation="manual_provider_supplement_rollback_failed",
-                message="Provider-converted supplement rollback failed",
-            )
+        await _rollback_safely()
         if not committed:
             reason = (
                 FileReason(refused.code)
                 if refused.code in {member.value for member in FileReason}
                 else FileReason.SOURCE_UNAVAILABLE
             )
-            await _finish_mutation(
-                asyncio.to_thread(
-                    fail_with_reason,
-                    reason,
-                    refused.message,
-                    measured_value=refused.measured_value,
-                    limit_value=refused.limit_value,
-                ),
-                operation="manual_provider_supplement_job_status_failed",
-                message="Provider-converted supplement failure status write failed",
+            await fail_with_reason(
+                reason,
+                refused.message,
+                measured_value=refused.measured_value,
+                limit_value=refused.limit_value,
             )
     except Exception as exc:  # noqa: BLE001
-        if row_inserted and not committed:
-            await _finish_mutation(
-                _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
-                operation="manual_provider_supplement_rollback_failed",
-                message="Provider-converted supplement rollback failed",
-            )
+        await _rollback_safely()
         if not committed:
             await _finish_mutation(
                 asyncio.to_thread(

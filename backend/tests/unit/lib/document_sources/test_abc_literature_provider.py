@@ -3371,6 +3371,10 @@ async def test_upload_supplement_artifact_maps_201_and_errors() -> None:
     assert result.artifact.artifact_id == "99001"
     assert result.reference_curie == "AGRKB:101"
     assert result.group_id == "FB"
+    assert result.will_provider_convert is True
+    assert provider.will_convert_uploaded_supplement("xlsx") is True
+    assert provider.will_convert_uploaded_supplement("pdf") is True
+    assert provider.will_convert_uploaded_supplement("csv") is False
     assert provider.supplement_file_category(result.artifact) is SupplementFileCategory.CONVERTIBLE
     assert captured[0]["mod_abbreviation"] == "FB"
     assert captured[0]["request_bearer_token"] == "curator-jwt"
@@ -3380,7 +3384,7 @@ async def test_upload_supplement_artifact_maps_201_and_errors() -> None:
             {
                 "referencefile_id": 99002,
                 "display_name": None,
-                "file_class": None,
+                "file_class": "supplement",
                 "file_extension": None,
                 "file_publication_status": None,
                 "referencefile_mods": None,
@@ -3403,7 +3407,40 @@ async def test_upload_supplement_artifact_maps_201_and_errors() -> None:
     assert null_result.artifact.metadata["file_class"] == "supplement"
     assert null_result.artifact.metadata["file_extension"] == "xlsx"
     assert null_result.artifact.access_policy.group_ids == ("FB",)
+    assert null_result.will_provider_convert is True
     assert provider.supplement_file_category(null_result.artifact) is SupplementFileCategory.CONVERTIBLE
+
+    async def _upload_non_supplement_row(**_kwargs: Any):
+        return [{"referencefile_id": 99003, "file_class": "main", "file_extension": "pdf"}]
+
+    fake_client.upload_supplement_referencefile = _upload_non_supplement_row  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceError, match="no valid supplement file record"):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S3.pdf",
+            display_name="Table_S3",
+            file_extension="pdf",
+            content=b"%PDF-1.7",
+            content_type="application/pdf",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
+
+    async def _upload_missing_id(**_kwargs: Any):
+        return [{"referencefile_id": None, "file_class": "supplement", "file_extension": "xlsx"}]
+
+    fake_client.upload_supplement_referencefile = _upload_missing_id  # type: ignore[attr-defined]
+    with pytest.raises(DocumentSourceError, match="no valid supplement file record"):
+        await provider.upload_supplement_artifact(
+            reference_curie="AGRKB:101",
+            filename="Table_S4.xlsx",
+            display_name="Table_S4",
+            file_extension="xlsx",
+            content=b"xlsx-bytes",
+            content_type="application/octet-stream",
+            group_id="FB",
+            request_bearer_token="curator-jwt",
+        )
 
     async def _fail_422(**_kwargs: Any):
         raise ABCLiteratureHTTPError(

@@ -13,6 +13,7 @@ import hashlib
 import io
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -62,11 +63,13 @@ _CONTENT_TYPE_BY_EXTENSION: dict[str, str] = {
 }
 
 _ZIP_READ_CHUNK_BYTES = 65_536
+_ALLOWED_ZIP_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _W = f"{{{_WORD_NS}}}"
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|titre|überschrift)\s*(\d+)$", re.IGNORECASE)
 _SPACE_RUN_RE = re.compile(r"[ \t]{2,}")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]")
+_CELL_REF_RE = re.compile(r"^([A-Za-z]{1,3})(\d+)$")
 
 
 class SupplementValidationError(ValueError):
@@ -386,18 +389,41 @@ def _rels_target_paths(rels_member_name: str, rels_root: etree._Element) -> set[
     return targets
 
 
+def _content_types_xml_override_paths(content_types_root: etree._Element) -> set[str]:
+    """Extract normalized ZIP paths for XML ``Override`` parts in ``[Content_Types].xml``."""
+    from posixpath import normpath
+
+    targets: set[str] = set()
+    for elem in content_types_root.iter():
+        if not isinstance(elem.tag, str) or not elem.tag.endswith("Override"):
+            continue
+        content_type = (elem.get("ContentType") or "").strip().lower()
+        part_name = (elem.get("PartName") or "").strip()
+        if not part_name:
+            continue
+        if "xml" not in content_type and not part_name.lower().endswith((".xml", ".rels")):
+            continue
+        normalized = normpath(part_name.lstrip("/"))
+        if not normalized.startswith(".."):
+            targets.add(normalized)
+    return targets
+
+
 def _looks_like_xml_bytes(member_bytes: bytes) -> bool:
     stripped = member_bytes.lstrip(b"\x00\xef\xbb\xbf\xff\xfe \t\r\n")
     return stripped.startswith(b"<")
 
 
-def _check_zip_container_safety(content: bytes, *, required_member: str | None = None) -> dict[str, bytes]:
-    """Validate ZIP container limits and return bounded, DTD-free XML member bytes.
+def _check_zip_container_safety(
+    content: bytes, *, required_member: str | None = None
+) -> dict[str, tuple[bytes, etree._Element]]:
+    """Validate ZIP container limits and return bounded, DTD-free XML members.
 
-    Reads every member with a strict cumulative decompressed byte cap so spoofed
-    ZIP central-directory sizes cannot bypass zip-bomb protections, and parses
-    all XML/rels members (plus any XML targets referenced by ``.rels``) with
-    ``lxml`` DTD/entity resolution disabled.
+    Restricts compression methods to STORED/DEFLATED, reads every member with a
+    strict cumulative decompressed byte cap so spoofed central-directory sizes
+    cannot bypass zip-bomb protections, and parses all XML/rels members plus any
+    XML parts referenced by ``.rels`` or ``[Content_Types].xml`` ``Override``
+    entries with ``lxml`` DTD/entity resolution disabled.
     """
     max_entries = get_document_supplement_zip_max_entries()
     max_uncompressed = get_document_supplement_zip_max_uncompressed_bytes()
@@ -405,9 +431,18 @@ def _check_zip_container_safety(content: bytes, *, required_member: str | None =
     ratio_min_bytes = get_document_supplement_zip_ratio_min_uncompressed_bytes()
     compressed_size = max(1, len(content))
 
+    archive_errors = (
+        zipfile.BadZipFile,
+        zlib.error,
+        NotImplementedError,
+        EOFError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    )
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
-    except zipfile.BadZipFile as exc:
+    except archive_errors as exc:
         raise SupplementValidationError(
             "invalid_office_file",
             "Uploaded Office file is not a valid archive.",
@@ -454,13 +489,20 @@ def _check_zip_container_safety(content: bytes, *, required_member: str | None =
                 status_code=422,
             )
 
-        xml_members: dict[str, bytes] = {}
+        xml_members: dict[str, tuple[bytes, etree._Element]] = {}
         non_xml_members: dict[str, bytes] = {}
         rels_targets: set[str] = set()
+        content_types_xml_targets: set[str] = set()
         total_actual_bytes = 0
         for info in infos:
             if info.is_dir():
                 continue
+            if info.compress_type not in _ALLOWED_ZIP_COMPRESS_TYPES:
+                raise SupplementValidationError(
+                    "invalid_office_file",
+                    "Uploaded Office file uses an unsupported ZIP compression method.",
+                    status_code=422,
+                )
             member_buf = bytearray()
             try:
                 with zf.open(info, "r") as member_stream:
@@ -491,7 +533,7 @@ def _check_zip_container_safety(content: bytes, *, required_member: str | None =
                         member_buf.extend(chunk)
             except SupplementValidationError:
                 raise
-            except (zipfile.BadZipFile, RuntimeError, ValueError) as exc:
+            except archive_errors as exc:
                 raise SupplementValidationError(
                     "invalid_office_file",
                     "Uploaded Office file could not be read or appears corrupted.",
@@ -502,19 +544,123 @@ def _check_zip_container_safety(content: bytes, *, required_member: str | None =
             lower_name = info.filename.lower()
             if lower_name.endswith((".xml", ".rels")):
                 root = _assert_safe_xml_bytes(member_bytes)
-                xml_members[info.filename] = member_bytes
+                xml_members[info.filename] = (member_bytes, root)
                 if lower_name.endswith(".rels"):
                     rels_targets.update(_rels_target_paths(info.filename, root))
+                elif lower_name == "[content_types].xml":
+                    content_types_xml_targets.update(_content_types_xml_override_paths(root))
             else:
                 non_xml_members[info.filename] = member_bytes
 
-        # Also validate any XML member referenced via .rels even if it lacks a .xml extension.
-        for target_name in rels_targets:
+        # Validate any XML part named in [Content_Types].xml Overrides unconditionally,
+        # and any .rels target whose payload starts like XML.
+        for target_name in content_types_xml_targets:
+            if target_name in non_xml_members:
+                root = _assert_safe_xml_bytes(non_xml_members[target_name])
+                xml_members[target_name] = (non_xml_members[target_name], root)
+        for target_name in rels_targets - content_types_xml_targets:
             if target_name in non_xml_members and _looks_like_xml_bytes(non_xml_members[target_name]):
-                _assert_safe_xml_bytes(non_xml_members[target_name])
-                xml_members[target_name] = non_xml_members[target_name]
+                root = _assert_safe_xml_bytes(non_xml_members[target_name])
+                xml_members[target_name] = (non_xml_members[target_name], root)
 
     return xml_members
+
+
+def _col_letters_to_index(letters: str) -> int:
+    index = 0
+    for ch in letters.upper():
+        index = index * 26 + (ord(ch) - ord("A") + 1)
+    return index
+
+
+def _validate_xlsx_worksheet_bounds(
+    xml_members: dict[str, tuple[bytes, etree._Element]],
+    *,
+    max_rows: int,
+    max_cols: int,
+) -> None:
+    """Reject sparse Excel worksheets whose XML row/column coordinates exceed limits."""
+    for _member_name, (_raw, root) in xml_members.items():
+        tag = root.tag if isinstance(root.tag, str) else ""
+        if not (tag == "worksheet" or tag.endswith("}worksheet")):
+            continue
+        sheet_data = next(
+            (
+                child
+                for child in root
+                if isinstance(child.tag, str)
+                and (child.tag == "sheetData" or child.tag.endswith("}sheetData"))
+            ),
+            None,
+        )
+        if sheet_data is None:
+            continue
+        row_count = 0
+        for row_el in sheet_data:
+            if not (isinstance(row_el.tag, str) and (row_el.tag == "row" or row_el.tag.endswith("}row"))):
+                continue
+            row_count += 1
+            if row_count > max_rows:
+                raise SupplementValidationError(
+                    "too_many_table_rows",
+                    f"Spreadsheet exceeds the maximum supported row limit ({max_rows}).",
+                    status_code=422,
+                    measured_value=row_count,
+                    limit_value=max_rows,
+                )
+            row_num_raw = (row_el.get("r") or "").strip()
+            if row_num_raw.isdigit() and int(row_num_raw) > max_rows:
+                raise SupplementValidationError(
+                    "too_many_table_rows",
+                    f"Spreadsheet row coordinate exceeds the maximum supported row limit ({max_rows}).",
+                    status_code=422,
+                    measured_value=int(row_num_raw),
+                    limit_value=max_rows,
+                )
+            cell_count = 0
+            for cell_el in row_el:
+                if not (isinstance(cell_el.tag, str) and (cell_el.tag == "c" or cell_el.tag.endswith("}c"))):
+                    continue
+                cell_count += 1
+                if cell_count > max_cols:
+                    raise SupplementValidationError(
+                        "too_many_table_columns",
+                        f"Spreadsheet exceeds the maximum supported column limit ({max_cols}).",
+                        status_code=422,
+                        measured_value=cell_count,
+                        limit_value=max_cols,
+                    )
+                ref = (cell_el.get("r") or "").strip()
+                if ref:
+                    match = _CELL_REF_RE.match(ref)
+                    if match:
+                        col_idx = _col_letters_to_index(match.group(1))
+                        cell_row_idx = int(match.group(2))
+                        if col_idx > max_cols:
+                            raise SupplementValidationError(
+                                "too_many_table_columns",
+                                f"Spreadsheet column coordinate exceeds the maximum supported column limit ({max_cols}).",
+                                status_code=422,
+                                measured_value=col_idx,
+                                limit_value=max_cols,
+                            )
+                        if cell_row_idx > max_rows:
+                            raise SupplementValidationError(
+                                "too_many_table_rows",
+                                f"Spreadsheet row coordinate exceeds the maximum supported row limit ({max_rows}).",
+                                status_code=422,
+                                measured_value=cell_row_idx,
+                                limit_value=max_rows,
+                            )
+
+
+def _estimate_padded_table_bytes(row_count: int, max_width: int, cell_text_bytes: int) -> int:
+    """Return exact lower-bound UTF-8 bytes of a padded Markdown table including separators."""
+    if row_count <= 0 or max_width <= 0:
+        return 0
+    # Each row: "| " + cells joined by " | " + " |\n" => cell_bytes + 3*width + 2
+    # Separator row: "| " + "---" joined by " | " + " |\n" => 6*width + 2
+    return cell_text_bytes + row_count * (3 * max_width + 2) + (6 * max_width + 2)
 
 
 def _check_output_byte_budget(current_bytes: int, max_bytes: int) -> None:
@@ -531,10 +677,11 @@ def _check_output_byte_budget(current_bytes: int, max_bytes: int) -> None:
 def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
     import openpyxl
 
-    _check_zip_container_safety(content, required_member="[Content_Types].xml")
+    xml_members = _check_zip_container_safety(content, required_member="[Content_Types].xml")
     max_rows = get_document_supplement_max_table_rows()
     max_cols = get_document_supplement_max_table_columns()
     max_output_bytes = get_document_file_max_converted_text_bytes()
+    _validate_xlsx_worksheet_bounds(xml_members, max_rows=max_rows, max_cols=max_cols)
 
     try:
         workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
@@ -554,8 +701,20 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
             worksheet = workbook[sheet_name]
             sheet_rows: list[list[str]] = []
             max_used_col = 0
-            estimated_sheet_bytes = 0
+            sheet_cell_text_bytes = 0
+            scanned_rows = 0
+            clean_sheet_title = _clean_heading_text(sheet_name) or "Sheet"
+            sheet_heading_bytes = len(f"\n\n## {clean_sheet_title}\n\n".encode("utf-8"))
             for raw_row in worksheet.iter_rows(values_only=True):
+                scanned_rows += 1
+                if scanned_rows > max_rows:
+                    raise SupplementValidationError(
+                        "too_many_table_rows",
+                        f"Sheet '{sheet_name}' exceeds the maximum supported row limit ({max_rows}).",
+                        status_code=422,
+                        measured_value=scanned_rows,
+                        limit_value=max_rows,
+                    )
                 if len(raw_row) > max_cols:
                     # Check whether columns beyond max_cols actually hold non-empty values.
                     if any(cell is not None and str(cell).strip() != "" for cell in raw_row[max_cols:]):
@@ -582,18 +741,19 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
                         measured_value=len(sheet_rows) + 1,
                         limit_value=max_rows,
                     )
-                estimated_row_bytes = sum(len(cell.encode("utf-8")) + 3 for cell in escaped) + 3
-                estimated_sheet_bytes += estimated_row_bytes
-                _check_output_byte_budget(output_bytes + estimated_sheet_bytes, max_output_bytes)
+                sheet_cell_text_bytes += sum(len(cell.encode("utf-8")) for cell in escaped)
                 max_used_col = max(max_used_col, len(escaped))
                 sheet_rows.append(escaped)
+                projected_sheet_bytes = sheet_heading_bytes + _estimate_padded_table_bytes(
+                    len(sheet_rows), max_used_col, sheet_cell_text_bytes
+                )
+                _check_output_byte_budget(output_bytes + projected_sheet_bytes, max_output_bytes)
 
             if not sheet_rows or max_used_col == 0:
                 continue
 
             found_sheet_data = True
             normalized_rows = [row + [""] * (max_used_col - len(row)) for row in sheet_rows]
-            clean_sheet_title = _clean_heading_text(sheet_name) or "Sheet"
             table_lines = _format_markdown_table(normalized_rows)
             section_text = f"## {clean_sheet_title}\n\n" + "\n".join(table_lines)
             output_bytes += 2 + len(section_text.encode("utf-8"))
@@ -663,7 +823,7 @@ def _convert_docx_table(
 ) -> list[str]:
     rows: list[list[str]] = []
     max_width = 0
-    estimated_bytes = 0
+    cell_text_bytes = 0
     for tr in table_el.findall(f"{_W}tr"):
         cells: list[str] = []
         for tc in tr.findall(f"{_W}tc"):
@@ -691,14 +851,15 @@ def _convert_docx_table(
                 measured_value=len(rows) + 1,
                 limit_value=max_rows,
             )
-        estimated_bytes += sum(len(cell.encode("utf-8")) + 3 for cell in cells) + 3
-        if estimated_bytes > remaining_bytes:
-            _check_output_byte_budget(
-                max_output_bytes - remaining_bytes + estimated_bytes,
-                max_output_bytes,
-            )
+        cell_text_bytes += sum(len(cell.encode("utf-8")) for cell in cells)
         max_width = max(max_width, len(cells))
         rows.append(cells)
+        projected_bytes = _estimate_padded_table_bytes(len(rows), max_width, cell_text_bytes)
+        if projected_bytes > remaining_bytes:
+            _check_output_byte_budget(
+                max_output_bytes - remaining_bytes + projected_bytes,
+                max_output_bytes,
+            )
 
     if not rows or max_width == 0:
         return []
@@ -708,28 +869,14 @@ def _convert_docx_table(
 
 def _convert_docx_to_markdown(content: bytes, *, title: str) -> str:
     xml_members = _check_zip_container_safety(content, required_member="word/document.xml")
-    document_xml = xml_members.get("word/document.xml")
-    if not document_xml:
+    document_entry = xml_members.get("word/document.xml")
+    if document_entry is None:
         raise SupplementValidationError(
             "invalid_office_file",
             "Uploaded Word document is missing word/document.xml.",
             status_code=422,
         )
-
-    parser = etree.XMLParser(
-        resolve_entities=False,
-        no_network=True,
-        huge_tree=False,
-        recover=False,
-    )
-    try:
-        root = etree.fromstring(document_xml, parser=parser)
-    except etree.XMLSyntaxError as exc:
-        raise SupplementValidationError(
-            "invalid_office_file",
-            "Uploaded Word document XML could not be parsed.",
-            status_code=422,
-        ) from exc
+    _document_xml, root = document_entry
 
     body = root.find(f"{_W}body")
     if body is None:
@@ -813,7 +960,8 @@ def _convert_delimited_to_markdown(content: bytes, *, title: str, delimiter: str
 
     rows: list[list[str]] = []
     max_width = 0
-    estimated_bytes = len(f"# {title}\n\n".encode("utf-8"))
+    prefix_bytes = len(f"# {title}\n\n".encode("utf-8"))
+    cell_text_bytes = 0
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     try:
         for raw_row in reader:
@@ -840,10 +988,13 @@ def _convert_delimited_to_markdown(content: bytes, *, title: str, delimiter: str
                     measured_value=len(rows) + 1,
                     limit_value=max_rows,
                 )
-            estimated_bytes += sum(len(cell.encode("utf-8")) + 3 for cell in escaped) + 3
-            _check_output_byte_budget(estimated_bytes, max_output_bytes)
+            cell_text_bytes += sum(len(cell.encode("utf-8")) for cell in escaped)
             max_width = max(max_width, len(escaped))
             rows.append(escaped)
+            projected_bytes = prefix_bytes + _estimate_padded_table_bytes(
+                len(rows), max_width, cell_text_bytes
+            )
+            _check_output_byte_budget(projected_bytes, max_output_bytes)
     except csv.Error as exc:
         raise SupplementValidationError(
             "invalid_text",

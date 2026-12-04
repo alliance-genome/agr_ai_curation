@@ -261,6 +261,7 @@ class SourceSupplementUploadResult:
     artifact: SourceArtifact
     reference_curie: str
     group_id: str
+    will_provider_convert: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -448,6 +449,10 @@ class DocumentSourceProvider(Protocol):
 
 class SupplementUploadDocumentSourceProvider(DocumentSourceProvider, Protocol):
     """Optional provider capability for uploading curator-supplied supplements."""
+
+    def will_convert_uploaded_supplement(self, file_extension: str) -> bool:
+        """Return whether the provider converts an uploaded supplement with ``file_extension``."""
+        raise NotImplementedError
 
     async def upload_supplement_artifact(
         self,

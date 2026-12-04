@@ -2547,14 +2547,31 @@ async def get_supplement_upload_options_endpoint(
     from ..lib.document_files.supplement_upload import get_supplement_upload_options
 
     document_uuid = _parse_document_uuid(document_id)
-    db_user = await provision_user_async(principal_from_claims(user))
-    context = await _optional_document_source_context(request=request, user=user)
-    options = await get_supplement_upload_options(
-        document_id=document_uuid,
-        owner_user_id=db_user.id,
-        context=context,
-    )
-    return SupplementUploadOptionsResponse.model_validate(options.to_dict())
+    try:
+        db_user = await provision_user_async(principal_from_claims(user))
+        context = await _optional_document_source_context(request=request, user=user)
+        options = await get_supplement_upload_options(
+            document_id=document_uuid,
+            owner_user_id=db_user.id,
+            context=context,
+        )
+        return SupplementUploadOptionsResponse.model_validate(options.to_dict())
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = "Failed to load supplement upload options"
+        logger.error("%s (%s)", message, type(exc).__name__, extra={"sentry_skip_event": True})
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="document_files",
+                operation="manual_supplement_upload_options_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=message) from None
 
 
 @router.post(
@@ -2588,11 +2605,11 @@ async def upload_supplement_file_endpoint(
     )
 
     document_uuid = _parse_document_uuid(document_id)
-    db_user = await provision_user_async(principal_from_claims(user))
     effective_group_id = (group_id or "").strip() or None
-    context = await _optional_document_source_context(request=request, user=user)
 
     try:
+        db_user = await provision_user_async(principal_from_claims(user))
+        context = await _optional_document_source_context(request=request, user=user)
         result = await upload_manual_supplement(
             document_id=document_uuid,
             owner_user_id=db_user.id,
@@ -2615,13 +2632,19 @@ async def upload_supplement_file_endpoint(
     except HTTPException:
         raise
     except Exception as exc:
-        raise_sanitized_http_exception(
-            logger,
-            status_code=500,
-            detail="Failed to upload supplementary file",
-            log_message=f"Error uploading supplement for document {document_id}",
-            exc=exc,
-        )
+        message = "Failed to upload supplementary file"
+        logger.error("%s (%s)", message, type(exc).__name__, extra={"sentry_skip_event": True})
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="document_files",
+                operation="manual_supplement_upload_failed",
+                context={"exception_type": type(exc).__name__},
+                include_request=False,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=message) from None
 
 
 @router.get("/documents/{document_id}/files/{file_id}/removal-check")

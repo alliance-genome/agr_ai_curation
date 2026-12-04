@@ -363,3 +363,74 @@ def test_convert_xlsx_enforces_incremental_converted_text_budget(monkeypatch) ->
         convert_supplement_to_markdown(raw, filename="expand.xlsx", extension="xlsx", stem="expand")
     assert exc_info.value.code == "too_large"
     assert exc_info.value.limit_value == 512
+
+
+def test_convert_office_rejects_unsupported_zip_method_and_manifest_xxe() -> None:
+    # 1. Unsupported compression method (BZIP2) must be rejected before decompression.
+    bzip_buf = io.BytesIO()
+    with zipfile.ZipFile(bzip_buf, "w", compression=zipfile.ZIP_BZIP2) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body/></w:document>")
+    with pytest.raises(SupplementValidationError) as method_exc:
+        convert_supplement_to_markdown(
+            bzip_buf.getvalue(), filename="bzip.docx", extension="docx", stem="bzip"
+        )
+    assert method_exc.value.code == "invalid_office_file"
+
+    # 2. [Content_Types].xml Override targeting a non-.xml part with a DOCTYPE must be blocked.
+    override_buf = io.BytesIO()
+    with zipfile.ZipFile(override_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Override PartName="/xl/custom_sheet.bin" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "xl/custom_sheet.bin",
+            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><worksheet/>',
+        )
+    with pytest.raises(SupplementValidationError) as override_exc:
+        convert_supplement_to_markdown(
+            override_buf.getvalue(), filename="override.xlsx", extension="xlsx", stem="override"
+        )
+    assert override_exc.value.code == "unsafe_xml_detected"
+
+
+def test_convert_xlsx_rejects_sparse_extreme_coordinates_before_openpyxl(monkeypatch) -> None:
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS", "50")
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_TABLE_ROWS", "50")
+
+    sparse_col_buf = io.BytesIO()
+    with zipfile.ZipFile(sparse_col_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="XFD1"><v>1</v></c></row></sheetData>'
+            "</worksheet>",
+        )
+    with pytest.raises(SupplementValidationError) as col_exc:
+        convert_supplement_to_markdown(
+            sparse_col_buf.getvalue(), filename="sparse_col.xlsx", extension="xlsx", stem="sparse_col"
+        )
+    assert col_exc.value.code == "too_many_table_columns"
+
+    sparse_row_buf = io.BytesIO()
+    with zipfile.ZipFile(sparse_row_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="999999"><c r="A999999"><v>1</v></c></row></sheetData>'
+            "</worksheet>",
+        )
+    with pytest.raises(SupplementValidationError) as row_exc:
+        convert_supplement_to_markdown(
+            sparse_row_buf.getvalue(), filename="sparse_row.xlsx", extension="xlsx", stem="sparse_row"
+        )
+    assert row_exc.value.code == "too_many_table_rows"

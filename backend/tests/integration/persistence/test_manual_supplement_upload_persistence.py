@@ -325,12 +325,37 @@ async def test_manual_supplement_upload_persists_canonical_files_and_deletes_cle
     assert pdf_result.job is not None
     assert len(bg.tasks) == 1
 
-    # Extract the queued LocalPdfSupplementJobRequest and execute it with a stub PDFX parser.
+    # Extract the queued LocalPdfSupplementJobRequest and execute it via the real
+    # _parse_supplement_pdf -> PDFXParser.parse_pdf_document path using an exact-signature stub.
     job_request = next(
         arg for arg in bg.tasks[0].args if isinstance(arg, upload_mod.LocalPdfSupplementJobRequest)
     )
+    pdfx_calls: list[dict[str, Any]] = []
 
-    async def _fake_pdfx_parser(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    async def _exact_signature_parse_pdf_document(
+        self: Any,
+        file_path: Path,
+        document_id: str,
+        user_id: str,
+        extraction_strategy: str | None = None,
+        enable_table_extraction: bool | None = None,
+        progress_callback: Any = None,
+        process_id_callback: Any = None,
+        cancel_requested_callback: Any = None,
+        observability_callback: Any = None,
+        *,
+        save_artifacts: bool = True,
+    ) -> dict[str, Any]:
+        del self, extraction_strategy, enable_table_extraction
+        del progress_callback, process_id_callback, cancel_requested_callback, observability_callback
+        pdfx_calls.append(
+            {
+                "file_path": file_path,
+                "document_id": document_id,
+                "user_id": user_id,
+                "save_artifacts": save_artifacts,
+            }
+        )
         return {
             "elements": [
                 {
@@ -349,11 +374,19 @@ async def test_manual_supplement_upload_persists_canonical_files_and_deletes_cle
             "page_provenance": None,
         }
 
+    monkeypatch.setenv("PDF_EXTRACTION_SERVICE_URL", "http://pdfx.test")
+    monkeypatch.setattr(
+        upload_mod.PDFXParser,
+        "parse_pdf_document",
+        _exact_signature_parse_pdf_document,
+    )
+
     await upload_mod.run_local_pdf_supplement_job(
         job_request,
         weaviate_client_factory=lambda: object(),
-        pdf_parser=_fake_pdfx_parser,
     )
+    assert len(pdfx_calls) == 1
+    assert pdfx_calls[0]["save_artifacts"] is False
 
     with SessionLocal() as session:
         pdf_row = session.get(PDFDocumentFile, job_request.file_id)

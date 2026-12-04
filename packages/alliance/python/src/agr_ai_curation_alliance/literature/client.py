@@ -342,7 +342,7 @@ class ABCLiteratureClient:
                 endpoint=path,
             ) from None
 
-        if not response.is_success:
+        if response.status_code != 201:
             raise ABCLiteratureHTTPError(
                 f"ABC Literature returned HTTP {response.status_code}",
                 status_code=response.status_code,
@@ -350,17 +350,11 @@ class ABCLiteratureClient:
             )
 
         payload = self._parse_json(response, path)
-        if isinstance(payload, list):
-            if not payload or not all(isinstance(item, Mapping) for item in payload):
-                raise ABCLiteratureResponseError(
-                    "file_upload response must be a non-empty JSON array of objects"
-                )
-            return list(payload)
-        if isinstance(payload, Mapping):
-            return [payload]
-        raise ABCLiteratureResponseError(
-            "file_upload response must be a JSON array of objects"
-        )
+        if not isinstance(payload, list) or not payload or not all(isinstance(item, Mapping) for item in payload):
+            raise ABCLiteratureResponseError(
+                "file_upload response must be a non-empty JSON array of objects"
+            )
+        return list(payload)
 
     async def _get_json(self, path: str, **kwargs: Any) -> Mapping[str, Any]:
         response = await self._request("GET", path, **kwargs)

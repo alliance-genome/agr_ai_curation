@@ -916,6 +916,11 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             raise DocumentSourceError("ABC Literature conversion request failed") from exc
         return _map_conversion_result(payload, provider=self.provider_id)
 
+    def will_convert_uploaded_supplement(self, file_extension: str) -> bool:
+        """Return whether ABC converts a final supplement with ``file_extension``."""
+        normalized_ext = str(file_extension or "").strip().lower().lstrip(".")
+        return normalized_ext in _CONVERTIBLE_SUPPLEMENT_EXTENSIONS
+
     async def upload_supplement_artifact(
         self,
         *,
@@ -982,9 +987,14 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 row
                 for row in rows
                 if str(row.get("file_class") or "").strip().casefold() == _SUPPLEMENT_FILE_CLASS
+                and _first_string(row, "referencefile_id", "id")
             ),
-            rows[0],
+            None,
         )
+        if selected_row is None:
+            raise DocumentSourceError(
+                "ABC Literature supplement upload returned no valid supplement file record"
+            )
         enriched_row = dict(selected_row)
         for key, fallback in (
             ("file_class", _SUPPLEMENT_FILE_CLASS),
@@ -1007,6 +1017,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             artifact=artifact,
             reference_curie=normalized_curie,
             group_id=normalized_mod,
+            will_provider_convert=self.will_convert_uploaded_supplement(normalized_ext),
         )
 
     async def health(self) -> DocumentSourceHealth:

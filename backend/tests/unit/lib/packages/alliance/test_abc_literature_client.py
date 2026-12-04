@@ -673,6 +673,45 @@ async def test_upload_supplement_referencefile_propagates_422_and_401_sanitized(
 
 
 @pytest.mark.asyncio
+async def test_upload_supplement_referencefile_requires_201_and_non_empty_json_list() -> None:
+    fake_http = FakeAsyncClient(
+        [
+            json_response(200, [{"referencefile_id": 1}]),
+            json_response(201, {"referencefile_id": 1}),
+            json_response(201, []),
+        ]
+    )
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(base_url="https://literature.example/api"),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ABCLiteratureHTTPError) as exc_200:
+        await client.upload_supplement_referencefile(
+            reference_curie="AGRKB:101",
+            display_name="Table_S1",
+            file_extension="xlsx",
+            mod_abbreviation="FB",
+            filename="Table_S1.xlsx",
+            content=b"bytes",
+            request_bearer_token="curator-token",
+        )
+    assert exc_200.value.status_code == 200
+
+    for _ in range(2):
+        with pytest.raises(ABCLiteratureResponseError, match="non-empty JSON array"):
+            await client.upload_supplement_referencefile(
+                reference_curie="AGRKB:101",
+                display_name="Table_S1",
+                file_extension="xlsx",
+                mod_abbreviation="FB",
+                filename="Table_S1.xlsx",
+                content=b"bytes",
+                request_bearer_token="curator-token",
+            )
+
+
+@pytest.mark.asyncio
 async def test_lookup_referencefile_by_md5_rejects_non_object_entries() -> None:
     fake_http = FakeAsyncClient([json_response(200, [{"referencefile_id": 10}, "bad"])])
     client = ABCLiteratureClient(
