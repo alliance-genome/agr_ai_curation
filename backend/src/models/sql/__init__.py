@@ -38,7 +38,7 @@ from .document_file_assessment import DocumentFileAssessment
 from .file_output import FileOutput, FileType
 from .ontology import Ontology
 from .ontology_term import OntologyTerm
-from .pdf_document import DocumentReferenceLink, PDFDocument, PDFDocumentFile
+from .pdf_document import DocumentReferenceAuditLog, DocumentReferenceLink, PDFDocument, PDFDocumentFile
 from .pdf_processing_job import PdfProcessingJob, PdfJobStatus
 from .prompts import PromptTemplate, PromptExecutionLog
 from .tool_policy import ToolPolicy
@@ -101,6 +101,7 @@ __all__ = [
     "get_db",
     "Ontology",
     "OntologyTerm",
+    "DocumentReferenceAuditLog",
     "DocumentReferenceLink",
     "PDFDocument",
     "PDFDocumentFile",

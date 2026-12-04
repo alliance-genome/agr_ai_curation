@@ -34,6 +34,7 @@ from tests.integration.persistence.test_validation_history import (
     migrated as migrated,
     scope as scope,
 )
+from tests.pdf_document_test_support import ensure_test_pdf_owner
 
 CURIE = "SOURCE:101"
 TITLE = "A found paper"
@@ -101,6 +102,10 @@ def wired(monkeypatch):
 def _session(document_id) -> str:
     session_id = uuid4()
     with SessionLocal.begin() as db:
+        owner_id = ensure_test_pdf_owner(db, auth_sub=CLAIMS["sub"])
+        document = db.get(PDFDocument, document_id)
+        if document is not None:
+            document.user_id = owner_id
         db.add(
             CurationReviewSession(
                 id=session_id,
@@ -469,13 +474,16 @@ def test_linking_does_not_change_a_submission_retry_fingerprint(scope, migrated,
         document = db.get(PDFDocument, scope.document_id)
         before = _document_intent_payload(document)
         document.reference_link = DocumentReferenceLink(
-            provider="fixture_source", reference_curie=CURIE, linked_at=datetime.now(timezone.utc)
+            provider="fixture_source",
+            reference_curie=CURIE,
+            reference_title=TITLE,
+            linked_at=datetime.now(timezone.utc),
         )
         after = _document_intent_payload(document)
         db.rollback()
 
     assert before == after
-    assert not {"filename", "reference_curie", "reference_source"} & set(before)
+    assert not {"filename", "reference_curie", "reference_source", "reference_title"} & set(before)
 
 
 def test_deleting_a_document_removes_its_link(scope, migrated):

@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import Select, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from src.models.sql.pdf_document import DOCUMENT_KIND_LIBRARY, PDFDocument
 
@@ -27,6 +27,7 @@ def require_owned_document(
     owner_user_id: int,
     *,
     for_update: bool = False,
+    include_reference_link: bool = False,
 ) -> PDFDocument:
     """Return a document only when the authenticated database user owns it.
 
@@ -34,8 +35,10 @@ def require_owned_document(
     including legacy rows with a null owner, return 403.
     """
     statement = select(PDFDocument).where(PDFDocument.id == document_id)
+    if include_reference_link:
+        statement = statement.options(selectinload(PDFDocument.reference_link))
     if for_update:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     document = db.execute(statement).scalar_one_or_none()
     # Benchmark runtime copies belong to a curator for normal internal tool
     # scoping, but are not editable curator-library documents.

@@ -246,9 +246,13 @@ def _list_documents_sync(
 
             # T030: Query PostgreSQL for ownership verification (defense-in-depth, FR-014)
             # Build map of document_id -> PostgreSQL record for ownership filtering
+            from ...lib.curation_workspace.document_reference import (
+                build_document_reference_link_summary,
+            )
             from ...lib.document_files.service import ready_file_count
             from ...models.sql.pdf_document import PDFDocument as PGDocument
             from sqlalchemy import select
+            from sqlalchemy.orm import joinedload
             from uuid import UUID
 
             weaviate_doc_ids = [str(obj.uuid) for obj in response.objects]
@@ -258,7 +262,9 @@ def _list_documents_sync(
             db = next(db_gen)
             try:
                 pg_docs = db.execute(
-                    select(PGDocument).where(
+                    select(PGDocument)
+                    .options(joinedload(PGDocument.reference_link))
+                    .where(
                         PGDocument.id.in_([UUID(doc_id) for doc_id in weaviate_doc_ids]),
                         PGDocument.user_id == db_user_id,  # T030: PostgreSQL ownership filter (integer)
                         PGDocument.document_kind == DOCUMENT_KIND_LIBRARY,
@@ -311,6 +317,7 @@ def _list_documents_sync(
                         "embedding_status": doc_props.get("embeddingStatus", "pending"),  # Frontend expects this field
                         "error_message": pg_doc.error_message,
                         "source_provenance": build_document_source_provenance(pg_doc),
+                        "reference_link": build_document_reference_link_summary(pg_doc),
                     }
                     documents.append(doc)
 

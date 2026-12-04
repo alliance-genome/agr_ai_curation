@@ -729,6 +729,60 @@ async def get_review_session(
     return await run_in_threadpool(get_session_detail, db, session_id, owner_sub=owner_sub)
 
 
+class _DocumentReferencePersistenceError(RuntimeError):
+    """Sanitized document-reference persistence failure safe for logs and Sentry."""
+
+
+def _sanitized_document_reference_persistence_error(
+    operation: str,
+    exc: BaseException,
+) -> _DocumentReferencePersistenceError:
+    orig = getattr(exc, "orig", None)
+    orig_type_name = type(orig).__name__ if orig is not None else type(exc).__name__
+    try:
+        raise _DocumentReferencePersistenceError(
+            f"Document reference {operation} failed ({orig_type_name})"
+        ) from None
+    except _DocumentReferencePersistenceError as sanitized:
+        sanitized.__context__ = None
+        sanitized.__cause__ = None
+        return sanitized
+
+
+def _run_session_document_reference_db_op(
+    db: Session,
+    *,
+    operation: str,
+    detail: str,
+    commit: bool,
+    fn: Callable[[], _MutationResult],
+) -> _MutationResult:
+    sanitized_failure: _DocumentReferencePersistenceError | None = None
+    try:
+        result = fn()
+        if commit:
+            db.commit()
+        elif db.in_transaction():
+            db.rollback()
+        return result
+    except HTTPException:
+        if db.in_transaction():
+            db.rollback()
+        raise
+    except Exception as exc:
+        if db.in_transaction():
+            db.rollback()
+        sanitized_failure = _sanitized_document_reference_persistence_error(operation, exc)
+
+    raise_sanitized_http_exception(
+        logger,
+        status_code=500,
+        detail=detail,
+        log_message=f"Session document reference {operation} persistence failed",
+        exc=sanitized_failure,
+    )
+
+
 def _require_document_source_import() -> None:
     if not external_document_source_import_enabled():
         raise HTTPException(
@@ -751,9 +805,21 @@ async def find_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Look up the paper an identifier names, without saving anything."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
-    require_document_can_be_linked(db, session_id, owner_sub=_require_current_user_id(user))
-    db.rollback()
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
+    owner_sub = _require_current_user_id(user)
+    _run_session_document_reference_db_op(
+        db,
+        operation="lookup",
+        detail="Failed to verify document reference state",
+        commit=False,
+        fn=lambda: require_document_can_be_linked(
+            db,
+            session_id,
+            owner_sub=owner_sub,
+            owner_user_id=actor_db_user_id,
+        ),
+    )
     return await find_document_reference(
         payload.identifier,
         request=request,
@@ -775,9 +841,21 @@ async def link_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Resolve the identifier again on the server and save what it names."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
-    require_document_can_be_linked(db, session_id, owner_sub=_require_current_user_id(user))
-    db.rollback()
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
+    owner_sub = _require_current_user_id(user)
+    _run_session_document_reference_db_op(
+        db,
+        operation="lookup",
+        detail="Failed to verify document reference state",
+        commit=False,
+        fn=lambda: require_document_can_be_linked(
+            db,
+            session_id,
+            owner_sub=owner_sub,
+            owner_user_id=actor_db_user_id,
+        ),
+    )
     found = await find_document_reference(
         payload.identifier,
         request=request,
@@ -785,9 +863,18 @@ async def link_session_document_reference(
     )
     if found.status is not CurationDocumentReferenceStatus.FOUND:
         return found
-    return _run_curation_mutation(
+    return _run_session_document_reference_db_op(
         db,
-        lambda: link_document_reference(db, session_id, found, actor_claims=user),
+        operation="link",
+        detail="Failed to link document reference",
+        commit=True,
+        fn=lambda: link_document_reference(
+            db,
+            session_id,
+            found,
+            actor_claims=user,
+            actor_user_id=actor_db_user_id,
+        ),
     )
 
 
@@ -803,10 +890,19 @@ async def unlink_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Remove a curator link from the session's document."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
-    return _run_curation_mutation(
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
+    return _run_session_document_reference_db_op(
         db,
-        lambda: unlink_document_reference(db, session_id, actor_claims=user),
+        operation="unlink",
+        detail="Failed to unlink document reference",
+        commit=True,
+        fn=lambda: unlink_document_reference(
+            db,
+            session_id,
+            actor_claims=user,
+            actor_user_id=actor_db_user_id,
+        ),
     )
 
 
