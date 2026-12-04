@@ -12,6 +12,34 @@ from typing import Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+def extract_developer_texts(obs: Dict) -> List[str]:
+    """Extract text from developer-role input messages (Layout U, v0.13.0+)."""
+    obs_input = obs.get("input")
+    if isinstance(obs_input, dict):
+        obs_input = obs_input.get("input") or obs_input.get("messages")
+    if not isinstance(obs_input, list):
+        return []
+
+    texts: List[str] = []
+    for item in obs_input:
+        if not isinstance(item, dict) or item.get("role") != "developer":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            texts.append(content)
+        elif isinstance(content, list):
+            block_texts = [
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict)
+                and isinstance(block.get("text"), str)
+                and block.get("text").strip()
+            ]
+            if block_texts:
+                texts.append("\n".join(block_texts))
+    return texts
+
+
 class DocumentHierarchyAnalyzer:
     """Analyzes document hierarchy from PDF specialist agent context"""
 
@@ -72,28 +100,7 @@ class DocumentHierarchyAnalyzer:
     @classmethod
     def _extract_developer_texts(cls, obs: Dict) -> List[str]:
         """Extract text from developer-role input messages (Layout U, v0.13.0+)."""
-        obs_input = obs.get("input")
-        if isinstance(obs_input, dict):
-            obs_input = obs_input.get("input") or obs_input.get("messages")
-        if not isinstance(obs_input, list):
-            return []
-
-        texts: List[str] = []
-        for item in obs_input:
-            if not isinstance(item, dict) or item.get("role") != "developer":
-                continue
-            content = item.get("content")
-            if isinstance(content, str) and content.strip():
-                texts.append(content)
-            elif isinstance(content, list):
-                block_texts = [
-                    block.get("text", "")
-                    for block in content
-                    if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text").strip()
-                ]
-                if block_texts:
-                    texts.append("\n".join(block_texts))
-        return texts
+        return extract_developer_texts(obs)
 
     @classmethod
     def _observation_context_text(cls, obs: Dict) -> str:

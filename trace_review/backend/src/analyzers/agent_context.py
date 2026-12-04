@@ -7,6 +7,7 @@ tools they had available during execution.
 """
 from typing import Dict, List, Any, Optional
 
+from .document_hierarchy import extract_developer_texts
 from .domain_envelopes import DomainEnvelopeTraceAnalyzer
 
 
@@ -75,6 +76,8 @@ class AgentContextAnalyzer:
             # Extract agent identifier from generation
             # First generation is typically supervisor, subsequent are specialists
             instructions = meta.get("instructions", "")
+            dev_texts = extract_developer_texts(gen)
+            developer_context = "\n\n".join(dev_texts) if dev_texts else None
             tools = meta.get("tools", [])
 
             # Try to identify agent type from instructions
@@ -104,11 +107,26 @@ class AgentContextAnalyzer:
                     "instructions_length": len(instructions),
                     "instructions_preview": instructions[:500] + "..." if len(instructions) > 500 else instructions,
                     "full_instructions": instructions,  # Full instructions for expanded view
+                    "developer_context_length": len(developer_context) if developer_context else 0,
+                    "developer_context_preview": (
+                        developer_context[:500] + "..."
+                        if developer_context and len(developer_context) > 500
+                        else developer_context
+                    ),
+                    "developer_context": developer_context,
                     "tools_available": [t.get("name") for t in tools],
                     "generation_count": 1
                 }
             else:
                 agents[agent_key]["generation_count"] += 1
+                if developer_context and not agents[agent_key]["developer_context"]:
+                    agents[agent_key]["developer_context"] = developer_context
+                    agents[agent_key]["developer_context_length"] = len(developer_context)
+                    agents[agent_key]["developer_context_preview"] = (
+                        developer_context[:500] + "..."
+                        if len(developer_context) > 500
+                        else developer_context
+                    )
 
         # Separate supervisor from specialists
         supervisor = None

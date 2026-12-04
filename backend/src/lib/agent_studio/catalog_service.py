@@ -2530,6 +2530,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
             "effective_prompt_hash": prompt_bundle.hash,
             "group_tool_exposure": group_tool_audit,
         },
+        run_developer_context=run_developer_context,
     )
     return runtime_agent
 

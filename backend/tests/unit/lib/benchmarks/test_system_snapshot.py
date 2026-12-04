@@ -149,7 +149,8 @@ def test_normal_constructor_uses_saved_system_prompt_settings_and_metadata(monke
     assert settings.call_args.kwargs["temperature"] == 0.2
     assert model.call_args.args == ("model-a",)
     assert "Original instructions" in factory.call_args.kwargs["instructions"]
-    assert "Current paper" in factory.call_args.kwargs["instructions"]
+    assert "Current paper" not in factory.call_args.kwargs["instructions"]
+    assert factory.call_args.kwargs["run_developer_context"] == "Current paper"
     assert built.curation_metadata == {"adapter_key": "saved-adapter"}
     forbidden.assert_not_called()
     with benchmark_source_revisions({}, {"extractor": saved}), pytest.raises(ValueError, match="cannot be overridden"):

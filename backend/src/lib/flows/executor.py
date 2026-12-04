@@ -37,9 +37,10 @@ from uuid import UUID, uuid4
 
 from agr_ai_curation_runtime.document_errors import raise_if_document_read_failed
 
-from agents import Agent, RunContextWrapper
+from agents import RunContextWrapper
 from agents.agent import ToolsToFinalOutputResult
 from agents.tool import FunctionToolResult
+from src.lib.openai_agents.stable_prompts import StablePromptAgent as Agent
 from opentelemetry import trace
 from agr_ai_curation_runtime.function_tools import function_tool
 from sqlalchemy.orm import Session
@@ -3763,7 +3764,6 @@ def create_flow_supervisor(
     # Build supervisor instructions with document awareness if applicable
     # Pass created_tool_names so instructions only reference tools that exist
     from src.lib.openai_agents.config import get_stable_prompts_layout_u_enabled
-    from src.lib.openai_agents.stable_prompts import StablePromptAgent
 
     layout_u = get_stable_prompts_layout_u_enabled()
     supervisor_dev_parts: list[str] = []
@@ -3806,7 +3806,7 @@ def create_flow_supervisor(
             instructions += f"\n\n{inspection_block}"
 
     # Create flow supervisor agent
-    supervisor = StablePromptAgent(
+    supervisor = Agent(
         name=f"Flow Supervisor: {flow.name}",
         instructions=instructions,
         tools=tools,

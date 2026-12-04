@@ -105,3 +105,50 @@ def test_retry_policy_contract_is_retained_with_live_settings():
         "agent_config": {"agent_name": "Validator", "model_settings": settings}}}]
     agents = AgentConfigAnalyzer.extract_agent_configs(observations)["agents"]
     assert agents[0]["model_settings"] == settings
+
+
+def test_extract_agent_configs_surfaces_layout_u_run_developer_context_and_preserves_legacy():
+    observations = [
+        {
+            "id": "evt-layout-u",
+            "type": "EVENT",
+            "name": "gene_extractor_config",
+            "metadata": {
+                "agent_config": {
+                    "agent_name": "Gene Extractor",
+                    "instructions": "Static extractor instructions.",
+                    "run_developer_context": 'You are helping the user with the document: "Paper.pdf"\n\n## CUSTOM INSTRUCTIONS\nAdult only.',
+                    "model": "gpt-6.2-sol",
+                    "tools": ["search_document"],
+                }
+            },
+        },
+        {
+            "id": "evt-legacy",
+            "type": "EVENT",
+            "name": "legacy_extractor_config",
+            "metadata": {
+                "agent_config": {
+                    "agent_name": "Legacy Extractor",
+                    "instructions": 'Static + doc context: "Old.pdf"',
+                    "model": "gpt-6.1-sol",
+                    "tools": ["search_document"],
+                }
+            },
+        },
+    ]
+
+    result = AgentConfigAnalyzer.extract_agent_configs(observations)
+    by_name = {agent["agent_name"]: agent for agent in result["agents"]}
+
+    assert by_name["Gene Extractor"]["instructions"] == "Static extractor instructions."
+    assert "Adult only." in by_name["Gene Extractor"]["run_developer_context"]
+    assert by_name["Legacy Extractor"]["run_developer_context"] is None
+
+    summaries = {item["agent_name"]: item for item in AgentConfigAnalyzer.summarize_agents(result)}
+    assert summaries["Gene Extractor"]["has_run_developer_context"] is True
+    assert summaries["Gene Extractor"]["run_developer_context_chars"] == len(
+        by_name["Gene Extractor"]["run_developer_context"]
+    )
+    assert summaries["Legacy Extractor"]["has_run_developer_context"] is False
+    assert summaries["Legacy Extractor"]["run_developer_context_chars"] == 0

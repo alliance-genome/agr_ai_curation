@@ -27,10 +27,13 @@ def emit_phase(agent):
     prompt_id = set_pending_prompts(agent.name, list(prompt_templates_for_bundle(bundle)),
         effective_prompt_hash=bundle.hash, layer_manifest=bundle.to_manifest())
     bind_prompt_run(agent, prompt_id)
+    from src.lib.openai_agents.stable_prompts import get_run_developer_context
+
     log_agent_config(agent_name=agent.name, instructions=agent.instructions, model=str(agent.model),
         tools=[tool.name for tool in agent.tools], model_settings=model_settings_contract(agent.model_settings),
         metadata={**metadata, 'review_phase': phase, 'effective_prompt_hash': bundle.hash,
-                  'layer_manifest': bundle.to_manifest()})
+                  'layer_manifest': bundle.to_manifest()},
+        run_developer_context=get_run_developer_context(agent))
 
     commit_pending_prompts(agent)
     from .reviewer import flush_phase_config

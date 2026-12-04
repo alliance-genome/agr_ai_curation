@@ -1306,3 +1306,65 @@ def test_static_runtime_notes_are_hashed_inside_prompt_bundle_manifest(monkeypat
     assert "gene_extractor:core_generated:record_evidence_rules" in layer_ids
     # Every static layer stays strictly before runtime_context in the manifest.
     assert layer_kinds.index("runtime_context") == len(layer_kinds) - 1
+
+
+def test_log_agent_config_records_run_developer_context_for_trace_review(monkeypatch):
+    from src.lib.openai_agents import langfuse_client
+
+    langfuse_client.clear_pending_configs()
+    try:
+        langfuse_client.log_agent_config(
+            agent_name="Extractor",
+            instructions="Static prompt.",
+            model=OPENAI_MODEL,
+            run_developer_context='You are helping the user with the document: "Paper.pdf"',
+        )
+        langfuse_client.log_agent_config(
+            agent_name="Legacy",
+            instructions="Legacy prompt.",
+            model=OPENAI_MODEL,
+            run_developer_context=None,
+        )
+        pending = langfuse_client._get_pending_configs()
+        assert pending[0]["instructions"] == "Static prompt."
+        assert (
+            pending[0]["run_developer_context"]
+            == 'You are helping the user with the document: "Paper.pdf"'
+        )
+        assert "run_developer_context" not in pending[1]
+    finally:
+        langfuse_client.clear_pending_configs()
+
+    # Verify _create_db_agent forwards run_developer_context to log_agent_config.
+    captured_log: dict = {}
+    monkeypatch.setattr(
+        langfuse_client,
+        "log_agent_config",
+        lambda **kwargs: captured_log.update(kwargs),
+    )
+    row = SimpleNamespace(
+        id="ext-1",
+        agent_key="gene_extractor",
+        visibility="system",
+        instructions="Extract genes.",
+        group_prompt_overrides={},
+        group_rules_enabled=False,
+        template_source=None,
+        model_id=OPENAI_MODEL,
+        model_temperature=0.1,
+        model_reasoning="low",
+        output_schema_key=None,
+        tool_ids=["search_document"],
+        name="Gene Extractor",
+    )
+    built = _build_catalog_agent(
+        monkeypatch,
+        row=row,
+        runtime_kwargs={
+            "document_name": "LoggedPaper.pdf",
+            "hierarchy": {"sections": ["Methods"]},
+        },
+    )
+    assert captured_log["instructions"] == built.instructions
+    assert captured_log["run_developer_context"] == built.run_developer_context
+    assert 'LoggedPaper.pdf' in captured_log["run_developer_context"]

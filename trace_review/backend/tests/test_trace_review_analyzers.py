@@ -121,6 +121,82 @@ class TraceReviewAnalyzerTests(unittest.TestCase):
             "gene_expression_topic_tag",
         )
 
+    def test_agent_context_surfaces_layout_u_developer_context_and_keeps_static_instructions(self):
+        trace = self._make_trace({})
+        observations = [
+            {
+                "id": "gen-sup",
+                "type": "GENERATION",
+                "startTime": "2026-12-04T00:00:01Z",
+                "model": "gpt-6.2-sol",
+                "metadata": {
+                    "instructions": "You are the supervisor routing flow steps.",
+                    "tools": [{"name": "ask_gene_specialist"}],
+                },
+                "input": [
+                    {"role": "user", "content": "Run flow."},
+                    {"role": "developer", "content": 'Loaded document name: "PaperA.pdf"'},
+                ],
+            },
+            {
+                "id": "gen-spec-1",
+                "type": "GENERATION",
+                "startTime": "2026-12-04T00:00:02Z",
+                "model": "gpt-6.2-sol",
+                "metadata": {
+                    "instructions": "Static PDF document extractor instructions.",
+                    "tools": [{"name": "search_document"}],
+                },
+                "input": [
+                    {"role": "user", "content": "Extract genes."},
+                    {
+                        "role": "developer",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": 'You are helping the user with the document: "PaperA.pdf"',
+                            }
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "gen-legacy",
+                "type": "GENERATION",
+                "startTime": "2026-12-04T00:00:03Z",
+                "model": "gpt-6.1-sol",
+                "metadata": {
+                    "instructions": "Legacy allele validator instructions.",
+                    "tools": [{"name": "agr_curation_query"}],
+                },
+                "input": [{"role": "user", "content": "Validate allele."}],
+            },
+        ]
+
+        result = AgentContextAnalyzer.analyze(trace, observations)
+
+        self.assertEqual(
+            result["supervisor"]["full_instructions"],
+            "You are the supervisor routing flow steps.",
+        )
+        self.assertEqual(
+            result["supervisor"]["developer_context"],
+            'Loaded document name: "PaperA.pdf"',
+        )
+        self.assertGreater(result["supervisor"]["developer_context_length"], 0)
+
+        by_type = {spec["agent_type"]: spec for spec in result["specialists"]}
+        self.assertEqual(
+            by_type["pdf_specialist"]["full_instructions"],
+            "Static PDF document extractor instructions.",
+        )
+        self.assertEqual(
+            by_type["pdf_specialist"]["developer_context"],
+            'You are helping the user with the document: "PaperA.pdf"',
+        )
+        self.assertIsNone(by_type["allele_specialist"]["developer_context"])
+        self.assertEqual(by_type["allele_specialist"]["developer_context_length"], 0)
+
     def _make_trace(self, output):
         return {
             "id": "trace-1234",
