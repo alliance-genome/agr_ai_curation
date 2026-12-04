@@ -104,7 +104,7 @@ class CompactValidatorRuntime:
         if batch:
             schema.setdefault("properties", {})["validator_request_ids"] = {
                 "type": "array", "minItems": 1, "uniqueItems": True,
-                "items": {"type": "string", "enum": list(self.contracts)},
+                "items": {"type": "string"},
                 "description": "Only the validator requests this lookup serves.",
             }
             schema.setdefault("required", []).append("validator_request_ids")
@@ -336,17 +336,11 @@ def compact_repair_instructions(runtime, *, batch=False) -> tuple[str, ...]:
     )
 
 
-def compact_finalization_instruction(runtime, *, tool_name, batch=False):
+def compact_finalization_static_instruction(runtime, *, tool_name, batch=False) -> str:
+    """Return the static compact-decision prose identical across runs of this validator."""
     # Lookup tools accept validator_request_ids only when they serve more than
     # one request (wrap_lookup_tool); a single-request run must not be told to pass it.
     scoped_lookups = len(runtime.contracts) != 1
-    contracts = [{"request_id": identifier,
-                  "expected_slots": list(contract.request.expected_result_fields),
-                  "optional_slots": list(contract.request.optional_result_fields or {}),
-                  "record_slot_fields": dict(contract.record_slot_fields),
-                  "scientific_slots": list(contract.scientific_slots),
-                  "domain_contract": deepcopy(dict(contract.domain_contract))}
-                 for identifier, contract in runtime.contracts.items()]
     return (
         "Runtime compact-decision contract: this replaces prior instructions to author a complete "
         "validator result or copy provider facts, identity metadata, or lookup_attempts. "
@@ -376,8 +370,29 @@ def compact_finalization_instruction(runtime, *, tool_name, batch=False):
            if scoped_lookups else "")
         + "Each reference is valid only for its named request and this invocation. "
         "source_path is a JSON pointer into the lookup response, distinguishing records with identical IDs or labels. "
-        "Derived restatements of returned rows are omitted; the program keeps the complete response. "
-        "Slot contracts: " + json.dumps(contracts)
-        + " Supplied-context/scientific-option references (not database verification): " + json.dumps(runtime.source_catalog)
-        + "\n" + VALIDATOR_FOLLOW_UP_GUIDANCE
+        "Derived restatements of returned rows are omitted; the program keeps the complete response.\n"
+        + VALIDATOR_FOLLOW_UP_GUIDANCE
     )
+
+
+def compact_finalization_runtime_context(runtime) -> str:
+    """Return per-run compact validator slot contracts and source catalog (Layout U)."""
+    contracts = [{"request_id": identifier,
+                  "expected_slots": list(contract.request.expected_result_fields),
+                  "optional_slots": list(contract.request.optional_result_fields or {}),
+                  "record_slot_fields": dict(contract.record_slot_fields),
+                  "scientific_slots": list(contract.scientific_slots),
+                  "domain_contract": deepcopy(dict(contract.domain_contract))}
+                 for identifier, contract in runtime.contracts.items()]
+    return (
+        "Slot contracts: " + json.dumps(contracts)
+        + " Supplied-context/scientific-option references (not database verification): "
+        + json.dumps(runtime.source_catalog)
+    )
+
+
+def compact_finalization_instruction(runtime, *, tool_name, batch=False):
+    static_text = compact_finalization_static_instruction(runtime, tool_name=tool_name, batch=batch)
+    runtime_text = compact_finalization_runtime_context(runtime)
+    static_head, _, follow_up = static_text.partition("\n" + VALIDATOR_FOLLOW_UP_GUIDANCE)
+    return f"{static_head} {runtime_text}\n{VALIDATOR_FOLLOW_UP_GUIDANCE}{follow_up}"

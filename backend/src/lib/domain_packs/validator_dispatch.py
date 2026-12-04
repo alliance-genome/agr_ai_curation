@@ -2344,6 +2344,10 @@ def _append_validator_finalization_instructions(
     agent: Any, *, batch: bool, profile_request_ids: tuple[str, ...] = (),
     compact_runtime: Any = None,
 ) -> None:
+    from src.lib.openai_agents.config import get_stable_prompts_layout_u_enabled
+    from src.lib.openai_agents.stable_prompts import append_run_developer_context
+
+    layout_u = get_stable_prompts_layout_u_enabled()
     tool_name = (
         "finalize_validator_batch_results" if batch else "finalize_validator_result"
     )
@@ -2360,12 +2364,25 @@ def _append_validator_finalization_instructions(
         "rejects validator runs that do not complete this tool with "
         "`status: accepted`."
     )
+    per_run_block: str | None = None
     if compact_runtime is not None:
-        from src.lib.domain_packs.compact_runtime import compact_finalization_instruction
-        instruction_block = compact_finalization_instruction(compact_runtime, tool_name=tool_name, batch=batch)
+        from src.lib.domain_packs.compact_runtime import (
+            compact_finalization_instruction,
+            compact_finalization_runtime_context,
+            compact_finalization_static_instruction,
+        )
+        if layout_u:
+            instruction_block = compact_finalization_static_instruction(
+                compact_runtime, tool_name=tool_name, batch=batch,
+            )
+            per_run_block = compact_finalization_runtime_context(compact_runtime)
+        else:
+            instruction_block = compact_finalization_instruction(
+                compact_runtime, tool_name=tool_name, batch=batch,
+            )
     elif profile_request_ids:
-        instruction_block += (
-            "\nCustom-profile output contract for request_ids "
+        profile_block = (
+            "Custom-profile output contract for request_ids "
             + json.dumps(profile_request_ids)
             + ": this contract takes precedence over package instructions to populate "
             "resolved_objects. Return resolved_objects as an empty list. Put only "
@@ -2374,6 +2391,10 @@ def _append_validator_finalization_instructions(
             "evidence; do not invent values to fill mapped slots. Unresolved or "
             "ambiguous identities must remain unresolved."
         )
+        if layout_u:
+            per_run_block = profile_block
+        else:
+            instruction_block += "\n" + profile_block
     if compact_runtime is None:
         from src.lib.domain_packs.validator_guidance import VALIDATOR_FOLLOW_UP_GUIDANCE
         instruction_block += "\n" + VALIDATOR_FOLLOW_UP_GUIDANCE
@@ -2388,6 +2409,8 @@ def _append_validator_finalization_instructions(
             "instructions on agent %r",
             getattr(agent, "name", None),
         )
+    if per_run_block:
+        append_run_developer_context(agent, per_run_block)
 
 
 def _append_validator_source_context_instructions(

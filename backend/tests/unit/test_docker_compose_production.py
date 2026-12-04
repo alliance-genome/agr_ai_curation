@@ -24,6 +24,7 @@ from src.lib.openai_agents.config import (
     get_package_runner_worker_count,
     get_pdf_max_file_size_bytes,
     get_pdf_upload_max_page_count,
+    get_stable_prompts_layout_u_enabled,
     get_tool_page_default_limit,
     get_tool_page_max_limit,
     get_weaviate_chunk_fetch_page_size,
@@ -745,6 +746,23 @@ def test_native_compaction_controls_reach_standalone_backend():
             assert environment[name] == "${" + name + ":-" + default + "}"
         assert f"{name}={default}" in ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
         assert f"{name}={default}" in ENV_TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+def test_stable_prompts_layout_u_control_reaches_backend_and_benchmark_worker(monkeypatch):
+    key = "STABLE_PROMPTS_LAYOUT_U_ENABLED"
+    expected = "${STABLE_PROMPTS_LAYOUT_U_ENABLED:-true}"
+    for compose in (_load_dev_compose(), _load_compose()):
+        for service in ("backend", "benchmark_worker"):
+            environment = compose["services"][service]["environment"]
+            if isinstance(environment, list):
+                environment = _list_environment(environment)
+            assert environment[key] == expected
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == "true"
+    assert f"{key}=true" in ENV_TEMPLATE_PATH.read_text(encoding="utf-8")
+    monkeypatch.delenv(key, raising=False)
+    assert get_stable_prompts_layout_u_enabled() is True
+    monkeypatch.setenv(key, "false")
+    assert get_stable_prompts_layout_u_enabled() is False
 
 
 def test_document_intake_vite_limits_reach_standard_frontend_builds():

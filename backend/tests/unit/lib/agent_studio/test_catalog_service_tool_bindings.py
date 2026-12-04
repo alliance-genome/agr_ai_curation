@@ -72,6 +72,9 @@ class _FakePromptBundle:
     def static_prefix(self):
         return "instructions"
 
+    def runtime_suffix(self):
+        return ""
+
     def to_manifest(self):
         return {"agent_id": "fake", "layers": [], "hash": self.hash}
 

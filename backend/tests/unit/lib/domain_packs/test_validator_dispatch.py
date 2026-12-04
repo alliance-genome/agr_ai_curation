@@ -4140,10 +4140,11 @@ def test_profile_finalization_instructions_scope_package_override_to_requests(ba
     from src.lib.domain_packs.validator_dispatch import _append_validator_finalization_instructions
     agent = SimpleNamespace(instructions="Package requests database facts in resolved_objects.")
     _append_validator_finalization_instructions(agent, batch=batch, profile_request_ids=("profile-request",))
-    assert '"profile-request"' in agent.instructions
-    assert "takes precedence over package instructions" in agent.instructions
-    assert "resolved_objects as an empty list" in agent.instructions
-    assert "must remain unresolved" in agent.instructions
+    assert '"profile-request"' not in agent.instructions
+    assert '"profile-request"' in agent.run_developer_context
+    assert "takes precedence over package instructions" in agent.run_developer_context
+    assert "resolved_objects as an empty list" in agent.run_developer_context
+    assert "must remain unresolved" in agent.run_developer_context
 
 
 @pytest.mark.parametrize("curie", ["UBERON:0000068", "UBERON:0000092"])

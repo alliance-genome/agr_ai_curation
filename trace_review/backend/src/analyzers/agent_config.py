@@ -63,6 +63,12 @@ class AgentConfigAnalyzer:
                 # Extract agent configuration
                 agent_name = input_data.get("agent_name", obs_name.replace("_config", ""))
                 instructions = input_data.get("instructions", "")
+                raw_run_dev_ctx = input_data.get("run_developer_context")
+                run_developer_context = (
+                    raw_run_dev_ctx
+                    if isinstance(raw_run_dev_ctx, str) and raw_run_dev_ctx.strip()
+                    else None
+                )
                 model = input_data.get("model", "unknown")
                 tools = input_data.get("tools", [])
                 model_settings = input_data.get("model_settings", {})
@@ -98,6 +104,7 @@ class AgentConfigAnalyzer:
                     "added_tool_ids": group_tool_exposure.get("added_tool_ids", []),
                     "denied_tool_ids": group_tool_exposure.get("denied_tool_ids", []),
                     "instructions": instructions,
+                    "run_developer_context": run_developer_context,
                     "instruction_stats": instruction_stats,
                     "observation_id": obs.get("id"),
                     "timestamp": obs.get("startTime") or obs.get("start_time")
@@ -181,6 +188,8 @@ class AgentConfigAnalyzer:
                 "added_tool_ids": agent.get("added_tool_ids", []),
                 "denied_tool_ids": agent.get("denied_tool_ids", []),
                 "instruction_stats": agent.get("instruction_stats"),
+                "has_run_developer_context": bool(agent.get("run_developer_context")),
+                "run_developer_context_chars": len(agent.get("run_developer_context") or ""),
                 "metadata_keys": list(agent.get("metadata", {}).keys()) if agent.get("metadata") else []
             }
             summaries.append(summary)

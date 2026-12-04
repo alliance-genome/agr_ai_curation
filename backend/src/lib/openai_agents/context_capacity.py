@@ -93,10 +93,11 @@ def closed_boundaries(items: list[dict], stop: int) -> list[int]:
 async def fitting_closed_prefix(request, items, stop, *, after=0):
     """Choose a complete prefix measured to fit the standalone endpoint."""
     boundaries = [boundary for boundary in closed_boundaries(items, stop) if boundary > after]
+    count_prefix = getattr(request, "count_for_compaction", request.count)
     low, high = 0, len(boundaries)
     while low < high:
         mid = (low + high + 1) // 2
-        if await request.count(items[:boundaries[mid - 1]]) <= request.input_limit:
+        if await count_prefix(items[:boundaries[mid - 1]]) <= request.input_limit:
             low = mid
         else:
             high = mid - 1
@@ -409,12 +410,14 @@ class NativeCapacityRequest:
     """Pinned SDK wire construction plus the official token-count/compact APIs."""
 
     def __init__(self, model, settings, *, instructions, tools, output_schema, handoffs,
-                 previous_response_id=None, conversation_id=None, prompt=None, compact_call=None):
+                 previous_response_id=None, conversation_id=None, prompt=None, compact_call=None,
+                 run_developer_context=None):
         from .model_context_view import ContextRecoveryError
         from src.lib.config.models_loader import get_model
         from .config import get_agent_context_capacity_headroom_tokens, get_agent_model_capacity_overrides
         self.model = model
         self.client = model._get_client()
+        self.run_developer_context = run_developer_context
         self.kwargs = dict(system_instructions=instructions, model_settings=settings,
             tools=tools, output_schema=output_schema, handoffs=handoffs,
             previous_response_id=previous_response_id, conversation_id=conversation_id, prompt=prompt)
@@ -455,10 +458,15 @@ class NativeCapacityRequest:
         from .tool_surface import align_history_tool_namespaces
         return align_history_tool_namespaces(items, self.kwargs["tools"])
 
-    def _wire(self, items):
+    def _wire(self, items, *, include_developer_context: bool = True):
         from openai import Omit, NotGiven
         from .model_context_view import ContextRecoveryError
-        wire = self.model._build_response_create_kwargs(input=self.prepare_input(items), **self.kwargs)
+        wire_items = self.prepare_input(items)
+        if include_developer_context and self.run_developer_context:
+            from .stable_prompts import inject_run_developer_context
+
+            wire_items = inject_run_developer_context(wire_items, self.run_developer_context)
+        wire = self.model._build_response_create_kwargs(input=wire_items, **self.kwargs)
         extra = wire.get("extra_body") or {}
         if not isinstance(extra, dict):
             raise ContextRecoveryError("Responses extra_body must be a mapping.")
@@ -491,8 +499,7 @@ class NativeCapacityRequest:
         size = len(exact_json(body).encode("utf-8"))
         return size if size <= self.input_limit else None
 
-    async def count(self, items):
-        wire = self._wire(items)
+    async def _count_wire(self, wire):
         body = {key: value for key, value in wire.items() if key in _COUNT_FIELDS}
         started = time.monotonic()
         try:
@@ -501,6 +508,13 @@ class NativeCapacityRequest:
         finally:
             self.count_calls += 1
             self.count_duration_ms += (time.monotonic() - started) * 1000
+
+    async def count(self, items):
+        return await self._count_wire(self._wire(items, include_developer_context=True))
+
+    async def count_for_compaction(self, items):
+        """Count the exact standalone /compact payload (excluding Layout U developer context)."""
+        return await self._count_wire(self._wire(items, include_developer_context=False))
 
     async def compact(self, items):
         if self.compact_call is None:

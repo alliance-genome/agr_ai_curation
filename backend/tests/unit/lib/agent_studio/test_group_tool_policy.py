@@ -179,6 +179,7 @@ def test_create_custom_db_agent_enforces_inherited_group_tool_policy(
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "instructions",
             static_prefix=lambda: "instructions",
+            runtime_suffix=lambda: "",
             hash="hash",
             to_manifest=lambda: {},
         ),

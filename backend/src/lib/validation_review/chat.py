@@ -172,6 +172,8 @@ class ChatReview:
             handoffs=[],
             output_type=DirectChatAction,
         )
+        if hasattr(router, "run_developer_context"):
+            router.run_developer_context = None
         router.tool_surface_base_instructions = instructions
         attach_agent_cost_identity(router, get_agent_cost_identity(self.supervisor))
         from src.lib.prompts.assembly import _bundle, _make_layer

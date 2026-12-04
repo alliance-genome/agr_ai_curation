@@ -1182,7 +1182,12 @@ class MeasuredModel(Model):
         await self._inner.close()
 
     def get_retry_advice(self, request: Any) -> Any:
-        if isinstance(getattr(request, "error", None), ModelRequestBlockedError):
+        from .stable_prompts import StablePromptContextError
+
+        if isinstance(
+            getattr(request, "error", None),
+            (ModelRequestBlockedError, StablePromptContextError),
+        ):
             from agents.retry import ModelRetryAdvice
 
             # replay_safety="unsafe" is the SDK's hard stop: no retry policy can
@@ -1268,7 +1273,8 @@ class MeasuredModel(Model):
         measurement["tool_surface"] = surface.summary()
 
     async def _prepare_context(self, instructions, input, settings, tools, output_schema, handoffs,
-                               previous_response_id, conversation_id, prompt):
+                               previous_response_id, conversation_id, prompt,
+                               *, run_developer_context: str | None = None):
         from .context_capacity import NativeCapacityRequest
         from .context_compaction import native_compaction_settings
         from .model_context_view import ContextRecoveryError
@@ -1297,7 +1303,8 @@ class MeasuredModel(Model):
             )
         request = NativeCapacityRequest(self._inner, settings, instructions=instructions, tools=tools,
             output_schema=output_schema, handoffs=handoffs, previous_response_id=previous_response_id,
-            conversation_id=conversation_id, prompt=prompt, compact_call=compact)
+            conversation_id=conversation_id, prompt=prompt, compact_call=compact,
+            run_developer_context=run_developer_context)
         items = [{"role": "user", "content": input}] if isinstance(input, str) else input
         from .extraction_trace_events import write_extraction_trace_event
         try:
@@ -1316,6 +1323,54 @@ class MeasuredModel(Model):
         items, prepared_settings = prepared
         return request.prepare_input(items), prepared_settings
 
+    def _check_run_developer_context_chaining(
+        self,
+        *,
+        previous_response_id: str | None,
+        conversation_id: str | None,
+    ) -> str | None:
+        """Fail closed when per-run developer context cannot be safely injected."""
+        from .stable_prompts import StablePromptContextError, get_run_developer_context
+
+        context = get_run_developer_context(self._agent)
+        if context is None:
+            return None
+        if previous_response_id or conversation_id:
+            agent_name = getattr(self._agent, "name", None) or "unknown"
+            raise StablePromptContextError(
+                f"Refusing to send agent '{agent_name}' with per-run developer context when "
+                "previous_response_id or conversation_id is set."
+            )
+        return context
+
+    def _apply_run_developer_context(
+        self,
+        system_instructions: Any,
+        input_value: Any,
+        *,
+        context: str | None,
+    ) -> tuple[Any, Any]:
+        """Inject per-run developer context (Layout U) without mutating caller input.
+
+        On native OpenAI (Responses and ChatCompletions) and mock/test models,
+        inject ``{"role": "developer", "content": context}`` immediately after
+        any leading compaction and user message items so ``system_instructions``
+        stays byte-identical across runs. Non-OpenAI ChatCompletions providers
+        (e.g. Groq, Gemini, OpenRouter) do not accept OpenAI prompt caching and
+        often reject the ``developer`` role or mid-conversation ``system``
+        messages, so their per-run context is merged into ``system_instructions``.
+        """
+        if context is None:
+            return system_instructions, input_value
+        provider, api, _transport = describe_model(self._inner, provider_hint=self._provider_hint)
+        if api == "chat_completions" and provider != "openai":
+            if isinstance(system_instructions, str) and system_instructions.strip():
+                return f"{system_instructions.rstrip()}\n\n{context}", input_value
+            return context, input_value
+        from .stable_prompts import inject_run_developer_context
+
+        return system_instructions, inject_run_developer_context(input_value, context)
+
     async def get_response(
         self,
         system_instructions,
@@ -1330,8 +1385,18 @@ class MeasuredModel(Model):
         conversation_id=None,
         prompt=None,
     ):
+        run_developer_context = self._check_run_developer_context_chaining(
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+        )
         input, model_settings = await self._prepare_context(system_instructions, input, model_settings,
-            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt)
+            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt,
+            run_developer_context=run_developer_context)
+        system_instructions, input = self._apply_run_developer_context(
+            system_instructions,
+            input,
+            context=run_developer_context,
+        )
         model_settings, prompt_cache_tool_surface = bind_prompt_cache_tool_surface(
             model_settings, tools, handoffs
         )
@@ -1414,8 +1479,18 @@ class MeasuredModel(Model):
         conversation_id=None,
         prompt=None,
     ) -> AsyncIterator[Any]:
+        run_developer_context = self._check_run_developer_context_chaining(
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+        )
         input, model_settings = await self._prepare_context(system_instructions, input, model_settings,
-            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt)
+            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt,
+            run_developer_context=run_developer_context)
+        system_instructions, input = self._apply_run_developer_context(
+            system_instructions,
+            input,
+            context=run_developer_context,
+        )
         model_settings, prompt_cache_tool_surface = bind_prompt_cache_tool_surface(
             model_settings, tools, handoffs
         )
@@ -1549,13 +1624,21 @@ def measure_resolved_model(
 ) -> Model:
     """Wrap one SDK-resolved model so its requests are measured."""
 
-    if isinstance(model, MeasuredModel):
-        return model
     provider_hint = getattr(getattr(run_config, "model_provider", None), "_agr_provider_id", None)
     # Sentry clones Agent with dataclasses.replace, which drops dynamic attrs.
     # The invocation's input-filter closure survives unchanged and owns history.
     history = getattr(getattr(run_config, "call_model_input_filter", None), "_run_history", None)
     policy = getattr(getattr(run_config, "call_model_input_filter", None), "_context_policy", None)
+    if isinstance(model, MeasuredModel):
+        if model._agent is agent:
+            return model
+        return MeasuredModel(
+            model._inner,
+            agent=agent,
+            provider_hint=provider_hint if provider_hint is not None else model._provider_hint,
+            history=history if history is not None else model._history,
+            context_policy=policy if policy is not None else model._context_policy,
+        )
     return MeasuredModel(model, agent=agent, provider_hint=provider_hint, history=history, context_policy=policy)
 
 

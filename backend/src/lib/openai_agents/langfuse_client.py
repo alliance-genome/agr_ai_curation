@@ -250,7 +250,8 @@ def log_agent_config(
     model: str,
     tools: Optional[list] = None,
     model_settings: Optional[dict] = None,
-    metadata: Optional[dict] = None
+    metadata: Optional[dict] = None,
+    run_developer_context: Optional[str] = None,
 ):
     """
     Queue agent configuration for later logging to Langfuse trace.
@@ -265,6 +266,7 @@ def log_agent_config(
         tools: List of tool names available to the agent
         model_settings: Dict with temperature, reasoning, etc.
         metadata: Additional metadata (document_id, hierarchy, etc.)
+        run_developer_context: Optional Layout U per-run developer context
     """
     config = {
         "agent_name": agent_name,
@@ -274,6 +276,8 @@ def log_agent_config(
         "model_settings": model_settings or {},
         "metadata": metadata or {}
     }
+    if isinstance(run_developer_context, str) and run_developer_context.strip():
+        config["run_developer_context"] = run_developer_context
 
     # Store config for later flushing
     pending = _get_pending_configs()

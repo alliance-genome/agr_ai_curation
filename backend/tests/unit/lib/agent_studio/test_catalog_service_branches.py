@@ -428,21 +428,13 @@ def test_group_rules_runtime_and_agent_lookup_paths(monkeypatch):
     assert captured_assembly["group_id"] == ["WB"]
     assert "CTX" in captured_assembly["runtime_context"]
     assert runtime_text.startswith('You are helping the user with the document: "Paper A"')
-    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." in runtime_text
-
-    runtime_text_with_evidence = catalog_service._build_runtime_instructions(
-        db_agent=db_agent,
-        runtime_kwargs={
-            "active_groups": ["WB"],
-            "hierarchy": {},
-            "sections": [],
-            "document_name": "Paper A",
-        },
-        canonical_tool_ids=["search_document", "record_evidence"],
-    ).render()
-    assert "Use multiple evidence records when one evidence unit alone does not fully support" in runtime_text_with_evidence
-    assert "Pass the entity label and `selections`; do not write source evidence text yourself." in runtime_text_with_evidence
-    assert "Source quote, source span IDs, source fragments, chunk IDs, page, and section provenance are backend-owned" in runtime_text_with_evidence
+    # Static evidence rules stay in static instructions (added by _create_db_agent),
+    # not in per-run runtime context (KANBAN-2085).
+    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." not in runtime_text
+    assert "Call `record_evidence` once for each distinct evidence unit you intend to keep." in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Use multiple evidence records when one evidence unit alone does not fully support" in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Pass the entity label and `selections`; do not write source evidence text yourself." in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
+    assert "Source quote, source span IDs, source fragments, chunk IDs, page, and section provenance are backend-owned" in catalog_service._RECORD_EVIDENCE_RUNTIME_NOTE
 
     formatter_runtime_text = catalog_service._build_runtime_instructions(
         db_agent=db_agent,
@@ -556,6 +548,7 @@ def test_create_db_agent_output_schema_and_reasoning_paths(monkeypatch):
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "gene_validation",
@@ -603,6 +596,7 @@ def test_create_db_agent_uses_domain_extraction_schema_directly(monkeypatch):
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {"agent_id": "gene_extractor", "layers": [], "hash": "hash-1"},
         ),
@@ -648,6 +642,7 @@ def test_create_db_agent_attaches_structured_finalization_metadata(monkeypatch):
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "gene_validation",
@@ -700,6 +695,7 @@ def test_create_db_agent_attaches_inherited_curation_metadata_for_custom_templat
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "ca_custom_gene_extractor",
@@ -764,6 +760,7 @@ def test_create_db_agent_inherits_when_custom_definition_is_not_launchable(monke
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "ca_custom_gene_extractor",
@@ -826,6 +823,7 @@ def test_create_db_agent_does_not_attach_curation_metadata_without_finalizer_too
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "ca_repurposed_gene_extractor",
@@ -884,6 +882,7 @@ def test_create_db_agent_does_not_inherit_curation_without_parent_adapter_key(mo
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {
                 "agent_id": "ca_gene_extractor_missing_adapter",
@@ -952,6 +951,7 @@ def test_create_db_agent_applies_model_overrides(monkeypatch):
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {"agent_id": "gene", "layers": [], "hash": "hash-1"},
         ),
@@ -1028,6 +1028,7 @@ def test_create_db_agent_stops_only_formatter_runs_at_completion(
         lambda **_kwargs: SimpleNamespace(
             render=lambda: "INSTR",
             static_prefix=lambda: "INSTR",
+            runtime_suffix=lambda: "",
             hash="hash-1",
             to_manifest=lambda: {"agent_id": agent_key, "layers": [], "hash": "hash-1"},
         ),
