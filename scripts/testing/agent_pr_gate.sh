@@ -313,8 +313,8 @@ run_path_scoped_check \
 run_path_scoped_check \
   "publish-artifact-shell-regression-suite" \
   "bash scripts/tests/test_prepare_publish_artifacts.sh" \
-  "scripts/release/**, scripts/tests/test_prepare_publish_artifacts.sh, scripts/install/lib/templates/env.standalone, packages/core/**, packages/alliance/**" \
-  scripts/release scripts/tests/test_prepare_publish_artifacts.sh scripts/install/lib/templates/env.standalone packages/core packages/alliance
+  ".github/workflows/publish-images.yml, scripts/release/**, scripts/tests/test_prepare_publish_artifacts.sh, scripts/tests/test_publish_images_workflow.py, scripts/install/lib/templates/env.standalone, packages/core/**, packages/alliance/**" \
+  .github/workflows/publish-images.yml scripts/release scripts/tests/test_prepare_publish_artifacts.sh scripts/tests/test_publish_images_workflow.py scripts/install/lib/templates/env.standalone packages/core packages/alliance
 
 CHANGED_BACKEND_FILES="$(git diff --name-only "${DIFF_RANGE}" -- backend || true)"
 if [[ -n "${CHANGED_BACKEND_FILES}" ]]; then
