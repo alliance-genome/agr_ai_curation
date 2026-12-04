@@ -408,3 +408,12 @@ def test_flow_catalog_exposes_canonical_projection_schema_for_read_only_discover
     assert "object" in properties["row_source"]["enum"]
     assert "objects" not in properties["row_source"]["enum"]
     assert "key" in plan.detail["json_schema"]["$defs"]["FlowOutputColumnSpec"]["required"]
+
+    from src.schemas.flows import FlowCurationLayout
+
+    layout = next(record for record in records if record.resource_id == "curation_handoff_layout")
+    assert layout.kind == "output_contract"
+    assert layout.selectable is False
+    assert layout.detail["contract_kind"] == "curation_handoff_layout"
+    assert layout.detail["json_schema"] == FlowCurationLayout.model_json_schema()
+    assert "exact" in layout.detail["usage"].lower()

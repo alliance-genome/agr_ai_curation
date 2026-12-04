@@ -70,4 +70,41 @@ describe('node draft save acknowledgements', () => {
     )
     expect(result.current.dirty).toBe(false)
   })
+
+  it('tracks curation_layout edits on curation_handoff nodes and omits it on other nodes', () => {
+    const handoffNode: AgentNode = {
+      id: 'node-handoff',
+      type: 'agent',
+      position: { x: 0, y: 0 },
+      data: {
+        agent_id: 'curation_handoff',
+        agent_display_name: 'Curation Handoff',
+        output_key: 'curation_handoff_output',
+      },
+    }
+    const { result } = renderHook(() => useNodeDraft({
+      node: handoffNode,
+      agentMetadata: {},
+      isTaskInput: false,
+      supportsFileOutputNaming: false,
+    }))
+    expect(result.current.dirty).toBe(false)
+    const layout = {
+      sources: [
+        {
+          source_node_id: 'node_custom',
+          visible_fields: ['object.attribute.name'],
+          hide_rules: [],
+        },
+      ],
+    }
+    act(() => result.current.set('curationLayout', layout))
+    expect(result.current.dirty).toBe(true)
+    expect(result.current.changeSummary).toContain('changed the Curation window layout')
+    expect(result.current.buildPayload()).toMatchObject({ curation_layout: layout })
+    expect(result.current.snapshotPayload()).toMatchObject({ curation_layout: layout })
+
+    const otherHook = setup()
+    expect(otherHook.result.current.buildPayload()).not.toHaveProperty('curation_layout')
+  })
 })

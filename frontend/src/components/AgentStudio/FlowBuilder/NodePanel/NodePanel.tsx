@@ -47,6 +47,7 @@ import {
   isValidationAgentFromMetadata,
 } from '../agentMetadataUtils'
 import type { AgentBrowserRequest, AgentNode, AgentNodeData, OutputBindingView } from '../types'
+import CurationLayoutEditor from './CurationLayoutEditor'
 import OutputFieldEditor from './OutputFieldEditor'
 import type { FlowDefinition, FlowNodeDefinition } from '../types'
 import { flowNodeDataForPersistence, flowNodeTypeForPersistence } from '../types'
@@ -415,6 +416,30 @@ function NodePanel({
               }}
             />
           </Section>
+        )}
+
+        {agentId === 'curation_handoff' && (
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+            <CurationLayoutEditor
+              readOnly={readOnly}
+              nodeId={node.id}
+              definition={flowDefinition}
+              value={draft.values.curationLayout}
+              onChange={(layout) => draft.set('curationLayout', layout)}
+            />
+            {!readOnly && onOutputHelp && (
+              <Button
+                sx={{ textTransform: 'none', alignSelf: 'flex-start' }}
+                onClick={() => onOutputHelp(
+                  agentId,
+                  node.data.agent_display_name,
+                  `Help me configure the Curation window layout for the ${node.data.agent_display_name} step in this flow (internal step reference: ${node.id}; use its visible name in your reply). Ask which fields I want to see, in what order, and which records to hide. Inspect the current flow and its earlier source steps before suggesting changes, and propose a Curation window layout update for my review.`,
+                )}
+              >
+                Need help with your layout? Chat with AI
+              </Button>
+            )}
+          </Box>
         )}
 
         {(kind === 'extraction' || kind === 'agent') && (

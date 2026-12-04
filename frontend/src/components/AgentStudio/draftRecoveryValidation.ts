@@ -43,11 +43,19 @@ const attachment = shape({ attachment_id: string, domain_pack_id: string, valida
   enabled: boolean, required: boolean, blocking: boolean, default_enabled: boolean, allow_opt_out: boolean,
   state: oneOf('active', 'under_development'), scope: oneOf('pack', 'object', 'field'),
   curator_label: maybeString, when_off: maybeString, affected_fields: optional(strings), unavailable_reasons: optional(strings) })
+const curationHideRule = shape({ field: string, values: strings })
+const curationLayoutSource = shape({
+  source_node_id: string,
+  visible_fields: optional(nullable(strings)),
+  hide_rules: optional(array(curationHideRule)),
+})
+const curationLayout = shape({ sources: array(curationLayoutSource) })
 const nodeData = shape({ agent_id: string, agent_display_name: string, output_key: string,
   agent_description: maybeString, agent_revision_id: maybeString, execution_receipt: optional(nullable(receipt)),
   task_instructions: maybeString, step_goal: maybeString, custom_instructions: maybeString,
   prompt_version: optional(nullable(number)), include_evidence: optional(nullable(boolean)), output_filename_template: maybeString,
-  export_execution_mode: optional(oneOf('ai', 'direct')), projection_plan: optional(nullable(object)), validation_attachments: optional(array(attachment)) })
+  export_execution_mode: optional(oneOf('ai', 'direct')), projection_plan: optional(nullable(object)),
+  curation_layout: optional(nullable(curationLayout)), validation_attachments: optional(array(attachment)) })
 const definition = shape({ version: oneOf('1.1'), entry_node_id: string, task_instructions_default_only: optional(nullable(boolean)),
   nodes: array(shape({ id: string, type: oneOf('agent', 'decision', 'output', 'task_input'), position: shape({ x: number, y: number }), data: nodeData })),
   edges: array(shape({ id: string, source: string, target: string, role: optional(oneOf('control_flow', 'output_attachment', 'validation_attachment')),

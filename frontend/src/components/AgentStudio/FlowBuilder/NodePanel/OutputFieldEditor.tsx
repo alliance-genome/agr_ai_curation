@@ -1,5 +1,3 @@
-import { sha256 } from '@noble/hashes/sha2.js'
-import { canonicalAuthoringJson } from '../../authoringContext'
 import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import {
   Alert,
@@ -28,11 +26,15 @@ import {
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
 import CloseIcon from '@mui/icons-material/Close'
-import { validateFlowDraft } from '@/services/agentStudioService'
-import type { FlowDraftValidationResponse } from '@/services/agentStudioService'
 import type { FlowDefinition, OutputBindingView } from '../types'
+import {
+  loadFlowFieldCatalog,
+  moveListItem,
+  VALUE_TYPE_LABELS,
+  type FlowFieldCatalogMap,
+} from './fieldCatalogUtils'
 
-type Catalog = NonNullable<FlowDraftValidationResponse['projection_fields_by_node']>
+type Catalog = FlowFieldCatalogMap
 interface Column { key: string; header: string; field_ref: string; source_node_id: string }
 interface Props {
   readOnly?: boolean
@@ -42,22 +44,6 @@ interface Props {
   binding?: OutputBindingView
   value: Record<string, unknown> | null
   onChange: (value: Record<string, unknown> | null) => void
-}
-
-const VALUE_TYPE_LABELS: Record<string, string> = {
-  string: 'Text',
-  integer: 'Whole number',
-  number: 'Decimal number',
-  boolean: 'Yes or no',
-  object: 'Answer with parts',
-  list: 'List',
-  array: 'List',
-  enum: 'Choice',
-  float: 'Decimal number',
-  curie: 'Identifier',
-  identifier: 'Identifier',
-  object_ref: 'Reference to an item',
-  field_ref: 'Reference to a detail',
 }
 
 export default function OutputFieldEditor({ format, definition, binding, value, onChange, direct = false, readOnly = false }: Props) {
@@ -105,10 +91,8 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
       source_node_id: typeof column?.source_node_id === 'string' ? column.source_node_id : '',
     })) : [])
     try {
-      const digest = sha256(new TextEncoder().encode(canonicalAuthoringJson(definition)))
-      const fingerprint = `sha256:${Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
-      const result = await validateFlowDraft(definition, 'pre_apply', fingerprint, fingerprint)
-      if (generation === request.current) setCatalog(result.projection_fields_by_node || {})
+      const loadedCatalog = await loadFlowFieldCatalog(definition)
+      if (generation === request.current) setCatalog(loadedCatalog)
     } catch {
       if (generation === request.current) setError('The source fields could not be loaded. Close this window and try again.')
     } finally { if (generation === request.current) setLoading(false) }
@@ -119,7 +103,7 @@ export default function OutputFieldEditor({ format, definition, binding, value, 
       : [...current, { key: `${source}:${ref}`, header: label, field_ref: ref, source_node_id: source }])
   }
   function move(index: number, delta: number) {
-    setColumns((current) => { const next = [...current]; [next[index], next[index + delta]] = [next[index + delta], next[index]]; return next })
+    setColumns((current) => moveListItem(current, index, delta))
   }
   function done() {
     if (readOnly) return

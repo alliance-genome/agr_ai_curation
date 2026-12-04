@@ -2713,3 +2713,496 @@ def test_all_topology_sections_preserve_exact_contents_across_pages():
         expected = handler(section=section)
         assert expected["complete"] is True
         assert [item["value"] for item in items if item["section"] == section] == expected["items"]
+
+
+def _curation_handoff_flow(curation_layout=None):
+    return {
+        "flow_name": "Widget Review Flow",
+        "flow_description": "Extract widgets and prepare curation sessions.",
+        "flow_draft_fingerprint": "sha256:" + ("a" * 64),
+        "version": "1.1",
+        "entry_node_id": "task",
+        "nodes": [
+            {
+                "id": "task",
+                "type": "task_input",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "agent_id": "task_input",
+                    "agent_display_name": "Initial Instructions",
+                    "output_key": "task_input",
+                    "task_instructions": "Extract widgets from this paper.",
+                },
+            },
+            {
+                "id": "builtin",
+                "type": "agent",
+                "position": {"x": 0, "y": 100},
+                "data": {
+                    "agent_id": "pdf_extraction",
+                    "agent_display_name": "Built-in Extractor",
+                    "output_key": "builtin_out",
+                },
+            },
+            {
+                "id": "custom_extract",
+                "type": "agent",
+                "position": {"x": 0, "y": 200},
+                "data": {
+                    "agent_id": "ca_widget_extractor",
+                    "agent_display_name": "Widget Extractor",
+                    "output_key": "widget_out",
+                },
+            },
+            {
+                "id": "handoff",
+                "type": "agent",
+                "position": {"x": 0, "y": 300},
+                "data": {
+                    "agent_id": "curation_handoff",
+                    "agent_display_name": "Curation Handoff",
+                    "output_key": "curation_handoff_output",
+                    **({"curation_layout": curation_layout} if curation_layout is not None else {}),
+                },
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "task", "target": "builtin", "role": "control_flow"},
+            {"id": "e2", "source": "builtin", "target": "custom_extract", "role": "control_flow"},
+            {"id": "e3", "source": "custom_extract", "target": "handoff", "role": "control_flow"},
+        ],
+    }
+
+
+def _curation_handoff_catalogs():
+    return {
+        "builtin": {
+            "execution_receipt": None,
+            "curation_layout_supported": False,
+            "curation_layout_unsupported_reason": (
+                "Not available for built-in agents yet. This step keeps its full view."
+            ),
+            "fields": [],
+        },
+        "custom_extract": {
+            "execution_receipt": None,
+            "schema_fingerprint": "sha256:widget-schema",
+            "curation_layout_supported": True,
+            "fields": [
+                {
+                    "ref": "object.attribute.widget_names",
+                    "profile_path": "attributes.widget_names",
+                    "label": "Widget names",
+                    "value_type": "string",
+                    "schema_kind": "string",
+                    "array_depth": 0,
+                    "required": True,
+                    "nullable": False,
+                    "enum_values": [],
+                    "curation_column_eligible": True,
+                    "curation_rule_eligible": True,
+                    "curation_locked": True,
+                    "curation_lock_reason": "Required field",
+                },
+                {
+                    "ref": "object.attribute.source",
+                    "profile_path": "attributes.source",
+                    "label": "Source",
+                    "value_type": "string",
+                    "schema_kind": "string",
+                    "array_depth": 0,
+                    "required": False,
+                    "nullable": False,
+                    "enum_values": [],
+                    "curation_column_eligible": True,
+                    "curation_rule_eligible": True,
+                    "curation_locked": False,
+                    "curation_lock_reason": None,
+                },
+                {
+                    "ref": "object.attribute.widget_type",
+                    "profile_path": "attributes.widget_type",
+                    "label": "Widget type",
+                    "value_type": "string",
+                    "schema_kind": "enum",
+                    "array_depth": 0,
+                    "required": True,
+                    "nullable": True,
+                    "enum_values": ["Standard", "Archived", "Experimental"],
+                    "curation_column_eligible": True,
+                    "curation_rule_eligible": True,
+                    "curation_locked": False,
+                    "curation_lock_reason": None,
+                },
+            ],
+        },
+    }
+
+
+def test_curation_layout_inspection_across_topology_node_and_projection_tool(monkeypatch):
+    from types import SimpleNamespace
+
+    layout = {
+        "sources": [
+            {
+                "source_node_id": "custom_extract",
+                "visible_fields": ["object.attribute.source", "object.attribute.widget_names"],
+                "hide_rules": [{"field": "object.attribute.widget_type", "values": ["Archived"]}],
+            }
+        ]
+    }
+    flow_tools.set_current_flow_context(_curation_handoff_flow(curation_layout=layout))
+
+    node = flow_tools._get_current_flow_node_handler()(node_id="handoff")
+    assert node["success"] is True
+    assert "curation_layout" not in node["scalar_configuration"]
+    assert node["detail_availability"]["curation_layout"] is True
+
+    topo = flow_tools._get_current_flow_topology_handler()(section="curation_handoffs")
+    assert topo["success"] is True
+    assert topo["items"] == [
+        {
+            "handoff_node_id": "handoff",
+            "has_curation_layout": True,
+            "curation_layout": layout,
+            "earlier_control_node_ids": ["task", "builtin", "custom_extract"],
+        }
+    ]
+
+    catalogs = _curation_handoff_catalogs()
+    monkeypatch.setattr(
+        flow_tools,
+        "_validate_exact_flow_for_current_user",
+        lambda *_a, **_k: SimpleNamespace(projection_fields_by_node=catalogs, findings=[]),
+    )
+
+    inspect = flow_tools._get_current_flow_projection_plan_handler()
+    source_fields = inspect(node_id="handoff", view="source_fields")
+    assert source_fields["success"] is True
+    payload = json.loads(source_fields["content"])
+    assert payload["curation_layout"] == layout
+    assert [step["source_node_id"] for step in payload["source_steps"]] == ["builtin", "custom_extract"]
+    assert payload["sources"]["builtin"]["curation_layout_supported"] is False
+    assert payload["sources"]["custom_extract"]["curation_layout_supported"] is True
+    assert payload["sources"]["custom_extract"]["fields"][0]["curation_locked"] is True
+
+    complete = inspect(node_id="handoff", view="complete_plan")
+    assert complete["success"] is True
+    assert json.loads(complete["content"]) == layout
+
+    rule_values = inspect(node_id="handoff", field="sources", section="/0/hide_rules/0/values")
+    assert rule_values["success"] is True
+    assert json.loads(rule_values["content"]) == ["Archived"]
+
+
+def test_propose_flow_draft_update_validates_curation_layout(monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from src.lib.flows.curation_layout import validate_curation_layout_against_catalogs
+    from src.schemas.flows import FlowDefinition
+
+    flow = _curation_handoff_flow()
+    flow_tools.set_workflow_user_context(11)
+    flow_tools.set_current_flow_context(flow)
+    catalogs = _curation_handoff_catalogs()
+
+    def validate(definition, *, phase, **kwargs):
+        parsed = FlowDefinition.model_validate(definition)
+        findings = validate_curation_layout_against_catalogs(parsed, catalogs)
+        return SimpleNamespace(
+            candidate=parsed,
+            valid=not findings,
+            findings=findings,
+            projection_fields_by_node=deepcopy(catalogs),
+        )
+
+    monkeypatch.setattr(flow_tools, "_validate_exact_flow_for_current_user", validate)
+    propose = flow_tools._propose_flow_draft_update_handler()
+
+    valid_layout = {
+        "sources": [
+            {
+                "source_node_id": "custom_extract",
+                "visible_fields": [
+                    "object.attribute.source",
+                    "object.attribute.widget_names",
+                ],
+                "hide_rules": [
+                    {
+                        "field": "object.attribute.widget_type",
+                        "values": ["Archived", "Experimental"],
+                    }
+                ],
+            }
+        ]
+    }
+    accepted = propose(
+        base_draft_fingerprint=flow["flow_draft_fingerprint"],
+        operations=[
+            {
+                "operation": "update_step",
+                "node_id": "handoff",
+                "curation_layout": valid_layout,
+            }
+        ],
+        change_summary="Configure Curation window layout",
+    )
+    assert accepted["success"] is True
+    assert accepted["pending_user_approval"] is True
+    handoff_node = next(
+        n for n in accepted["candidate"]["flow_definition"]["nodes"] if n["id"] == "handoff"
+    )
+    assert handoff_node["data"]["curation_layout"] == valid_layout
+
+    # Reject unavailable enum choice
+    invalid_choice = propose(
+        base_draft_fingerprint=flow["flow_draft_fingerprint"],
+        reset_candidate=True,
+        operations=[
+            {
+                "operation": "update_step",
+                "node_id": "handoff",
+                "curation_layout": {
+                    "sources": [
+                        {
+                            "source_node_id": "custom_extract",
+                            "visible_fields": None,
+                            "hide_rules": [
+                                {
+                                    "field": "object.attribute.widget_type",
+                                    "values": ["Removed Choice"],
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        ],
+        change_summary="Invalid choice rule",
+    )
+    assert invalid_choice["pending_user_approval"] is False
+    assert any(
+        finding["code"] == "curation_layout_choice_unavailable"
+        for finding in invalid_choice["findings"]
+    )
+
+    # Reject removing a locked field
+    removed_locked = propose(
+        base_draft_fingerprint=flow["flow_draft_fingerprint"],
+        reset_candidate=True,
+        operations=[
+            {
+                "operation": "update_step",
+                "node_id": "handoff",
+                "curation_layout": {
+                    "sources": [
+                        {
+                            "source_node_id": "custom_extract",
+                            "visible_fields": ["object.attribute.source"],
+                            "hide_rules": [],
+                        }
+                    ]
+                },
+            }
+        ],
+        change_summary="Remove locked field",
+    )
+    assert removed_locked["pending_user_approval"] is False
+    assert any(
+        finding["code"] == "curation_layout_locked_field_removed"
+        for finding in removed_locked["findings"]
+    )
+
+    # Reject naming a built-in step
+    builtin_source = propose(
+        base_draft_fingerprint=flow["flow_draft_fingerprint"],
+        reset_candidate=True,
+        operations=[
+            {
+                "operation": "update_step",
+                "node_id": "handoff",
+                "curation_layout": {
+                    "sources": [
+                        {
+                            "source_node_id": "builtin",
+                            "visible_fields": None,
+                            "hide_rules": [],
+                        }
+                    ]
+                },
+            }
+        ],
+        change_summary="Built-in layout",
+    )
+    assert builtin_source["pending_user_approval"] is False
+    assert any(
+        finding["code"] == "curation_layout_unsupported_source"
+        for finding in builtin_source["findings"]
+    )
+
+
+def test_studio_guide_and_prompt_cover_curation_layout_and_preserve_cascade_retirement():
+    from pathlib import Path
+    from src.lib.agent_studio import studio_guide
+
+    guide_path = Path(flow_tools.__file__).resolve().parent / "studio_guide_core.md"
+    guide_text = guide_path.read_text(encoding="utf-8")
+
+    # Preserve cascade-retirement wording in review_history
+    assert "Supporting records used only by the removed records leave the results in the same action" in guide_text
+    assert "Restoring a parent brings back the supporting records removed with it in that action." in guide_text
+
+    # Confirm Curation window layout guidance in flow_design topic
+    topics = {t.topic_id: t.content for t in studio_guide.split_studio_guide_topics(guide_text, source="test")[1]}
+    flow_design = topics["flow_design"]
+    assert "curation_handoff_layout" in flow_design
+    assert "update_step.curation_layout" in flow_design
+    assert "Custom instructions on `curation_handoff` still do nothing" in flow_design
+    assert "BDSC" in flow_design
+
+
+def test_proposal_candidate_payload_preserves_curation_layout_nulls_and_defaults():
+    from src.schemas.flows import FlowDefinition
+
+    saved = FlowDefinition.model_validate(
+        {
+            "version": "1.1",
+            "entry_node_id": "task",
+            "nodes": [
+                {
+                    "id": "task",
+                    "type": "task_input",
+                    "position": {"x": 0, "y": 0},
+                    "data": {
+                        "agent_id": "task_input",
+                        "agent_display_name": "Instructions",
+                        "output_key": "task_input",
+                        "task_instructions": "Extract widgets.",
+                    },
+                },
+                {
+                    "id": "custom_extract",
+                    "type": "agent",
+                    "position": {"x": 0, "y": 100},
+                    "data": {
+                        "agent_id": "ca_widget_extractor",
+                        "agent_display_name": "Widget Extractor",
+                        "output_key": "widget_out",
+                    },
+                },
+                {
+                    "id": "handoff",
+                    "type": "agent",
+                    "position": {"x": 0, "y": 200},
+                    "data": {
+                        "agent_id": "curation_handoff",
+                        "agent_display_name": "Curation Handoff",
+                        "output_key": "curation_handoff_output",
+                        "curation_layout": {
+                            "sources": [
+                                {
+                                    "source_node_id": "custom_extract",
+                                    "visible_fields": None,
+                                    "hide_rules": [
+                                        {
+                                            "field": "object.attribute.widget_type",
+                                            "values": ["Archived"],
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": "task", "target": "custom_extract"},
+                {"id": "e2", "source": "custom_extract", "target": "handoff"},
+            ],
+        }
+    ).model_dump(mode="json")
+
+    before = flow_tools._save_equivalent_flow_payload(saved)
+    candidate = flow_tools._proposal_candidate_payload(FlowDefinition.model_validate(saved))
+    assert flow_tools._exact_flow_diff(before, candidate) == []
+    handoff_layout = candidate["nodes"][2]["data"]["curation_layout"]
+    assert handoff_layout["sources"][0]["visible_fields"] is None
+    assert handoff_layout["sources"][0]["hide_rules"] == [
+        {"field": "object.attribute.widget_type", "values": ["Archived"]}
+    ]
+
+    # Omitted hide_rules and omitted visible_fields serialize canonically with defaults
+    omitted_defaults = FlowDefinition.model_validate(
+        {
+            **saved,
+            "nodes": [
+                *saved["nodes"][:2],
+                {
+                    **saved["nodes"][2],
+                    "data": {
+                        **saved["nodes"][2]["data"],
+                        "curation_layout": {
+                            "sources": [
+                                {
+                                    "source_node_id": "custom_extract",
+                                    "visible_fields": ["object.attribute.widget_names"],
+                                }
+                            ]
+                        },
+                    },
+                },
+            ],
+        }
+    )
+    omitted_candidate = flow_tools._proposal_candidate_payload(omitted_defaults)
+    source_entry = omitted_candidate["nodes"][2]["data"]["curation_layout"]["sources"][0]
+    assert source_entry["visible_fields"] == ["object.attribute.widget_names"]
+    assert source_entry["hide_rules"] == []
+
+    # Sparse recovered baseline (omitting both visible_fields and hide_rules) produces zero diff
+    sparse_baseline = {
+        **saved,
+        "nodes": [
+            *saved["nodes"][:2],
+            {
+                **saved["nodes"][2],
+                "data": {
+                    **saved["nodes"][2]["data"],
+                    "curation_layout": {
+                        "sources": [
+                            {"source_node_id": "custom_extract"},
+                        ]
+                    },
+                },
+            },
+        ],
+    }
+    sparse_before = flow_tools._save_equivalent_flow_payload(sparse_baseline)
+    sparse_candidate = flow_tools._proposal_candidate_payload(
+        FlowDefinition.model_validate(sparse_baseline)
+    )
+    assert flow_tools._exact_flow_diff(sparse_before, sparse_candidate) == []
+    assert sparse_before["nodes"][2]["data"]["curation_layout"] == {
+        "sources": [
+            {
+                "source_node_id": "custom_extract",
+                "visible_fields": None,
+                "hide_rules": [],
+            }
+        ]
+    }
+
+
+def test_curation_layout_tool_schema_inlines_strict_contract_without_unresolved_refs():
+    schema = flow_tools._curation_layout_tool_schema()
+    assert "anyOf" in schema
+    assert {"type": "null"} in schema["anyOf"]
+    object_branch = next(branch for branch in schema["anyOf"] if branch.get("type") == "object")
+    assert "$defs" not in object_branch
+    assert "$ref" not in json.dumps(schema)
+    assert object_branch["additionalProperties"] is False
+    source_schema = object_branch["properties"]["sources"]["items"]
+    assert source_schema["additionalProperties"] is False
+    rule_schema = source_schema["properties"]["hide_rules"]["items"]
+    assert rule_schema["additionalProperties"] is False
+    assert set(rule_schema["properties"]) == {"field", "values"}

@@ -57,6 +57,7 @@ Start here for new developers:
 | [COMPACT_VALIDATOR_DECISIONS.md](guides/COMPACT_VALIDATOR_DECISIONS.md) | Model-owned scientific decisions, runtime-owned source facts and canonical validator assembly |
 | [SAVED_FLOW_CATALOG_GATE.md](guides/SAVED_FLOW_CATALOG_GATE.md) | Historical saved-flow fixtures and catalog-change regression gate |
 | [GENERIC_PROFILE_REVISIONS.md](guides/GENERIC_PROFILE_REVISIONS.md) | Closed generic profile contracts, immutable executable custom-agent revisions, output transitions, authorization, and migration |
+| [CURATION_WINDOW_LAYOUT.md](guides/CURATION_WINDOW_LAYOUT.md) | Configurable Curation window column order and exact-match row hide rules on Curation Handoff steps |
 | [GENE_EXPRESSION_0_7_0.md](guides/GENE_EXPRESSION_0_7_0.md) | Gene Expression 0.7.0 release contract: LinkML pin, fixtures, validation behavior, export handoff, known limitations, and non-Alliance domain-pack pattern |
 | [TEST_STRATEGY.md](TEST_STRATEGY.md) | Docker-first test commands plus domain-envelope contract, LinkML, live DB, fixture, and release-gate expectations |
 | [ADDING_NEW_AGENT.md](guides/ADDING_NEW_AGENT.md) | Add agent bundles for runtime packages or source-checkout shipped-package maintenance |

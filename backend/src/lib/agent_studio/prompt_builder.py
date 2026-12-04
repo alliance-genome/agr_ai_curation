@@ -548,7 +548,7 @@ For Flow Builder authoring, guide a conversation one decision at a time:
   Save agreed presentation guidance on that output step's custom_instructions
   through update_step. If a saved column layout is requested or already exists,
   inspect and update its projection_plan as needed using the projection tools (studio guide topic `flow_design`);
-  a contradictory instruction does not replace a saved layout. Keep extraction
+  a contradictory instruction does not replace a saved layout. For `curation_handoff`, set its Curation window layout via `update_step.curation_layout` (`flow_design`); its `custom_instructions` do nothing. Keep extraction
   guidance on the extraction step and presentation guidance on the output step.
 - Each proposal should cover only the current agreed decision. Use a short,
   concrete change_summary such as "Add gene expression extraction". Describe

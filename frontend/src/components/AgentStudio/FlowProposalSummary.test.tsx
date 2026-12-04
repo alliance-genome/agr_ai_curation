@@ -79,6 +79,138 @@ describe('FlowProposalSummary', () => {
     expect(screen.getByText('Remove download columns: Tissue')).toBeVisible()
   })
 
+  it('summarizes Curation window layout updates with visible fields and hide rules', () => {
+    const layout = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: ['object.attribute.associated_item', 'object.attribute.widget_names'],
+          hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived', 'Experimental'] }],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before: null, after: layout },
+    ])
+    change.candidate.flow_definition.nodes.push({
+      id: 'handoff',
+      type: 'agent',
+      position: { x: 0, y: 120 },
+      data: {
+        agent_id: 'curation_handoff',
+        agent_display_name: 'Curation Handoff',
+        output_key: 'curation_handoff_output',
+        curation_layout: layout,
+      },
+    })
+    render(<FlowProposalSummary proposal={change} />)
+    expect(screen.getByText('Update Curation Handoff')).toBeVisible()
+    expect(
+      screen.getByText('Curation window layout (Gene expression): show fields in order: Associated item, Widget names'),
+    ).toBeVisible()
+    expect(
+      screen.getByText('Hide records from Gene expression where Widget type is "Archived" or "Experimental"'),
+    ).toBeVisible()
+  })
+
+  it('summarizes removed sources, removed hide rules, and Object-only empty visible_fields', () => {
+    const before = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: ['object.attribute.widget_names'],
+          hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived'] }],
+        },
+        {
+          source_node_id: 'extract_b',
+          visible_fields: ['object.attribute.source'],
+          hide_rules: [],
+        },
+      ],
+    }
+    const after = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: [],
+          hide_rules: [],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before, after },
+    ])
+    change.candidate.flow_definition.nodes.push(
+      {
+        id: 'extract_b',
+        type: 'agent',
+        position: { x: 0, y: 60 },
+        data: {
+          agent_id: 'ca_second',
+          agent_display_name: 'Second Extractor',
+          output_key: 'second_out',
+        },
+      },
+      {
+        id: 'handoff',
+        type: 'agent',
+        position: { x: 0, y: 120 },
+        data: {
+          agent_id: 'curation_handoff',
+          agent_display_name: 'Curation Handoff',
+          output_key: 'curation_handoff_output',
+          curation_layout: after,
+        },
+      },
+    )
+    render(<FlowProposalSummary proposal={change} />)
+    expect(screen.getByText('Curation window layout (Second Extractor): show all records and fields')).toBeVisible()
+    expect(screen.getByText('Curation window layout (Gene expression): show Object column only')).toBeVisible()
+    expect(screen.getByText('Remove hide rules for Gene expression; show all records')).toBeVisible()
+  })
+
+  it('summarizes removed hide-rule values on the same field alongside surviving values', () => {
+    const before = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: null,
+          hide_rules: [{ field: 'object.attribute.status', values: ['Archived', 'Draft'] }],
+        },
+      ],
+    }
+    const after = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: null,
+          hide_rules: [{ field: 'object.attribute.status', values: ['Draft'] }],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before, after },
+    ])
+    change.candidate.flow_definition.nodes.push({
+      id: 'handoff',
+      type: 'agent',
+      position: { x: 0, y: 120 },
+      data: {
+        agent_id: 'curation_handoff',
+        agent_display_name: 'Curation Handoff',
+        output_key: 'curation_handoff_output',
+        curation_layout: after,
+      },
+    })
+    render(<FlowProposalSummary proposal={change} />)
+    expect(
+      screen.getByText('Stop hiding records from Gene expression where Status is "Archived"'),
+    ).toBeVisible()
+    expect(
+      screen.getByText('Hide records from Gene expression where Status is "Draft"'),
+    ).toBeVisible()
+  })
+
 })
 
 
