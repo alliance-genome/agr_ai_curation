@@ -24,6 +24,21 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function makeReadyViewerFile(displayName: string, fileId = '55555555-5555-5555-5555-555555555555') {
+  return {
+    file_id: fileId,
+    role: 'supplement' as const,
+    display_name: displayName,
+    display_mode: 'text' as const,
+    status: 'ready' as const,
+    tab_order: 1,
+    page_count: null,
+    content_url: null,
+    download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/${fileId}/download`,
+    text_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/${fileId}/text`,
+  };
+}
+
 function makeUploadOptions(
   overrides: Partial<SupplementUploadOptionsResponse> = {},
 ): SupplementUploadOptionsResponse {
@@ -204,7 +219,7 @@ describe('UploadSupplementDialog', () => {
       provider: 'abc_literature',
       provider_file_id: 'abc-file-9',
       warnings: [],
-      file: null,
+      file: makeReadyViewerFile('Table_S1.csv'),
     };
 
     vi.stubGlobal(
@@ -313,7 +328,7 @@ describe('UploadSupplementDialog', () => {
               provider: null,
               provider_file_id: null,
               warnings: ['few_characters:42'],
-              file: null,
+              file: makeReadyViewerFile('notes.md'),
             },
             201,
           );
@@ -438,7 +453,7 @@ describe('UploadSupplementDialog', () => {
               provider: null,
               provider_file_id: null,
               warnings: [],
-              file: null,
+              file: makeReadyViewerFile('Table_S2.tsv'),
             },
             201,
           );
@@ -515,7 +530,7 @@ describe('UploadSupplementDialog', () => {
               provider: null,
               provider_file_id: null,
               warnings: [],
-              file: null,
+              file: makeReadyViewerFile('Table_S2.tsv'),
             },
             201,
           );
@@ -612,5 +627,199 @@ describe('UploadSupplementDialog', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears native input value on selection and rejects dropped folders and multi-file drops', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(makeUploadOptions())),
+    );
+
+    renderDialog();
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+
+    const input = screen.getByLabelText('Choose supplemental file') as HTMLInputElement;
+    const dropzone = screen.getByTestId('supplement-upload-dropzone');
+
+    // Choose A via picker -> native input.value is cleared immediately so A can be picked again later.
+    const fileA = new File(['a,b\n1,2\n'], 'File_A.csv', { type: 'text/csv' });
+    fireEvent.change(input, { target: { files: [fileA] } });
+    expect(input.value).toBe('');
+    expect(screen.getByTestId('selected-supplement-file')).toHaveTextContent('File_A.csv');
+
+    // Drop B -> replaces selection with B.
+    const fileB = new File(['x,y\n3,4\n'], 'File_B.csv', { type: 'text/csv' });
+    fireEvent.drop(dropzone, { dataTransfer: { files: [fileB], items: [] } });
+    expect(screen.getByTestId('selected-supplement-file')).toHaveTextContent('File_B.csv');
+
+    // Choose A again -> updates cleanly back to A.
+    fireEvent.change(input, { target: { files: [fileA] } });
+    expect(screen.getByTestId('selected-supplement-file')).toHaveTextContent('File_A.csv');
+
+    // Drop a folder -> clears selected file and shows folder refusal.
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [new File([], 'my-folder')],
+        items: [{ webkitGetAsEntry: () => ({ isDirectory: true }) }],
+      },
+    });
+    expect(
+      screen.getByText('Folders cannot be uploaded. Please drop a single supported file.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('selected-supplement-file')).not.toBeInTheDocument();
+
+    // Select a valid file again, then drop multiple files -> clears selection and shows single-file refusal.
+    fireEvent.change(input, { target: { files: [fileA] } });
+    expect(screen.getByTestId('selected-supplement-file')).toHaveTextContent('File_A.csv');
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [fileA, fileB],
+        items: [],
+      },
+    });
+    expect(screen.getByText('Please drop one file at a time.')).toBeInTheDocument();
+    expect(screen.queryByTestId('selected-supplement-file')).not.toBeInTheDocument();
+  });
+
+  it('persists server-returned eligibleGroups across error clearing on unauthorized_group / multiple_active_groups recovery', async () => {
+    const submissions: Array<{ saveToProvider: string | null; groupId: string | null }> = [];
+    let attempt = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === UPLOAD_OPTIONS_URL) {
+          return jsonResponse(makeUploadOptions());
+        }
+        if (url === UPLOAD_URL && init?.method === 'POST') {
+          attempt += 1;
+          const formData = init.body as FormData;
+          submissions.push({
+            saveToProvider: (formData.get('save_to_provider') as string | null) ?? null,
+            groupId: (formData.get('group_id') as string | null) ?? null,
+          });
+          if (attempt === 1) {
+            return jsonResponse(
+              {
+                detail: {
+                  error: 'unauthorized_group',
+                  code: 'unauthorized_group',
+                  message: 'Your WB group is not authorized here; choose another eligible group.',
+                  can_retry_local_only: false,
+                  eligible_groups: ['FB', 'ZFIN'],
+                },
+              },
+              403,
+            );
+          }
+          return jsonResponse(
+            {
+              status: 'ready',
+              conversion_source: 'local_markdown',
+              saved_to_provider: true,
+              provider: 'abc_literature',
+              provider_file_id: 'abc-zfin-1',
+              warnings: [],
+              file: makeReadyViewerFile('Table_S3.csv'),
+            },
+            201,
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    renderDialog();
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    chooseFile(new File(['a,b\n1,2\n'], 'Table_S3.csv', { type: 'text/csv' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
+
+    // Server returned updated eligible_groups ['FB', 'ZFIN']: Select appears, selectedGroup resets to ''.
+    expect(
+      await screen.findByText('Your WB group is not authorized here; choose another eligible group.'),
+    ).toBeInTheDocument();
+    const groupSelect = screen.getByRole('combobox', { name: 'Group' });
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
+
+    // Choosing 'ZFIN' clears uploadError WITHOUT causing the Group Select to vanish.
+    await userEvent.click(groupSelect);
+    await userEvent.click(await screen.findByRole('option', { name: 'ZFIN' }));
+    expect(screen.getByRole('combobox', { name: 'Group' })).toHaveTextContent('ZFIN');
+    expect(screen.queryByText(/not authorized/)).not.toBeInTheDocument();
+
+    // Submitting sends the newly selected group_id 'ZFIN'.
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
+    expect(
+      await screen.findByText(/"Table_S3\.csv" was added to this paper\. Also saved to ABC\./),
+    ).toBeInTheDocument();
+    expect(submissions).toEqual([
+      { saveToProvider: 'true', groupId: 'WB' },
+      { saveToProvider: 'true', groupId: 'ZFIN' },
+    ]);
+  });
+
+  it('suppresses the redundant import_in_progress disabled banner after 202 Accepted when upload-options refetches', async () => {
+    let optionsCalls = 0;
+    const acceptedResponse: SupplementUploadResponse = {
+      status: 'processing',
+      conversion_source: 'local_pdfx',
+      saved_to_provider: false,
+      provider: null,
+      provider_file_id: null,
+      warnings: [],
+      job_id: 'job-202-banner',
+      job: {
+        job_id: 'job-202-banner',
+        document_id: DOCUMENT_ID,
+        user_id: 7,
+        filename: 'Supp.pdf',
+        status: 'running',
+        current_stage: 'adding_supplements',
+        progress_percentage: 10,
+        message: 'Processing Supp.pdf',
+        cancel_requested: false,
+        error_message: null,
+        metadata: { job_kind: 'supplement_add' },
+        created_at: '2026-12-04T18:00:00Z',
+        updated_at: '2026-12-04T18:00:00Z',
+        completed_at: null,
+      },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === UPLOAD_OPTIONS_URL) {
+          optionsCalls += 1;
+          return jsonResponse(
+            optionsCalls === 1
+              ? makeUploadOptions()
+              : makeUploadOptions({
+                  can_upload: false,
+                  upload_disabled_reason: 'import_in_progress',
+                }),
+          );
+        }
+        if (url === UPLOAD_URL && init?.method === 'POST') {
+          return jsonResponse(acceptedResponse, 202);
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    renderDialog();
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    chooseFile(new File(['%PDF-1.4'], 'Supp.pdf', { type: 'application/pdf' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
+
+    expect(
+      await screen.findByText(/"Supp\.pdf" was accepted and is processing in the background/),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(optionsCalls).toBe(2));
+    expect(
+      screen.queryByText("This paper's import is still running. You can add or remove files when it has finished."),
+    ).not.toBeInTheDocument();
   });
 });

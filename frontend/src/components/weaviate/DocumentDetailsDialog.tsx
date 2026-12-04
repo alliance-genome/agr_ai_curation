@@ -364,6 +364,9 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
         queryKey: ['document', documentId],
         refetchType: 'none',
       });
+      void queryClient.invalidateQueries({
+        queryKey: paperUploadOptionsQueryKey(documentId),
+      });
       void refetch();
     });
   }, [documentId, open, queryClient, refetch]);

@@ -1693,6 +1693,9 @@ describe('DocumentDetailsDialog', () => {
           queryKey: ['document', 'doc-provider'],
           refetchType: 'none',
         });
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['paper-upload-options', 'doc-provider'],
+        });
       } finally {
         invalidateSpy.mockRestore();
       }

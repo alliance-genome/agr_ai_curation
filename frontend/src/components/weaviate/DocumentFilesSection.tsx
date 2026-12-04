@@ -738,11 +738,13 @@ function NonProviderActiveJobsPart({
   open,
   pollIntervalMs,
   onBusyChange,
+  onActiveJobChange,
 }: {
   documentId: string
   open: boolean
   pollIntervalMs: number
   onBusyChange: (busy: boolean) => void
+  onActiveJobChange: (job: PdfProcessingJob | null) => void
 }) {
   const activeJobsQuery = useQuery({
     queryKey: paperActiveJobsQueryKey(documentId),
@@ -755,11 +757,13 @@ function NonProviderActiveJobsPart({
         return false
       }
       const jobs = query.state.data
-      const hasActive =
-        query.state.status === 'success'
-        && Array.isArray(jobs)
-        && jobs.some((job) => isActivePdfJobStatus(job.status))
-      return hasActive ? pollIntervalMs : false
+      const active =
+        query.state.status === 'success' && Array.isArray(jobs)
+          ? (jobs.find((job) => isActivePdfJobStatus(job.status)) ?? null)
+          : null
+      // Supplement-add jobs are polled directly by UploadedSupplementJobTracker;
+      // keep fallback polling for non-supplement import jobs only.
+      return active !== null && !isSupplementAddJob(active) ? pollIntervalMs : false
     },
   })
 
@@ -780,11 +784,16 @@ function NonProviderActiveJobsPart({
     onBusyChange(busy)
   }, [busy, onBusyChange])
 
+  useEffect(() => {
+    onActiveJobChange(activeJob)
+  }, [activeJob, onActiveJobChange])
+
   useEffect(() => () => {
     onBusyChange(true)
-  }, [onBusyChange])
+    onActiveJobChange(null)
+  }, [onActiveJobChange, onBusyChange])
 
-  if (activeJob !== null) {
+  if (activeJob !== null && !isSupplementAddJob(activeJob)) {
     return <Alert severity="info">{LIBRARY_ADD_TEXT.importStillRunning}</Alert>
   }
   if (activeJobsQuery.isError) {
@@ -1765,14 +1774,107 @@ function ProviderFilesPart({
       </Alert>
     ) : null
 
+  const trackedProgress = trackedJob
+    ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
+    : null
+  const terminalAddAlertText =
+    isAddTrackedJob && !isTrackedJobActive && (trackedJob.status === 'failed' || trackedJob.status === 'cancelled')
+      ? trackedJob.error_message || trackedJob.message || (trackedJob.status === 'cancelled' ? 'Cancelled' : 'Adding files failed.')
+      : null
+
+  const trackedJobSection = trackedJob ? (
+    isAddTrackedJob ? (
+      <Stack spacing={1} aria-live="polite">
+        <Typography variant="subtitle2">
+          {LIBRARY_ADD_TEXT.addingFilesHeading}
+        </Typography>
+        {isTrackedJobActive ? (
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <CircularProgress size={14} />
+            <Typography variant="body2" color="text.secondary">
+              {trackedJob.message || 'Adding files...'}
+            </Typography>
+          </Stack>
+        ) : terminalAddAlertText ? (
+          <Alert severity={trackedJob.status === 'failed' ? 'warning' : 'info'}>
+            {terminalAddAlertText}
+          </Alert>
+        ) : trackedJob.message ? (
+          <Typography variant="body2" color="text.secondary">
+            {trackedJob.message}
+          </Typography>
+        ) : null}
+        <SupplementFilesList
+          progress={trackedProgress}
+          currentStage={trackedJob.current_stage}
+          providerShortLabel={shortProvider}
+          providerLabel={provider}
+        />
+        {pollError ? (
+          <Alert
+            severity="warning"
+            action={(
+              <Button size="small" color="inherit" onClick={handleRetryPoll}>
+                {TRY_AGAIN_BUTTON_TEXT}
+              </Button>
+            )}
+          >
+            {pollError}
+          </Alert>
+        ) : null}
+      </Stack>
+    ) : (trackedProgress || pollError) ? (
+      <Stack spacing={1}>
+        <SupplementFilesList
+          progress={trackedProgress}
+          currentStage={trackedJob.current_stage}
+          providerShortLabel={shortProvider}
+          providerLabel={provider}
+        />
+        {pollError ? (
+          <Alert
+            severity="warning"
+            action={(
+              <Button size="small" color="inherit" onClick={handleRetryPoll}>
+                {TRY_AGAIN_BUTTON_TEXT}
+              </Button>
+            )}
+          >
+            {pollError}
+          </Alert>
+        ) : null}
+      </Stack>
+    ) : null
+  ) : pollError ? (
+    <Alert
+      severity="warning"
+      action={(
+        <Button size="small" color="inherit" onClick={handleRetryRetainedOrActiveJobs}>
+          {TRY_AGAIN_BUTTON_TEXT}
+        </Button>
+      )}
+    >
+      {pollError}
+    </Alert>
+  ) : null
+
   if (importDisabled) {
-    return activeJobsErrorAlert
+    if (!activeJobsErrorAlert && !trackedJobSection) {
+      return null
+    }
+    return (
+      <Stack spacing={1.5}>
+        {activeJobsErrorAlert}
+        {trackedJobSection}
+      </Stack>
+    )
   }
 
   if (listingQuery.isPending) {
     return (
       <Stack spacing={1.5}>
         {activeJobsErrorAlert}
+        {trackedJobSection}
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
           <CircularProgress size={14} />
           <Typography variant="body2">{`Checking ${provider} for this paper's files...`}</Typography>
@@ -1785,6 +1887,7 @@ function ProviderFilesPart({
     return (
       <Stack spacing={1.5}>
         {activeJobsErrorAlert}
+        {trackedJobSection}
         <Alert
           severity="warning"
           action={
@@ -1808,30 +1911,24 @@ function ProviderFilesPart({
     const text = result.code === 'not_imported_from_provider'
       ? uploadedPaperFilesText(shortProvider)
       : listingRefusalText(result.code, result.httpStatus, provider)
-    if (!text && !activeJobsErrorAlert) {
+    if (!text && !activeJobsErrorAlert && !trackedJobSection) {
       return null
     }
     return (
       <Stack spacing={1.5}>
         {activeJobsErrorAlert}
+        {trackedJobSection}
         {text ? <Alert severity="info">{text}</Alert> : null}
       </Stack>
     )
   }
 
-  const trackedProgress = trackedJob
-    ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
-    : null
   const showRefusalAlert =
     addRefusal !== null
     && !(showImportRunningNotice && addRefusal.code === 'import_in_progress')
   const canRetryAddRefusal = Boolean(
     addRefusal?.retryable && selectedFiles.length > 0 && showTickboxes && !submitting && !isRemovalBusy,
   )
-  const terminalAddAlertText =
-    isAddTrackedJob && !isTrackedJobActive && (trackedJob.status === 'failed' || trackedJob.status === 'cancelled')
-      ? trackedJob.error_message || trackedJob.message || (trackedJob.status === 'cancelled' ? 'Cancelled' : 'Adding files failed.')
-      : null
 
   return (
     <Stack spacing={1.5}>
@@ -1841,81 +1938,7 @@ function ProviderFilesPart({
 
       {activeJobsErrorAlert}
 
-      {trackedJob ? (
-        isAddTrackedJob ? (
-          <Stack spacing={1} aria-live="polite">
-            <Typography variant="subtitle2">
-              {LIBRARY_ADD_TEXT.addingFilesHeading}
-            </Typography>
-            {isTrackedJobActive ? (
-              <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-                <CircularProgress size={14} />
-                <Typography variant="body2" color="text.secondary">
-                  {trackedJob.message || 'Adding files...'}
-                </Typography>
-              </Stack>
-            ) : terminalAddAlertText ? (
-              <Alert severity={trackedJob.status === 'failed' ? 'warning' : 'info'}>
-                {terminalAddAlertText}
-              </Alert>
-            ) : trackedJob.message ? (
-              <Typography variant="body2" color="text.secondary">
-                {trackedJob.message}
-              </Typography>
-            ) : null}
-            <SupplementFilesList
-              progress={trackedProgress}
-              currentStage={trackedJob.current_stage}
-              providerShortLabel={shortProvider}
-              providerLabel={provider}
-            />
-            {pollError ? (
-              <Alert
-                severity="warning"
-                action={(
-                  <Button size="small" color="inherit" onClick={handleRetryPoll}>
-                    {TRY_AGAIN_BUTTON_TEXT}
-                  </Button>
-                )}
-              >
-                {pollError}
-              </Alert>
-            ) : null}
-          </Stack>
-        ) : (trackedProgress || pollError) ? (
-          <Stack spacing={1}>
-            <SupplementFilesList
-              progress={trackedProgress}
-              currentStage={trackedJob.current_stage}
-              providerShortLabel={shortProvider}
-              providerLabel={provider}
-            />
-            {pollError ? (
-              <Alert
-                severity="warning"
-                action={(
-                  <Button size="small" color="inherit" onClick={handleRetryPoll}>
-                    {TRY_AGAIN_BUTTON_TEXT}
-                  </Button>
-                )}
-              >
-                {pollError}
-              </Alert>
-            ) : null}
-          </Stack>
-        ) : null
-      ) : pollError ? (
-        <Alert
-          severity="warning"
-          action={(
-            <Button size="small" color="inherit" onClick={handleRetryRetainedOrActiveJobs}>
-              {TRY_AGAIN_BUTTON_TEXT}
-            </Button>
-          )}
-        >
-          {pollError}
-        </Alert>
-      ) : null}
+      {trackedJobSection}
 
       {showRefusalAlert ? (
         <Alert
@@ -2009,7 +2032,11 @@ export default function DocumentFilesSection({
   const [providerPaperBusy, setProviderPaperBusy] = useState(true)
   const [providerUploadBlocked, setProviderUploadBlocked] = useState(false)
   const [nonProviderPaperBusy, setNonProviderPaperBusy] = useState(true)
+  const [nonProviderActiveJob, setNonProviderActiveJob] = useState<PdfProcessingJob | null>(null)
   const [manualUploadJobBusy, setManualUploadJobBusy] = useState(false)
+  const [nonProviderTrackerLatched, setNonProviderTrackerLatched] = useState(
+    () => !providerLabel && open && getRetainedAddJobId(documentId) !== null,
+  )
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
   const [acceptedUploadJob, setAcceptedUploadJob] = useState<PdfProcessingJob | null>(null)
   const [removalDialog, setRemovalDialog] = useState<RemovalDialogState>(null)
@@ -2051,12 +2078,14 @@ export default function DocumentFilesSection({
     abortAllDownloads()
     setUploadDialogOpen(false)
     setAcceptedUploadJob(null)
+    setNonProviderActiveJob(null)
     setManualUploadJobBusy(false)
+    setNonProviderTrackerLatched(!providerLabel && open && getRetainedAddJobId(documentId) !== null)
     setRemovalDialog(null)
     setRefreshingAfterRemoval(false)
     setDownloadingFileIds(new Set())
     setDownloadError(null)
-  }, [abortAllDownloads, documentId, open])
+  }, [abortAllDownloads, documentId, open, providerLabel])
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(documentId),
@@ -2071,7 +2100,8 @@ export default function DocumentFilesSection({
     () => paperFiles.some((file) => canShowRemoveForFile(file, paperFiles)),
     [paperFiles],
   )
-  const needsNonProviderActiveJobs = !providerLabel && hasRemovableSupplement
+  const needsNonProviderActiveJobs =
+    !providerLabel && (hasRemovableSupplement || (isPaperCompleted && !filesQuery.isPending))
 
   const refreshPaperSurfaces = useCallback(
     async (
@@ -2205,8 +2235,24 @@ export default function DocumentFilesSection({
     [queryClient],
   )
 
+  const handleNonProviderActiveJobChange = useCallback((job: PdfProcessingJob | null) => {
+    setNonProviderActiveJob(job)
+    if (job && isSupplementAddJob(job)) {
+      setNonProviderTrackerLatched(true)
+      setAcceptedUploadJob((current) => {
+        if (current && current.job_id === job.job_id) {
+          return current
+        }
+        if (current && isActivePdfJobStatus(current.status)) {
+          return current
+        }
+        return job
+      })
+    }
+  }, [])
+
   const handleSupplementUploaded = useCallback(
-    (response: SupplementUploadResponse, fileName: string) => {
+    (response: SupplementUploadResponse) => {
       const targetDocumentId = documentId
       const notifyFilesChanged = onFilesChangedRef.current
 
@@ -2219,32 +2265,15 @@ export default function DocumentFilesSection({
         return
       }
 
-      const acceptedJob: PdfProcessingJob | null = response.job
-        ? response.job
-        : response.job_id
-          ? {
-              job_id: response.job_id,
-              document_id: targetDocumentId,
-              user_id: 0,
-              filename: fileName,
-              status: 'pending',
-              current_stage: null,
-              progress_percentage: 0,
-              message: `Processing ${fileName}...`,
-              cancel_requested: false,
-              error_message: null,
-              metadata: { job_kind: 'supplement_add' },
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-              completed_at: null,
-            }
-          : null
-
+      const acceptedJob = response.job ?? null
       if (acceptedJob) {
         if (isActivePdfJobStatus(acceptedJob.status)) {
           setRetainedAddJobId(targetDocumentId, acceptedJob.job_id)
         }
         setAcceptedUploadJob(acceptedJob)
+        if (!providerLabel) {
+          setNonProviderTrackerLatched(true)
+        }
       }
 
       void Promise.allSettled([
@@ -2259,7 +2288,7 @@ export default function DocumentFilesSection({
         dispatchDocumentsListInvalidated(notifyFilesChanged)
       })
     },
-    [documentId, queryClient, refreshPaperSurfaces],
+    [documentId, providerLabel, queryClient, refreshPaperSurfaces],
   )
 
   const runPostRemovalRefresh = useCallback(
@@ -2286,9 +2315,12 @@ export default function DocumentFilesSection({
     : ((needsNonProviderActiveJobs && nonProviderPaperBusy) || manualUploadJobBusy)
   const uploadDisabled =
     isRemovalBusy
-    || (providerLabel ? providerUploadBlocked : manualUploadJobBusy)
+    || (providerLabel
+      ? providerUploadBlocked
+      : (manualUploadJobBusy || nonProviderActiveJob !== null))
   const showNonProviderUploadJobTracker =
-    !providerLabel && (acceptedUploadJob !== null || getRetainedAddJobId(documentId) !== null)
+    !providerLabel
+    && (nonProviderTrackerLatched || acceptedUploadJob !== null || getRetainedAddJobId(documentId) !== null)
   const baseRemovalBlocked =
     !isPaperCompleted
     || activeJobsOrAddBusy
@@ -2705,6 +2737,7 @@ export default function DocumentFilesSection({
             open={open}
             pollIntervalMs={nonProviderPollIntervalMs}
             onBusyChange={setNonProviderPaperBusy}
+            onActiveJobChange={handleNonProviderActiveJobChange}
           />
         ) : null}
         {showNonProviderUploadJobTracker ? (

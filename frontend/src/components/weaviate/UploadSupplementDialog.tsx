@@ -67,7 +67,6 @@ interface UploadErrorState {
   canRetryLocalOnly: boolean;
   isAuthError: boolean;
   attemptedProviderSave: boolean;
-  eligibleGroups: readonly string[];
 }
 
 interface UploadResultState {
@@ -233,6 +232,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saveToProvider, setSaveToProvider] = useState(false);
   const [selectedGroup, setSelectedGroup] = useState('');
+  const [serverEligibleGroups, setServerEligibleGroups] = useState<string[] | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<UploadErrorState | null>(null);
   const [uploadResult, setUploadResult] = useState<UploadResultState | null>(null);
@@ -276,6 +276,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       setValidationError(null);
       setSaveToProvider(false);
       setSelectedGroup('');
+      setServerEligibleGroups(null);
       setUploading(false);
       setUploadError(null);
       setUploadResult(null);
@@ -294,6 +295,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
     setValidationError(null);
     setSaveToProvider(false);
     setSelectedGroup('');
+    setServerEligibleGroups(null);
     setUploading(false);
     setUploadError(null);
     setUploadResult(null);
@@ -331,12 +333,22 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
   const providerShortLabel = providerUpload
     ? resolveUploadProviderShortLabel(providerUpload)
     : DEFAULT_PROVIDER_LABEL;
-  const effectiveEligibleGroups = useMemo(() => {
-    if (uploadError && uploadError.eligibleGroups.length > 0) {
-      return uploadError.eligibleGroups;
+  const effectiveEligibleGroups = useMemo<readonly string[]>(() => {
+    if (serverEligibleGroups !== null) {
+      return serverEligibleGroups;
     }
     return providerUpload?.eligible_groups ?? [];
-  }, [providerUpload?.eligible_groups, uploadError]);
+  }, [providerUpload?.eligible_groups, serverEligibleGroups]);
+
+  useEffect(() => {
+    if (
+      selectedGroup
+      && effectiveEligibleGroups.length > 0
+      && !effectiveEligibleGroups.includes(selectedGroup)
+    ) {
+      setSelectedGroup('');
+    }
+  }, [effectiveEligibleGroups, selectedGroup]);
 
   const requiresGroupChoice =
     Boolean(providerUpload?.supported && providerUpload.available)
@@ -344,7 +356,11 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
     && effectiveEligibleGroups.length > 1;
   const singleGroupLabel =
     providerUpload?.supported && providerUpload.available && effectiveEligibleGroups.length <= 1
-      ? (providerUpload.default_group?.trim() || effectiveEligibleGroups[0] || null)
+      ? (
+          serverEligibleGroups !== null
+            ? (effectiveEligibleGroups[0] || null)
+            : (providerUpload.default_group?.trim() || effectiveEligibleGroups[0] || null)
+        )
       : null;
 
   const isProcessingAccepted = uploadResult?.response.status === 'processing';
@@ -380,6 +396,9 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
   const handleFileInputChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0] ?? null;
+      // Clear native input value immediately so choosing A -> dropping B -> choosing A again
+      // still fires onChange cleanly.
+      event.target.value = '';
       handleFileChosen(file);
     },
     [handleFileChosen],
@@ -419,8 +438,37 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       if (inputsDisabled) {
         return;
       }
-      const droppedFile = event.dataTransfer?.files?.[0] ?? null;
-      handleFileChosen(droppedFile);
+      const droppedItems = Array.from(event.dataTransfer?.items ?? []);
+      const containsDirectory = droppedItems.some((item) => {
+        const entryGetter = (
+          item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }
+        ).webkitGetAsEntry;
+        return typeof entryGetter === 'function' && entryGetter.call(item)?.isDirectory === true;
+      });
+      if (containsDirectory) {
+        setSelectedFile(null);
+        setUploadError(null);
+        setUploadResult(null);
+        setValidationError('Folders cannot be uploaded. Please drop a single supported file.');
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+        return;
+      }
+
+      const droppedFiles = Array.from(event.dataTransfer?.files ?? []);
+      if (droppedFiles.length > 1) {
+        setSelectedFile(null);
+        setUploadError(null);
+        setUploadResult(null);
+        setValidationError('Please drop one file at a time.');
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+        return;
+      }
+
+      handleFileChosen(droppedFiles[0] ?? null);
     },
     [handleFileChosen, inputsDisabled],
   );
@@ -438,8 +486,13 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       const resolvedGroupId = effectiveSaveToProvider
         ? (
             selectedGroup.trim()
-            || providerUpload?.default_group?.trim()
-            || (effectiveEligibleGroups.length === 1 ? effectiveEligibleGroups[0] : '')
+            || (effectiveEligibleGroups.length <= 1
+              ? (
+                  serverEligibleGroups !== null
+                    ? (effectiveEligibleGroups[0] ?? '')
+                    : (providerUpload?.default_group?.trim() || effectiveEligibleGroups[0] || '')
+                )
+              : '')
           )
         : '';
 
@@ -450,7 +503,6 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
           canRetryLocalOnly: false,
           isAuthError: false,
           attemptedProviderSave: true,
-          eligibleGroups: effectiveEligibleGroups,
         });
         return;
       }
@@ -491,6 +543,16 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
             error.httpStatus === 401
             || error.code === 'login_expired'
             || error.code === 'document_source_curator_token_unavailable';
+          if (error.eligibleGroups.length > 0) {
+            setServerEligibleGroups([...error.eligibleGroups]);
+          }
+          if (
+            error.code === 'multiple_active_groups'
+            || error.code === 'unauthorized_group'
+            || (error.eligibleGroups.length > 0 && !error.eligibleGroups.includes(selectedGroup))
+          ) {
+            setSelectedGroup('');
+          }
           setUploadError({
             message:
               error.message
@@ -501,7 +563,6 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
             canRetryLocalOnly: error.canRetryLocalOnly && effectiveSaveToProvider,
             isAuthError,
             attemptedProviderSave: effectiveSaveToProvider,
-            eligibleGroups: error.eligibleGroups,
           });
         } else if (error instanceof AuthenticationError) {
           setUploadError({
@@ -510,7 +571,6 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
             canRetryLocalOnly: false,
             isAuthError: true,
             attemptedProviderSave: effectiveSaveToProvider,
-            eligibleGroups: [],
           });
         } else {
           setUploadError({
@@ -522,7 +582,6 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
             canRetryLocalOnly: false,
             isAuthError: false,
             attemptedProviderSave: effectiveSaveToProvider,
-            eligibleGroups: [],
           });
         }
       } finally {
@@ -547,6 +606,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       saveToProvider,
       selectedFile,
       selectedGroup,
+      serverEligibleGroups,
       uploading,
     ],
   );
@@ -658,7 +718,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
           </Alert>
         ) : options ? (
           <Stack spacing={2}>
-            {!options.can_upload ? (
+            {!options.can_upload && !isProcessingAccepted ? (
               <Alert
                 severity={options.upload_disabled_reason === 'paper_file_limit' ? 'warning' : 'info'}
               >

@@ -41,7 +41,7 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 1. Open **Documents → Library**, click **View Details** on any completed paper, and click **Upload file** in the **Files** section.
 2. Drop a file or click **Choose file**. Supported formats are `.pdf`, `.xlsx`, `.docx`, `.csv`, `.tsv`, `.txt`, and `.md`.
    - Legacy `.xls` and `.doc` files are not supported — convert them to `.xlsx`, `.docx`, or `.pdf` first.
-3. For papers imported from or linked to ABC when your account has an eligible upload group, **Also save to ABC** is checked by default (multi-group curators choose which group to upload under). Uncheck it to store the file only in AI Curation.
+3. For papers imported from or linked to ABC, **Also save to ABC** is checked by default when your account has a single eligible upload group; uncheck it to store the file only in AI Curation. Curators who belong to multiple groups can tick **Also save to ABC** and choose which group to upload under.
    - For unlinked manually uploaded papers, supplements are stored locally in AI Curation. Link the paper to an ABC reference under **Source** if you also want to save supplements to ABC.
 4. Click **Upload**.
    - If ABC rejects the upload or is temporarily unavailable, your selected file stays ready in the dialog so you can **Retry with ABC** or choose **Upload locally only** to store and index it in AI Curation anyway.

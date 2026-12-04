@@ -7,7 +7,7 @@ import {
   QueryKey,
 } from '@tanstack/react-query';
 import type { CurationDocumentReferenceResult } from '../features/curation/types';
-import type { ViewerFile } from '../components/pdfViewer/viewerFiles';
+import { parseViewerFile, type ViewerFile } from '../components/pdfViewer/viewerFiles';
 import { logger } from './logger';
 import { clearAllNamespacedChatLocalStorage } from '../lib/chatCacheKeys';
 import { safeSetItem } from '../lib/browserStorage';
@@ -444,14 +444,20 @@ export interface SupplementUploadOptionsResponse {
   provider_upload: ProviderSupplementUploadOption;
 }
 
+export const SUPPLEMENT_UPLOAD_CONVERSION_SOURCES = [
+  'local_markdown',
+  'local_pdfx',
+  'provider_conversion',
+] as const;
+
 export type SupplementUploadConversionSource =
-  | 'local_markdown'
-  | 'local_pdfx'
-  | 'provider_conversion';
+  (typeof SUPPLEMENT_UPLOAD_CONVERSION_SOURCES)[number];
 
 export interface SupplementUploadResponse {
   status: 'ready' | 'processing';
-  conversion_source: SupplementUploadConversionSource | string;
+  document_id?: string | null;
+  filename?: string | null;
+  conversion_source: SupplementUploadConversionSource;
   saved_to_provider: boolean;
   provider: string | null;
   provider_file_id: string | null;
@@ -1562,6 +1568,48 @@ export const uploadDocumentSupplement = async (
     throw new Error('Supplement upload response is missing required fields.');
   }
 
+  const rawConversionSource = toStringOrNull(payloadRecord.conversion_source);
+  const conversionSource = SUPPLEMENT_UPLOAD_CONVERSION_SOURCES.find(
+    (candidate) => candidate === rawConversionSource,
+  );
+  if (!conversionSource) {
+    throw new Error('Supplement upload response has an invalid conversion_source.');
+  }
+
+  let parsedFile: ViewerFile | null = null;
+  if (payloadRecord.status === 'ready') {
+    if (!payloadRecord.file) {
+      throw new Error('Ready supplement upload response is missing its required file payload.');
+    }
+    parsedFile = parseViewerFile(payloadRecord.file);
+  } else if (payloadRecord.file !== undefined && payloadRecord.file !== null) {
+    parsedFile = parseViewerFile(payloadRecord.file);
+  }
+
+  let parsedJob: PdfProcessingJob | null = null;
+  let resolvedJobId = toStringOrNull(payloadRecord.job_id);
+  if (payloadRecord.status === 'processing') {
+    const jobRecord = toRecordOrNull(payloadRecord.job);
+    if (
+      !jobRecord
+      || typeof jobRecord.job_id !== 'string'
+      || jobRecord.job_id.trim().length === 0
+      || typeof jobRecord.document_id !== 'string'
+      || jobRecord.document_id.trim().length === 0
+      || typeof jobRecord.status !== 'string'
+      || jobRecord.status.trim().length === 0
+    ) {
+      throw new Error('Processing supplement upload response is missing its required job payload.');
+    }
+    if (resolvedJobId !== null && resolvedJobId !== jobRecord.job_id) {
+      throw new Error('Processing supplement upload response has mismatched job_id and job.job_id.');
+    }
+    parsedJob = payloadRecord.job as PdfProcessingJob;
+    resolvedJobId = resolvedJobId ?? jobRecord.job_id;
+  } else if (payloadRecord.job !== undefined && payloadRecord.job !== null) {
+    parsedJob = payloadRecord.job as PdfProcessingJob;
+  }
+
   const rawWarnings = Array.isArray(payloadRecord.warnings)
     ? payloadRecord.warnings
       .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
@@ -1570,14 +1618,20 @@ export const uploadDocumentSupplement = async (
 
   return {
     status: payloadRecord.status,
-    conversion_source: toStringOrNull(payloadRecord.conversion_source) ?? 'local_markdown',
+    ...(payloadRecord.document_id !== undefined
+      ? { document_id: toStringOrNull(payloadRecord.document_id) }
+      : {}),
+    ...(payloadRecord.filename !== undefined
+      ? { filename: toStringOrNull(payloadRecord.filename) }
+      : {}),
+    conversion_source: conversionSource,
     saved_to_provider: payloadRecord.saved_to_provider,
     provider: toStringOrNull(payloadRecord.provider),
     provider_file_id: toStringOrNull(payloadRecord.provider_file_id),
     warnings: rawWarnings,
-    file: (payloadRecord.file as ViewerFile | null | undefined) ?? null,
-    job_id: toStringOrNull(payloadRecord.job_id),
-    job: (payloadRecord.job as PdfProcessingJob | null | undefined) ?? null,
+    file: parsedFile,
+    job_id: resolvedJobId,
+    job: parsedJob,
   };
 };
 
