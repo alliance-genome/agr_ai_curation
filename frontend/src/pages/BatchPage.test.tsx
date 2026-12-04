@@ -20,11 +20,16 @@ vi.mock('@/features/curation/navigation/openCurationWorkspace', async () => {
 })
 
 vi.mock('@/components/AuditPanel', () => ({
-  default: ({ initialEvents }: { initialEvents: Array<{ id: string; type: string; details: { message?: string } }> }) => (
-    <div data-testid="audit-panel">
+  default: ({ initialEvents }: { initialEvents: Array<{ id: string; type: string; details: { message?: string; friendlyName?: string } }> }) => (
+    <div data-testid="audit-panel" data-event-count={initialEvents.length}>
       {initialEvents
         .filter((event) => event.type === 'DOMAIN_WARNING')
         .map((event) => <div key={event.id} data-testid="audit-warning">{event.details.message}</div>)}
+      {initialEvents.map((event) => (
+        <div key={event.id} data-testid={`audit-event-${event.type}`}>
+          {event.details.friendlyName || event.details.message || ''}
+        </div>
+      ))}
     </div>
   ),
 }))
@@ -1482,6 +1487,240 @@ describe('BatchPage', () => {
       const readToggle = screen.getByRole('button', { name: 'Read: Main paper' })
       fireEvent.click(readToggle)
       expect(screen.getByText('Alpha_Main.pdf')).toBeInTheDocument()
+    })
+
+    it('emits TOOL_COMPLETE (not DOMAIN_SKIPPED) for skipped SSE rows, respects explicit nulls vs omitted fields, and clears AuditPanel on Start New Batch', async () => {
+      const batchId = 'batch-sse-audit-reset'
+      const auditKey = buildBatchAuditStorageKey(batchId)
+      localStorage.removeItem(auditKey)
+
+      const runningBatch = {
+        id: batchId,
+        flow_id: 'flow-1',
+        flow_name: 'Audit Reset Flow',
+        status: 'running',
+        total_documents: 2,
+        completed_documents: 0,
+        failed_documents: 0,
+        skipped_documents: 1,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-04-03T00:00:00Z',
+      }
+      mockFetch.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches') return Promise.resolve(jsonResponse({ batches: [] }))
+        if (url === '/api/batches?status=active') return Promise.resolve(jsonResponse({ batches: [runningBatch] }))
+        if (url === `/api/batches/${batchId}`) {
+          return Promise.resolve(jsonResponse({
+            ...runningBatch,
+            documents: [
+              {
+                id: 'bd-1', document_id: 'doc-1', document_title: 'Alpha paper', position: 0,
+                status: 'completed',
+                selected_file_ids: ['f-main'],
+                files_read: [{ file_id: 'f-main', file_name: 'Alpha_Main.pdf', role: 'main', removed: false }],
+                skip_reason: null, result_files: [],
+              },
+              {
+                id: 'bd-2', document_id: 'doc-2', document_title: 'Beta paper', position: 1,
+                status: 'pending', selected_file_ids: [], files_read: null, skip_reason: null, result_files: [],
+              },
+            ],
+          }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
+      const stream = MockEventSource.instances[0]
+
+      // 1) Skipped DOCUMENT_STATUS emits TOOL_COMPLETE (never DOMAIN_SKIPPED)
+      act(() => {
+        stream.emit({
+          type: 'DOCUMENT_STATUS',
+          batch_id: batchId,
+          batch_document_id: 'bd-2',
+          document_id: 'doc-2',
+          position: 1,
+          status: 'skipped',
+          selected_file_ids: [],
+          files_read: null,
+          skip_reason: 'No files selected',
+          result_files: [],
+        })
+      })
+
+      expect(screen.queryByTestId('audit-event-DOMAIN_SKIPPED')).not.toBeInTheDocument()
+      expect(screen.getByTestId('audit-event-TOOL_COMPLETE')).toHaveTextContent(
+        'Skipped: Document 2 (No files selected)',
+      )
+
+      // 2) Omitted files_read in document_provenance preserves existing Read: summary,
+      //    while an authoritative explicit null clears stale files_read.
+      expect(screen.getByRole('button', { name: 'Read: Main paper' })).toBeInTheDocument()
+      act(() => {
+        stream.emit({
+          type: 'BATCH_STATUS',
+          batch_id: batchId,
+          status: 'running',
+          total_documents: 2,
+          completed_documents: 1,
+          failed_documents: 0,
+          skipped_documents: 1,
+          review_pending_documents: 0,
+          review_exhausted_documents: 0,
+          interrupted_documents: 0,
+          document_provenance: {
+            'doc-1': { status: 'completed' },
+          },
+        })
+      })
+      expect(screen.getByRole('button', { name: 'Read: Main paper' })).toBeInTheDocument()
+
+      act(() => {
+        stream.emit({
+          type: 'BATCH_COMPLETE',
+          batch_id: batchId,
+          status: 'completed',
+          total_documents: 2,
+          completed_documents: 1,
+          failed_documents: 0,
+          skipped_documents: 1,
+          review_pending_documents: 0,
+          review_exhausted_documents: 0,
+          interrupted_documents: 0,
+          partial_documents: 0,
+          document_provenance: {
+            'doc-1': { status: 'completed', selected_file_ids: ['f-main'], files_read: null, skip_reason: null },
+            'doc-2': { status: 'skipped', selected_file_ids: [], files_read: null, skip_reason: 'No files selected' },
+          },
+        })
+      })
+      expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Read: Main paper' })).not.toBeInTheDocument()
+
+      // 3) Start New Batch clears AuditPanel in memory while leaving persisted history intact
+      const storedBeforeReset = localStorage.getItem(auditKey)
+      expect(storedBeforeReset).toBeTruthy()
+      expect(Number(screen.getByTestId('audit-panel').getAttribute('data-event-count'))).toBeGreaterThan(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Start New Batch' }))
+      expect(await screen.findByText('Batch Setup')).toBeInTheDocument()
+      expect(screen.getByTestId('audit-panel')).toHaveAttribute('data-event-count', '0')
+      expect(localStorage.getItem(auditKey)).toBe(storedBeforeReset)
+      localStorage.removeItem(auditKey)
+    })
+
+    it('locks Setup controls and Recent Batches while POST /api/batches is in flight and hydrates flow_id strictly from server response', async () => {
+      let resolvePost!: (response: Response) => void
+      const postPromise = new Promise<Response>((resolve) => {
+        resolvePost = resolve
+      })
+      let recentBatchDetailFetched = false
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [
+              {
+                id: 'flow-1', user_id: 7, name: 'Evidence Flow', description: 'Flow 1',
+                step_count: 2, execution_count: 1, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+              {
+                id: 'flow-server', user_id: 7, name: 'Authoritative Server Flow', description: 'Flow 2',
+                step_count: 2, execution_count: 1, last_executed_at: null,
+                created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+              },
+            ],
+            total: 2, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-1/validate-batch') {
+          return Promise.resolve(jsonResponse({ valid: true, errors: [] }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          return postPromise
+        }
+        if (url === '/api/batches') {
+          return Promise.resolve(jsonResponse({
+            batches: [{
+              id: 'batch-history-1', flow_id: 'flow-1', flow_name: 'Old History Run', status: 'completed',
+              total_documents: 1, completed_documents: 1, failed_documents: 0, skipped_documents: 0,
+              review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
+              created_at: '2026-04-01T00:00:00Z',
+            }],
+          }))
+        }
+        if (url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        if (url === '/api/batches/batch-history-1') {
+          recentBatchDetailFetched = true
+          return Promise.resolve(jsonResponse({ id: 'batch-history-1' }))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+      expect(await screen.findByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
+      await selectValidFlow()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Start Batch' }))
+
+      // While POST /api/batches is in flight, Setup & History controls are locked
+      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'All files' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Main paper only' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Supplements only' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Reading: Main paper' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Change' })).toBeDisabled()
+      expect(screen.getByRole('combobox')).toHaveAttribute('aria-disabled', 'true')
+
+      fireEvent.click(screen.getByText('Old History Run'))
+      expect(recentBatchDetailFetched).toBe(false)
+
+      // Complete POST with server-returned flow_id and terminal completed status
+      act(() => {
+        resolvePost(jsonResponse({
+          id: 'batch-server-flow',
+          flow_id: 'flow-server',
+          flow_name: 'Authoritative Server Flow',
+          status: 'completed',
+          total_documents: 1,
+          completed_documents: 1,
+          failed_documents: 0,
+          skipped_documents: 0,
+          review_pending_documents: 0,
+          review_exhausted_documents: 0,
+          interrupted_documents: 0,
+          created_at: '2026-04-03T00:00:00Z',
+          started_at: '2026-04-03T00:00:01Z',
+          completed_at: '2026-04-03T00:00:02Z',
+          documents: [{
+            id: 'bd-1', document_id: 'doc-1', document_title: 'Alpha paper', position: 0,
+            status: 'completed', selected_file_ids: ['doc-1-main'], files_read: null, skip_reason: null, result_files: [],
+          }],
+        }))
+      })
+
+      expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
+      expect(screen.getByText('Flow: Authoritative Server Flow')).toBeInTheDocument()
     })
   })
 })

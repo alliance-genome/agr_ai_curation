@@ -111,6 +111,9 @@ describe('batchReadingHelpers', () => {
           files_read: null,
           skip_reason: 'No files selected',
         },
+        'doc-2': {
+          status: 'processing',
+        },
       },
       'BATCH_STATUS',
       ['pending', 'processing', 'completed', 'failed', 'skipped', 'review_pending', 'review_exhausted', 'interrupted'],
@@ -121,6 +124,10 @@ describe('batchReadingHelpers', () => {
       files_read: null,
       skip_reason: 'No files selected',
     });
+    expect(Object.prototype.hasOwnProperty.call(map?.['doc-1'], 'files_read')).toBe(true);
+    expect(map?.['doc-2']).toEqual({ status: 'processing' });
+    expect(Object.prototype.hasOwnProperty.call(map?.['doc-2'], 'files_read')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(map?.['doc-2'], 'skip_reason')).toBe(false);
     expect(() => parseDocumentProvenanceMap(
       { 'doc-1': { status: 'invalid' } },
       'BATCH_STATUS',

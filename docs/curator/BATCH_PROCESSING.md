@@ -41,7 +41,7 @@ Choose **Cancel Batch** to stop processing. The current document is marked **Int
 
 The completion view summarizes successful, skipped, and failed documents. For file-producing flows, use a completed document's download action or **Download ZIP** for the available results together.
 
-Completed and review-stopped rows display a compact expandable **Read:** summary (for example, `Read: Main paper + 2 supplements`). Click it to view the exact filenames read during the run; files removed from the paper since the run are labeled `(removed)`. Skipped rows show a **Skipped** badge and reason and produce no downloadable output.
+When filenames were recorded for a run, completed and review-stopped rows display a compact expandable **Read:** summary (for example, `Read: Main paper + 2 supplements`). Click it to view the exact filenames read during the run; `(removed)` marks a file that was no longer ready or available on the paper by the time the result was saved (it does not reflect files removed from your Library later). Skipped rows show a **Skipped** badge and reason and produce no downloadable output.
 
 A completed extraction can report **zero objects**. Its empty outcome is saved, but there are no rows to export and no file is created for that output. This does not establish that the paper contains no relevant findings: review the source text and extraction instructions, particularly if the document has little readable content. A batch with no generated files has **Download ZIP** disabled. A flow that fails to produce its required output without an explicit finalized empty outcome still reports a failure.
 

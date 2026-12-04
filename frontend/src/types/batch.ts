@@ -33,9 +33,9 @@ export interface BatchFileRead {
 
 export interface BatchDocumentProvenance {
   status: BatchDocumentStatus;
-  selected_file_ids: string[] | null;
-  files_read: BatchFileRead[] | null;
-  skip_reason: string | null;
+  selected_file_ids?: string[] | null;
+  files_read?: BatchFileRead[] | null;
+  skip_reason?: string | null;
 }
 
 export interface BatchResultFile {

@@ -201,12 +201,19 @@ export function parseDocumentProvenanceMap(
       throw new Error(`${eventType} event has corrupted document_provenance status for ${documentId}`);
     }
     const context = `${eventType} document_provenance for ${documentId}`;
-    parsed[documentId] = {
+    const entry: BatchDocumentProvenance = {
       status: rawEntry.status as BatchDocumentStatus,
-      selected_file_ids: parseOptionalSelectedFileIds(rawEntry.selected_file_ids, context) ?? null,
-      files_read: parseOptionalFilesRead(rawEntry.files_read, context) ?? null,
-      skip_reason: parseOptionalSkipReason(rawEntry.skip_reason, context) ?? null,
     };
+    if (Object.prototype.hasOwnProperty.call(rawEntry, 'selected_file_ids')) {
+      entry.selected_file_ids = parseOptionalSelectedFileIds(rawEntry.selected_file_ids, context) ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(rawEntry, 'files_read')) {
+      entry.files_read = parseOptionalFilesRead(rawEntry.files_read, context) ?? null;
+    }
+    if (Object.prototype.hasOwnProperty.call(rawEntry, 'skip_reason')) {
+      entry.skip_reason = parseOptionalSkipReason(rawEntry.skip_reason, context) ?? null;
+    }
+    parsed[documentId] = entry;
   }
   return parsed;
 }
