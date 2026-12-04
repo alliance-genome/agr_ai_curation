@@ -1555,16 +1555,34 @@ def _check_owned_document_linkable_sync(
     owner_user_id: int,
 ) -> None:
     session = SessionLocal()
+    sanitized_failure: _DocumentReferencePersistenceError | None = None
     try:
         require_owned_document_can_be_linked(
             session,
             document_uuid,
             owner_user_id=owner_user_id,
         )
+    except HTTPException:
+        if session.in_transaction():
+            session.rollback()
+        raise
+    except Exception as exc:
+        if session.in_transaction():
+            session.rollback()
+        sanitized_failure = _sanitized_document_reference_persistence_error("lookup", exc)
     finally:
         if session.in_transaction():
             session.rollback()
         session.close()
+
+    if sanitized_failure is not None:
+        raise_sanitized_http_exception(
+            logger,
+            status_code=500,
+            detail="Failed to verify document reference state",
+            log_message="Document reference precheck persistence failed",
+            exc=sanitized_failure,
+        )
 
 
 def _run_document_reference_mutation_sync(

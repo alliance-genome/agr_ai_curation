@@ -9,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
-from src.api import documents
+from src.api import curation_workspace, documents
 from src.lib import http_errors
 from src.lib.weaviate_client import documents as weaviate_documents
 from src.schemas.curation_workspace import (
@@ -203,7 +203,7 @@ async def test_link_and_unlink_endpoints_rollback_on_conflict_and_reject_non_own
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["link", "unlink"])
+@pytest.mark.parametrize("operation", ["find", "link", "unlink"])
 async def test_reference_persistence_failures_are_sanitized_before_sentry_and_logs(
     monkeypatch, caplog, operation
 ):
@@ -226,7 +226,22 @@ async def test_reference_persistence_failures_are_sanitized_before_sentry_and_lo
         orig=RuntimeError(private_orig),
     )
 
-    if operation == "link":
+    if operation == "find":
+        db_mut = _FakeDb()
+        _wire_common(monkeypatch, sessions=[db_mut])
+        monkeypatch.setattr(
+            documents,
+            "require_owned_document_can_be_linked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = documents.find_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier=f"PMID:{private_pmid}"),
+            request=None,
+            document_id=str(doc_id),
+            user={"sub": private_actor},
+        )
+        expected_detail = "Failed to verify document reference state"
+    elif operation == "link":
         db_pre = _FakeDb()
         db_mut = _FakeDb()
         _wire_common(monkeypatch, sessions=[db_pre, db_mut])
@@ -283,6 +298,120 @@ async def test_reference_persistence_failures_are_sanitized_before_sentry_and_lo
 
     (reported_exc, report_kwargs), = reports
     assert type(reported_exc) is documents._DocumentReferencePersistenceError
+    assert reported_exc.__traceback__ is not None
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "RuntimeError" in str(reported_exc)
+    assert report_kwargs["component"] == "api"
+    for private_value in (private_title, private_pmid, private_actor, private_orig):
+        assert private_value not in str(reported_exc)
+        assert private_value not in repr(report_kwargs)
+        assert private_value not in str(exc_info.value.detail)
+        assert private_value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["find", "link", "unlink"])
+async def test_session_reference_persistence_failures_are_sanitized_before_sentry_and_logs(
+    monkeypatch, caplog, operation
+):
+    session_id = uuid4()
+    private_title = "session-private-title"
+    private_pmid = "88142"
+    private_actor = "session-private-sub"
+    private_orig = "pg-session-bound-param"
+
+    reports = []
+    monkeypatch.setattr(
+        http_errors,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+    monkeypatch.setattr(curation_workspace, "external_document_source_import_enabled", lambda: True)
+    monkeypatch.setattr(
+        curation_workspace,
+        "provision_user_async",
+        AsyncMock(return_value=SimpleNamespace(id=42, auth_sub=private_actor)),
+    )
+
+    raw_db_error = IntegrityError(
+        statement="INSERT INTO document_reference_audit_log ...",
+        params={"reference_title": private_title, "pmid": private_pmid, "actor": private_actor},
+        orig=RuntimeError(private_orig),
+    )
+    db = _FakeDb()
+
+    if operation == "find":
+        monkeypatch.setattr(
+            curation_workspace,
+            "require_document_can_be_linked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = curation_workspace.find_session_document_reference(
+            session_id=session_id,
+            payload=CurationDocumentReferenceRequest(identifier=f"PMID:{private_pmid}"),
+            request=None,
+            user={"sub": private_actor},
+            db=db,
+        )
+        expected_detail = "Failed to verify document reference state"
+    elif operation == "link":
+        monkeypatch.setattr(
+            curation_workspace,
+            "require_document_can_be_linked",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            curation_workspace,
+            "find_document_reference",
+            AsyncMock(
+                return_value=CurationDocumentReferenceResult(
+                    status=CurationDocumentReferenceStatus.FOUND,
+                    message="Found",
+                    reference_curie="AGR:AGR-Reference-000013",
+                    reference_title=private_title,
+                    provider="abc",
+                    external_ids={"pmid": private_pmid},
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            curation_workspace,
+            "link_document_reference",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = curation_workspace.link_session_document_reference(
+            session_id=session_id,
+            payload=CurationDocumentReferenceRequest(identifier=f"PMID:{private_pmid}"),
+            request=None,
+            user={"sub": private_actor},
+            db=db,
+        )
+        expected_detail = "Failed to link document reference"
+    else:
+        monkeypatch.setattr(
+            curation_workspace,
+            "unlink_document_reference",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = curation_workspace.unlink_session_document_reference(
+            session_id=session_id,
+            user={"sub": private_actor},
+            db=db,
+        )
+        expected_detail = "Failed to unlink document reference"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await coro
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == expected_detail
+    assert exc_info.value.__context__ is None
+    assert db.rollbacks >= 1
+    assert db.commits == 0
+
+    (reported_exc, report_kwargs), = reports
+    assert type(reported_exc) is curation_workspace._DocumentReferencePersistenceError
     assert reported_exc.__traceback__ is not None
     assert reported_exc.__cause__ is None
     assert reported_exc.__context__ is None

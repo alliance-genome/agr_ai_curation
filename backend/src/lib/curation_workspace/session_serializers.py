@@ -135,7 +135,23 @@ def _require_session_document(document: PDFDocument | None) -> PDFDocument:
     return document
 
 
-def _document_ref(document: PDFDocument | None) -> CurationDocumentRef:
+def _curator_link_visible_to_viewer(
+    document: PDFDocument,
+    viewer_user_id: int | None,
+) -> bool:
+    """Hide another curator's private reference link on a foreign document."""
+
+    document_owner_id = getattr(document, "user_id", None)
+    if viewer_user_id is None or document_owner_id is None:
+        return True
+    return document_owner_id == viewer_user_id
+
+
+def _document_ref(
+    document: PDFDocument | None,
+    *,
+    include_curator_link: bool = True,
+) -> CurationDocumentRef:
     document = _require_session_document(document)
 
     # No viewer URL or page count for a text main file or a paper of supplements only.
@@ -148,7 +164,13 @@ def _document_ref(document: PDFDocument | None) -> CurationDocumentRef:
     from src.lib.curation_workspace.document_reference import effective_document_reference
 
     reference = effective_document_reference(document)
-    reference_link = getattr(document, "reference_link", None)
+    if (
+        not include_curator_link
+        and reference is not None
+        and reference.source is CurationDocumentReferenceSource.CURATOR_LINK
+    ):
+        reference = None
+    reference_link = getattr(document, "reference_link", None) if include_curator_link else None
     external_ids = document.source_external_ids or (
         getattr(reference_link, "external_ids", None) or {}
     )
@@ -166,12 +188,17 @@ def _document_ref(document: PDFDocument | None) -> CurationDocumentRef:
     )
 
 
-def _session_document_ref(document: PDFDocument | None) -> CurationSessionDocumentRef:
+def _session_document_ref(
+    document: PDFDocument | None,
+    *,
+    viewer_user_id: int | None = None,
+) -> CurationSessionDocumentRef:
     """The session's document with its files, as the viewer's files route lists them."""
 
     document = _require_session_document(document)
-    base_ref = _document_ref(document)
-    reference_link = getattr(document, "reference_link", None)
+    include_curator_link = _curator_link_visible_to_viewer(document, viewer_user_id)
+    base_ref = _document_ref(document, include_curator_link=include_curator_link)
+    reference_link = getattr(document, "reference_link", None) if include_curator_link else None
     return CurationSessionDocumentRef(
         **base_ref.model_dump(),
         files=viewer_file_refs(document),
@@ -686,11 +713,16 @@ def _session_summary(
     document_map: dict[UUID, PDFDocument],
     user_map: dict[str, User],
 ) -> CurationSessionSummary:
+    session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
+    viewer_user_id = session_owner.id if session_owner is not None else None
     return CurationSessionSummary(
         session_id=str(session.id),
         status=session.status,
         adapter=_adapter_ref(session),
-        document=_session_document_ref(document_map.get(session.document_id)),
+        document=_session_document_ref(
+            document_map.get(session.document_id),
+            viewer_user_id=viewer_user_id,
+        ),
         flow_run_id=session.flow_run_id,
         progress=_session_progress(session),
         validation=_latest_validation_summary(session),

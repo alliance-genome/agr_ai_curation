@@ -449,6 +449,19 @@ async def test_session_routes_reject_foreign_document_owner_403(
     assert wired_provider.calls == calls_before_unlink
     assert [row.action for row in _audit_rows(doc_id)] == ["linked"]
 
+    # Reading the foreign session must not leak the document owner's curator link metadata.
+    with SessionLocal() as db:
+        foreign_detail = get_session_detail(
+            db,
+            foreign_session,
+            owner_sub=owner_and_doc.other_claims["sub"],
+        )
+        assert foreign_detail.document.reference_curie is None
+        assert foreign_detail.document.reference_source is None
+        assert foreign_detail.document.reference_title is None
+        assert foreign_detail.document.pmid is None
+        assert foreign_detail.document.doi is None
+
 
 @pytest.mark.asyncio
 async def test_documents_api_non_owner_403_and_missing_404(owner_and_doc, wired_provider):
