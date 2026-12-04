@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from uuid import UUID, uuid4
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.models.sql.database import SessionLocal
@@ -28,8 +29,15 @@ from src.models.sql.batch import Batch, BatchDocument, BatchStatus, BatchDocumen
 from src.models.sql.curation_flow import CurationFlow
 from src.models.sql.user import User
 from src.models.sql.file_output import FileOutput
-from src.models.sql.pdf_document import PDFDocument
-from src.lib.document_files.readable import ReadingScope, reading_scope
+from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
+    FILE_STATUS_READY,
+    FILE_STATUS_REMOVED,
+    PDFDocument,
+    PDFDocumentFile,
+)
+from src.lib.document_files.files_read import files_read_for_result
+from src.lib.document_files.readable import SelectedFilesScope, reading_scope
 from src.lib.observability.background_tasks import report_background_task_exception
 from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
@@ -74,10 +82,11 @@ def _has_completed_empty_output(output_status: str | None, branches: list[dict[s
 
 class BatchReviewOutcome(Exception):
     """Expected saved review outcome; no operational error notification."""
-    def __init__(self, status, reason, details):
+    def __init__(self, status, reason, details, *, trace_id: Optional[str] = None):
         self.status = BatchDocumentStatus(status)
         self.reason = reason
         self.details = details
+        self.trace_id = trace_id
         super().__init__(reason)
 
 
@@ -94,6 +103,10 @@ class BatchFlowExecutionError(RuntimeError):
         super().__init__(message)
         self.sentry_already_reported = sentry_already_reported
         self.output_branches = list(output_branches or [])
+
+
+class BatchSelectedFileUnavailableError(BatchFlowExecutionError):
+    """Raised when a batch document's selected file is missing or no longer ready."""
 
 
 def _batch_failure_message(error: Exception) -> str:
@@ -321,8 +334,8 @@ def _process_claimed_batch(
 
     if service.complete_running_batch(batch_id, lease_owner):
         logger.info(
-            "Batch completed: batch_id=%s, completed=%d, failed=%d",
-            batch_id, batch.completed_documents, batch.failed_documents
+            "Batch completed: batch_id=%s, completed=%d, failed=%d, skipped=%d",
+            batch_id, batch.completed_documents, batch.failed_documents, batch.skipped_documents,
         )
 
 
@@ -359,6 +372,14 @@ def _report_document_failure(
     batch_doc: BatchDocument,
 ) -> None:
     """Report an unhandled document failure once while preserving loop progress."""
+    if isinstance(error, BatchSelectedFileUnavailableError):
+        logger.warning(
+            "Batch document failed because selected files are unavailable: batch_id=%s, doc_id=%s",
+            batch_id,
+            batch_doc.document_id,
+            extra={"sentry_skip_event": True},
+        )
+        return
     if getattr(error, "sentry_already_reported", False):
         logger.warning(
             "Batch document failed after upstream Sentry reporting: batch_id=%s, doc_id=%s",
@@ -383,6 +404,121 @@ def _report_document_failure(
             "document_id": batch_doc.document_id,
             "batch_document_id": batch_doc.id,
         },
+    )
+
+
+def _resolve_batch_document_reading_scope(
+    db: Session,
+    batch: Batch,
+    batch_doc: BatchDocument,
+) -> tuple[Optional[str], SelectedFilesScope]:
+    """Validate persisted selected_file_ids against current ready files before execution.
+
+    Never falls back to main-file-only or all-ready-files: if any ticked file was
+    removed or became unready before execution, fails cleanly naming that file.
+    """
+    raw_selected = getattr(batch_doc, "selected_file_ids", None)
+    if not isinstance(raw_selected, list) or not raw_selected:
+        raise BatchSelectedFileUnavailableError(
+            "No selected files were recorded for this batch document. "
+            "Start a new batch with explicit file selections."
+        )
+
+    parsed_ids: list[UUID] = []
+    seen_ids: set[UUID] = set()
+    for raw_id in raw_selected:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise BatchSelectedFileUnavailableError(
+                "This batch document has an invalid selected file ID. "
+                "Start a new batch with explicit file selections."
+            )
+        try:
+            parsed = UUID(raw_id.strip())
+        except ValueError as exc:
+            raise BatchSelectedFileUnavailableError(
+                "This batch document has an invalid selected file ID. "
+                "Start a new batch with explicit file selections."
+            ) from exc
+        if parsed not in seen_ids:
+            seen_ids.add(parsed)
+            parsed_ids.append(parsed)
+
+    source_document = db.execute(
+        select(PDFDocument.id, PDFDocument.filename).where(
+            PDFDocument.id == batch_doc.document_id,
+            PDFDocument.user_id == batch.user_id,
+            PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+        )
+    ).first()
+    if source_document is None:
+        raise BatchSelectedFileUnavailableError(
+            "This paper is no longer available in your library."
+        )
+
+    file_rows = db.execute(
+        select(
+            PDFDocumentFile.id,
+            PDFDocumentFile.display_name,
+            PDFDocumentFile.status,
+        ).where(
+            PDFDocumentFile.document_id == batch_doc.document_id,
+            PDFDocumentFile.id.in_(parsed_ids),
+        )
+    ).all()
+    rows_by_id = {row.id: row for row in file_rows}
+
+    unavailable: list[str] = []
+    for file_id in parsed_ids:
+        row = rows_by_id.get(file_id)
+        if row is None:
+            unavailable.append(f"file {file_id} (removed)")
+            continue
+        if row.status != FILE_STATUS_READY:
+            state_label = (
+                "removed"
+                if row.status == FILE_STATUS_REMOVED
+                else f"status: {row.status}"
+            )
+            unavailable.append(f"'{row.display_name}' ({state_label})")
+
+    if unavailable:
+        if len(unavailable) == 1:
+            detail = (
+                f"Selected file {unavailable[0]} is no longer ready for this paper. "
+                "Update the paper's files or start a new batch."
+            )
+        else:
+            detail = (
+                f"Selected files {', '.join(unavailable)} are no longer ready for this paper. "
+                "Update the paper's files or start a new batch."
+            )
+        raise BatchSelectedFileUnavailableError(detail)
+
+    return (
+        source_document.filename,
+        SelectedFilesScope(
+            str(batch_doc.document_id),
+            frozenset(str(file_id) for file_id in parsed_ids),
+        ),
+    )
+
+
+def _capture_document_files_read(
+    db: Session,
+    *,
+    owner_id: str,
+    trace_id: Optional[str],
+    document_id: str,
+) -> Optional[list[dict[str, Any]]]:
+    """Resolve persisted files_read metadata for a finished or review-stopped batch document."""
+    if not trace_id:
+        return None
+    return files_read_for_result(
+        db,
+        owner_id=owner_id,
+        run_id=trace_id,
+        document_id=document_id,
+        invocation_ids=None,
     )
 
 
@@ -430,17 +566,13 @@ def _process_single_document(
             active_group_ids=batch.active_group_ids,
         ):
             raise RuntimeError("Batch flow contains agents unavailable to its authenticated group snapshot")
-        # Execute the flow on this document
-        # Use asyncio.run() since we're in a sync context
-        source_document = db.query(PDFDocument).filter(
-            PDFDocument.id == batch_doc.document_id,
-            PDFDocument.user_id == batch.user_id,
-        ).first()
-        document_name = getattr(source_document, "filename", None)
-
-        # Batches read the paper's main file only (supplements in batches: KANBAN-2133).
+        # Validate and lock scope strictly to this document's persisted selected_file_ids.
         # asyncio.run copies this context into the flow's task.
-        with reading_scope(ReadingScope.MAIN_FILE_ONLY):
+        document_name, selected_scope = _resolve_batch_document_reading_scope(
+            db, batch, batch_doc
+        )
+
+        with reading_scope(selected_scope):
             result = asyncio.run(_run_document_until_cancelled(
                 flow=flow,
                 document_id=str(batch_doc.document_id),
@@ -450,7 +582,14 @@ def _process_single_document(
                 db_user_id=batch.user_id,
                 active_groups=batch.active_group_ids,
             ))
-        result_files, review_session_ids, output_status, output_branches, set_aside = result
+        (
+            result_files,
+            review_session_ids,
+            output_status,
+            output_branches,
+            set_aside,
+            run_trace_id,
+        ) = result
 
         if (
             not result_files
@@ -468,12 +607,19 @@ def _process_single_document(
         require_batch_document_status_transition(
             batch_doc.status, BatchDocumentStatus.COMPLETED
         )
+        files_read = _capture_document_files_read(
+            db,
+            owner_id=cognito_sub,
+            trace_id=run_trace_id,
+            document_id=str(batch_doc.document_id),
+        )
         batch_doc.status = BatchDocumentStatus.COMPLETED
         batch_doc.result_files = result_files or None
         batch_doc.review_session_ids = review_session_ids or None
         batch_doc.output_status = output_status
         batch_doc.output_branches = output_branches or None
-        # A finished paper whose review set records aside (ALL-1561) keeps the
+        batch_doc.files_read = files_read
+        # A finished paper whose review set records aside keeps the
         # run's summary for the row notice and the read-only viewer.
         batch_doc.review_details = {"set_aside": set_aside} if set_aside else None
         batch_doc.processing_time_ms = processing_time_ms
@@ -491,12 +637,19 @@ def _process_single_document(
         _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
         db.refresh(batch_doc)
         require_batch_document_status_transition(batch_doc.status, outcome.status)
+        files_read = _capture_document_files_read(
+            db,
+            owner_id=cognito_sub,
+            trace_id=outcome.trace_id,
+            document_id=str(batch_doc.document_id),
+        )
         batch_doc.status = outcome.status
         batch_doc.review_details = outcome.details
         batch_doc.error_message = outcome.reason
         batch_doc.output_status = "none"
         batch_doc.result_files = None
         batch_doc.review_session_ids = None
+        batch_doc.files_read = files_read
         batch_doc.processing_time_ms = int((time.time() - start_time) * 1000)
         batch_doc.processed_at = datetime.now(timezone.utc)
         BatchService(db).recompute_batch_counters(batch)
@@ -537,6 +690,9 @@ def _process_single_document(
                 "batch_document_id": str(batch_doc.id),
                 "position": batch_doc.position,
                 "status": BatchDocumentStatus.FAILED.value,
+                "selected_file_ids": getattr(batch_doc, "selected_file_ids", None),
+                "files_read": getattr(batch_doc, "files_read", None),
+                "skip_reason": getattr(batch_doc, "skip_reason", None),
                 "result_files": [],
                 "output_status": "failed",
                 "output_branches": batch_doc.output_branches or [],
@@ -591,7 +747,14 @@ async def _execute_flow_for_document(
     active_groups: list[str],
     db_user_id: Optional[int] = None,
     document_name: Optional[str] = None,
-) -> tuple[list[dict[str, Any]], list[str], str, list[dict[str, Any]], dict[str, Any] | None]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[str],
+    str,
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    str | None,
+]:
     """Execute a flow on a single document and extract batch success outputs.
 
     All events from the flow execution are published to the BatchEventBroadcaster
@@ -638,6 +801,7 @@ async def _execute_flow_for_document(
     flow_failure_message: Optional[str] = None
     flow_failure_already_reported = False
     flow_failure_event_seen = False
+    run_trace_id: Optional[str] = None
     review_outcome = None
     from src.lib.validation_history.store import HistoryScope
     from src.lib.validation_review import admission
@@ -666,6 +830,9 @@ async def _execute_flow_for_document(
                 document = current_document.get()
                 assert document is not None
                 document.trace_run = get_current_extraction_trace_run()
+                raw_trace_id = (event.get("data") or {}).get("trace_id")
+                if isinstance(raw_trace_id, str) and raw_trace_id.strip():
+                    run_trace_id = raw_trace_id.strip()
 
             # Look for file output in FILE_READY events
             # The runner emits FILE_READY when file output tools produce FileInfo
@@ -729,9 +896,12 @@ async def _execute_flow_for_document(
             if event_type == "FLOW_FINISHED":
                 finished_data = event.get("data", {}) or {}
                 if finished_data.get("status") in {"review_pending", "review_exhausted", "interrupted"}:
-                    review_outcome = BatchReviewOutcome(finished_data["status"],
+                    review_outcome = BatchReviewOutcome(
+                        finished_data["status"],
                         finished_data.get("review_reason") or "Review remains incomplete",
-                        finished_data.get("review_details") or {})
+                        finished_data.get("review_details") or {},
+                        trace_id=run_trace_id,
+                    )
                 raw_output_status = finished_data.get("output_status")
                 if (
                     finished_data.get("status") == "completed"
@@ -857,7 +1027,14 @@ async def _execute_flow_for_document(
     resolved_output_status = flow_output_status or (
         "complete" if result_files or review_session_ids else "none"
     )
-    return result_files, review_session_ids, resolved_output_status, flow_output_branches, flow_set_aside
+    return (
+        result_files,
+        review_session_ids,
+        resolved_output_status,
+        flow_output_branches,
+        flow_set_aside,
+        run_trace_id,
+    )
 
 
 def _enrich_event_for_batch(

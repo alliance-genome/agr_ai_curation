@@ -7,7 +7,7 @@ import enum
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, func, text
+from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Index, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PostgresUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -28,6 +28,7 @@ class BatchDocumentStatus(str, enum.Enum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+    SKIPPED = "skipped"
     REVIEW_PENDING = "review_pending"
     REVIEW_EXHAUSTED = "review_exhausted"
     INTERRUPTED = "interrupted"
@@ -59,6 +60,7 @@ class Batch(Base):
     total_documents: Mapped[int] = mapped_column(Integer, nullable=False)
     completed_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     failed_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     review_pending_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     review_exhausted_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     interrupted_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
@@ -126,6 +128,13 @@ class BatchDocument(Base):
     output_branches: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
     review_session_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     review_details: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    selected_file_ids: Mapped[list[str] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    files_read: Mapped[list[dict] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    skip_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     processing_time_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -136,4 +145,12 @@ class BatchDocument(Base):
     __table_args__ = (
         Index("idx_batch_documents_batch_id", "batch_id"),
         Index("uq_batch_document", "batch_id", "document_id", unique=True),
+        CheckConstraint(
+            "selected_file_ids IS NULL OR jsonb_typeof(selected_file_ids) = 'array'",
+            name="ck_batch_documents_selected_file_ids_array",
+        ),
+        CheckConstraint(
+            "files_read IS NULL OR jsonb_typeof(files_read) = 'array'",
+            name="ck_batch_documents_files_read_array",
+        ),
     )

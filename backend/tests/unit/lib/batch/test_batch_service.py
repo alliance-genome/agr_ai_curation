@@ -6,12 +6,17 @@ from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
-from src.lib.batch.service import BatchService
+from src.lib.batch.service import (
+    BatchService,
+    BatchValidationError,
+    DEFAULT_SKIP_REASON,
+)
 from src.lib.batch.status import (
     require_batch_document_status_transition,
     require_batch_status_transition,
 )
 from src.models.sql.batch import Batch, BatchDocument, BatchStatus, BatchDocumentStatus
+from src.schemas.batch import BatchDocumentInput
 
 
 class TestBatchService:
@@ -97,6 +102,7 @@ class TestBatchStatusValues:
         assert BatchDocumentStatus.PROCESSING.value == "processing"
         assert BatchDocumentStatus.COMPLETED.value == "completed"
         assert BatchDocumentStatus.FAILED.value == "failed"
+        assert BatchDocumentStatus.SKIPPED.value == "skipped"
 
 
 class TestBatchStatusTransitions:
@@ -110,6 +116,13 @@ class TestBatchStatusTransitions:
         with pytest.raises(ValueError, match="completed -> processing"):
             require_batch_document_status_transition(
                 BatchDocumentStatus.COMPLETED,
+                BatchDocumentStatus.PROCESSING,
+            )
+
+    def test_skipped_document_is_terminal(self):
+        with pytest.raises(ValueError, match="skipped -> processing"):
+            require_batch_document_status_transition(
+                BatchDocumentStatus.SKIPPED,
                 BatchDocumentStatus.PROCESSING,
             )
 
@@ -186,12 +199,14 @@ class TestBatchServiceMocked:
         mock_batch = Mock()
         mock_db.execute.return_value.all.return_value = [
             (BatchDocumentStatus.COMPLETED, 3), (BatchDocumentStatus.FAILED, 2),
+            (BatchDocumentStatus.SKIPPED, 2),
             (BatchDocumentStatus.REVIEW_PENDING, 1), (BatchDocumentStatus.REVIEW_EXHAUSTED, 1),
             (BatchDocumentStatus.INTERRUPTED, 1)]
 
         service.recompute_batch_counters(mock_batch)
 
-        assert mock_batch.total_documents == 8
+        assert mock_batch.total_documents == 10
+        assert mock_batch.skipped_documents == 2
         assert mock_batch.review_pending_documents == 1
         assert mock_batch.review_exhausted_documents == 1
         assert mock_batch.interrupted_documents == 1
@@ -247,78 +262,122 @@ class TestBatchServiceMocked:
 class TestCreateBatchMocked:
     """CR-4: Tests for create_batch method using mocks."""
 
-    def test_create_batch_creates_batch_record(self):
-        """Create batch should create a batch record with correct fields."""
+    def _mock_db_for_documents(self, docs_and_files):
         mock_db = Mock()
-        service = BatchService(mock_db)
-
-        # Mock the flush to set batch.id
-        def set_batch_id(batch=None):
-            if hasattr(mock_db, '_last_added') and mock_db._last_added:
-                mock_db._last_added.id = uuid4()
-
-        mock_db.flush.side_effect = lambda: None  # No-op
+        mock_db.flush.side_effect = lambda: None
         mock_db.commit.side_effect = lambda: None
         mock_db.refresh.side_effect = lambda x: None
+        mock_db.scalars.return_value.all.return_value = [doc_id for doc_id, _ in docs_and_files]
+        mock_db.execute.return_value.all.return_value = [
+            SimpleNamespace(document_id=doc_id, id=file_id)
+            for doc_id, file_ids in docs_and_files
+            for file_id in file_ids
+        ]
+        return mock_db
 
+    def test_create_batch_creates_batch_record_with_skipped_count(self):
+        """Create batch should create a batch record with correct counters and skipped docs."""
         user_id = 123
         flow_id = uuid4()
-        document_ids = [uuid4(), uuid4(), uuid4()]
+        doc1, doc2, doc3 = uuid4(), uuid4(), uuid4()
+        f1a, f1b, f3a = uuid4(), uuid4(), uuid4()
+        mock_db = self._mock_db_for_documents([(doc1, [f1a, f1b]), (doc2, []), (doc3, [f3a])])
+        service = BatchService(mock_db)
 
-        # Capture added objects
         added_objects = []
         mock_db.add.side_effect = lambda obj: added_objects.append(obj)
 
         service.create_batch(
             user_id=user_id,
             flow_id=flow_id,
-            document_ids=document_ids,
+            documents=[
+                BatchDocumentInput(document_id=doc1, selected_file_ids=[f1b, f1a, f1b]),
+                BatchDocumentInput(document_id=doc2, selected_file_ids=[]),
+                BatchDocumentInput(document_id=doc3, selected_file_ids=[f3a]),
+            ],
             active_group_ids=["group-a"],
         )
 
-        # Verify batch was added
-        assert len(added_objects) >= 1
+        assert len(added_objects) == 4
         batch = added_objects[0]
         assert batch.user_id == user_id
         assert batch.flow_id == flow_id
         assert batch.total_documents == 3
         assert batch.completed_documents == 0
         assert batch.failed_documents == 0
+        assert batch.skipped_documents == 1
         assert batch.active_group_ids == ["group-a"]
         assert batch.status == BatchStatus.PENDING
 
-    def test_create_batch_creates_document_records_with_positions(self):
-        """Create batch should create BatchDocument records with positions."""
-        mock_db = Mock()
+        batch_docs = [obj for obj in added_objects if isinstance(obj, BatchDocument)]
+        assert [doc.position for doc in batch_docs] == [0, 1, 2]
+        assert batch_docs[0].status == BatchDocumentStatus.PENDING
+        assert batch_docs[0].selected_file_ids == [str(f1a), str(f1b)]
+        assert batch_docs[0].skip_reason is None
+        assert batch_docs[1].status == BatchDocumentStatus.SKIPPED
+        assert batch_docs[1].selected_file_ids == []
+        assert batch_docs[1].skip_reason == DEFAULT_SKIP_REASON
+        assert batch_docs[2].status == BatchDocumentStatus.PENDING
+        assert batch_docs[2].selected_file_ids == [str(f3a)]
+
+    def test_create_batch_rejects_all_skipped_documents(self):
+        doc1, doc2 = uuid4(), uuid4()
+        mock_db = self._mock_db_for_documents([(doc1, []), (doc2, [])])
         service = BatchService(mock_db)
 
-        mock_db.flush.side_effect = lambda: None
-        mock_db.commit.side_effect = lambda: None
-        mock_db.refresh.side_effect = lambda x: None
+        with pytest.raises(BatchValidationError, match="all documents have no files selected"):
+            service.create_batch(
+                user_id=1,
+                flow_id=uuid4(),
+                documents=[
+                    BatchDocumentInput(document_id=doc1, selected_file_ids=[]),
+                    BatchDocumentInput(document_id=doc2, selected_file_ids=[]),
+                ],
+                active_group_ids=[],
+            )
+        mock_db.add.assert_not_called()
 
-        document_ids = [uuid4(), uuid4(), uuid4()]
+    def test_create_batch_rejects_missing_documents_with_truncation(self):
+        mock_db = Mock()
+        mock_db.scalars.return_value.all.return_value = []
+        service = BatchService(mock_db)
+        docs = [BatchDocumentInput(document_id=uuid4(), selected_file_ids=[uuid4()]) for _ in range(7)]
 
-        added_objects = []
-        mock_db.add.side_effect = lambda obj: added_objects.append(obj)
+        with pytest.raises(BatchValidationError, match="and 2 more"):
+            service.create_batch(user_id=1, flow_id=uuid4(), documents=docs, active_group_ids=[])
 
-        service.create_batch(
-            user_id=1,
-            flow_id=uuid4(),
-            document_ids=document_ids,
-            active_group_ids=[],
-        )
+    def test_create_batch_rejects_duplicate_document_ids(self):
+        doc_id = uuid4()
+        service = BatchService(Mock())
 
-        # Filter to just BatchDocument objects (skip the Batch)
-        batch_docs = [obj for obj in added_objects if isinstance(obj, BatchDocument)]
-        assert len(batch_docs) == 3
+        with pytest.raises(BatchValidationError, match="Duplicate document IDs"):
+            service.create_batch(
+                user_id=1,
+                flow_id=uuid4(),
+                documents=[
+                    BatchDocumentInput(document_id=doc_id, selected_file_ids=[uuid4()]),
+                    BatchDocumentInput(document_id=doc_id, selected_file_ids=[uuid4()]),
+                ],
+                active_group_ids=[],
+            )
 
-        # Verify positions
-        positions = [doc.position for doc in batch_docs]
-        assert sorted(positions) == [0, 1, 2]
+    def test_create_batch_rejects_unready_or_wrong_document_file_ids(self):
+        doc1, doc2 = uuid4(), uuid4()
+        ready_file = uuid4()
+        bad_file = uuid4()
+        mock_db = self._mock_db_for_documents([(doc1, [ready_file]), (doc2, [])])
+        service = BatchService(mock_db)
 
-        # Verify all have pending status
-        for doc in batch_docs:
-            assert doc.status == BatchDocumentStatus.PENDING
+        with pytest.raises(BatchValidationError, match=str(bad_file)):
+            service.create_batch(
+                user_id=1,
+                flow_id=uuid4(),
+                documents=[
+                    BatchDocumentInput(document_id=doc1, selected_file_ids=[ready_file]),
+                    BatchDocumentInput(document_id=doc2, selected_file_ids=[bad_file]),
+                ],
+                active_group_ids=[],
+            )
 
 
 class TestBatchToResponseMocked:
@@ -426,6 +485,7 @@ class TestBatchToResponseMocked:
         mock_batch.total_documents = 2
         mock_batch.completed_documents = 2
         mock_batch.failed_documents = 0
+        mock_batch.skipped_documents = 1
         mock_batch.review_pending_documents = 0
         mock_batch.review_exhausted_documents = 0
         mock_batch.interrupted_documents = 0
@@ -439,6 +499,18 @@ class TestBatchToResponseMocked:
         mock_doc1.document_id = uuid4()
         mock_doc1.position = 0
         mock_doc1.status = BatchDocumentStatus.COMPLETED
+        mock_doc1.selected_file_ids = ["file-1"]
+        mock_doc1.files_read = [
+            {
+                "file_id": "file-1",
+                "file_name": "paper.pdf",
+                "role": "main",
+                "converted_artifact_id": None,
+                "converted_artifact_sha256": None,
+                "removed": False,
+            }
+        ]
+        mock_doc1.skip_reason = None
         mock_doc1.result_files = []
         mock_doc1.error_message = None
         mock_doc1.review_details = None
@@ -472,7 +544,12 @@ class TestBatchToResponseMocked:
         assert result.status == BatchStatus.COMPLETED
         assert result.total_documents == 2
         assert result.completed_documents == 2
+        assert result.skipped_documents == 1
         assert len(result.documents) == 1
+        assert result.documents[0].selected_file_ids == ["file-1"]
+        assert result.documents[0].files_read is not None
+        assert result.documents[0].files_read[0].file_id == "file-1"
+        assert result.documents[0].skip_reason is None
         assert result.documents[0].review_session_ids == ["session-gene"]
         assert result.documents[0].adapter_keys == ["gene"]
         assert result.documents[0].extraction_result_ids == ["extract-gene"]
@@ -491,6 +568,7 @@ class TestBatchToResponseMocked:
         mock_batch.total_documents = 1
         mock_batch.completed_documents = 0
         mock_batch.failed_documents = 0
+        mock_batch.skipped_documents = 0
         mock_batch.review_pending_documents = 0
         mock_batch.review_exhausted_documents = 0
         mock_batch.interrupted_documents = 0
@@ -540,6 +618,7 @@ class TestBatchToResponseMocked:
         mock_batch.total_documents = 1
         mock_batch.completed_documents = 1
         mock_batch.failed_documents = 0
+        mock_batch.skipped_documents = 0
         mock_batch.review_pending_documents = 0
         mock_batch.review_exhausted_documents = 0
         mock_batch.interrupted_documents = 0
@@ -552,6 +631,9 @@ class TestBatchToResponseMocked:
         mock_doc.document_id = doc_id
         mock_doc.position = 0
         mock_doc.status = BatchDocumentStatus.COMPLETED
+        mock_doc.selected_file_ids = None
+        mock_doc.files_read = None
+        mock_doc.skip_reason = None
         mock_doc.result_files = []
         mock_doc.error_message = None
         mock_doc.review_details = None

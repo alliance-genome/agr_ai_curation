@@ -6,14 +6,29 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.models.sql.batch import BatchStatus, BatchDocumentStatus
+from src.schemas.curation_workspace import ExtractionFileRead
 
 MAX_BATCH_DOCUMENTS = 10
 
 
+class BatchDocumentInput(BaseModel):
+    """Per-document input and explicit ready-file selection for a batch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: UUID
+    selected_file_ids: List[UUID]
+
+
 class BatchCreateRequest(BaseModel):
     """Request to create and start a new batch."""
+
+    model_config = ConfigDict(extra="forbid")
+
     flow_id: UUID
-    document_ids: List[UUID] = Field(..., min_length=1, max_length=MAX_BATCH_DOCUMENTS)
+    documents: List[BatchDocumentInput] = Field(
+        ..., min_length=1, max_length=MAX_BATCH_DOCUMENTS
+    )
 
 
 class BatchResultFile(BaseModel):
@@ -75,6 +90,9 @@ class BatchDocumentResponse(BaseModel):
     document_title: Optional[str] = None  # Populated from Weaviate lookup
     position: int
     status: BatchDocumentStatus
+    selected_file_ids: Optional[List[str]] = None
+    files_read: Optional[List[ExtractionFileRead]] = None
+    skip_reason: Optional[str] = None
     result_files: List[BatchResultFile] = Field(default_factory=list)
     output_status: Optional[Literal["complete", "partial", "none", "failed"]] = None
     output_branches: List[BatchOutputBranch] = Field(default_factory=list)
@@ -101,6 +119,7 @@ class BatchSummary(BaseModel):
     total_documents: int
     completed_documents: int
     failed_documents: int
+    skipped_documents: int = 0
     review_pending_documents: int = 0
     review_exhausted_documents: int = 0
     interrupted_documents: int = 0

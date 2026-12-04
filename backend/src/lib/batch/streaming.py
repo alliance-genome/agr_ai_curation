@@ -48,6 +48,9 @@ def _batch_document_status_event(
         "batch_document_id": str(doc.id),
         "position": doc.position,
         "status": doc.status.value,
+        "selected_file_ids": getattr(doc, "selected_file_ids", None),
+        "files_read": getattr(doc, "files_read", None),
+        "skip_reason": getattr(doc, "skip_reason", None),
         "result_files": _batch_document_result_files(doc),
         "output_status": getattr(doc, "output_status", None),
         "output_branches": (
@@ -121,13 +124,20 @@ def read_snapshot(batch_id: UUID, user_id: int, previous: Snapshot) -> Snapshot:
                 "total_documents": batch.total_documents,
                 "completed_documents": batch.completed_documents,
                 "failed_documents": batch.failed_documents,
+                "skipped_documents": batch.skipped_documents,
                 "review_pending_documents": batch.review_pending_documents,
                 "review_exhausted_documents": batch.review_exhausted_documents,
                 "interrupted_documents": batch.interrupted_documents,
                 "partial_documents": _batch_partial_document_count(batch),
             }
-            counts = (batch.completed_documents, batch.failed_documents, batch.review_pending_documents,
-                      batch.review_exhausted_documents, batch.interrupted_documents)
+            counts = (
+                batch.completed_documents,
+                batch.failed_documents,
+                batch.skipped_documents,
+                batch.review_pending_documents,
+                batch.review_exhausted_documents,
+                batch.interrupted_documents,
+            )
             events = []
             if previous.counts is None:
                 events.append(_encode({"type": "BATCH_STATUS", **status}))

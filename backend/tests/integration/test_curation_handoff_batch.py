@@ -265,11 +265,20 @@ def _create_flow(db, user, suffix: str, adapter_keys: Iterable[str], *, exit_age
 
 def _create_batch(db, user, flow, document):
     from src.lib.batch.service import BatchService
+    from src.models.sql.pdf_document import FILE_STATUS_READY, PDFDocumentFile
+    from src.schemas.batch import BatchDocumentInput
+
+    main_file = db.scalars(
+        select(PDFDocumentFile).where(PDFDocumentFile.document_id == document.id)
+    ).first()
+    assert main_file is not None
+    main_file.status = FILE_STATUS_READY
+    db.flush()
 
     batch = BatchService(db).create_batch(
         user_id=user.id,
         flow_id=flow.id,
-        document_ids=[document.id],
+        documents=[BatchDocumentInput(document_id=document.id, selected_file_ids=[main_file.id])],
         active_group_ids=[],
     )
     db.refresh(batch)

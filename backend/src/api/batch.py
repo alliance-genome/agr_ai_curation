@@ -19,14 +19,13 @@ from starlette.concurrency import run_in_threadpool
 
 from .auth import get_auth_dependency
 from ..lib.http_errors import raise_sanitized_http_exception
-from ..lib.batch.service import BatchService
+from ..lib.batch.service import BatchService, BatchValidationError
 from ..lib.batch.download import prepare_batch_zip
 from ..lib.batch.summaries import BatchFilter, BatchQueryError, terminal_summaries, lookup_summaries
 from ..lib.batch.validation import validate_flow_for_batch
 from ..lib.batch.processor import process_batch_task
 from ..lib.batch.streaming import BatchProgressResponse, verify_batch_owner
-from ..models.sql import get_db, CurationFlow, PDFDocument
-from ..models.sql.pdf_document import DOCUMENT_KIND_LIBRARY
+from ..models.sql import get_db, CurationFlow
 from ..lib.observability.background_tasks import add_observed_background_task
 from ..lib.group_rules import get_groups_from_provider_groups
 from ..lib.agent_studio.agent_service import inaccessible_flow_agent_keys
@@ -64,7 +63,7 @@ async def create_batch(
     and begins sequential document processing in the background.
 
     Args:
-        request: Batch creation request with flow_id and document_ids
+        request: Batch creation request with flow_id and per-document file selections
         background_tasks: FastAPI background tasks for async processing
         user: Authenticated user from Cognito JWT
         db: Database session
@@ -74,7 +73,7 @@ async def create_batch(
 
     Raises:
         404: If flow not found or not owned by user
-        400: If flow is not batch-compatible
+        400: If flow is not batch-compatible, documents/files are invalid, or all papers are skipped
     """
     db_user = await provision_user_async(principal_from_claims(user))
 
@@ -122,38 +121,17 @@ async def create_batch(
             detail=f"Flow not compatible with batch processing: {', '.join(validation.errors)}"
         )
 
-    # Validate document IDs exist and belong to the user
-    if not request.document_ids:
-        raise HTTPException(
-            status_code=400,
-            detail="At least one document ID is required"
-        )
-
-    # Query for all requested documents owned by the user
-    found_docs = db.query(PDFDocument).filter(
-        PDFDocument.id.in_(request.document_ids),
-        PDFDocument.user_id == db_user.id,
-        PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
-    ).all()
-
-    found_ids = {doc.id for doc in found_docs}
-    missing_ids = [str(doc_id) for doc_id in request.document_ids if doc_id not in found_ids]
-
-    if missing_ids:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Documents not found or not accessible: {', '.join(missing_ids[:5])}"
-            + (f" and {len(missing_ids) - 5} more" if len(missing_ids) > 5 else "")
-        )
-
-    # Create batch and batch_document records
+    # Validate document/file selections and create batch records
     service = BatchService(db)
-    batch = service.create_batch(
-        user_id=db_user.id,
-        flow_id=request.flow_id,
-        document_ids=request.document_ids,
-        active_group_ids=active_group_ids,
-    )
+    try:
+        batch = service.create_batch(
+            user_id=db_user.id,
+            flow_id=request.flow_id,
+            documents=request.documents,
+            active_group_ids=active_group_ids,
+        )
+    except BatchValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Start background processing
     logger.info("Starting background task for batch_id=%s", batch.id)
