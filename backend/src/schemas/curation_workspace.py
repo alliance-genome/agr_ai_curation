@@ -574,6 +574,10 @@ class CurationSessionDocumentRef(CurationDocumentRef):
     """
 
     files: list[ViewerFileRef] = Field(description="Every file of the paper, in tab order")
+    reference_title: Optional[str] = Field(
+        default=None,
+        description="Title of the curator-linked literature reference, when linked",
+    )
 
 
 class CurationDateRange(CurationWorkspaceBaseModel):

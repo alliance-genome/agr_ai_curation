@@ -168,6 +168,16 @@ def test_migration_f2241_schema_and_forward_only_downgrade(alembic_config):
     link_columns = {col["name"] for col in inspector.get_columns("pdf_document_reference_links")}
     assert {"reference_title", "external_ids", "linked_by_user_id"} <= link_columns
 
+    link_user_fks = [
+        fk
+        for fk in inspector.get_foreign_keys("pdf_document_reference_links")
+        if fk["constrained_columns"] == ["linked_by_user_id"]
+    ]
+    assert len(link_user_fks) == 1
+    assert link_user_fks[0]["referred_table"] == "users"
+    assert link_user_fks[0]["referred_columns"] == ["user_id"]
+    assert link_user_fks[0]["options"].get("ondelete") == "SET NULL"
+
     audit_columns = {col["name"] for col in inspector.get_columns("document_reference_audit_log")}
     assert {
         "id",
@@ -180,6 +190,31 @@ def test_migration_f2241_schema_and_forward_only_downgrade(alembic_config):
         "created_at",
     } <= audit_columns
 
+    audit_indexes = {
+        idx["name"]: idx["column_names"]
+        for idx in inspector.get_indexes("document_reference_audit_log")
+    }
+    assert audit_indexes.get("ix_document_reference_audit_log_document_created") == [
+        "document_id",
+        "created_at",
+    ]
+
+    audit_checks = {
+        chk["name"]
+        for chk in inspector.get_check_constraints("document_reference_audit_log")
+    }
+    assert "ck_document_reference_audit_log_action" in audit_checks
+
+    audit_user_fks = [
+        fk
+        for fk in inspector.get_foreign_keys("document_reference_audit_log")
+        if fk["constrained_columns"] == ["actor_user_id"]
+    ]
+    assert len(audit_user_fks) == 1
+    assert audit_user_fks[0]["referred_table"] == "users"
+    assert audit_user_fks[0]["referred_columns"] == ["user_id"]
+    assert audit_user_fks[0]["options"].get("ondelete") == "SET NULL"
+
 
 @pytest.mark.asyncio
 async def test_documents_api_find_link_unlink_zero_sessions_audit_log_and_origin_purity(
@@ -187,28 +222,24 @@ async def test_documents_api_find_link_unlink_zero_sessions_audit_log_and_origin
 ):
     doc_id = owner_and_doc.document_id
 
-    with SessionLocal() as db:
-        found = await documents_api.find_document_reference_endpoint(
-            payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
-            request=None,
-            document_id=str(doc_id),
-            user=owner_and_doc.owner_claims,
-            db=db,
-        )
+    found = await documents_api.find_document_reference_endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+        request=None,
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
     assert found.status is CurationDocumentReferenceStatus.FOUND
     assert found.reference_curie == CURIE
     assert found.reference_title == TITLE
     assert found.external_ids == EXTERNAL_IDS
     assert _audit_rows(doc_id) == []
 
-    with SessionLocal() as db:
-        linked = await documents_api.link_document_reference_endpoint(
-            payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
-            request=None,
-            document_id=str(doc_id),
-            user=owner_and_doc.owner_claims,
-            db=db,
-        )
+    linked = await documents_api.link_document_reference_endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+        request=None,
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
     assert linked.status is CurationDocumentReferenceStatus.LINKED
     assert linked.external_ids == EXTERNAL_IDS
 
@@ -261,12 +292,10 @@ async def test_documents_api_find_link_unlink_zero_sessions_audit_log_and_origin
     assert audit_after_link[0].external_ids == EXTERNAL_IDS
     assert audit_after_link[0].actor_user_id == owner_and_doc.owner_id
 
-    with SessionLocal() as db:
-        unlinked = await documents_api.unlink_document_reference_endpoint(
-            document_id=str(doc_id),
-            user=owner_and_doc.owner_claims,
-            db=db,
-        )
+    unlinked = await documents_api.unlink_document_reference_endpoint(
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
     assert unlinked.status is CurationDocumentReferenceStatus.UNLINKED
 
     audit_after_unlink = _audit_rows(doc_id)
@@ -277,7 +306,7 @@ async def test_documents_api_find_link_unlink_zero_sessions_audit_log_and_origin
 
 
 @pytest.mark.asyncio
-async def test_documents_api_link_unlink_propagates_pmid_doi_and_fans_out_session_audit_logs(
+async def test_documents_api_link_unlink_propagates_pmid_doi_title_and_fans_out_session_audit_logs(
     owner_and_doc, wired_provider
 ):
     doc_id = owner_and_doc.document_id
@@ -287,21 +316,21 @@ async def test_documents_api_link_unlink_propagates_pmid_doi_and_fans_out_sessio
     session_two = _create_review_session(doc_id, owner_sub)
     foreign_session = _create_review_session(doc_id, other_sub)
 
-    with SessionLocal() as db:
-        result = await documents_api.link_document_reference_endpoint(
-            payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
-            request=None,
-            document_id=str(doc_id),
-            user=owner_and_doc.owner_claims,
-            db=db,
-        )
+    result = await documents_api.link_document_reference_endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+        request=None,
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
     assert result.status is CurationDocumentReferenceStatus.LINKED
 
     with SessionLocal() as db:
         for sid in (session_one, session_two):
             detail = get_session_detail(db, sid, owner_sub=owner_sub)
+            assert detail.document.title == "Uploaded Paper"
             assert detail.document.reference_curie == CURIE
             assert detail.document.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
+            assert detail.document.reference_title == TITLE
             assert detail.document.pmid == "22410001"
             assert detail.document.doi == "10.1234/kanban.2241"
             assert detail.session_version == 2
@@ -319,19 +348,19 @@ async def test_documents_api_link_unlink_propagates_pmid_doi_and_fans_out_sessio
     assert _session_logs(foreign_session) == []
     assert [row.action for row in _audit_rows(doc_id)] == ["linked"]
 
-    with SessionLocal() as db:
-        unlinked = await documents_api.unlink_document_reference_endpoint(
-            document_id=str(doc_id),
-            user=owner_and_doc.owner_claims,
-            db=db,
-        )
+    unlinked = await documents_api.unlink_document_reference_endpoint(
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
     assert unlinked.status is CurationDocumentReferenceStatus.UNLINKED
 
     with SessionLocal() as db:
         for sid in (session_one, session_two):
             detail = get_session_detail(db, sid, owner_sub=owner_sub)
+            assert detail.document.title == "Uploaded Paper"
             assert detail.document.reference_curie is None
             assert detail.document.reference_source is None
+            assert detail.document.reference_title is None
             assert detail.document.pmid is None
             assert detail.document.doi is None
             assert detail.session_version == 3
@@ -372,6 +401,56 @@ async def test_session_route_delegation_fans_out_without_double_logging(
 
 
 @pytest.mark.asyncio
+async def test_session_routes_reject_foreign_document_owner_403(
+    owner_and_doc, wired_provider
+):
+    doc_id = owner_and_doc.document_id
+    foreign_session = _create_review_session(doc_id, owner_and_doc.other_claims["sub"])
+
+    with SessionLocal() as db:
+        with pytest.raises(HTTPException) as exc_find:
+            await curation_api.find_session_document_reference(
+                session_id=foreign_session,
+                payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+                request=None,
+                user=owner_and_doc.other_claims,
+                db=db,
+            )
+        assert exc_find.value.status_code == 403
+
+    with SessionLocal() as db:
+        with pytest.raises(HTTPException) as exc_link:
+            await curation_api.link_session_document_reference(
+                session_id=foreign_session,
+                payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+                request=None,
+                user=owner_and_doc.other_claims,
+                db=db,
+            )
+        assert exc_link.value.status_code == 403
+
+    # Also verify unlinking a foreign document via a review session returns 403.
+    await documents_api.link_document_reference_endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+        request=None,
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
+    calls_before_unlink = wired_provider.calls
+    with SessionLocal() as db:
+        with pytest.raises(HTTPException) as exc_unlink:
+            await curation_api.unlink_session_document_reference(
+                session_id=foreign_session,
+                user=owner_and_doc.other_claims,
+                db=db,
+            )
+        assert exc_unlink.value.status_code == 403
+
+    assert wired_provider.calls == calls_before_unlink
+    assert [row.action for row in _audit_rows(doc_id)] == ["linked"]
+
+
+@pytest.mark.asyncio
 async def test_documents_api_non_owner_403_and_missing_404(owner_and_doc, wired_provider):
     doc_id = owner_and_doc.document_id
     missing_id = uuid4()
@@ -380,36 +459,30 @@ async def test_documents_api_non_owner_403_and_missing_404(owner_and_doc, wired_
         (doc_id, owner_and_doc.other_claims, 403),
         (missing_id, owner_and_doc.owner_claims, 404),
     ):
-        with SessionLocal() as db:
-            with pytest.raises(HTTPException) as exc_find:
-                await documents_api.find_document_reference_endpoint(
-                    payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
-                    request=None,
-                    document_id=str(target_id),
-                    user=claims,
-                    db=db,
-                )
-            assert exc_find.value.status_code == expected_status
+        with pytest.raises(HTTPException) as exc_find:
+            await documents_api.find_document_reference_endpoint(
+                payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
+                request=None,
+                document_id=str(target_id),
+                user=claims,
+            )
+        assert exc_find.value.status_code == expected_status
 
-        with SessionLocal() as db:
-            with pytest.raises(HTTPException) as exc_link:
-                await documents_api.link_document_reference_endpoint(
-                    payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
-                    request=None,
-                    document_id=str(target_id),
-                    user=claims,
-                    db=db,
-                )
-            assert exc_link.value.status_code == expected_status
+        with pytest.raises(HTTPException) as exc_link:
+            await documents_api.link_document_reference_endpoint(
+                payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
+                request=None,
+                document_id=str(target_id),
+                user=claims,
+            )
+        assert exc_link.value.status_code == expected_status
 
-        with SessionLocal() as db:
-            with pytest.raises(HTTPException) as exc_unlink:
-                await documents_api.unlink_document_reference_endpoint(
-                    document_id=str(target_id),
-                    user=claims,
-                    db=db,
-                )
-            assert exc_unlink.value.status_code == expected_status
+        with pytest.raises(HTTPException) as exc_unlink:
+            await documents_api.unlink_document_reference_endpoint(
+                document_id=str(target_id),
+                user=claims,
+            )
+        assert exc_unlink.value.status_code == expected_status
 
     assert wired_provider.calls == 0
 
@@ -428,36 +501,30 @@ async def test_documents_api_rejects_imported_and_md5_auto_matched_409(
         else:
             doc.main_file.source_md5 = "0123456789abcdef0123456789abcdef"
 
-    with SessionLocal() as db:
-        with pytest.raises(HTTPException) as exc_find:
-            await documents_api.find_document_reference_endpoint(
-                payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
-                request=None,
-                document_id=str(doc_id),
-                user=owner_and_doc.owner_claims,
-                db=db,
-            )
-        assert exc_find.value.status_code == 409
+    with pytest.raises(HTTPException) as exc_find:
+        await documents_api.find_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
+            request=None,
+            document_id=str(doc_id),
+            user=owner_and_doc.owner_claims,
+        )
+    assert exc_find.value.status_code == 409
 
-    with SessionLocal() as db:
-        with pytest.raises(HTTPException) as exc_link:
-            await documents_api.link_document_reference_endpoint(
-                payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
-                request=None,
-                document_id=str(doc_id),
-                user=owner_and_doc.owner_claims,
-                db=db,
-            )
-        assert exc_link.value.status_code == 409
+    with pytest.raises(HTTPException) as exc_link:
+        await documents_api.link_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
+            request=None,
+            document_id=str(doc_id),
+            user=owner_and_doc.owner_claims,
+        )
+    assert exc_link.value.status_code == 409
 
-    with SessionLocal() as db:
-        with pytest.raises(HTTPException) as exc_unlink:
-            await documents_api.unlink_document_reference_endpoint(
-                document_id=str(doc_id),
-                user=owner_and_doc.owner_claims,
-                db=db,
-            )
-        assert exc_unlink.value.status_code == 409
+    with pytest.raises(HTTPException) as exc_unlink:
+        await documents_api.unlink_document_reference_endpoint(
+            document_id=str(doc_id),
+            user=owner_and_doc.owner_claims,
+        )
+    assert exc_unlink.value.status_code == 409
 
     assert wired_provider.calls == 0
 
@@ -483,15 +550,13 @@ async def test_documents_api_concurrent_link_race_rejected_under_row_lock(
 
     monkeypatch.setattr(wired_provider, "resolve_reference", link_during_lookup)
 
-    with SessionLocal() as db:
-        with pytest.raises(HTTPException) as exc_info:
-            await documents_api.link_document_reference_endpoint(
-                payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
-                request=None,
-                document_id=str(doc_id),
-                user=owner_and_doc.owner_claims,
-                db=db,
-            )
+    with pytest.raises(HTTPException) as exc_info:
+        await documents_api.link_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+            request=None,
+            document_id=str(doc_id),
+            user=owner_and_doc.owner_claims,
+        )
     assert exc_info.value.status_code == 409
     assert _audit_rows(doc_id) == []
 
@@ -519,14 +584,12 @@ async def test_deleting_document_cascades_reference_audit_log_and_selectinload_a
             doc_ids.append(extra_id)
 
     for did in doc_ids[:2]:
-        with SessionLocal() as db:
-            await documents_api.link_document_reference_endpoint(
-                payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
-                request=None,
-                document_id=str(did),
-                user=owner_and_doc.owner_claims,
-                db=db,
-            )
+        await documents_api.link_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+            request=None,
+            document_id=str(did),
+            user=owner_and_doc.owner_claims,
+        )
 
     # Verify selectinload loads reference_link in a single batched query across all 4 documents (no N+1).
     executed_sql: list[str] = []

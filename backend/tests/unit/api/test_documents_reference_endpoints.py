@@ -1,4 +1,4 @@
-"""Unit tests for Documents API reference find/link/unlink and reference_link serialization (KANBAN-2241)."""
+"""Unit tests for Documents API reference find/link/unlink, Sentry redaction, and reference_link serialization (KANBAN-2241)."""
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -7,8 +7,10 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
 
 from src.api import documents
+from src.lib import http_errors
 from src.lib.weaviate_client import documents as weaviate_documents
 from src.schemas.curation_workspace import (
     CurationDocumentReferenceRequest,
@@ -24,6 +26,7 @@ class _FakeDb:
     def __init__(self):
         self.commits = 0
         self.rollbacks = 0
+        self.closed = False
         self._in_tx = True
 
     def commit(self):
@@ -37,21 +40,27 @@ class _FakeDb:
     def in_transaction(self):
         return self._in_tx
 
+    def close(self):
+        self.closed = True
 
-def _wire_common(monkeypatch, *, import_enabled=True, db_user_id=42):
+
+def _wire_common(monkeypatch, *, import_enabled=True, db_user_id=42, sessions=None):
     monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: import_enabled)
     monkeypatch.setattr(
         documents,
         "provision_user_async",
         AsyncMock(return_value=SimpleNamespace(id=db_user_id, auth_sub=USER_CLAIMS["sub"])),
     )
+    if sessions is not None:
+        queue = list(sessions)
+        monkeypatch.setattr(documents, "SessionLocal", lambda: queue.pop(0))
 
 
 @pytest.mark.asyncio
-async def test_find_document_reference_endpoint_checks_ownership_rolls_back_and_finds(monkeypatch):
-    _wire_common(monkeypatch)
-    doc_id = uuid4()
+async def test_find_document_reference_endpoint_checks_ownership_in_thread_and_finds(monkeypatch):
     db = _FakeDb()
+    _wire_common(monkeypatch, sessions=[db])
+    doc_id = uuid4()
     checked = []
     expected = CurationDocumentReferenceResult(
         status=CurationDocumentReferenceStatus.FOUND,
@@ -73,18 +82,17 @@ async def test_find_document_reference_endpoint_checks_ownership_rolls_back_and_
         request=None,
         document_id=str(doc_id),
         user=USER_CLAIMS,
-        db=db,
     )
 
     assert result == expected
     assert checked == [(db, doc_id, 42)]
     assert db.rollbacks == 1
     assert db.commits == 0
+    assert db.closed is True
 
 
 @pytest.mark.asyncio
 async def test_link_document_reference_endpoint_commits_when_found_and_skips_when_not_found(monkeypatch):
-    _wire_common(monkeypatch)
     doc_id = uuid4()
     monkeypatch.setattr(documents, "require_owned_document_can_be_linked", lambda *_a, **_kw: None)
 
@@ -97,16 +105,17 @@ async def test_link_document_reference_endpoint_commits_when_found_and_skips_whe
     monkeypatch.setattr(documents, "link_owned_document_reference", link_spy)
 
     db_miss = _FakeDb()
+    _wire_common(monkeypatch, sessions=[db_miss])
     miss_result = await documents.link_document_reference_endpoint(
         payload=CurationDocumentReferenceRequest(identifier="PMID:999"),
         request=None,
         document_id=str(doc_id),
         user=USER_CLAIMS,
-        db=db_miss,
     )
     assert miss_result.status is CurationDocumentReferenceStatus.NOT_FOUND
     link_spy.assert_not_called()
     assert db_miss.commits == 0
+    assert db_miss.closed is True
 
     found = CurationDocumentReferenceResult(
         status=CurationDocumentReferenceStatus.FOUND,
@@ -120,23 +129,25 @@ async def test_link_document_reference_endpoint_commits_when_found_and_skips_whe
     monkeypatch.setattr(documents, "find_document_reference", AsyncMock(return_value=found))
     monkeypatch.setattr(documents, "link_owned_document_reference", MagicMock(return_value=linked))
 
-    db_hit = _FakeDb()
+    db_precheck = _FakeDb()
+    db_save = _FakeDb()
+    _wire_common(monkeypatch, sessions=[db_precheck, db_save])
     hit_result = await documents.link_document_reference_endpoint(
         payload=CurationDocumentReferenceRequest(identifier="PMID:54321"),
         request=None,
         document_id=str(doc_id),
         user=USER_CLAIMS,
-        db=db_hit,
     )
     assert hit_result.status is CurationDocumentReferenceStatus.LINKED
     assert hit_result.external_ids == {"pmid": "54321"}
-    assert db_hit.rollbacks == 1
-    assert db_hit.commits == 1
+    assert db_precheck.rollbacks == 1
+    assert db_precheck.closed is True
+    assert db_save.commits == 1
+    assert db_save.closed is True
 
 
 @pytest.mark.asyncio
 async def test_link_and_unlink_endpoints_rollback_on_conflict_and_reject_non_owner_403(monkeypatch):
-    _wire_common(monkeypatch)
     doc_id = uuid4()
 
     def raise_403(*_args, **_kwargs):
@@ -153,27 +164,28 @@ async def test_link_and_unlink_endpoints_rollback_on_conflict_and_reject_non_own
             request=None,
             document_id=str(doc_id),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
         documents.link_document_reference_endpoint(
             payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
             request=None,
             document_id=str(doc_id),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
         documents.unlink_document_reference_endpoint(
             document_id=str(doc_id),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
     ):
+        db = _FakeDb()
+        _wire_common(monkeypatch, sessions=[db])
         with pytest.raises(HTTPException) as exc_info:
             await coro
         assert exc_info.value.status_code == 403
+        assert db.closed is True
     find_spy.assert_not_awaited()
 
     db_err = _FakeDb()
+    _wire_common(monkeypatch, sessions=[db_err])
     monkeypatch.setattr(
         documents,
         "unlink_owned_document_reference",
@@ -183,11 +195,104 @@ async def test_link_and_unlink_endpoints_rollback_on_conflict_and_reject_non_own
         await documents.unlink_document_reference_endpoint(
             document_id=str(doc_id),
             user=USER_CLAIMS,
-            db=db_err,
         )
     assert exc_409.value.status_code == 409
     assert db_err.rollbacks == 1
     assert db_err.commits == 0
+    assert db_err.closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["link", "unlink"])
+async def test_reference_persistence_failures_are_sanitized_before_sentry_and_logs(
+    monkeypatch, caplog, operation
+):
+    doc_id = uuid4()
+    private_title = "curator-private-title"
+    private_pmid = "99142"
+    private_actor = "curator-private-sub"
+    private_orig = "pg-private-bound-param"
+
+    reports = []
+    monkeypatch.setattr(
+        http_errors,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+
+    raw_db_error = IntegrityError(
+        statement="INSERT INTO document_reference_audit_log ...",
+        params={"reference_title": private_title, "pmid": private_pmid, "actor": private_actor},
+        orig=RuntimeError(private_orig),
+    )
+
+    if operation == "link":
+        db_pre = _FakeDb()
+        db_mut = _FakeDb()
+        _wire_common(monkeypatch, sessions=[db_pre, db_mut])
+        monkeypatch.setattr(documents, "require_owned_document_can_be_linked", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            documents,
+            "find_document_reference",
+            AsyncMock(
+                return_value=CurationDocumentReferenceResult(
+                    status=CurationDocumentReferenceStatus.FOUND,
+                    message="Found",
+                    reference_curie="AGR:AGR-Reference-000012",
+                    reference_title=private_title,
+                    provider="abc",
+                    external_ids={"pmid": private_pmid},
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            documents,
+            "link_owned_document_reference",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = documents.link_document_reference_endpoint(
+            payload=CurationDocumentReferenceRequest(identifier=f"PMID:{private_pmid}"),
+            request=None,
+            document_id=str(doc_id),
+            user={"sub": private_actor},
+        )
+        expected_detail = "Failed to link document reference"
+    else:
+        db_mut = _FakeDb()
+        _wire_common(monkeypatch, sessions=[db_mut])
+        monkeypatch.setattr(
+            documents,
+            "unlink_owned_document_reference",
+            lambda *_a, **_kw: (_ for _ in ()).throw(raw_db_error),
+        )
+        coro = documents.unlink_document_reference_endpoint(
+            document_id=str(doc_id),
+            user={"sub": private_actor},
+        )
+        expected_detail = "Failed to unlink document reference"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await coro
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == expected_detail
+    assert exc_info.value.__context__ is None
+    assert db_mut.rollbacks == 1
+    assert db_mut.commits == 0
+    assert db_mut.closed is True
+
+    (reported_exc, report_kwargs), = reports
+    assert type(reported_exc) is documents._DocumentReferencePersistenceError
+    assert reported_exc.__traceback__ is not None
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "RuntimeError" in str(reported_exc)
+    assert report_kwargs["component"] == "api"
+    for private_value in (private_title, private_pmid, private_actor, private_orig):
+        assert private_value not in str(reported_exc)
+        assert private_value not in repr(report_kwargs)
+        assert private_value not in str(exc_info.value.detail)
+        assert private_value not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -199,19 +304,16 @@ async def test_reference_endpoints_reject_when_import_disabled_503_and_invalid_u
             request=None,
             document_id=str(uuid4()),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
         documents.link_document_reference_endpoint(
             payload=CurationDocumentReferenceRequest(identifier="PMID:1"),
             request=None,
             document_id=str(uuid4()),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
         documents.unlink_document_reference_endpoint(
             document_id=str(uuid4()),
             user=USER_CLAIMS,
-            db=_FakeDb(),
         ),
     ):
         with pytest.raises(HTTPException) as exc_info:
@@ -223,7 +325,6 @@ async def test_reference_endpoints_reject_when_import_disabled_503_and_invalid_u
         await documents.unlink_document_reference_endpoint(
             document_id="not-a-uuid",
             user=USER_CLAIMS,
-            db=_FakeDb(),
         )
     assert exc_400.value.status_code == 400
 

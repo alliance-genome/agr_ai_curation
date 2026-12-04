@@ -16,7 +16,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from src.lib.curation_workspace.models import (
     CurationActionLogEntry as SessionActionLogModel,
@@ -136,33 +136,30 @@ def _session_or_404(db: Session, session_id: str | UUID, owner_sub: str | None) 
     return session
 
 
-def _document_or_404(
-    db: Session,
-    document_id: UUID,
-    *,
-    for_update: bool = False,
-) -> PDFDocument:
-    query = (
-        select(PDFDocument)
-        .options(selectinload(PDFDocument.reference_link))
-        .where(PDFDocument.id == document_id)
-    )
-    if for_update:
-        query = query.with_for_update().execution_options(populate_existing=True)
-    document = db.scalars(query).one_or_none()
-    if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session document was not found",
-        )
-    return document
-
-
 def _refuse_link(document: PDFDocument) -> None:
     if _has_imported_reference(document):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_IMPORTED_DETAIL)
     if document.reference_link is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ALREADY_LINKED_DETAIL)
+
+
+def _require_actor_db_user_id(
+    db: Session,
+    *,
+    actor_db_user_id: int | None,
+    actor_sub: str | None,
+) -> int:
+    resolved = _resolve_actor_db_user_id(
+        db,
+        actor_db_user_id=actor_db_user_id,
+        actor_sub=actor_sub,
+    )
+    if resolved is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this document",
+        )
+    return resolved
 
 
 def require_owned_document_can_be_linked(
@@ -188,11 +185,21 @@ def require_document_can_be_linked(
     session_id: str | UUID,
     *,
     owner_sub: str | None,
+    owner_user_id: int | None = None,
 ) -> None:
-    """Refuse before a lookup when the session's document cannot take a link."""
+    """Refuse before a lookup when the session's owned document cannot take a link."""
 
     session = _session_or_404(db, session_id, owner_sub)
-    _refuse_link(_document_or_404(db, session.document_id))
+    resolved_owner_id = _require_actor_db_user_id(
+        db,
+        actor_db_user_id=owner_user_id,
+        actor_sub=owner_sub,
+    )
+    require_owned_document_can_be_linked(
+        db,
+        session.document_id,
+        owner_user_id=resolved_owner_id,
+    )
 
 
 def _report_reference_failure(
@@ -360,6 +367,8 @@ def _record_audit_and_fan_out_sessions(
             .where(ReviewSessionModel.document_id == document_id)
             .where(owned_by(actor_sub))
             .order_by(ReviewSessionModel.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).all()
     )
     actor_payload = build_actor_claims_payload(actor_claims)
@@ -373,7 +382,7 @@ def _record_audit_and_fan_out_sessions(
                 session_id=review_session.id,
                 action_type=session_action_type,
                 actor_type=CurationActorType.USER,
-                actor=actor_payload,
+                actor=dict(actor_payload),
                 occurred_at=occurred_at,
                 message=message,
                 action_metadata=dict(metadata),
@@ -542,16 +551,21 @@ def link_document_reference(
     actor_claims: dict[str, Any],
     actor_user_id: int | None = None,
 ) -> CurationDocumentReferenceResult:
-    """Save a reference the server just resolved for a session's document, without committing ``db``."""
+    """Save a reference the server just resolved for a session's owned document, without committing ``db``."""
 
-    session = _session_or_404(db, session_id, actor_subject_from_claims(actor_claims))
-    document = _document_or_404(db, session.document_id, for_update=True)
-    return _link_locked_document(
+    actor_sub = actor_subject_from_claims(actor_claims)
+    session = _session_or_404(db, session_id, actor_sub)
+    resolved_owner_id = _require_actor_db_user_id(
         db,
-        document=document,
-        found=found,
-        actor_claims=actor_claims,
         actor_db_user_id=actor_user_id,
+        actor_sub=actor_sub,
+    )
+    return link_owned_document_reference(
+        db,
+        session.document_id,
+        found,
+        owner_user_id=resolved_owner_id,
+        actor_claims=actor_claims,
     )
 
 
@@ -562,15 +576,20 @@ def unlink_document_reference(
     actor_claims: dict[str, Any],
     actor_user_id: int | None = None,
 ) -> CurationDocumentReferenceResult:
-    """Remove a curator link from a session's document, without committing ``db``."""
+    """Remove a curator link from a session's owned document, without committing ``db``."""
 
-    session = _session_or_404(db, session_id, actor_subject_from_claims(actor_claims))
-    document = _document_or_404(db, session.document_id, for_update=True)
-    return _unlink_locked_document(
+    actor_sub = actor_subject_from_claims(actor_claims)
+    session = _session_or_404(db, session_id, actor_sub)
+    resolved_owner_id = _require_actor_db_user_id(
         db,
-        document=document,
-        actor_claims=actor_claims,
         actor_db_user_id=actor_user_id,
+        actor_sub=actor_sub,
+    )
+    return unlink_owned_document_reference(
+        db,
+        session.document_id,
+        owner_user_id=resolved_owner_id,
+        actor_claims=actor_claims,
     )
 
 

@@ -751,8 +751,14 @@ async def find_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Look up the paper an identifier names, without saving anything."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
-    require_document_can_be_linked(db, session_id, owner_sub=_require_current_user_id(user))
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
+    require_document_can_be_linked(
+        db,
+        session_id,
+        owner_sub=_require_current_user_id(user),
+        owner_user_id=actor_db_user_id,
+    )
     db.rollback()
     return await find_document_reference(
         payload.identifier,
@@ -777,7 +783,12 @@ async def link_session_document_reference(
     _require_document_source_import()
     acting_user = await provision_user_async(principal_from_claims(user))
     actor_db_user_id = acting_user.id if acting_user is not None else None
-    require_document_can_be_linked(db, session_id, owner_sub=_require_current_user_id(user))
+    require_document_can_be_linked(
+        db,
+        session_id,
+        owner_sub=_require_current_user_id(user),
+        owner_user_id=actor_db_user_id,
+    )
     db.rollback()
     found = await find_document_reference(
         payload.identifier,

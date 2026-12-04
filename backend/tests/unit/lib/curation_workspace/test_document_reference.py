@@ -11,7 +11,7 @@ from src.lib.curation_workspace.document_reference import (
     build_document_reference_link_summary,
     effective_document_reference,
 )
-from src.lib.curation_workspace.session_serializers import _document_ref
+from src.lib.curation_workspace.session_serializers import _document_ref, _session_document_ref
 from src.schemas.curation_workspace import CurationDocumentReferenceSource
 
 
@@ -28,9 +28,17 @@ def _document(
     linked_at=None,
 ):
     main_file = SimpleNamespace(
+        id=uuid4(),
+        role="main",
+        status="ready",
+        display_name="uploaded.pdf",
         display_mode="local_pdf",
         page_count=5,
+        file_size=1024,
+        tab_order=0,
         source_md5=source_md5,
+        source_markdown_path=None,
+        file_path="owner/uploaded.pdf",
     )
     reference_link = (
         SimpleNamespace(
@@ -47,6 +55,7 @@ def _document(
         id=uuid4(),
         title="Uploaded Paper",
         filename="uploaded.pdf",
+        files=[main_file],
         main_file_or_none=main_file,
         source_provider_reference_id=imported_id,
         source_provider_reference_curie=imported_curie,
@@ -123,16 +132,20 @@ def test_session_document_ref_falls_back_to_reference_link_external_ids_and_clea
         linked_title="Linked Title",
         linked_external_ids={"pmid": "99887766", "doi": "10.1234/linked"},
     )
-    linked_ref = _document_ref(linked_doc)
+    linked_ref = _session_document_ref(linked_doc)
+    assert linked_ref.title == "Uploaded Paper"
     assert linked_ref.reference_curie == "AGR:AGR-Reference-000002"
     assert linked_ref.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
+    assert linked_ref.reference_title == "Linked Title"
     assert linked_ref.pmid == "99887766"
     assert linked_ref.doi == "10.1234/linked"
 
     linked_doc.reference_link = None
-    unlinked_ref = _document_ref(linked_doc)
+    unlinked_ref = _session_document_ref(linked_doc)
+    assert unlinked_ref.title == "Uploaded Paper"
     assert unlinked_ref.reference_curie is None
     assert unlinked_ref.reference_source is None
+    assert unlinked_ref.reference_title is None
     assert unlinked_ref.pmid is None
     assert unlinked_ref.doi is None
 

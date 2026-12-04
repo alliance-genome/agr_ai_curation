@@ -48,6 +48,7 @@ from src.schemas.curation_workspace import (
     CurationDraft as CurationDraftPayload,
     CurationDraftField as CurationDraftFieldSchema,
     CurationDocumentRef,
+    CurationDocumentReferenceSource,
     CurationSessionDocumentRef,
     CurationEntityTag as CurationEntityTagPayload,
     CurationEntityTagDbValidationStatus,
@@ -169,9 +170,16 @@ def _session_document_ref(document: PDFDocument | None) -> CurationSessionDocume
     """The session's document with its files, as the viewer's files route lists them."""
 
     document = _require_session_document(document)
+    base_ref = _document_ref(document)
+    reference_link = getattr(document, "reference_link", None)
     return CurationSessionDocumentRef(
-        **_document_ref(document).model_dump(),
+        **base_ref.model_dump(),
         files=viewer_file_refs(document),
+        reference_title=(
+            getattr(reference_link, "reference_title", None)
+            if base_ref.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
+            else None
+        ),
     )
 
 

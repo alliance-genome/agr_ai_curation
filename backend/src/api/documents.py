@@ -1522,12 +1522,81 @@ async def get_document_endpoint(
         )
 
 
+class _DocumentReferencePersistenceError(RuntimeError):
+    """Sanitized document-reference persistence failure safe for logs and Sentry."""
+
+
+def _sanitized_document_reference_persistence_error(
+    operation: str,
+    exc: BaseException,
+) -> _DocumentReferencePersistenceError:
+    orig = getattr(exc, "orig", None)
+    orig_type_name = type(orig).__name__ if orig is not None else type(exc).__name__
+    try:
+        raise _DocumentReferencePersistenceError(
+            f"Document reference {operation} failed ({orig_type_name})"
+        ) from None
+    except _DocumentReferencePersistenceError as sanitized:
+        sanitized.__context__ = None
+        sanitized.__cause__ = None
+        return sanitized
+
+
 def _require_document_source_import() -> None:
     if not external_document_source_import_enabled():
         raise HTTPException(
             status_code=503,
             detail="Document-source import is disabled",
         )
+
+
+def _check_owned_document_linkable_sync(
+    document_uuid: uuid.UUID,
+    owner_user_id: int,
+) -> None:
+    session = SessionLocal()
+    try:
+        require_owned_document_can_be_linked(
+            session,
+            document_uuid,
+            owner_user_id=owner_user_id,
+        )
+    finally:
+        if session.in_transaction():
+            session.rollback()
+        session.close()
+
+
+def _run_document_reference_mutation_sync(
+    *,
+    operation: str,
+    detail: str,
+    mutation,
+) -> CurationDocumentReferenceResult:
+    session = SessionLocal()
+    sanitized_failure: _DocumentReferencePersistenceError | None = None
+    try:
+        result = mutation(session)
+        session.commit()
+        return result
+    except HTTPException:
+        if session.in_transaction():
+            session.rollback()
+        raise
+    except Exception as exc:
+        if session.in_transaction():
+            session.rollback()
+        sanitized_failure = _sanitized_document_reference_persistence_error(operation, exc)
+    finally:
+        session.close()
+
+    raise_sanitized_http_exception(
+        logger,
+        status_code=500,
+        detail=detail,
+        log_message=f"Document reference {operation} persistence failed",
+        exc=sanitized_failure,
+    )
 
 
 @router.post(
@@ -1539,14 +1608,12 @@ async def find_document_reference_endpoint(
     request: Request,
     document_id: str = Path(..., description="Document ID"),
     user: dict[str, Any] = get_auth_dependency(),
-    db: Session = Depends(get_db),
 ) -> CurationDocumentReferenceResult:
     """Look up a literature-source reference for an owned uploaded document without saving."""
     _require_document_source_import()
     document_uuid = _parse_document_uuid(document_id)
     db_user = await provision_user_async(principal_from_claims(user))
-    require_owned_document_can_be_linked(db, document_uuid, owner_user_id=db_user.id)
-    db.rollback()
+    await asyncio.to_thread(_check_owned_document_linkable_sync, document_uuid, db_user.id)
     return await find_document_reference(
         payload.identifier,
         request=request,
@@ -1563,14 +1630,12 @@ async def link_document_reference_endpoint(
     request: Request,
     document_id: str = Path(..., description="Document ID"),
     user: dict[str, Any] = get_auth_dependency(),
-    db: Session = Depends(get_db),
 ) -> CurationDocumentReferenceResult:
     """Resolve an identifier on the server and save the curator reference link for an owned document."""
     _require_document_source_import()
     document_uuid = _parse_document_uuid(document_id)
     db_user = await provision_user_async(principal_from_claims(user))
-    require_owned_document_can_be_linked(db, document_uuid, owner_user_id=db_user.id)
-    db.rollback()
+    await asyncio.to_thread(_check_owned_document_linkable_sync, document_uuid, db_user.id)
     found = await find_document_reference(
         payload.identifier,
         request=request,
@@ -1578,20 +1643,18 @@ async def link_document_reference_endpoint(
     )
     if found.status is not CurationDocumentReferenceStatus.FOUND:
         return found
-    try:
-        result = link_owned_document_reference(
-            db,
+    return await asyncio.to_thread(
+        _run_document_reference_mutation_sync,
+        operation="link",
+        detail="Failed to link document reference",
+        mutation=lambda session: link_owned_document_reference(
+            session,
             document_uuid,
             found,
             owner_user_id=db_user.id,
             actor_claims=user,
-        )
-        db.commit()
-        return result
-    except Exception:
-        if db.in_transaction():
-            db.rollback()
-        raise
+        ),
+    )
 
 
 @router.delete(
@@ -1601,25 +1664,22 @@ async def link_document_reference_endpoint(
 async def unlink_document_reference_endpoint(
     document_id: str = Path(..., description="Document ID"),
     user: dict[str, Any] = get_auth_dependency(),
-    db: Session = Depends(get_db),
 ) -> CurationDocumentReferenceResult:
     """Remove a curator reference link from an owned uploaded document."""
     _require_document_source_import()
     document_uuid = _parse_document_uuid(document_id)
     db_user = await provision_user_async(principal_from_claims(user))
-    try:
-        result = unlink_owned_document_reference(
-            db,
+    return await asyncio.to_thread(
+        _run_document_reference_mutation_sync,
+        operation="unlink",
+        detail="Failed to unlink document reference",
+        mutation=lambda session: unlink_owned_document_reference(
+            session,
             document_uuid,
             owner_user_id=db_user.id,
             actor_claims=user,
-        )
-        db.commit()
-        return result
-    except Exception:
-        if db.in_transaction():
-            db.rollback()
-        raise
+        ),
+    )
 
 
 @router.patch("/documents/{document_id}", response_model=DocumentUpdateResponse)
