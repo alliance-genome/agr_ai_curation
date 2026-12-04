@@ -4244,7 +4244,10 @@ def _stage_gene_expression_observation_impl(
 def _patch_gene_expression_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: Annotated[List[GeneExpressionPatchUpdateInput], Field(min_length=1)],
+    updates: Annotated[
+        List[GeneExpressionPatchUpdateInput],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged gene-expression observation.
 

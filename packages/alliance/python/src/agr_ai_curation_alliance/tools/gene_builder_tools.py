@@ -21,7 +21,7 @@ runbook's per-domain-module preference.
 
 from __future__ import annotations
 
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -58,6 +58,7 @@ from agr_ai_curation_alliance.domain_packs.gene import (
 from .agr_curation import (
     AgrQueryResult,
     _builder_finalization_summary,
+    get_builder_patch_max_updates,
     validate_builder_patch_updates,
     _builder_summary,
     _builder_candidate_list,
@@ -382,7 +383,10 @@ def _set_gene_patch_value(payload: dict[str, Any], field_path: str, value: Optio
 def _patch_gene_mention_evidence_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged gene mention candidate.
 

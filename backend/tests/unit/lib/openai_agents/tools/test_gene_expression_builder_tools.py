@@ -1174,3 +1174,16 @@ def test_staged_title_reaches_reference_validator_request(active_builder_context
         assert result.request is not None
         assert result.request.selected_inputs["reference_mention"] == title
         assert not result.request.selected_inputs.get("reference_id")
+
+
+def test_patch_gene_expression_observation_schema_advertises_builder_patch_max_updates():
+    from agr_ai_curation_alliance.tools.agr_curation import (
+        get_builder_patch_max_updates,
+        patch_gene_expression_observation,
+    )
+
+    updates_schema = patch_gene_expression_observation.params_json_schema["properties"][
+        "updates"
+    ]
+    assert updates_schema["minItems"] == 1
+    assert updates_schema["maxItems"] == get_builder_patch_max_updates()

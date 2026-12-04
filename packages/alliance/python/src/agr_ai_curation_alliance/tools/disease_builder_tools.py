@@ -23,7 +23,7 @@ Tool names match the disease extractor prompt/agent: ``stage_disease_observation
 
 from __future__ import annotations
 
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -65,6 +65,7 @@ from .agr_curation import (
     _builder_candidate_list,
     _search_builder_candidates,
     _ok,
+    get_builder_patch_max_updates,
     validate_builder_patch_updates,
 )
 from .builder_finalization import finalize_builder_extraction
@@ -753,7 +754,10 @@ def _set_disease_patch_value(
 def _patch_disease_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged disease candidate.
 

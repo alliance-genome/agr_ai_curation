@@ -430,3 +430,44 @@ def test_builder_patch_max_updates_rejects_invalid_env_values(monkeypatch, bad_v
         get_builder_patch_max_updates()
     with pytest.raises(ValueError, match="BUILDER_PATCH_MAX_UPDATES"):
         get_backend_builder_patch_max_updates()
+
+
+def test_all_seven_patch_tool_schemas_advertise_builder_patch_max_updates(monkeypatch):
+    import importlib
+
+    from agr_ai_curation_alliance.tools import (
+        agr_curation,
+        allele_builder_tools,
+        disease_builder_tools,
+        gene_builder_tools,
+        generic_builder_tools,
+        go_builder_tools,
+        phenotype_builder_tools,
+    )
+
+    tools = [
+        agr_curation.patch_gene_expression_observation,
+        gene_builder_tools.patch_gene_mention_evidence,
+        allele_builder_tools.patch_allele_observation,
+        phenotype_builder_tools.patch_phenotype_observation,
+        disease_builder_tools.patch_disease_observation,
+        generic_builder_tools.patch_generic_object,
+        go_builder_tools.patch_go_recommendation,
+    ]
+    expected = get_builder_patch_max_updates()
+    for tool in tools:
+        updates_schema = tool.params_json_schema["properties"]["updates"]
+        assert updates_schema["minItems"] == 1, tool.name
+        assert updates_schema["maxItems"] == expected, tool.name
+
+    # Verify schema picks up BUILDER_PATCH_MAX_UPDATES on module load (e.g. 60)
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "60")
+    try:
+        reloaded = importlib.reload(agr_curation)
+        reloaded_updates = reloaded.patch_gene_expression_observation.params_json_schema[
+            "properties"
+        ]["updates"]
+        assert reloaded_updates["maxItems"] == 60
+    finally:
+        monkeypatch.delenv("BUILDER_PATCH_MAX_UPDATES", raising=False)
+        importlib.reload(agr_curation)
