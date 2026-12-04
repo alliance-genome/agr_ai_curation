@@ -2223,5 +2223,267 @@ describe('buildHorizontalGridModel', () => {
         'attributes.source',
       ])
     })
+
+    it('resolves nested finding ownership per row so a sibling row child column never suppresses an ancestor column', () => {
+      const rowA = candidate({
+        id: 'cand-a',
+        objectId: 'obj-a',
+        order: 0,
+        adapterKey: 'generic',
+        displayLabel: 'Row A',
+        fields: [
+          draftField({
+            fieldKey: 'attributes.label',
+            label: 'Label',
+            order: 0,
+            value: 'Alpha',
+          }),
+          draftField({
+            fieldKey: 'attributes.items',
+            label: 'Items',
+            order: 1,
+            value: [{ name: 'Item 1' }],
+          }),
+        ],
+      })
+      const rowB = candidate({
+        id: 'cand-b',
+        objectId: 'obj-b',
+        order: 1,
+        adapterKey: 'generic',
+        displayLabel: 'Row B',
+        fields: [
+          draftField({
+            fieldKey: 'attributes.label',
+            label: 'Label',
+            order: 0,
+            value: 'Beta',
+          }),
+          draftField({
+            fieldKey: 'attributes.items[0].name',
+            label: 'First item name',
+            order: 2,
+            value: 'Item 1',
+          }),
+        ],
+      })
+      const rowAOpenNestedFinding: DomainEnvelopeValidationSummaryProjection = {
+        ...validationProjection({
+          id: 'summary-row-a-item',
+          fieldPath: 'attributes.items[0].name',
+          status: 'unresolved',
+          findings: 1,
+          openFindings: 1,
+        }),
+        object_id: 'obj-a',
+        messages: ['Item 1 name could not be matched'],
+        findings: [
+          {
+            finding_id: 'finding-row-a-item',
+            envelope_id: 'envelope-1',
+            object_id: 'obj-a',
+            object_type: 'FixtureObject',
+            field_path: 'attributes.items[0].name',
+            envelope_revision: 4,
+            severity: 'warning',
+            finding_status: 'open',
+            summary_status: 'unresolved',
+            code: 'lookup_not_found',
+            message: 'Item 1 name could not be matched',
+            details: {},
+          },
+        ],
+      }
+
+      const model = buildHorizontalGridModel({
+        candidates: [rowA, rowB],
+        envelopeReviewRows: [
+          workspaceRow({ candidate: rowA, validation: [rowAOpenNestedFinding] }),
+          workspaceRow({ candidate: rowB }),
+        ],
+        workspaceLayout: {
+          columns: ['attributes.label', 'attributes.items[0].name'],
+        },
+      })
+
+      expect(model.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.label',
+        'attributes.items[0].name',
+        'attributes.items',
+      ])
+      expect(model.columns.at(-1)).toMatchObject({
+        fieldPath: 'attributes.items',
+        needsAttention: true,
+      })
+
+      const projectedRowA = model.rows[0]!
+      const rowAChildCell = projectedRowA.cells.find(
+        (cell) => cell.fieldPath === 'attributes.items[0].name',
+      )!
+      const rowAAncestorCell = projectedRowA.cells.find(
+        (cell) => cell.fieldPath === 'attributes.items',
+      )!
+
+      expect(rowAChildCell).toMatchObject({
+        hasField: false,
+        validation: { summaryCount: 0, openFindingCount: 0 },
+      })
+      expect(rowAAncestorCell).toMatchObject({
+        hasField: true,
+        state: 'needs-review',
+        validation: { summaryCount: 1, openFindingCount: 1 },
+      })
+      expect(rowAAncestorCell.validation.summaries.flatMap((summary) => summary.messages)).toEqual([
+        'Item 1 name could not be matched',
+      ])
+      expect(projectedRowA.unmappedValidation.summaryCount).toBe(0)
+    })
+
+    it('does not let a resolved descendant summary falsely confirm the whole parent field', () => {
+      const rowCandidate = candidate({
+        id: 'cand-authors',
+        objectId: 'obj-authors',
+        order: 0,
+        adapterKey: 'generic',
+        displayLabel: 'Citation one',
+        fields: [
+          draftField({
+            fieldKey: 'citation.authors',
+            label: 'Authors',
+            order: 0,
+            value: ['Ada Lovelace', 'Grace Hopper'],
+          }),
+        ],
+      })
+      const resolvedChildSummary = validationProjection({
+        id: 'summary-child-resolved',
+        fieldPath: 'citation.authors[0].name',
+        status: 'resolved',
+        findings: 1,
+        openFindings: 0,
+      })
+
+      const model = buildHorizontalGridModel({
+        candidates: [rowCandidate],
+        envelopeReviewRows: [
+          workspaceRow({ candidate: rowCandidate, validation: [resolvedChildSummary] }),
+        ],
+      })
+
+      const authorsCell = model.rows[0]!.cells[0]!
+      expect(authorsCell).toMatchObject({
+        fieldPath: 'citation.authors',
+        state: 'ai-unconfirmed',
+        validation: { summaryCount: 0, openFindingCount: 0 },
+      })
+    })
+
+    it('keeps a parent or list cell in needs-review when an owned open descendant finding coexists with a curator override', () => {
+      const rowCandidate = candidate({
+        id: 'cand-override-nested',
+        objectId: 'obj-override-nested',
+        order: 0,
+        adapterKey: 'generic',
+        displayLabel: 'Citation with override',
+        fields: [
+          draftField({
+            fieldKey: 'citation.authors',
+            label: 'Authors',
+            order: 0,
+            value: ['Ada Lovelace', 'Unknown Author'],
+          }),
+        ],
+      })
+      const resolution: DomainEnvelopeReviewFieldResolution = {
+        display_text: 'Ada Lovelace (ORCID:1) | Unknown Author',
+        values: [
+          resolvedValue({
+            value_path: 'citation.authors[0]',
+            display_text: 'Ada Lovelace (ORCID:1)',
+            resolution_state: 'resolved',
+            lookup_outcome: 'curator_override',
+            lookup_result: 'Curator override',
+            curator_override: {
+              actor_id: 'curator-1',
+              actor_display_name: 'Curator One',
+              at: '2026-09-23T20:00:00Z',
+            },
+            override_disagreements: [],
+          }),
+        ],
+      }
+      const openSiblingFinding: DomainEnvelopeValidationSummaryProjection = {
+        ...validationProjection({
+          id: 'summary-author-2-open',
+          fieldPath: 'citation.authors[1].name',
+          status: 'unresolved',
+          findings: 1,
+          openFindings: 1,
+        }),
+        messages: ['Second author could not be verified'],
+        findings: [
+          {
+            finding_id: 'finding-author-2',
+            envelope_id: 'envelope-1',
+            object_id: 'obj-override-nested',
+            object_type: 'FixtureObject',
+            field_path: 'citation.authors[1].name',
+            envelope_revision: 4,
+            severity: 'warning',
+            finding_status: 'open',
+            summary_status: 'unresolved',
+            code: 'lookup_not_found',
+            message: 'Second author could not be verified',
+            details: {},
+          },
+        ],
+      }
+
+      const overriddenRow = reviewRowWithFields('obj-override-nested', [
+        {
+          path: 'citation.authors',
+          resolution,
+        },
+      ])
+
+      const withoutOpenFinding = buildHorizontalGridModel({
+        candidates: [rowCandidate],
+        envelopeReviewRows: [
+          workspaceRow({
+            candidate: rowCandidate,
+            row: overriddenRow,
+            validation: [],
+          }),
+        ],
+      })
+      expect(withoutOpenFinding.rows[0]!.cells[0]).toMatchObject({
+        fieldPath: 'citation.authors',
+        curatorOverride: true,
+        state: 'resolved',
+      })
+
+      const model = buildHorizontalGridModel({
+        candidates: [rowCandidate],
+        envelopeReviewRows: [
+          workspaceRow({
+            candidate: rowCandidate,
+            row: overriddenRow,
+            validation: [openSiblingFinding],
+          }),
+        ],
+      })
+
+      const authorsCell = model.rows[0]!.cells[0]!
+      expect(authorsCell).toMatchObject({
+        fieldPath: 'citation.authors',
+        curatorOverride: true,
+        state: 'needs-review',
+        validation: { summaryCount: 1, openFindingCount: 1 },
+      })
+      expect(authorsCell.validation.summaries.flatMap((summary) => summary.messages)).toEqual([
+        'Second author could not be verified',
+      ])
+    })
   })
 })
