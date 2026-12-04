@@ -142,7 +142,7 @@ def _patch_agent_build(monkeypatch, catalog_service, captured):
     monkeypatch.setattr(
         catalog_service, "_build_runtime_instructions",
         lambda **_kwargs: SimpleNamespace(
-            render=lambda: "instructions", static_prefix=lambda: "instructions", hash="hash",
+            render=lambda: "instructions", static_prefix=lambda: "instructions", runtime_suffix=lambda: "", hash="hash",
             to_manifest=lambda: {},
         ),
     )

@@ -42,8 +42,11 @@ from src.lib.file_outputs import FileValidationError, sanitize_output_descriptor
 from src.lib.group_tool_policy import resolve_group_tool_policy
 from src.lib.database.curation_resolver import get_curation_resolver
 from src.lib.prompts.assembly import (
+    PromptLayer,
     PromptLayerBundle,
+    append_static_layers_to_bundle,
     build_agent_prompt_layers,
+    make_static_runtime_layer,
     prompt_templates_for_bundle,
 )
 from src.lib.prompts.context import bind_prompt_run, set_pending_prompts
@@ -2305,9 +2308,17 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
     else:
         tools = []
 
-    static_notes: List[str] = []
+    static_note_layers: List[PromptLayer] = []
     if "record_evidence" in canonical_tool_id_set:
-        static_notes.append(_RECORD_EVIDENCE_RUNTIME_NOTE)
+        static_note_layers.append(
+            make_static_runtime_layer(
+                layer_id=f"{db_agent.agent_key}:core_generated:record_evidence_rules",
+                title="Evidence verification runtime contract",
+                content=_RECORD_EVIDENCE_RUNTIME_NOTE,
+                provenance="backend_static",
+                source_ref="src.lib.agent_studio.catalog_service:_RECORD_EVIDENCE_RUNTIME_NOTE",
+            )
+        )
 
     if system_snapshot is not None:
         from src.lib.benchmarks.system_snapshot import system_runtime_prompt
@@ -2324,7 +2335,15 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
         if "get_agent_contract" in canonical_tool_id_set:
             from src.lib.agent_contracts import custom_agent_contract_runtime_note
 
-            static_notes.append(custom_agent_contract_runtime_note(str(db_agent.agent_key)))
+            static_note_layers.append(
+                make_static_runtime_layer(
+                    layer_id=f"{db_agent.agent_key}:core_generated:agent_contract_note",
+                    title="Custom agent contract runtime note",
+                    content=custom_agent_contract_runtime_note(str(db_agent.agent_key)),
+                    provenance="backend_generated",
+                    source_ref="src.lib.agent_contracts:custom_agent_contract_runtime_note",
+                )
+            )
         if execution_snapshot.output_contract.output_mode == "profile_bound_generic":
             from src.lib.agent_studio.profile_tools import configure_profile_tools, profile_runtime_instruction
 
@@ -2332,7 +2351,15 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
                 raise ValueError("Profile-bound execution requires its authorized immutable profile")
             resolved_profile.require_receipt(execution_snapshot.output_contract.generic_profile_ref.model_dump(mode="json"))
             tools = configure_profile_tools(tools, resolved_profile)
-            static_notes.append(profile_runtime_instruction(resolved_profile))
+            static_note_layers.append(
+                make_static_runtime_layer(
+                    layer_id=f"{db_agent.agent_key}:core_generated:profile_contract_note",
+                    title="Profile-bound extraction contract",
+                    content=profile_runtime_instruction(resolved_profile),
+                    provenance="backend_generated",
+                    source_ref="src.lib.agent_studio.profile_tools:profile_runtime_instruction",
+                )
+            )
 
         prompt_bundle = saved_runtime_prompt_bundle(
             execution_snapshot,
@@ -2346,14 +2373,16 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
             canonical_tool_ids=canonical_tool_ids,
         )
 
+    if static_note_layers and isinstance(prompt_bundle, PromptLayerBundle):
+        prompt_bundle = append_static_layers_to_bundle(prompt_bundle, static_note_layers)
+        extra_static_notes: List[str] = []
+    else:
+        extra_static_notes = [layer.content for layer in static_note_layers if layer.content]
+
     static_prefix = prompt_bundle.static_prefix()
-    runtime_suffix = (
-        prompt_bundle.runtime_suffix()
-        if hasattr(prompt_bundle, "runtime_suffix")
-        else ""
-    )
+    runtime_suffix = prompt_bundle.runtime_suffix()
     static_instructions = "\n\n".join(
-        part.strip() for part in (static_prefix, *static_notes) if part and part.strip()
+        part.strip() for part in (static_prefix, *extra_static_notes) if part and part.strip()
     )
     if get_stable_prompts_layout_u_enabled():
         instructions = static_instructions
@@ -2361,7 +2390,7 @@ def _create_db_agent(db_agent: Any, *, execution_snapshot=None, resolved_profile
     else:
         instructions = "\n\n".join(
             part.strip()
-            for part in (prompt_bundle.render(), *static_notes)
+            for part in (prompt_bundle.render(), *extra_static_notes)
             if part and part.strip()
         )
         run_developer_context = None

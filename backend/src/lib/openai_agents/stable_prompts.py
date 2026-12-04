@@ -45,11 +45,25 @@ def append_run_developer_context(agent: Any, text: str | None) -> None:
 
 def require_measurement_wrapper_installed(agent: Any) -> None:
     """Fail closed if an agent carries run_developer_context without MeasuredModel active."""
-    if get_run_developer_context(agent) is None:
-        return
     from .model_request_measurement import MeasuredModel, model_request_measurement_installed
 
-    if isinstance(getattr(agent, "model", None), MeasuredModel):
+    agent_model = getattr(agent, "model", None)
+    if isinstance(agent_model, MeasuredModel) and agent_model._agent is not agent:
+        if model_request_measurement_installed():
+            return
+        if (
+            get_run_developer_context(agent) is not None
+            or get_run_developer_context(agent_model._agent) is not None
+        ):
+            agent_name = getattr(agent, "name", None) or "unknown"
+            raise StablePromptContextError(
+                f"Refusing to run agent '{agent_name}' because its MeasuredModel wrapper is "
+                "bound to a different agent and install_model_request_measurement() is not installed."
+            )
+        return
+    if get_run_developer_context(agent) is None:
+        return
+    if isinstance(agent_model, MeasuredModel):
         return
     if model_request_measurement_installed():
         return

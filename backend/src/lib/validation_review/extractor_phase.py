@@ -34,6 +34,7 @@ def source_tools(agent):
 def contract(agent, *, max_turns):
     """Pin the executable extractor contract before its initial invocation."""
     from src.lib.observability.cost_context import get_agent_cost_identity
+    from src.lib.openai_agents.stable_prompts import get_run_developer_context
     if not isinstance(agent.instructions, str):
         raise store.HistoryConflict("Extractor instructions must be resolved before admission")
     try:
@@ -45,6 +46,7 @@ def contract(agent, *, max_turns):
         "execution_receipt": getattr(agent, "execution_receipt", None),
         "model": agent.model if isinstance(agent.model, str) else getattr(agent.model, "model", None),
         "settings": settings, "instructions": agent.instructions,
+        "run_developer_context": get_run_developer_context(agent),
         "max_turns": max_turns,
         "reconstruction_context": getattr(agent, "review_reconstruction_context", {}),
         "tools": [{"name": tool.name, "description": tool.description,

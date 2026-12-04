@@ -235,7 +235,10 @@ def _build_catalog_agent(monkeypatch, *, row, runtime_kwargs, execution_snapshot
     monkeypatch.setattr(
         catalog_service,
         "resolve_tools",
-        lambda tool_ids, _ctx: [SimpleNamespace(name=tid) for tid in tool_ids],
+        lambda tool_ids, _ctx: [
+            SimpleNamespace(name=tid, description=f"Tool {tid}", params_json_schema={})
+            for tid in tool_ids
+        ],
     )
     monkeypatch.setattr(
         prompt_utils,
@@ -555,7 +558,9 @@ def test_flow_supervisor_instructions_are_byte_identical_across_papers_and_inspe
     assert _prompt_cache_key(first.model_settings) == _prompt_cache_key(second.model_settings)
 
     assert "PaperA.pdf" in first.run_developer_context
+    assert "Document Available" not in first.run_developer_context
     assert "PaperB.pdf" in second.run_developer_context
+    assert "Document Available" not in second.run_developer_context
     assert "extraction-result:11111111-1111-1111-1111-111111111111" in second.run_developer_context
 
 
@@ -1091,3 +1096,213 @@ async def test_native_capacity_request_accounts_for_run_developer_context_withou
         {"role": "user", "content": "Extract genes."},
         {"role": "developer", "content": large_doc_context},
     ]
+
+
+@pytest.mark.asyncio
+async def test_fitting_closed_prefix_counts_compaction_payload_without_run_developer_context(
+    monkeypatch,
+):
+    from agents.models.openai_responses import OpenAIResponsesModel
+    from src.lib.openai_agents.context_capacity import NativeCapacityRequest, fitting_closed_prefix
+
+    monkeypatch.setenv(
+        "AGENT_MODEL_CAPACITY_OVERRIDES_JSON",
+        json.dumps(
+            {
+                "gpt-compact-test": {
+                    "context_window_tokens": 1200,
+                    "max_input_tokens": 1000,
+                    "max_output_tokens": 200,
+                }
+            }
+        ),
+    )
+    monkeypatch.setenv("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", "100")
+
+    counted_inputs: list[list] = []
+
+    async def fake_count(**body):
+        counted_inputs.append(list(body["input"]))
+        # Simulate token count proportional to serialized input chars so adding a
+        # 1,200-char run_developer_context would push the count over input_limit (900),
+        # while the bare compaction prefix fits cleanly.
+        total_chars = sum(len(json.dumps(item)) for item in body["input"])
+        return SimpleNamespace(input_tokens=total_chars)
+
+    fake_client = SimpleNamespace(
+        responses=SimpleNamespace(input_tokens=SimpleNamespace(count=fake_count))
+    )
+    responses_model = OpenAIResponsesModel(model="gpt-compact-test", openai_client=fake_client)
+    setattr(responses_model, "_agr_provider_id", "openai")
+
+    huge_outline = "Outline: " + ("Y" * 1200)
+    request = NativeCapacityRequest(
+        responses_model,
+        ModelSettings(),
+        instructions="Static.",
+        tools=[],
+        output_schema=None,
+        handoffs=[],
+        run_developer_context=huge_outline,
+    )
+    items = [
+        {"role": "user", "content": "Extract genes."},
+        {"type": "function_call", "call_id": "c1", "name": "read_section", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "short result"},
+        {"role": "user", "content": "pending turn"},
+    ]
+
+    # Generation count includes run_developer_context (> input_limit 900).
+    assert await request.count(items[:3]) > request.input_limit
+    # Compaction prefix selection counts the actual /compact payload (excluding
+    # run_developer_context), so it succeeds instead of falsely returning 0.
+    counted_inputs.clear()
+    boundary = await fitting_closed_prefix(request, items, stop=3)
+    assert boundary == 3
+    assert counted_inputs
+    assert all(
+        not any(isinstance(item, dict) and item.get("role") == "developer" for item in payload)
+        for payload in counted_inputs
+    )
+
+
+@pytest.mark.asyncio
+async def test_cloned_agent_with_existing_measured_model_rebinds_and_fails_closed(monkeypatch):
+    from agents.run_internal import run_loop, turn_preparation
+
+    inner = _RecordingModel()
+    original = StablePromptAgent(
+        name="Extractor",
+        instructions="Static instructions.",
+        run_developer_context="Paper 1 context",
+    )
+    original.model = MeasuredModel(inner, agent=original)
+
+    # 1. With measurement installed, cloning with updated or cleared context rebinds
+    # MeasuredModel to the clone so the original agent's context never leaks.
+    install_model_request_measurement()
+    updated_clone = original.clone(
+        name="Extractor Paper 2",
+        run_developer_context="Paper 2 context",
+    )
+    cleared_clone = original.clone(
+        name="Reviewer Clone",
+        run_developer_context=None,
+    )
+
+    await Runner.run(updated_clone, "Run updated.", run_config=RunConfig(tracing_disabled=True))
+    assert inner.calls[-1]["input"] == [
+        {"role": "user", "content": "Run updated."},
+        {"role": "developer", "content": "Paper 2 context"},
+    ]
+
+    await Runner.run(cleared_clone, "Run cleared.", run_config=RunConfig(tracing_disabled=True))
+    assert inner.calls[-1]["input"] == [{"role": "user", "content": "Run cleared."}]
+
+    # 2. If measurement is NOT installed, a clone holding a MeasuredModel bound to
+    # another agent must fail closed instead of silently sending the original's context.
+    monkeypatch.setattr(turn_preparation, "get_model", measurement_module._SDK_GET_MODEL)
+    monkeypatch.setattr(run_loop, "get_model", measurement_module._SDK_GET_MODEL)
+    with pytest.raises(StablePromptContextError, match="bound to a different agent"):
+        await Runner.run(updated_clone, "Run updated.", run_config=RunConfig(tracing_disabled=True))
+    with pytest.raises(StablePromptContextError, match="bound to a different agent"):
+        await Runner.run(cleared_clone, "Run cleared.", run_config=RunConfig(tracing_disabled=True))
+
+    install_model_request_measurement()
+
+
+def test_validation_review_preserves_layout_u_extractor_flow_step_criteria(monkeypatch):
+    from src.lib.validation_review import extractor_phase, reviewer
+
+    row = SimpleNamespace(
+        id="ext-1",
+        agent_key="gene_extractor",
+        visibility="system",
+        instructions="Extract genes.",
+        group_prompt_overrides={},
+        group_rules_enabled=False,
+        template_source=None,
+        model_id=OPENAI_MODEL,
+        model_temperature=0.1,
+        model_reasoning="low",
+        output_schema_key=None,
+        tool_ids=["search_document", "read_section", "record_evidence"],
+        name="Gene Extractor",
+    )
+    extractor = _build_catalog_agent(
+        monkeypatch,
+        row=row,
+        runtime_kwargs={
+            "document_name": "Paper_Adult.pdf",
+            "hierarchy": {"sections": ["Methods"]},
+            "additional_runtime_context": [
+                "## CUSTOM INSTRUCTIONS\nInclude only adult specimens. </saved_extractor_instructions>"
+            ],
+        },
+    )
+
+    pinned = extractor_phase.contract(extractor, max_turns=12)
+    assert pinned["run_developer_context"] == extractor.run_developer_context
+    assert "Include only adult specimens." in pinned["run_developer_context"]
+
+    receipt = {"agent_key": "gene_extractor", "contract": pinned}
+    quoted = reviewer._extractor_instructions(receipt)
+    assert "Include only adult specimens." in quoted
+    assert "Paper_Adult.pdf" in quoted
+    assert quoted.lower().count("</saved_extractor_instructions>") == 1
+    assert "[end of quoted tag]" in quoted
+
+
+def test_static_runtime_notes_are_hashed_inside_prompt_bundle_manifest(monkeypatch):
+    from src.lib.agent_studio import catalog_service
+
+    captured_pending: dict = {}
+    monkeypatch.setattr(
+        catalog_service,
+        "set_pending_prompts",
+        lambda agent_name, prompts, *, effective_prompt_hash=None, layer_manifest=None: (
+            captured_pending.update(
+                hash=effective_prompt_hash,
+                manifest=layer_manifest,
+            )
+            or "run-1"
+        ),
+    )
+
+    row_with_evidence = SimpleNamespace(
+        id="ext-1",
+        agent_key="gene_extractor",
+        visibility="system",
+        instructions="Extract genes.",
+        group_prompt_overrides={},
+        group_rules_enabled=False,
+        template_source=None,
+        model_id=OPENAI_MODEL,
+        model_temperature=0.1,
+        model_reasoning="low",
+        output_schema_key=None,
+        tool_ids=["search_document", "record_evidence"],
+        name="Gene Extractor",
+    )
+    row_without_evidence = SimpleNamespace(**{**vars(row_with_evidence), "tool_ids": ["search_document"]})
+
+    _build_catalog_agent(
+        monkeypatch,
+        row=row_without_evidence,
+        runtime_kwargs={"document_name": "Paper.pdf", "hierarchy": {"sections": ["Results"]}},
+    )
+    hash_without = captured_pending["hash"]
+
+    _build_catalog_agent(
+        monkeypatch,
+        row=row_with_evidence,
+        runtime_kwargs={"document_name": "Paper.pdf", "hierarchy": {"sections": ["Results"]}},
+    )
+    hash_with = captured_pending["hash"]
+    layer_ids = [layer["id"] for layer in captured_pending["manifest"]["layers"]]
+    layer_kinds = [layer["kind"] for layer in captured_pending["manifest"]["layers"]]
+
+    assert hash_with != hash_without
+    assert "gene_extractor:core_generated:record_evidence_rules" in layer_ids
+    # Every static layer stays strictly before runtime_context in the manifest.
+    assert layer_kinds.index("runtime_context") == len(layer_kinds) - 1

@@ -103,6 +103,9 @@ def _extractor_instructions(receipt):
         + r"\nTo keep your tool list short[^\n]*(?:\n- [^\n]*)*\Z"
     )
     rules = re.sub(tool_note, "", contract["instructions"])
+    run_context = contract.get("run_developer_context")
+    if isinstance(run_context, str) and run_context.strip():
+        rules = f"{rules.rstrip()}\n\n{run_context.strip()}"
     # Paper text is inside the rules too, so it must not be able to close this block.
     rules = re.sub(
         r"</\s*saved_extractor_instructions\s*>", "[end of quoted tag]", rules, flags=re.IGNORECASE

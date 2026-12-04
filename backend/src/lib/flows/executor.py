@@ -3780,7 +3780,7 @@ def create_flow_supervisor(
         )
     if has_document and document_name and layout_u:
         supervisor_dev_parts.append(
-            f"Document Available ('{document_name}'): A document is loaded for this flow execution."
+            f'Loaded document name: "{document_name}"'
         )
     if benchmark_routes is None:
         instructions += INSPECTION_GUIDANCE + "\n" + EXPORT_ACCOUNTING_GUIDANCE

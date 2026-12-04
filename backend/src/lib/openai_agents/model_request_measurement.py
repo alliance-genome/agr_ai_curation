@@ -1624,13 +1624,21 @@ def measure_resolved_model(
 ) -> Model:
     """Wrap one SDK-resolved model so its requests are measured."""
 
-    if isinstance(model, MeasuredModel):
-        return model
     provider_hint = getattr(getattr(run_config, "model_provider", None), "_agr_provider_id", None)
     # Sentry clones Agent with dataclasses.replace, which drops dynamic attrs.
     # The invocation's input-filter closure survives unchanged and owns history.
     history = getattr(getattr(run_config, "call_model_input_filter", None), "_run_history", None)
     policy = getattr(getattr(run_config, "call_model_input_filter", None), "_context_policy", None)
+    if isinstance(model, MeasuredModel):
+        if model._agent is agent:
+            return model
+        return MeasuredModel(
+            model._inner,
+            agent=agent,
+            provider_hint=provider_hint if provider_hint is not None else model._provider_hint,
+            history=history if history is not None else model._history,
+            context_policy=policy if policy is not None else model._context_policy,
+        )
     return MeasuredModel(model, agent=agent, provider_hint=provider_hint, history=history, context_policy=policy)
 
 

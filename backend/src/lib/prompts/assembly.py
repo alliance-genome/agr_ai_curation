@@ -134,6 +134,55 @@ class PromptLayerBundle:
         }
 
 
+def make_static_runtime_layer(
+    *,
+    layer_id: str,
+    title: str,
+    content: str,
+    provenance: str,
+    source_ref: str,
+) -> PromptLayer:
+    """Create a locked static runtime-contract layer for inclusion before runtime_context."""
+    return _make_layer(
+        layer_id=layer_id,
+        kind="core_generated",
+        title=title,
+        content=content.strip(),
+        provenance=provenance,
+        editable=False,
+        locked=True,
+        source_ref=source_ref,
+    )
+
+
+def append_static_layers_to_bundle(
+    bundle: PromptLayerBundle,
+    extra_layers: Sequence[PromptLayer],
+) -> PromptLayerBundle:
+    """Insert static backend-owned layers immediately before any runtime_context layers.
+
+    Updates ``bundle.hash`` and ``to_manifest()`` deterministically so
+    ``static_prefix()`` and ``effective_prompt_hash`` cover every static note
+    included in ``agent.instructions``.
+    """
+    if not extra_layers:
+        return bundle
+    kinds = bundle.layer_order
+    first_runtime = kinds.index("runtime_context") if "runtime_context" in kinds else len(kinds)
+    if any(kind != "runtime_context" for kind in kinds[first_runtime:]):
+        raise ValueError(
+            f"Prompt bundle '{bundle.agent_id}' places static layers after runtime context"
+        )
+    if any(layer.kind == "runtime_context" for layer in extra_layers):
+        raise ValueError("append_static_layers_to_bundle accepts only static layers")
+    layers = [
+        *bundle.layers[:first_runtime],
+        *extra_layers,
+        *bundle.layers[first_runtime:],
+    ]
+    return _bundle(bundle.agent_id, layers)
+
+
 _PROMPT_TEMPLATE_SOURCE_RE = re.compile(r"prompt_templates:([^:,\s]+):")
 
 
