@@ -7,6 +7,7 @@ import {
   QueryKey,
 } from '@tanstack/react-query';
 import type { CurationDocumentReferenceResult } from '../features/curation/types';
+import { parseViewerFile, type ViewerFile } from '../components/pdfViewer/viewerFiles';
 import { logger } from './logger';
 import { clearAllNamespacedChatLocalStorage } from '../lib/chatCacheKeys';
 import { safeSetItem } from '../lib/browserStorage';
@@ -400,6 +401,126 @@ export class DocumentFileRemovalError extends Error {
     this.httpStatus = options.httpStatus;
     this.code = options.code;
     this.sessionIds = options.sessionIds ? [...options.sessionIds] : [];
+  }
+}
+
+export type ProviderSupplementUploadUnavailableReason =
+  | 'document_source_import_disabled'
+  | 'provider_upload_unsupported'
+  | 'no_reference_link'
+  | 'curator_token_unavailable'
+  | 'no_eligible_group';
+
+export type SupplementUploadDisabledReason =
+  | 'paper_not_completed'
+  | 'import_in_progress'
+  | 'paper_file_limit';
+
+export interface ProviderSupplementUploadOption {
+  supported: boolean;
+  available: boolean;
+  provider: string | null;
+  provider_short_label: string | null;
+  provider_display_label: string | null;
+  reference_curie: string | null;
+  reference_source: string | null;
+  eligible_groups: string[];
+  default_group: string | null;
+  default_checked: boolean;
+  unavailable_reason: ProviderSupplementUploadUnavailableReason | string | null;
+}
+
+export interface SupplementUploadOptionsResponse {
+  document_id: string;
+  can_upload: boolean;
+  upload_disabled_reason: SupplementUploadDisabledReason | string | null;
+  allowed_extensions: string[];
+  rejected_legacy_extensions: string[];
+  max_files_per_paper: number;
+  current_file_count: number;
+  remaining_file_slots: number;
+  max_pdf_bytes: number;
+  max_upload_bytes: number;
+  provider_upload: ProviderSupplementUploadOption;
+}
+
+export const SUPPLEMENT_UPLOAD_CONVERSION_SOURCES = [
+  'local_markdown',
+  'local_pdfx',
+  'provider_conversion',
+] as const;
+
+export type SupplementUploadConversionSource =
+  (typeof SUPPLEMENT_UPLOAD_CONVERSION_SOURCES)[number];
+
+export interface SupplementUploadResponse {
+  status: 'ready' | 'processing';
+  document_id?: string | null;
+  filename?: string | null;
+  conversion_source: SupplementUploadConversionSource;
+  saved_to_provider: boolean;
+  provider: string | null;
+  provider_file_id: string | null;
+  warnings: string[];
+  file?: ViewerFile | null;
+  job_id?: string | null;
+  job?: PdfProcessingJob | null;
+}
+
+export interface SupplementUploadErrorDetail {
+  error: string;
+  code: string;
+  message: string;
+  can_retry_local_only?: boolean;
+  provider?: string | null;
+  provider_status_code?: number | null;
+  eligible_groups?: string[];
+}
+
+export interface UploadDocumentSupplementOptions {
+  file: File;
+  saveToProvider: boolean;
+  groupId?: string | null;
+  signal?: AbortSignal;
+}
+
+/**
+ * Structured error raised by `POST /api/weaviate/documents/{document_id}/files/upload`.
+ * Preserves HTTP status, structured error/code, curator message, and local-only fallback flag.
+ */
+export class UploadDocumentSupplementError extends Error {
+  readonly httpStatus: number;
+  readonly code: string | null;
+  readonly error: string | null;
+  readonly canRetryLocalOnly: boolean;
+  readonly provider: string | null;
+  readonly providerStatusCode: number | null;
+  readonly eligibleGroups: readonly string[];
+  readonly hasEligibleGroups: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      httpStatus: number;
+      code?: string | null;
+      error?: string | null;
+      canRetryLocalOnly?: boolean;
+      provider?: string | null;
+      providerStatusCode?: number | null;
+      eligibleGroups?: readonly string[];
+      hasEligibleGroups?: boolean;
+    },
+  ) {
+    super(message);
+    this.name = 'UploadDocumentSupplementError';
+    this.httpStatus = options.httpStatus;
+    this.code = options.code ?? null;
+    this.error = options.error ?? null;
+    this.canRetryLocalOnly = options.canRetryLocalOnly === true;
+    this.provider = options.provider ?? null;
+    this.providerStatusCode = options.providerStatusCode ?? null;
+    this.eligibleGroups = options.eligibleGroups ? [...options.eligibleGroups] : [];
+    this.hasEligibleGroups = options.hasEligibleGroups === true;
   }
 }
 
@@ -1260,6 +1381,273 @@ export const removeDocumentFile = async (
     throw new DocumentFileRemovalContractError('File removal response names a different paper or file');
   }
   return parsed;
+};
+
+const parseResponseJsonSafe = async (
+  response: Response,
+  action: string,
+): Promise<unknown> => {
+  try {
+    if (typeof response.text === 'function') {
+      const rawText = await response.text();
+      if (!rawText.trim()) {
+        return null;
+      }
+      return JSON.parse(rawText) as unknown;
+    }
+    return await response.json();
+  } catch (error) {
+    logger.warn('Failed to parse JSON response payload', {
+      component: 'weaviate-service',
+      action,
+      metadata: {
+        status: response.status,
+        parseError: error instanceof Error ? error.message : String(error),
+      },
+    });
+    return null;
+  }
+};
+
+const toNonNegativeInt = (value: unknown, fieldName: string): number => {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`Upload options field "${fieldName}" must be a non-negative integer.`);
+  }
+  return value;
+};
+
+const toNonEmptyStringList = (value: unknown): string[] => {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+    .filter((entry) => entry.length > 0);
+};
+
+export const fetchSupplementUploadOptions = async (
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<SupplementUploadOptionsResponse> => {
+  const payload = await fetchApi<unknown>(
+    `/documents/${encodeURIComponent(documentId)}/files/upload-options`,
+    signal ? { signal } : undefined,
+  );
+  const record = toRecordOrNull(payload);
+  const providerRecord = toRecordOrNull(record?.provider_upload);
+  if (
+    !record
+    || typeof record.document_id !== 'string'
+    || record.document_id.trim().length === 0
+    || typeof record.can_upload !== 'boolean'
+    || !providerRecord
+    || typeof providerRecord.supported !== 'boolean'
+    || typeof providerRecord.available !== 'boolean'
+    || typeof providerRecord.default_checked !== 'boolean'
+  ) {
+    throw new Error('Supplement upload options response is missing required fields.');
+  }
+
+  return {
+    document_id: record.document_id,
+    can_upload: record.can_upload,
+    upload_disabled_reason: toStringOrNull(record.upload_disabled_reason),
+    allowed_extensions: toNonEmptyStringList(record.allowed_extensions),
+    rejected_legacy_extensions: toNonEmptyStringList(record.rejected_legacy_extensions),
+    max_files_per_paper: toNonNegativeInt(record.max_files_per_paper, 'max_files_per_paper'),
+    current_file_count: toNonNegativeInt(record.current_file_count, 'current_file_count'),
+    remaining_file_slots: toNonNegativeInt(record.remaining_file_slots, 'remaining_file_slots'),
+    max_pdf_bytes: toNonNegativeInt(record.max_pdf_bytes, 'max_pdf_bytes'),
+    max_upload_bytes: toNonNegativeInt(record.max_upload_bytes, 'max_upload_bytes'),
+    provider_upload: {
+      supported: providerRecord.supported,
+      available: providerRecord.available,
+      provider: toStringOrNull(providerRecord.provider),
+      provider_short_label: toStringOrNull(providerRecord.provider_short_label),
+      provider_display_label: toStringOrNull(providerRecord.provider_display_label),
+      reference_curie: toStringOrNull(providerRecord.reference_curie),
+      reference_source: toStringOrNull(providerRecord.reference_source),
+      eligible_groups: toNonEmptyStringList(providerRecord.eligible_groups),
+      default_group: toStringOrNull(providerRecord.default_group),
+      default_checked: providerRecord.default_checked,
+      unavailable_reason: toStringOrNull(providerRecord.unavailable_reason),
+    },
+  };
+};
+
+export const uploadDocumentSupplement = async (
+  documentId: string,
+  options: UploadDocumentSupplementOptions,
+): Promise<SupplementUploadResponse> => {
+  const url = `${API_BASE_URL}/documents/${encodeURIComponent(documentId)}/files/upload`;
+  const formData = new FormData();
+  formData.append('file', options.file);
+  formData.append('save_to_provider', options.saveToProvider ? 'true' : 'false');
+  const trimmedGroupId = options.groupId?.trim();
+  if (options.saveToProvider && trimmedGroupId) {
+    formData.append('group_id', trimmedGroupId);
+  }
+
+  logger.logApiCall('POST', url);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      body: formData,
+      signal: options.signal,
+    });
+  } catch (error) {
+    const aborted = typeof error === 'object' && error !== null
+      && 'name' in error && (error as { name?: unknown }).name === 'AbortError';
+    if (!aborted) {
+      logger.error('Supplement upload network failure', error as Error, {
+        component: 'weaviate-service',
+        action: 'uploadDocumentSupplement',
+        metadata: { url, documentId },
+      });
+    }
+    throw error;
+  }
+
+  const payload = await parseResponseJsonSafe(response, 'uploadDocumentSupplement');
+  const payloadRecord = toRecordOrNull(payload);
+
+  if (!response.ok) {
+    const detailRecord = toRecordOrNull(payloadRecord?.detail);
+    const rawCode =
+      (typeof detailRecord?.code === 'string' && detailRecord.code.trim())
+      || (typeof detailRecord?.error === 'string' && detailRecord.error.trim())
+      || null;
+    const rawError =
+      (typeof detailRecord?.error === 'string' && detailRecord.error.trim())
+      || rawCode;
+
+    if (response.status === 401 && rawCode === null) {
+      handleUnauthorizedResponse(url, 'POST', 'uploadDocumentSupplement');
+    }
+
+    const detailMessage =
+      (typeof detailRecord?.message === 'string' && detailRecord.message.trim())
+      || (typeof payloadRecord?.detail === 'string' && payloadRecord.detail.trim())
+      || (typeof payloadRecord?.message === 'string' && payloadRecord.message.trim())
+      || `Failed to upload supplemental file (${response.status})`;
+    const providerStatusCode =
+      typeof detailRecord?.provider_status_code === 'number'
+      && Number.isInteger(detailRecord.provider_status_code)
+        ? detailRecord.provider_status_code
+        : null;
+    const hasEligibleGroups = Array.isArray(detailRecord?.eligible_groups);
+    const eligibleGroups = toNonEmptyStringList(detailRecord?.eligible_groups);
+
+    logger.error('Supplement upload request failed', new Error(detailMessage), {
+      component: 'weaviate-service',
+      action: 'uploadDocumentSupplement',
+      metadata: {
+        url,
+        documentId,
+        status: response.status,
+        code: rawCode,
+        canRetryLocalOnly: detailRecord?.can_retry_local_only === true,
+      },
+    });
+
+    throw new UploadDocumentSupplementError(detailMessage, {
+      httpStatus: response.status,
+      code: rawCode,
+      error: rawError,
+      canRetryLocalOnly: detailRecord?.can_retry_local_only === true,
+      provider: toStringOrNull(detailRecord?.provider),
+      providerStatusCode,
+      eligibleGroups,
+      hasEligibleGroups,
+    });
+  }
+
+  if (
+    !payloadRecord
+    || (payloadRecord.status !== 'ready' && payloadRecord.status !== 'processing')
+    || typeof payloadRecord.saved_to_provider !== 'boolean'
+  ) {
+    throw new Error('Supplement upload response is missing required fields.');
+  }
+
+  if (payloadRecord.status === 'ready' && response.status !== 201) {
+    throw new Error(`Ready supplement upload response must return HTTP 201 (got ${response.status}).`);
+  }
+  if (payloadRecord.status === 'processing' && response.status !== 202) {
+    throw new Error(`Processing supplement upload response must return HTTP 202 (got ${response.status}).`);
+  }
+
+  const rawConversionSource = toStringOrNull(payloadRecord.conversion_source);
+  const conversionSource = SUPPLEMENT_UPLOAD_CONVERSION_SOURCES.find(
+    (candidate) => candidate === rawConversionSource,
+  );
+  if (!conversionSource) {
+    throw new Error('Supplement upload response has an invalid conversion_source.');
+  }
+
+  let parsedFile: ViewerFile | null = null;
+  if (payloadRecord.status === 'ready') {
+    if (!payloadRecord.file) {
+      throw new Error('Ready supplement upload response is missing its required file payload.');
+    }
+    parsedFile = parseViewerFile(payloadRecord.file);
+  } else if (payloadRecord.file !== undefined && payloadRecord.file !== null) {
+    parsedFile = parseViewerFile(payloadRecord.file);
+  }
+
+  let parsedJob: PdfProcessingJob | null = null;
+  let resolvedJobId = toStringOrNull(payloadRecord.job_id);
+  if (payloadRecord.status === 'processing') {
+    const jobRecord = toRecordOrNull(payloadRecord.job);
+    if (
+      !jobRecord
+      || typeof jobRecord.job_id !== 'string'
+      || jobRecord.job_id.trim().length === 0
+      || typeof jobRecord.document_id !== 'string'
+      || jobRecord.document_id.trim().length === 0
+      || typeof jobRecord.status !== 'string'
+      || jobRecord.status.trim().length === 0
+    ) {
+      throw new Error('Processing supplement upload response is missing its required job payload.');
+    }
+    if (jobRecord.document_id !== documentId) {
+      throw new Error('Processing supplement upload response job belongs to a different document.');
+    }
+    if (resolvedJobId !== null && resolvedJobId !== jobRecord.job_id) {
+      throw new Error('Processing supplement upload response has mismatched job_id and job.job_id.');
+    }
+    parsedJob = payloadRecord.job as PdfProcessingJob;
+    resolvedJobId = resolvedJobId ?? jobRecord.job_id;
+  } else if (payloadRecord.job !== undefined && payloadRecord.job !== null) {
+    parsedJob = payloadRecord.job as PdfProcessingJob;
+  }
+
+  const rawWarnings = Array.isArray(payloadRecord.warnings)
+    ? payloadRecord.warnings
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+    : [];
+
+  return {
+    status: payloadRecord.status,
+    ...(payloadRecord.document_id !== undefined
+      ? { document_id: toStringOrNull(payloadRecord.document_id) }
+      : {}),
+    ...(payloadRecord.filename !== undefined
+      ? { filename: toStringOrNull(payloadRecord.filename) }
+      : {}),
+    conversion_source: conversionSource,
+    saved_to_provider: payloadRecord.saved_to_provider,
+    provider: toStringOrNull(payloadRecord.provider),
+    provider_file_id: toStringOrNull(payloadRecord.provider_file_id),
+    warnings: rawWarnings,
+    file: parsedFile,
+    job_id: resolvedJobId,
+    job: parsedJob,
+  };
 };
 
 export const buildDocumentListSearchParams = (

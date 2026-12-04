@@ -91,7 +91,7 @@ function sentenceLead(provider: string): string {
 /** Approved Card 34 line for papers not imported from the configured document-source provider. */
 export function uploadedPaperFilesText(provider?: string | null): string {
   const label = nonEmptyLabel(provider) ?? DEFAULT_PROVIDER_LABEL
-  return `Files can be added only to papers imported from ${label}.`
+  return `Files from ${label} can be added only to papers imported from ${label}.`
 }
 
 /**

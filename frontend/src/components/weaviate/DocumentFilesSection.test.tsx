@@ -143,6 +143,8 @@ interface StubApiOptions {
   onRemovalCheck?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
   onRemoveFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
   onDownloadFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
+  onUploadOptions?: (init?: RequestInit, url?: string) => Response | Promise<Response>
+  onUploadSupplement?: (body: FormData, init?: RequestInit, url?: string) => Response | Promise<Response>
 }
 
 function stubApi(options: StubApiOptions = {}) {
@@ -210,6 +212,18 @@ function stubApi(options: StubApiOptions = {}) {
         throw new Error(`Unexpected file download without handler: ${url}`)
       }
       return await options.onDownloadFile(decodeURIComponent(downloadFileMatch[1]!), init, url)
+    }
+    if (/^\/api\/weaviate\/documents\/[^/]+\/files\/upload-options$/.test(url) && method === 'GET') {
+      if (!options.onUploadOptions) {
+        throw new Error(`Unexpected upload-options fetch without handler: ${url}`)
+      }
+      return await options.onUploadOptions(init, url)
+    }
+    if (/^\/api\/weaviate\/documents\/[^/]+\/files\/upload$/.test(url) && method === 'POST') {
+      if (!options.onUploadSupplement) {
+        throw new Error(`Unexpected supplement upload without handler: ${url}`)
+      }
+      return await options.onUploadSupplement(init?.body as FormData, init, url)
     }
     throw new Error(`Unexpected fetch: ${method} ${url}`)
   })
@@ -1926,7 +1940,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     const first = renderSection({ providerLabel: null })
 
     await screen.findByRole('list', { name: 'Files in this paper' })
-    expect(await screen.findByText('Files can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain(SOURCE_FILES_URL)
     expect(screen.queryByText(/Also in/)).not.toBeInTheDocument()
     first.unmount()
@@ -1940,7 +1954,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
       },
     })
     const second = renderSection({ providerLabel: null })
-    expect(await screen.findByText('Files can be added only to papers imported from GA.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from GA can be added only to papers imported from GA.')).toBeInTheDocument()
     expect(screen.queryByText(/ABC/)).not.toBeInTheDocument()
     second.unmount()
 
@@ -1955,7 +1969,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     renderSection({ providerLabel: null })
     await screen.findByRole('list', { name: 'Files in this paper' })
     await waitFor(() => {
-      expect(screen.queryByText(/Files can be added only/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/can be added only to papers imported from/)).not.toBeInTheDocument()
     })
   })
 
@@ -1965,7 +1979,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     })
     renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
 
-    expect(await screen.findByText('Files can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
   })
 
   it.each([
@@ -4621,6 +4635,886 @@ describe('DocumentFilesSection (Library Remove)', () => {
       } finally {
         unsubscribe()
       }
+    })
+  })
+})
+
+describe('DocumentFilesSection (Manual Supplement Upload)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    clearPendingAddJobIds()
+  })
+
+  it('shows Upload file on completed uploaded and ABC-imported papers, and hides it when paper is not completed', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    stubApi({ paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] } })
+    const uploadedView = renderSection({ providerLabel: null, processingStatus: 'completed' })
+    expect(await screen.findByRole('button', { name: 'Upload file' })).toBeEnabled()
+    uploadedView.unmount()
+
+    stubApi({ paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] } })
+    const providerView = renderSection({
+      providerLabel: PROVIDER,
+      providerShortLabel: PROVIDER_SHORT,
+      processingStatus: 'completed',
+    })
+    expect(await screen.findByRole('button', { name: 'Upload file' })).toBeEnabled()
+    providerView.unmount()
+
+    stubApi({ paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] } })
+    renderSection({ providerLabel: null, processingStatus: 'processing' })
+    await screen.findByRole('list', { name: 'Files in this paper' })
+    expect(screen.queryByRole('button', { name: 'Upload file' })).not.toBeInTheDocument()
+  })
+
+  it('uploads a local supplement (201 ready) on a manually uploaded paper, refreshing paperFilesQueryKey, viewer events, and Library list', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let filesFetchCount = 0
+    const updatedPayload: ViewerFilesPayload = {
+      document_id: DOCUMENT_ID,
+      files: [
+        mainPdfFile,
+        {
+          file_id: '55555555-5555-5555-5555-555555555555',
+          role: 'supplement',
+          display_name: 'Table_S1.csv',
+          display_mode: 'text',
+          status: 'ready',
+          tab_order: 1,
+          page_count: null,
+          content_url: null,
+          download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/55555555-5555-5555-5555-555555555555/download`,
+          text_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/55555555-5555-5555-5555-555555555555/text`,
+        },
+      ],
+    }
+
+    stubApi({
+      paperFiles: () => {
+        filesFetchCount += 1
+        return jsonResponse(filesFetchCount === 1 ? { document_id: DOCUMENT_ID, files: [mainPdfFile] } : updatedPayload)
+      },
+      onUploadOptions: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          can_upload: true,
+          upload_disabled_reason: null,
+          allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+          rejected_legacy_extensions: ['.xls', '.doc'],
+          max_files_per_paper: 20,
+          current_file_count: 1,
+          remaining_file_slots: 19,
+          max_pdf_bytes: 52_428_800,
+          max_upload_bytes: 20_971_520,
+          provider_upload: {
+            supported: true,
+            available: false,
+            provider: 'abc_literature',
+            provider_short_label: 'ABC',
+            provider_display_label: 'Alliance Bibliography Central',
+            reference_curie: null,
+            reference_source: null,
+            eligible_groups: [],
+            default_group: null,
+            default_checked: false,
+            unavailable_reason: 'no_reference_link',
+          },
+        }),
+      onUploadSupplement: () =>
+        jsonResponse(
+          {
+            status: 'ready',
+            conversion_source: 'local_markdown',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: ['few_characters'],
+            file: updatedPayload.files[1],
+          },
+          201,
+        ),
+    })
+
+    const onFilesChanged = vi.fn()
+    const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+    const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
+    try {
+      renderSection({ providerLabel: null, onFilesChanged }, client)
+      await screen.findByRole('list', { name: 'Files in this paper' })
+
+      await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
+      const input = await screen.findByLabelText('Choose supplemental file')
+      fireEvent.change(input, {
+        target: { files: [new File(['a,b\n1,2\n'], 'Table_S1.csv', { type: 'text/csv' })] },
+      })
+      await userEvent.click(screen.getByRole('button', { name: 'Upload' }))
+
+      expect(await screen.findByText('"Table_S1.csv" was added to this paper.')).toBeInTheDocument()
+      expect(screen.getByText('This file has very little extractable text.')).toBeInTheDocument()
+
+      await waitFor(() => {
+        expect(viewerEvents).toHaveLength(1)
+        expect(onFilesChanged).toHaveBeenCalledTimes(1)
+      })
+      expect(viewerEvents[0]).toMatchObject({ documentId: DOCUMENT_ID, refreshOnlyIfOpen: true })
+      expect(client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))?.files).toHaveLength(2)
+
+      await userEvent.click(screen.getByRole('button', { name: 'Done' }))
+      const filesList = await screen.findByRole('list', { name: 'Files in this paper' })
+      expect(within(filesList).getByText('Table_S1.csv')).toBeInTheDocument()
+    } finally {
+      unsubscribeViewer()
+    }
+  })
+
+  it('tracks a 202 Accepted async PDF supplement upload on a manually uploaded paper through polling to completion', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let pollCalls = 0
+    let filesPhase: 'initial' | 'pending' | 'ready' = 'initial'
+    const pendingPdfFile = {
+      file_id: '66666666-6666-6666-6666-666666666666',
+      role: 'supplement' as const,
+      display_name: 'Supplement_S1.pdf',
+      display_mode: 'local_pdf' as const,
+      status: 'pending' as const,
+      tab_order: 1,
+      page_count: null,
+      content_url: null,
+      download_url: null,
+      text_url: null,
+    }
+    const readyPdfFile = {
+      ...pendingPdfFile,
+      status: 'ready' as const,
+      page_count: 3,
+      content_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/66666666-6666-6666-6666-666666666666/content`,
+      download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/66666666-6666-6666-6666-666666666666/download`,
+    }
+
+    const acceptedJob = makeJob({
+      job_id: 'job-manual-pdf-1',
+      filename: 'Supplement_S1.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding Supplement_S1.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-upload-1',
+            display_name: 'Supplement_S1.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+    const completedJob = makeJob({
+      ...acceptedJob,
+      status: 'completed',
+      message: 'Added Supplement_S1.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-upload-1',
+            display_name: 'Supplement_S1.pdf',
+            state: 'added',
+            file_id: readyPdfFile.file_id,
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: () => {
+        if (filesPhase === 'initial') {
+          return jsonResponse({ document_id: DOCUMENT_ID, files: [mainPdfFile] })
+        }
+        if (filesPhase === 'pending') {
+          return jsonResponse({ document_id: DOCUMENT_ID, files: [mainPdfFile, pendingPdfFile] })
+        }
+        return jsonResponse({ document_id: DOCUMENT_ID, files: [mainPdfFile, readyPdfFile] })
+      },
+      onUploadOptions: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          can_upload: true,
+          upload_disabled_reason: null,
+          allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+          rejected_legacy_extensions: ['.xls', '.doc'],
+          max_files_per_paper: 20,
+          current_file_count: 1,
+          remaining_file_slots: 19,
+          max_pdf_bytes: 52_428_800,
+          max_upload_bytes: 20_971_520,
+          provider_upload: {
+            supported: false,
+            available: false,
+            provider: null,
+            provider_short_label: null,
+            provider_display_label: null,
+            reference_curie: null,
+            reference_source: null,
+            eligible_groups: [],
+            default_group: null,
+            default_checked: false,
+            unavailable_reason: 'document_source_import_disabled',
+          },
+        }),
+      onUploadSupplement: () => {
+        filesPhase = 'pending'
+        return jsonResponse(
+          {
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: acceptedJob.job_id,
+            job: acceptedJob,
+          },
+          202,
+        )
+      },
+      onFetchJob: (jobId) => {
+        expect(jobId).toBe(acceptedJob.job_id)
+        pollCalls += 1
+        if (pollCalls === 1) {
+          return jsonResponse(acceptedJob)
+        }
+        filesPhase = 'ready'
+        return jsonResponse(completedJob)
+      },
+    })
+
+    const onFilesChanged = vi.fn()
+    const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+    const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+
+    try {
+      renderSection({ providerLabel: null, onFilesChanged, pollIntervalMs: 15 })
+      await screen.findByRole('list', { name: 'Files in this paper' })
+
+      await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
+      const input = await screen.findByLabelText('Choose supplemental file')
+      fireEvent.change(input, {
+        target: { files: [new File(['%PDF-1.4'], 'Supplement_S1.pdf', { type: 'application/pdf' })] },
+      })
+      await userEvent.click(screen.getByRole('button', { name: 'Upload' }))
+
+      await screen.findByText(/"Supplement_S1\.pdf" was accepted and is processing in the background/)
+      await userEvent.click(screen.getByRole('button', { name: 'Done' }))
+
+      await waitFor(() => expect(pollCalls).toBeGreaterThanOrEqual(2))
+      expect(await screen.findByText('Added Supplement_S1.pdf')).toBeInTheDocument()
+      await waitFor(() => expect(viewerEvents).toHaveLength(1))
+      const filesList = await screen.findByRole('list', { name: 'Files in this paper' })
+      expect(within(filesList).getByText('Supplement_S1.pdf')).toBeInTheDocument()
+      expect(within(filesList).getByRole('button', { name: 'Download PDF for Supplement_S1.pdf' })).toBeInTheDocument()
+    } finally {
+      unsubscribeViewer()
+    }
+  })
+
+  it('adopts a 202 Accepted upload job inside ProviderFilesPart on an ABC-imported paper and refreshes surfaces on completion', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let pollCalls = 0
+    let completed = false
+    const readySupplementFile = {
+      file_id: '77777777-7777-7777-7777-777777777777',
+      role: 'supplement' as const,
+      display_name: 'Table_S9.xlsx',
+      display_mode: 'text' as const,
+      status: 'ready' as const,
+      tab_order: 1,
+      page_count: null,
+      content_url: null,
+      download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/77777777-7777-7777-7777-777777777777/download`,
+      text_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/77777777-7777-7777-7777-777777777777/text`,
+    }
+
+    const acceptedJob = makeJob({
+      job_id: 'job-abc-upload-1',
+      filename: 'Table_S9.xlsx',
+      status: 'running',
+      current_stage: 'waiting_for_supplements',
+      message: 'Waiting for ABC conversion...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'abc-999',
+            display_name: 'Table_S9.xlsx',
+            state: 'waiting',
+          },
+        ],
+      },
+    })
+    const completedJob = makeJob({
+      ...acceptedJob,
+      status: 'completed',
+      message: 'Added Table_S9.xlsx',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'abc-999',
+            display_name: 'Table_S9.xlsx',
+            state: 'added',
+            file_id: readySupplementFile.file_id,
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          files: completed ? [mainPdfFile, readySupplementFile] : [mainPdfFile],
+        }),
+      onUploadOptions: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          can_upload: true,
+          upload_disabled_reason: null,
+          allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+          rejected_legacy_extensions: ['.xls', '.doc'],
+          max_files_per_paper: 20,
+          current_file_count: 1,
+          remaining_file_slots: 19,
+          max_pdf_bytes: 52_428_800,
+          max_upload_bytes: 20_971_520,
+          provider_upload: {
+            supported: true,
+            available: true,
+            provider: 'abc_literature',
+            provider_short_label: 'ABC',
+            provider_display_label: 'Alliance Bibliography Central',
+            reference_curie: 'AGRKB:101',
+            reference_source: 'imported',
+            eligible_groups: ['GROUP_A'],
+            default_group: 'GROUP_A',
+            default_checked: true,
+            unavailable_reason: null,
+          },
+        }),
+      onUploadSupplement: () =>
+        jsonResponse(
+          {
+            status: 'processing',
+            conversion_source: 'provider_conversion',
+            saved_to_provider: true,
+            provider: 'abc_literature',
+            provider_file_id: 'abc-999',
+            warnings: [],
+            job_id: acceptedJob.job_id,
+            job: acceptedJob,
+          },
+          202,
+        ),
+      onFetchJob: () => {
+        pollCalls += 1
+        if (pollCalls === 1) {
+          return jsonResponse(acceptedJob)
+        }
+        completed = true
+        return jsonResponse(completedJob)
+      },
+    })
+
+    renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT, pollIntervalMs: 15 })
+    await screen.findByRole('list', { name: 'Files in this paper' })
+
+    await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' })
+    const input = screen.getByLabelText('Choose supplemental file')
+    fireEvent.change(input, {
+      target: {
+        files: [
+          new File(['sheet'], 'Table_S9.xlsx', {
+            type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          }),
+        ],
+      },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }))
+
+    await screen.findByText(/"Table_S9\.xlsx" was accepted and is processing in the background/)
+    await userEvent.click(screen.getByRole('button', { name: 'Done' }))
+
+    expect(await screen.findByText('Added Table_S9.xlsx')).toBeInTheDocument()
+    const filesList = await screen.findByRole('list', { name: 'Files in this paper' })
+    expect(within(filesList).getByText('Table_S9.xlsx')).toBeInTheDocument()
+  })
+
+  it('keeps UploadedSupplementJobTracker mounted after retained job completion/failure on reopen without dropping terminal alert', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let jobPhase: 'running' | 'failed' = 'running'
+
+    const runningJob = makeJob({
+      job_id: 'job-retained-manual-1',
+      filename: 'Broken_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding Broken_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-broken',
+            display_name: 'Broken_Supp.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+    const failedJob = makeJob({
+      ...runningJob,
+      status: 'failed',
+      message: 'Could not extract PDF text',
+      error_message: 'PDF extraction failed for Broken_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-broken',
+            display_name: 'Broken_Supp.pdf',
+            state: 'left_out',
+            reason_code: 'pdf_invalid',
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () => jsonResponse({ jobs: [], total: 0, limit: 50, offset: 0 }),
+      onUploadOptions: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          can_upload: true,
+          upload_disabled_reason: null,
+          allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+          rejected_legacy_extensions: ['.xls', '.doc'],
+          max_files_per_paper: 20,
+          current_file_count: 1,
+          remaining_file_slots: 19,
+          max_pdf_bytes: 52_428_800,
+          max_upload_bytes: 20_971_520,
+          provider_upload: {
+            supported: false,
+            available: false,
+            provider: null,
+            provider_short_label: null,
+            provider_display_label: null,
+            reference_curie: null,
+            reference_source: null,
+            eligible_groups: [],
+            default_group: null,
+            default_checked: false,
+            unavailable_reason: 'document_source_import_disabled',
+          },
+        }),
+      onUploadSupplement: () =>
+        jsonResponse(
+          {
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: runningJob.job_id,
+            job: runningJob,
+          },
+          202,
+        ),
+      onFetchJob: () => jsonResponse(jobPhase === 'running' ? runningJob : failedJob),
+    })
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = renderSection({ providerLabel: null, pollIntervalMs: 500 }, client)
+    await screen.findByRole('list', { name: 'Files in this paper' })
+
+    // Submit 202 upload to record retained job id, then close the dialog before completion.
+    await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
+    fireEvent.change(await screen.findByLabelText('Choose supplemental file'), {
+      target: { files: [new File(['%PDF-1.4'], 'Broken_Supp.pdf', { type: 'application/pdf' })] },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }))
+    await screen.findByText(/"Broken_Supp\.pdf" was accepted/)
+
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={false}
+          pollIntervalMs={15}
+        />
+      </QueryClientProvider>,
+    )
+
+    // Job finishes with failure while dialog was closed; reopen must reconcile and keep terminal failure alert visible.
+    jobPhase = 'failed'
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={true}
+          pollIntervalMs={15}
+        />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('PDF extraction failed for Broken_Supp.pdf')).toBeInTheDocument()
+    expect(screen.getByText('This PDF could not be opened, so it was not added.')).toBeInTheDocument()
+  })
+
+  it('adopts a server-active supplement_add job on a single-file manually uploaded paper, gates Upload file, and suppresses importStillRunning', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let pollCount = 0
+    const serverSupplementJob = makeJob({
+      job_id: 'job-server-manual-sup-1',
+      filename: 'Reload_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Extracting Reload_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-reload-1',
+            display_name: 'Reload_Supp.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+    const finishedJob = makeJob({
+      ...serverSupplementJob,
+      status: 'completed',
+      message: 'Added Reload_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'manual-reload-1',
+            display_name: 'Reload_Supp.pdf',
+            state: 'added',
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () =>
+        jsonResponse({
+          jobs: pollCount >= 2 ? [] : [serverSupplementJob],
+          total: pollCount >= 2 ? 0 : 1,
+          limit: 50,
+          offset: 0,
+        }),
+      onFetchJob: () => {
+        pollCount += 1
+        return jsonResponse(pollCount === 1 ? serverSupplementJob : finishedJob)
+      },
+    })
+
+    renderSection({ providerLabel: null, pollIntervalMs: 15 })
+
+    expect(await screen.findByText('Extracting Reload_Supp.pdf...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+    expect(
+      screen.queryByText("This paper's import is still running. You can add or remove files when it has finished."),
+    ).not.toBeInTheDocument()
+
+    expect(await screen.findByText('Added Reload_Supp.pdf')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
+    })
+  })
+
+  it('renders tracked 202 Upload locally only job progress even when the provider /source-files listing is failing (ABC outage)', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let pollCalls = 0
+    const localPdfJob = makeJob({
+      job_id: 'job-local-during-outage',
+      filename: 'Local_Outage.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Extracting Local_Outage.pdf locally...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'local-outage-1',
+            display_name: 'Local_Outage.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+    const completedLocalJob = makeJob({
+      ...localPdfJob,
+      status: 'completed',
+      message: 'Added Local_Outage.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'local-outage-1',
+            display_name: 'Local_Outage.pdf',
+            state: 'added',
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      listing: { status: 503, payload: { detail: 'ABC temporarily down' } },
+      onUploadOptions: () =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          can_upload: true,
+          upload_disabled_reason: null,
+          allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+          rejected_legacy_extensions: ['.xls', '.doc'],
+          max_files_per_paper: 20,
+          current_file_count: 1,
+          remaining_file_slots: 19,
+          max_pdf_bytes: 52_428_800,
+          max_upload_bytes: 20_971_520,
+          provider_upload: {
+            supported: true,
+            available: true,
+            provider: 'abc_literature',
+            provider_short_label: 'ABC',
+            provider_display_label: 'Alliance Bibliography Central',
+            reference_curie: 'AGRKB:101',
+            reference_source: 'imported',
+            eligible_groups: ['GROUP_A'],
+            default_group: 'GROUP_A',
+            default_checked: true,
+            unavailable_reason: null,
+          },
+        }),
+      onUploadSupplement: (body) => {
+        if (body.get('save_to_provider') === 'true') {
+          return jsonResponse(
+            {
+              detail: {
+                error: 'provider_unavailable',
+                code: 'provider_unavailable',
+                message: 'ABC is unavailable right now.',
+                can_retry_local_only: true,
+              },
+            },
+            503,
+          )
+        }
+        return jsonResponse(
+          {
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: localPdfJob.job_id,
+            job: localPdfJob,
+          },
+          202,
+        )
+      },
+      onFetchJob: () => {
+        pollCalls += 1
+        return jsonResponse(pollCalls === 1 ? localPdfJob : completedLocalJob)
+      },
+    })
+
+    renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT, pollIntervalMs: 15 })
+    expect(await screen.findByText(`Could not check ${PROVIDER} for this paper's files.`)).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Upload file' }))
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (GROUP_A)' })
+    fireEvent.change(screen.getByLabelText('Choose supplemental file'), {
+      target: { files: [new File(['%PDF-1.4'], 'Local_Outage.pdf', { type: 'application/pdf' })] },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }))
+    expect(await screen.findByText('ABC is unavailable right now.')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Upload locally only' }))
+    await screen.findByText(/"Local_Outage\.pdf" was accepted/)
+    await userEvent.click(screen.getByRole('button', { name: 'Done' }))
+
+    // Even though /source-files is in its error branch, the tracked upload job status is still rendered!
+    expect(await screen.findByText('Added Local_Outage.pdf')).toBeInTheDocument()
+    expect(screen.getByText(`Could not check ${PROVIDER} for this paper's files.`)).toBeInTheDocument()
+  })
+
+  it('re-adopts a warm cached active supplement_add job on dialog reopen and gates Upload file', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    const cachedActiveJob = makeJob({
+      job_id: 'job-cached-reopen-1',
+      filename: 'Cached_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Extracting Cached_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'cached-1',
+            display_name: 'Cached_Supp.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: [cachedActiveJob],
+      onFetchJob: () => jsonResponse(cachedActiveJob),
+    })
+
+    const sharedClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    })
+    const view = renderSection({ providerLabel: null, pollIntervalMs: 500 }, sharedClient)
+
+    expect(await screen.findByText('Extracting Cached_Supp.pdf...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+
+    // Close and reopen over the warm React Query cache; parent reset must not clobber child mount adoption.
+    view.rerender(
+      <QueryClientProvider client={sharedClient}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={false}
+          pollIntervalMs={500}
+        />
+      </QueryClientProvider>,
+    )
+    view.rerender(
+      <QueryClientProvider client={sharedClient}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={true}
+          pollIntervalMs={500}
+        />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Extracting Cached_Supp.pdf...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+  })
+
+  it('adopts and polls a second server-active supplement_add job (job-B) after job-A completes in the same open dialog', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let jobACompleted = false
+    let jobBCompleted = false
+    let jobBPollCount = 0
+
+    const jobARunning = makeJob({
+      job_id: 'job-seq-A',
+      filename: 'First_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding First_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-a', display_name: 'First_Supp.pdf', state: 'adding' },
+        ],
+      },
+    })
+    const jobADone = makeJob({
+      ...jobARunning,
+      status: 'completed',
+      message: 'Added First_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-a', display_name: 'First_Supp.pdf', state: 'added' },
+        ],
+      },
+    })
+    const jobBRunning = makeJob({
+      job_id: 'job-seq-B',
+      filename: 'Second_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding Second_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-b', display_name: 'Second_Supp.pdf', state: 'adding' },
+        ],
+      },
+    })
+    const jobBDone = makeJob({
+      ...jobBRunning,
+      status: 'completed',
+      message: 'Added Second_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-b', display_name: 'Second_Supp.pdf', state: 'added' },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () => {
+        if (!jobACompleted) {
+          return jsonResponse({ jobs: [jobARunning], total: 1, limit: 50, offset: 0 })
+        }
+        if (!jobBCompleted) {
+          return jsonResponse({ jobs: [jobBRunning], total: 1, limit: 50, offset: 0 })
+        }
+        return jsonResponse({ jobs: [], total: 0, limit: 50, offset: 0 })
+      },
+      onFetchJob: (jobId) => {
+        if (jobId === 'job-seq-A') {
+          jobACompleted = true
+          return jsonResponse(jobADone)
+        }
+        if (jobId === 'job-seq-B') {
+          jobBPollCount += 1
+          if (jobBPollCount === 1) {
+            return jsonResponse(jobBRunning)
+          }
+          jobBCompleted = true
+          return jsonResponse(jobBDone)
+        }
+        throw new Error(`Unexpected jobId: ${jobId}`)
+      },
+    })
+
+    renderSection({ providerLabel: null, pollIntervalMs: 15 })
+
+    expect(await screen.findByText('Adding First_Supp.pdf...')).toBeInTheDocument()
+    // Once job-A completes, activeJobsQuery returns job-B; tracker must adopt and poll job-B to completion!
+    expect(await screen.findByText('Added Second_Supp.pdf')).toBeInTheDocument()
+    expect(jobBPollCount).toBeGreaterThanOrEqual(2)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
     })
   })
 })
