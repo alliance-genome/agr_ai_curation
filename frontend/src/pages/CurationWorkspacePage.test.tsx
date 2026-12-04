@@ -38,6 +38,9 @@ const serviceMocks = vi.hoisted(() => ({
   submitCurationCandidateDecision: vi.fn(),
   updateCurationSession: vi.fn(),
   waiveCurationValidationFinding: vi.fn(),
+  findDocumentReference: vi.fn(),
+  linkDocumentReference: vi.fn(),
+  unlinkDocumentReference: vi.fn(),
   focusGrid: vi.fn(),
   showPdf: vi.fn(),
   retireRecord: vi.fn(),
@@ -48,40 +51,47 @@ vi.mock('@/features/curation/services/validationHistoryService', async (importOr
   retireRecord: serviceMocks.retireRecord,
 }))
 
-vi.mock('@/features/curation/services/curationWorkspaceService', () => ({
-  autosaveCurationCandidateDraft: serviceMocks.autosaveCurationCandidateDraft,
-  buildCurationWorkspaceEnvelopeReviewRowsRequests: (workspace: CurationWorkspace) => {
-    const requestsByKey = new Map<string, { envelope_id: string; envelope_revision: number }>()
-    for (const candidate of workspace.candidates) {
-      const projectionRef = candidate.projection_ref
-      if (!projectionRef) {
-        continue
+vi.mock('@/features/curation/services/curationWorkspaceService', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/curation/services/curationWorkspaceService')>()
+  return {
+    CurationWorkspaceRequestError: actual.CurationWorkspaceRequestError,
+    autosaveCurationCandidateDraft: serviceMocks.autosaveCurationCandidateDraft,
+    buildCurationWorkspaceEnvelopeReviewRowsRequests: (workspace: CurationWorkspace) => {
+      const requestsByKey = new Map<string, { envelope_id: string; envelope_revision: number }>()
+      for (const candidate of workspace.candidates) {
+        const projectionRef = candidate.projection_ref
+        if (!projectionRef) {
+          continue
+        }
+        requestsByKey.set(
+          `${projectionRef.envelope_id}:${projectionRef.envelope_revision}`,
+          {
+            envelope_id: projectionRef.envelope_id,
+            envelope_revision: projectionRef.envelope_revision,
+          },
+        )
       }
-      requestsByKey.set(
-        `${projectionRef.envelope_id}:${projectionRef.envelope_revision}`,
-        {
-          envelope_id: projectionRef.envelope_id,
-          envelope_revision: projectionRef.envelope_revision,
-        },
-      )
-    }
 
-    return Array.from(requestsByKey.values())
-  },
-  createManualCurationCandidate: serviceMocks.createManualCurationCandidate,
-  createCurationBenchmarkSnapshot: serviceMocks.createCurationBenchmarkSnapshot,
-  executeCurationSubmission: serviceMocks.executeCurationSubmission,
-  fetchCurationWorkspace: serviceMocks.fetchCurationWorkspace,
-  fetchBenchmarkDestinations: serviceMocks.fetchBenchmarkDestinations,
-  fetchCurationWorkspaceEnvelopeReviewRows: serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows,
-  fetchSubmissionPreview: serviceMocks.fetchSubmissionPreview,
-  patchCurationEnvelopeField: serviceMocks.patchCurationEnvelopeField,
-  handoffCurationBenchmarkSnapshot: serviceMocks.handoffCurationBenchmarkSnapshot,
-  bulkAcceptCurationCandidates: serviceMocks.bulkAcceptCurationCandidates,
-  submitCurationCandidateDecision: serviceMocks.submitCurationCandidateDecision,
-  updateCurationSession: serviceMocks.updateCurationSession,
-  waiveCurationValidationFinding: serviceMocks.waiveCurationValidationFinding,
-}))
+      return Array.from(requestsByKey.values())
+    },
+    createManualCurationCandidate: serviceMocks.createManualCurationCandidate,
+    createCurationBenchmarkSnapshot: serviceMocks.createCurationBenchmarkSnapshot,
+    executeCurationSubmission: serviceMocks.executeCurationSubmission,
+    fetchCurationWorkspace: serviceMocks.fetchCurationWorkspace,
+    fetchBenchmarkDestinations: serviceMocks.fetchBenchmarkDestinations,
+    fetchCurationWorkspaceEnvelopeReviewRows: serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows,
+    fetchSubmissionPreview: serviceMocks.fetchSubmissionPreview,
+    findDocumentReference: serviceMocks.findDocumentReference,
+    linkDocumentReference: serviceMocks.linkDocumentReference,
+    unlinkDocumentReference: serviceMocks.unlinkDocumentReference,
+    patchCurationEnvelopeField: serviceMocks.patchCurationEnvelopeField,
+    handoffCurationBenchmarkSnapshot: serviceMocks.handoffCurationBenchmarkSnapshot,
+    bulkAcceptCurationCandidates: serviceMocks.bulkAcceptCurationCandidates,
+    submitCurationCandidateDecision: serviceMocks.submitCurationCandidateDecision,
+    updateCurationSession: serviceMocks.updateCurationSession,
+    waiveCurationValidationFinding: serviceMocks.waiveCurationValidationFinding,
+  }
+})
 
 const reviewCompletion = vi.hoisted(() => vi.fn((_sessionId: string, _refresh: () => Promise<void>) => null))
 vi.mock('@/features/curation/workspace/useWorkspaceReviewCompletion', () => ({
@@ -1615,6 +1625,55 @@ describe('CurationWorkspacePage', () => {
     expect(await screen.findByText('Not linked to Fixture Source')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Link to Fixture Source' })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeEnabled()
+  })
+
+  it('links a document reference from the Curation Review header via the shared control and refreshes workspace', async () => {
+    const workspace = buildWorkspace()
+    const linkedWorkspace = buildWorkspace()
+    linkedWorkspace.session.document = {
+      ...linkedWorkspace.session.document,
+      reference_curie: 'AGRKB:101000000055784',
+      reference_source: 'curator_link',
+      pmid: '23970418',
+    }
+    documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+      provider: 'fixture_source',
+      importEnabled: true,
+      presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+    })
+    serviceMocks.fetchCurationWorkspace
+      .mockResolvedValueOnce(workspace)
+      .mockResolvedValueOnce(linkedWorkspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: workspace.session,
+      action_log_entry: null,
+    })
+    serviceMocks.findDocumentReference.mockResolvedValue({
+      status: 'found',
+      message: 'Found.',
+      reference_curie: 'AGRKB:101000000055784',
+      reference_title: 'Canonical Linked Paper',
+      external_ids: { pmid: '23970418' },
+    })
+    serviceMocks.linkDocumentReference.mockResolvedValue({
+      status: 'linked',
+      message: 'Linked.',
+      reference_curie: 'AGRKB:101000000055784',
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Link to Fixture Source' }))
+    fireEvent.change(await screen.findByLabelText('Identifier'), { target: { value: 'PMID:23970418' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Find' }))
+    expect(await screen.findByText('Canonical Linked Paper')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Link this paper' }))
+
+    await waitFor(() => {
+      expect(serviceMocks.findDocumentReference).toHaveBeenCalledWith('session-1', 'PMID:23970418')
+      expect(serviceMocks.linkDocumentReference).toHaveBeenCalledWith('session-1', 'PMID:23970418')
+      expect(screen.getByText('Fixture Source: AGRKB:101000000055784')).toBeInTheDocument()
+    })
   })
 
   it('enables Accept for a pending record that has no validators to wait for', async () => {

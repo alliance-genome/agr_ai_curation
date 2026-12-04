@@ -37,7 +37,10 @@ import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
   executeCurationSubmission,
+  findDocumentReference,
+  linkDocumentReference,
   submitCurationCandidateDecision,
+  unlinkDocumentReference,
 } from '@/features/curation/services/curationWorkspaceService'
 import AddManualObjectDialog, {
   type ManualObjectDraft,
@@ -59,9 +62,14 @@ import {
 } from '@/features/curation/workspace/CurationWorkspaceContext'
 import { CurationWorkspaceRuntimeProvider } from '@/features/curation/workspace/CurationWorkspaceRuntimeProvider'
 import { resolveHydratedCandidateId } from '@/features/curation/workspace/useSessionHydration'
-import DocumentReferenceControl from '@/features/curation/workspace/DocumentReferenceControl'
+import DocumentReferenceControl, {
+  type DocumentReferenceActions,
+} from '@/features/curation/workspace/DocumentReferenceControl'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
-import { fetchDocumentSourceProviderConfiguration } from '@/services/weaviate'
+import {
+  dispatchDocumentsListInvalidated,
+  fetchDocumentSourceProviderConfiguration,
+} from '@/services/weaviate'
 import WorkspaceShell from '@/features/curation/workspace/WorkspaceShell'
 import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceSessionNavigation'
 import {
@@ -428,6 +436,24 @@ function CurationWorkspacePageContent({
     if (!await autosave.flush()) throw new Error('Save your current edits before refreshing the completed validation.')
     await refreshWorkspace(activeCandidateId)
   }, [autosave, activeCandidateId, refreshWorkspace])
+
+  const documentReferenceActions = useMemo<DocumentReferenceActions>(() => ({
+    find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
+    link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
+    unlink: () => unlinkDocumentReference(workspace.session.session_id),
+  }), [workspace.session.session_id])
+
+  const handleDocumentReferenceChanged = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['documents'] }),
+      queryClient.invalidateQueries({ queryKey: ['document', workspaceDocument.document_id] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+    ])
+    dispatchDocumentsListInvalidated()
+    await refreshAfterReview()
+  }, [queryClient, refreshAfterReview, workspaceDocument.document_id])
   const documentSourceQuery = useQuery({
     queryKey: ['document-source-provider'],
     queryFn: fetchDocumentSourceProviderConfiguration,
@@ -600,12 +626,12 @@ function CurationWorkspacePageContent({
           <WorkspaceHeader
             referenceSlot={(
               <DocumentReferenceControl
+                actions={documentReferenceActions}
                 document={workspaceDocument}
                 importEnabled={documentSourceQuery.data?.importEnabled === true}
-                onChanged={refreshAfterReview}
+                onChanged={handleDocumentReferenceChanged}
                 onRetrySource={() => void documentSourceQuery.refetch()}
                 presentation={documentSourceQuery.data?.presentation ?? null}
-                sessionId={workspace.session.session_id}
                 sourceCheckFailed={documentSourceQuery.isError}
               />
             )}

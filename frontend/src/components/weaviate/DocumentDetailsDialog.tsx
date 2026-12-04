@@ -21,19 +21,30 @@ import {
   Close,
   Refresh as RefreshIcon,
 } from '@mui/icons-material';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  dispatchDocumentsListInvalidated,
   DocumentDetailData,
   DocumentSummary,
+  fetchDocumentSourceProviderConfiguration,
+  findLibraryDocumentReference,
   isActiveDocumentStatus,
+  linkLibraryDocumentReference,
+  unlinkLibraryDocumentReference,
   useDocument,
 } from '../../services/weaviate';
 import {
   documentSourceProviderLabel,
   documentSourceReferenceLabel,
+  formatExternalIdsText,
 } from '../../utils/documentSourcePresentation';
+import DocumentReferenceControl, {
+  type DocumentReferenceActions,
+  type DocumentReferenceTarget,
+} from '@/features/curation/workspace/DocumentReferenceControl';
 import DeleteDocumentDialog, { getPaperDisplayName } from './DeleteDocumentDialog';
 import DocumentFilesSection, {
+  documentSourceProviderConfigQueryKey,
   listedProviderLabel,
   paperActiveJobsQueryKey,
   paperFilesQueryKey,
@@ -241,6 +252,82 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const paperDisplayName = getPaperDisplayName(details?.document);
   const processingStatusCurrent = details?.document.processingStatus ?? null;
   const sourceProvenance = details?.document.sourceProvenance ?? null;
+  const referenceLink = details?.document.referenceLink ?? null;
+  const isImportedDocument = Boolean(sourceProvenance?.provider);
+
+  const providerConfigQuery = useQuery({
+    queryKey: documentSourceProviderConfigQueryKey(),
+    queryFn: ({ signal }) => fetchDocumentSourceProviderConfiguration({ signal }),
+    enabled: open && Boolean(documentId) && Boolean(details) && !isImportedDocument,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 5 * 60_000,
+  });
+
+  const referenceControlPresentation = React.useMemo(() => {
+    if (isImportedDocument) {
+      return sourceProvenance?.providerMetadata ?? (
+        sourceProvenance?.provider ? { displayLabel: sourceProvenance.provider } : null
+      );
+    }
+    return providerConfigQuery.data?.presentation ?? null;
+  }, [isImportedDocument, providerConfigQuery.data?.presentation, sourceProvenance]);
+
+  const referenceShortLabel = isImportedDocument
+    ? (sourceProvenance?.providerMetadata?.shortLabel?.trim() || null)
+    : (providerConfigQuery.data?.presentation?.shortLabel?.trim() || null);
+  const referenceFieldLabel = referenceShortLabel ? `${referenceShortLabel} Reference` : 'Reference';
+
+  const referenceTarget = React.useMemo<DocumentReferenceTarget>(() => ({
+    title: details?.document.title ?? null,
+    filename: details?.document.filename ?? null,
+    reference_curie: isImportedDocument
+      ? (sourceProvenance?.referenceCurie ?? null)
+      : (referenceLink?.referenceCurie ?? null),
+    reference_source: isImportedDocument
+      ? 'imported'
+      : referenceLink
+        ? 'curator_link'
+        : null,
+  }), [
+    details?.document.filename,
+    details?.document.title,
+    isImportedDocument,
+    referenceLink,
+    sourceProvenance?.referenceCurie,
+  ]);
+
+  const referenceActions = React.useMemo<DocumentReferenceActions>(() => ({
+    find: (identifier) => findLibraryDocumentReference(documentId ?? '', identifier),
+    link: (identifier) => linkLibraryDocumentReference(documentId ?? '', identifier),
+    unlink: () => unlinkLibraryDocumentReference(documentId ?? ''),
+  }), [documentId]);
+
+  const handleReferenceChanged = React.useCallback(async () => {
+    if (!documentId) {
+      return;
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['documents'] }),
+      queryClient.invalidateQueries({ queryKey: ['document', documentId] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-workspace'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+      refetch({ throwOnError: true }),
+    ]);
+    let directRefreshPromise: Promise<void> | undefined;
+    dispatchDocumentsListInvalidated(
+      onRefreshRequestedRef.current
+        ? () => {
+            directRefreshPromise = Promise.resolve(onRefreshRequestedRef.current?.());
+          }
+        : undefined,
+    );
+    if (directRefreshPromise) {
+      await directRefreshPromise;
+    }
+  }, [documentId, queryClient, refetch]);
 
   const processingActive = isActiveDocumentStatus(processingStatusCurrent);
   const actionsDisabled = disableActions || actionLoading || isFetching || processingActive;
@@ -309,19 +396,14 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       }}>
         {label}
       </Typography>
-      <Typography variant="body1">{value ?? '—'}</Typography>
+      <Typography variant="body1" component="div">{value ?? '—'}</Typography>
     </Box>
   );
 
-  const externalIdsText = React.useMemo(() => {
-    const externalIds = sourceProvenance?.externalIds;
-    if (!externalIds) {
-      return null;
-    }
-    return Object.entries(externalIds)
-      .map(([key, value]) => `${key.toUpperCase()}: ${Array.isArray(value) ? value.join(', ') : value}`)
-      .join(' · ');
-  }, [sourceProvenance]);
+  const externalIdsText = React.useMemo(
+    () => formatExternalIdsText(sourceProvenance?.externalIds ?? referenceLink?.externalIds),
+    [referenceLink?.externalIds, sourceProvenance?.externalIds],
+  );
 
   const accessGroupIdsText = React.useMemo(() => {
     const accessGroupIds = sourceProvenance?.accessGroupIds;
@@ -346,11 +428,12 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
               alignItems: "center",
               justifyContent: "space-between"
             }}>
-            <Typography variant="h6" component="span">
+            <Typography variant="h6" component="span" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               {documentTitle}
             </Typography>
             <Stack direction="row" spacing={1} sx={{
-              alignItems: "center"
+              alignItems: "center",
+              flexShrink: 0,
             }}>
               <Tooltip title="Refresh details">
                 <span>
@@ -437,45 +520,105 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                 </Grid>
               )}
               <Grid size={12}>
-                <Paper variant="outlined" sx={{ p: 2 }}>
-                  <Typography variant="subtitle2" gutterBottom>
-                    Source
-                  </Typography>
+                <Paper variant="outlined" sx={{ p: 2 }} data-testid="document-details-source-section">
+                  <Box
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 1,
+                      mb: 1,
+                    }}
+                  >
+                    <Typography variant="subtitle2">
+                      Source
+                    </Typography>
+                    {documentId && (
+                      <DocumentReferenceControl
+                        actions={referenceActions}
+                        disabled={deleting}
+                        document={referenceTarget}
+                        importEnabled={!isImportedDocument && providerConfigQuery.data?.importEnabled === true}
+                        onChanged={handleReferenceChanged}
+                        onRetrySource={() => void providerConfigQuery.refetch()}
+                        presentation={referenceControlPresentation}
+                        sourceCheckFailed={!isImportedDocument && providerConfigQuery.isError}
+                        variant="header-action"
+                      />
+                    )}
+                  </Box>
                   <Divider sx={{ mb: 2 }} />
-                  <Grid container spacing={2}>
-                    <Grid
-                      size={{
-                        xs: 12,
-                        md: 6
-                      }}>
-                      {renderInfoItem('Provider', documentSourceProviderLabel(sourceProvenance))}
-                      {renderInfoItem(
-                        'Reference',
-                        sourceReferenceText
-                      )}
-                      {renderInfoItem('External IDs', externalIdsText)}
-                      {renderInfoItem('Source MD5', sourceProvenance?.sourceMd5)}
+                  {isImportedDocument ? (
+                    <Grid container spacing={2}>
+                      <Grid
+                        size={{
+                          xs: 12,
+                          md: 6
+                        }}>
+                        {renderInfoItem('Origin', documentSourceProviderLabel(sourceProvenance))}
+                        {renderInfoItem(
+                          referenceFieldLabel,
+                          sourceReferenceText
+                        )}
+                        {renderInfoItem('External IDs', externalIdsText)}
+                        {renderInfoItem('Source MD5', sourceProvenance?.sourceMd5)}
+                      </Grid>
+                      <Grid
+                        size={{
+                          xs: 12,
+                          md: 6
+                        }}>
+                        {renderInfoItem('Source File', sourceProvenance?.sourceFileId)}
+                        {renderInfoItem('PDF Artifact', sourceProvenance?.pdfArtifactId)}
+                        {renderInfoItem('Converted Artifact', sourceProvenance?.convertedArtifactId)}
+                        {renderInfoItem(
+                          'Converted File',
+                          [sourceProvenance?.fileClass, sourceProvenance?.fileExtension]
+                            .filter(Boolean)
+                            .join(' / ') || null
+                        )}
+                        {renderInfoItem('Import Status', sourceProvenance?.importStatus ?? sourceProvenance?.artifactStatus)}
+                        {renderInfoItem('Access', sourceProvenance?.accessScope)}
+                        {accessGroupIdsText && renderInfoItem('Access groups', accessGroupIdsText)}
+                        {renderInfoItem('Viewer Mode', sourceProvenance?.viewerMode)}
+                      </Grid>
                     </Grid>
-                    <Grid
-                      size={{
-                        xs: 12,
-                        md: 6
-                      }}>
-                      {renderInfoItem('Source File', sourceProvenance?.sourceFileId)}
-                      {renderInfoItem('PDF Artifact', sourceProvenance?.pdfArtifactId)}
-                      {renderInfoItem('Converted Artifact', sourceProvenance?.convertedArtifactId)}
-                      {renderInfoItem(
-                        'Converted File',
-                        [sourceProvenance?.fileClass, sourceProvenance?.fileExtension]
-                          .filter(Boolean)
-                          .join(' / ') || null
-                      )}
-                      {renderInfoItem('Import Status', sourceProvenance?.importStatus ?? sourceProvenance?.artifactStatus)}
-                      {renderInfoItem('Access', sourceProvenance?.accessScope)}
-                      {accessGroupIdsText && renderInfoItem('Access groups', accessGroupIdsText)}
-                      {renderInfoItem('Viewer Mode', sourceProvenance?.viewerMode)}
+                  ) : (
+                    <Grid container spacing={2}>
+                      <Grid
+                        size={{
+                          xs: 12,
+                          md: 6
+                        }}>
+                        {renderInfoItem('Origin', 'Uploaded PDF')}
+                        {renderInfoItem(
+                          referenceFieldLabel,
+                          referenceLink ? (
+                            <Stack spacing={0.25}>
+                              <Typography variant="body1" component="span">
+                                {referenceLink.referenceCurie}
+                              </Typography>
+                              {referenceLink.referenceTitle && (
+                                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                  {referenceLink.referenceTitle}
+                                </Typography>
+                              )}
+                            </Stack>
+                          ) : (
+                            'Not linked'
+                          )
+                        )}
+                      </Grid>
+                      <Grid
+                        size={{
+                          xs: 12,
+                          md: 6
+                        }}>
+                        {renderInfoItem('External IDs', externalIdsText)}
+                        {referenceLink?.linkedAt && renderInfoItem('Linked', formatDateTime(referenceLink.linkedAt))}
+                      </Grid>
                     </Grid>
-                  </Grid>
+                  )}
                 </Paper>
               </Grid>
             </Grid>
@@ -509,6 +652,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
             variant="outlined"
             onClick={handleReembed}
             disabled={actionsDisabled}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
           >
             Re-embed
           </Button>
@@ -519,11 +663,12 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
             color="error"
             onClick={handleOpenDeleteConfirm}
             disabled={actionsDisabled || !paperDisplayName}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
           >
             Delete
           </Button>
         )}
-        <Button onClick={onClose} disabled={actionLoading}>
+        <Button onClick={onClose} disabled={actionLoading} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
           Close
         </Button>
       </DialogActions>

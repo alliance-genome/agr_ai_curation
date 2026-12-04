@@ -95,22 +95,28 @@ In the review workspace, **Accept** and **Reject** update the selected record on
 
 ## Linking a paper to its ABC reference
 
-You can use **Accept** with or without a reference, but the paper needs a reference before you can submit a curator-signed record to ABC.
+You can use **Accept** with or without a reference, but the paper needs a reference before you can submit a curator-signed record to ABC. You can link or unlink an uploaded PDF from either **Documents → Library** or the paper’s **Curation Review** session; changes stay synchronized across both screens.
 
-Open the paper’s review session and look just below the paper title. If you imported the paper from ABC through **Add Literature**, or your uploaded PDF matched a file in ABC, the header already shows **ABC Literature:** followed by the reference. That reference comes from the import, so the header offers no **Link** or **Unlink** button.
+In **Documents → Library**, the **Source** column shows each paper’s origin and link state:
 
-1. For an unmatched upload, look for **Not linked to ABC Literature** and select **Link**. This option is available when importing from the literature source is enabled.
+- **ABC Literature** (with its reference or PMID) — imported through **Add Literature** or matched automatically by file checksum. That reference comes from the import, so **View Details → Source** shows an **Imported from ABC** badge with no **Link** or **Unlink** button.
+- **Uploaded PDF** + **Linked to ABC** (with its PMID/CURIE) — an uploaded PDF linked by a curator.
+- **Uploaded PDF** + **Not linked** — an uploaded PDF with no ABC reference yet.
+
+To link an unmatched uploaded PDF:
+
+1. From **Documents → Library**, click **View Details** on the paper, scroll to **Source**, and select **Link to ABC** (or open the paper’s review session, look just below the paper title for **Not linked to ABC Literature**, and select **Link**). This option is available when importing from the literature source is enabled.
 2. In **Link to ABC Literature**, enter the paper’s PMID or AGRKB ID in **Identifier**, using the examples below the field. Select **Find**.
-3. At **Is this the same paper?**, compare the title and filename under **This document** with the title and reference under **Found in ABC Literature**. If they match, select **Link this paper** to save the link. If they differ, enter another identifier and select **Find** again, or select **Cancel** to leave without saving.
+3. At **Is this the same paper?**, compare the title and filename under **This document** with the title, reference, and external IDs under **Found in ABC Literature**. If they match, select **Link this paper** to save the link. If they differ, enter another identifier and select **Find** again, or select **Cancel** to leave without saving.
 
-To remove a link added by a curator, select **Unlink** beside the reference. At **Unlink this paper?**, check the reference and select **Unlink this paper** to confirm. This removes only the link. Anyone who can open the session can link or unlink a paper when importing is enabled. The session’s action log records who made each change.
+To remove a link added by a curator, open **Documents → Library → View Details → Source** (or the paper’s review session header) and select **Unlink**. At **Unlink this paper?**, check the reference and select **Unlink this paper** to confirm. This removes only the link; curated records stay as they are, and the change is recorded in the audit log and any review session action logs for that paper.
 
 **Messages you may see**
 
 - “Unsupported identifier. Use PMID, PubMed ID, AGRKB, ABC, or an ABC Literature cross-reference such as FBrf.” Enter the identifier in one of the formats shown below **Identifier**.
 - “We could not find this paper in the literature source. Check the identifier. If it is right, the paper may need to be added there first.”
 - “The literature source is unavailable. Try again later.”
-- “Could not check the literature source.” Select **Retry** beside this message in the header.
+- “Could not check the literature source.” Select **Try again** beside this message.
 
 ## Keep drafts and get help
 

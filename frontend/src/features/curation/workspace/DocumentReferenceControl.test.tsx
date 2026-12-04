@@ -1,27 +1,16 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { CurationWorkspaceRequestError } from '@/features/curation/services/curationWorkspaceService'
 import type { CurationDocumentRef } from '@/features/curation/types'
-import DocumentReferenceControl from './DocumentReferenceControl'
+import { ApiHttpError, type DocumentSourceProviderMetadata } from '@/services/weaviate'
+import DocumentReferenceControl, {
+  type DocumentReferenceActions,
+} from './DocumentReferenceControl'
 
-const mocks = vi.hoisted(() => {
-  class CurationWorkspaceRequestError extends Error {
-    constructor(public status: number, message: string) {
-      super(message)
-    }
-  }
-  return {
-    CurationWorkspaceRequestError,
-    findDocumentReference: vi.fn(),
-    linkDocumentReference: vi.fn(),
-    unlinkDocumentReference: vi.fn(),
-  }
-})
-
-vi.mock('@/features/curation/services/curationWorkspaceService', () => mocks)
-
-const presentation = {
+const presentation: DocumentSourceProviderMetadata = {
   displayLabel: 'Fixture Source',
+  shortLabel: 'FIX',
   referenceLabelPriority: null,
   identifierExamples: ['PMID:123'],
 }
@@ -30,36 +19,52 @@ function document(overrides: Partial<CurationDocumentRef> = {}): CurationDocumen
   return { document_id: 'doc-1', title: 'My uploaded paper', filename: 'upload.pdf', ...overrides }
 }
 
+const mockActions = {
+  find: vi.fn(),
+  link: vi.fn(),
+  unlink: vi.fn(),
+}
+
 function renderControl(
   overrides: Partial<CurationDocumentRef> = {},
   importEnabled = true,
-  extraProps: { onRetrySource?: () => void; sourceCheckFailed?: boolean } = {},
+  extraProps: {
+    actions?: DocumentReferenceActions
+    disabled?: boolean
+    onRetrySource?: () => void
+    presentation?: DocumentSourceProviderMetadata | null
+    sourceCheckFailed?: boolean
+    variant?: 'inline' | 'header-action'
+  } = {},
 ) {
   const onChanged = vi.fn().mockResolvedValue(undefined)
   render(
     <DocumentReferenceControl
+      actions={extraProps.actions ?? mockActions}
+      disabled={extraProps.disabled}
       document={document(overrides)}
       importEnabled={importEnabled}
       onChanged={onChanged}
-      presentation={importEnabled ? presentation : null}
-      sessionId="session-1"
-      {...extraProps}
+      onRetrySource={extraProps.onRetrySource}
+      presentation={extraProps.presentation !== undefined ? extraProps.presentation : (importEnabled ? presentation : null)}
+      sourceCheckFailed={extraProps.sourceCheckFailed}
+      variant={extraProps.variant}
     />,
   )
   return { onChanged }
 }
 
-async function findPaper(identifier = 'PMID:1') {
-  fireEvent.click(screen.getByRole('button', { name: 'Link to Fixture Source' }))
+async function findPaper(identifier = 'PMID:1', triggerLabel = 'Link to Fixture Source') {
+  fireEvent.click(screen.getByRole('button', { name: triggerLabel }))
   fireEvent.change(await screen.findByLabelText('Identifier'), { target: { value: identifier } })
   fireEvent.click(screen.getByRole('button', { name: 'Find' }))
 }
 
 describe('DocumentReferenceControl', () => {
   beforeEach(() => {
-    mocks.findDocumentReference.mockReset()
-    mocks.linkDocumentReference.mockReset()
-    mocks.unlinkDocumentReference.mockReset()
+    mockActions.find.mockReset()
+    mockActions.link.mockReset()
+    mockActions.unlink.mockReset()
   })
 
   it('offers linking when a document has no reference', () => {
@@ -91,13 +96,14 @@ describe('DocumentReferenceControl', () => {
   })
 
   it('shows the found paper beside this document and saves only after confirming', async () => {
-    mocks.findDocumentReference.mockResolvedValue({
+    mockActions.find.mockResolvedValue({
       status: 'found',
       message: 'Found.',
       reference_curie: 'SOURCE:9',
       reference_title: 'The found paper',
+      external_ids: { pmid: '23970418', doi: '10.1234/example' },
     })
-    mocks.linkDocumentReference.mockResolvedValue({
+    mockActions.link.mockResolvedValue({
       status: 'linked',
       message: 'Linked.',
       reference_curie: 'SOURCE:9',
@@ -109,20 +115,21 @@ describe('DocumentReferenceControl', () => {
 
     expect(await screen.findByText('The found paper')).toBeInTheDocument()
     expect(screen.getByText('SOURCE:9')).toBeInTheDocument()
+    expect(screen.getByText('PMID: 23970418 · DOI: 10.1234/example')).toBeInTheDocument()
     expect(screen.getByText('My uploaded paper')).toBeInTheDocument()
     expect(screen.getByText('upload.pdf')).toBeInTheDocument()
-    expect(mocks.findDocumentReference).toHaveBeenCalledWith('session-1', 'PMID:1')
-    expect(mocks.linkDocumentReference).not.toHaveBeenCalled()
+    expect(mockActions.find).toHaveBeenCalledWith('PMID:1')
+    expect(mockActions.link).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Link this paper' }))
 
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
-    expect(mocks.linkDocumentReference).toHaveBeenCalledWith('session-1', 'PMID:1')
+    expect(mockActions.link).toHaveBeenCalledWith('PMID:1')
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
   })
 
   it('shows the server message and offers no confirmation when the paper is not found', async () => {
-    mocks.findDocumentReference.mockResolvedValue({
+    mockActions.find.mockResolvedValue({
       status: 'not_found',
       message: 'We could not find this paper in the literature source.',
     })
@@ -137,7 +144,7 @@ describe('DocumentReferenceControl', () => {
   })
 
   it('drops the found paper when the identifier changes', async () => {
-    mocks.findDocumentReference.mockResolvedValue({
+    mockActions.find.mockResolvedValue({
       status: 'found',
       message: 'Found.',
       reference_curie: 'SOURCE:9',
@@ -154,13 +161,13 @@ describe('DocumentReferenceControl', () => {
   })
 
   it('stays open and saves nothing when linking fails after finding', async () => {
-    mocks.findDocumentReference.mockResolvedValue({
+    mockActions.find.mockResolvedValue({
       status: 'found',
       message: 'Found.',
       reference_curie: 'SOURCE:9',
       reference_title: 'The found paper',
     })
-    mocks.linkDocumentReference.mockResolvedValue({
+    mockActions.link.mockResolvedValue({
       status: 'source_unavailable',
       message: 'The literature source is unavailable.',
     })
@@ -182,29 +189,29 @@ describe('DocumentReferenceControl', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
 
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
-    expect(mocks.findDocumentReference).not.toHaveBeenCalled()
+    expect(mockActions.find).not.toHaveBeenCalled()
     expect(onChanged).not.toHaveBeenCalled()
   })
 
   it('unlinks a curator link after confirming', async () => {
-    mocks.unlinkDocumentReference.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
     const { onChanged } = renderControl({
       reference_curie: 'SOURCE:2',
       reference_source: 'curator_link',
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
-    expect(mocks.unlinkDocumentReference).not.toHaveBeenCalled()
+    expect(mockActions.unlink).not.toHaveBeenCalled()
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink this paper' }))
 
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
-    expect(mocks.unlinkDocumentReference).toHaveBeenCalledWith('session-1')
+    expect(mockActions.unlink).toHaveBeenCalledTimes(1)
   })
 
   it('locks the identifier during Find and links the identifier that was found', async () => {
     let finishFind: (value: unknown) => void = () => {}
-    mocks.findDocumentReference.mockReturnValue(new Promise((resolve) => { finishFind = resolve }))
-    mocks.linkDocumentReference.mockResolvedValue({
+    mockActions.find.mockReturnValue(new Promise((resolve) => { finishFind = resolve }))
+    mockActions.link.mockResolvedValue({
       status: 'linked',
       message: 'Linked.',
       reference_curie: 'SOURCE:1',
@@ -222,17 +229,17 @@ describe('DocumentReferenceControl', () => {
     await screen.findByText('Paper one')
     fireEvent.click(screen.getByRole('button', { name: 'Link this paper' }))
 
-    await waitFor(() => expect(mocks.linkDocumentReference).toHaveBeenCalledWith('session-1', 'PMID:1'))
+    await waitFor(() => expect(mockActions.link).toHaveBeenCalledWith('PMID:1'))
   })
 
   it('reports a saved link when only the screen refresh fails', async () => {
-    mocks.findDocumentReference.mockResolvedValue({
+    mockActions.find.mockResolvedValue({
       status: 'found',
       message: 'Found.',
       reference_curie: 'SOURCE:9',
       reference_title: 'The found paper',
     })
-    mocks.linkDocumentReference.mockResolvedValue({
+    mockActions.link.mockResolvedValue({
       status: 'linked',
       message: 'Linked.',
       reference_curie: 'SOURCE:9',
@@ -251,7 +258,7 @@ describe('DocumentReferenceControl', () => {
   })
 
   it('reports a saved unlink when only the screen refresh fails', async () => {
-    mocks.unlinkDocumentReference.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
     const { onChanged } = renderControl({
       reference_curie: 'SOURCE:2',
       reference_source: 'curator_link',
@@ -267,8 +274,8 @@ describe('DocumentReferenceControl', () => {
   })
 
   it('refreshes the header when the server says the screen is out of date', async () => {
-    mocks.findDocumentReference.mockRejectedValue(
-      new mocks.CurationWorkspaceRequestError(409, 'This paper is already linked.'),
+    mockActions.find.mockRejectedValue(
+      new CurationWorkspaceRequestError(409, 'This paper is already linked.', null),
     )
     const { onChanged } = renderControl()
 
@@ -278,9 +285,21 @@ describe('DocumentReferenceControl', () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
   })
 
+  it('refreshes when a documents API 409 ApiHttpError reports stale state', async () => {
+    mockActions.find.mockRejectedValue(
+      new ApiHttpError('This paper is already linked.', 409),
+    )
+    const { onChanged } = renderControl({}, true, { variant: 'header-action' })
+
+    await findPaper('PMID:1', 'Link to FIX')
+
+    expect(await screen.findByText('This paper is already linked.')).toBeInTheDocument()
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+  })
+
   it('does not refresh the header on other request failures', async () => {
-    mocks.findDocumentReference.mockRejectedValue(
-      new mocks.CurationWorkspaceRequestError(500, 'Server error.'),
+    mockActions.find.mockRejectedValue(
+      new CurationWorkspaceRequestError(500, 'Server error.', null),
     )
     const { onChanged } = renderControl()
 
@@ -309,5 +328,61 @@ describe('DocumentReferenceControl', () => {
     expect(screen.getByText('Reference: SOURCE:2')).toBeInTheDocument()
     expect(screen.getByText('Could not check the literature source.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Unlink' })).not.toBeInTheDocument()
+  })
+
+  describe('header-action variant (Documents Details Source header)', () => {
+    it('renders non-wrapping Link button and completes two-step link flow', async () => {
+      mockActions.find.mockResolvedValue({
+        status: 'found',
+        message: 'Found.',
+        reference_curie: 'SOURCE:42',
+        reference_title: 'Matched Paper Title',
+      })
+      mockActions.link.mockResolvedValue({
+        status: 'linked',
+        message: 'Linked.',
+        reference_curie: 'SOURCE:42',
+      })
+      const { onChanged } = renderControl({}, true, { variant: 'header-action' })
+
+      const linkButton = screen.getByRole('button', { name: 'Link to FIX' })
+      expect(linkButton).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' })
+
+      await findPaper('PMID:42', 'Link to FIX')
+      expect(await screen.findByText('Matched Paper Title')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Link this paper' }))
+
+      await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+      expect(mockActions.link).toHaveBeenCalledWith('PMID:42')
+    })
+
+    it('renders non-wrapping Unlink button for curator-linked uploads', async () => {
+      mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+      const { onChanged } = renderControl(
+        { reference_curie: 'SOURCE:42', reference_source: 'curator_link' },
+        true,
+        { variant: 'header-action' },
+      )
+
+      const unlinkButton = screen.getByRole('button', { name: 'Unlink' })
+      expect(unlinkButton).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' })
+      fireEvent.click(unlinkButton)
+      fireEvent.click(await screen.findByRole('button', { name: 'Unlink this paper' }))
+
+      await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+      expect(mockActions.unlink).toHaveBeenCalledTimes(1)
+    })
+
+    it('renders Imported badge with no Link or Unlink button for imported papers', () => {
+      renderControl(
+        { reference_curie: 'SOURCE:1', reference_source: 'imported' },
+        true,
+        { variant: 'header-action' },
+      )
+
+      expect(screen.getByText('Imported from FIX')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Unlink' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Link/ })).not.toBeInTheDocument()
+    })
   })
 })

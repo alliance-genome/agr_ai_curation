@@ -6,6 +6,7 @@ import {
   UseMutationOptions,
   QueryKey,
 } from '@tanstack/react-query';
+import type { CurationDocumentReferenceResult } from '../features/curation/types';
 import { logger } from './logger';
 import { clearAllNamespacedChatLocalStorage } from '../lib/chatCacheKeys';
 import { safeSetItem } from '../lib/browserStorage';
@@ -156,6 +157,15 @@ interface RawDocumentSourceProviderMetadata {
   identifier_examples?: string[] | null;
 }
 
+interface RawDocumentReferenceLinkSummary {
+  provider?: string | null;
+  reference_curie?: string | null;
+  reference_source?: string | null;
+  reference_title?: string | null;
+  external_ids?: Record<string, string | string[]> | null;
+  linked_at?: string | null;
+}
+
 interface RawDocumentListItem {
   document_id: string;
   user_id: string;
@@ -173,6 +183,7 @@ interface RawDocumentListItem {
   embedding_status: string;
   error_message: string | null;
   source_provenance: RawDocumentSourceProvenance | null;
+  reference_link?: RawDocumentReferenceLinkSummary | null;
 }
 
 export interface DocumentListResponse {
@@ -218,6 +229,16 @@ export interface DocumentDetailResponse {
   ready_file_count?: number | null;
   error_message: string | null;
   source_provenance: RawDocumentSourceProvenance | null;
+  reference_link?: RawDocumentReferenceLinkSummary | null;
+}
+
+export interface DocumentReferenceLinkSummary {
+  provider: string;
+  referenceCurie: string;
+  referenceSource: 'curator_link';
+  referenceTitle: string | null;
+  externalIds: Record<string, string | string[]> | null;
+  linkedAt: string | null;
 }
 
 export interface DocumentSourceProvenance {
@@ -267,6 +288,7 @@ export interface DocumentSummary {
   vectorCount: number | null;
   ready_file_count?: number | null;
   sourceProvenance?: DocumentSourceProvenance | null;
+  referenceLink?: DocumentReferenceLinkSummary | null;
 }
 
 export interface DocumentDetailData {
@@ -632,6 +654,29 @@ export const normalizeDocumentSourceProvenance = (
   return normalized.provider ? normalized : null;
 };
 
+export const normalizeDocumentReferenceLink = (
+  raw: RawDocumentReferenceLinkSummary | null | undefined,
+): DocumentReferenceLinkSummary | null => {
+  if (!raw) {
+    return null;
+  }
+
+  const provider = toStringOrNull(raw.provider)?.trim() || null;
+  const referenceCurie = toStringOrNull(raw.reference_curie)?.trim() || null;
+  if (!provider || !referenceCurie) {
+    return null;
+  }
+
+  return {
+    provider,
+    referenceCurie,
+    referenceSource: 'curator_link',
+    referenceTitle: toStringOrNull(raw.reference_title),
+    externalIds: toExternalIdsOrNull(raw.external_ids),
+    linkedAt: toStringOrNull(raw.linked_at),
+  };
+};
+
 export const normalizeDocumentListResponse = (
   response: DocumentListResponse
 ): DocumentListData => ({
@@ -650,6 +695,9 @@ export const normalizeDocumentListResponse = (
       ? { ready_file_count: document.ready_file_count }
       : {}),
     sourceProvenance: normalizeDocumentSourceProvenance(document.source_provenance),
+    ...(document.reference_link !== undefined
+      ? { referenceLink: normalizeDocumentReferenceLink(document.reference_link) }
+      : {}),
   })),
   total: response.total,
   limit: response.limit,
@@ -673,6 +721,9 @@ export const normalizeDocumentDetailResponse = (
         ? { ready_file_count: payload.ready_file_count }
         : {}),
       sourceProvenance: normalizeDocumentSourceProvenance(payload.source_provenance),
+      ...(payload.reference_link !== undefined
+        ? { referenceLink: normalizeDocumentReferenceLink(payload.reference_link) }
+        : {}),
     },
   };
 };
@@ -1008,6 +1059,40 @@ export const fetchDocumentSourceProviderConfiguration = async (
     presentation: normalizeDocumentSourceProviderMetadata(response.presentation),
   };
 };
+
+export const findLibraryDocumentReference = async (
+  documentId: string,
+  identifier: string,
+): Promise<CurationDocumentReferenceResult> =>
+  fetchApi<CurationDocumentReferenceResult>(
+    `/documents/${encodeURIComponent(documentId)}/reference/find`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ identifier }),
+    },
+  );
+
+export const linkLibraryDocumentReference = async (
+  documentId: string,
+  identifier: string,
+): Promise<CurationDocumentReferenceResult> =>
+  fetchApi<CurationDocumentReferenceResult>(
+    `/documents/${encodeURIComponent(documentId)}/reference`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ identifier }),
+    },
+  );
+
+export const unlinkLibraryDocumentReference = async (
+  documentId: string,
+): Promise<CurationDocumentReferenceResult> =>
+  fetchApi<CurationDocumentReferenceResult>(
+    `/documents/${encodeURIComponent(documentId)}/reference`,
+    {
+      method: 'DELETE',
+    },
+  );
 
 export const addDocumentSourceFiles = async (
   documentId: string,

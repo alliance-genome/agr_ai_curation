@@ -241,6 +241,7 @@ export interface CurationDocumentRef {
 /** The session's document with the paper's files, in tab order (inventory and workspace viewer). */
 export interface CurationSessionDocumentRef extends CurationDocumentRef {
   files: ViewerFile[]
+  reference_title?: string | null
 }
 
 export type CurationDocumentReferenceSource = 'imported' | 'curator_link'
@@ -261,6 +262,7 @@ export interface CurationDocumentReferenceResult {
   reference_curie?: string | null
   reference_title?: string | null
   provider?: string | null
+  external_ids?: Record<string, string | string[]> | null
 }
 
 export interface CurationDateRange {

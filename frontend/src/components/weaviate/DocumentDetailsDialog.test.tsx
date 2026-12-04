@@ -216,7 +216,7 @@ describe('DocumentDetailsDialog', () => {
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
   });
 
-  it('renders ordinary uploaded documents as local PDF provenance', () => {
+  it('renders ordinary uploaded documents as unlinked uploaded PDF provenance', () => {
     useDocumentMock.mockReturnValue({
       data: {
         ...providerDocument,
@@ -225,6 +225,7 @@ describe('DocumentDetailsDialog', () => {
           id: 'doc-local',
           filename: 'local.pdf',
           sourceProvenance: null,
+          referenceLink: null,
         },
       },
       isLoading: false,
@@ -241,8 +242,10 @@ describe('DocumentDetailsDialog', () => {
       />,
     );
 
-    expect(screen.getByText('Local PDF')).toBeInTheDocument();
-    expect(screen.getByText('Uploaded PDF')).toBeInTheDocument();
+    const sourceSection = screen.getByTestId('document-details-source-section');
+    expect(within(sourceSection).getByText('Origin')).toBeInTheDocument();
+    expect(within(sourceSection).getByText('Uploaded PDF')).toBeInTheDocument();
+    expect(within(sourceSection).getByText('Not linked')).toBeInTheDocument();
     expect(screen.queryByText('local_pdf')).not.toBeInTheDocument();
   });
 
@@ -318,8 +321,9 @@ describe('DocumentDetailsDialog', () => {
       />,
     );
 
-    expect(screen.getByText('Local PDF')).toBeInTheDocument();
-    expect(screen.getByText('Uploaded PDF')).toBeInTheDocument();
+    const sourceSection = screen.getByTestId('document-details-source-section');
+    expect(within(sourceSection).getByText('Uploaded PDF')).toBeInTheDocument();
+    expect(within(sourceSection).getByText('Not linked')).toBeInTheDocument();
     expect(screen.queryByText('Genome Archive')).not.toBeInTheDocument();
   });
 
@@ -915,6 +919,343 @@ describe('DocumentDetailsDialog', () => {
         expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'nearest' });
       } finally {
         Element.prototype.scrollIntoView = originalScrollIntoView;
+      }
+    });
+  });
+
+  describe('ABC reference linking and unlinking in Source section', () => {
+    const abcProviderConfig = {
+      provider: 'abc_literature',
+      import_enabled: true,
+      presentation: {
+        display_label: 'ABC Literature',
+        short_label: 'ABC',
+        identifier_examples: ['PMID:23970418', 'AGRKB:101000000055784'],
+        reference_label_priority: ['external_ids.pmid', 'reference_curie'],
+      },
+    };
+
+    it('keeps Files stacked above Source and shows Imported from ABC badge with no Unlink button for ABC-imported papers', () => {
+      const abcImportedDoc = normalizeDocumentDetailResponse({
+        document_id: 'doc-abc-imported',
+        job_id: null,
+        user_id: 5,
+        filename: 'abc-paper.pdf',
+        title: 'ABC Imported Paper',
+        status: 'COMPLETED',
+        upload_timestamp: '2026-12-01T00:00:00Z',
+        processing_started_at: null,
+        processing_completed_at: null,
+        file_size_bytes: 2048,
+        weaviate_tenant: 'tenant-user-1',
+        chunk_count: 15,
+        error_message: null,
+        source_provenance: {
+          provider: 'abc_literature',
+          provider_metadata: {
+            display_label: 'ABC Literature',
+            short_label: 'ABC',
+            reference_label_priority: ['reference_curie', 'external_ids.pmid'],
+          },
+          reference_curie: 'AGRKB:101000000055784',
+          external_ids: { pmid: '23970418', doi: '10.1234/abc' },
+          source_md5: 'md5-abc-123',
+          import_status: 'imported',
+          viewer_mode: 'local_pdf',
+        },
+        reference_link: null,
+      });
+
+      useDocumentMock.mockReturnValue({
+        data: abcImportedDoc,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(<DocumentDetailsDialog open documentId="doc-abc-imported" onClose={vi.fn()} />);
+
+      const filesSection = screen.getByTestId('document-details-files-section');
+      const sourceSection = screen.getByTestId('document-details-source-section');
+      expect(filesSection.compareDocumentPosition(sourceSection) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      expect(within(sourceSection).getByText('Imported from ABC')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('Origin')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('ABC Literature')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('ABC Reference')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('AGRKB:101000000055784')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('PMID: 23970418 · DOI: 10.1234/abc')).toBeInTheDocument();
+      expect(within(sourceSection).queryByRole('button', { name: 'Unlink' })).not.toBeInTheDocument();
+      expect(within(sourceSection).queryByRole('button', { name: /Link/ })).not.toBeInTheDocument();
+    });
+
+    it('links an unlinked uploaded PDF through the shared two-step modal and invalidates both Documents and Curation caches', async () => {
+      const user = userEvent.setup();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+      const refetchMock = vi.fn().mockResolvedValue(undefined);
+      const onRefreshRequested = vi.fn().mockResolvedValue(undefined);
+
+      const unlinkedUpload = normalizeDocumentDetailResponse({
+        document_id: 'doc-upload-unlinked',
+        job_id: null,
+        user_id: 5,
+        filename: 'curated-upload.pdf',
+        title: 'Uploaded Study Title',
+        status: 'COMPLETED',
+        upload_timestamp: '2026-12-01T00:00:00Z',
+        processing_started_at: null,
+        processing_completed_at: null,
+        file_size_bytes: 2048,
+        weaviate_tenant: 'tenant-user-1',
+        chunk_count: 8,
+        error_message: null,
+        source_provenance: null,
+        reference_link: null,
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/weaviate/documents/source-provider' && method === 'GET') {
+          return new Response(JSON.stringify(abcProviderConfig), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/pdf-viewer/documents/doc-upload-unlinked/files' && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-upload-unlinked',
+              files: [
+                {
+                  file_id: 'file-main',
+                  role: 'main',
+                  display_name: 'curated-upload.pdf',
+                  display_mode: 'local_pdf',
+                  status: 'ready',
+                  tab_order: 0,
+                  page_count: 6,
+                  content_url: '/api/pdf-viewer/documents/doc-upload-unlinked/files/file-main/content',
+                  download_url: '/api/weaviate/documents/doc-upload-unlinked/files/file-main/download',
+                  text_url: null,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?') && method === 'GET') {
+          return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/weaviate/documents/doc-upload-unlinked/reference/find' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              status: 'found',
+              message: 'Check that this is the same paper before linking it.',
+              reference_curie: 'AGRKB:101000000055784',
+              reference_title: 'Canonical ABC Paper Title',
+              provider: 'abc_literature',
+              external_ids: { pmid: '23970418', doi: '10.1234/example' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/weaviate/documents/doc-upload-unlinked/reference' && method === 'PUT') {
+          return new Response(
+            JSON.stringify({
+              status: 'linked',
+              message: 'Linked this paper to AGRKB:101000000055784.',
+              reference_curie: 'AGRKB:101000000055784',
+              reference_title: 'Canonical ABC Paper Title',
+              provider: 'abc_literature',
+              external_ids: { pmid: '23970418', doi: '10.1234/example' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      useDocumentMock.mockReturnValue({
+        data: unlinkedUpload,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: refetchMock,
+      });
+
+      try {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <DocumentDetailsDialog
+              open
+              documentId="doc-upload-unlinked"
+              onClose={vi.fn()}
+              onRefreshRequested={onRefreshRequested}
+            />
+          </QueryClientProvider>,
+        );
+
+        // Per-file Download button inside DocumentFilesSection remains preserved.
+        expect(
+          await screen.findByRole('button', { name: 'Download PDF for curated-upload.pdf' }),
+        ).toBeInTheDocument();
+
+        const sourceSection = screen.getByTestId('document-details-source-section');
+        const linkButton = await within(sourceSection).findByRole('button', { name: 'Link to ABC' });
+        expect(linkButton).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' });
+        expect(within(sourceSection).getByText('Origin')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('Uploaded PDF')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('ABC Reference')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('Not linked')).toBeInTheDocument();
+
+        await user.click(linkButton);
+
+        const linkDialog = await screen.findByRole('dialog', { name: 'Link to ABC Literature' });
+        await user.type(within(linkDialog).getByLabelText('Identifier'), 'PMID:23970418');
+        await user.click(within(linkDialog).getByRole('button', { name: 'Find' }));
+
+        expect(await within(linkDialog).findByText('Is this the same paper?')).toBeInTheDocument();
+        expect(within(linkDialog).getByText('Uploaded Study Title')).toBeInTheDocument();
+        expect(within(linkDialog).getByText('Canonical ABC Paper Title')).toBeInTheDocument();
+        expect(within(linkDialog).getByText('AGRKB:101000000055784')).toBeInTheDocument();
+        expect(within(linkDialog).getByText('PMID: 23970418 · DOI: 10.1234/example')).toBeInTheDocument();
+
+        await user.click(within(linkDialog).getByRole('button', { name: 'Link this paper' }));
+
+        await waitFor(() => {
+          expect(screen.queryByRole('dialog', { name: 'Link to ABC Literature' })).not.toBeInTheDocument();
+        });
+        expect(refetchMock).toHaveBeenCalledWith({ throwOnError: true });
+        expect(onRefreshRequested).toHaveBeenCalledTimes(1);
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['documents'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['document', 'doc-upload-unlinked'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-workspace'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-session-list'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-flow-run-sessions'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-next-session'] });
+      } finally {
+        invalidateSpy.mockRestore();
+      }
+    });
+
+    it('displays curator-linked PMID/DOI and unlinks after confirmation with cross-tab cache invalidation', async () => {
+      const user = userEvent.setup();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+      const refetchMock = vi.fn().mockResolvedValue(undefined);
+      const onRefreshRequested = vi.fn().mockResolvedValue(undefined);
+
+      const linkedUpload = normalizeDocumentDetailResponse({
+        document_id: 'doc-upload-linked',
+        job_id: null,
+        user_id: 5,
+        filename: 'linked-upload.pdf',
+        title: 'Linked Upload Study',
+        status: 'COMPLETED',
+        upload_timestamp: '2026-12-01T00:00:00Z',
+        processing_started_at: null,
+        processing_completed_at: null,
+        file_size_bytes: 2048,
+        weaviate_tenant: 'tenant-user-1',
+        chunk_count: 8,
+        error_message: null,
+        source_provenance: null,
+        reference_link: {
+          provider: 'abc_literature',
+          reference_curie: 'AGRKB:101000000055784',
+          reference_source: 'curator_link',
+          reference_title: 'Canonical ABC Paper Title',
+          external_ids: { pmid: '23970418', doi: '10.1234/example' },
+          linked_at: '2026-12-03T12:00:00Z',
+        },
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/weaviate/documents/source-provider' && method === 'GET') {
+          return new Response(JSON.stringify(abcProviderConfig), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/pdf-viewer/documents/doc-upload-linked/files' && method === 'GET') {
+          return new Response(JSON.stringify({ document_id: 'doc-upload-linked', files: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?') && method === 'GET') {
+          return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/weaviate/documents/doc-upload-linked/reference' && method === 'DELETE') {
+          return new Response(
+            JSON.stringify({
+              status: 'unlinked',
+              message: "Removed this paper's link to AGRKB:101000000055784.",
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      useDocumentMock.mockReturnValue({
+        data: linkedUpload,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: refetchMock,
+      });
+
+      try {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <DocumentDetailsDialog
+              open
+              documentId="doc-upload-linked"
+              onClose={vi.fn()}
+              onRefreshRequested={onRefreshRequested}
+            />
+          </QueryClientProvider>,
+        );
+
+        const sourceSection = screen.getByTestId('document-details-source-section');
+        const unlinkButton = await within(sourceSection).findByRole('button', { name: 'Unlink' });
+        expect(unlinkButton).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' });
+        expect(within(sourceSection).getByText('Uploaded PDF')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('ABC Reference')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('AGRKB:101000000055784')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('Canonical ABC Paper Title')).toBeInTheDocument();
+        expect(within(sourceSection).getByText('PMID: 23970418 · DOI: 10.1234/example')).toBeInTheDocument();
+
+        await user.click(unlinkButton);
+        const unlinkDialog = await screen.findByRole('dialog', { name: 'Unlink this paper?' });
+        expect(within(unlinkDialog).getByText(/AGRKB:101000000055784/)).toBeInTheDocument();
+        await user.click(within(unlinkDialog).getByRole('button', { name: 'Unlink this paper' }));
+
+        await waitFor(() => {
+          expect(screen.queryByRole('dialog', { name: 'Unlink this paper?' })).not.toBeInTheDocument();
+        });
+        expect(refetchMock).toHaveBeenCalledWith({ throwOnError: true });
+        expect(onRefreshRequested).toHaveBeenCalledTimes(1);
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['documents'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['document', 'doc-upload-linked'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-workspace'] });
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-session-list'] });
+      } finally {
+        invalidateSpy.mockRestore();
       }
     });
   });
