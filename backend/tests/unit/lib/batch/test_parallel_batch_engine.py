@@ -189,6 +189,7 @@ def in_memory_batch_env(monkeypatch):
     processor.reset_batch_paper_pool()
     store = _InMemoryBatchStore()
     completed_batches: list[UUID] = []
+    released_leases: list[UUID] = []
     heartbeat_calls: list[UUID] = []
     heartbeat_result = {"allow": True}
 
@@ -231,6 +232,20 @@ def in_memory_batch_env(monkeypatch):
                 and batch.lease_owner == owner
             )
 
+    def release_lease(_service, batch_id, owner):
+        with store.lock:
+            batch = store.batches.get(batch_id)
+            if (
+                batch is None
+                or batch.status != BatchStatus.RUNNING
+                or batch.lease_owner != owner
+            ):
+                return False
+            batch.lease_owner = None
+            batch.lease_expires_at = datetime.now(timezone.utc)
+            released_leases.append(batch_id)
+            return True
+
     def recompute(_service, batch):
         with store.lock:
             batch.completed_documents = sum(
@@ -266,6 +281,7 @@ def in_memory_batch_env(monkeypatch):
     monkeypatch.setattr(BatchService, "complete_running_batch", complete)
     monkeypatch.setattr(BatchService, "is_batch_cancelled", is_cancelled)
     monkeypatch.setattr(BatchService, "heartbeat_batch_lease", heartbeat)
+    monkeypatch.setattr(BatchService, "release_batch_lease_for_recovery", release_lease)
     monkeypatch.setattr(BatchService, "recompute_batch_counters", recompute)
     monkeypatch.setattr(processor, "_resolve_batch_document_reading_scope", fake_resolve_scope)
     monkeypatch.setattr(processor, "inaccessible_flow_agent_keys", lambda *_a, **_kw: [])
@@ -282,6 +298,7 @@ def in_memory_batch_env(monkeypatch):
     yield SimpleNamespace(
         store=store,
         completed_batches=completed_batches,
+        released_leases=released_leases,
         heartbeat_calls=heartbeat_calls,
         heartbeat_result=heartbeat_result,
     )
@@ -674,12 +691,8 @@ def test_shutdown_stops_and_joins_active_batch_and_blocks_pool_respawn(
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
 
-    batch_thread = threading.Thread(
-        target=processor.process_batch_task,
-        args=(batch.id,),
-        daemon=True,
-    )
-    batch_thread.start()
+    batch_thread = processor.start_batch_processing_thread(batch.id)
+    assert batch_thread is not None
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -698,13 +711,78 @@ def test_shutdown_stops_and_joins_active_batch_and_blocks_pool_respawn(
     assert len(cancelled_docs) == 2
     assert interrupted_calls == []
     assert in_memory_batch_env.completed_batches == []
+    assert in_memory_batch_env.released_leases == [batch.id]
+    assert batch.lease_owner is None
     assert processor._BATCH_PAPER_POOL is None
     assert sum(d.status == BatchDocumentStatus.PENDING for d in batch.documents) == 2
 
-    # Submissions during shutdown must fail without respawning a pool.
+    # Launches and submissions during shutdown must be rejected without respawning a pool.
+    assert processor.start_batch_processing_thread(batch.id) is None
     with pytest.raises(processor.BatchProcessingStopped, match="shutting down"):
         processor._submit_batch_paper(lambda: None)
     assert processor._BATCH_PAPER_POOL is None
+
+
+def test_independent_lease_deadline_timer_fences_papers_while_heartbeat_blocks(
+    in_memory_batch_env,
+    monkeypatch,
+) -> None:
+    """Even when a synchronous DB heartbeat blocks indefinitely, the independent
+    lease-deadline Timer must fence all active papers once the lease expires."""
+    monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0.02)
+    monkeypatch.setattr(processor, "get_batch_worker_lease_seconds", lambda: 0.12)
+
+    batch = in_memory_batch_env.store.add_batch(doc_count=2)
+    both_running = threading.Barrier(2)
+    heartbeat_entered = threading.Event()
+    unblock_heartbeat = threading.Event()
+    fenced_docs: list[str] = []
+    all_fenced = threading.Event()
+    lock = threading.Lock()
+
+    def stalled_heartbeat(_service, _batch_id, _owner, _seconds):
+        heartbeat_entered.set()
+        # Stay blocked until papers are confirmed fenced by the independent Timer!
+        unblock_heartbeat.wait(timeout=5.0)
+        return False
+
+    monkeypatch.setattr(BatchService, "heartbeat_batch_lease", stalled_heartbeat)
+
+    async def fake_execute_flow(*, document_id, **_kwargs):
+        doc_cancel = current_document.get()
+        assert doc_cancel is not None
+        with doc_cancel.track_current_task():
+            await asyncio.to_thread(both_running.wait, 5.0)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                with lock:
+                    fenced_docs.append(document_id)
+                    if len(fenced_docs) == 2:
+                        all_fenced.set()
+                raise
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
+
+    worker = threading.Thread(
+        target=processor.process_batch_task,
+        args=(batch.id,),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert heartbeat_entered.wait(timeout=5.0)
+        # Papers MUST be fenced while stalled_heartbeat is STILL blocked!
+        assert all_fenced.wait(timeout=3.0), "Independent lease-deadline timer did not fence active papers"
+    finally:
+        unblock_heartbeat.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert len(fenced_docs) == 2
+    assert in_memory_batch_env.completed_batches == []
 
 
 def test_monitor_fences_active_papers_on_local_lease_expiry_and_sanitizes_db_errors(

@@ -96,6 +96,7 @@ _EXTRACTION_VALIDATOR_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 _EXTRACTION_VALIDATOR_POOL_MAX_WORKERS: int | None = None
 _EXTRACTION_VALIDATOR_POOL_IN_FLIGHT = 0
 _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN = False
+_ACTIVE_DISPATCH_WAKEUPS: set[threading.Event] = set()
 _EXTRACTION_VALIDATOR_WORKER_STATE = threading.local()
 
 
@@ -201,9 +202,18 @@ def shutdown_extraction_validator_pool(
         pool = _EXTRACTION_VALIDATOR_POOL
         _EXTRACTION_VALIDATOR_POOL = None
         _EXTRACTION_VALIDATOR_POOL_MAX_WORKERS = None
+        wakeups = list(_ACTIVE_DISPATCH_WAKEUPS)
 
     if pool is not None:
-        pool.shutdown(wait=wait, cancel_futures=True)
+        # Cancel queued futures first so blocked dispatchers wake immediately
+        # rather than waiting behind unrelated running work.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    for wakeup in wakeups:
+        wakeup.set()
+
+    if pool is not None and wait:
+        pool.shutdown(wait=True)
 
     if allow_restart:
         reopen_extraction_validator_pool()
@@ -1182,6 +1192,10 @@ def _run_validator_jobs(
     else:
         pending_groups = iter(run_groups)
         in_flight: dict[concurrent.futures.Future[_ValidatorRunGroupResult], _ValidatorRunGroup] = {}
+        wakeup = threading.Event()
+
+        def _on_future_done(_future: concurrent.futures.Future[_ValidatorRunGroupResult]) -> None:
+            wakeup.set()
 
         def _submit_next() -> bool:
             try:
@@ -1198,22 +1212,28 @@ def _run_validator_jobs(
                 event_emitter=event_emitter,
             )
             in_flight[future] = next_group
+            future.add_done_callback(_on_future_done)
             return True
 
+        with _EXTRACTION_VALIDATOR_POOL_LOCK:
+            _ACTIVE_DISPATCH_WAKEUPS.add(wakeup)
         try:
             for _ in range(worker_count):
                 if not _submit_next():
                     break
             while in_flight:
-                done, _ = concurrent.futures.wait(
-                    in_flight,
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
+                wakeup.clear()
+                completed = [future for future in list(in_flight) if future.done()]
+                if not completed:
+                    if _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN:
+                        raise RuntimeError("Extraction validator pool is shutting down")
+                    wakeup.wait()
+                    continue
                 # Inspect every completed future in this wakeup before refilling
                 # so a failure prevents submitting extra replacement groups.
                 completed_results: list[_ValidatorRunGroupResult] = []
                 first_error: BaseException | None = None
-                for future in done:
+                for future in completed:
                     in_flight.pop(future, None)
                     if first_error is not None:
                         continue
@@ -1233,6 +1253,8 @@ def _run_validator_jobs(
                     if len(in_flight) >= worker_count or not _submit_next():
                         break
         finally:
+            with _EXTRACTION_VALIDATOR_POOL_LOCK:
+                _ACTIVE_DISPATCH_WAKEUPS.discard(wakeup)
             if in_flight:
                 still_running = [
                     pending for pending in list(in_flight) if not pending.cancel()

@@ -376,3 +376,78 @@ def test_parallel_batch_cancel_interrupts_all_in_flight_papers_in_postgres(
             BatchDocumentStatus.INTERRUPTED,
             BatchDocumentStatus.PENDING,
         ]
+
+
+def test_graceful_shutdown_releases_lease_for_immediate_restart_recovery_in_postgres(
+    parallel_batch_fixture,
+    monkeypatch,
+) -> None:
+    """Graceful shutdown must expire the owned lease so startup recovery reclaims
+    immediately on a fast container restart without waiting for lease TTL."""
+    monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.5")
+    monkeypatch.setattr(processor, "inaccessible_flow_agent_keys", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_a, **_kw: None),
+    )
+
+    p0, p1, p2 = parallel_batch_fixture.papers[:3]
+    batch_id = _create_persisted_batch(
+        parallel_batch_fixture,
+        [
+            BatchDocumentInput(document_id=p0[0], selected_file_ids=[p0[1]]),
+            BatchDocumentInput(document_id=p1[0], selected_file_ids=[p1[1]]),
+            BatchDocumentInput(document_id=p2[0], selected_file_ids=[p2[1]]),
+        ],
+    )
+
+    both_running = threading.Barrier(2)
+
+    async def fake_execute_flow(*, document_id, **_kwargs):
+        doc_cancel = current_document.get()
+        assert doc_cancel is not None
+        with doc_cancel.track_current_task():
+            await asyncio.to_thread(both_running.wait, 5.0)
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
+
+    worker_thread = processor.start_batch_processing_thread(batch_id)
+    assert worker_thread is not None
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with SessionLocal() as db:
+            processing_count = sum(
+                d.status == BatchDocumentStatus.PROCESSING
+                for d in db.scalars(
+                    select(BatchDocument).where(BatchDocument.batch_id == batch_id)
+                ).all()
+            )
+        if processing_count == 2:
+            break
+        time.sleep(0.02)
+
+    processor.shutdown_batch_paper_pool(wait=True)
+    worker_thread.join(timeout=5.0)
+    assert not worker_thread.is_alive()
+
+    # Immediate restart recovery scan must find and reclaim the batch without waiting 120s.
+    with SessionLocal() as db:
+        service = BatchService(db)
+        recoverable = set(service.list_recoverable_batch_ids())
+        assert batch_id in recoverable
+        reclaimed = service.claim_recoverable_batch(batch_id, uuid4(), 120)
+        assert reclaimed is not None
+        docs = db.scalars(
+            select(BatchDocument)
+            .where(BatchDocument.batch_id == batch_id)
+            .order_by(BatchDocument.position)
+        ).all()
+        assert [d.status for d in docs] == [
+            BatchDocumentStatus.INTERRUPTED,
+            BatchDocumentStatus.INTERRUPTED,
+            BatchDocumentStatus.PENDING,
+        ]

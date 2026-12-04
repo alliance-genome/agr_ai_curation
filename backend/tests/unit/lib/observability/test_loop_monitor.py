@@ -56,10 +56,18 @@ def test_peak_thread_tracker_tracks_high_water_mark_and_source() -> None:
     assert tracker.record(12, source=THREAD_COUNT_SOURCE_PROC) == 12
     assert tracker.peak == 12
     assert tracker.current == 12
+    assert tracker.source == THREAD_COUNT_SOURCE_PROC
 
+    # A lower subsequent sample must NOT overwrite the source that established the peak.
     assert tracker.record(7, source=THREAD_COUNT_SOURCE_PYTHON_FALLBACK) == 12
     assert tracker.peak == 12
     assert tracker.current == 7
+    assert tracker.source == THREAD_COUNT_SOURCE_PROC
+
+    # A higher subsequent sample establishes a new peak and updates source.
+    assert tracker.record(15, source=THREAD_COUNT_SOURCE_PYTHON_FALLBACK) == 15
+    assert tracker.peak == 15
+    assert tracker.current == 15
     assert tracker.source == THREAD_COUNT_SOURCE_PYTHON_FALLBACK
 
 

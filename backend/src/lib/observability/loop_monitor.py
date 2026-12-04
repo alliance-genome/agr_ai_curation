@@ -76,13 +76,16 @@ class PeakThreadTracker:
         return self.record(count, source=source)
 
     def record(self, count: int, *, source: Optional[str] = None) -> int:
-        """Record an externally sampled thread count and update peak."""
+        """Record an externally sampled thread count and update peak.
+
+        Keeps ``source`` aligned with the sample that established ``peak``.
+        """
         with self._lock:
             self._current = count
-            if source is not None:
-                self._source = source
             if count > self._peak:
                 self._peak = count
+                if source is not None:
+                    self._source = source
             return self._peak
 
     @property

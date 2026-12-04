@@ -387,3 +387,78 @@ def test_shutdown_extraction_validator_pool_blocks_respawn_until_reset(monkeypat
     second = validator_dispatch._submit_to_extraction_validator_pool(lambda: "two").result(timeout=5)
     assert second == "two"
     assert validator_dispatch._EXTRACTION_VALIDATOR_POOL is not None
+
+
+def test_shutdown_wakes_dispatcher_with_all_queued_futures_without_hanging(monkeypatch) -> None:
+    """Shutting down a saturated pool with cancel_futures=True must immediately wake
+    a dispatcher whose futures are all still queued rather than hanging."""
+    monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "1")
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+
+    def occupy_only_worker():
+        blocker_started.set()
+        release_blocker.wait(timeout=5.0)
+        return "done"
+
+    blocker_future = validator_dispatch._submit_to_extraction_validator_pool(occupy_only_worker)
+    assert blocker_started.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_dedupe_validator_jobs",
+        lambda jobs: [[job] for job in jobs],
+    )
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_plan_validator_run_groups",
+        lambda grouped_jobs: [
+            _ValidatorRunGroup(dedupe_group_indexes=(idx,))
+            for idx in range(len(grouped_jobs))
+        ],
+    )
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_execute_validator_run_group",
+        lambda *_a, **_kw: pytest.fail("Queued group should never execute after shutdown"),
+    )
+
+    queued_error: list[BaseException] = []
+    dispatcher_finished = threading.Event()
+
+    def run_queued_dispatch():
+        try:
+            validator_dispatch._run_validator_jobs(
+                [_fake_job("q1"), _fake_job("q2")],
+                history_binding=None,
+                agent_runner=lambda *_a, **_kw: None,
+                batch_runner=lambda *_a, **_kw: None,
+                event_emitter=None,
+                max_parallel_validators=2,
+            )
+        except BaseException as exc:
+            queued_error.append(exc)
+        finally:
+            dispatcher_finished.set()
+
+    dispatch_thread = threading.Thread(target=run_queued_dispatch, daemon=True)
+    dispatch_thread.start()
+
+    # Wait until the queued dispatcher has submitted into the saturated pool.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with validator_dispatch._EXTRACTION_VALIDATOR_POOL_LOCK:
+            if validator_dispatch._ACTIVE_DISPATCH_WAKEUPS:
+                break
+        time.sleep(0.01)
+
+    try:
+        # Non-blocking shutdown cancels queued futures while blocker still occupies worker.
+        shutdown_extraction_validator_pool(wait=False)
+        assert dispatcher_finished.wait(timeout=2.0), "Dispatcher hung on cancelled queued futures"
+        assert len(queued_error) == 1
+        assert isinstance(queued_error[0], (concurrent.futures.CancelledError, RuntimeError))
+    finally:
+        release_blocker.set()
+        blocker_future.result(timeout=5.0)
+        dispatch_thread.join(timeout=5.0)
