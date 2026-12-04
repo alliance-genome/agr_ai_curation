@@ -1804,10 +1804,37 @@ def test_execute_flow_for_document_does_not_log_raw_sqlalchemy_params(monkeypatc
 
 
 @pytest.mark.parametrize("outcome_mode", ["review_pending", "completed"])
-def test_files_read_lookup_failure_preserves_saved_outcome(monkeypatch, outcome_mode, caplog):
-    db = Mock()
+@pytest.mark.parametrize("error_kind", ["integrity", "sqlalchemy"])
+def test_files_read_lookup_failure_fails_document_without_masking_provenance(
+    monkeypatch,
+    outcome_mode,
+    error_kind,
+    caplog,
+):
+    from sqlalchemy.exc import OperationalError
+    from src.lib.document_files.files_read import FilesReadIntegrityError
+
     batch, document, flow = _build_batch_context()
     private_name = "private_provenance_table_s4.xlsx"
+
+    class _SimpleDB:
+        def get(self, model, _identifier):
+            if model is processor.Batch:
+                return batch
+            if model is processor.BatchDocument:
+                return document
+            return None
+
+        def refresh(self, _obj, **_kwargs):
+            return None
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    db = _SimpleDB()
 
     async def execute(**_kwargs):
         yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-files-read-err"}}
@@ -1841,44 +1868,63 @@ def test_files_read_lookup_failure_preserves_saved_outcome(monkeypatch, outcome_
                 },
             }
 
-    runtime_reports = []
+    if error_kind == "integrity":
+        lookup_error: Exception = FilesReadIntegrityError(
+            "Files-read history integrity check failed"
+        )
+    else:
+        lookup_error = OperationalError(
+            "SELECT * FROM agent_history_events WHERE file = %(name)s",
+            {"name": private_name},
+            RuntimeError(f"db read failed for {private_name}"),
+        )
+
+    sentry_reports = []
     monkeypatch.setattr("src.lib.flows.executor.execute_flow", execute)
     monkeypatch.setattr(
         processor,
         "files_read_for_result",
-        Mock(side_effect=RuntimeError(f"corrupt row referencing {private_name}")),
+        Mock(side_effect=lookup_error),
     )
     monkeypatch.setattr(
         processor,
-        "report_runtime_exception",
-        lambda exc, **kwargs: runtime_reports.append((exc, kwargs)) or True,
+        "report_background_task_exception",
+        lambda exc, **kwargs: sentry_reports.append((exc, kwargs)),
     )
     monkeypatch.setattr(
         processor,
         "get_batch_broadcaster",
         lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
     )
-    caplog.set_level(logging.WARNING, logger=processor.logger.name)
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
 
-    processor._process_single_document(db, batch, document, flow, "auth-sub")
-
-    expected_status = (
-        BatchDocumentStatus.REVIEW_PENDING
-        if outcome_mode == "review_pending"
-        else BatchDocumentStatus.COMPLETED
+    processor._process_claimed_document(
+        db=db,
+        service=BatchService(db),
+        batch=batch,
+        batch_doc=document,
+        flow=flow,
+        cognito_sub="auth-sub",
+        lease_owner=None,
     )
-    assert document.status == expected_status
+
+    assert document.status == BatchDocumentStatus.FAILED
+    assert batch.failed_documents == 1
+    assert batch.completed_documents == 0
     assert document.files_read is None
-    if outcome_mode == "review_pending":
-        assert document.error_message == "Needs curator signoff"
-        assert document.review_details == {"episode_id": "ep-99"}
-    assert len(runtime_reports) == 1
-    reported_exc, reported_kwargs = runtime_reports[0]
-    assert reported_exc.__cause__ is None
-    assert reported_exc.__context__ is None
-    assert private_name not in str(reported_exc)
-    assert reported_kwargs["operation"] == "capture_files_read"
-    assert private_name not in caplog.text
+    assert len(sentry_reports) == 1
+    reported_exc, reported_kwargs = sentry_reports[0]
+    if error_kind == "integrity":
+        assert isinstance(reported_exc, FilesReadIntegrityError)
+    else:
+        assert isinstance(reported_exc, RuntimeError)
+        assert reported_exc.__cause__ is None
+        assert reported_exc.__context__ is None
+        assert "OperationalError" in str(reported_exc)
+        assert private_name not in str(reported_exc)
+        assert private_name not in str(reported_kwargs)
+        assert private_name not in caplog.text
+        assert private_name not in (document.error_message or "")
 
 
 def test_execute_flow_for_document_closes_generator_inside_reading_scope(monkeypatch):

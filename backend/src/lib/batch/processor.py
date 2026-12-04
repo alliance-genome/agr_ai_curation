@@ -40,7 +40,7 @@ from src.models.sql.pdf_document import (
 from src.lib.document_files.files_read import files_read_for_result
 from src.lib.document_files.readable import SelectedFilesScope, reading_scope
 from src.lib.observability.background_tasks import report_background_task_exception
-from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
+from src.lib.observability.runtime import sanitized_runtime_error
 from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from src.lib.openai_agents.config import (
@@ -563,38 +563,20 @@ def _capture_document_files_read(
     owner_id: str,
     trace_id: Optional[str],
     document_id: str,
-    batch_id: Optional[UUID] = None,
 ) -> Optional[list[dict[str, Any]]]:
-    """Resolve persisted files_read metadata without overriding saved document outcomes."""
+    """Resolve persisted files_read metadata for a finished or review-stopped batch document.
+
+    Propagates integrity and database errors rather than silently masking missing provenance.
+    """
     if not trace_id:
         return None
-    try:
-        return files_read_for_result(
-            db,
-            owner_id=owner_id,
-            run_id=trace_id,
-            document_id=document_id,
-            invocation_ids=None,
-        )
-    except Exception as exc:
-        db.rollback()
-        logger.warning(
-            "Could not resolve files_read for batch document (%s): batch_id=%s, doc_id=%s",
-            type(exc).__name__,
-            batch_id,
-            document_id,
-            extra={"sentry_skip_event": True},
-        )
-        report_runtime_exception(
-            sanitized_runtime_error(
-                f"Batch files_read capture failed ({type(exc).__name__})"
-            ),
-            component="batch",
-            operation="capture_files_read",
-            level="warning",
-            include_request=False,
-        )
-        return None
+    return files_read_for_result(
+        db,
+        owner_id=owner_id,
+        run_id=trace_id,
+        document_id=document_id,
+        invocation_ids=None,
+    )
 
 
 def _process_single_document(
@@ -615,9 +597,10 @@ def _process_single_document(
         flow: CurationFlow to execute
         cognito_sub: Cognito subject (auth_sub) for the user
     """
+    document_id_str = str(batch_doc.document_id)
     logger.info(
         "Processing document: batch_id=%s, doc_id=%s, position=%d/%d",
-        batch.id, batch_doc.document_id, batch_doc.position + 1, batch.total_documents
+        batch.id, document_id_str, batch_doc.position + 1, batch.total_documents
     )
 
     # Check cancellation immediately before each document-side state change.
@@ -680,8 +663,7 @@ def _process_single_document(
             db,
             owner_id=cognito_sub,
             trace_id=run_trace_id,
-            document_id=str(batch_doc.document_id),
-            batch_id=batch.id,
+            document_id=document_id_str,
         )
         _require_running_batch(
             db, batch, lock_for_update=True, lease_owner=lease_owner
@@ -714,8 +696,7 @@ def _process_single_document(
             db,
             owner_id=cognito_sub,
             trace_id=outcome.trace_id,
-            document_id=str(batch_doc.document_id),
-            batch_id=batch.id,
+            document_id=document_id_str,
         )
         _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
         db.refresh(batch_doc)
