@@ -291,8 +291,10 @@ describe('DocumentDetailsDialog', () => {
       />,
     );
 
-    expect(screen.getByText('mock_literature')).toBeInTheDocument();
-    expect(screen.getByText('Provider presentation metadata missing')).toBeInTheDocument();
+    const sourceSection = screen.getByTestId('document-details-source-section');
+    expect(within(sourceSection).getByText('mock_literature')).toBeInTheDocument();
+    expect(within(sourceSection).getByText('Imported from mock_literature')).toBeInTheDocument();
+    expect(within(sourceSection).getByText('Not available')).toBeInTheDocument();
   });
 
   it('does not show stale summary provenance after loaded detail returns null provenance', () => {
@@ -1559,6 +1561,138 @@ describe('DocumentDetailsDialog', () => {
           refetchType: 'none',
         });
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['curation-workspace'] });
+      } finally {
+        invalidateSpy.mockRestore();
+      }
+    });
+
+    it('shows Not available instead of duplicating FBrf when an imported paper lacks referenceCurie and referenceId', () => {
+      const sparseAbcDoc = normalizeDocumentDetailResponse({
+        document_id: 'doc-abc-no-curie',
+        job_id: null,
+        user_id: 5,
+        filename: 'abc-no-curie.pdf',
+        title: 'ABC Imported Without Curie',
+        status: 'COMPLETED',
+        upload_timestamp: '2026-12-01T00:00:00Z',
+        processing_started_at: null,
+        processing_completed_at: null,
+        file_size_bytes: 2048,
+        weaviate_tenant: 'tenant-user-1',
+        chunk_count: 10,
+        error_message: null,
+        source_provenance: {
+          provider: 'abc_literature',
+          provider_metadata: {
+            display_label: 'ABC Literature',
+            short_label: 'ABC',
+            reference_label_priority: ['external_ids.fbrf', 'reference_curie', 'external_ids.pmid'],
+          },
+          reference_id: null,
+          reference_curie: null,
+          external_ids: { fbrf: 'FBrf0123456', pmid: '23970418' },
+          import_status: 'imported',
+        },
+        reference_link: null,
+      });
+
+      useDocumentMock.mockReturnValue({
+        data: sparseAbcDoc,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(<DocumentDetailsDialog open documentId="doc-abc-no-curie" onClose={vi.fn()} />);
+
+      const sourceSection = screen.getByTestId('document-details-source-section');
+      expect(within(sourceSection).getByText('ABC Reference')).toBeInTheDocument();
+      expect(within(sourceSection).getByText('Not available')).toBeInTheDocument();
+      expect(within(sourceSection).queryByText(/^FBRF: FBrf0123456$/)).not.toBeInTheDocument();
+      expect(within(sourceSection).getByText('FBRF: FBrf0123456 · PMID: 23970418')).toBeInTheDocument();
+    });
+
+    it('refreshes standalone DocumentDetailsDialog when another tab broadcasts a reference change for the same document', async () => {
+      const channels = new Set<FakeBroadcastChannel>();
+      class FakeBroadcastChannel {
+        readonly name: string;
+        private listeners = new Set<(event: MessageEvent<unknown>) => void>();
+
+        constructor(name: string) {
+          this.name = name;
+          channels.add(this);
+        }
+
+        addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.add(listener);
+          }
+        }
+
+        removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.delete(listener);
+          }
+        }
+
+        postMessage(data: unknown) {
+          for (const target of channels) {
+            if (target !== this && target.name === this.name) {
+              for (const listener of target.listeners) {
+                listener({ data } as MessageEvent<unknown>);
+              }
+            }
+          }
+        }
+
+        close() {
+          channels.delete(this);
+        }
+      }
+
+      vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+      const refetchMock = vi.fn().mockResolvedValue(undefined);
+
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: refetchMock,
+      });
+
+      try {
+        render(
+          <QueryClientProvider client={queryClient}>
+            <DocumentDetailsDialog open documentId="doc-provider" onClose={vi.fn()} />
+          </QueryClientProvider>,
+        );
+
+        const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference');
+        remoteChannel.postMessage({
+          type: 'document-reference-changed',
+          documentId: 'other-doc',
+          senderId: 'other-tab-id',
+        });
+        expect(refetchMock).not.toHaveBeenCalled();
+
+        remoteChannel.postMessage({
+          type: 'document-reference-changed',
+          documentId: 'doc-provider',
+          senderId: 'other-tab-id',
+        });
+        remoteChannel.close();
+
+        await waitFor(() => {
+          expect(refetchMock).toHaveBeenCalledTimes(1);
+        });
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['document', 'doc-provider'],
+          refetchType: 'none',
+        });
       } finally {
         invalidateSpy.mockRestore();
       }

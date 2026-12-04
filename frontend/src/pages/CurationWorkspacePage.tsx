@@ -37,6 +37,7 @@ import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
   executeCurationSubmission,
+  fetchCurationWorkspace,
   findDocumentReference,
   linkDocumentReference,
   submitCurationCandidateDecision,
@@ -471,24 +472,61 @@ function CurationWorkspacePageContent({
     }
   }, [queryClient, refreshAfterReview, workspace.session.session_id, workspaceDocument.document_id])
 
-  useEffect(() => subscribeDocumentReferenceChanged((changedDocumentId) => {
-    void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
-    void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
-    void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })
-    void queryClient.invalidateQueries({
-      queryKey: ['curation-workspace'],
-      predicate: (query) => query.queryKey[1] !== workspace.session.session_id,
-    })
-    if (changedDocumentId === workspaceDocument.document_id && !autosave.hasPendingEdits) {
-      void refreshWorkspace(activeCandidateId).catch(() => {
-        // Best-effort cross-tab header sync; active edits and manual refresh remain unaffected.
+  useEffect(() => {
+    let active = true
+    const currentSessionId = workspace.session.session_id
+    const currentDocumentId = workspaceDocument.document_id
+
+    const unsubscribe = subscribeDocumentReferenceChanged((changedDocumentId) => {
+      void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
+      void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
+      void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })
+      void queryClient.invalidateQueries({
+        queryKey: ['curation-workspace'],
+        predicate: (query) => query.queryKey[1] !== currentSessionId,
       })
+      if (changedDocumentId !== currentDocumentId) {
+        return
+      }
+      // Fetch fresh session metadata and merge only document reference fields plus monotonic
+      // session_version so pending or in-flight candidate edits and drafts are never overwritten.
+      void fetchCurationWorkspace(currentSessionId)
+        .then((refreshed) => {
+          if (!active) {
+            return
+          }
+          const refreshedDoc = refreshed.session.document
+          setWorkspace((current) => ({
+            ...current,
+            session: {
+              ...current.session,
+              session_version: Math.max(
+                current.session.session_version,
+                refreshed.session.session_version,
+              ),
+              document: {
+                ...current.session.document,
+                pmid: refreshedDoc.pmid,
+                doi: refreshedDoc.doi,
+                citation_label: refreshedDoc.citation_label,
+                reference_curie: refreshedDoc.reference_curie,
+                reference_source: refreshedDoc.reference_source,
+                reference_title: refreshedDoc.reference_title,
+              },
+            },
+          }))
+        })
+        .catch(() => {
+          // Best-effort cross-tab header sync; active edits and manual refresh remain unaffected.
+        })
+    })
+    return () => {
+      active = false
+      unsubscribe()
     }
-  }), [
-    activeCandidateId,
-    autosave.hasPendingEdits,
+  }, [
     queryClient,
-    refreshWorkspace,
+    setWorkspace,
     workspace.session.session_id,
     workspaceDocument.document_id,
   ])

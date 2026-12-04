@@ -164,24 +164,26 @@ function LinkDialog({
     try {
       // Save exactly the identifier whose paper the curator is looking at.
       const result = await actions.link(foundIdentifier)
-      if (!mountedRef.current) {
+      if (result.status === 'linked') {
+        // Always notify the caller after a committed link so caches and other tabs
+        // stay synchronized even if this modal unmounted while the PUT was in flight.
+        onLinked()
         return
       }
-      if (result.status === 'linked') {
-        onLinked()
+      if (!mountedRef.current) {
         return
       }
       setFound(null)
       setError(result.message)
     } catch (linkError) {
+      if (isOutOfDate(linkError)) {
+        onOutOfDate()
+      }
       if (!mountedRef.current) {
         return
       }
       setFound(null)
       setError(errorMessage(linkError))
-      if (isOutOfDate(linkError)) {
-        onOutOfDate()
-      }
     } finally {
       if (mountedRef.current) {
         setIsBusy(false)
@@ -324,7 +326,9 @@ export default function DocumentReferenceControl({
   }, [onChanged])
 
   const handleLinked = useCallback(() => {
-    setDialog(null)
+    if (mountedRef.current) {
+      setDialog(null)
+    }
     void refreshHeader('saved')
   }, [refreshHeader])
 
@@ -337,19 +341,19 @@ export default function DocumentReferenceControl({
     setUnlinkError(null)
     try {
       await actions.unlink()
-      if (!mountedRef.current) {
-        return
+      if (mountedRef.current) {
+        setDialog(null)
       }
-      setDialog(null)
+      // Always notify caches and other tabs after a committed unlink even if unmounted mid-DELETE.
       void refreshHeader('saved')
     } catch (error) {
+      if (isOutOfDate(error)) {
+        void refreshHeader('conflict')
+      }
       if (!mountedRef.current) {
         return
       }
       setUnlinkError(errorMessage(error))
-      if (isOutOfDate(error)) {
-        void refreshHeader('conflict')
-      }
     } finally {
       if (mountedRef.current) {
         setIsUnlinking(false)

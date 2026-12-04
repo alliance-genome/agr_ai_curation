@@ -1676,7 +1676,7 @@ describe('CurationWorkspacePage', () => {
     })
   })
 
-  it('refreshes an unmodified Curation Review workspace when another tab broadcasts a reference change for the same document', async () => {
+  it('merges only refreshed reference fields on cross-tab broadcast without overwriting current candidates or in-flight edits', async () => {
     const channels = new Set<FakeBroadcastChannel>()
     class FakeBroadcastChannel {
       readonly name: string
@@ -1718,11 +1718,22 @@ describe('CurationWorkspacePage', () => {
     try {
       const workspace = buildWorkspace()
       const linkedWorkspace = buildWorkspace()
-      linkedWorkspace.session.document = {
-        ...linkedWorkspace.session.document,
-        reference_curie: 'AGRKB:101000000055784',
-        reference_source: 'curator_link',
+      linkedWorkspace.session = {
+        ...linkedWorkspace.session,
+        session_version: workspace.session.session_version + 1,
+        document: {
+          ...linkedWorkspace.session.document,
+          reference_curie: 'AGRKB:101000000055784',
+          reference_source: 'curator_link',
+          pmid: '23970418',
+        },
       }
+      // Simulate stale/different candidate data on the server snapshot to prove candidate edits are preserved.
+      linkedWorkspace.candidates = linkedWorkspace.candidates.map((candidate) => ({
+        ...candidate,
+        display_label: 'Server Overwrite Label That Must Not Replace Local Candidates',
+      }))
+
       documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
         provider: 'fixture_source',
         importEnabled: true,
@@ -1748,6 +1759,10 @@ describe('CurationWorkspacePage', () => {
       remoteChannel.close()
 
       expect(await screen.findByText('Fixture Source: AGRKB:101000000055784')).toBeInTheDocument()
+      expect(
+        screen.queryByText('Server Overwrite Label That Must Not Replace Local Candidates'),
+      ).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeInTheDocument()
     } finally {
       vi.unstubAllGlobals()
     }

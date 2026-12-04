@@ -349,6 +349,57 @@ describe('DocumentReferenceControl', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('still invokes onChanged when unmounted while Link or Unlink mutation is in flight', async () => {
+    let finishLink!: (value: unknown) => void
+    mockActions.find.mockResolvedValue({
+      status: 'found',
+      message: 'Found.',
+      reference_curie: 'SOURCE:9',
+      reference_title: 'The found paper',
+    })
+    mockActions.link.mockReturnValue(new Promise((resolve) => { finishLink = resolve }))
+    const onLinkChanged = vi.fn().mockResolvedValue(undefined)
+
+    const linkView = render(
+      <DocumentReferenceControl
+        actions={mockActions}
+        document={document()}
+        importEnabled
+        onChanged={onLinkChanged}
+        presentation={presentation}
+      />,
+    )
+
+    await findPaper()
+    await screen.findByText('The found paper')
+    fireEvent.click(screen.getByRole('button', { name: 'Link this paper' }))
+    linkView.unmount()
+
+    finishLink({ status: 'linked', message: 'Linked.', reference_curie: 'SOURCE:9' })
+    await waitFor(() => expect(onLinkChanged).toHaveBeenCalledTimes(1))
+
+    let finishUnlink!: (value: unknown) => void
+    mockActions.unlink.mockReturnValue(new Promise((resolve) => { finishUnlink = resolve }))
+    const onUnlinkChanged = vi.fn().mockResolvedValue(undefined)
+
+    const unlinkView = render(
+      <DocumentReferenceControl
+        actions={mockActions}
+        document={document({ reference_curie: 'SOURCE:9', reference_source: 'curator_link' })}
+        importEnabled
+        onChanged={onUnlinkChanged}
+        presentation={presentation}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Unlink this paper' }))
+    unlinkView.unmount()
+
+    finishUnlink({ status: 'unlinked', message: 'Unlinked.' })
+    await waitFor(() => expect(onUnlinkChanged).toHaveBeenCalledTimes(1))
+  })
+
   it('refreshes when a documents API 409 ApiHttpError reports stale state', async () => {
     mockActions.find.mockRejectedValue(
       new ApiHttpError('This paper is already linked.', 409),

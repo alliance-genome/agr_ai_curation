@@ -203,7 +203,10 @@ const DocumentsPage: React.FC = () => {
     });
     const unsubscribeCrossTabReference = subscribeDocumentReferenceChanged((changedDocumentId) => {
       void queryClient.invalidateQueries({ queryKey: ['documents'] });
-      void queryClient.invalidateQueries({ queryKey: ['document', changedDocumentId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['document', changedDocumentId],
+        refetchType: 'inactive',
+      });
       void handleRefresh();
     });
     return () => {

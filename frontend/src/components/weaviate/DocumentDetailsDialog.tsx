@@ -31,12 +31,12 @@ import {
   findLibraryDocumentReference,
   isActiveDocumentStatus,
   linkLibraryDocumentReference,
+  subscribeDocumentReferenceChanged,
   unlinkLibraryDocumentReference,
   useDocument,
 } from '../../services/weaviate';
 import {
   documentSourceProviderLabel,
-  documentSourceReferenceLabel,
   formatExternalIdsText,
 } from '../../utils/documentSourcePresentation';
 import DocumentReferenceControl, {
@@ -218,6 +218,10 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
 
   const onRefreshRequestedRef = React.useRef(onRefreshRequested);
   onRefreshRequestedRef.current = onRefreshRequested;
+  const openRef = React.useRef(open);
+  openRef.current = open;
+  const activeDocumentIdRef = React.useRef(documentId);
+  activeDocumentIdRef.current = documentId;
 
   const handleFilesChanged = React.useCallback(() => {
     if (!documentId) {
@@ -319,9 +323,12 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     );
     broadcastDocumentReferenceChanged(documentId);
 
+    const stillShowingDocument = openRef.current && activeDocumentIdRef.current === documentId;
     const invalidationsPromise = Promise.all([
       queryClient.invalidateQueries({ queryKey: ['documents'] }),
-      queryClient.invalidateQueries({ queryKey: ['document', documentId], refetchType: 'none' }),
+      stillShowingDocument
+        ? queryClient.invalidateQueries({ queryKey: ['document', documentId], refetchType: 'none' })
+        : queryClient.invalidateQueries({ queryKey: ['document', documentId] }),
       queryClient.invalidateQueries({ queryKey: ['curation-workspace'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
@@ -330,7 +337,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
 
     const results = await Promise.allSettled([
       invalidationsPromise,
-      refetch({ throwOnError: true }),
+      stillShowingDocument ? refetch({ throwOnError: true }) : Promise.resolve(),
       directRefreshPromise ?? Promise.resolve(),
     ]);
 
@@ -341,6 +348,22 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       throw rejected.reason;
     }
   }, [documentId, queryClient, refetch]);
+
+  React.useEffect(() => {
+    if (!open || !documentId) {
+      return;
+    }
+    return subscribeDocumentReferenceChanged((changedDocumentId) => {
+      if (changedDocumentId !== documentId) {
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ['document', documentId],
+        refetchType: 'none',
+      });
+      void refetch();
+    });
+  }, [documentId, open, queryClient, refetch]);
 
   const processingActive = isActiveDocumentStatus(processingStatusCurrent);
   const actionsDisabled = disableActions || actionLoading || isFetching || processingActive;
@@ -426,7 +449,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const importedReferenceText =
     sourceProvenance?.referenceCurie?.trim()
     || sourceProvenance?.referenceId?.trim()
-    || documentSourceReferenceLabel(sourceProvenance);
+    || null;
 
   return (
     <>
@@ -575,7 +598,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                         {renderInfoItem('Origin', documentSourceProviderLabel(sourceProvenance))}
                         {renderInfoItem(
                           referenceFieldLabel,
-                          importedReferenceText
+                          importedReferenceText ?? 'Not available'
                         )}
                         {renderInfoItem('External IDs', externalIdsText)}
                         {renderInfoItem('Source MD5', sourceProvenance?.sourceMd5)}
