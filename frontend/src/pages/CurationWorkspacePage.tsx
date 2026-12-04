@@ -73,6 +73,7 @@ import {
   fetchDocumentSourceProviderConfiguration,
   subscribeDocumentReferenceChanged,
 } from '@/services/weaviate'
+import { logger } from '@/services/logger'
 import WorkspaceShell from '@/features/curation/workspace/WorkspaceShell'
 import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceSessionNavigation'
 import {
@@ -446,7 +447,10 @@ function CurationWorkspacePageContent({
     unlink: () => unlinkDocumentReference(workspace.session.session_id),
   }), [workspace.session.session_id])
 
+  const [referenceSyncWarning, setReferenceSyncWarning] = useState<string | null>(null)
+
   const handleDocumentReferenceChanged = useCallback(async () => {
+    setReferenceSyncWarning(null)
     dispatchDocumentsListInvalidated()
     broadcastDocumentReferenceChanged(workspaceDocument.document_id)
     const invalidationsPromise = Promise.all([
@@ -473,6 +477,7 @@ function CurationWorkspacePageContent({
   }, [queryClient, refreshAfterReview, workspace.session.session_id, workspaceDocument.document_id])
 
   useEffect(() => {
+    setReferenceSyncWarning(null)
     let active = true
     const currentSessionId = workspace.session.session_id
     const currentDocumentId = workspaceDocument.document_id
@@ -495,6 +500,7 @@ function CurationWorkspacePageContent({
           if (!active) {
             return
           }
+          setReferenceSyncWarning(null)
           const refreshedDoc = refreshed.session.document
           setWorkspace((current) => ({
             ...current,
@@ -516,8 +522,21 @@ function CurationWorkspacePageContent({
             },
           }))
         })
-        .catch(() => {
-          // Best-effort cross-tab header sync; active edits and manual refresh remain unaffected.
+        .catch((error: unknown) => {
+          logger.warn('Failed to refresh document reference after cross-tab update', {
+            component: 'curation-workspace-page',
+            action: 'crossTabReferenceSync',
+            sessionId: currentSessionId,
+            metadata: {
+              documentId: currentDocumentId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          })
+          if (active) {
+            setReferenceSyncWarning(
+              "This paper's reference changed elsewhere, and the screen could not refresh. Reload this page.",
+            )
+          }
         })
     })
     return () => {
@@ -672,6 +691,12 @@ function CurationWorkspacePageContent({
       {runtimeWarning ? (
         <Alert severity="warning">
           {runtimeWarning}
+        </Alert>
+      ) : null}
+
+      {referenceSyncWarning ? (
+        <Alert severity="warning">
+          {referenceSyncWarning}
         </Alert>
       ) : null}
 

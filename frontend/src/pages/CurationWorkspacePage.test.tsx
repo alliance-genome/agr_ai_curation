@@ -1768,6 +1768,103 @@ describe('CurationWorkspacePage', () => {
     }
   })
 
+  it('surfaces a warning when cross-tab reference sync fails and clears it on a subsequent successful sync', async () => {
+    const channels = new Set<FakeBroadcastChannel>()
+    class FakeBroadcastChannel {
+      readonly name: string
+      private listeners = new Set<(event: MessageEvent<unknown>) => void>()
+
+      constructor(name: string) {
+        this.name = name
+        channels.add(this)
+      }
+
+      addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.add(listener)
+        }
+      }
+
+      removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.delete(listener)
+        }
+      }
+
+      postMessage(data: unknown) {
+        for (const target of channels) {
+          if (target !== this && target.name === this.name) {
+            for (const listener of target.listeners) {
+              listener({ data } as MessageEvent<unknown>)
+            }
+          }
+        }
+      }
+
+      close() {
+        channels.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      const workspace = buildWorkspace()
+      const linkedWorkspace = buildWorkspace()
+      linkedWorkspace.session = {
+        ...linkedWorkspace.session,
+        session_version: workspace.session.session_version + 1,
+        document: {
+          ...linkedWorkspace.session.document,
+          reference_curie: 'AGRKB:101000000055784',
+          reference_source: 'curator_link',
+        },
+      }
+
+      documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+        provider: 'fixture_source',
+        importEnabled: true,
+        presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+      })
+      serviceMocks.fetchCurationWorkspace
+        .mockResolvedValueOnce(workspace)
+        .mockRejectedValueOnce(new Error('Network unavailable'))
+        .mockResolvedValueOnce(linkedWorkspace)
+      serviceMocks.updateCurationSession.mockResolvedValue({
+        session: workspace.session,
+        action_log_entry: null,
+      })
+
+      renderPage('/curation/session-1/candidate-pending')
+      expect(await screen.findByText('Not linked to Fixture Source')).toBeInTheDocument()
+
+      const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference')
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: workspace.session.document.document_id,
+        senderId: 'other-tab-id',
+      })
+
+      const warningText =
+        "This paper's reference changed elsewhere, and the screen could not refresh. Reload this page."
+      expect(await screen.findByText(warningText)).toBeInTheDocument()
+
+      // Subsequent successful cross-tab sync clears the warning and updates the header.
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: workspace.session.document.document_id,
+        senderId: 'other-tab-id',
+      })
+      remoteChannel.close()
+
+      expect(await screen.findByText('Fixture Source: AGRKB:101000000055784')).toBeInTheDocument()
+      await waitFor(() => {
+        expect(screen.queryByText(warningText)).not.toBeInTheDocument()
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('enables Accept for a pending record that has no validators to wait for', async () => {
     const workspace = buildWorkspace()
     workspace.candidates[1] = {
