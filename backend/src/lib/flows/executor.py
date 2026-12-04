@@ -19,6 +19,16 @@ Architecture:
     events for the audit panel and PDF highlighting.
 """
 
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudget,
+    PaperRunBudgetExceededError,
+    current_paper_run_budget,
+    is_benchmark_provider_budget_active,
+    paper_run_budget_error,
+    report_paper_run_budget_exceeded,
+    reset_active_paper_run_budget,
+    set_active_paper_run_budget,
+)
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import asyncio
 import json
@@ -4310,6 +4320,72 @@ async def execute_flow(
     on_file_queued: Callable[[dict[str, Any]], None] | None = None,
     on_incomplete_review: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[dict, None]:
+    owned_paper_budget_token = None
+    if current_paper_run_budget() is None and not is_benchmark_provider_budget_active():
+        owned_paper_budget_token = set_active_paper_run_budget(
+            PaperRunBudget.from_env(run_kind="flow")
+        )
+    inner = _execute_flow_impl(
+        flow=flow,
+        user_id=user_id,
+        session_id=session_id,
+        db_user_id=db_user_id,
+        document_id=document_id,
+        document_name=document_name,
+        user_query=user_query,
+        active_groups=active_groups,
+        flow_run_id=flow_run_id,
+        trace_context=trace_context,
+        cost_run_id=cost_run_id,
+        chat_route_mode=chat_route_mode,
+        chat_route_target_id=chat_route_target_id,
+        inspection_context=inspection_context,
+        model_id_override=model_id_override,
+        model_provider_override=model_provider_override,
+        benchmark_routes=benchmark_routes,
+        review_parent_scope_id=review_parent_scope_id,
+        on_file_queued=on_file_queued,
+        on_incomplete_review=on_incomplete_review,
+    )
+    try:
+        async for event in inner:
+            yield event
+    finally:
+        try:
+            await inner.aclose()
+        finally:
+            if owned_paper_budget_token is not None:
+                try:
+                    reset_active_paper_run_budget(owned_paper_budget_token)
+                except ValueError:
+                    logger.warning(
+                        "[Flow Executor] Skipped paper_run_budget context reset after async context switch",
+                        extra={"session_id": session_id, "user_id": user_id},
+                    )
+
+
+async def _execute_flow_impl(
+    flow: CurationFlow,
+    user_id: str,
+    session_id: str,
+    db_user_id: Optional[int] = None,
+    document_id: Optional[str] = None,
+    document_name: Optional[str] = None,
+    user_query: Optional[str] = None,
+    active_groups: Optional[List[str]] = None,
+    flow_run_id: Optional[str] = None,
+    trace_context: Optional[Dict[str, str]] = None,
+    cost_run_id: Optional[str] = None,
+    chat_route_mode: Literal["automatic", "agent", "flow"] | None = None,
+    chat_route_target_id: str | None = None,
+    inspection_context: PreferredFlowInspectionContext | None = None,
+    model_id_override: str | None = None,
+    model_provider_override: str | None = None,
+    benchmark_routes: Mapping[str, Any] | None = None,
+    review_parent_scope_id: str | None = None,
+    on_file_queued: Callable[[dict[str, Any]], None] | None = None,
+    on_incomplete_review: Callable[[dict[str, Any]], None] | None = None,
+) -> AsyncGenerator[dict, None]:
     """Execute a curation flow using the shared streaming infrastructure.
 
     Delegates to run_agent_streamed() with a custom flow supervisor to get
@@ -4480,6 +4556,7 @@ async def execute_flow(
 
     flow_status = "completed"
     failure_reason: Optional[str] = None
+    budget_exceeded_error: Optional[PaperRunBudgetExceededError] = None
     trace_id: Optional[str] = None
     extraction_persisted = False
     pending_output_events: list[dict[str, Any]] = []
@@ -4634,7 +4711,26 @@ async def execute_flow(
                 break
             except BenchmarkInvocationBudgetExceeded:
                 raise
+            except PaperRunBudgetExceededError as exc:
+                budget_exceeded_error = exc
+                flow_status = "failed"
+                failure_reason = exc.curator_message
+                break
+            except asyncio.CancelledError as exc:
+                budget_exc = paper_run_budget_error(exc)
+                if budget_exc is None:
+                    raise
+                budget_exceeded_error = budget_exc
+                flow_status = "failed"
+                failure_reason = budget_exc.curator_message
+                break
             except Exception as exc:
+                budget_exc = paper_run_budget_error(exc)
+                if budget_exc is not None:
+                    budget_exceeded_error = budget_exc
+                    flow_status = "failed"
+                    failure_reason = budget_exc.curator_message
+                    break
                 from src.lib.validation_review.stops import review_stop, has_review_terminal, stop_reason
                 stopped = review_stop(exc)
                 pending_review = flow_execution_state.get("pending_review")
@@ -4875,6 +4971,13 @@ async def execute_flow(
                 break
             if event_type == "RUN_FINISHED":
                 raise_if_provider_budget_exhausted()
+                if not is_benchmark_provider_budget_active():
+                    active_budget = current_paper_run_budget()
+                    if active_budget is not None and active_budget.exceeded_error is not None:
+                        budget_exceeded_error = active_budget.exceeded_error
+                        flow_status = "failed"
+                        failure_reason = budget_exceeded_error.curator_message
+                        break
                 pending_run_finished_event = dict(event)
                 missing_steps = _missing_consumed_tool_completions()
                 if missing_steps:
@@ -4931,6 +5034,46 @@ async def execute_flow(
                 }
                 if record is not None and on_incomplete_review is not None:
                     on_incomplete_review({**terminal_source_data(), **incomplete_review})
+
+    if budget_exceeded_error is None and not is_benchmark_provider_budget_active():
+        active_budget = current_paper_run_budget()
+        if active_budget is not None and active_budget.exceeded_error is not None:
+            budget_exceeded_error = active_budget.exceeded_error
+    if budget_exceeded_error is not None:
+        report_paper_run_budget_exceeded(
+            budget_exceeded_error,
+            budget=current_paper_run_budget(),
+        )
+        yield {
+            "type": "FLOW_ERROR",
+            "timestamp": _now_iso(),
+            "details": {
+                "reason": "paper_run_budget_exceeded",
+                "failure_category": "paper_run_budget_exceeded",
+                "error_type": "PaperRunBudgetExceededError",
+                "limit_type": budget_exceeded_error.limit_type,
+                "limit": budget_exceeded_error.limit,
+                "observed": round(budget_exceeded_error.observed, 6),
+                "message": budget_exceeded_error.curator_message,
+            },
+        }
+        yield {
+            "type": "FLOW_FINISHED",
+            "timestamp": _now_iso(),
+            "data": {
+                **terminal_source_data(),
+                **incomplete_review,
+                "status": "failed",
+                "output_status": "none",
+                "output_count": 0,
+                "outputs": [],
+                "output_branches": [],
+                "failure_reason": budget_exceeded_error.curator_message,
+                "error_type": "PaperRunBudgetExceededError",
+                "budget_limit_type": budget_exceeded_error.limit_type,
+            },
+        }
+        return
 
     if flow_status in REVIEW_STOP_STATUSES:
         yield {

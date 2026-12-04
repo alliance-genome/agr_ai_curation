@@ -166,11 +166,6 @@ def reconsider(
         )
         if not target_ids or len(target_ids) != len(set(target_ids)):
             raise ValueError("Reconsideration must name distinct targets")
-        if (
-            len(target_ids) > ep.policy["decision_entries"]
-            or len(evidence_refs) > ep.policy["evidence_refs"]
-        ):
-            raise ValueError("Reconsideration exceeds configured request bounds")
         identity = {
             "parent_decision_id": parent_decision_id,
             "target_ids": target_ids,

@@ -93,6 +93,16 @@ def provider_measurement_scope(measurement):
         _provider_measurement.reset(token)
 
 
+def current_provider_measurement_id() -> str | None:
+    """Return the active provider measurement ID if inside a measured request."""
+    measurement = _provider_measurement.get()
+    if isinstance(measurement, Mapping):
+        value = measurement.get("measurement_id")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def _tier(value):
     return value if isinstance(value, str) and value.strip() else None
 
@@ -966,6 +976,13 @@ def record_outcome(
                                sdk_normalized=sdk_normalized_usage, outcome=outcome,
                                service_tiers={"requested": measurement.get("requested_service_tier"),
                                               "effective": measurement.get("effective_service_tier")})
+    from .paper_run_budget import record_paper_run_measurement_usage
+    record_paper_run_measurement_usage(
+        measurement,
+        raw_usage=raw_usage,
+        sdk_normalized_usage=sdk_normalized_usage,
+        usage=usage,
+    )
     measurement["outcome"] = outcome
     measurement["provider_usage"] = dict(usage or {"status": "not_reported"})
     measurement["prompt_cache"]["cached_input_share"] = _cached_input_share(
@@ -1182,16 +1199,17 @@ class MeasuredModel(Model):
         await self._inner.close()
 
     def get_retry_advice(self, request: Any) -> Any:
+        from .paper_run_budget import PaperRunBudgetExceededError
         from .stable_prompts import StablePromptContextError
 
         if isinstance(
             getattr(request, "error", None),
-            (ModelRequestBlockedError, StablePromptContextError),
+            (ModelRequestBlockedError, StablePromptContextError, PaperRunBudgetExceededError),
         ):
             from agents.retry import ModelRetryAdvice
 
             # replay_safety="unsafe" is the SDK's hard stop: no retry policy can
-            # re-send a request that is invalid by construction.
+            # re-send a request that is invalid by construction or past budget.
             return ModelRetryAdvice(
                 suggested=False,
                 replay_safety="unsafe",
@@ -1385,6 +1403,13 @@ class MeasuredModel(Model):
         conversation_id=None,
         prompt=None,
     ):
+        from .paper_run_budget import (
+            admit_paper_run_budget,
+            guarded_paper_budget_await,
+            raise_if_paper_run_budget_exceeded,
+        )
+
+        admit_paper_run_budget()
         run_developer_context = self._check_run_developer_context_chaining(
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
@@ -1401,6 +1426,7 @@ class MeasuredModel(Model):
             model_settings, tools, handoffs
         )
         self._retry_settings = model_settings.retry
+        admit_paper_run_budget()
         from src.lib.validation_review.provider import admit_model, guarded_await
         measurement = self._measure(
             system_instructions,
@@ -1427,18 +1453,22 @@ class MeasuredModel(Model):
             from src.lib.cost_ledger.runtime_writes import runtime_attempt_scope, reserve_runtime_request
             measurement["_runtime_accounting"] = reserve_runtime_request(measurement)
             with model_request_scope(_span_identity(measurement)), runtime_attempt_scope(measurement.get("_runtime_accounting")), provider_measurement_scope(measurement):
-                response = await guarded_await(self._inner.get_response(
-                    system_instructions,
-                    input,
-                    model_settings,
-                    tools,
-                    output_schema,
-                    handoffs,
-                    tracing,
-                    previous_response_id=previous_response_id,
-                    conversation_id=conversation_id,
-                    prompt=prompt,
-                ))
+                response = await guarded_paper_budget_await(
+                    lambda: guarded_await(
+                        self._inner.get_response(
+                            system_instructions,
+                            input,
+                            model_settings,
+                            tools,
+                            output_schema,
+                            handoffs,
+                            tracing,
+                            previous_response_id=previous_response_id,
+                            conversation_id=conversation_id,
+                            prompt=prompt,
+                        )
+                    )
+                )
         except BaseException as exc:
             from .run_history import record_model_history
             async def finalize_failure(error: BaseException):
@@ -1463,6 +1493,7 @@ class MeasuredModel(Model):
             # before enforcing the archive barrier; never return unsaved output to the SDK.
             await record_model_history(self._history, "model_output", getattr(response, "output", None), outcome="completed")
         await _await_finalization(finalize_response())
+        raise_if_paper_run_budget_exceeded()
         return response
 
     async def stream_response(
@@ -1479,6 +1510,13 @@ class MeasuredModel(Model):
         conversation_id=None,
         prompt=None,
     ) -> AsyncIterator[Any]:
+        from .paper_run_budget import (
+            admit_paper_run_budget,
+            guarded_paper_budget_await,
+            raise_if_paper_run_budget_exceeded,
+        )
+
+        admit_paper_run_budget()
         run_developer_context = self._check_run_developer_context_chaining(
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
@@ -1495,6 +1533,7 @@ class MeasuredModel(Model):
             model_settings, tools, handoffs
         )
         self._retry_settings = model_settings.retry
+        admit_paper_run_budget()
         from src.lib.validation_review.provider import admit_model, guarded_await
         measurement = self._measure(
             system_instructions,
@@ -1537,7 +1576,9 @@ class MeasuredModel(Model):
             measurement["_runtime_accounting"] = reserve_runtime_request(measurement)
             # The adapter opens this attempt's tracing span on its first step.
             with model_request_scope(_span_identity(measurement)), runtime_attempt_scope(measurement.get("_runtime_accounting")), provider_measurement_scope(measurement):
-                event = await guarded_await(anext(stream, _STREAM_END))
+                event = await guarded_paper_budget_await(
+                    lambda: guarded_await(anext(stream, _STREAM_END))
+                )
             while event is not _STREAM_END:
                 event_type = getattr(event, "type", None)
                 if event_type in {"response.completed", "response.incomplete", "response.failed"}:
@@ -1549,7 +1590,9 @@ class MeasuredModel(Model):
                         _observe_service_tier(measurement, event)
                 yield event
                 with runtime_attempt_scope(measurement.get("_runtime_accounting")), provider_measurement_scope(measurement):
-                    event = await guarded_await(anext(stream, _STREAM_END))
+                    event = await guarded_paper_budget_await(
+                        lambda: guarded_await(anext(stream, _STREAM_END))
+                    )
         except BaseException as exc:
             stream_error = exc
             from .run_history import record_model_history
@@ -1595,6 +1638,7 @@ class MeasuredModel(Model):
                         if stream_error is not None and not isinstance(stream_error, (GeneratorExit, asyncio.CancelledError)):
                             raise stream_error
                         raise
+        raise_if_paper_run_budget_exceeded()
 
 
 def _span_identity(measurement: Mapping[str, Any]) -> dict[str, Any]:
@@ -1609,6 +1653,10 @@ def _span_identity(measurement: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _failure_outcome(exc: BaseException) -> str:
+    from .paper_run_budget import PaperRunBudgetExceededError
+
+    if isinstance(exc, PaperRunBudgetExceededError):
+        return "paper_run_budget_exceeded"
     if isinstance(exc, GeneratorExit):
         return "consumer_closed"
     if isinstance(exc, asyncio.CancelledError):
@@ -1859,7 +1907,13 @@ async def call_measured_direct_request(
 ) -> Any:
     """Measure, enforce, send and record one direct client request."""
 
+    from .paper_run_budget import (
+        admit_paper_run_budget,
+        guarded_paper_budget_await,
+        raise_if_paper_run_budget_exceeded,
+    )
     from src.lib.validation_review.provider import guard_direct_request, register_provider_call, guarded_await
+    admit_paper_run_budget()
     guard_direct_request(provider=provider, api=api)
     if isinstance(kwargs.get("model"), str):
         from src.lib.config.models_loader import resolve_model_id
@@ -1880,9 +1934,12 @@ async def call_measured_direct_request(
     try:
         from src.lib.cost_ledger.runtime_writes import reserve_runtime_request
         measurement["_runtime_accounting"] = reserve_runtime_request(measurement)
-        response = await guarded_await(
-            _call_direct_compaction_with_telemetry(call, kwargs, measurement)
-            if api == "responses.compact" else call(**kwargs)
+        response = await guarded_paper_budget_await(
+            lambda: guarded_await(
+                _call_direct_compaction_with_telemetry(call, kwargs, measurement)
+                if api == "responses.compact"
+                else call(**kwargs)
+            )
         )
     except BaseException as exc:
         await _await_finalization(
@@ -1899,4 +1956,5 @@ async def call_measured_direct_request(
         response_id=getattr(response, "id", None),
         provider_request_id=getattr(response, "_request_id", None),
     )
+    raise_if_paper_run_budget_exceeded()
     return response

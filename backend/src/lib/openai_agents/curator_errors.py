@@ -44,6 +44,7 @@ _FAILURES = {
     "provider_content_policy": CuratorFailure("provider_content_policy", PROVIDER_POLICY_CHAT_MESSAGE, False, "openai"),
     # A flow's or batch's results quote a file removed from the paper while it ran (ALL-1460 P10b).
     "result_quotes_removed_file": CuratorFailure("result_quotes_removed_file", "A file of this paper was removed while this run was working, so its results could not be prepared for review. Run it again to use the paper's current files.", True),
+    "paper_run_budget_exceeded": CuratorFailure("paper_run_budget_exceeded", "This paper run stopped because it reached its configured safety limit. Any results already saved earlier in the run were preserved. Review the saved work before starting a new run.", False),
 }
 _EVENT_CATEGORIES = {
     NoEligibleActiveGroup.__name__: "missing_active_group",
@@ -60,6 +61,8 @@ _EVENT_CATEGORIES = {
     "MissingEvidenceRecords": "invalid_result",
     "GuardrailTriggered": "invalid_result",
     "ResultQuotesRemovedFile": "result_quotes_removed_file",
+    "PaperRunBudgetExceededError": "paper_run_budget_exceeded",
+    "paper_run_budget_exceeded": "paper_run_budget_exceeded",
     "extraction_persistence_failed": "persistence_failed",
     "validator_result_persistence_failed": "persistence_failed",
     "inline_extraction_persistence_failed": "persistence_failed",
@@ -70,16 +73,33 @@ def failure_for_event(data: Mapping[str, Any]) -> CuratorFailure:
     """Use trusted runtime codes; never expose arbitrary exception/model text."""
     category = data.get("failure_category")
     if isinstance(category, str) and category in _FAILURES:
+        if category == "paper_run_budget_exceeded":
+            raw_message = data.get("message")
+            if isinstance(raw_message, str) and raw_message.strip():
+                return replace(_FAILURES[category], message=raw_message.strip())
         return replace(_FAILURES[category], provider=data.get("provider") if data.get("provider") in {"openai", "groq", "gemini", "openrouter"} else _FAILURES[category].provider)
     if data.get("error_type") == "ToolGroupCapError":
         # This exception deliberately writes a curator-safe configuration message.
         return CuratorFailure("configuration", str(data.get("message") or "The agent exceeds its configured tool limit. Please update its configuration."), False)
     code = data.get("reason") or data.get("error_type")
+    if code in {"PaperRunBudgetExceededError", "paper_run_budget_exceeded"}:
+        raw_message = data.get("message")
+        if isinstance(raw_message, str) and raw_message.strip():
+            return replace(_FAILURES["paper_run_budget_exceeded"], message=raw_message.strip())
     return _FAILURES[_EVENT_CATEGORIES.get(code, "unknown") if isinstance(code, str) else "unknown"]
 
 
 def classify_failure(error: BaseException) -> CuratorFailure:
     """Inspect typed causes, including SDK tool wrappers, without matching prose."""
+    from .paper_run_budget import paper_run_budget_error
+
+    budget_exc = paper_run_budget_error(error)
+    if budget_exc is not None:
+        return CuratorFailure(
+            "paper_run_budget_exceeded",
+            budget_exc.curator_message,
+            False,
+        )
     refusal = reported_group_refusal(error)
     if refusal is not None:
         return failure_for_event({"error_type": type(refusal).__name__})

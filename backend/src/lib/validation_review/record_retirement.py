@@ -394,8 +394,8 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     if context.actor_type != "agent":
         raise store.HistoryAccessError("Only a review actor can retire a record in review")
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
-    if not records or len(records) > ep.policy["decision_entries"]:
-        raise ValueError("Retirements exceed configured bounds")
+    if not records:
+        raise ValueError("Retirements must name at least one record")
     if len({record["target_id"] for record in records}) != len(records):
         raise ValueError("Name each retired record once")
     for record in records:

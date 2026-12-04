@@ -322,7 +322,6 @@ def outstanding(scope, episode_id, *, cursor=None):
             "episode_id": episode_id, "ready": review_ready(manifest),
             "artifact_ready": manifest["ready"], "state": ep.state,
             "source_state_sha256": manifest["source_state_sha256"],
-            "decision_entries": ep.policy["decision_entries"],
             "group_limit": get_validation_review_source_group_records(),
             "outstanding_units": len({item["target_id"] for item in blockers if item["target_id"] is not None}),
             "outstanding_rows": len(rows), "remaining_rows": len(remaining),
@@ -766,7 +765,7 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
         "episode_id": ep.id, "artifact_id": ep.artifact_id,
         "manifest_sha256": manifest["sha256"], "source_state_sha256": manifest["source_state_sha256"],
         "ready": review_ready(manifest), "baseline": {"fact_id": "baseline", "sha256": artifact.baseline_sha},
-        "decision_entries": ep.policy["decision_entries"], "global_blockers": dict(global_blockers),
+        "global_blockers": dict(global_blockers),
         "evidence": evidence.entries, "records": records, "handles": handles, "index": index,
     }
 
@@ -792,7 +791,7 @@ def _packet_pages(body, packet_id, limit):
               "record_count": sum(1 for record in body["records"] if record["record"] is not None),
               "answer_count": sum(1 for record in body["records"] for item in record["review"]
                                   if item["review"] == "validator_answer"),
-              "decision_count": len(body["handles"]), "decision_entries": body["decision_entries"],
+              "decision_count": len(body["handles"]),
               "source_state_sha256": body["source_state_sha256"], "baseline": body["baseline"],
               "global_blockers": body["global_blockers"]}
 

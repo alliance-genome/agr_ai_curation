@@ -113,7 +113,7 @@ def test_workspace_envelope_context_keeps_all_entries_beyond_decision_command_li
                   "entries": [{"target_id": roots[0], "action": "request_revalidation", "reason": "Check all supplied context"}]})
         request_id = request.id
         ep, _ = admission.lock_episode(db, item.scope, item.ep)
-        context_episode = SimpleNamespace(id=ep.id, artifact_id=ep.artifact_id, policy={**ep.policy, "decision_entries": 1})
+        context_episode = SimpleNamespace(id=ep.id, artifact_id=ep.artifact_id, policy=dict(ep.policy))
         packet = specialist_context.assemble_in_transaction(db, item.scope, context_episode,
             operation_id="full-batch-context", entry_ids=roots, parent_decision_id=request_id,
             instructions="Use the supplied records and history", current_entries={

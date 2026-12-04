@@ -71,6 +71,11 @@ from .service import BatchService
 from .status import require_batch_document_status_transition
 
 from src.lib.openai_agents.curator_errors import classify_failure
+from src.lib.openai_agents.paper_run_budget import (
+    paper_run_budget_error,
+    paper_run_budget_scope,
+    report_paper_run_budget_exceeded,
+)
 
 logger = logging.getLogger(__name__)
 _BACKEND_ONLY_EVENT_FIELDS = {"internal"}
@@ -298,10 +303,20 @@ class BatchFlowExecutionError(RuntimeError):
         *,
         sentry_already_reported: bool = False,
         output_branches: Optional[list[dict[str, Any]]] = None,
+        preserve_saved_results: bool = False,
+        preserved_result_files: Optional[list[dict[str, Any]]] = None,
+        preserved_review_session_ids: Optional[list[str]] = None,
     ) -> None:
         super().__init__(message)
         self.sentry_already_reported = sentry_already_reported
         self.output_branches = list(output_branches or [])
+        self.preserve_saved_results = preserve_saved_results
+        self.preserved_result_files = (
+            list(preserved_result_files) if preserved_result_files else None
+        )
+        self.preserved_review_session_ids = (
+            list(preserved_review_session_ids) if preserved_review_session_ids else None
+        )
 
 
 class BatchSelectedFileUnavailableError(BatchFlowExecutionError):
@@ -309,6 +324,9 @@ class BatchSelectedFileUnavailableError(BatchFlowExecutionError):
 
 
 def _batch_failure_message(error: Exception) -> str:
+    budget_exc = paper_run_budget_error(error)
+    if budget_exc is not None:
+        return budget_exc.curator_message[:500]
     if isinstance(error, BatchFlowExecutionError):
         return str(error)[:500]
     failure = classify_failure(error)
@@ -1497,7 +1515,7 @@ def _process_single_document(
 
         # Phase 2: Execute async flow with ZERO DB session held by the processor.
         tracker.sample()
-        with reading_scope(selected_scope):
+        with reading_scope(selected_scope), paper_run_budget_scope(run_kind="batch"):
             result = asyncio.run(_run_document_until_cancelled(
                 flow=flow,
                 document_id=document_id_str,
@@ -1652,14 +1670,26 @@ def _process_single_document(
             require_batch_document_status_transition(
                 fail_doc.status, BatchDocumentStatus.FAILED
             )
+            preserve_saved = (
+                paper_run_budget_error(e) is not None
+                or bool(getattr(e, "preserve_saved_results", False))
+            )
             fail_doc.status = BatchDocumentStatus.FAILED
-            fail_doc.result_files = None
+            if preserve_saved:
+                preserved_files = getattr(e, "preserved_result_files", None)
+                if preserved_files:
+                    fail_doc.result_files = preserved_files
+                preserved_sessions = getattr(e, "preserved_review_session_ids", None)
+                if preserved_sessions:
+                    fail_doc.review_session_ids = preserved_sessions
+            else:
+                fail_doc.result_files = None
+                fail_doc.review_session_ids = None
             fail_doc.output_status = "failed"
             failure_output_branches = getattr(e, "output_branches", None)
             fail_doc.output_branches = (
                 failure_output_branches if isinstance(failure_output_branches, list) else None
             )
-            fail_doc.review_session_ids = None
             fail_doc.error_message = _batch_failure_message(e)
             fail_doc.processing_time_ms = processing_time_ms
             fail_doc.processed_at = datetime.now(timezone.utc)
@@ -1675,10 +1705,10 @@ def _process_single_document(
                 "selected_file_ids": getattr(fail_doc, "selected_file_ids", None),
                 "files_read": getattr(fail_doc, "files_read", None),
                 "skip_reason": getattr(fail_doc, "skip_reason", None),
-                "result_files": [],
+                "result_files": list(fail_doc.result_files or []) if preserve_saved else [],
                 "output_status": "failed",
                 "output_branches": fail_doc.output_branches or [],
-                "review_session_ids": None,
+                "review_session_ids": fail_doc.review_session_ids if preserve_saved else None,
                 "error_message": fail_doc.error_message,
                 "processing_time_ms": processing_time_ms,
                 "timestamp": fail_doc.processed_at.isoformat(),
@@ -1825,6 +1855,7 @@ async def _execute_flow_for_document(
     flow_failure_message: Optional[str] = None
     flow_failure_already_reported = False
     flow_failure_event_seen = False
+    flow_budget_exceeded = False
     run_trace_id: Optional[str] = None
     review_outcome = None
     from src.lib.validation_history.store import HistoryScope
@@ -1945,6 +1976,8 @@ async def _execute_flow_for_document(
                             for branch in raw_output_branches
                             if isinstance(branch, dict)
                         ]
+                    if finished_data.get("error_type") == "PaperRunBudgetExceededError":
+                        flow_budget_exceeded = True
                     if finished_data.get("status") == "failed" and not flow_failure_message:
                         flow_failure_message = str(
                             finished_data.get("failure_reason")
@@ -2001,6 +2034,13 @@ async def _execute_flow_for_document(
                         or event.get("message")
                         or "Flow execution failed."
                     )
+                    if (
+                        failure_details.get("error_type") == "PaperRunBudgetExceededError"
+                        or data.get("error_type") == "PaperRunBudgetExceededError"
+                        or failure_details.get("failure_category") == "paper_run_budget_exceeded"
+                        or data.get("failure_category") == "paper_run_budget_exceeded"
+                    ):
+                        flow_budget_exceeded = True
                     if not flow_failure_event_seen:
                         flow_failure_already_reported = FlowRunOutcome.failure_reported_upstream(event)
                         flow_failure_event_seen = True
@@ -2012,7 +2052,25 @@ async def _execute_flow_for_document(
                         document_id
                     )
 
+    except asyncio.CancelledError as cancel_exc:
+        budget_exc = paper_run_budget_error(cancel_exc)
+        if budget_exc is None:
+            raise
+        report_paper_run_budget_exceeded(budget_exc, run_kind="batch")
+        error_event = {
+            "type": "BATCH_DOCUMENT_ERROR",
+            "batch_id": batch_id,
+            "document_id": document_id,
+            "session_id": session_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "details": {"error": _batch_failure_message(budget_exc)},
+        }
+        broadcaster.publish_sync(batch_uuid, error_event)
+        raise budget_exc from None
     except Exception as e:
+        budget_exc = paper_run_budget_error(e)
+        if budget_exc is not None:
+            report_paper_run_budget_exceeded(budget_exc, run_kind="batch")
         db_error = _find_sqlalchemy_error(e)
         if db_error is not None:
             logger.error(
@@ -2045,10 +2103,15 @@ async def _execute_flow_for_document(
     if flow_failure_message:
         # A late flow error invalidates any earlier output event; do not return
         # a partial file or review handoff as a successful batch document.
+        # For paper-run budget stops, mark FAILED while preserving earlier saved work.
+        preserved_sessions = review_session_ids or pending_review_session_ids
         raise BatchFlowExecutionError(
             flow_failure_message,
             sentry_already_reported=flow_failure_already_reported,
             output_branches=flow_output_branches,
+            preserve_saved_results=flow_budget_exceeded,
+            preserved_result_files=result_files if flow_budget_exceeded else None,
+            preserved_review_session_ids=preserved_sessions if flow_budget_exceeded else None,
         )
 
     if (

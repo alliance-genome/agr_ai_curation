@@ -790,7 +790,7 @@ async def test_reconsideration_uses_saved_binding_and_durable_queued_work(
         admission.status(item.scope, item.ep)["budgets"][0]["remaining"][
             "extra_attempts"
         ]
-        == 15
+        is None
     )
     assert not admission.status(item.scope, item.ep)["ready"]
 
@@ -1581,7 +1581,7 @@ def test_live_outstanding_scan_covers_eighty_records_while_earlier_pages_complet
     while True:
         page = reads.outstanding(item.scope, item.ep, cursor=cursor)
         assert reads._wire_size(page) <= 3500
-        assert page["decision_entries"] == 100
+        assert "decision_entries" not in page
         assert not page["ready"]
         assert page["rows"]
         entries = []

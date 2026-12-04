@@ -863,6 +863,9 @@ class FanoutExtraction:
         except BaseException as error:
             if failed_writer is None:
                 stop_reason = "cancelled" if isinstance(error, asyncio.CancelledError) else "interrupted"
+            from .paper_run_budget import raise_if_paper_run_budget_exceeded
+            if isinstance(error, asyncio.CancelledError):
+                raise_if_paper_run_budget_exceeded()
             raise
         finally:
             stop_started = asyncio.get_running_loop().time()
@@ -880,11 +883,16 @@ class FanoutExtraction:
                 for view in self._chunk_views.values():
                     if not view.done():
                         view.cancel()
+                from .paper_run_budget import PaperRunBudgetExceededError
                 seen = {id(primary)}
                 for task in tasks:
                     if task.done() and not task.cancelled():
                         error = task.exception()
-                        if isinstance(error, Exception) and id(error) not in seen:
+                        if (
+                            isinstance(error, Exception)
+                            and not isinstance(error, PaperRunBudgetExceededError)
+                            and id(error) not in seen
+                        ):
                             seen.add(id(error))
                             _report_discarded_writer_failure(
                                 error, message="Additional fan-out writer failed",

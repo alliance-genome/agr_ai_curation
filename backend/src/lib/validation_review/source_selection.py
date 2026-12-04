@@ -93,8 +93,6 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
     if (not field_paths and not evidence_ids or len(field_paths) != len(set(field_paths))
             or len(evidence_ids) != len(set(evidence_ids)) or not set(field_paths).issubset(offered)):
         raise store.HistoryConflict("Selection must name distinct proposed fields or evidence")
-    if len(field_paths) > ep.policy["decision_entries"] or len(evidence_ids) > ep.policy["evidence_refs"]:
-        raise ValueError("Source selection exceeds configured request bounds")
     evidence = {item["record"]["evidence_record_id"]: item["record"] for item in body["evidence"]}
     required = {ref for path in field_paths for ref in offered[path].evidence_record_ids}
     if not set(evidence_ids).issubset(evidence) or not required.issubset(evidence_ids):

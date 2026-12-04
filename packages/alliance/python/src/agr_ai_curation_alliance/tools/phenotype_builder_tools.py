@@ -63,6 +63,7 @@ from .agr_curation import (
     _builder_candidate_list,
     _search_builder_candidates,
     _ok,
+    validate_builder_patch_updates,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -165,7 +166,7 @@ class ConditionRelationInput(_StrictToolModel):
     """One ConditionRelation: a relation type plus its experimental conditions."""
 
     condition_relation_type: StrictStr
-    conditions: List[ExperimentalConditionInput] = Field(min_length=1, max_length=20)
+    conditions: List[ExperimentalConditionInput] = Field(min_length=1)
 
     @field_validator("condition_relation_type")
     @classmethod
@@ -234,10 +235,9 @@ class PhenotypeStageInput(_StrictToolModel):
     pending_ref_id: StrictStr
     phenotype_annotation_object: StrictStr
     rationale: StrictStr
-    evidence_record_ids: List[StrictStr] = Field(min_length=1, max_length=20)
+    evidence_record_ids: List[StrictStr] = Field(min_length=1)
     source_mentions: List[StrictStr] = Field(
         min_length=1,
-        max_length=20,
         description=(
             "Exact short paper phrases that name or anchor this finding; "
             "validators use them for lookup and disambiguation context, while "
@@ -284,7 +284,7 @@ class PhenotypeStageInput(_StrictToolModel):
     # validator decides each one. Optional + sparse — staged only when the paper explicitly states
     # experimental conditions.
     condition_relations: List[ConditionRelationInput] = Field(
-        default_factory=list, max_length=20
+        default_factory=list
     )
     negated: Optional[StrictBool] = None
 
@@ -347,10 +347,10 @@ class PhenotypePatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
     string_value: Optional[StrictStr] = None
     bool_value: Optional[StrictBool] = None
-    string_list_value: Optional[List[StrictStr]] = Field(default=None, max_length=20)
+    string_list_value: Optional[List[StrictStr]] = Field(default=None)
     # Nested ConditionRelation patch payload (only used when field_path == condition_relations).
     condition_relations_value: Optional[List[ConditionRelationInput]] = Field(
-        default=None, max_length=20
+        default=None
     )
 
     @field_validator("field_path")
@@ -373,7 +373,14 @@ class PhenotypePatchUpdateInput(_StrictToolModel):
 class PhenotypePatchInput(_StrictToolModel):
     candidate_id: StrictStr
     pending_ref_id: StrictStr
-    updates: List[PhenotypePatchUpdateInput] = Field(min_length=1, max_length=25)
+    updates: List[PhenotypePatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[PhenotypePatchUpdateInput]
+    ) -> List[PhenotypePatchUpdateInput]:
+        return list(validate_builder_patch_updates(value))
 
 
 class PhenotypeDiscardInput(_StrictToolModel):

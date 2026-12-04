@@ -75,9 +75,46 @@ logger = logging.getLogger(__name__)
 
 BULK_SYMBOL_SOFT_CAP_ENV = "AGR_BULK_SYMBOL_SOFT_CAP"
 BULK_SYMBOL_SOFT_CAP_DEFAULT = 40
+_BUILDER_PATCH_MAX_UPDATES_ENV = "BUILDER_PATCH_MAX_UPDATES"
+_BUILDER_PATCH_MAX_UPDATES_DEFAULT = 50
 _ALLELE_FUZZY_SIMILARITY_THRESHOLD = float(
     os.getenv("AGR_ALLELE_FUZZY_SIMILARITY_THRESHOLD", "0.35")
 )
+
+
+def get_builder_patch_max_updates() -> int:
+    """Maximum field updates accepted by a single builder patch_* tool call.
+
+    Controlled by BUILDER_PATCH_MAX_UPDATES (positive integer, default 50).
+    Read dynamically from os.getenv because isolated package processes cannot
+    import the backend config module.
+    """
+    raw = os.getenv(
+        _BUILDER_PATCH_MAX_UPDATES_ENV,
+        str(_BUILDER_PATCH_MAX_UPDATES_DEFAULT),
+    ).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{_BUILDER_PATCH_MAX_UPDATES_ENV} must be a positive integer"
+        ) from exc
+    if value < 1:
+        raise ValueError(
+            f"{_BUILDER_PATCH_MAX_UPDATES_ENV} must be a positive integer"
+        )
+    return value
+
+
+def validate_builder_patch_updates(updates: Sequence[Any]) -> Sequence[Any]:
+    """Enforce BUILDER_PATCH_MAX_UPDATES on a builder patch_* updates list."""
+    limit = get_builder_patch_max_updates()
+    if len(updates) > limit:
+        raise ValueError(
+            f"updates must contain at most {limit} entries per call "
+            f"(configured by {_BUILDER_PATCH_MAX_UPDATES_ENV})"
+        )
+    return updates
 
 
 class AgrQueryResult(BaseModel):
@@ -262,7 +299,7 @@ class ConditionRelationInput(_StrictToolModel):
     """One ConditionRelation: a relation type plus its experimental conditions."""
 
     condition_relation_type: StrictStr
-    conditions: List[ExperimentalConditionInput] = Field(min_length=1, max_length=20)
+    conditions: List[ExperimentalConditionInput] = Field(min_length=1)
 
     @field_validator("condition_relation_type")
     @classmethod
@@ -363,7 +400,7 @@ class GeneExpressionPatchUpdateInput(_StrictToolModel):
         description="The paper's own wording, required for a controlled field; null otherwise."
     )
     proposed_curie: Optional[StrictStr] = Field(description=_PROPOSED_CURIE_DESCRIPTION)
-    evidence_record_ids: Optional[List[StrictStr]] = Field(min_length=1, max_length=20)
+    evidence_record_ids: Optional[List[StrictStr]] = Field(min_length=1)
 
     @model_validator(mode="after")
     def _validate_update_shape(self) -> "GeneExpressionPatchUpdateInput":
@@ -406,19 +443,19 @@ class GeneExpressionPatchUpdateInput(_StrictToolModel):
 class GeneExpressionStageInput(_StrictToolModel):
     negated: StrictBool
     pending_ref_id: StrictStr
-    evidence_record_ids: List[StrictStr] = Field(min_length=1, max_length=20)
+    evidence_record_ids: List[StrictStr] = Field(min_length=1)
     where_expressed_statement: StrictStr
     rationale: StrictStr
     data_provider: StrictStr
     subject: GeneExpressionSubjectInput
     reference: GeneExpressionReferenceInput
-    controlled_fields: List[GeneExpressionControlledFieldInput] = Field(min_length=1, max_length=20)
+    controlled_fields: List[GeneExpressionControlledFieldInput] = Field(min_length=1)
     # Nested experimental conditions. Each ConditionRelation carries a relation type plus its
     # grounded ExperimentalCondition components; the engine fans out per condition and the composite
     # validator decides each one. Sparse — pass null/[] when the paper states no conditions. Declared
     # required-but-nullable (no default) for strict-schema compatibility (see ExperimentalConditionInput).
     condition_relations: Optional[List[ConditionRelationInput]] = Field(
-        default=None, max_length=20
+        default=None
     )
 
     @field_validator("pending_ref_id", "where_expressed_statement", "data_provider")
@@ -435,7 +472,14 @@ class GeneExpressionStageInput(_StrictToolModel):
 class GeneExpressionPatchInput(_StrictToolModel):
     candidate_id: StrictStr
     pending_ref_id: StrictStr
-    updates: List[GeneExpressionPatchUpdateInput] = Field(min_length=1, max_length=25)
+    updates: List[GeneExpressionPatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GeneExpressionPatchUpdateInput]
+    ) -> List[GeneExpressionPatchUpdateInput]:
+        return list(validate_builder_patch_updates(value))
 
 
 class GeneExpressionDiscardInput(_StrictToolModel):
@@ -4063,13 +4107,13 @@ def _search_builder_candidates(
 def _stage_gene_expression_observation_impl(
     negated: StrictBool,
     pending_ref_id: str,
-    evidence_record_ids: Annotated[List[str], Field(min_length=1, max_length=20)],
+    evidence_record_ids: Annotated[List[str], Field(min_length=1)],
     where_expressed_statement: str,
     rationale: str,
     data_provider: str,
     subject: GeneExpressionSubjectInput,
     reference: GeneExpressionReferenceInput,
-    controlled_fields: Annotated[List[GeneExpressionControlledFieldInput], Field(min_length=1, max_length=20)],
+    controlled_fields: Annotated[List[GeneExpressionControlledFieldInput], Field(min_length=1)],
     condition_relations: Optional[List[ConditionRelationInput]] = None,
 ) -> AgrQueryResult:
     """Stage one gene-expression observation candidate through the builder workspace.
@@ -4200,7 +4244,7 @@ def _stage_gene_expression_observation_impl(
 def _patch_gene_expression_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: Annotated[List[GeneExpressionPatchUpdateInput], Field(min_length=1, max_length=25)],
+    updates: Annotated[List[GeneExpressionPatchUpdateInput], Field(min_length=1)],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged gene-expression observation.
 

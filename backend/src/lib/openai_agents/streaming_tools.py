@@ -14,6 +14,10 @@ immediately, allowing real-time visibility into specialist agent activity.
 """
 
 
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudgetExceededError,
+    raise_if_paper_run_budget_exceeded,
+)
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import copy
 import asyncio
@@ -3953,10 +3957,11 @@ async def _dispatch_domain_envelope_validators_for_chat(
             CurationExtractionResultRecord,
             CurationExtractionSourceKind,
         )
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         logger.warning(
             "Domain-envelope chat validation unavailable for %s: %s",
             specialist_name,
@@ -4310,11 +4315,12 @@ async def _dispatch_domain_envelope_validators_for_chat(
             output_type_name=getattr(expected_output_type, "__name__", "response"),
             message=str(exc),
         ) from exc
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         raise_if_document_read_failed(exc)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         logger.warning(
             "Domain-envelope chat validation failed for %s: %s",
             specialist_name,
@@ -6454,12 +6460,13 @@ async def _stream_specialist(
                             message=error_message
                         )
 
-                except BenchmarkInvocationBudgetExceeded:
+                except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
                     raise
                 except SpecialistOutputError:
                     # Re-raise our custom error
                     raise
                 except Exception as e:
+                    raise_if_paper_run_budget_exceeded()
                     # Retry mechanism itself failed
                     logger.error(
                         "%s retry mechanism error: %s",

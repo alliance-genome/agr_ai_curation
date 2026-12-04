@@ -71,14 +71,13 @@ def create_scope(
     if kind == "discovered_batch" and parent_id:
         raise ValueError("A discovered batch is a root review scope")
     limits = ReviewLimits.configured()
-    extras = limits.extra_per_batch if kind in {"batch", "discovered_batch"} else limits.extra_per_run
     contract = {
         "document_id": history_scope.document_id if kind in {"document_run", "discovered_document_run"} else None,
         "targets": targets,
         "episodes": episodes,
         "policy": limits.snapshot(),
         "allowances": limits.allowances(
-            targets=targets, episodes=episodes, extras=extras
+            targets=targets, episodes=episodes
         ),
     }
     with store.SessionLocal.begin() as db:
@@ -97,7 +96,7 @@ def create_scope(
                 **contract,
                 "policy": inherited.snapshot(),
                 "allowances": inherited.allowances(
-                    targets=targets, episodes=episodes, extras=inherited.extra_per_run
+                    targets=targets, episodes=episodes
                 ),
             }
         elif kind == "document_run":
@@ -260,7 +259,7 @@ def attach_episode(
             coverage = db.get(Coverage, artifact_id)
             if coverage is not None:
                 raise store.HistoryConflict("Artifact coverage already belongs to a review operation")
-            credits = policy.allowances(targets=len(targets), episodes=1, extras=0)
+            credits = policy.allowances(targets=len(targets), episodes=1)
             db.add(Coverage(
                 artifact_id=artifact_id, episode_id=episode_id, scope_id=run.id,
                 targets=sorted(targets), allowances=credits,
@@ -312,10 +311,6 @@ def attach_episode(
             allowances=policy.allowances(
                 targets=len(targets),
                 episodes=1,
-                # Explicit split/add contributions may add binding targets.
-                # Keep the existing shared document ceiling available; per-target
-                # ancestry and parent charges independently prevent any refill.
-                extras=policy.extra_per_run if targets else 0,
             ),
             charged={},
             state="open",

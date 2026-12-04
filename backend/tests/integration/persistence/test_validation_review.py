@@ -55,7 +55,7 @@ def expire(work_id):
 
 
 def test_concurrent_reservation_cannot_overspend(scope, monkeypatch):
-    monkeypatch.setenv("VALIDATION_REVIEW_EXTRA_PER_RUN", "1")
+    monkeypatch.setenv("VALIDATION_REVIEW_REVIEWER_TOOLS", "1")
     _, ep, _ = admitted(scope)
 
     def reserve(_):
@@ -64,23 +64,23 @@ def test_concurrent_reservation_cannot_overspend(scope, monkeypatch):
                 scope,
                 ep,
                 operation_id=uuid4().hex,
-                charges={"extra_attempts": 1},
+                charges={"reviewer_tools": 1},
                 request={},
             )
         except a.ReviewStopped as exc:
-            assert exc.resource == "extra_attempts"
+            assert exc.resource == "reviewer_tools"
             return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(reserve, range(2)))
     assert sum(value is not None for value in results) == 1
-    assert a.status(scope, ep)["budgets"][-1]["remaining"]["extra_attempts"] == 0
+    assert a.status(scope, ep)["budgets"][-1]["remaining"]["reviewer_tools"] == 0
 
 
 def test_scope_retry_freezes_policy_across_config_change(scope, monkeypatch):
     operation = uuid4().hex
     _, _, sid = admitted(scope, operation=operation)
-    monkeypatch.setenv("VALIDATION_REVIEW_EXTRA_PER_RUN", "200")
+    monkeypatch.setenv("VALIDATION_REVIEW_INSTRUCTION_CHARS", "12000")
     assert (
         a.create_scope(
             scope, operation_id=operation, kind="document_run", targets=1, episodes=1
@@ -393,7 +393,7 @@ def test_parent_quota_is_shared_by_document_artifacts_and_cannot_be_inflated(
 ):
     from dataclasses import replace
 
-    monkeypatch.setenv("VALIDATION_REVIEW_EXTRA_PER_RUN", "1")
+    monkeypatch.setenv("VALIDATION_REVIEW_REVIEWER_TOOLS", "1")
     parent = a.create_scope(
         scope,
         operation_id=uuid4().hex,
@@ -404,9 +404,10 @@ def test_parent_quota_is_shared_by_document_artifacts_and_cannot_be_inflated(
     other_scope = replace(scope, session_id=uuid4().hex)
     _, ep1, _ = admitted(scope, parent=parent)
     _, ep2, _ = admitted(other_scope, parent=parent)
-    queue(scope, ep1)
+    a.reserve(scope, ep1, operation_id=uuid4().hex, charges={"reviewer_tools": 1}, request={})
+    a.reserve(other_scope, ep2, operation_id=uuid4().hex, charges={"reviewer_tools": 1}, request={})
     with pytest.raises(a.ReviewStopped, match="budget_exhausted"):
-        queue(other_scope, ep2)
+        a.reserve(other_scope, ep2, operation_id=uuid4().hex, charges={"reviewer_tools": 1}, request={})
     with pytest.raises(h.HistoryConflict, match="parent coverage"):
         a.create_scope(
             scope,
@@ -1161,16 +1162,17 @@ def test_32_target_run_shares_16_extra_allowance_across_two_episodes(scope):
         charges={"extra_attempts": 16},
         request={},
     )
-    with pytest.raises(a.ReviewStopped, match="budget_exhausted"):
-        a.reserve(
-            scope,
-            episodes[1],
-            operation_id="seventeenth",
-            charges={"extra_attempts": 1},
-            request={},
-        )
+    # Whole-review extra_per_run ceiling is retired: >16 extra attempts succeed
+    # while per-target attempts_per_target remains enforced separately.
+    a.reserve(
+        scope,
+        episodes[1],
+        operation_id="seventeenth",
+        charges={"extra_attempts": 1},
+        request={},
+    )
     remaining = a.status(scope, episodes[1])["budgets"][0]["remaining"]
-    assert remaining["extra_attempts"] == 0
+    assert remaining["extra_attempts"] is None
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -1354,7 +1356,7 @@ def test_late_answer_reopens_public_review_without_refilling_budgets(
 
 
 def test_discovered_coverage_preserves_shared_extra_cap_and_frozen_policy(scope, monkeypatch):
-    """Discovering more extraction artifacts never replenishes retries already spent."""
+    """Discovering more extraction artifacts keeps frozen policy and uncapped extra attempts."""
     sid = a.create_scope(scope, operation_id="chat-turn", kind="discovered_document_run", targets=0, episodes=0)
     episodes = []
     for index in range(17):
@@ -1366,21 +1368,269 @@ def test_discovered_coverage_preserves_shared_extra_cap_and_frozen_policy(scope,
             assert list(pool.map(lambda _: a.attach_episode(scope, artifact_id=aid,
                 episode_id=ep, scope_id=sid), range(2))) == [ep, ep]
         episodes.append(ep)
-        if index < 16:
-            a.reserve(scope, ep, operation_id="retry", charges={"extra_attempts": 1}, request={})
-        else:
-            with pytest.raises(a.ReviewStopped, match="budget_exhausted"):
-                a.reserve(scope, ep, operation_id="retry", charges={"extra_attempts": 1}, request={})
+        a.reserve(scope, ep, operation_id="retry", charges={"extra_attempts": 1}, request={})
         if index == 0:
-            monkeypatch.setenv("VALIDATION_REVIEW_EXTRA_PER_RUN", "999")
+            monkeypatch.setenv("VALIDATION_REVIEW_INSTRUCTION_CHARS", "12345")
     from src.models.sql.validation_review import ValidationReviewCoverage, ValidationReviewScope
     with h.SessionLocal() as db:
         rows = db.scalars(select(ValidationReviewCoverage).where(ValidationReviewCoverage.scope_id == sid)).all()
         assert len(rows) == 17
-        assert all(row.allowances["extra_attempts"] == 0 for row in rows)
-        assert db.get(ValidationReviewScope, sid).contract["allowances"]["extra_attempts"] == 16
+        assert all(row.allowances["extra_attempts"] is None for row in rows)
+        scope_row = db.get(ValidationReviewScope, sid)
+        assert scope_row.contract["allowances"]["extra_attempts"] is None
+        assert scope_row.contract["policy"]["instruction_chars"] == 8000
     remaining = a.status(scope, episodes[-1])["budgets"][0]["remaining"]
-    assert remaining["extra_attempts"] == 0
+    assert remaining["extra_attempts"] is None
+
+
+def test_over_100_decisions_and_over_100_evidence_refs_succeed_without_whole_review_ceilings(
+    scope, monkeypatch
+):
+    """Retiring VALIDATION_REVIEW_DECISION_ENTRIES and VALIDATION_REVIEW_EVIDENCE_REFS lets large papers complete in one call."""
+    from types import SimpleNamespace
+    from src.lib.validation_history import selections
+    from src.lib.validation_review import decisions as decisions_module
+    from src.lib.validation_review import scheduling
+    from src.lib.validation_review.decisions import ReviewContext, record_decisions
+    from src.models.sql.validation_history import ValidationFact
+    from src.models.sql.validation_review import ValidationReviewWork as Work
+
+    count = 105
+    aid = h.capture_baseline(
+        scope,
+        producer_id="large-paper",
+        subject_kind="extracted",
+        typed={"items": list(range(count))},
+        normalized={"items": list(range(count))},
+        provenance={},
+    )
+    targets = [
+        h.register_target(
+            scope, aid, identity=f"target:{idx}", original={"binding_id": "fixture"}
+        )
+        for idx in range(count)
+    ]
+    ep = selections.start_episode(
+        scope,
+        aid,
+        episode={
+            "episode_id": uuid4().hex,
+            "reason": "Large paper extraction",
+            "obligations": [
+                {"target_id": tid, "mode": "validation", "binding_id": "fixture"}
+                for tid in targets
+            ],
+        },
+    )
+    sid = a.create_scope(
+        scope, operation_id=uuid4().hex, kind="document_run", targets=count, episodes=1
+    )
+    a.attach_episode(scope, artifact_id=aid, episode_id=ep, scope_id=sid)
+
+    # Record and complete initial validation attempts for all 105 targets.
+    wids = scheduling.initial(
+        scope,
+        ep,
+        [
+            {
+                "operation_id": f"init-{idx}",
+                "requests": [
+                    {
+                        "target_id": tid,
+                        "binding_id": "fixture",
+                        "review_episode_id": ep,
+                        "request": {"evidence": f"ev-{idx}"},
+                    }
+                ],
+                "receipt": {"agent_key": "fixture"},
+            }
+            for idx, tid in enumerate(targets)
+        ],
+    )
+    attempt_ids = []
+    with h.SessionLocal() as db:
+        for wid in wids:
+            attempt_ids.append(db.get(Work, wid).payload["invocation"]["attempt_ids"][0])
+    for idx, att_id in enumerate(attempt_ids):
+        h.complete_attempt(
+            scope,
+            aid,
+            att_id,
+            state="completed",
+            result={"value": f"proposed-{idx}"},
+            diagnostics={},
+        )
+
+    def _decide_only(db, hscope, *, checkpoint_request, episode_id, operation_id, actor, entries):
+        selections.decide_episode_in_transaction(
+            db,
+            hscope,
+            aid,
+            episode_id=episode_id,
+            operation_id=operation_id,
+            actor=actor,
+            entries=entries,
+        )
+        return (
+            SimpleNamespace(metadata={"selected_projection": {"publication_id": "pub-105"}}),
+            {"ready": False, "obligations": [], "blockers": []},
+            SimpleNamespace(revision=1),
+        )
+
+    monkeypatch.setattr(decisions_module, "publish_decisions_in_transaction", _decide_only)
+    checkpoint_stub = SimpleNamespace(
+        envelope=SimpleNamespace(metadata={"validation_history": {"artifact_id": aid}})
+    )
+
+    # Record 105 review decisions in ONE atomic call (formerly blocked at 100).
+    context = ReviewContext(scope, ep, "reviewer")
+    decision_entries = [
+        {
+            "target_id": tid,
+            "decision_unit_id": tid,
+            "logical_attempt_id": att_id,
+            "expected_version": 0,
+            "action": "reject",
+            "reason": "Needs follow-up check",
+        }
+        for tid, att_id in zip(targets, attempt_ids, strict=True)
+    ]
+    assert len(decision_entries) == count
+    decision_res = record_decisions(
+        context,
+        checkpoint_request=checkpoint_stub,
+        operation_id="reject-all-105",
+        entries=decision_entries,
+    )
+    assert len(decision_res["applied"]) == count
+    parent_decision_id = decision_res["decision_id"]
+    with h.SessionLocal() as db:
+        assert (
+            db.scalar(
+                select(ValidationFact.id).where(ValidationFact.id == parent_decision_id)
+            )
+            == parent_decision_id
+        )
+        baseline_sha = h._artifact(db, aid, scope).baseline_sha
+
+    # Request reconsideration naming all 105 targets (>16 per-run, >64 per-batch)
+    # AND 105 evidence refs (>100) in ONE call.
+    evidence_refs = [{"fact_id": "baseline", "sha256": baseline_sha} for _ in range(count)]
+    wid = scheduling.reconsider(
+        context,
+        operation_id="reconsider-all-105",
+        parent_decision_id=parent_decision_id,
+        target_ids=targets,
+        instructions="Recheck all 105 targets with full evidence",
+        evidence_refs=evidence_refs,
+    )
+    assert wid
+    # Per-target attempts_per_target=2 is STILL enforced: a 3rd attempt on targets[0] stops.
+    with pytest.raises(a.ReviewStopped) as exc_info:
+        scheduling.reconsider(
+            context,
+            operation_id="third-attempt-blocked",
+            parent_decision_id=parent_decision_id,
+            target_ids=[targets[0]],
+            instructions="Third attempt should stop at attempts_per_target=2",
+            evidence_refs=[],
+        )
+    assert exc_info.value.reason == "scientific_attempts_exhausted"
+
+
+def test_migration_f2247a1b2c3d_strips_retired_policy_keys_from_existing_rows(scope):
+    """Pre-existing scopes/episodes carrying retired whole-review ceiling keys deserialize after migration."""
+    import importlib.util
+    from pathlib import Path
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from sqlalchemy import text
+    from src.lib.validation_review.policy import ReviewLimits
+    from src.models.sql.validation_review import (
+        ValidationReviewEpisode,
+        ValidationReviewScope,
+    )
+
+    aid, ep, sid = admitted(scope)
+    legacy_keys = {
+        "extra_per_run": 16,
+        "extra_per_batch": 64,
+        "decision_entries": 100,
+        "evidence_refs": 100,
+    }
+    with h.SessionLocal.begin() as db:
+        # Simulate pre-upgrade persisted rows written before f2247a1b2c3d.
+        db.execute(
+            text(
+                "ALTER TABLE validation_review_scopes "
+                "DISABLE TRIGGER protect_validation_review_scopes"
+            )
+        )
+        db.execute(
+            text(
+                "ALTER TABLE validation_review_episodes "
+                "DISABLE TRIGGER protect_validation_review_episodes"
+            )
+        )
+        try:
+            scope_row = db.get(ValidationReviewScope, sid)
+            ep_row = db.get(ValidationReviewEpisode, ep)
+            assert scope_row is not None and ep_row is not None
+            scope_row.contract = {
+                **scope_row.contract,
+                "policy": {**scope_row.contract["policy"], **legacy_keys},
+                "allowances": {**scope_row.contract["allowances"], "extra_attempts": 16},
+            }
+            ep_row.policy = {**ep_row.policy, **legacy_keys}
+            ep_row.allowances = {**ep_row.allowances, "extra_attempts": 16}
+            db.flush()
+        finally:
+            db.execute(
+                text(
+                    "ALTER TABLE validation_review_scopes "
+                    "ENABLE TRIGGER protect_validation_review_scopes"
+                )
+            )
+            db.execute(
+                text(
+                    "ALTER TABLE validation_review_episodes "
+                    "ENABLE TRIGGER protect_validation_review_episodes"
+                )
+            )
+
+    migration_path = (
+        Path(__file__).resolve().parents[3]
+        / "alembic"
+        / "versions"
+        / "f2247a1b2c3d_retire_whole_review_ceiling_policy_keys.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_f2247a1b2c3d", migration_path)
+    assert spec is not None and spec.loader is not None
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    with h.SessionLocal.begin() as db:
+        conn = db.connection()
+        ctx = MigrationContext.configure(conn)
+        orig_op = mig.op
+        mig.op = Operations(ctx)
+        try:
+            mig.upgrade()
+        finally:
+            mig.op = orig_op
+
+    with h.SessionLocal() as db:
+        scope_row = db.get(ValidationReviewScope, sid)
+        ep_row = db.get(ValidationReviewEpisode, ep)
+        assert scope_row is not None and ep_row is not None
+        for key in legacy_keys:
+            assert key not in scope_row.contract["policy"]
+            assert key not in ep_row.policy
+        assert scope_row.contract["allowances"]["extra_attempts"] is None
+        assert ep_row.allowances["extra_attempts"] is None
+        # Deserialization into ReviewLimits succeeds cleanly
+        assert isinstance(ReviewLimits(**scope_row.contract["policy"]), ReviewLimits)
+        assert isinstance(ReviewLimits(**ep_row.policy), ReviewLimits)
 
 
 def test_curator_can_grant_new_bounded_round_without_erasing_usage(scope, monkeypatch):

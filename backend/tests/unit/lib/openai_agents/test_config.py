@@ -65,9 +65,11 @@ from src.lib.openai_agents.config import (
     get_pdf_no_job_orphan_repair_timeout_seconds,
     get_pdf_no_job_orphan_threshold_seconds,
     get_pdf_upload_max_page_count,
+    get_builder_patch_max_updates,
     get_model_for_agent,
+    get_paper_run_max_cost_usd,
+    get_paper_run_max_wall_seconds,
     get_sentry_log_event_level,
-    get_supervisor_specialist_deadline_seconds,
     get_weaviate_search_hybrid_alpha,
     get_weaviate_search_initial_limit,
     get_weaviate_search_mmr_enabled,
@@ -139,23 +141,52 @@ def test_agent_studio_openai_limits_are_env_backed_and_positive(
     assert getter() == 1
 
 
-def test_supervisor_specialist_deadline_is_env_configured_and_positive(monkeypatch):
-    monkeypatch.delenv("SUPERVISOR_SPECIALIST_DEADLINE_SECONDS", raising=False)
-    assert get_supervisor_specialist_deadline_seconds() == 3600.0
+def test_paper_run_safety_limits_and_builder_patch_cap_are_env_configured(monkeypatch):
+    from src.lib.openai_agents import config
 
-    monkeypatch.setenv("SUPERVISOR_SPECIALIST_DEADLINE_SECONDS", "12.5")
-    assert get_supervisor_specialist_deadline_seconds() == 12.5
+    assert not hasattr(config, "get_supervisor_specialist_deadline_seconds")
 
-    monkeypatch.setenv("SUPERVISOR_SPECIALIST_DEADLINE_SECONDS", "0")
-    assert get_supervisor_specialist_deadline_seconds() == 0.1
+    monkeypatch.delenv("PAPER_RUN_MAX_WALL_SECONDS", raising=False)
+    monkeypatch.delenv("PAPER_RUN_MAX_COST_USD", raising=False)
+    monkeypatch.delenv("BUILDER_PATCH_MAX_UPDATES", raising=False)
+    assert get_paper_run_max_wall_seconds() == 3600.0
+    assert get_paper_run_max_cost_usd() == 15.0
+    assert get_builder_patch_max_updates() == 50
+
+    monkeypatch.setenv("PAPER_RUN_MAX_WALL_SECONDS", "12.5")
+    monkeypatch.setenv("PAPER_RUN_MAX_COST_USD", "4.25")
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "75")
+    assert get_paper_run_max_wall_seconds() == 12.5
+    assert get_paper_run_max_cost_usd() == 4.25
+    assert get_builder_patch_max_updates() == 75
+
+    for disabled in ("", "   ", "0", "0.0"):
+        monkeypatch.setenv("PAPER_RUN_MAX_WALL_SECONDS", disabled)
+        monkeypatch.setenv("PAPER_RUN_MAX_COST_USD", disabled)
+        assert get_paper_run_max_wall_seconds() is None
+        assert get_paper_run_max_cost_usd() is None
+
+    for invalid in ("-1", "nan", "inf", "abc"):
+        monkeypatch.setenv("PAPER_RUN_MAX_WALL_SECONDS", invalid)
+        with pytest.raises(ValueError):
+            get_paper_run_max_wall_seconds()
+        monkeypatch.setenv("PAPER_RUN_MAX_COST_USD", invalid)
+        with pytest.raises(ValueError):
+            get_paper_run_max_cost_usd()
+
+    for invalid_patch in ("0", "-5", "abc", "1.5"):
+        monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", invalid_patch)
+        with pytest.raises(ValueError):
+            get_builder_patch_max_updates()
 
     workspace_root = Path("/workspace")
     if not (workspace_root / ".env.example").exists():
         workspace_root = Path(__file__).resolve().parents[5]
     env_example = (workspace_root / ".env.example").read_text(encoding="utf-8")
-    assert "SUPERVISOR_SPECIALIST_DEADLINE_SECONDS=3600" in env_example
-    assert "complete nested specialist invocation" in env_example
-    assert "Preferred Agent and\n# Flow runs are not covered" in env_example
+    assert "SUPERVISOR_SPECIALIST_DEADLINE_SECONDS" not in env_example
+    assert "PAPER_RUN_MAX_WALL_SECONDS=3600" in env_example
+    assert "PAPER_RUN_MAX_COST_USD=15.0" in env_example
+    assert "BUILDER_PATCH_MAX_UPDATES=50" in env_example
 
 
 def test_weaviate_search_defaults_match_benchmark_winner(monkeypatch):

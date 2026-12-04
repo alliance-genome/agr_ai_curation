@@ -271,8 +271,7 @@ reason, and the curator decides. A save can retire records from one packet only 
 since a retirement changes the packet's source digest.
 
 Protocol v6 asks the supervisor to read the packet once, decide every handle with a
-reason specific to each record, save in one call (more only when the decisions exceed
-`VALIDATION_REVIEW_DECISION_ENTRIES`), and send one targeted follow-up covering all
+reason specific to each record, save in one call, and send one targeted follow-up covering all
 deferred records. It states the outcomes (each record ends accepted, retired or left
 pending), that a record must be shown in the paper to answer the question, that
 reject does not remove a record, that each record gets one targeted follow-up per

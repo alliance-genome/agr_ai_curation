@@ -58,6 +58,7 @@ from agr_ai_curation_alliance.domain_packs.gene import (
 from .agr_curation import (
     AgrQueryResult,
     _builder_finalization_summary,
+    validate_builder_patch_updates,
     _builder_summary,
     _builder_candidate_list,
     _search_builder_candidates,
@@ -100,8 +101,8 @@ class GeneStageInput(_StrictToolModel):
     )
     pending_ref_id: StrictStr
     mention: StrictStr
-    evidence_record_ids: List[StrictStr] = Field(min_length=1, max_length=20)
-    identity_resolution_notes: List[StrictStr] = Field(min_length=1, max_length=20)
+    evidence_record_ids: List[StrictStr] = Field(min_length=1)
+    identity_resolution_notes: List[StrictStr] = Field(min_length=1)
     confidence: StrictStr
     rationale: StrictStr
     species: Optional[StrictStr] = None
@@ -144,7 +145,7 @@ class GeneStageInput(_StrictToolModel):
 class GenePatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
     string_value: Optional[StrictStr] = None
-    evidence_record_ids: Optional[List[StrictStr]] = Field(default=None, max_length=20)
+    evidence_record_ids: Optional[List[StrictStr]] = Field(default=None)
 
     @field_validator("field_path")
     @classmethod
@@ -158,7 +159,14 @@ class GenePatchUpdateInput(_StrictToolModel):
 class GenePatchInput(_StrictToolModel):
     candidate_id: StrictStr
     pending_ref_id: StrictStr
-    updates: List[GenePatchUpdateInput] = Field(min_length=1, max_length=25)
+    updates: List[GenePatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GenePatchUpdateInput]
+    ) -> List[GenePatchUpdateInput]:
+        return list(validate_builder_patch_updates(value))
 
 
 class GeneDiscardInput(_StrictToolModel):

@@ -23,6 +23,8 @@ FLOW_FAILURE_REASONS_REPORTED_UPSTREAM = {
     "extraction_persistence_empty_result",
     "extraction_persistence_failed",
     "extraction_persistence_partial_result",
+    "paper_run_budget_exceeded",
+    "PaperRunBudgetExceededError",
     FORMATTER_OUTPUT_FAILURE_REPORTED,
     *REPORTED_GROUP_REFUSAL_CODES,
 }

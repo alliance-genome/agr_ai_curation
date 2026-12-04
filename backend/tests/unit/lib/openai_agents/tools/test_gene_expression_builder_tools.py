@@ -202,7 +202,7 @@ def test_gene_expression_builder_tool_schemas_are_strict():
         _assert_closed_objects(schema)
 
     stage_schema = getattr(agr_curation.stage_gene_expression_observation, "params_json_schema", {})
-    assert (stage_schema["properties"]["evidence_record_ids"].get("maxItems")) == 20
+    assert "maxItems" not in stage_schema["properties"]["evidence_record_ids"]
     controlled_schema = _defs_schema(stage_schema, "GeneExpressionControlledFieldInput")
     # Extraction stages paper wording (and a paper-stated ID); it never takes a resolved value.
     assert set(controlled_schema["properties"]) == {"field_path", "mention", "proposed_curie"}

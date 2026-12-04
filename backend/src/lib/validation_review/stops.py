@@ -12,6 +12,10 @@ class ReviewInterrupted(asyncio.CancelledError):
 def review_stop(error):
     from agents import UserError, MaxTurnsExceeded
     from src.lib.openai_agents.model_context_view import ContextRecoveryError
+    from src.lib.openai_agents.paper_run_budget import paper_run_budget_error
+
+    if paper_run_budget_error(error) is not None:
+        return None
 
     seen = set()
     while error is not None and id(error) not in seen:

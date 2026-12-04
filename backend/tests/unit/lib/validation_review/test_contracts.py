@@ -11,13 +11,17 @@ def test_structural_limits_remain_but_token_pools_are_retired(monkeypatch):
     for key in ("REVIEWER_TURNS", "REVIEWER_TOOLS", "DEADLINE_SECONDS"):
         monkeypatch.delenv("VALIDATION_REVIEW_" + key, raising=False)
     policy = ReviewLimits.configured()
-    allowances = policy.allowances(targets=32, episodes=1, extras=16)
-    assert allowances == {"extra_attempts": 16, "reviewer_turns": None, "reviewer_tools": None}
+    allowances = policy.allowances(targets=32, episodes=1)
+    assert allowances == {"extra_attempts": None, "reviewer_turns": None, "reviewer_tools": None}
     assert policy.attempts_per_target == policy.extraction_attempts_per_entry == 2
+    assert not hasattr(policy, "extra_per_run")
+    assert not hasattr(policy, "extra_per_batch")
+    assert not hasattr(policy, "decision_entries")
+    assert not hasattr(policy, "evidence_refs")
     monkeypatch.setenv("VALIDATION_REVIEW_TOKENS_PER_TARGET", "1")
     monkeypatch.setenv("VALIDATION_REVIEW_WARNING_PERCENT", "65")
     changed = ReviewLimits.configured()
-    assert changed.allowances(targets=32, episodes=1, extras=16) == allowances
+    assert changed.allowances(targets=32, episodes=1) == allowances
     assert changed.warning_percent == 65
     monkeypatch.setenv("VALIDATION_REVIEW_CRITICAL_PERCENT", "60")
     with pytest.raises(ValueError):
@@ -229,8 +233,8 @@ def test_extraction_followup_limit_is_separate_and_configurable(monkeypatch):
     changed = ReviewLimits.configured()
     assert changed.extraction_attempts_per_entry == 3
     assert changed.attempts_per_target == original.attempts_per_target
-    assert changed.allowances(targets=2, episodes=1, extras=16) == original.allowances(
-        targets=2, episodes=1, extras=16
+    assert changed.allowances(targets=2, episodes=1) == original.allowances(
+        targets=2, episodes=1
     )
 
 
@@ -308,8 +312,8 @@ def test_optional_orchestration_caps_preserve_scientific_attempts(monkeypatch, r
     policy = ReviewLimits.configured()
     assert policy.reviewer_turns == policy.reviewer_tools == policy.deadline_seconds == expected
     assert policy.attempts_per_target == policy.extraction_attempts_per_entry == 2
-    assert policy.allowances(targets=82, episodes=2, extras=16) == {
-        "extra_attempts": 16,
+    assert policy.allowances(targets=82, episodes=2) == {
+        "extra_attempts": None,
         "reviewer_turns": None if expected is None else expected * 2,
         "reviewer_tools": None if expected is None else expected * 2,
     }
@@ -385,7 +389,7 @@ def test_protocol_v6_reads_the_packet_once_and_keeps_record_specific_reasons():
     for text in ("Call read_review_packet with no packet_id", "read every page of that packet before deciding",
                  "do not read those records or answers again", "Decide every D handle",
                  "in one record_validation_review call with the packet_id and packet_decisions",
-                 "split only when they exceed decision_entries", "reason specific to each record",
+                 "reason specific to each record",
                  "never a generic reason", "because its neighbors were acceptable",
                  "nothing in that call applies", "Never accept an answer you have not read",
                  "Matching text is not enough", "records that differ from the rest",
@@ -396,6 +400,7 @@ def test_protocol_v6_reads_the_packet_once_and_keeps_record_specific_reasons():
                  "using the exact-history tools and explicit entries"):
         assert text in protocol, text
     assert "group_limit" not in protocol and "evidence_group" not in protocol
+    assert "decision_entries" not in protocol
     for text in ("inspect previous decisions and selected prerequisites", "earlier_decisions per component",
                  "each selection it used and the answer or source that selection chose",
                  "need not trigger another validation", "judge its record on the evidence"):
@@ -488,7 +493,7 @@ def test_source_group_limit_reaches_every_deployed_service_that_sets_review_limi
         pytest.skip("Compose files are not mounted in this test image")
     for path in composes:
         text = path.read_text()
-        assert text.count("VALIDATION_REVIEW_SOURCE_GROUP_RECORDS") == text.count("VALIDATION_REVIEW_DECISION_ENTRIES") > 0
+        assert text.count("VALIDATION_REVIEW_SOURCE_GROUP_RECORDS") == text.count("VALIDATION_REVIEW_PACKET_BYTES") > 0
 
 
 # v0.11.1 to v0.11.3 targeted follow-up protocol text, pinned in saved extractor contracts.
