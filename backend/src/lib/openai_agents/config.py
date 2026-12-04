@@ -2699,6 +2699,57 @@ def get_document_file_max_pdf_bytes() -> int:
     return max(1, _get_env_int_with_fallback("DOCUMENT_FILE_MAX_PDF_BYTES", 20_000_000))
 
 
+def get_document_supplement_upload_max_bytes() -> int:
+    """Largest raw upload size, in bytes, accepted for a non-PDF manual supplement."""
+    return max(1, _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_UPLOAD_MAX_BYTES", 20_000_000))
+
+
+def get_document_supplement_zip_max_uncompressed_bytes() -> int:
+    """Maximum total uncompressed bytes allowed inside an uploaded .xlsx/.docx ZIP archive."""
+    return max(
+        1,
+        _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_ZIP_MAX_UNCOMPRESSED_BYTES", 50_000_000),
+    )
+
+
+def get_document_supplement_zip_max_ratio() -> int:
+    """Maximum uncompressed-to-compressed ratio allowed for uploaded .xlsx/.docx archives."""
+    return max(1, _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_ZIP_MAX_RATIO", 100))
+
+
+def get_document_supplement_zip_ratio_min_uncompressed_bytes() -> int:
+    """Minimum uncompressed archive size before the ZIP compression ratio guard applies."""
+    return max(
+        0,
+        _get_env_int_with_fallback(
+            "DOCUMENT_SUPPLEMENT_ZIP_RATIO_MIN_UNCOMPRESSED_BYTES", 1_048_576
+        ),
+    )
+
+
+def get_document_supplement_zip_max_entries() -> int:
+    """Maximum number of ZIP entries allowed inside an uploaded .xlsx/.docx archive."""
+    return max(1, _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_ZIP_MAX_ENTRIES", 2000))
+
+
+def get_document_supplement_max_table_rows() -> int:
+    """Maximum number of non-empty table rows converted from a single uploaded sheet/table."""
+    return max(1, _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_MAX_TABLE_ROWS", 10_000))
+
+
+def get_document_supplement_max_table_columns() -> int:
+    """Maximum number of columns converted from a single uploaded sheet/table."""
+    return max(1, _get_env_int_with_fallback("DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS", 200))
+
+
+def get_document_source_upload_timeout_seconds() -> float:
+    """HTTP timeout (seconds) when uploading a supplementary file to a document-source provider."""
+    value = _get_env_float_with_fallback("DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS", 60.0)
+    if not math.isfinite(value):
+        return 60.0
+    return max(0.1, value)
+
+
 def get_document_file_few_characters_note_below() -> int:
     """Readable characters below which a file gets the "almost no text" note (never a refusal)."""
     return max(0, _get_env_int_with_fallback("DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW", 200))

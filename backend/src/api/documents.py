@@ -25,13 +25,14 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Form,
     HTTPException,
     Path,
     Query,
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -120,7 +121,11 @@ from ..schemas.curation_workspace import (
     CurationDocumentReferenceResult,
     CurationDocumentReferenceStatus,
 )
-from ..schemas.document_files import AddFilesRequest
+from ..schemas.document_files import (
+    AddFilesRequest,
+    SupplementUploadOptionsResponse,
+    SupplementUploadResponse,
+)
 from ..schemas.documents import DocumentUpdateRequest, DocumentUpdateResponse
 from ..services.document_access import require_owned_document
 from ..services.processing_status_policy import (
@@ -2505,6 +2510,118 @@ async def add_files_to_paper_endpoint(
         tags={"document_id": str(document_uuid), "job_id": job.job_id},
     )
     return job
+
+
+async def _optional_document_source_context(
+    *,
+    request: Request,
+    user: dict[str, Any],
+):
+    """Build document-source request context without failing local-only supplement flows."""
+    from ..lib.document_sources.access import DocumentSourceRequestContext
+
+    try:
+        return await build_document_source_request_context(
+            request=request,
+            user_claims=user,
+        )
+    except DevelopmentReaderUnavailable:
+        return DocumentSourceRequestContext(
+            provider_groups=(),
+            authorized_group_ids=(),
+            bearer_kind=ProviderBearerKind.SERVICE,
+            curator_token=None,
+        )
+
+
+@router.get(
+    "/documents/{document_id}/files/upload-options",
+    response_model=SupplementUploadOptionsResponse,
+)
+async def get_supplement_upload_options_endpoint(
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+):
+    """Return manual supplement upload eligibility, allowed formats, limits, and upstream save state."""
+    from ..lib.document_files.supplement_upload import get_supplement_upload_options
+
+    document_uuid = _parse_document_uuid(document_id)
+    db_user = await provision_user_async(principal_from_claims(user))
+    context = await _optional_document_source_context(request=request, user=user)
+    options = await get_supplement_upload_options(
+        document_id=document_uuid,
+        owner_user_id=db_user.id,
+        context=context,
+    )
+    return SupplementUploadOptionsResponse.model_validate(options.to_dict())
+
+
+@router.post(
+    "/documents/{document_id}/files/upload",
+    response_model=SupplementUploadResponse,
+)
+async def upload_supplement_file_endpoint(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    file: UploadFile = File(..., description="Supplementary file to upload"),
+    save_to_provider: bool = Form(
+        default=False,
+        description="Also upload the supplement to the configured upstream document source",
+    ),
+    group_id: str | None = Form(
+        default=None,
+        description="Optional active group identifier when saving to the upstream document source",
+    ),
+    user: dict[str, Any] = get_auth_dependency(),
+):
+    """Upload a local supplementary file onto a completed owned paper.
+
+    Non-PDF formats indexed locally return HTTP 201 with ``status="ready"`` and
+    the new ``ViewerFileRef``. Local PDFs (extracted via PDFX) and upstream-converted
+    formats return HTTP 202 with ``status="processing"`` and a durable ``job``.
+    """
+    from ..lib.document_files.supplement_upload import (
+        ManualSupplementUploadError,
+        upload_manual_supplement,
+    )
+
+    document_uuid = _parse_document_uuid(document_id)
+    db_user = await provision_user_async(principal_from_claims(user))
+    effective_group_id = (group_id or "").strip() or None
+    context = await _optional_document_source_context(request=request, user=user)
+
+    try:
+        result = await upload_manual_supplement(
+            document_id=document_uuid,
+            owner_user_id=db_user.id,
+            owner_subject=db_user.auth_sub,
+            file=file,
+            save_to_provider=save_to_provider,
+            group_id=effective_group_id,
+            context=context,
+            background_tasks=background_tasks,
+        )
+        return JSONResponse(
+            status_code=result.http_status_code,
+            content=result.to_dict(),
+        )
+    except ManualSupplementUploadError as refused:
+        raise HTTPException(
+            status_code=refused.status_code,
+            detail=refused.to_http_detail(),
+        ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise_sanitized_http_exception(
+            logger,
+            status_code=500,
+            detail="Failed to upload supplementary file",
+            log_message=f"Error uploading supplement for document {document_id}",
+            exc=exc,
+        )
 
 
 @router.get("/documents/{document_id}/files/{file_id}/removal-check")

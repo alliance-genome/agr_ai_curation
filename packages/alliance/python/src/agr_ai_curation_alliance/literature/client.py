@@ -1,8 +1,9 @@
-"""ABC Literature REST client for allowed AI Curation import operations.
+"""ABC Literature REST client for allowed AI Curation import and supplement operations.
 
-The client intentionally exposes only lookup/list/download/search operations
-plus the constrained existing-reference conversion request used by ABC-backed
-imports. It never exposes Literature upload/create behavior. Conversion requests
+The client exposes lookup/list/download/search operations, the constrained
+existing-reference conversion request used by ABC-backed imports, and
+curator-authenticated supplement file uploads onto existing references
+(SCRUM-6526). It never exposes reference creation behavior. Conversion requests
 send ``overwrite_tei_md=true`` (agreed with the Blue Team on 2026-10-02,
 SCRUM-6624) so references with only legacy TEI-derived Markdown are converted
 from their main source.
@@ -52,6 +53,7 @@ class ABCLiteratureClientConfig:
     base_url: str
     auth_mode: ABCLiteratureAuthMode = ABCLiteratureAuthMode.NONE
     timeout_seconds: float = 10.0
+    upload_timeout_seconds: float = 60.0
     bearer_token: str | None = None
     cognito_token_url: str | None = None
     cognito_client_id: str | None = None
@@ -261,6 +263,103 @@ class ABCLiteratureClient:
                 "overwrite_tei_md": "true",
             },
             request_bearer_token=request_bearer_token,
+        )
+
+    async def upload_supplement_referencefile(
+        self,
+        *,
+        reference_curie: str,
+        display_name: str,
+        file_extension: str,
+        mod_abbreviation: str,
+        filename: str,
+        content: bytes,
+        content_type: str = "application/octet-stream",
+        request_bearer_token: str,
+    ) -> list[Mapping[str, Any]]:
+        """Upload a final supplementary file to an existing ABC reference (SCRUM-6526).
+
+        Requires the authenticated curator's own bearer token and never falls
+        back to configured service credentials. Omits ``pdf_type`` as required
+        by ABC for ``file_class=supplement``.
+        """
+        token = str(request_bearer_token or "").strip()
+        if not token:
+            raise ABCLiteratureConfigError(
+                "Curator bearer token is required for supplement upload"
+            )
+        normalized_curie = str(reference_curie or "").strip()
+        normalized_display = str(display_name or "").strip()
+        normalized_ext = str(file_extension or "").strip().lower().lstrip(".")
+        normalized_mod = str(mod_abbreviation or "").strip()
+        normalized_filename = str(filename or "").strip()
+        if not normalized_curie:
+            raise ABCLiteratureConfigError("reference_curie is required for supplement upload")
+        if not normalized_display:
+            raise ABCLiteratureConfigError("display_name is required for supplement upload")
+        if not normalized_ext:
+            raise ABCLiteratureConfigError("file_extension is required for supplement upload")
+        if not normalized_mod:
+            raise ABCLiteratureConfigError("mod_abbreviation is required for supplement upload")
+        if not normalized_filename:
+            raise ABCLiteratureConfigError("filename is required for supplement upload")
+        if not content:
+            raise ABCLiteratureConfigError("content must be non-empty for supplement upload")
+
+        path = "/reference/referencefile/file_upload/"
+        endpoint = f"{self._base_url}{path}"
+        headers = {"Authorization": f"Bearer {token}"}
+        params = {
+            "reference_curie": normalized_curie,
+            "display_name": normalized_display,
+            "file_extension": normalized_ext,
+            "file_class": "supplement",
+            "file_publication_status": "final",
+            "mod_abbreviation": normalized_mod,
+        }
+        try:
+            response = await self._http_client.request(
+                "POST",
+                endpoint,
+                headers=headers,
+                params=params,
+                files={"file": (normalized_filename, content, content_type)},
+                data={"metadata_file": ""},
+                timeout=httpx.Timeout(self.config.upload_timeout_seconds),
+            )
+        except httpx.TimeoutException:
+            # Do not retain a transport exception containing request headers or data.
+            raise ABCLiteratureHTTPError(
+                "ABC Literature upload request timed out",
+                status_code=504,
+                endpoint=path,
+            ) from None
+        except httpx.RequestError:
+            # Do not retain a transport exception containing request headers or data.
+            raise ABCLiteratureHTTPError(
+                "ABC Literature upload request failed",
+                status_code=502,
+                endpoint=path,
+            ) from None
+
+        if not response.is_success:
+            raise ABCLiteratureHTTPError(
+                f"ABC Literature returned HTTP {response.status_code}",
+                status_code=response.status_code,
+                endpoint=path,
+            )
+
+        payload = self._parse_json(response, path)
+        if isinstance(payload, list):
+            if not payload or not all(isinstance(item, Mapping) for item in payload):
+                raise ABCLiteratureResponseError(
+                    "file_upload response must be a non-empty JSON array of objects"
+                )
+            return list(payload)
+        if isinstance(payload, Mapping):
+            return [payload]
+        raise ABCLiteratureResponseError(
+            "file_upload response must be a JSON array of objects"
         )
 
     async def _get_json(self, path: str, **kwargs: Any) -> Mapping[str, Any]:

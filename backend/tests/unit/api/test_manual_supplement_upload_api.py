@@ -1,0 +1,673 @@
+"""Unit tests for manual supplement upload options, upload routes, and background workers."""
+
+from __future__ import annotations
+
+import io
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID, uuid4
+
+import openpyxl
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+
+from src.api import documents as documents_api
+from src.lib.document_files import supplement_upload as upload_mod
+from src.lib.document_sources.access import DocumentSourceRequestContext
+from src.lib.document_sources.file_assessment import FileCheckLimits
+from src.lib.document_sources.models import (
+    DocumentSourceLoginExpired,
+    DocumentSourceUploadRejected,
+    ProviderBearerKind,
+    SourceAccessPolicy,
+    SourceAccessScope,
+    SourceArtifact,
+    SourceArtifactFormat,
+    SourceArtifactRole,
+    SourceArtifactStatus,
+    SourceConversionFileStatus,
+    SourceConversionResult,
+    SourceConversionStatus,
+    SourceReference,
+    SourceSupplementUploadResult,
+    SupplementFileCategory,
+)
+from src.schemas.pdf_jobs import PdfJobResponse
+from src.schemas.viewer_files import ViewerFileRef
+
+
+def _make_xlsx_bytes() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    ws.append(["Identifier", "Score"])
+    ws.append(["ITEM_1", 95])
+    ws.append(["ITEM_2", 88])
+    buf = io.BytesIO()
+    wb.save(buf)
+    wb.close()
+    return buf.getvalue()
+
+
+def _make_pdf_bytes(pages: int = 2) -> bytes:
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=200, height=200)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _fake_limits() -> FileCheckLimits:
+    return FileCheckLimits(
+        max_bytes=1_000_000,
+        few_characters_below=10,
+        row_token_limit=8000,
+        count_tokens=lambda text: len(text.split()),
+        token_encoding="test",
+    )
+
+
+def _fake_job(document_id: UUID, *, job_id: UUID | None = None) -> PdfJobResponse:
+    now = datetime.now(timezone.utc)
+    return PdfJobResponse(
+        job_id=str(job_id or uuid4()),
+        document_id=str(document_id),
+        user_id=7,
+        filename="paper.pdf",
+        status="pending",
+        current_stage="pending",
+        progress_percentage=0,
+        message="Queued for background processing",
+        cancel_requested=False,
+        metadata={"job_kind": "supplement_add"},
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _build_test_client(monkeypatch) -> TestClient:
+    app = FastAPI()
+    app.include_router(documents_api.router, prefix="/api")
+
+    async def _provision(_principal: Any):
+        return SimpleNamespace(id=7, auth_sub="user-sub-7")
+
+    monkeypatch.setattr(documents_api, "provision_user_async", _provision)
+    app.dependency_overrides[documents_api.get_auth_dependency().dependency] = lambda: {
+        "sub": "user-sub-7",
+        "email": "curator@example.org",
+    }
+    return TestClient(app)
+
+
+def _snapshot(
+    *,
+    status: str = "completed",
+    live_file_count: int = 1,
+    reference_curie: str | None = "REF:1001",
+    reference_source: str | None = "imported",
+    reference_provider: str | None = "example_literature",
+    live_provider_file_ids: frozenset[str] = frozenset(),
+    removed_provider_file_ids: frozenset[str] = frozenset(),
+    has_active_job: bool = False,
+) -> upload_mod._PaperUploadSnapshot:
+    return upload_mod._PaperUploadSnapshot(
+        status=status,
+        filename="paper.pdf",
+        live_file_count=live_file_count,
+        ready_text_bytes=1000,
+        reference_curie=reference_curie,
+        reference_source=reference_source,
+        reference_provider=reference_provider,
+        live_provider_file_ids=live_provider_file_ids,
+        removed_provider_file_ids=removed_provider_file_ids,
+        has_active_job=has_active_job,
+    )
+
+
+class _FakeUploadProvider:
+    provider_id = "example_literature"
+
+    def __init__(
+        self,
+        *,
+        upload_error: Exception | None = None,
+        convertible_exts: frozenset[str] = frozenset({"pdf", "xlsx", "docx"}),
+        returned_artifact_id: str = "48001",
+    ) -> None:
+        self.upload_error = upload_error
+        self.convertible_exts = convertible_exts
+        self.returned_artifact_id = returned_artifact_id
+        self.upload_calls: list[dict[str, Any]] = []
+        self.closed = False
+
+    def supplement_file_category(self, artifact: SourceArtifact) -> SupplementFileCategory | None:
+        ext = str(artifact.metadata.get("file_extension") or "").lower()
+        if ext in self.convertible_exts:
+            return SupplementFileCategory.CONVERTIBLE
+        return SupplementFileCategory.UNSUPPORTED_TYPE
+
+    async def upload_supplement_artifact(self, **kwargs: Any) -> SourceSupplementUploadResult:
+        self.upload_calls.append(kwargs)
+        if self.upload_error is not None:
+            raise self.upload_error
+        ext = str(kwargs["file_extension"]).lower()
+        return SourceSupplementUploadResult(
+            provider=self.provider_id,
+            reference_curie=kwargs["reference_curie"],
+            group_id=kwargs["group_id"],
+            artifact=SourceArtifact(
+                provider=self.provider_id,
+                artifact_id=self.returned_artifact_id,
+                role=(
+                    SourceArtifactRole.SOURCE_PDF
+                    if ext == "pdf"
+                    else SourceArtifactRole.SOURCE_SUPPLEMENT
+                ),
+                artifact_format=(
+                    SourceArtifactFormat.PDF if ext == "pdf" else SourceArtifactFormat.UNKNOWN
+                ),
+                status=SourceArtifactStatus.AVAILABLE,
+                reference_curie=kwargs["reference_curie"],
+                display_name=kwargs["display_name"],
+                md5sum="a" * 32,
+                access_policy=SourceAccessPolicy(
+                    scope=SourceAccessScope.RESTRICTED,
+                    group_ids=(kwargs["group_id"],),
+                ),
+                metadata={
+                    "file_class": "supplement",
+                    "file_extension": ext,
+                    "file_publication_status": "final",
+                },
+            ),
+        )
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _patch_provider_env(monkeypatch, *, supported: bool = True, enabled: bool = True) -> None:
+    monkeypatch.setattr(upload_mod, "external_document_source_import_enabled", lambda: enabled)
+    monkeypatch.setattr(upload_mod, "get_document_source_provider", lambda: "example_literature")
+    monkeypatch.setattr(
+        upload_mod,
+        "get_document_source_provider_capabilities",
+        lambda _pid: {"supplement_upload": supported},
+    )
+    monkeypatch.setattr(
+        upload_mod,
+        "get_document_source_provider_metadata",
+        lambda _pid: {"short_label": "ExampleLit", "display_label": "Example Literature"},
+    )
+
+
+def test_upload_options_endpoint_reflects_reference_link_groups_and_token(monkeypatch) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+    _patch_provider_env(monkeypatch)
+
+    # 1. Curator-linked paper with sole active group & curator token -> default_checked=True.
+    monkeypatch.setattr(
+        upload_mod,
+        "_load_paper_upload_snapshot",
+        lambda *_a, **_kw: _snapshot(
+            reference_curie="REF:2002",
+            reference_source="curator_link",
+            reference_provider="example_literature",
+        ),
+    )
+
+    async def _curator_ctx(**_kw):
+        return DocumentSourceRequestContext(
+            provider_groups=("org-a-curators",),
+            authorized_group_ids=("ORG_A",),
+            bearer_kind=ProviderBearerKind.CURATOR,
+            curator_token="curator-jwt",
+        )
+
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _curator_ctx)
+    resp = client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["can_upload"] is True
+    assert body["provider_upload"]["available"] is True
+    assert body["provider_upload"]["default_checked"] is True
+    assert body["provider_upload"]["default_group"] == "ORG_A"
+    assert body["provider_upload"]["reference_curie"] == "REF:2002"
+    assert body["provider_upload"]["reference_source"] == "curator_link"
+    assert ".xlsx" in body["allowed_extensions"]
+    assert ".xls" in body["rejected_legacy_extensions"]
+
+    # 2. Paper without reference link -> can_upload=True locally, provider_upload unavailable.
+    monkeypatch.setattr(
+        upload_mod,
+        "_load_paper_upload_snapshot",
+        lambda *_a, **_kw: _snapshot(reference_curie=None, reference_source=None, reference_provider=None),
+    )
+    resp_unlinked = client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
+    assert resp_unlinked.status_code == 200
+    assert resp_unlinked.json()["can_upload"] is True
+    assert resp_unlinked.json()["provider_upload"]["available"] is False
+    assert resp_unlinked.json()["provider_upload"]["unavailable_reason"] == "no_reference_link"
+
+    # 3. Multiple active groups -> available=True, default_group=None, default_checked=False.
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+
+    async def _multi_group_ctx(**_kw):
+        return DocumentSourceRequestContext(
+            provider_groups=("org-a", "org-b"),
+            authorized_group_ids=("ORG_A", "ORG_B"),
+            bearer_kind=ProviderBearerKind.CURATOR,
+            curator_token="curator-jwt",
+        )
+
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _multi_group_ctx)
+    resp_multi = client.get(f"/api/weaviate/documents/{doc_id}/files/upload-options")
+    assert resp_multi.status_code == 200
+    assert resp_multi.json()["provider_upload"]["available"] is True
+    assert resp_multi.json()["provider_upload"]["default_group"] is None
+    assert resp_multi.json()["provider_upload"]["default_checked"] is False
+    assert resp_multi.json()["provider_upload"]["eligible_groups"] == ["ORG_A", "ORG_B"]
+
+
+def test_upload_endpoint_rejects_legacy_xls_doc_ownership_and_incomplete_paper(monkeypatch) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+
+    async def _ctx(**_kw):
+        return DocumentSourceRequestContext((), (), ProviderBearerKind.CURATOR, None)
+
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+
+    # Legacy .xls -> 422 with exact code.
+    resp_xls = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("OldTable.xls", b"legacy", "application/vnd.ms-excel")},
+    )
+    assert resp_xls.status_code == 422
+    assert resp_xls.json()["detail"]["code"] == "legacy_format_unsupported"
+    assert ".xlsx, .docx, or .pdf" in resp_xls.json()["detail"]["message"]
+
+    # Ownership error -> 404 propagated cleanly.
+    def _not_found(*_a, **_kw):
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", _not_found)
+    resp_404 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Notes.txt", b"hello world", "text/plain")},
+    )
+    assert resp_404.status_code == 404
+
+    # Incomplete paper -> 409 paper_not_completed.
+    monkeypatch.setattr(
+        upload_mod,
+        "_load_paper_upload_snapshot",
+        lambda *_a, **_kw: _snapshot(status="processing"),
+    )
+    resp_409 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Notes.txt", b"hello world", "text/plain")},
+    )
+    assert resp_409.status_code == 409
+    assert resp_409.json()["detail"]["code"] == "paper_not_completed"
+
+
+def test_upload_endpoint_local_xlsx_returns_201_ready_and_local_pdf_returns_202(
+    monkeypatch, tmp_path
+) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+    file_id = uuid4()
+
+    async def _ctx(**_kw):
+        return DocumentSourceRequestContext((), ("ORG_A",), ProviderBearerKind.CURATOR, "tok")
+
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+    monkeypatch.setattr(upload_mod, "get_connection", lambda **_kw: object())
+
+    async def _fake_commit(**kwargs: Any):
+        assert kwargs["provider_upload"] is None
+        assert kwargs["name"].extension == "xlsx"
+        return (
+            ViewerFileRef(
+                file_id=file_id,
+                role="supplement",
+                display_name="Table_S1.xlsx",
+                display_mode="text",
+                status="ready",
+                tab_order=1,
+                page_count=None,
+                content_url=None,
+                download_url=f"/api/weaviate/documents/{doc_id}/files/{file_id}/download",
+                text_url=f"/api/pdf-viewer/documents/{doc_id}/files/{file_id}/text",
+            ),
+            (),
+        )
+
+    monkeypatch.setattr(upload_mod, "_commit_text_supplement_sync", _fake_commit)
+    resp_xlsx = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+        data={"save_to_provider": "false"},
+    )
+    assert resp_xlsx.status_code == 201
+    payload = resp_xlsx.json()
+    assert payload["status"] == "ready"
+    assert payload["saved_to_provider"] is False
+    assert payload["conversion_source"] == "local_markdown"
+    assert payload["file"]["file_id"] == str(file_id)
+    assert payload["file"]["page_count"] is None
+
+    # Local PDF -> 202 processing + dispatches background job.
+    scheduled: list[Any] = []
+    monkeypatch.setattr(upload_mod, "_spool_directory", lambda: tmp_path)
+    monkeypatch.setattr(
+        upload_mod,
+        "_start_manual_supplement_job",
+        lambda **_kw: _fake_job(doc_id),
+    )
+    monkeypatch.setattr(
+        upload_mod,
+        "add_observed_background_task",
+        lambda _bg, fn, req, **_kw: scheduled.append((fn, req)),
+    )
+    resp_pdf = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Figure_S1.pdf", _make_pdf_bytes(2), "application/pdf")},
+        data={"save_to_provider": "false"},
+    )
+    assert resp_pdf.status_code == 202
+    pdf_body = resp_pdf.json()
+    assert pdf_body["status"] == "processing"
+    assert pdf_body["conversion_source"] == "local_pdfx"
+    assert pdf_body["job_id"] is not None
+    assert len(scheduled) == 1
+    assert scheduled[0][0] is upload_mod.run_local_pdf_supplement_job
+    assert scheduled[0][1].page_count == 2
+
+
+def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_formats(
+    monkeypatch, tmp_path
+) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+    _patch_provider_env(monkeypatch)
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+    monkeypatch.setattr(upload_mod, "_spool_directory", lambda: tmp_path)
+
+    async def _ctx(**_kw):
+        return DocumentSourceRequestContext(
+            ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+        )
+
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+
+    # 1. Upstream HTTP 422 -> structured 422 with can_retry_local_only=True.
+    rejected_provider = _FakeUploadProvider(
+        upload_error=DocumentSourceUploadRejected(
+            "Upstream rejected upload for this paper.",
+            status_code=422,
+            can_retry_local_only=True,
+        )
+    )
+    monkeypatch.setattr(upload_mod, "get_configured_document_source_provider", lambda: rejected_provider)
+    resp_422 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+        data={"save_to_provider": "true"},
+    )
+    assert resp_422.status_code == 422
+    detail = resp_422.json()["detail"]
+    assert detail["code"] == "provider_upload_rejected"
+    assert detail["can_retry_local_only"] is True
+    assert detail["provider_status_code"] == 422
+    assert rejected_provider.closed is True
+
+    # 2. Upstream HTTP 401 -> 401 login_expired.
+    expired_provider = _FakeUploadProvider(upload_error=DocumentSourceLoginExpired("expired"))
+    monkeypatch.setattr(upload_mod, "get_configured_document_source_provider", lambda: expired_provider)
+    resp_401 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+        data={"save_to_provider": "true"},
+    )
+    assert resp_401.status_code == 401
+    assert resp_401.json()["detail"]["code"] == "login_expired"
+
+    # 3. Upstream 201 for provider-convertible .xlsx -> 202 + provider conversion background task.
+    ok_provider = _FakeUploadProvider(returned_artifact_id="77001")
+    scheduled: list[Any] = []
+    monkeypatch.setattr(upload_mod, "get_configured_document_source_provider", lambda: ok_provider)
+    monkeypatch.setattr(upload_mod, "_start_manual_supplement_job", lambda **_kw: _fake_job(doc_id))
+    monkeypatch.setattr(
+        upload_mod,
+        "add_observed_background_task",
+        lambda _bg, fn, req, **_kw: scheduled.append((fn, req)),
+    )
+    resp_202 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+        data={"save_to_provider": "true"},
+    )
+    assert resp_202.status_code == 202
+    body_202 = resp_202.json()
+    assert body_202["saved_to_provider"] is True
+    assert body_202["provider_file_id"] == "77001"
+    assert body_202["conversion_source"] == "provider_conversion"
+    assert len(scheduled) == 1
+    assert scheduled[0][0] is upload_mod.run_provider_uploaded_supplement_job
+    assert scheduled[0][1].provider_file_id == "77001"
+
+    # 4. Upstream 201 for non-provider-converted .csv -> 201 ready locally WITH provider provenance!
+    csv_provider = _FakeUploadProvider(returned_artifact_id="77002")
+    file_id = uuid4()
+    captured_commit: list[dict[str, Any]] = []
+
+    async def _commit_csv(**kwargs: Any):
+        captured_commit.append(kwargs)
+        return (
+            ViewerFileRef(
+                file_id=file_id,
+                role="supplement",
+                display_name="Counts.csv",
+                display_mode="text",
+                status="ready",
+                tab_order=1,
+                page_count=None,
+                content_url=None,
+                download_url=f"/api/weaviate/documents/{doc_id}/files/{file_id}/download",
+                text_url=f"/api/pdf-viewer/documents/{doc_id}/files/{file_id}/text",
+            ),
+            (),
+        )
+
+    monkeypatch.setattr(upload_mod, "get_configured_document_source_provider", lambda: csv_provider)
+    monkeypatch.setattr(upload_mod, "_commit_text_supplement_sync", _commit_csv)
+    monkeypatch.setattr(upload_mod, "get_connection", lambda **_kw: object())
+    resp_csv = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Counts.csv", b"ID,Val\n1,10\n2,20\n", "text/csv")},
+        data={"save_to_provider": "true", "group_id": "ORG_A"},
+    )
+    assert resp_csv.status_code == 201
+    csv_body = resp_csv.json()
+    assert csv_body["status"] == "ready"
+    assert csv_body["saved_to_provider"] is True
+    assert csv_body["provider_file_id"] == "77002"
+    assert csv_body["conversion_source"] == "local_markdown"
+    assert captured_commit[0]["provider_upload"].artifact.artifact_id == "77002"
+
+
+@pytest.mark.asyncio
+async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_ingests(
+    monkeypatch, tmp_path
+) -> None:
+    doc_id = uuid4()
+    file_id = uuid4()
+    job_id = uuid4()
+
+    converted_md = b"# Table_S1\n\n## Sheet1\n\n| ColA | ColB |\n| --- | --- |\n| X | 1 |\n"
+    source_artifact = SourceArtifact(
+        provider="example_literature",
+        artifact_id="88001",
+        role=SourceArtifactRole.SOURCE_SUPPLEMENT,
+        artifact_format=SourceArtifactFormat.UNKNOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1",
+        md5sum="b" * 32,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "supplement", "file_extension": "xlsx", "file_publication_status": "final"},
+    )
+    converted_artifact = SourceArtifact(
+        provider="example_literature",
+        artifact_id="88002",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1_merged",
+        parent_artifact_id="88001",
+        md5sum="c" * 32,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={
+            "file_class": "converted_merged_supplement",
+            "file_extension": "md",
+            "file_publication_status": "final",
+        },
+    )
+
+    class _ConversionProvider:
+        provider_id = "example_literature"
+
+        def __init__(self) -> None:
+            self.conversion_requests: list[str] = []
+            self.list_calls = 0
+            self.closed = False
+
+        async def request_conversion(self, reference: Any, *, wait: bool = False, request_bearer_token: str | None = None):
+            assert wait is False
+            assert request_bearer_token == "curator-jwt"
+            self.conversion_requests.append(str(reference))
+            return SourceConversionResult(
+                provider=self.provider_id,
+                status=SourceConversionStatus.RUNNING,
+                reference_curie="REF:101",
+                job_id="conv-1",
+            )
+
+        async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
+            return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
+
+        async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
+            self.list_calls += 1
+            if self.list_calls == 1:
+                return [source_artifact]
+            return [source_artifact, converted_artifact]
+
+        def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
+            return artifact.role is SourceArtifactRole.CONVERTED_TEXT
+
+        def supplement_text_artifact_sort_key(self, _artifact: SourceArtifact) -> tuple[int, ...]:
+            return (0,)
+
+        def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
+            return True
+
+        def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
+            return {}
+
+        async def download_artifact(self, artifact_id: str, *, request_bearer_token: str | None = None, max_bytes: int | None = None) -> bytes:
+            assert artifact_id == "88002"
+            return converted_md
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    provider = _ConversionProvider()
+    inserted_rows: list[Any] = []
+    marked_ready: list[dict[UUID, int]] = []
+    stored_pieces: list[Any] = []
+    after_add_calls: list[UUID] = []
+
+    monkeypatch.setattr(upload_mod, "get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *_a, **_kw: _noop_checkpoint)
+    monkeypatch.setattr(upload_mod, "_load_failed_supplement_leftovers", lambda *_a, **_kw: ())
+    monkeypatch.setattr(
+        upload_mod,
+        "_insert_supplement_row_atomic",
+        lambda **kwargs: inserted_rows.append(kwargs["row"]),
+    )
+
+    async def _fake_store_pieces(prepared: Any, **_kw):
+        stored_pieces.append(prepared)
+        return (10, 10 + len(prepared.chunks) - 1)
+
+    monkeypatch.setattr(upload_mod, "store_file_pieces", _fake_store_pieces)
+    monkeypatch.setattr(
+        upload_mod,
+        "mark_files_ready",
+        lambda sizes, **_kw: marked_ready.append(dict(sizes)),
+    )
+
+    async def _fake_after_add(doc_uuid: UUID, *_a):
+        after_add_calls.append(doc_uuid)
+
+    monkeypatch.setattr(upload_mod, "_after_add", _fake_after_add)
+
+    async def _noop_sleep(_seconds: float) -> None:
+        return None
+
+    await upload_mod.run_provider_uploaded_supplement_job(
+        upload_mod.ProviderUploadedSupplementJobRequest(
+            job_id=job_id,
+            document_id=doc_id,
+            file_id=file_id,
+            user_id="user-sub-7",
+            owner_user_id=7,
+            display_name="Table_S1.xlsx",
+            file_extension="xlsx",
+            reference_curie="REF:101",
+            provider_file_id="88001",
+            uploaded_md5="b" * 32,
+            context=DocumentSourceRequestContext(
+                ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+            ),
+        ),
+        provider_factory=lambda: provider,
+        weaviate_client_factory=lambda: object(),
+        sleep=_noop_sleep,
+    )
+
+    assert provider.conversion_requests == ["REF:101"]
+    assert provider.list_calls == 2
+    assert provider.closed is True
+    assert len(inserted_rows) == 1
+    row = inserted_rows[0]
+    assert row.source_provider_source_file_id == "88001"
+    assert row.source_provider_converted_artifact_id == "88002"
+    assert row.source_file_extension == "xlsx"
+    assert row.display_mode == "text"
+    assert row.page_count is None
+    assert len(stored_pieces) == 1
+    assert all(el["metadata"]["page_number"] is None for el in stored_pieces[0].elements)
+    assert len(marked_ready) == 1
+    assert file_id in marked_ready[0]
+    assert after_add_calls == [doc_id]
+
+
+async def _noop_checkpoint(_stage: str) -> None:
+    return None
