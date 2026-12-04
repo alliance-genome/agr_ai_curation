@@ -2050,4 +2050,76 @@ describe('flow document selection', () => {
     expect(chatStreamStub.executeFlow).toHaveBeenCalledWith('flow-1', 'session-new', undefined)
   })
 
+  it('awaits pending Reading PATCH before launching a flow and aborts when the PATCH fails', async () => {
+    const suppFile = {
+      ...singleMainTextFile({ documentId: 'selected-paper', displayName: 'Table_S1.csv' }),
+      file_id: '22222222-0000-0000-0000-000000000002',
+      role: 'supplement' as const,
+      tab_order: 1,
+    }
+    const twoFiles = [
+      singleMainPdfFile({ documentId: 'selected-paper', displayName: 'selected.pdf', pageCount: 3 }),
+      suppFile,
+    ]
+    let patchDeferred = deferred<Response>()
+    const original = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === '/api/pdf-viewer/documents/selected-paper/files') {
+        return Promise.resolve(jsonResponse({ document_id: 'selected-paper', files: twoFiles }))
+      }
+      if (url === '/api/chat/session/session-a/reading-files' && init?.method === 'PATCH') {
+        return patchDeferred.promise
+      }
+      return original(input, init)
+    })
+
+    await openChat()
+    const readingButton = await screen.findByRole('button', { name: /Reading: Both files/i })
+    fireEvent.click(readingButton)
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+
+    // Launch flow while narrowing PATCH is still in flight -> must wait!
+    const firstFlowRun = runFlow()
+    await Promise.resolve()
+    expect(chatStreamStub.executeFlow).not.toHaveBeenCalled()
+
+    // PATCH succeeds -> executeFlow now runs!
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({
+        session: {
+          session_id: 'session-a',
+          chat_kind: 'assistant_chat',
+          active_document_id: 'selected-paper',
+          reading_customized: true,
+          reading_document_id: 'selected-paper',
+          reading_file_ids: [MAIN_FILE_ID],
+          created_at: '2026-12-04T00:00:00Z',
+          updated_at: '2026-12-04T00:01:00Z',
+          recent_activity_at: '2026-12-04T00:01:00Z',
+        },
+        notice_message: null,
+      }))
+    })
+    await act(async () => { await firstFlowRun })
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledWith('flow-1', 'session-a', 'selected-paper')
+
+    // Now test failing PATCH -> flow launch aborts with an error instead of running on stale scope!
+    patchDeferred = deferred<Response>()
+    fireEvent.click(screen.getByText('Table_S1.csv'))
+    const failingFlowRun = runFlow()
+    const failingFlowExpectation = expect(failingFlowRun).rejects.toThrow(
+      'Reading update failed on server',
+    )
+    await Promise.resolve()
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      patchDeferred.resolve(jsonResponse({ detail: 'Reading update failed on server' }, 500))
+    })
+    await failingFlowExpectation
+    expect(chatStreamStub.executeFlow).toHaveBeenCalledTimes(1)
+  })
+
 })

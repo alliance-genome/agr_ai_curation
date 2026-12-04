@@ -113,4 +113,42 @@ describe('CurationFlows Reading context', () => {
     expect(runButton).toBeDisabled()
     expect(onExecuteFlow).not.toHaveBeenCalled()
   })
+
+  it('shows unavailable state and disables Run flow when loading Reading files fails', async () => {
+    renderFlows({
+      documentId: 'doc-1',
+      readyFiles: [],
+      selectedFileIds: [],
+      customized: false,
+      label: 'Nothing selected',
+      tooltip: 'Nothing selected',
+      isEmptySelection: false,
+      isLoadingFiles: false,
+      filesError: 'Failed to fetch the paper files (500)',
+    })
+
+    expect(await screen.findByText('Gene Extraction')).toBeInTheDocument()
+    expect(screen.getByText(/Runs on:/)).toHaveTextContent('Runs on: Unable to load files')
+    expect(screen.getByText(/Unable to verify Reading files:/)).toBeInTheDocument()
+    expect(screen.queryByText('Runs on: Nothing selected')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+  })
+
+  it('keeps Run flow disabled for explicit empty selection even while files are still loading', async () => {
+    renderFlows({
+      documentId: 'doc-1',
+      readyFiles: [],
+      selectedFileIds: [],
+      customized: true,
+      label: 'Nothing selected',
+      tooltip: 'Nothing selected',
+      isEmptySelection: true,
+      isLoadingFiles: true,
+    })
+
+    expect(await screen.findByText('Gene Extraction')).toBeInTheDocument()
+    expect(screen.getByText(/Runs on:/)).toHaveTextContent('Runs on: Nothing selected')
+    expect(screen.getByText('Select at least one file in Reading to run a flow.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+  })
 })

@@ -1,8 +1,5 @@
-import {
-  formatReadingLabel,
-  truncateReadingFilename,
-} from '@/components/documents/FileReadingMenu'
-import { UNNAMED_FILE_LABEL, type ViewerFile } from '@/components/pdfViewer/viewerFiles'
+import { truncateReadingFilename } from '@/components/documents/FileReadingMenu'
+import { UNNAMED_FILE_LABEL } from '@/components/pdfViewer/viewerFiles'
 import { isEvidenceRecord } from '@/features/curation/evidenceRecordGuard'
 import type { OutputSetAsideNotice } from '@/features/curation/setAside/setAsideSummary'
 import { debug } from '@/utils/env'
@@ -177,8 +174,6 @@ export function mergeTraceIds(existingTraceIds?: string[], traceId?: string | nu
 
 export function formatReadingChangedNoticeDisplay(
   message: Pick<Message, 'content' | 'readingNotice'>,
-  activeDocumentId?: string | null,
-  readyFiles?: readonly ViewerFile[],
 ): { label: string; tooltip: string } {
   const notice = message.readingNotice
   if (!notice) {
@@ -212,17 +207,6 @@ export function formatReadingChangedNoticeDisplay(
     }
     const displayName = onlyFile.displayName || UNNAMED_FILE_LABEL
     return { label: `Now reading: ${truncateReadingFilename(displayName)}`, tooltip }
-  }
-
-  if (readyFiles && readyFiles.length > 0 && activeDocumentId && notice.documentId === activeDocumentId) {
-    const readyIdSet = new Set(readyFiles.map((file) => file.file_id))
-    const noticeIds = notice.files.map((file) => file.fileId)
-    if (noticeIds.every((fileId) => readyIdSet.has(fileId))) {
-      return {
-        label: `Now reading: ${formatReadingLabel(readyFiles, noticeIds)}`,
-        tooltip,
-      }
-    }
   }
 
   return {

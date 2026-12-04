@@ -46,8 +46,10 @@ import {
   formatReadingLabel,
   formatReadingTooltip,
   type ChatReadingSummary,
+  type ReadingSaveWaitResult,
   type SessionReadingPreference,
 } from '@/components/documents/FileReadingMenu'
+import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
 import { usePaperFiles } from '@/features/documents/usePaperFiles'
 import {
   buildRestorableChatMessages,
@@ -110,6 +112,37 @@ function toRestoredMessages(transcript: RestoredChatTranscript): Message[] {
   return transcript.messages.map(sanitizeStoredMessage)
 }
 
+function computeIsReadingSelectionEmpty(params: {
+  activeDocumentId: string | null
+  readingPreference: SessionReadingPreference
+  readyFiles: readonly ViewerFile[]
+  isLoadingFiles: boolean
+  isFilesError: boolean
+}): boolean {
+  const { activeDocumentId, readingPreference, readyFiles, isLoadingFiles, isFilesError } = params
+  if (!activeDocumentId) {
+    return false
+  }
+  const isCustomizedForDoc = Boolean(
+    readingPreference.customized && readingPreference.documentId === activeDocumentId,
+  )
+  // An explicit empty customized selection is already known empty while files load or fail.
+  if (isCustomizedForDoc && (readingPreference.fileIds?.length ?? 0) === 0) {
+    return true
+  }
+  if (isLoadingFiles || isFilesError) {
+    return false
+  }
+  if (readyFiles.length === 0) {
+    return true
+  }
+  if (!isCustomizedForDoc) {
+    return false
+  }
+  const allowed = new Set(readingPreference.fileIds ?? [])
+  return !readyFiles.some((file) => allowed.has(file.file_id))
+}
+
 export function useChatController({
   sessionId: propSessionId,
   onSessionChange,
@@ -151,13 +184,14 @@ export function useChatController({
     () => deriveFlowRunProgress(events, propSessionId),
     [events, propSessionId],
   )
-  const [activeDocument, setActiveDocument] = useState<ActiveDocument | null>(null)
+  const [activeDocument, setActiveDocumentState] = useState<ActiveDocument | null>(null)
   const initialReadingPreference: SessionReadingPreference = (
     restoredSessionReading && restoredSessionReading.sessionId === propSessionId
   )
     ? restoredSessionReading
     : {
         sessionId: propSessionId,
+        boundDocumentId: null,
         customized: false,
         documentId: null,
         fileIds: null,
@@ -206,10 +240,24 @@ export function useChatController({
       ? restoredSessionReading
       : null,
   )
+  const mountedRef = useRef(true)
+  const activeDocumentIdRef = useRef<string | null>(null)
+  const readingPreferenceRef = useRef<SessionReadingPreference>(initialReadingPreference)
   const lastConfirmedReadingRef = useRef<SessionReadingPreference>(initialReadingPreference)
   const readingUpdateSeqRef = useRef(0)
-  const readingSaveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true))
-  const isReadingSelectionEmptyRef = useRef(false)
+  const readingSaveTailRef = useRef<Promise<void>>(Promise.resolve())
+  const pendingReadingSavesRef = useRef<Set<number>>(new Set())
+  const lastSettledReadingSaveRef = useRef<{ seq: number; ok: boolean; error: string | null }>({
+    seq: 0,
+    ok: true,
+    error: null,
+  })
+  const pendingSubmissionRef = useRef(false)
+  const readyFilesRef = useRef<ViewerFile[]>([])
+  const paperFilesStateRef = useRef<{ isLoading: boolean; isError: boolean }>({
+    isLoading: false,
+    isError: false,
+  })
   const messageStorageUserIdRef = useRef<string | null>(storageUserId)
   const storageUserIdRef = useRef<string | null>(storageUserId)
   const previousSessionIdRef = useRef<string | null>(propSessionId)
@@ -235,11 +283,36 @@ export function useChatController({
       operation,
     })
   }, [onDocumentContextChange, storageUserId])
+  const setActiveDocument = useCallback((nextDocument: ActiveDocument | null) => {
+    activeDocumentIdRef.current = nextDocument?.id ?? null
+    setActiveDocumentState(nextDocument)
+  }, [])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const normalizedSessionId = normalizeOptionalText(propSessionId)
   const [sessionIdCopied, setSessionIdCopied] = useState(false)
   const paperFiles = usePaperFiles(activeDocument?.id ?? null)
 
   const activeDocumentId = activeDocument?.id ?? null
+  activeDocumentIdRef.current = activeDocumentId
+  readingPreferenceRef.current = readingPreference
+  readyFilesRef.current = paperFiles.readyFiles
+  paperFilesStateRef.current = {
+    isLoading: paperFiles.isLoading,
+    isError: paperFiles.isError,
+  }
+
+  const hasDocumentSessionMismatch = Boolean(
+    activeDocumentId
+    && readingPreference.boundDocumentId
+    && readingPreference.boundDocumentId !== activeDocumentId,
+  )
   const isReadingCustomizedForDocument = Boolean(
     activeDocumentId
     && readingPreference.customized
@@ -263,14 +336,65 @@ export function useChatController({
     readingPreference.fileIds,
   ])
 
-  const isReadingSelectionEmpty = Boolean(
-    activeDocumentId
-    && !paperFiles.isLoading
-    && !paperFiles.isError
-    && isReadingCustomizedForDocument
-    && selectedReadingFileIds.length === 0,
-  )
-  isReadingSelectionEmptyRef.current = isReadingSelectionEmpty
+  const isReadingSelectionEmpty = computeIsReadingSelectionEmpty({
+    activeDocumentId,
+    readingPreference,
+    readyFiles: paperFiles.readyFiles,
+    isLoadingFiles: paperFiles.isLoading,
+    isFilesError: paperFiles.isError,
+  })
+
+  const waitForReadingSave = useCallback(async (
+    expectedSessionId: string | null,
+    expectedDocumentId: string | null,
+  ): Promise<ReadingSaveWaitResult> => {
+    let waitedForSeq: number | null = null
+    while (pendingReadingSavesRef.current.size > 0) {
+      const tailPromise = readingSaveTailRef.current
+      waitedForSeq = readingUpdateSeqRef.current
+      await tailPromise
+      if (!mountedRef.current) {
+        return { ok: false, error: 'Chat view unmounted before Reading update finished.' }
+      }
+      if (
+        latestSessionIdRef.current !== expectedSessionId
+        || activeDocumentIdRef.current !== expectedDocumentId
+      ) {
+        return { ok: false, error: 'Active paper or session changed while saving Reading selection.' }
+      }
+    }
+
+    if (
+      waitedForSeq !== null
+      && lastSettledReadingSaveRef.current.seq >= waitedForSeq
+      && !lastSettledReadingSaveRef.current.ok
+    ) {
+      return {
+        ok: false,
+        error: lastSettledReadingSaveRef.current.error ?? 'Failed to save Reading file selection.',
+      }
+    }
+
+    const latestEmpty = computeIsReadingSelectionEmpty({
+      activeDocumentId: activeDocumentIdRef.current,
+      readingPreference: readingPreferenceRef.current,
+      readyFiles: readyFilesRef.current,
+      isLoadingFiles: paperFilesStateRef.current.isLoading,
+      isFilesError: paperFilesStateRef.current.isError,
+    })
+    if (latestEmpty) {
+      return {
+        ok: false,
+        error: 'Select at least one file in Reading to continue.',
+      }
+    }
+
+    return { ok: true }
+  }, [])
+
+  const paperFilesErrorMessage = paperFiles.isError
+    ? (paperFiles.error?.message || 'Unable to load paper files.')
+    : null
 
   const readingSummary = useMemo<ChatReadingSummary | null>(() => {
     if (!activeDocumentId) {
@@ -285,6 +409,8 @@ export function useChatController({
       tooltip: formatReadingTooltip(paperFiles.readyFiles, selectedReadingFileIds),
       isEmptySelection: isReadingSelectionEmpty,
       isLoadingFiles: paperFiles.isLoading,
+      filesError: paperFilesErrorMessage,
+      waitForPendingSave: waitForReadingSave,
     }
   }, [
     activeDocumentId,
@@ -292,7 +418,9 @@ export function useChatController({
     isReadingSelectionEmpty,
     paperFiles.isLoading,
     paperFiles.readyFiles,
+    paperFilesErrorMessage,
     selectedReadingFileIds,
+    waitForReadingSave,
   ])
 
   useEffect(() => {
@@ -531,14 +659,18 @@ export function useChatController({
     latestMessagesRef.current = []
     invalidateTurnRuntimeState()
     readingUpdateSeqRef.current += 1
-    readingSaveQueueRef.current = Promise.resolve(true)
+    pendingReadingSavesRef.current.clear()
+    readingSaveTailRef.current = Promise.resolve()
+    lastSettledReadingSaveRef.current = { seq: 0, ok: true, error: null }
     const emptyReading: SessionReadingPreference = {
       sessionId: null,
+      boundDocumentId: null,
       customized: false,
       documentId: null,
       fileIds: null,
     }
     consumedRestoredSessionReadingRef.current = null
+    readingPreferenceRef.current = emptyReading
     lastConfirmedReadingRef.current = emptyReading
     setReadingPreference(emptyReading)
     setReadingSaveError(null)
@@ -593,7 +725,10 @@ export function useChatController({
 
     consumedRestoredSessionReadingRef.current = restoredSessionReading
     readingUpdateSeqRef.current += 1
-    readingSaveQueueRef.current = Promise.resolve(true)
+    pendingReadingSavesRef.current.clear()
+    readingSaveTailRef.current = Promise.resolve()
+    lastSettledReadingSaveRef.current = { seq: 0, ok: true, error: null }
+    readingPreferenceRef.current = restoredSessionReading
     lastConfirmedReadingRef.current = restoredSessionReading
     setReadingPreference(restoredSessionReading)
     setReadingSaveError(null)
@@ -613,6 +748,7 @@ export function useChatController({
       ? restoredSessionReading
       : {
           sessionId: propSessionId,
+          boundDocumentId: null,
           customized: false,
           documentId: null,
           fileIds: null,
@@ -621,7 +757,10 @@ export function useChatController({
       consumedRestoredSessionReadingRef.current = restoredSessionReading
     }
     readingUpdateSeqRef.current += 1
-    readingSaveQueueRef.current = Promise.resolve(true)
+    pendingReadingSavesRef.current.clear()
+    readingSaveTailRef.current = Promise.resolve()
+    lastSettledReadingSaveRef.current = { seq: 0, ok: true, error: null }
+    readingPreferenceRef.current = nextReading
     lastConfirmedReadingRef.current = nextReading
     setReadingPreference(nextReading)
     setReadingSaveError(null)
@@ -1808,19 +1947,21 @@ export function useChatController({
   }
 
   const handleReadingSelectionChange = useCallback((nextSelectedFileIds: string[]) => {
-    const targetSessionId = latestSessionIdRef.current
-    const targetDocumentId = activeDocument?.id ?? null
-    if (!targetSessionId || !targetDocumentId || isLoading) {
+    const targetSessionId = normalizeOptionalText(latestSessionIdRef.current)
+    const targetDocumentId = activeDocumentIdRef.current
+    if (!targetSessionId || !targetDocumentId || isLoading || hasDocumentSessionMismatch) {
       return
     }
 
     const seq = ++readingUpdateSeqRef.current
     const optimisticPreference: SessionReadingPreference = {
       sessionId: targetSessionId,
+      boundDocumentId: readingPreferenceRef.current.boundDocumentId ?? targetDocumentId,
       customized: true,
       documentId: targetDocumentId,
       fileIds: nextSelectedFileIds,
     }
+    readingPreferenceRef.current = optimisticPreference
     setReadingPreference(optimisticPreference)
     setReadingSaveError(null)
 
@@ -1829,11 +1970,17 @@ export function useChatController({
     )
     const recordNotice = hasPriorConversationMessages && nextSelectedFileIds.length > 0
 
-    const queuedUpdate = readingSaveQueueRef.current.then(async (): Promise<boolean> => {
-      if (latestSessionIdRef.current !== targetSessionId) {
-        return false
-      }
+    pendingReadingSavesRef.current.add(seq)
+    const queuedUpdate = readingSaveTailRef.current.then(async (): Promise<void> => {
       try {
+        if (
+          !mountedRef.current
+          || normalizeOptionalText(latestSessionIdRef.current) !== targetSessionId
+          || activeDocumentIdRef.current !== targetDocumentId
+        ) {
+          return
+        }
+
         const response = await updateChatSessionReadingFiles({
           sessionId: targetSessionId,
           readingCustomized: true,
@@ -1842,19 +1989,29 @@ export function useChatController({
           recordNotice,
         })
 
-        if (latestSessionIdRef.current !== targetSessionId) {
-          return false
+        if (
+          !mountedRef.current
+          || normalizeOptionalText(latestSessionIdRef.current) !== targetSessionId
+          || activeDocumentIdRef.current !== targetDocumentId
+        ) {
+          return
         }
 
         const confirmedPreference: SessionReadingPreference = {
           sessionId: targetSessionId,
+          boundDocumentId:
+            response.session.active_document_id
+            ?? response.session.reading_document_id
+            ?? targetDocumentId,
           customized: Boolean(response.session.reading_customized),
           documentId: response.session.reading_document_id ?? null,
           fileIds: response.session.reading_file_ids ?? null,
         }
         lastConfirmedReadingRef.current = confirmedPreference
+        lastSettledReadingSaveRef.current = { seq, ok: true, error: null }
 
         if (readingUpdateSeqRef.current === seq) {
+          readingPreferenceRef.current = confirmedPreference
           setReadingPreference(confirmedPreference)
           setReadingSaveError(null)
         }
@@ -1875,15 +2032,20 @@ export function useChatController({
             })
           }
         }
-        return true
       } catch (error) {
-        if (latestSessionIdRef.current !== targetSessionId) {
-          return false
+        if (
+          !mountedRef.current
+          || normalizeOptionalText(latestSessionIdRef.current) !== targetSessionId
+          || activeDocumentIdRef.current !== targetDocumentId
+        ) {
+          return
         }
         const errorMessage = error instanceof Error
           ? error.message
           : 'Failed to update Reading file selection.'
+        lastSettledReadingSaveRef.current = { seq, ok: false, error: errorMessage }
         if (readingUpdateSeqRef.current === seq) {
+          readingPreferenceRef.current = lastConfirmedReadingRef.current
           setReadingPreference(lastConfirmedReadingRef.current)
           setReadingSaveError(errorMessage)
         }
@@ -1891,153 +2053,182 @@ export function useChatController({
           message: errorMessage,
           severity: 'error',
         })
-        return false
+      } finally {
+        pendingReadingSavesRef.current.delete(seq)
       }
     })
 
-    readingSaveQueueRef.current = queuedUpdate
-  }, [activeDocument?.id, isLoading])
+    readingSaveTailRef.current = queuedUpdate
+  }, [hasDocumentSessionMismatch, isLoading])
 
   const headerReadingControl = useMemo<ChatHeaderReadingControl | null>(() => {
     if (!activeDocument) {
       return null
     }
+    const isReadingControlDisabled = isLoading || !normalizedSessionId || hasDocumentSessionMismatch
+    const disabledReason = isLoading
+      ? 'Reading cannot be changed while a response is streaming.'
+      : !normalizedSessionId
+        ? 'Wait for the chat session to finish initializing before changing Reading.'
+        : hasDocumentSessionMismatch
+          ? 'This session is bound to a different paper. Load the paper into a new chat to change Reading.'
+          : undefined
     return {
       readyFiles: paperFiles.readyFiles,
       selectedFileIds: selectedReadingFileIds,
       isLoadingFiles: paperFiles.isLoading,
-      filesError: paperFiles.isError
-        ? (paperFiles.error?.message || 'Unable to load paper files.')
-        : null,
+      filesError: paperFilesErrorMessage,
       saveError: readingSaveError,
-      disabled: isLoading,
-      disabledReason: isLoading
-        ? 'Reading cannot be changed while a response is streaming.'
-        : undefined,
+      disabled: isReadingControlDisabled,
+      disabledReason,
       onChange: handleReadingSelectionChange,
       onRetryLoadFiles: paperFiles.refetch,
     }
   }, [
     activeDocument,
     handleReadingSelectionChange,
+    hasDocumentSessionMismatch,
     isLoading,
-    paperFiles.error?.message,
-    paperFiles.isError,
+    normalizedSessionId,
     paperFiles.isLoading,
     paperFiles.readyFiles,
     paperFiles.refetch,
+    paperFilesErrorMessage,
     readingSaveError,
     selectedReadingFileIds,
   ])
 
   const handleSendMessage = async () => {
     if (!inputMessage.trim()) return
-    if (isLoading || isReadingSelectionEmptyRef.current) return
+    if (isLoading || pendingSubmissionRef.current || isReadingSelectionEmpty) return
     if (!propSessionId) {
       console.error('No session ID available')
       return
     }
 
-    await readingSaveQueueRef.current
-    if (isReadingSelectionEmptyRef.current || latestSessionIdRef.current !== propSessionId) {
-      return
-    }
-
-    setLimitNotices([])
-
-    const messageToSend = inputMessage
-    studioReminder.screen(messageToSend, messages)
-    const turnId = buildTurnId()
-    activeTurnIdRef.current = turnId
-    rescuedTurnIdsRef.current.delete(turnId)
-    assistantBuffersRef.current[turnId] = ''
-    delete flowChatOutputsRef.current[turnId]
-
-    const userMessage: Message = {
-      role: 'user',
-      content: messageToSend,
-      timestamp: new Date(),
-      id: buildUserTurnMessageId(turnId),
-      turnId,
-    }
-
-    setMessages(prev => [...prev, userMessage])
-    setInputMessage('')
-
+    pendingSubmissionRef.current = true
+    const expectedDocumentId = activeDocumentIdRef.current
     try {
-      // Use hook's sendMessage function
-      await sendMessage(messageToSend, propSessionId, { turnId })
-      setRefinePrompt(null)
-      setRefineText('')
-    } catch (err) {
-      console.error('Error sending message:', err)
-      delete assistantBuffersRef.current[turnId]
-      if (activeTurnIdRef.current === turnId) {
-        activeTurnIdRef.current = null
+      const saveResult = await waitForReadingSave(propSessionId, expectedDocumentId)
+      if (
+        !saveResult.ok
+        || !mountedRef.current
+        || latestSessionIdRef.current !== propSessionId
+        || activeDocumentIdRef.current !== expectedDocumentId
+      ) {
+        return
       }
-      setMessages(prev => upsertAssistantTurnMessage(prev, {
-        turnId,
-        content: 'Sorry, I encountered an error. Please try again.',
+
+      setLimitNotices([])
+
+      const messageToSend = inputMessage
+      studioReminder.screen(messageToSend, messages)
+      const turnId = buildTurnId()
+      activeTurnIdRef.current = turnId
+      rescuedTurnIdsRef.current.delete(turnId)
+      assistantBuffersRef.current[turnId] = ''
+      delete flowChatOutputsRef.current[turnId]
+
+      const userMessage: Message = {
+        role: 'user',
+        content: messageToSend,
         timestamp: new Date(),
-        terminalState: 'turn_failed',
-        terminalMessage: 'Sorry, I encountered an error. Please try again.',
-        rescueState: null,
-      }))
+        id: buildUserTurnMessageId(turnId),
+        turnId,
+      }
+
+      setMessages(prev => [...prev, userMessage])
+      setInputMessage('')
+
+      try {
+        // Use hook's sendMessage function
+        await sendMessage(messageToSend, propSessionId, { turnId })
+        setRefinePrompt(null)
+        setRefineText('')
+      } catch (err) {
+        console.error('Error sending message:', err)
+        delete assistantBuffersRef.current[turnId]
+        if (activeTurnIdRef.current === turnId) {
+          activeTurnIdRef.current = null
+        }
+        setMessages(prev => upsertAssistantTurnMessage(prev, {
+          turnId,
+          content: 'Sorry, I encountered an error. Please try again.',
+          timestamp: new Date(),
+          terminalState: 'turn_failed',
+          terminalMessage: 'Sorry, I encountered an error. Please try again.',
+          rescueState: null,
+        }))
+      } finally {
+        clearProgressState()
+      }
     } finally {
-      clearProgressState()
+      pendingSubmissionRef.current = false
     }
   }
 
-  const handleSendQuickMessage = async (text: string) => {
-    if (!text.trim()) return
-    if (isLoading || isReadingSelectionEmptyRef.current) return
+  const handleSendQuickMessage = async (text: string): Promise<boolean> => {
+    if (!text.trim()) return false
+    if (isLoading || pendingSubmissionRef.current || isReadingSelectionEmpty) return false
     if (!propSessionId) {
       console.error('No session ID available')
-      return
+      return false
     }
 
-    await readingSaveQueueRef.current
-    if (isReadingSelectionEmptyRef.current || latestSessionIdRef.current !== propSessionId) {
-      return
-    }
-
-    setLimitNotices([])
-    const turnId = buildTurnId()
-    activeTurnIdRef.current = turnId
-    rescuedTurnIdsRef.current.delete(turnId)
-    assistantBuffersRef.current[turnId] = ''
-    delete flowChatOutputsRef.current[turnId]
-
-    const userMessage: Message = {
-      role: 'user',
-      content: text,
-      timestamp: new Date(),
-      id: buildUserTurnMessageId(turnId),
-      turnId,
-    }
-
-    studioReminder.screen(text, messages)
-    setMessages(prev => [...prev, userMessage])
-
+    pendingSubmissionRef.current = true
+    const expectedDocumentId = activeDocumentIdRef.current
     try {
-      await sendMessage(text, propSessionId, { turnId })
-      setRefinePrompt(null)
-    } catch (err) {
-      console.error('Error sending quick message:', err)
-      delete assistantBuffersRef.current[turnId]
-      if (activeTurnIdRef.current === turnId) {
-        activeTurnIdRef.current = null
+      const saveResult = await waitForReadingSave(propSessionId, expectedDocumentId)
+      if (
+        !saveResult.ok
+        || !mountedRef.current
+        || latestSessionIdRef.current !== propSessionId
+        || activeDocumentIdRef.current !== expectedDocumentId
+      ) {
+        return false
       }
-      setMessages(prev => upsertAssistantTurnMessage(prev, {
-        turnId,
-        content: 'Sorry, I encountered an error. Please try again.',
+
+      setLimitNotices([])
+      const turnId = buildTurnId()
+      activeTurnIdRef.current = turnId
+      rescuedTurnIdsRef.current.delete(turnId)
+      assistantBuffersRef.current[turnId] = ''
+      delete flowChatOutputsRef.current[turnId]
+
+      const userMessage: Message = {
+        role: 'user',
+        content: text,
         timestamp: new Date(),
-        terminalState: 'turn_failed',
-        terminalMessage: 'Sorry, I encountered an error. Please try again.',
-        rescueState: null,
-      }))
+        id: buildUserTurnMessageId(turnId),
+        turnId,
+      }
+
+      studioReminder.screen(text, messages)
+      setMessages(prev => [...prev, userMessage])
+
+      try {
+        await sendMessage(text, propSessionId, { turnId })
+        setRefinePrompt(null)
+      } catch (err) {
+        console.error('Error sending quick message:', err)
+        delete assistantBuffersRef.current[turnId]
+        if (activeTurnIdRef.current === turnId) {
+          activeTurnIdRef.current = null
+        }
+        setMessages(prev => upsertAssistantTurnMessage(prev, {
+          turnId,
+          content: 'Sorry, I encountered an error. Please try again.',
+          timestamp: new Date(),
+          terminalState: 'turn_failed',
+          terminalMessage: 'Sorry, I encountered an error. Please try again.',
+          rescueState: null,
+        }))
+      } finally {
+        clearProgressState()
+      }
+      return true
     } finally {
-      clearProgressState()
+      pendingSubmissionRef.current = false
     }
   }
 
@@ -2065,8 +2256,10 @@ export function useChatController({
 
   const handleRefineSubmit = async () => {
     if (!refineText.trim()) return
-    await handleSendQuickMessage(refineText)
-    setRefineText('')
+    const sent = await handleSendQuickMessage(refineText)
+    if (sent) {
+      setRefineText('')
+    }
   }
 
   const hasUnsupportedEvidenceMessages = messages.some(
@@ -2155,7 +2348,6 @@ export function useChatController({
     prepSupplementalNotice,
     progressMessage,
     propSessionId,
-    readyFiles: paperFiles.readyFiles,
     refinePrompt,
     refineText,
     sessionIdCopied,

@@ -172,8 +172,12 @@ export default function CurationFlows({
     finally { busy.current = false; setSaving(false) }
   }
   const isReadingSelectionEmpty = Boolean(readingSummary?.documentId && readingSummary.isEmptySelection)
+  const readingFilesError = readingSummary?.documentId && !isReadingSelectionEmpty
+    ? (readingSummary.filesError ?? null)
+    : null
+  const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
   const run = async (flow: FlowSummaryResponse) => {
-    if (!sessionId || isExecuting || isReadingSelectionEmpty) return
+    if (!sessionId || isExecuting || isReadingBlocked) return
     setRunError(null)
     setRunningId(flow.id)
     try { await onExecuteFlow(flow.id) }
@@ -193,7 +197,19 @@ export default function CurationFlows({
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
           <Typography variant="body2" color="text.primary">
             Runs on:{' '}
-            {readingSummary.isLoadingFiles ? (
+            {isReadingSelectionEmpty ? (
+              <Tooltip title={readingSummary.tooltip} arrow>
+                <Box component="span" sx={{ fontWeight: 600, color: 'warning.main' }}>
+                  Nothing selected
+                </Box>
+              </Tooltip>
+            ) : readingFilesError ? (
+              <Tooltip title={readingFilesError} arrow>
+                <Box component="span" sx={{ fontWeight: 600, color: 'error.main' }}>
+                  Unable to load files
+                </Box>
+              </Tooltip>
+            ) : readingSummary.isLoadingFiles ? (
               <Box component="span" sx={{ color: 'text.secondary', fontStyle: 'italic' }}>
                 Loading files…
               </Box>
@@ -203,7 +219,7 @@ export default function CurationFlows({
                   component="span"
                   sx={{
                     fontWeight: 600,
-                    color: isReadingSelectionEmpty ? 'warning.main' : 'text.primary',
+                    color: 'text.primary',
                   }}
                 >
                   {readingSummary.label}
@@ -221,12 +237,17 @@ export default function CurationFlows({
           Select at least one file in Reading to run a flow.
         </Alert>
       )}
+      {readingFilesError && (
+        <Alert severity="warning">
+          Unable to verify Reading files: {readingFilesError}
+        </Alert>
+      )}
       {latestCompletedRun && <FlowRunCompletionCard run={latestCompletedRun} />}
       {runError && <Alert severity="error" onClose={() => setRunError(null)}>{runError}</Alert>}
       {loading && <Box sx={{ textAlign: 'center', p: 2 }}><CircularProgress size={24} aria-label="Loading flows" /></Box>}
       {error && <Alert severity="error" action={<Button onClick={() => void fetchFlows()}>Try again</Button>}>{error}</Alert>}
       {saveError && <Alert severity="error" action={<Button disabled={saving} onClick={() => void fetchFlows()}>Refresh</Button>}>{saveError}</Alert>}
-      {!loading && !error && <FlowShortcutCards flows={flows} selectedIds={selectedIds} saving={saving} onChange={change} onRun={flow => void run(flow)} onStop={onStopFlow ? () => { void onStopFlow() } : undefined} runningId={runningId} canRun={Boolean(sessionId) && !isExecuting && !isReadingSelectionEmpty} onOpenWorkspace={() => navigate('/agent-studio?tab=flows')} onOpenFlow={flow => navigate(`/agent-studio?tab=flows&flow=${encodeURIComponent(flow.id)}`)} />}
+      {!loading && !error && <FlowShortcutCards flows={flows} selectedIds={selectedIds} saving={saving} onChange={change} onRun={flow => void run(flow)} onStop={onStopFlow ? () => { void onStopFlow() } : undefined} runningId={runningId} canRun={Boolean(sessionId) && !isExecuting && !isReadingBlocked} onOpenWorkspace={() => navigate('/agent-studio?tab=flows')} onOpenFlow={flow => navigate(`/agent-studio?tab=flows&flow=${encodeURIComponent(flow.id)}`)} />}
     </Stack></Collapse>
   </Box>
 }

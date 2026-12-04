@@ -390,7 +390,21 @@ describe('Chat Reading menu integration', () => {
       document_id: DOC_ID,
       record_notice: true,
     })
-    expect(screen.getAllByTestId('reading-changed-divider')[1]).toHaveTextContent('Now reading: Both files')
+    const liveDivider = screen.getAllByTestId('reading-changed-divider')[1]
+    expect(liveDivider).toHaveTextContent('Now reading: 2 files')
+    expect(liveDivider).toHaveAttribute(
+      'title',
+      `Now reading: ${MAIN_FILE.display_name} (main paper), ${SUPP_1.display_name}`,
+    )
+
+    // Adding a 3rd supplement later does not rewrite the historical divider label.
+    act(() => {
+      showPaperFilesInViewer(DOC_ID, [MAIN_FILE, SUPP_1, SUPP_2], {
+        refreshOnlyIfOpen: true,
+        broadcast: false,
+      })
+    })
+    expect(screen.getAllByTestId('reading-changed-divider')[1]).toHaveTextContent('Now reading: 2 files')
   })
 
   it('keeps newly added Library supplements unticked after customization, and ticked before customization', async () => {
@@ -464,5 +478,220 @@ describe('Chat Reading menu integration', () => {
         severity: 'error',
       }),
     )
+  })
+
+  it('aborts Send and preserves draft when a narrowing PATCH fails, then allows subsequent valid sends', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    let rejectPatch!: (value: Response) => void
+    const pendingPatch = new Promise<Response>((resolve) => {
+      rejectPatch = resolve
+    })
+
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+        return pendingPatch
+      }
+      return baseFetch(input, init)
+    })
+
+    const { sendMessage } = renderReadingChat()
+    await user.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Analyze only the main paper')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    // Still waiting on PATCH; message not sent yet.
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      rejectPatch(
+        new Response(JSON.stringify({ detail: 'Reading PATCH failed' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Reading PATCH failed')
+    })
+    // Narrowing failed -> send aborted and draft preserved!
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(textarea).toHaveValue('Analyze only the main paper')
+    expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeInTheDocument()
+
+    // Subsequent send with no pending PATCH succeeds normally on the confirmed selection.
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(sendMessage).toHaveBeenCalledWith(
+      'Analyze only the main paper',
+      SESSION_ID,
+      expect.objectContaining({ turnId: expect.any(String) }),
+    )
+  })
+
+  it('aborts Send and preserves draft when recovering from empty selection PATCH fails', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    let resolvePatch!: (value: Response) => void
+    const pendingPatch = new Promise<Response>((resolve) => {
+      resolvePatch = resolve
+    })
+
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+        return pendingPatch
+      }
+      return baseFetch(input, init)
+    })
+
+    const { sendMessage } = renderReadingChat({
+      restoredSessionReading: {
+        sessionId: SESSION_ID,
+        boundDocumentId: DOC_ID,
+        customized: true,
+        documentId: DOC_ID,
+        fileIds: [],
+      },
+    })
+
+    // Starts empty: Send is disabled.
+    const readingButton = await screen.findByRole('button', { name: /Reading: Nothing selected/i })
+    expect(screen.getByText('Select at least one file in Reading to continue.')).toBeInTheDocument()
+
+    // Optimistically tick main paper back on while PATCH is pending.
+    await user.click(readingButton)
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(MAIN_FILE.display_name))
+    await user.keyboard('{Escape}')
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Try sending while recovery PATCH fails')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolvePatch(
+        new Response(JSON.stringify({ detail: 'Recovery PATCH failed' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Reading: Nothing selected/i })).toBeInTheDocument()
+    })
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(textarea).toHaveValue('Try sending while recovery PATCH fails')
+  })
+
+  it('deduplicates rapid double-Enter submissions while a slow Reading PATCH is in flight', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    let resolvePatch!: (value: Response) => void
+    const pendingPatch = new Promise<Response>((resolve) => {
+      resolvePatch = resolve
+    })
+
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+        return pendingPatch
+      }
+      return baseFetch(input, init)
+    })
+
+    const { sendMessage } = renderReadingChat()
+    await user.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Single submission please')
+    await user.keyboard('{Enter}{Enter}')
+
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolvePatch(
+        new Response(
+          JSON.stringify({
+            session: {
+              session_id: SESSION_ID,
+              chat_kind: 'assistant_chat',
+              active_document_id: DOC_ID,
+              reading_customized: true,
+              reading_document_id: DOC_ID,
+              reading_file_ids: [MAIN_FILE.file_id],
+              created_at: '2026-12-04T12:00:00Z',
+              updated_at: '2026-12-04T12:05:00Z',
+              recent_activity_at: '2026-12-04T12:05:00Z',
+            },
+            notice_message: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+    })
+
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.getAllByText('Single submission please')).toHaveLength(1)
+  })
+
+  it('keeps Send disabled for restored explicit empty selection while paper files are still loading', async () => {
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const neverResolvingFiles = new Promise<Response>(() => {})
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/pdf-viewer/documents/${DOC_ID}/files`) {
+        return neverResolvingFiles
+      }
+      return baseFetch(input, init)
+    })
+
+    renderReadingChat({
+      restoredSessionReading: {
+        sessionId: SESSION_ID,
+        boundDocumentId: DOC_ID,
+        customized: true,
+        documentId: DOC_ID,
+        fileIds: [],
+      },
+    })
+
+    expect(await screen.findByText('Select at least one file in Reading to continue.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled()
+  })
+
+  it('disables the Reading menu when session is missing or bound to a different paper', async () => {
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const { rerenderChat } = renderReadingChat({
+      sessionId: 'session-other',
+      restoredSessionReading: {
+        sessionId: 'session-other',
+        boundDocumentId: 'doc-different',
+        customized: false,
+        documentId: null,
+        fileIds: null,
+      },
+    })
+
+    expect(await screen.findByRole('button', { name: /Reading: Both files/i })).toBeDisabled()
+
+    rerenderChat({
+      sessionId: null,
+      restoredSessionReading: null,
+    })
+    expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeDisabled()
   })
 })

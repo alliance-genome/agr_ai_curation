@@ -57,7 +57,9 @@ export function useStudioReminder(userId: string | null, sessionId: string | nul
     if (stored.ok && stored.value) return
     const controller = new AbortController()
     pending.current = controller
-    const history = messages.filter(item => item.role === 'user' || item.role === 'assistant')
+    const history = messages.filter(
+      item => (item.role === 'user' || item.role === 'assistant') && item.type !== 'reading_changed',
+    )
     const recent = settings.context_messages > 0 ? history.slice(-settings.context_messages) : []
     void fetch(`/api/chat/session/${encodeURIComponent(sessionId)}/studio-reminder`, {
       method: 'POST', credentials: 'include', signal: controller.signal,

@@ -127,13 +127,21 @@ export interface RenameChatSessionResponse {
   session: ChatHistorySessionSummary
 }
 
-export interface UpdateChatSessionReadingFilesRequest {
-  sessionId: string
-  readingCustomized: boolean
-  readingFileIds?: string[] | null
-  documentId?: string | null
-  recordNotice?: boolean
-}
+export type UpdateChatSessionReadingFilesRequest =
+  | {
+      sessionId: string
+      readingCustomized: true
+      readingFileIds: string[]
+      documentId: string
+      recordNotice?: boolean
+    }
+  | {
+      sessionId: string
+      readingCustomized: false
+      readingFileIds?: null
+      documentId?: string | null
+      recordNotice?: boolean
+    }
 
 export interface UpdateChatSessionReadingFilesResponse {
   session: ChatHistorySessionSummary
@@ -551,19 +559,18 @@ export async function renameChatSession(
 export async function updateChatSessionReadingFiles(
   request: UpdateChatSessionReadingFilesRequest,
 ): Promise<UpdateChatSessionReadingFilesResponse> {
-  const body: Record<string, unknown> = {
-    reading_customized: request.readingCustomized,
-    record_notice: Boolean(request.recordNotice),
-  }
-
-  if (request.readingCustomized) {
-    body.reading_file_ids = request.readingFileIds ?? []
-    if (request.documentId) {
-      body.document_id = request.documentId
-    }
-  } else {
-    body.reading_file_ids = null
-  }
+  const body: Record<string, unknown> = request.readingCustomized
+    ? {
+        reading_customized: true,
+        reading_file_ids: request.readingFileIds,
+        document_id: request.documentId,
+        record_notice: Boolean(request.recordNotice),
+      }
+    : {
+        reading_customized: false,
+        reading_file_ids: null,
+        record_notice: Boolean(request.recordNotice),
+      }
 
   return fetchChatHistoryJson<UpdateChatSessionReadingFilesResponse>(
     `/api/chat/session/${encodeSessionId(request.sessionId)}/reading-files`,

@@ -56,6 +56,8 @@ function Chat(props: ChatProps) {
         refineText={controller.refineText}
         weaviateConnected={controller.weaviateConnected}
         showCurationDbWarning={controller.showCurationDbWarning}
+        isLoading={controller.isLoading}
+        isReadingSelectionEmpty={controller.isReadingSelectionEmpty}
         onRefineTextChange={controller.setRefineText}
         onRefineSubmit={controller.handleRefineSubmit}
         onSendQuickMessage={controller.handleSendQuickMessage}
@@ -70,8 +72,6 @@ function Chat(props: ChatProps) {
         messagesContainerRef={controller.messagesContainerRef}
         chatCssVariables={chatCssVariables}
         sessionId={controller.propSessionId}
-        activeDocumentId={controller.activeDocument?.id ?? null}
-        readyFiles={controller.readyFiles}
         onCopyMessage={controller.handleCopyMessage}
         onFeedbackClick={controller.handleFeedbackClick}
         onOpenCurationWorkspace={controller.handleOpenCurationWorkspace}

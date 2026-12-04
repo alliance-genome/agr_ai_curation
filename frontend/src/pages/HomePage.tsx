@@ -505,10 +505,24 @@ function HomePage() {
       if (chatReadingSummaryRef.current?.isEmptySelection) throw new Error(
         'Select at least one file in Reading to run a flow.',
       )
+      if (chatReadingSummaryRef.current?.filesError) throw new Error(
+        chatReadingSummaryRef.current.filesError,
+      )
     }
     requireCurrent()
     const currentSessionId = await ensureSession()
     requireCurrent()
+    const waitForPendingSave = chatReadingSummaryRef.current?.waitForPendingSave
+    if (waitForPendingSave) {
+      const saveResult = await waitForPendingSave(
+        currentSessionId,
+        selection!.documentId ?? null,
+      )
+      requireCurrent()
+      if (!saveResult.ok) {
+        throw new Error(saveResult.error || 'Failed to save Reading file selection.')
+      }
+    }
     await executeFlow(flowId, currentSessionId, selection!.documentId)
   }, [ensureSession, executeFlow])
 
@@ -560,6 +574,7 @@ function HomePage() {
           setRestoredTranscript({ sessionId: activeSessionId, messages: restoredMessages })
           setRestoredSessionReading({
             sessionId: activeSessionId,
+            boundDocumentId: detail.session.active_document_id ?? null,
             customized: Boolean(detail.session.reading_customized),
             documentId: detail.session.reading_document_id ?? null,
             fileIds: detail.session.reading_file_ids ?? null,
@@ -585,6 +600,7 @@ function HomePage() {
         const createdSession = latestCreatedSessionRef.current
         setRestoredSessionReading({
           sessionId: activeSessionId,
+          boundDocumentId: createdSession?.active_document_id ?? null,
           customized: Boolean(createdSession?.reading_customized),
           documentId: createdSession?.reading_document_id ?? null,
           fileIds: createdSession?.reading_file_ids ?? null,
@@ -838,6 +854,7 @@ function HomePage() {
       latestCreatedSessionRef.current = createdSession
       setRestoredSessionReading({
         sessionId: createdSession.session_id,
+        boundDocumentId: createdSession.active_document_id ?? null,
         customized: Boolean(createdSession.reading_customized),
         documentId: createdSession.reading_document_id ?? null,
         fileIds: createdSession.reading_file_ids ?? null,
@@ -875,6 +892,7 @@ function HomePage() {
     persistSessionId(newSessionId)
     setRestoredSessionReading({
       sessionId: newSessionId,
+      boundDocumentId: null,
       customized: false,
       documentId: null,
       fileIds: null,

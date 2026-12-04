@@ -2,7 +2,6 @@ import type { RefObject } from 'react'
 
 import { useTheme } from '@mui/material/styles'
 
-import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
 import ReviewAndCurateButton from '@/features/curation/components/ReviewAndCurateButton'
 import type { CurationWorkspaceLaunchTarget } from '@/features/curation/navigation/openCurationWorkspace'
 
@@ -28,8 +27,6 @@ interface ChatMessageListProps {
   messagesContainerRef: RefObject<HTMLDivElement>
   chatCssVariables: ChatCssVariables
   sessionId: string | null
-  activeDocumentId?: string | null
-  readyFiles?: readonly ViewerFile[]
   onCopyMessage: (text: string) => void
   onFeedbackClick: (messageContent: string, messageTraceIds?: string[]) => void
   onOpenCurationWorkspace: (
@@ -48,8 +45,6 @@ function ChatMessageList({
   messagesContainerRef,
   chatCssVariables,
   sessionId,
-  activeDocumentId = null,
-  readyFiles,
   onCopyMessage,
   onFeedbackClick,
   onOpenCurationWorkspace,
@@ -94,11 +89,7 @@ function ChatMessageList({
               : null
 
           if (message.type === 'reading_changed') {
-            const noticeDisplay = formatReadingChangedNoticeDisplay(
-              message,
-              activeDocumentId,
-              readyFiles,
-            )
+            const noticeDisplay = formatReadingChangedNoticeDisplay(message)
             return (
               <div
                 key={message.id || index}

@@ -22,9 +22,16 @@ export interface FormatReadingLabelOptions {
 
 export interface SessionReadingPreference {
   sessionId: string | null
+  /** The durable session's bound active_document_id, or null if unbound. */
+  boundDocumentId?: string | null
   customized: boolean
   documentId: string | null
   fileIds: string[] | null
+}
+
+export interface ReadingSaveWaitResult {
+  ok: boolean
+  error?: string
 }
 
 export interface ChatReadingSummary {
@@ -40,10 +47,17 @@ export interface ChatReadingSummary {
   label: string
   /** Full filenames tooltip text. */
   tooltip: string
-  /** True when a paper is loaded, ready files are known, and 0 files are selected. */
+  /** True when a paper is loaded and 0 ready files are selected (or explicit customized empty []). */
   isEmptySelection: boolean
   /** True while the paper's file list is loading. */
   isLoadingFiles: boolean
+  /** Non-null when fetching the paper's files failed. */
+  filesError?: string | null
+  /** Drains any in-flight Reading PATCH saves and verifies the final selection is valid. */
+  waitForPendingSave?: (
+    expectedSessionId: string | null,
+    expectedDocumentId: string | null,
+  ) => Promise<ReadingSaveWaitResult>
 }
 
 export interface FileReadingMenuProps {
