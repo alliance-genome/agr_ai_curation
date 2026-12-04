@@ -1044,6 +1044,13 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
         if method == "GET" and url.endswith(f"/api/flows/{batch_flow_id}/validate-batch"):
             return resp(200, {"valid": True})
         if method == "POST" and url.endswith("/api/batches"):
+            assert "document_ids" not in (json_body or {})
+            docs_payload = (json_body or {}).get("documents")
+            assert isinstance(docs_payload, list) and len(docs_payload) == 2
+            assert docs_payload[0]["document_id"] == doc1_id
+            assert docs_payload[0]["selected_file_ids"]
+            assert docs_payload[1]["document_id"] == doc2_id
+            assert docs_payload[1]["selected_file_ids"]
             return resp(201, {"id": batch_id})
         if method == "GET" and url.endswith(f"/api/batches/{batch_id}"):
             return resp(
@@ -1196,9 +1203,13 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
     assert evidence["stages"]["stage4_flow"]["probe_term"] == "XYL-7741"
     assert ids["supp1_xlsx_fid"] in evidence["stages"]["stage4_flow"]["quoted_supplement_file_ids"]
 
-    # Stage 5 batch verified for both multi-file papers under MAIN_FILE_ONLY scope
+    # Stage 5 batch verified for both multi-file papers with explicit selected_file_ids
     s5 = evidence["stages"]["stage5_batch"]
-    assert s5["batch_reading_scope"] == "main_file_only (KANBAN-2133)"
+    assert s5["batch_reading_scope"] == "selected_files"
+    assert s5["selected_file_ids_by_document"] == {
+        ids["doc1_id"]: [ids["main1_fid"], ids["supp1_pdf_fid"], ids["supp1_xlsx_fid"]],
+        ids["doc2_id"]: [ids["main2_fid"], ids["supp2_docx_fid"]],
+    }
     assert s5["completed_documents"] == 2
     assert s5["failed_documents"] == 0
     assert s5["review_pending_documents"] == 0

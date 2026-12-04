@@ -174,16 +174,27 @@ def review_batch(planned):
     from src.lib.batch.service import BatchService
     from src.models.sql.batch import Batch
     from src.models.sql.curation_flow import CurationFlow
-    from src.models.sql.pdf_document import PDFDocument
+    from src.models.sql.pdf_document import FILE_STATUS_READY, PDFDocument, PDFDocumentFile
+    from src.schemas.batch import BatchDocumentInput
 
     paper_id = UUID(planned.scope.document_id)
     with store.SessionLocal() as db:
         user_id = db.get(PDFDocument, paper_id).user_id
+        main_file = db.scalars(
+            select(PDFDocumentFile).where(PDFDocumentFile.document_id == paper_id)
+        ).first()
+        assert main_file is not None
+        main_file.status = FILE_STATUS_READY
         flow = CurationFlow(user_id=user_id, name="Cancellation test", flow_definition={})
         db.add(flow)
         db.flush()
         flow_id = flow.id
-        batch_id = BatchService(db).create_batch(user_id, flow_id, [paper_id], []).id
+        batch_id = BatchService(db).create_batch(
+            user_id,
+            flow_id,
+            [BatchDocumentInput(document_id=paper_id, selected_file_ids=[main_file.id])],
+            [],
+        ).id
     yield batch_id, user_id
     with store.SessionLocal.begin() as db:
         db.execute(delete(Batch).where(Batch.id == batch_id))
@@ -202,7 +213,7 @@ def test_cancel_during_document_preparation_prevents_flow_start(review_batch, mo
             BatchService(db).cancel_batch(batch_id, user_id)
         return []
 
-    flow = AsyncMock(return_value=([], ["review"], "complete", [], None))
+    flow = AsyncMock(return_value=([], ["review"], "complete", [], None, None))
     monkeypatch.setattr(processor, "inaccessible_flow_agent_keys", cancel_during_authorization)
     monkeypatch.setattr(processor, "_execute_flow_for_document", flow)
     processor.process_batch_task(batch_id)

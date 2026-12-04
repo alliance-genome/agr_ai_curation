@@ -197,7 +197,8 @@ def reading_fixture(alembic_config):
 
 def test_migration_f2132_schema_constraints_and_forward_only_downgrade(alembic_config):
     scripts = ScriptDirectory.from_config(alembic_config)
-    assert scripts.get_heads() == ["f2132a1b2c3d"]
+    assert len(scripts.get_heads()) == 1
+    assert scripts.get_revision("f2132a1b2c3d") is not None
     with pytest.raises(RuntimeError, match="forward-only"):
         scripts.get_revision("f2132a1b2c3d").module.downgrade()
 

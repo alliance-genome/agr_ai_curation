@@ -14,9 +14,14 @@ Configure output columns and instructions in the flow before starting. CSV, TSV,
 
 1. Open **Documents** and select the papers using their checkboxes. Wait for processing to finish for papers you have just uploaded.
 2. Choose **Start Batch** in the selection bar.
-3. Select your saved flow in batch setup and review the compatibility result.
-4. Use **Change** if you need to select different documents.
-5. Choose **Start Batch** to begin processing.
+3. Choose which ready files to read for each paper using its **Reading** menu (all ready files are selected by default). You can also apply one of the **Set for all papers** shortcuts:
+   - **All files** ticks every ready file on each paper.
+   - **Main paper only** ticks only each paper's main PDF.
+   - **Supplements only** ticks only ready supplement files. Papers with no ready supplements are cleared to **Nothing selected** and will be skipped rather than falling back to the main paper.
+4. Select your saved flow in batch setup and review the compatibility result.
+5. Use **Change** if you need to select different documents.
+6. Check the run count beside **Start Batch** (for example, `Running 2 of 3 (1 skipped)`). **Start Batch** stays disabled while paper files are loading, if a paper's files fail to load, or if every paper has **Nothing selected**.
+7. Choose **Start Batch** to begin processing.
 
 ## Follow progress
 
@@ -27,13 +32,16 @@ The progress view shows the number processed, each document's status, and an aud
 | Pending | Waiting to run |
 | Processing | The flow is running for this paper |
 | Completed | Processing finished; review its results |
+| Skipped | Not run because no files were selected for this paper |
 | Failed | Processing encountered an error; read the message for that paper |
 
 Choose **Cancel Batch** to stop processing. The current document is marked **Interrupted**. On its next cancellation check, the worker stops the active extraction or review, including any validator or extractor follow-up. Remaining documents stay pending. Completed results and any extraction or review history already saved remain available.
 
 ## Review and download results
 
-The completion view summarizes successful and failed documents. For file-producing flows, use a completed document's download action or **Download ZIP** for the available results together.
+The completion view summarizes successful, skipped, and failed documents. For file-producing flows, use a completed document's download action or **Download ZIP** for the available results together.
+
+When filenames were recorded for a run, completed and review-stopped rows display a compact expandable **Read:** summary (for example, `Read: Main paper + 2 supplements`). Click it to view the exact filenames read during the run; `(removed)` marks a file that was no longer ready or available on the paper by the time the result was saved (it does not reflect files removed from your Library later). Skipped rows show a **Skipped** badge and reason and produce no downloadable output.
 
 A completed extraction can report **zero objects**. Its empty outcome is saved, but there are no rows to export and no file is created for that output. This does not establish that the paper contains no relevant findings: review the source text and extraction instructions, particularly if the document has little readable content. A batch with no generated files has **Download ZIP** disabled. A flow that fails to produce its required output without an explicit finalized empty outcome still reports a failure.
 

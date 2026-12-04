@@ -16,11 +16,13 @@ import asyncio
 import logging
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from uuid import UUID, uuid4
 
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.models.sql.database import SessionLocal
@@ -28,9 +30,17 @@ from src.models.sql.batch import Batch, BatchDocument, BatchStatus, BatchDocumen
 from src.models.sql.curation_flow import CurationFlow
 from src.models.sql.user import User
 from src.models.sql.file_output import FileOutput
-from src.models.sql.pdf_document import PDFDocument
-from src.lib.document_files.readable import ReadingScope, reading_scope
+from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
+    FILE_STATUS_READY,
+    FILE_STATUS_REMOVED,
+    PDFDocument,
+    PDFDocumentFile,
+)
+from src.lib.document_files.files_read import files_read_for_result
+from src.lib.document_files.readable import SelectedFilesScope, reading_scope
 from src.lib.observability.background_tasks import report_background_task_exception
+from src.lib.observability.runtime import sanitized_runtime_error
 from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from src.lib.openai_agents.config import (
@@ -74,10 +84,11 @@ def _has_completed_empty_output(output_status: str | None, branches: list[dict[s
 
 class BatchReviewOutcome(Exception):
     """Expected saved review outcome; no operational error notification."""
-    def __init__(self, status, reason, details):
+    def __init__(self, status, reason, details, *, trace_id: Optional[str] = None):
         self.status = BatchDocumentStatus(status)
         self.reason = reason
         self.details = details
+        self.trace_id = trace_id
         super().__init__(reason)
 
 
@@ -94,6 +105,10 @@ class BatchFlowExecutionError(RuntimeError):
         super().__init__(message)
         self.sentry_already_reported = sentry_already_reported
         self.output_branches = list(output_branches or [])
+
+
+class BatchSelectedFileUnavailableError(BatchFlowExecutionError):
+    """Raised when a batch document's selected file is missing or no longer ready."""
 
 
 def _batch_failure_message(error: Exception) -> str:
@@ -321,9 +336,21 @@ def _process_claimed_batch(
 
     if service.complete_running_batch(batch_id, lease_owner):
         logger.info(
-            "Batch completed: batch_id=%s, completed=%d, failed=%d",
-            batch_id, batch.completed_documents, batch.failed_documents
+            "Batch completed: batch_id=%s, completed=%d, failed=%d, skipped=%d",
+            batch_id, batch.completed_documents, batch.failed_documents, batch.skipped_documents,
         )
+
+
+def _find_sqlalchemy_error(error: BaseException) -> Optional[SQLAlchemyError]:
+    """Return the first SQLAlchemyError in ``error``'s exception chain, if any."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, SQLAlchemyError):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _process_claimed_document(
@@ -331,6 +358,8 @@ def _process_claimed_document(
     flow: CurationFlow, cognito_sub: str, lease_owner: UUID,
 ) -> None:
     batch_id = batch.id
+    batch_doc_id = batch_doc.id
+    document_id = batch_doc.document_id
     try:
         _require_running_batch(db, batch, lease_owner=lease_owner)
         _process_single_document(db, batch, batch_doc, flow, cognito_sub, lease_owner=lease_owner)
@@ -338,39 +367,79 @@ def _process_claimed_document(
         raise
     except Exception as error:
         db.rollback()
-        _report_document_failure(error, batch_id, batch_doc)
-        batch = db.get(Batch, batch_id)
-        batch_doc = db.get(BatchDocument, batch_doc.id)
-        if not batch or not batch_doc:
-            return
-        _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
-        if batch_doc.status != BatchDocumentStatus.FAILED:
-            require_batch_document_status_transition(batch_doc.status, BatchDocumentStatus.FAILED)
-            batch_doc.status = BatchDocumentStatus.FAILED
-            batch_doc.error_message = _batch_failure_message(error)
-            batch_doc.processed_at = datetime.now(timezone.utc)
-            service.recompute_batch_counters(batch)
-            db.commit()
+        _report_document_failure(error, batch_id, batch_doc_id, document_id)
+        try:
+            batch = db.get(Batch, batch_id)
+            batch_doc = db.get(BatchDocument, batch_doc_id)
+            if not batch or not batch_doc:
+                return
+            _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
+            if batch_doc.status != BatchDocumentStatus.FAILED:
+                require_batch_document_status_transition(batch_doc.status, BatchDocumentStatus.FAILED)
+                batch_doc.status = BatchDocumentStatus.FAILED
+                batch_doc.error_message = _batch_failure_message(error)
+                batch_doc.processed_at = datetime.now(timezone.utc)
+                service.recompute_batch_counters(batch)
+                db.commit()
+        except BatchProcessingStopped:
+            db.rollback()
+            raise
+        except SQLAlchemyError as db_error:
+            db.rollback()
+            _report_document_failure(db_error, batch_id, batch_doc_id, document_id)
 
 
 def _report_document_failure(
     error: Exception,
     batch_id: UUID,
-    batch_doc: BatchDocument,
+    batch_doc_id: UUID,
+    document_id: UUID,
 ) -> None:
     """Report an unhandled document failure once while preserving loop progress."""
+    if isinstance(error, BatchSelectedFileUnavailableError):
+        logger.warning(
+            "Batch document failed because selected files are unavailable: batch_id=%s, doc_id=%s",
+            batch_id,
+            document_id,
+            extra={"sentry_skip_event": True},
+        )
+        return
     if getattr(error, "sentry_already_reported", False):
         logger.warning(
             "Batch document failed after upstream Sentry reporting: batch_id=%s, doc_id=%s",
             batch_id,
-            batch_doc.document_id,
+            document_id,
             extra={"sentry_skip_event": True},
+        )
+        return
+    db_error = _find_sqlalchemy_error(error)
+    if db_error is not None:
+        error_name = type(db_error).__name__
+        safe_error = sanitized_runtime_error(
+            f"Batch persistence failed ({error_name})"
+        )
+        logger.error(
+            "Database error processing document (%s): batch_id=%s, doc_id=%s",
+            error_name,
+            batch_id,
+            document_id,
+            extra={"sentry_skip_event": True},
+        )
+        report_background_task_exception(
+            safe_error,
+            task_name="batch.process_document",
+            tags={
+                "component": "batch",
+                "batch_id": batch_id,
+                "document_id": document_id,
+                "batch_document_id": batch_doc_id,
+            },
         )
         return
     logger.exception(
         "Error processing document: batch_id=%s, doc_id=%s",
         batch_id,
-        batch_doc.document_id,
+        document_id,
         exc_info=(type(error), error, error.__traceback__),
         extra={"sentry_skip_event": True},
     )
@@ -380,9 +449,133 @@ def _report_document_failure(
         tags={
             "component": "batch",
             "batch_id": batch_id,
-            "document_id": batch_doc.document_id,
-            "batch_document_id": batch_doc.id,
+            "document_id": document_id,
+            "batch_document_id": batch_doc_id,
         },
+    )
+
+
+def _resolve_batch_document_reading_scope(
+    db: Session,
+    batch: Batch,
+    batch_doc: BatchDocument,
+) -> tuple[Optional[str], SelectedFilesScope]:
+    """Validate persisted selected_file_ids against current ready files before execution.
+
+    Never falls back to main-file-only or all-ready-files: if any ticked file was
+    removed or became unready before execution, fails cleanly naming that file.
+    """
+    raw_selected = getattr(batch_doc, "selected_file_ids", None)
+    if not isinstance(raw_selected, list) or not raw_selected:
+        raise BatchSelectedFileUnavailableError(
+            "No selected files were recorded for this batch document. "
+            "Start a new batch with explicit file selections."
+        )
+
+    parsed_ids: list[UUID] = []
+    seen_ids: set[UUID] = set()
+    for raw_id in raw_selected:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise BatchSelectedFileUnavailableError(
+                "This batch document has an invalid selected file ID. "
+                "Start a new batch with explicit file selections."
+            )
+        try:
+            parsed = UUID(raw_id.strip())
+        except ValueError as exc:
+            raise BatchSelectedFileUnavailableError(
+                "This batch document has an invalid selected file ID. "
+                "Start a new batch with explicit file selections."
+            ) from exc
+        if parsed not in seen_ids:
+            seen_ids.add(parsed)
+            parsed_ids.append(parsed)
+
+    source_document = db.execute(
+        select(PDFDocument.id, PDFDocument.filename).where(
+            PDFDocument.id == batch_doc.document_id,
+            PDFDocument.user_id == batch.user_id,
+            PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+        )
+    ).first()
+    if source_document is None:
+        raise BatchSelectedFileUnavailableError(
+            "This paper is no longer available in your library."
+        )
+
+    file_rows = db.execute(
+        select(
+            PDFDocumentFile.id,
+            PDFDocumentFile.display_name,
+            PDFDocumentFile.status,
+        ).where(
+            PDFDocumentFile.document_id == batch_doc.document_id,
+            PDFDocumentFile.id.in_(parsed_ids),
+        )
+    ).all()
+    rows_by_id = {row.id: row for row in file_rows}
+    stored_names = getattr(batch_doc, "selected_file_names", None)
+    known_names = stored_names if isinstance(stored_names, dict) else {}
+
+    unavailable: list[str] = []
+    for file_id in parsed_ids:
+        row = rows_by_id.get(file_id)
+        if row is None:
+            stored_name = known_names.get(str(file_id))
+            if isinstance(stored_name, str) and stored_name.strip():
+                unavailable.append(f"'{stored_name}' (removed)")
+            else:
+                unavailable.append(f"file {file_id} (removed)")
+            continue
+        if row.status != FILE_STATUS_READY:
+            state_label = (
+                "removed"
+                if row.status == FILE_STATUS_REMOVED
+                else f"status: {row.status}"
+            )
+            unavailable.append(f"'{row.display_name}' ({state_label})")
+
+    if unavailable:
+        if len(unavailable) == 1:
+            detail = (
+                f"Selected file {unavailable[0]} is no longer ready for this paper. "
+                "Update the paper's files or start a new batch."
+            )
+        else:
+            detail = (
+                f"Selected files {', '.join(unavailable)} are no longer ready for this paper. "
+                "Update the paper's files or start a new batch."
+            )
+        raise BatchSelectedFileUnavailableError(detail)
+
+    return (
+        source_document.filename,
+        SelectedFilesScope(
+            str(batch_doc.document_id),
+            frozenset(str(file_id) for file_id in parsed_ids),
+        ),
+    )
+
+
+def _capture_document_files_read(
+    db: Session,
+    *,
+    owner_id: str,
+    trace_id: Optional[str],
+    document_id: str,
+) -> Optional[list[dict[str, Any]]]:
+    """Resolve persisted files_read metadata for a finished or review-stopped batch document.
+
+    Propagates integrity and database errors rather than silently masking missing provenance.
+    """
+    if not trace_id:
+        return None
+    return files_read_for_result(
+        db,
+        owner_id=owner_id,
+        run_id=trace_id,
+        document_id=document_id,
+        invocation_ids=None,
     )
 
 
@@ -404,9 +597,10 @@ def _process_single_document(
         flow: CurationFlow to execute
         cognito_sub: Cognito subject (auth_sub) for the user
     """
+    document_id_str = str(batch_doc.document_id)
     logger.info(
         "Processing document: batch_id=%s, doc_id=%s, position=%d/%d",
-        batch.id, batch_doc.document_id, batch_doc.position + 1, batch.total_documents
+        batch.id, document_id_str, batch_doc.position + 1, batch.total_documents
     )
 
     # Check cancellation immediately before each document-side state change.
@@ -430,17 +624,13 @@ def _process_single_document(
             active_group_ids=batch.active_group_ids,
         ):
             raise RuntimeError("Batch flow contains agents unavailable to its authenticated group snapshot")
-        # Execute the flow on this document
-        # Use asyncio.run() since we're in a sync context
-        source_document = db.query(PDFDocument).filter(
-            PDFDocument.id == batch_doc.document_id,
-            PDFDocument.user_id == batch.user_id,
-        ).first()
-        document_name = getattr(source_document, "filename", None)
-
-        # Batches read the paper's main file only (supplements in batches: KANBAN-2133).
+        # Validate and lock scope strictly to this document's persisted selected_file_ids.
         # asyncio.run copies this context into the flow's task.
-        with reading_scope(ReadingScope.MAIN_FILE_ONLY):
+        document_name, selected_scope = _resolve_batch_document_reading_scope(
+            db, batch, batch_doc
+        )
+
+        with reading_scope(selected_scope):
             result = asyncio.run(_run_document_until_cancelled(
                 flow=flow,
                 document_id=str(batch_doc.document_id),
@@ -450,7 +640,14 @@ def _process_single_document(
                 db_user_id=batch.user_id,
                 active_groups=batch.active_group_ids,
             ))
-        result_files, review_session_ids, output_status, output_branches, set_aside = result
+        (
+            result_files,
+            review_session_ids,
+            output_status,
+            output_branches,
+            set_aside,
+            run_trace_id,
+        ) = result
 
         if (
             not result_files
@@ -462,6 +659,12 @@ def _process_single_document(
         # Calculate processing time
         processing_time_ms = int((time.time() - start_time) * 1000)
 
+        files_read = _capture_document_files_read(
+            db,
+            owner_id=cognito_sub,
+            trace_id=run_trace_id,
+            document_id=document_id_str,
+        )
         _require_running_batch(
             db, batch, lock_for_update=True, lease_owner=lease_owner
         )
@@ -473,7 +676,8 @@ def _process_single_document(
         batch_doc.review_session_ids = review_session_ids or None
         batch_doc.output_status = output_status
         batch_doc.output_branches = output_branches or None
-        # A finished paper whose review set records aside (ALL-1561) keeps the
+        batch_doc.files_read = files_read
+        # A finished paper whose review set records aside keeps the
         # run's summary for the row notice and the read-only viewer.
         batch_doc.review_details = {"set_aside": set_aside} if set_aside else None
         batch_doc.processing_time_ms = processing_time_ms
@@ -488,6 +692,12 @@ def _process_single_document(
 
     except BatchReviewOutcome as outcome:
         db.rollback()
+        files_read = _capture_document_files_read(
+            db,
+            owner_id=cognito_sub,
+            trace_id=outcome.trace_id,
+            document_id=document_id_str,
+        )
         _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
         db.refresh(batch_doc)
         require_batch_document_status_transition(batch_doc.status, outcome.status)
@@ -497,6 +707,7 @@ def _process_single_document(
         batch_doc.output_status = "none"
         batch_doc.result_files = None
         batch_doc.review_session_ids = None
+        batch_doc.files_read = files_read
         batch_doc.processing_time_ms = int((time.time() - start_time) * 1000)
         batch_doc.processed_at = datetime.now(timezone.utc)
         BatchService(db).recompute_batch_counters(batch)
@@ -537,6 +748,9 @@ def _process_single_document(
                 "batch_document_id": str(batch_doc.id),
                 "position": batch_doc.position,
                 "status": BatchDocumentStatus.FAILED.value,
+                "selected_file_ids": getattr(batch_doc, "selected_file_ids", None),
+                "files_read": getattr(batch_doc, "files_read", None),
+                "skip_reason": getattr(batch_doc, "skip_reason", None),
                 "result_files": [],
                 "output_status": "failed",
                 "output_branches": batch_doc.output_branches or [],
@@ -591,7 +805,14 @@ async def _execute_flow_for_document(
     active_groups: list[str],
     db_user_id: Optional[int] = None,
     document_name: Optional[str] = None,
-) -> tuple[list[dict[str, Any]], list[str], str, list[dict[str, Any]], dict[str, Any] | None]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[str],
+    str,
+    list[dict[str, Any]],
+    dict[str, Any] | None,
+    str | None,
+]:
     """Execute a flow on a single document and extract batch success outputs.
 
     All events from the flow execution are published to the BatchEventBroadcaster
@@ -638,6 +859,7 @@ async def _execute_flow_for_document(
     flow_failure_message: Optional[str] = None
     flow_failure_already_reported = False
     flow_failure_event_seen = False
+    run_trace_id: Optional[str] = None
     review_outcome = None
     from src.lib.validation_history.store import HistoryScope
     from src.lib.validation_review import admission
@@ -646,181 +868,200 @@ async def _execute_flow_for_document(
         kind="discovered_batch", targets=0, episodes=0)
 
     try:
-        # Execute the flow and collect events
-        async for event in execute_flow(
-            flow=flow,
-            user_id=cognito_sub,  # Cognito subject ID for Weaviate tenant
-            session_id=session_id,
-            db_user_id=db_user_id,
-            document_id=document_id,
-            document_name=document_name,
-            user_query=None,  # Use task_instructions from flow
-            active_groups=active_groups,
-            flow_run_id=batch_id,
-            review_parent_scope_id=review_parent,
-        ):
-            event_type = event.get("type", "")
-            if event_type == "RUN_STARTED":
-                # Keep the same trace object (including its sequence counter)
-                # after the streamed runner clears its task-local context.
-                document = current_document.get()
-                assert document is not None
-                document.trace_run = get_current_extraction_trace_run()
+        # Execute the flow and collect events inside explicit aclosing() so
+        # generator teardown always runs within this task's reading_scope.
+        async with aclosing(
+            execute_flow(
+                flow=flow,
+                user_id=cognito_sub,  # Cognito subject ID for Weaviate tenant
+                session_id=session_id,
+                db_user_id=db_user_id,
+                document_id=document_id,
+                document_name=document_name,
+                user_query=None,  # Use task_instructions from flow
+                active_groups=active_groups,
+                flow_run_id=batch_id,
+                review_parent_scope_id=review_parent,
+            )
+        ) as flow_events:
+            async for event in flow_events:
+                event_type = event.get("type", "")
+                if event_type == "RUN_STARTED":
+                    # Keep the same trace object (including its sequence counter)
+                    # after the streamed runner clears its task-local context.
+                    document = current_document.get()
+                    assert document is not None
+                    document.trace_run = get_current_extraction_trace_run()
+                    raw_trace_id = (event.get("data") or {}).get("trace_id")
+                    if isinstance(raw_trace_id, str) and raw_trace_id.strip():
+                        run_trace_id = raw_trace_id.strip()
 
-            # Look for file output in FILE_READY events
-            # The runner emits FILE_READY when file output tools produce FileInfo
-            if event_type == "FILE_READY":
-                file_ready_details: Any = event.get("details")
-                if not isinstance(file_ready_details, dict):
-                    raise BatchFlowExecutionError(
-                        "FILE_READY event did not provide a canonical result-file payload"
-                    )
-
-                download_url = file_ready_details.get("download_url")
-                file_id = file_ready_details.get("file_id")
-                filename = file_ready_details.get("filename")
-
-                if not (download_url and file_id and filename):
-                    raise BatchFlowExecutionError(
-                        "FILE_READY event is missing required canonical fields: "
-                        "file_id, filename, and download_url"
-                    )
-
-                # GUARDRAIL: Validate file ownership before capturing
-                # This prevents cross-user file leakage even if event routing has bugs
-                # (defense-in-depth for KANBAN-935 race condition fix)
-                if _validate_file_ownership(file_id, cognito_sub):
-                    result_file = {
-                        key: file_ready_details[key]
-                        for key in (
-                            "file_id",
-                            "filename",
-                            "download_url",
-                            "format",
-                            "formatter_node_id",
-                            "source_node_id",
-                            "source_node_ids",
-                            "formatter_label",
-                            "source_label",
-                            "source_labels",
-                            "source_extraction_result_ids",
-                            "source_keys",
-                            "source_envelope_ids",
-                            "set_aside",
+                # Look for file output in FILE_READY events
+                # The runner emits FILE_READY when file output tools produce FileInfo
+                if event_type == "FILE_READY":
+                    file_ready_details: Any = event.get("details")
+                    if not isinstance(file_ready_details, dict):
+                        raise BatchFlowExecutionError(
+                            "FILE_READY event did not provide a canonical result-file payload"
                         )
-                        if file_ready_details.get(key) is not None
-                    }
-                    result_files.append(result_file)
-                    enriched_event = _enrich_event_for_batch(event, batch_id, document_id, session_id)
-                    broadcaster.publish_sync(batch_uuid, enriched_event)
-                    logger.info(
-                        "Found file output in flow: %s (filename: %s)",
-                        download_url,
-                        file_ready_details.get("filename")
-                    )
-                else:
-                    logger.warning(
-                        "FILE_READY event ignored - file %s not owned by user %s "
-                        "(possible race condition or event routing bug)",
-                        file_id, cognito_sub
-                    )
-                continue
 
-            if event_type == "FLOW_FINISHED":
-                finished_data = event.get("data", {}) or {}
-                if finished_data.get("status") in {"review_pending", "review_exhausted", "interrupted"}:
-                    review_outcome = BatchReviewOutcome(finished_data["status"],
-                        finished_data.get("review_reason") or "Review remains incomplete",
-                        finished_data.get("review_details") or {})
-                raw_output_status = finished_data.get("output_status")
-                if (
-                    finished_data.get("status") == "completed"
-                    and raw_output_status in {"complete", "partial", "none"}
-                ):
-                    flow_output_status = raw_output_status
-                if finished_data.get("status") == "completed":
-                    flow_set_aside = finished_data.get("set_aside")
-                raw_output_branches = finished_data.get("output_branches")
-                if isinstance(raw_output_branches, list):
-                    flow_output_branches = [
-                        dict(branch)
-                        for branch in raw_output_branches
-                        if isinstance(branch, dict)
-                    ]
-                if finished_data.get("status") == "failed" and not flow_failure_message:
-                    flow_failure_message = str(
-                        finished_data.get("failure_reason")
+                    download_url = file_ready_details.get("download_url")
+                    file_id = file_ready_details.get("file_id")
+                    filename = file_ready_details.get("filename")
+
+                    if not (download_url and file_id and filename):
+                        raise BatchFlowExecutionError(
+                            "FILE_READY event is missing required canonical fields: "
+                            "file_id, filename, and download_url"
+                        )
+
+                    # GUARDRAIL: Validate file ownership before capturing
+                    # This prevents cross-user file leakage even if event routing has bugs
+                    # (defense-in-depth for KANBAN-935 race condition fix)
+                    if _validate_file_ownership(file_id, cognito_sub):
+                        result_file = {
+                            key: file_ready_details[key]
+                            for key in (
+                                "file_id",
+                                "filename",
+                                "download_url",
+                                "format",
+                                "formatter_node_id",
+                                "source_node_id",
+                                "source_node_ids",
+                                "formatter_label",
+                                "source_label",
+                                "source_labels",
+                                "source_extraction_result_ids",
+                                "source_keys",
+                                "source_envelope_ids",
+                                "set_aside",
+                            )
+                            if file_ready_details.get(key) is not None
+                        }
+                        result_files.append(result_file)
+                        enriched_event = _enrich_event_for_batch(event, batch_id, document_id, session_id)
+                        broadcaster.publish_sync(batch_uuid, enriched_event)
+                        logger.info(
+                            "Found file output in flow: %s (filename: %s)",
+                            download_url,
+                            file_ready_details.get("filename")
+                        )
+                    else:
+                        logger.warning(
+                            "FILE_READY event ignored - file %s not owned by user %s "
+                            "(possible race condition or event routing bug)",
+                            file_id, cognito_sub
+                        )
+                    continue
+
+                if event_type == "FLOW_FINISHED":
+                    finished_data = event.get("data", {}) or {}
+                    if finished_data.get("status") in {"review_pending", "review_exhausted", "interrupted"}:
+                        review_outcome = BatchReviewOutcome(
+                            finished_data["status"],
+                            finished_data.get("review_reason") or "Review remains incomplete",
+                            finished_data.get("review_details") or {},
+                            trace_id=run_trace_id,
+                        )
+                    raw_output_status = finished_data.get("output_status")
+                    if (
+                        finished_data.get("status") == "completed"
+                        and raw_output_status in {"complete", "partial", "none"}
+                    ):
+                        flow_output_status = raw_output_status
+                    if finished_data.get("status") == "completed":
+                        flow_set_aside = finished_data.get("set_aside")
+                    raw_output_branches = finished_data.get("output_branches")
+                    if isinstance(raw_output_branches, list):
+                        flow_output_branches = [
+                            dict(branch)
+                            for branch in raw_output_branches
+                            if isinstance(branch, dict)
+                        ]
+                    if finished_data.get("status") == "failed" and not flow_failure_message:
+                        flow_failure_message = str(
+                            finished_data.get("failure_reason")
+                            or "Flow execution failed."
+                        )
+                    if (
+                        finished_data.get("status") == "completed"
+                        and not flow_failure_message
+                        and pending_curation_handoff_event is not None
+                    ):
+                        review_session_ids = pending_review_session_ids
+                        broadcaster.publish_sync(
+                            batch_uuid,
+                            pending_curation_handoff_event,
+                        )
+                        pending_curation_handoff_event = None
+
+                if event_type == "CURATION_HANDOFF_READY":
+                    handoff_details: Any = event.get("details")
+                    if isinstance(handoff_details, dict):
+                        raw_review_session_ids = handoff_details.get("review_session_ids")
+                        pending_review_session_ids = (
+                            [
+                                str(review_session_id)
+                                for review_session_id in raw_review_session_ids
+                                if str(review_session_id).strip()
+                            ]
+                            if isinstance(raw_review_session_ids, list)
+                            else []
+                        )
+                        pending_curation_handoff_event = _enrich_event_for_batch(
+                            event,
+                            batch_id,
+                            document_id,
+                            session_id,
+                        )
+                    continue
+
+                # Enrich/publish non-file events with batch context for frontend streaming.
+                enriched_event = _enrich_event_for_batch(event, batch_id, document_id, session_id)
+                broadcaster.publish_sync(batch_uuid, enriched_event)
+                if event_type in {"FLOW_ERROR", "RUN_ERROR"}:
+                    raw_details = event.get("details")
+                    raw_data = event.get("data")
+                    failure_details: Dict[str, Any] = (
+                        raw_details if isinstance(raw_details, dict) else {}
+                    )
+                    data: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                    flow_failure_message = (
+                        failure_details.get("message")
+                        or failure_details.get("error")
+                        or data.get("message")
+                        or data.get("error")
+                        or event.get("message")
                         or "Flow execution failed."
                     )
-                if (
-                    finished_data.get("status") == "completed"
-                    and not flow_failure_message
-                    and pending_curation_handoff_event is not None
-                ):
-                    review_session_ids = pending_review_session_ids
-                    broadcaster.publish_sync(
-                        batch_uuid,
-                        pending_curation_handoff_event,
-                    )
-                    pending_curation_handoff_event = None
+                    if not flow_failure_event_seen:
+                        flow_failure_already_reported = FlowRunOutcome.failure_reported_upstream(event)
+                        flow_failure_event_seen = True
 
-            if event_type == "CURATION_HANDOFF_READY":
-                handoff_details: Any = event.get("details")
-                if isinstance(handoff_details, dict):
-                    raw_review_session_ids = handoff_details.get("review_session_ids")
-                    pending_review_session_ids = (
-                        [
-                            str(review_session_id)
-                            for review_session_id in raw_review_session_ids
-                            if str(review_session_id).strip()
-                        ]
-                        if isinstance(raw_review_session_ids, list)
-                        else []
+                # Log supervisor completion for debugging
+                if event_type == "SUPERVISOR_COMPLETE":
+                    logger.debug(
+                        "Flow supervisor complete for document %s",
+                        document_id
                     )
-                    pending_curation_handoff_event = _enrich_event_for_batch(
-                        event,
-                        batch_id,
-                        document_id,
-                        session_id,
-                    )
-                continue
-
-            # Enrich/publish non-file events with batch context for frontend streaming.
-            enriched_event = _enrich_event_for_batch(event, batch_id, document_id, session_id)
-            broadcaster.publish_sync(batch_uuid, enriched_event)
-            if event_type in {"FLOW_ERROR", "RUN_ERROR"}:
-                raw_details = event.get("details")
-                raw_data = event.get("data")
-                failure_details: Dict[str, Any] = (
-                    raw_details if isinstance(raw_details, dict) else {}
-                )
-                data: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-                flow_failure_message = (
-                    failure_details.get("message")
-                    or failure_details.get("error")
-                    or data.get("message")
-                    or data.get("error")
-                    or event.get("message")
-                    or "Flow execution failed."
-                )
-                if not flow_failure_event_seen:
-                    flow_failure_already_reported = FlowRunOutcome.failure_reported_upstream(event)
-                    flow_failure_event_seen = True
-
-            # Log supervisor completion for debugging
-            if event_type == "SUPERVISOR_COMPLETE":
-                logger.debug(
-                    "Flow supervisor complete for document %s",
-                    document_id
-                )
 
     except Exception as e:
-        logger.error(
-            "Flow execution failed for document %s: %s",
-            document_id,
-            str(e),
-            extra={"sentry_skip_event": True},
-        )
+        db_error = _find_sqlalchemy_error(e)
+        if db_error is not None:
+            logger.error(
+                "Flow execution failed with database error for document %s (%s)",
+                document_id,
+                type(db_error).__name__,
+                extra={"sentry_skip_event": True},
+            )
+        else:
+            logger.error(
+                "Flow execution failed for document %s: %s",
+                document_id,
+                str(e),
+                extra={"sentry_skip_event": True},
+            )
         # Publish error event before re-raising
         error_event = {
             "type": "BATCH_DOCUMENT_ERROR",
@@ -857,7 +1098,14 @@ async def _execute_flow_for_document(
     resolved_output_status = flow_output_status or (
         "complete" if result_files or review_session_ids else "none"
     )
-    return result_files, review_session_ids, resolved_output_status, flow_output_branches, flow_set_aside
+    return (
+        result_files,
+        review_session_ids,
+        resolved_output_status,
+        flow_output_branches,
+        flow_set_aside,
+        run_trace_id,
+    )
 
 
 def _enrich_event_for_batch(

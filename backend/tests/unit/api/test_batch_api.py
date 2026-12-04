@@ -18,15 +18,24 @@ from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from src.api import batch as batch_api
+from src.lib.batch.service import BatchValidationError
 from src.lib.batch import streaming as batch_stream
 from src.lib.batch import download as batch_download
 from src.models.sql.batch import BatchDocumentStatus, BatchStatus
 from src.schemas.batch import (
     BatchCreateRequest,
+    BatchDocumentInput,
     BatchResponse,
     BatchResultFile,
     BatchValidationResponse,
 )
+
+
+def _doc_input(document_id=None, selected_file_ids=None) -> BatchDocumentInput:
+    return BatchDocumentInput(
+        document_id=document_id or uuid4(),
+        selected_file_ids=[uuid4()] if selected_file_ids is None else list(selected_file_ids),
+    )
 
 
 @pytest.mark.asyncio
@@ -43,7 +52,7 @@ async def test_batch_contract_preflight_stops_before_work(monkeypatch, operation
     with pytest.raises(HTTPException) as error:
         if operation == "create":
             await batch_api.create_batch(
-                BatchCreateRequest(flow_id=flow.id, document_ids=[uuid4()]), tasks,
+                BatchCreateRequest(flow_id=flow.id, documents=[_doc_input()]), tasks,
                 {"sub": "user"}, db,
             )
         else:
@@ -68,6 +77,7 @@ def _make_batch_response(batch_id=None, flow_id=None, status=BatchStatus.PENDING
         total_documents=1,
         completed_documents=0 if status != BatchStatus.COMPLETED else 1,
         failed_documents=0,
+        skipped_documents=0,
         review_pending_documents=0, review_exhausted_documents=0, interrupted_documents=0,
         created_at=now,
         started_at=now,
@@ -135,12 +145,19 @@ def test_batch_document_result_files_rejects_corrupt_manifests(result_files):
         batch_download.canonical_result_files(document)
 
 
-def test_batch_create_request_limits_document_ids_to_ten():
+def test_batch_create_request_limits_documents_to_ten():
     flow_id = uuid4()
-    doc_ids = [uuid4() for _ in range(11)]
+    docs = [_doc_input() for _ in range(11)]
 
     with pytest.raises(ValidationError):
-        BatchCreateRequest(flow_id=flow_id, document_ids=doc_ids)
+        BatchCreateRequest(flow_id=flow_id, documents=docs)
+
+
+def test_batch_create_request_rejects_legacy_document_ids_field():
+    with pytest.raises(ValidationError):
+        BatchCreateRequest.model_validate(
+            {"flow_id": str(uuid4()), "document_ids": [str(uuid4())]}
+        )
 
 
 @pytest.mark.parametrize("missing_field", ["file_id", "filename", "download_url"])
@@ -161,20 +178,13 @@ async def test_create_batch_success(monkeypatch):
     _mock_auth(monkeypatch, user_id=42)
     flow_id = uuid4()
     doc_id = uuid4()
+    file_id = uuid4()
+    skipped_doc_id = uuid4()
     batch_id = uuid4()
 
     flow = SimpleNamespace(id=flow_id, user_id=42, is_active=True, name="My Flow", flow_definition={"nodes": []})
-    found_doc = SimpleNamespace(id=doc_id)
-
     flow_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: flow))
-    document_filters = []
-
-    def filter_documents(*conditions):
-        document_filters.extend(conditions)
-        return SimpleNamespace(all=lambda: [found_doc])
-
-    docs_query = SimpleNamespace(filter=filter_documents)
-    db = SimpleNamespace(query=lambda model: flow_query if model is batch_api.CurationFlow else docs_query)
+    db = SimpleNamespace(query=lambda _model: flow_query)
 
     monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
     monkeypatch.setattr(
@@ -191,7 +201,13 @@ async def test_create_batch_success(monkeypatch):
     monkeypatch.setattr(batch_api, "BatchService", lambda _db: service)
 
     background_tasks = BackgroundTasks()
-    request = BatchCreateRequest(flow_id=flow_id, document_ids=[doc_id])
+    request = BatchCreateRequest(
+        flow_id=flow_id,
+        documents=[
+            BatchDocumentInput(document_id=doc_id, selected_file_ids=[file_id]),
+            BatchDocumentInput(document_id=skipped_doc_id, selected_file_ids=[]),
+        ],
+    )
     result = await batch_api.create_batch(
         request,
         background_tasks,
@@ -205,9 +221,7 @@ async def test_create_batch_success(monkeypatch):
     assert getattr(background_tasks.tasks[0].func, "__observability_task_name__") == "batch.process_batch"
     assert background_tasks.tasks[0].args == (batch_id,)
     assert create_kwargs["active_group_ids"] == ["group-a"]
-    assert any(condition.compare(
-        batch_api.PDFDocument.document_kind == "library"
-    ) for condition in document_filters)
+    assert create_kwargs["documents"] == request.documents
 
 
 @pytest.mark.asyncio
@@ -238,7 +252,7 @@ async def test_create_batch_rejects_inaccessible_flow_agents(monkeypatch):
 
     with pytest.raises(HTTPException) as exc_info:
         await batch_api.create_batch(
-            BatchCreateRequest(flow_id=flow_id, document_ids=[uuid4()]),
+            BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()]),
             BackgroundTasks(),
             {"sub": "u-1", "cognito:groups": ["provider-group-a"]},
             db,
@@ -259,7 +273,7 @@ async def test_create_batch_rejects_missing_flow(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
-            BatchCreateRequest(flow_id=flow_id, document_ids=[doc_id]),
+            BatchCreateRequest(flow_id=flow_id, documents=[_doc_input(doc_id)]),
             BackgroundTasks(),
             {"sub": "u-1"},
             db,
@@ -284,7 +298,7 @@ async def test_create_batch_rejects_incompatible_flow(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
-            BatchCreateRequest(flow_id=flow_id, document_ids=[doc_id]),
+            BatchCreateRequest(flow_id=flow_id, documents=[_doc_input(doc_id)]),
             BackgroundTasks(),
             {"sub": "u-1"},
             db,
@@ -294,7 +308,7 @@ async def test_create_batch_rejects_incompatible_flow(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_batch_rejects_empty_document_ids(monkeypatch):
+async def test_create_batch_rejects_empty_documents(monkeypatch):
     _mock_auth(monkeypatch)
     flow_id = uuid4()
     flow = SimpleNamespace(id=flow_id, user_id=11, is_active=True, name="My Flow", flow_definition={"nodes": []})
@@ -303,34 +317,106 @@ async def test_create_batch_rejects_empty_document_ids(monkeypatch):
     db = SimpleNamespace(query=lambda _model: flow_query)
     monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
 
-    request = BatchCreateRequest.model_construct(flow_id=flow_id, document_ids=[])
+    request = BatchCreateRequest.model_construct(flow_id=flow_id, documents=[])
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(request, BackgroundTasks(), {"sub": "u-1"}, db)
     assert exc.value.status_code == 400
-    assert "At least one document ID" in exc.value.detail
+    assert "At least one document" in exc.value.detail
 
 
 @pytest.mark.asyncio
-async def test_create_batch_rejects_missing_documents_with_truncation(monkeypatch):
+async def test_create_batch_maps_batch_validation_error_to_400(monkeypatch):
     _mock_auth(monkeypatch)
     flow_id = uuid4()
-    doc_ids = [uuid4() for _ in range(7)]
     flow = SimpleNamespace(id=flow_id, user_id=11, is_active=True, name="My Flow", flow_definition={"nodes": []})
 
     flow_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: flow))
-    docs_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(all=lambda: []))
-    db = SimpleNamespace(query=lambda model: flow_query if model is batch_api.CurationFlow else docs_query)
+    db = SimpleNamespace(query=lambda _model: flow_query)
     monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
 
+    def _raise_validation(**_kwargs):
+        raise BatchValidationError("Cannot start batch: all documents have no files selected.")
+
+    monkeypatch.setattr(
+        batch_api,
+        "BatchService",
+        lambda _db: SimpleNamespace(create_batch=_raise_validation),
+    )
+
+    background_tasks = BackgroundTasks()
     with pytest.raises(HTTPException) as exc:
         await batch_api.create_batch(
-            BatchCreateRequest(flow_id=flow_id, document_ids=doc_ids),
-            BackgroundTasks(),
+            BatchCreateRequest(
+                flow_id=flow_id,
+                documents=[BatchDocumentInput(document_id=uuid4(), selected_file_ids=[])],
+            ),
+            background_tasks,
             {"sub": "u-1"},
             db,
         )
     assert exc.value.status_code == 400
-    assert "and 2 more" in exc.value.detail
+    assert "all documents have no files selected" in exc.value.detail
+    assert background_tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_create_batch_sanitizes_db_write_error_without_leaking_filenames(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    _mock_auth(monkeypatch)
+    flow_id = uuid4()
+    flow = SimpleNamespace(id=flow_id, user_id=11, is_active=True, name="My Flow", flow_definition={"nodes": []})
+    rollbacks = []
+    flow_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: flow))
+    db = SimpleNamespace(
+        query=lambda _model: flow_query,
+        rollback=lambda: rollbacks.append(True),
+    )
+    monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
+
+    private_name = "private_create_table_s8.xlsx"
+
+    def _raise_db_error(**_kwargs):
+        raise OperationalError(
+            "INSERT INTO batch_documents (selected_file_names) VALUES (%(names)s)",
+            {"names": {"file-1": private_name}},
+            RuntimeError(f"db write failed for {private_name}"),
+        )
+
+    monkeypatch.setattr(
+        batch_api,
+        "BatchService",
+        lambda _db: SimpleNamespace(create_batch=_raise_db_error),
+    )
+    sentry_reports = []
+    monkeypatch.setattr(
+        "src.lib.http_errors.report_runtime_exception",
+        lambda exc, **kwargs: sentry_reports.append((exc, kwargs)) or True,
+    )
+    caplog.set_level(logging.ERROR, logger=batch_api.logger.name)
+
+    background_tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await batch_api.create_batch(
+            BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()]),
+            background_tasks,
+            {"sub": "u-1"},
+            db,
+        )
+
+    assert exc.value.status_code == 500
+    assert exc.value.detail == "Failed to create batch"
+    assert rollbacks == [True]
+    assert background_tasks.tasks == []
+    assert len(sentry_reports) == 1
+    reported_exc, reported_kwargs = sentry_reports[0]
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "OperationalError" in str(reported_exc)
+    assert private_name not in str(reported_exc)
+    assert private_name not in str(reported_kwargs)
+    assert private_name not in str(exc.value)
+    assert private_name not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -679,6 +765,7 @@ async def test_stream_batch_progress_sanitizes_internal_errors(monkeypatch):
         total_documents=1,
         completed_documents=0,
         failed_documents=0,
+        skipped_documents=0,
         review_pending_documents=0, review_exhausted_documents=0, interrupted_documents=0,
         documents=[],
     )
@@ -710,6 +797,7 @@ async def test_stream_batch_progress_strips_internal_event_fields(monkeypatch):
         total_documents=1,
         completed_documents=0,
         failed_documents=0,
+        skipped_documents=0,
         review_pending_documents=0, review_exhausted_documents=0, interrupted_documents=0,
         documents=[],
     )
@@ -766,6 +854,18 @@ async def test_stream_batch_progress_replays_completed_document_snapshot_on_reco
         document_id=document_id,
         position=0,
         status=BatchDocumentStatus.COMPLETED,
+        selected_file_ids=["file-main"],
+        files_read=[
+            {
+                "file_id": "file-main",
+                "file_name": "paper.pdf",
+                "role": "main",
+                "converted_artifact_id": None,
+                "converted_artifact_sha256": None,
+                "removed": False,
+            }
+        ],
+        skip_reason=None,
         result_files=[],
         review_session_ids=["review-gene"],
         error_message=None,
@@ -774,9 +874,10 @@ async def test_stream_batch_progress_replays_completed_document_snapshot_on_reco
     batch = SimpleNamespace(
         id=batch_id,
         status=BatchStatus.COMPLETED,
-        total_documents=1,
+        total_documents=2,
         completed_documents=1,
         failed_documents=0,
+        skipped_documents=1,
         review_pending_documents=0, review_exhausted_documents=0, interrupted_documents=0,
         documents=[completed_document],
         started_at=None,
@@ -834,7 +935,11 @@ async def test_stream_batch_progress_replays_completed_document_snapshot_on_reco
             if line.startswith("data: ")
         ]
         document_event = next(event for event in events if event["type"] == "DOCUMENT_STATUS")
+        status_event = next(event for event in events if event["type"] == "BATCH_STATUS")
+        complete_event = next(event for event in events if event["type"] == "BATCH_COMPLETE")
 
+        assert status_event["skipped_documents"] == 1
+        assert complete_event["skipped_documents"] == 1
         assert document_event == {
             "type": "DOCUMENT_STATUS",
             "batch_id": str(batch_id),
@@ -842,6 +947,18 @@ async def test_stream_batch_progress_replays_completed_document_snapshot_on_reco
             "batch_document_id": str(batch_document_id),
             "position": 0,
             "status": "completed",
+            "selected_file_ids": ["file-main"],
+            "files_read": [
+                {
+                    "file_id": "file-main",
+                    "file_name": "paper.pdf",
+                    "role": "main",
+                    "converted_artifact_id": None,
+                    "converted_artifact_sha256": None,
+                    "removed": False,
+                }
+            ],
+            "skip_reason": None,
             "result_files": [],
             "output_status": None,
             "output_branches": [],

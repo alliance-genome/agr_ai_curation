@@ -24,6 +24,7 @@ BATCH_DOCUMENT_STATUS_TRANSITIONS: Mapping[
     ),
     BatchDocumentStatus.COMPLETED: frozenset(),
     BatchDocumentStatus.FAILED: frozenset(),
+    BatchDocumentStatus.SKIPPED: frozenset(),
     BatchDocumentStatus.REVIEW_PENDING: frozenset(),
     BatchDocumentStatus.REVIEW_EXHAUSTED: frozenset(),
     BatchDocumentStatus.INTERRUPTED: frozenset(),

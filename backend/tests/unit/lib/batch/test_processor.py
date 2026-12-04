@@ -12,11 +12,12 @@ from unittest.mock import Mock
 import pytest
 
 from src.lib.batch import processor
-from src.lib.document_files.readable import ReadingScope, current_reading_scope
+from src.lib.document_files.readable import SelectedFilesScope, current_reading_scope
 from src.lib.batch.service import BatchService
 from src.models.sql.batch import BatchDocumentStatus, BatchStatus
 
 _maintain_batch_lease = processor._maintain_batch_lease
+_real_resolve_batch_document_reading_scope = processor._resolve_batch_document_reading_scope
 
 
 def _build_batch_context() -> tuple[Any, Any, Any]:
@@ -27,6 +28,7 @@ def _build_batch_context() -> tuple[Any, Any, Any]:
         total_documents=1,
         completed_documents=0,
         failed_documents=0,
+        skipped_documents=0,
         active_group_ids=["group-a"],
         lease_owner=None,
         lease_expires_at=None,
@@ -36,6 +38,9 @@ def _build_batch_context() -> tuple[Any, Any, Any]:
         document_id=uuid4(),
         position=0,
         status=BatchDocumentStatus.PENDING,
+        selected_file_ids=[str(uuid4())],
+        files_read=None,
+        skip_reason=None,
         result_files=None,
         output_status=None,
         review_session_ids=None,
@@ -61,10 +66,22 @@ def mocked_batch_persistence(monkeypatch):
             document.status == BatchDocumentStatus.FAILED for document in batch.documents
         )
 
-        for status, name in ((BatchDocumentStatus.REVIEW_PENDING, "review_pending_documents"),
-                             (BatchDocumentStatus.REVIEW_EXHAUSTED, "review_exhausted_documents"),
-                             (BatchDocumentStatus.INTERRUPTED, "interrupted_documents")):
+        for status, name in (
+            (BatchDocumentStatus.SKIPPED, "skipped_documents"),
+            (BatchDocumentStatus.REVIEW_PENDING, "review_pending_documents"),
+            (BatchDocumentStatus.REVIEW_EXHAUSTED, "review_exhausted_documents"),
+            (BatchDocumentStatus.INTERRUPTED, "interrupted_documents"),
+        ):
             setattr(batch, name, sum(document.status == status for document in batch.documents))
+
+    def fake_resolve_scope(_db, _batch, batch_doc):
+        return (
+            "paper.pdf",
+            SelectedFilesScope(
+                str(batch_doc.document_id),
+                frozenset(batch_doc.selected_file_ids),
+            ),
+        )
 
     def claim(service, _batch_id, owner, _seconds):
         batch = service.db.batch
@@ -91,6 +108,7 @@ def mocked_batch_persistence(monkeypatch):
     monkeypatch.setattr(BatchService, "claim_recoverable_batch", claim)
     monkeypatch.setattr(BatchService, "complete_running_batch", complete)
     monkeypatch.setattr(processor, "_maintain_batch_lease", no_heartbeat)
+    monkeypatch.setattr(processor, "_resolve_batch_document_reading_scope", fake_resolve_scope)
     monkeypatch.setattr(
         processor,
         "inaccessible_flow_agent_keys",
@@ -107,7 +125,7 @@ def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
     published_events = []
 
     async def _fake_execute_flow_for_document(**_kwargs):
-        return ([], [], "none", [], None)
+        return ([], [], "none", [], None, None)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
     monkeypatch.setattr(
@@ -140,6 +158,9 @@ def test_batch_processor_marks_failed_when_no_file_ready(monkeypatch):
             "batch_document_id": str(batch_doc.id),
             "position": batch_doc.position,
             "status": BatchDocumentStatus.FAILED.value,
+            "selected_file_ids": batch_doc.selected_file_ids,
+            "files_read": None,
+            "skip_reason": None,
             "result_files": [],
             "output_status": "failed",
             "output_branches": [],
@@ -310,6 +331,16 @@ def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
     db = Mock()
     batch, batch_doc, flow = _build_batch_context()
     captured = {}
+    expected_files_read = [
+        {
+            "file_id": batch_doc.selected_file_ids[0],
+            "file_name": "paper.pdf",
+            "role": "main",
+            "converted_artifact_id": None,
+            "converted_artifact_sha256": None,
+            "removed": False,
+        }
+    ]
 
     async def _fake_execute_flow_for_document(**kwargs):
         captured.update(kwargs)
@@ -328,9 +359,17 @@ def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
             "partial",
             [],
             None,
+            "trace-batch-1",
         )
 
+    files_read_calls = []
+
+    def _fake_files_read(_db, **kwargs):
+        files_read_calls.append(kwargs)
+        return expected_files_read
+
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
+    monkeypatch.setattr(processor, "files_read_for_result", _fake_files_read)
 
     processor._process_single_document(
         db=db,
@@ -350,11 +389,22 @@ def test_batch_processor_marks_completed_when_file_ready(monkeypatch):
             "download_url": "/api/files/00000000-0000-0000-0000-000000000123/download",
         }
     ]
+    assert batch_doc.files_read == expected_files_read
+    assert files_read_calls == [
+        {
+            "owner_id": "auth-sub",
+            "run_id": "trace-batch-1",
+            "document_id": str(batch_doc.document_id),
+            "invocation_ids": None,
+        }
+    ]
     assert batch_doc.output_status == "partial"
     assert batch_doc.review_session_ids is None
     assert captured["active_groups"] == ["group-a"]
-    # Batches read the paper's main file only (supplements in batches: KANBAN-2133).
-    assert captured["reading_scope"] is ReadingScope.MAIN_FILE_ONLY
+    assert captured["reading_scope"] == SelectedFilesScope(
+        str(batch_doc.document_id),
+        frozenset(batch_doc.selected_file_ids),
+    )
 
 
 def test_batch_processor_succeeds_on_curation_handoff(monkeypatch):
@@ -362,7 +412,7 @@ def test_batch_processor_succeeds_on_curation_handoff(monkeypatch):
     batch, batch_doc, flow = _build_batch_context()
 
     async def _fake_execute_flow_for_document(**_kwargs):
-        return ([], ["session-gene", "session-gene_expression"], "complete", [], None)
+        return ([], ["session-gene", "session-gene_expression"], "complete", [], None, None)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
 
@@ -969,6 +1019,7 @@ def test_execute_flow_for_document_passes_batch_id_as_flow_run_id(monkeypatch):
         "partial",
         [],
         None,
+        None,
     )
     assert captured["flow_run_id"] == batch_id
     assert captured["active_groups"] == ["group-a"]
@@ -1015,7 +1066,7 @@ def test_execute_flow_for_document_captures_curation_handoff_ready(monkeypatch):
         )
     )
 
-    assert result == ([], ["session-gene", "session-gene_expression"], "complete", [], None)
+    assert result == ([], ["session-gene", "session-gene_expression"], "complete", [], None, None)
     assert [event["type"] for event in published_events] == [
         "CURATION_HANDOFF_READY",
         "FLOW_FINISHED",
@@ -1128,7 +1179,7 @@ def test_execute_flow_for_document_does_not_publish_unowned_file_ready(monkeypat
         )
     )
 
-    assert result == ([], [], "none", [], None)
+    assert result == ([], [], "none", [], None, None)
     assert published_events == []
 
 
@@ -1203,7 +1254,7 @@ def test_execute_flow_for_document_strips_internal_payload_before_publish(monkey
         )
     )
 
-    assert result == ([], [], "none", [], None)
+    assert result == ([], [], "none", [], None, None)
     assert len(published_events) == 1
     assert published_events[0]["type"] == "TOOL_COMPLETE"
     assert published_events[0]["batch_id"] == batch_id
@@ -1314,7 +1365,7 @@ def test_execute_flow_for_document_keeps_the_set_aside_summary_of_a_completed_ru
     monkeypatch.setattr("src.lib.context.set_current_user_id", lambda _user_id: None)
     monkeypatch.setattr("src.lib.context.set_current_session_id", lambda _session_id: None)
 
-    files, sessions, output_status, branches, set_aside = asyncio.run(
+    files, sessions, output_status, branches, set_aside, trace_id = asyncio.run(
         processor._execute_flow_for_document(
             flow=SimpleNamespace(name="Batch Flow"), document_id=str(uuid4()), cognito_sub="auth-sub",
             batch_id=str(uuid4()), active_groups=[], db_user_id=7,
@@ -1322,6 +1373,7 @@ def test_execute_flow_for_document_keeps_the_set_aside_summary_of_a_completed_ru
     )
 
     assert set_aside == SET_ASIDE_SUMMARY
+    assert trace_id is None
     assert output_status == "complete" and sessions == [] and branches == []
     # Each file says whether the set-aside records are in it.
     assert files[0]["set_aside"] == {"included": 0, "left_out": 1}
@@ -1335,7 +1387,7 @@ def test_a_completed_paper_with_set_aside_records_stores_its_summary(monkeypatch
                    "set_aside": {"included": 0, "left_out": 1}}
 
     async def _fake_execute_flow_for_document(**_kwargs):
-        return ([result_file], [], "complete", [], SET_ASIDE_SUMMARY)
+        return ([result_file], [], "complete", [], SET_ASIDE_SUMMARY, None)
 
     monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
     processor._process_single_document(db=db, batch=batch, batch_doc=batch_doc, flow=flow, cognito_sub="auth-sub")
@@ -1418,3 +1470,495 @@ def test_failed_flow_cleanup_is_reported_without_replacing_cancellation(monkeypa
     (safe,), _ = capture.call_args
     assert secret not in str(safe)
     assert safe.__context__ is safe.__cause__ is None
+
+
+def test_claimed_batch_skips_skipped_documents_without_running_them(monkeypatch):
+    batch, pending_doc, flow = _build_batch_context()
+    skipped_doc = SimpleNamespace(
+        id=uuid4(),
+        document_id=uuid4(),
+        position=0,
+        status=BatchDocumentStatus.SKIPPED,
+        selected_file_ids=[],
+        files_read=None,
+        skip_reason="No files selected",
+        result_files=None,
+        output_status=None,
+        review_session_ids=None,
+        processing_time_ms=None,
+        processed_at=None,
+        error_message=None,
+    )
+    pending_doc.position = 1
+    batch.documents = [skipped_doc, pending_doc]
+    batch.flow_id = uuid4()
+    batch.total_documents = 2
+    batch.skipped_documents = 1
+    batch.status = BatchStatus.RUNNING
+    lease_owner = uuid4()
+    batch.lease_owner = lease_owner
+    batch.lease_expires_at = datetime.max.replace(tzinfo=timezone.utc)
+    db = _DummyDB(
+        batch=batch,
+        batch_doc=pending_doc,
+        flow=flow,
+        user=SimpleNamespace(id=batch.user_id, auth_sub="auth-sub"),
+    )
+    processed: list[Any] = []
+
+    def process_pending(_db, _batch, document, _flow, _sub, **_kwargs):
+        processed.append(document)
+        document.status = BatchDocumentStatus.COMPLETED
+
+    monkeypatch.setattr(processor, "_process_single_document", process_pending)
+
+    processor._process_claimed_batch(db, BatchService(db), batch, lease_owner)
+
+    assert processed == [pending_doc]
+    assert skipped_doc.status == BatchDocumentStatus.SKIPPED
+    assert skipped_doc.skip_reason == "No files selected"
+
+
+def test_resolve_reading_scope_fails_naming_removed_file_without_sentry_capture(monkeypatch, caplog):
+    batch, batch_doc, flow = _build_batch_context()
+    main_id = uuid4()
+    removed_supp_id = uuid4()
+    batch_doc.selected_file_ids = [str(main_id), str(removed_supp_id)]
+
+    db = Mock()
+    db.execute.side_effect = [
+        SimpleNamespace(first=lambda: SimpleNamespace(id=batch_doc.document_id, filename="paper.pdf")),
+        SimpleNamespace(
+            all=lambda: [
+                SimpleNamespace(id=main_id, display_name="paper.pdf", status="ready"),
+                SimpleNamespace(id=removed_supp_id, display_name="Table S1.xlsx", status="removed"),
+            ]
+        ),
+    ]
+    published = []
+    report_calls = []
+    monkeypatch.setattr(
+        processor,
+        "_resolve_batch_document_reading_scope",
+        _real_resolve_batch_document_reading_scope,
+    )
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, event: published.append(event)),
+    )
+    monkeypatch.setattr(
+        processor,
+        "report_background_task_exception",
+        lambda *args, **kwargs: report_calls.append((args, kwargs)),
+    )
+
+    with pytest.raises(processor.BatchSelectedFileUnavailableError, match="Table S1.xlsx") as exc_info:
+        processor._process_single_document(db, batch, batch_doc, flow, "auth-sub")
+
+    assert batch_doc.status == BatchDocumentStatus.FAILED
+    assert "Table S1.xlsx" in (batch_doc.error_message or "")
+    assert "removed" in (batch_doc.error_message or "")
+    assert published[-1]["type"] == "DOCUMENT_STATUS"
+    assert published[-1]["status"] == "failed"
+    assert "Table S1.xlsx" in published[-1]["error_message"]
+
+    caplog.set_level(logging.WARNING, logger=processor.logger.name)
+    processor._report_document_failure(exc_info.value, batch.id, batch_doc.id, batch_doc.document_id)
+    assert report_calls == []
+    assert "Table S1.xlsx" not in caplog.text
+
+
+def test_resolve_reading_scope_never_falls_back_when_selected_file_ids_empty():
+    batch, batch_doc, _flow = _build_batch_context()
+    batch_doc.selected_file_ids = []
+
+    with pytest.raises(
+        processor.BatchSelectedFileUnavailableError,
+        match="No selected files were recorded",
+    ):
+        _real_resolve_batch_document_reading_scope(Mock(), batch, batch_doc)
+
+
+def test_review_stop_captures_and_persists_files_read_from_run_trace(monkeypatch):
+    db = Mock()
+    batch, document, flow = _build_batch_context()
+    expected_files_read = [
+        {
+            "file_id": document.selected_file_ids[0],
+            "file_name": "Table S1.xlsx",
+            "role": "supplement",
+            "converted_artifact_id": "art-1",
+            "converted_artifact_sha256": "abc123",
+            "removed": False,
+        }
+    ]
+    files_read_calls = []
+
+    async def execute(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-review-42"}}
+        yield {
+            "type": "FLOW_FINISHED",
+            "data": {
+                "status": "review_pending",
+                "review_reason": "saved_review_stop",
+                "review_details": {"episode_id": "ep-1"},
+            },
+        }
+
+    def fake_files_read(_db, **kwargs):
+        files_read_calls.append(kwargs)
+        return expected_files_read
+
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", execute)
+    monkeypatch.setattr(processor, "files_read_for_result", fake_files_read)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
+    )
+
+    processor._process_single_document(db, batch, document, flow, "auth-sub")
+
+    assert document.status == BatchDocumentStatus.REVIEW_PENDING
+    assert document.files_read == expected_files_read
+    assert files_read_calls == [
+        {
+            "owner_id": "auth-sub",
+            "run_id": "trace-review-42",
+            "document_id": str(document.document_id),
+            "invocation_ids": None,
+        }
+    ]
+
+
+def test_resolve_reading_scope_names_physically_deleted_file_from_selected_file_names():
+    batch, batch_doc, _flow = _build_batch_context()
+    deleted_id = uuid4()
+    batch_doc.selected_file_ids = [str(deleted_id)]
+    batch_doc.selected_file_names = {str(deleted_id): "Deleted Table S3.xlsx"}
+
+    db = Mock()
+    db.execute.side_effect = [
+        SimpleNamespace(first=lambda: SimpleNamespace(id=batch_doc.document_id, filename="paper.pdf")),
+        SimpleNamespace(all=lambda: []),
+    ]
+
+    with pytest.raises(
+        processor.BatchSelectedFileUnavailableError,
+        match=r"'Deleted Table S3\.xlsx' \(removed\)",
+    ):
+        _real_resolve_batch_document_reading_scope(db, batch, batch_doc)
+
+
+def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    batch, raw_batch_doc, flow = _build_batch_context()
+    private_name = "private_assay_table_s9.xlsx"
+    db_exc = OperationalError(
+        "UPDATE batch_documents SET files_read = %(files_read)s",
+        {"files_read": [{"file_name": private_name}]},
+        RuntimeError(f"write failed for {private_name}"),
+    )
+
+    class _ExpiringBatchDoc:
+        def __init__(self, inner):
+            object.__setattr__(self, "_inner", inner)
+            object.__setattr__(self, "_expired", False)
+
+        def expire(self):
+            object.__setattr__(self, "_expired", True)
+
+        def reload(self):
+            object.__setattr__(self, "_expired", False)
+
+        def __getattr__(self, name):
+            if object.__getattribute__(self, "_expired"):
+                raise RuntimeError(f"Accessed expired ORM attribute '{name}' after rollback")
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+        def __setattr__(self, name, value):
+            setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    batch_doc = _ExpiringBatchDoc(raw_batch_doc)
+    batch.documents = [batch_doc]
+
+    class _FailingCommitDB:
+        def __init__(self):
+            self.commit_count = 0
+            self.rollbacks = 0
+
+        def get(self, model, _identifier):
+            if model is processor.Batch:
+                return batch
+            if model is processor.BatchDocument:
+                batch_doc.reload()
+                return batch_doc
+            return None
+
+        def refresh(self, _obj, **_kwargs):
+            batch_doc.reload()
+            return None
+
+        def commit(self):
+            self.commit_count += 1
+            if self.commit_count >= 2:
+                raise db_exc
+
+        def rollback(self):
+            self.rollbacks += 1
+            if self.commit_count >= 1:
+                raw_batch_doc.status = BatchDocumentStatus.PROCESSING
+            batch_doc.expire()
+
+    db = _FailingCommitDB()
+
+    async def _fake_execute_flow_for_document(**_kwargs):
+        return (
+            [
+                {
+                    "file_id": "00000000-0000-0000-0000-000000000123",
+                    "filename": "result.json",
+                    "download_url": "/api/files/00000000-0000-0000-0000-000000000123/download",
+                }
+            ],
+            [],
+            "complete",
+            [],
+            None,
+            None,
+        )
+
+    sentry_calls = []
+    monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
+    monkeypatch.setattr(
+        processor,
+        "report_background_task_exception",
+        lambda exc, **kwargs: sentry_calls.append((exc, kwargs)),
+    )
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
+
+    processor._process_claimed_document(
+        db=db,
+        service=BatchService(db),
+        batch=batch,
+        batch_doc=batch_doc,
+        flow=flow,
+        cognito_sub="auth-sub",
+        lease_owner=None,
+    )
+
+    assert sentry_calls
+    for reported_exc, reported_kwargs in sentry_calls:
+        assert isinstance(reported_exc, RuntimeError)
+        assert reported_exc.__cause__ is None
+        assert reported_exc.__context__ is None
+        assert "OperationalError" in str(reported_exc)
+        assert private_name not in str(reported_exc)
+        assert private_name not in str(reported_kwargs)
+    assert private_name not in caplog.text
+
+
+def test_execute_flow_for_document_does_not_log_raw_sqlalchemy_params(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    private_name = "private_flow_table_s7.xlsx"
+    db_exc = OperationalError(
+        "SELECT * FROM pdf_document_files WHERE display_name = %(name)s",
+        {"name": private_name},
+        RuntimeError(f"query failed for {private_name}"),
+    )
+
+    async def _failing_flow(**_kwargs):
+        if False:
+            yield {}
+        raise db_exc
+
+    published = []
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", _failing_flow)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, evt: published.append(evt)),
+    )
+    monkeypatch.setattr("src.lib.context.set_current_user_id", lambda _uid: None)
+    monkeypatch.setattr("src.lib.context.set_current_session_id", lambda _sid: None)
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
+
+    with pytest.raises(OperationalError):
+        asyncio.run(
+            processor._execute_flow_for_document(
+                flow=SimpleNamespace(name="Batch Flow"),
+                document_id=str(uuid4()),
+                cognito_sub="auth-sub",
+                batch_id=str(uuid4()),
+                active_groups=[],
+                db_user_id=7,
+            )
+        )
+
+    assert "OperationalError" in caplog.text
+    assert private_name not in caplog.text
+    assert published and private_name not in str(published)
+
+
+@pytest.mark.parametrize("outcome_mode", ["review_pending", "completed"])
+@pytest.mark.parametrize("error_kind", ["integrity", "sqlalchemy"])
+def test_files_read_lookup_failure_fails_document_without_masking_provenance(
+    monkeypatch,
+    outcome_mode,
+    error_kind,
+    caplog,
+):
+    from sqlalchemy.exc import OperationalError
+    from src.lib.document_files.files_read import FilesReadIntegrityError
+
+    batch, document, flow = _build_batch_context()
+    private_name = "private_provenance_table_s4.xlsx"
+
+    class _SimpleDB:
+        def get(self, model, _identifier):
+            if model is processor.Batch:
+                return batch
+            if model is processor.BatchDocument:
+                return document
+            return None
+
+        def refresh(self, _obj, **_kwargs):
+            return None
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+    db = _SimpleDB()
+
+    async def execute(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-files-read-err"}}
+        if outcome_mode == "review_pending":
+            yield {
+                "type": "FLOW_FINISHED",
+                "data": {
+                    "status": "review_pending",
+                    "review_reason": "Needs curator signoff",
+                    "review_details": {"episode_id": "ep-99"},
+                },
+            }
+        else:
+            yield {
+                "type": "FLOW_FINISHED",
+                "data": {
+                    "status": "completed",
+                    "output_status": "complete",
+                    "output_branches": [
+                        {
+                            "source_node_id": "extract",
+                            "output_node_id": "format",
+                            "status": "completed",
+                            "output": {
+                                "type": "CHAT_OUTPUT_READY",
+                                "formatter_node_id": "format",
+                                "extraction_outcome": "no_results",
+                            },
+                        }
+                    ],
+                },
+            }
+
+    if error_kind == "integrity":
+        lookup_error: Exception = FilesReadIntegrityError(
+            "Files-read history integrity check failed"
+        )
+    else:
+        lookup_error = OperationalError(
+            "SELECT * FROM agent_history_events WHERE file = %(name)s",
+            {"name": private_name},
+            RuntimeError(f"db read failed for {private_name}"),
+        )
+
+    sentry_reports = []
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", execute)
+    monkeypatch.setattr(
+        processor,
+        "files_read_for_result",
+        Mock(side_effect=lookup_error),
+    )
+    monkeypatch.setattr(
+        processor,
+        "report_background_task_exception",
+        lambda exc, **kwargs: sentry_reports.append((exc, kwargs)),
+    )
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
+    )
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
+
+    processor._process_claimed_document(
+        db=db,
+        service=BatchService(db),
+        batch=batch,
+        batch_doc=document,
+        flow=flow,
+        cognito_sub="auth-sub",
+        lease_owner=None,
+    )
+
+    assert document.status == BatchDocumentStatus.FAILED
+    assert batch.failed_documents == 1
+    assert batch.completed_documents == 0
+    assert document.files_read is None
+    assert len(sentry_reports) == 1
+    reported_exc, reported_kwargs = sentry_reports[0]
+    if error_kind == "integrity":
+        assert isinstance(reported_exc, FilesReadIntegrityError)
+    else:
+        assert isinstance(reported_exc, RuntimeError)
+        assert reported_exc.__cause__ is None
+        assert reported_exc.__context__ is None
+        assert "OperationalError" in str(reported_exc)
+        assert private_name not in str(reported_exc)
+        assert private_name not in str(reported_kwargs)
+        assert private_name not in caplog.text
+        assert private_name not in (document.error_message or "")
+
+
+def test_execute_flow_for_document_closes_generator_inside_reading_scope(monkeypatch):
+    scope_at_close = []
+    doc_id = str(uuid4())
+    file_id = str(uuid4())
+    expected_scope = SelectedFilesScope(doc_id, frozenset({file_id}))
+
+    async def _fake_execute_flow(**_kwargs):
+        try:
+            yield {"type": "FILE_READY", "details": None}
+        finally:
+            scope_at_close.append(current_reading_scope())
+
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", _fake_execute_flow)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr("src.lib.context.set_current_user_id", lambda _uid: None)
+    monkeypatch.setattr("src.lib.context.set_current_session_id", lambda _sid: None)
+
+    with processor.reading_scope(expected_scope):
+        with pytest.raises(processor.BatchFlowExecutionError, match="canonical result-file payload"):
+            asyncio.run(
+                processor._execute_flow_for_document(
+                    flow=SimpleNamespace(name="Batch Flow"),
+                    document_id=doc_id,
+                    cognito_sub="auth-sub",
+                    batch_id=str(uuid4()),
+                    active_groups=[],
+                    db_user_id=7,
+                )
+            )
+
+    assert scope_at_close == [expected_scope]

@@ -1,4 +1,6 @@
 """Batch processing service layer."""
+from collections import defaultdict
+from collections.abc import Sequence
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, List
@@ -9,13 +11,23 @@ from sqlalchemy.orm import Session, selectinload
 
 from src.models.sql.batch import Batch, BatchDocument, BatchStatus, BatchDocumentStatus
 from src.models.sql.curation_flow import CurationFlow
-from src.models.sql.pdf_document import PDFDocument
+from src.models.sql.pdf_document import (
+    DOCUMENT_KIND_LIBRARY,
+    FILE_STATUS_READY,
+    PDFDocument,
+    PDFDocumentFile,
+)
 from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
 from src.lib.curation_workspace.models import (
     CurationExtractionResultRecord,
 )
 from src.lib.curation_workspace.session_ownership import load_session_adapter_keys_for_system
-from src.schemas.batch import BatchResponse, BatchDocumentResponse, BatchListResponse
+from src.schemas.batch import (
+    BatchDocumentInput,
+    BatchResponse,
+    BatchDocumentResponse,
+    BatchListResponse,
+)
 from .result_files import canonical_result_files
 from .summaries import BatchFilter, list_summaries
 from src.lib.openai_agents.config import get_batch_metadata_chunk_size
@@ -24,6 +36,12 @@ from .status import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SKIP_REASON = "No files selected"
+
+
+class BatchValidationError(ValueError):
+    """Invalid batch creation input (unaccessible documents, invalid/unready files, or all skipped)."""
 
 
 class BatchService:
@@ -52,6 +70,10 @@ class BatchService:
                         Batch.total_documents
                         - Batch.completed_documents
                         - Batch.failed_documents
+                        - Batch.skipped_documents
+                        - Batch.review_pending_documents
+                        - Batch.review_exhausted_documents
+                        - Batch.interrupted_documents
                     ),
                     0,
                 ),
@@ -77,27 +99,151 @@ class BatchService:
             logger.debug("Batch not found: batch_id=%s, user_id=%s", batch_id, user_id)
         return batch
 
+    def _validate_and_prepare_documents(
+        self,
+        user_id: int,
+        documents: Sequence[BatchDocumentInput],
+    ) -> list[tuple[UUID, list[str], dict[str, str]]]:
+        """Validate document ownership, file readiness, and runnable-document invariants."""
+        if not documents:
+            raise BatchValidationError("At least one document is required")
+
+        seen_doc_ids: set[UUID] = set()
+        duplicate_doc_ids: list[str] = []
+        for item in documents:
+            if item.document_id in seen_doc_ids:
+                duplicate_doc_ids.append(str(item.document_id))
+            else:
+                seen_doc_ids.add(item.document_id)
+        if duplicate_doc_ids:
+            raise BatchValidationError(
+                f"Duplicate document IDs in batch request: {', '.join(sorted(set(duplicate_doc_ids)))}"
+            )
+
+        requested_doc_ids = [item.document_id for item in documents]
+        found_doc_ids = set(
+            self.db.scalars(
+                select(PDFDocument.id).where(
+                    PDFDocument.id.in_(requested_doc_ids),
+                    PDFDocument.user_id == user_id,
+                    PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+                )
+            ).all()
+        )
+        missing_doc_ids = [
+            str(doc_id) for doc_id in requested_doc_ids if doc_id not in found_doc_ids
+        ]
+        if missing_doc_ids:
+            raise BatchValidationError(
+                f"Documents not found or not accessible: {', '.join(missing_doc_ids)}"
+            )
+
+        if all(not item.selected_file_ids for item in documents):
+            raise BatchValidationError(
+                "Cannot start batch: all documents have no files selected. "
+                "Select at least one ready file on at least one document."
+            )
+
+        all_requested_file_ids = list(
+            dict.fromkeys(
+                file_id
+                for item in documents
+                for file_id in item.selected_file_ids
+            )
+        )
+        ready_rows = self.db.execute(
+            select(
+                PDFDocumentFile.document_id,
+                PDFDocumentFile.id,
+                PDFDocumentFile.display_name,
+            )
+            .join(PDFDocument, PDFDocument.id == PDFDocumentFile.document_id)
+            .where(
+                PDFDocumentFile.document_id.in_(requested_doc_ids),
+                PDFDocumentFile.id.in_(all_requested_file_ids),
+                PDFDocumentFile.status == FILE_STATUS_READY,
+                PDFDocument.user_id == user_id,
+                PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+            )
+            .order_by(
+                PDFDocumentFile.document_id.asc(),
+                PDFDocumentFile.tab_order.asc(),
+                PDFDocumentFile.id.asc(),
+            )
+        ).all()
+
+        ready_by_doc: dict[UUID, list[tuple[UUID, str]]] = defaultdict(list)
+        for row in ready_rows:
+            ready_by_doc[row.document_id].append(
+                (row.id, str(getattr(row, "display_name", "") or ""))
+            )
+
+        invalid_file_ids: list[str] = []
+        prepared: list[tuple[UUID, list[str], dict[str, str]]] = []
+        for item in documents:
+            requested_for_doc = list(dict.fromkeys(item.selected_file_ids))
+            if not requested_for_doc:
+                prepared.append((item.document_id, [], {}))
+                continue
+            ordered_ready = ready_by_doc.get(item.document_id, [])
+            ready_set = {file_id for file_id, _name in ordered_ready}
+            missing_for_doc = [
+                str(file_id)
+                for file_id in requested_for_doc
+                if file_id not in ready_set
+            ]
+            if missing_for_doc:
+                invalid_file_ids.extend(missing_for_doc)
+                continue
+            requested_set = set(requested_for_doc)
+            canonical_selected = [
+                str(file_id)
+                for file_id, _name in ordered_ready
+                if file_id in requested_set
+            ]
+            selected_names = {
+                str(file_id): display_name
+                for file_id, display_name in ordered_ready
+                if file_id in requested_set and display_name
+            }
+            prepared.append((item.document_id, canonical_selected, selected_names))
+
+        if invalid_file_ids:
+            raise BatchValidationError(
+                "Selected files are not ready or do not belong to the requested documents: "
+                f"{', '.join(sorted(set(invalid_file_ids)))}"
+            )
+
+        return prepared
+
     def create_batch(
         self,
         user_id: int,
         flow_id: UUID,
-        document_ids: List[UUID],
+        documents: Sequence[BatchDocumentInput],
         active_group_ids: List[str],
     ) -> Batch:
-        """Create a new batch with document records.
+        """Create a new batch with per-document file selections and SKIPPED rows.
 
         Args:
             user_id: Owner user ID
             flow_id: Flow to execute
-            document_ids: List of document UUIDs to process
+            documents: Ordered per-document inputs with explicit selected_file_ids
             active_group_ids: Authenticated internal-group snapshot for delayed execution
 
         Returns:
             Created batch with documents
+
+        Raises:
+            BatchValidationError: If any document/file is invalid, unowned, unready,
+                or if all documents have empty selected_file_ids.
         """
+        prepared = self._validate_and_prepare_documents(user_id, documents)
+        skipped_count = sum(1 for _doc_id, selected, _names in prepared if not selected)
+
         logger.info(
-            "Creating batch: user_id=%s, flow_id=%s, doc_count=%d",
-            user_id, flow_id, len(document_ids)
+            "Creating batch: user_id=%s, flow_id=%s, doc_count=%d, skipped_count=%d",
+            user_id, flow_id, len(prepared), skipped_count
         )
 
         # Create batch record
@@ -105,28 +251,41 @@ class BatchService:
             user_id=user_id,
             flow_id=flow_id,
             status=BatchStatus.PENDING,
-            total_documents=len(document_ids),
+            total_documents=len(prepared),
             completed_documents=0,
             failed_documents=0,
+            skipped_documents=skipped_count,
             active_group_ids=list(active_group_ids),
         )
         self.db.add(batch)
         self.db.flush()  # Get batch.id for foreign key
 
         # Create batch document records
-        for position, doc_id in enumerate(document_ids):
+        for position, (doc_id, selected_file_ids, selected_file_names) in enumerate(prepared):
+            is_skipped = not selected_file_ids
             batch_doc = BatchDocument(
                 batch_id=batch.id,
                 document_id=doc_id,
                 position=position,
-                status=BatchDocumentStatus.PENDING,
+                status=(
+                    BatchDocumentStatus.SKIPPED
+                    if is_skipped
+                    else BatchDocumentStatus.PENDING
+                ),
+                selected_file_ids=selected_file_ids,
+                selected_file_names=selected_file_names,
+                files_read=None,
+                skip_reason=DEFAULT_SKIP_REASON if is_skipped else None,
             )
             self.db.add(batch_doc)
 
         self.db.commit()
         self.db.refresh(batch)
 
-        logger.info("Created batch_id=%s with %d documents", batch.id, len(document_ids))
+        logger.info(
+            "Created batch_id=%s with %d documents (%d skipped)",
+            batch.id, len(prepared), skipped_count,
+        )
         return batch
 
     def update_batch_status(
@@ -156,6 +315,7 @@ class BatchService:
         batch.total_documents = sum(counts.values())
         for status, name in ((BatchDocumentStatus.COMPLETED, "completed_documents"),
                              (BatchDocumentStatus.FAILED, "failed_documents"),
+                             (BatchDocumentStatus.SKIPPED, "skipped_documents"),
                              (BatchDocumentStatus.REVIEW_PENDING, "review_pending_documents"),
                              (BatchDocumentStatus.REVIEW_EXHAUSTED, "review_exhausted_documents"),
                              (BatchDocumentStatus.INTERRUPTED, "interrupted_documents")):
@@ -290,6 +450,8 @@ class BatchService:
                 error_message="Batch cancelled; saved extraction and review history are retained",
                 processed_at=datetime.now(timezone.utc)))
         batch = self.db.get(Batch, batch_id)
+        if batch is not None:
+            self.db.expire(batch)
         self.recompute_batch_counters(batch)
 
     def cancel_running_batch_for_lease(
@@ -339,8 +501,9 @@ class BatchService:
             self.db.rollback()
             return False
         self.recompute_batch_counters(batch)
-        if (batch.completed_documents + batch.failed_documents + batch.review_pending_documents
-                + batch.review_exhausted_documents + batch.interrupted_documents) != batch.total_documents:
+        if (batch.completed_documents + batch.failed_documents + batch.skipped_documents
+                + batch.review_pending_documents + batch.review_exhausted_documents
+                + batch.interrupted_documents) != batch.total_documents:
             self.db.commit()
             return False
         completed_id = self.db.execute(
@@ -474,6 +637,9 @@ class BatchService:
                 "document_title": document_titles.get(d.document_id),
                 "position": d.position,
                 "status": d.status,
+                "selected_file_ids": getattr(d, "selected_file_ids", None),
+                "files_read": getattr(d, "files_read", None),
+                "skip_reason": getattr(d, "skip_reason", None),
                 "result_files": canonical_result_files(d),
                 "output_status": (
                     stored_output_status
@@ -500,6 +666,7 @@ class BatchService:
             total_documents=batch.total_documents,
             completed_documents=batch.completed_documents,
             failed_documents=batch.failed_documents,
+            skipped_documents=batch.skipped_documents,
             review_pending_documents=batch.review_pending_documents,
             review_exhausted_documents=batch.review_exhausted_documents,
             interrupted_documents=batch.interrupted_documents,

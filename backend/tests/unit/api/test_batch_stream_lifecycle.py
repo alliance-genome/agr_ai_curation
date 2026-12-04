@@ -54,7 +54,7 @@ def harness(monkeypatch, tmp_path):
     event.listen(engine, "checkin", lambda *_: balances.append(-1))
     batch = SimpleNamespace(
         id=uuid4(), status=BatchStatus.RUNNING, total_documents=1,
-        completed_documents=0, failed_documents=0, documents=[],
+        completed_documents=0, failed_documents=0, skipped_documents=0, documents=[],
         review_pending_documents=0, review_exhausted_documents=0, interrupted_documents=0,
         started_at=None, completed_at=None,
     )
@@ -248,7 +248,20 @@ async def test_durable_reconciliation_despite_dropped_events(harness, terminal):
 def document():
     return SimpleNamespace(
         id=uuid4(), document_id=uuid4(), position=0,
-        status=BatchDocumentStatus.COMPLETED, result_files=[],
+        status=BatchDocumentStatus.COMPLETED,
+        selected_file_ids=["file-main"],
+        files_read=[
+            {
+                "file_id": "file-main",
+                "file_name": "paper.pdf",
+                "role": "main",
+                "converted_artifact_id": None,
+                "converted_artifact_sha256": None,
+                "removed": False,
+            }
+        ],
+        skip_reason=None,
+        result_files=[],
         output_status="partial", output_branches=[{"status": "partial"}],
         review_session_ids=["authoritative"], error_message=None, processing_time_ms=1,
     )
@@ -275,7 +288,20 @@ async def test_snapshot_delta_metadata_and_serialized_payload(harness):
     assert payload["review_session_ids"] == ["authoritative"]
     assert payload["output_branches"] == [{"status": "partial"}]
     assert payload["adapter_keys"] == ["test"]
+    assert payload["selected_file_ids"] == ["file-main"]
+    assert payload["files_read"][0]["file_id"] == "file-main"
     assert events[0]["partial_documents"] == 2
+    assert events[0]["document_provenance"][str(doc.document_id)] == {
+        "status": "failed",
+        "selected_file_ids": ["file-main"],
+        "files_read": doc.files_read,
+        "skip_reason": None,
+    }
+    h.batch.status = BatchStatus.COMPLETED
+    terminal_snap = await run_in_threadpool(streaming.read_snapshot, h.batch.id, 7, streaming.Snapshot())
+    terminal_events = [json.loads(e.removeprefix("data: ")) for e in terminal_snap.events]
+    complete_event = next(e for e in terminal_events if e["type"] == "BATCH_COMPLETE")
+    assert complete_event["document_provenance"][str(unchanged.document_id)]["files_read"] == unchanged.files_read
 
 
 @pytest.mark.asyncio

@@ -976,7 +976,7 @@ class TestRepinAndPreRunBlocking:
     async def test_chat_and_batch_stop_before_extraction_on_stale_curation_layout(self, monkeypatch):
         from src.api import batch as batch_api
         from src.api import chat_execute_flow
-        from src.schemas.batch import BatchCreateRequest
+        from src.schemas.batch import BatchCreateRequest, BatchDocumentInput
         from src.schemas.flows import ExecuteFlowRequest
 
         stale_finding = {
@@ -1037,7 +1037,10 @@ class TestRepinAndPreRunBlocking:
 
         with pytest.raises(HTTPException) as batch_exc:
             await batch_api.create_batch(
-                request=BatchCreateRequest(flow_id=fake_flow.id, document_ids=[uuid4()]),
+                request=BatchCreateRequest(
+                    flow_id=fake_flow.id,
+                    documents=[BatchDocumentInput(document_id=uuid4(), selected_file_ids=[uuid4()])],
+                ),
                 background_tasks=Mock(),
                 user={"sub": "curator-1", "cognito:groups": []},
                 db=db_mock,

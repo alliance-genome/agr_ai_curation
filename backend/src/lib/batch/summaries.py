@@ -83,6 +83,7 @@ def _projection():
         Batch.total_documents,
         Batch.completed_documents,
         Batch.failed_documents,
+        Batch.skipped_documents,
         Batch.review_pending_documents,
         Batch.review_exhausted_documents,
         Batch.interrupted_documents,
