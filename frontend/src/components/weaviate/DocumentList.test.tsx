@@ -1544,4 +1544,125 @@ describe('DocumentList', () => {
       expect(container.querySelector('[data-testid="documents-table-root"]')).toBeInTheDocument();
     });
   });
+
+  describe('download dialog supplemental-files handoff', () => {
+    it('closes Download dialog and opens DocumentDetailsDialog on the Files section when clicking Open Files in Details', async () => {
+      const user = userEvent.setup();
+      const docId = 'doc-with-supplements';
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === `/api/weaviate/documents/${docId}/download-info`) {
+          return new Response(JSON.stringify({
+            pdf_available: true,
+            pdf_size: 2048,
+            pdfx_json_available: false,
+            pdfx_json_size: null,
+            processed_json_available: true,
+            processed_json_size: 256,
+            source_markdown_available: false,
+            source_markdown_size: null,
+            viewer_mode: 'local_pdf',
+            filename: 'paper-with-supplements.pdf',
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url === `/api/pdf-viewer/documents/${docId}/files`) {
+          return new Response(JSON.stringify({
+            document_id: docId,
+            files: [
+              {
+                file_id: 'file-main',
+                role: 'main',
+                display_name: 'paper-with-supplements.pdf',
+                display_mode: 'local_pdf',
+                status: 'ready',
+                tab_order: 0,
+                page_count: 8,
+                content_url: `/api/pdf-viewer/documents/${docId}/files/file-main/content`,
+                download_url: `/api/weaviate/documents/${docId}/files/file-main/download`,
+                text_url: null,
+              },
+              {
+                file_id: 'file-supp-1',
+                role: 'supplement',
+                display_name: 'Table_S1.xlsx',
+                display_mode: 'text',
+                status: 'ready',
+                tab_order: 1,
+                page_count: null,
+                content_url: null,
+                download_url: `/api/weaviate/documents/${docId}/files/file-supp-1/download`,
+                text_url: `/api/pdf-viewer/documents/${docId}/files/file-supp-1/text`,
+              },
+            ],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url === `/api/weaviate/documents/${docId}`) {
+          return new Response(JSON.stringify({
+            document_id: docId,
+            job_id: null,
+            user_id: 1,
+            filename: 'paper-with-supplements.pdf',
+            title: 'Paper With Supplements',
+            status: 'completed',
+            upload_timestamp: '2026-01-01T00:00:00.000Z',
+            processing_started_at: null,
+            processing_completed_at: null,
+            file_size_bytes: 2048,
+            weaviate_tenant: 'tenant',
+            chunk_count: 10,
+            ready_file_count: 2,
+            error_message: null,
+            source_provenance: null,
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?')) {
+          return new Response(JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/weaviate/documents/source-provider') {
+          return new Response(JSON.stringify({ provider: null, import_enabled: false, presentation: null }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      try {
+        render(
+          <DocumentList
+            {...defaultProps}
+            documents={[
+              createTestDocument({
+                id: docId,
+                filename: 'paper-with-supplements.pdf',
+                title: 'Paper With Supplements',
+                ready_file_count: 2,
+              }),
+            ]}
+            totalCount={1}
+          />,
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Download' }));
+
+        expect(await screen.findByText('Download Document Files')).toBeInTheDocument();
+        expect(await screen.findByText('This paper also has 1 supplemental file.')).toBeInTheDocument();
+
+        await user.click(screen.getByRole('button', { name: 'Open Files in Details' }));
+
+        await waitFor(() => {
+          expect(screen.queryByText('Download Document Files')).not.toBeInTheDocument();
+        });
+        const filesList = await screen.findByRole('list', { name: 'Files in this paper' });
+        expect(within(filesList).getByRole('button', { name: 'Download PDF for paper-with-supplements.pdf' })).toBeInTheDocument();
+        expect(within(filesList).getByRole('button', { name: 'Download .md for Table_S1.xlsx' })).toBeInTheDocument();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
 });

@@ -16,6 +16,9 @@ export const PENDING_SUPPLEMENT_FILE_ID = 'aaaaaaaa-0000-0000-0000-000000000004'
 export const contentUrl = (documentId: string, fileId: string): string =>
   `/api/pdf-viewer/documents/${documentId}/files/${fileId}/content`
 
+export const downloadUrl = (documentId: string, fileId: string): string =>
+  `/api/weaviate/documents/${documentId}/files/${fileId}/download`
+
 export const textUrl = (documentId: string, fileId: string): string =>
   `/api/pdf-viewer/documents/${documentId}/files/${fileId}/text`
 
@@ -31,6 +34,7 @@ export const FOUR_FILES_PAYLOAD: ViewerFilesPayload = {
       tab_order: 0,
       page_count: 12,
       content_url: contentUrl(DOCUMENT_ID, MAIN_FILE_ID),
+      download_url: downloadUrl(DOCUMENT_ID, MAIN_FILE_ID),
       text_url: null,
     },
     {
@@ -42,6 +46,7 @@ export const FOUR_FILES_PAYLOAD: ViewerFilesPayload = {
       tab_order: 1,
       page_count: null,
       content_url: null,
+      download_url: downloadUrl(DOCUMENT_ID, TEXT_SUPPLEMENT_FILE_ID),
       text_url: textUrl(DOCUMENT_ID, TEXT_SUPPLEMENT_FILE_ID),
     },
     {
@@ -53,6 +58,7 @@ export const FOUR_FILES_PAYLOAD: ViewerFilesPayload = {
       tab_order: 2,
       page_count: 4,
       content_url: contentUrl(DOCUMENT_ID, PDF_SUPPLEMENT_FILE_ID),
+      download_url: downloadUrl(DOCUMENT_ID, PDF_SUPPLEMENT_FILE_ID),
       text_url: null,
     },
     {
@@ -64,6 +70,7 @@ export const FOUR_FILES_PAYLOAD: ViewerFilesPayload = {
       tab_order: 3,
       page_count: null,
       content_url: null,
+      download_url: null,
       text_url: null,
     },
   ],
@@ -82,6 +89,7 @@ export const SUPPLEMENTS_ONLY_PAYLOAD: ViewerFilesPayload = {
       tab_order: 1,
       page_count: null,
       content_url: null,
+      download_url: downloadUrl(DOCUMENT_ID, TEXT_SUPPLEMENT_FILE_ID),
       text_url: textUrl(DOCUMENT_ID, TEXT_SUPPLEMENT_FILE_ID),
     },
   ],
@@ -140,6 +148,7 @@ export function singleMainPdfFile(args: {
     tab_order: 0,
     page_count: args.pageCount ?? 12,
     content_url: contentUrl(documentId, fileId),
+    download_url: downloadUrl(documentId, fileId),
     text_url: null,
   }
 }
@@ -161,6 +170,7 @@ export function singleMainTextFile(args: {
     tab_order: 0,
     page_count: null,
     content_url: null,
+    download_url: downloadUrl(documentId, fileId),
     text_url: textUrl(documentId, fileId),
   }
 }
@@ -170,5 +180,5 @@ export function singleMainTextFile(args: {
  * is not ready (production has papers like this) has no URL and no page count.
  */
 export function mainPdfFileNotReady(status: 'pending' | 'failed' = 'pending'): ViewerFile {
-  return { ...FOUR_FILES_PAYLOAD.files[0]!, status, page_count: null, content_url: null }
+  return { ...FOUR_FILES_PAYLOAD.files[0]!, status, page_count: null, content_url: null, download_url: null }
 }

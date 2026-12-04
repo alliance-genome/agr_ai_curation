@@ -195,7 +195,11 @@ describe('chatDocumentRehydration (paper files)', () => {
   })
 
   it('restores a provider PDF paper to the viewer', async () => {
-    const proxied: ViewerFile = { ...singleMainPdfFile({ documentId: 'doc-proxy', displayName: 'imported.pdf' }), display_mode: 'provider_pdf_proxy' }
+    const proxied: ViewerFile = {
+      ...singleMainPdfFile({ documentId: 'doc-proxy', displayName: 'imported.pdf' }),
+      display_mode: 'provider_pdf_proxy',
+      download_url: null,
+    }
     stubViewerApi('doc-proxy', [proxied], 'imported.pdf')
     const changed = listen('pdf-viewer-document-changed')
     removals.push(changed.remove)

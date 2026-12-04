@@ -22,6 +22,8 @@ export interface ViewerFile {
   page_count: number | null
   /** The file's PDF bytes; only for a ready PDF file. */
   content_url: string | null
+  /** Attachment URL for a ready local PDF or converted Markdown file. */
+  download_url: string | null
   /** The file's display blocks; only for a ready text file. */
   text_url: string | null
 }
@@ -74,6 +76,7 @@ export class ViewerFilesContractError extends Error {
 const ROLES: readonly ViewerFileRole[] = ['main', 'supplement']
 const DISPLAY_MODES: readonly ViewerFileDisplayMode[] = ['local_pdf', 'provider_pdf_proxy', 'text']
 const STATUSES: readonly ViewerFileStatus[] = ['pending', 'ready', 'failed']
+const PAPER_FILE_DOWNLOAD_PATH_PATTERN = /^\/api\/weaviate\/documents\/[^/?#]+\/files\/[^/?#]+\/download$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -131,6 +134,10 @@ export function isPdfDisplayMode(mode: ViewerFileDisplayMode): boolean {
   return mode === 'local_pdf' || mode === 'provider_pdf_proxy'
 }
 
+export function isDownloadableDisplayMode(mode: ViewerFileDisplayMode): mode is 'local_pdf' | 'text' {
+  return mode === 'local_pdf' || mode === 'text'
+}
+
 export function isPdfFile(file: ViewerFile): boolean {
   return isPdfDisplayMode(file.display_mode)
 }
@@ -158,6 +165,7 @@ export function parseViewerFile(value: unknown): ViewerFile {
     tab_order: tabOrder,
     page_count: pageCount,
     content_url: requireNullableString(value, 'content_url'),
+    download_url: requireNullableString(value, 'download_url'),
     text_url: requireNullableString(value, 'text_url'),
   }
 
@@ -168,6 +176,15 @@ export function parseViewerFile(value: unknown): ViewerFile {
   }
   if (file.content_url !== null && (!pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready PDF file has a content URL')
+  }
+  const downloadable = isDownloadableDisplayMode(file.display_mode) && file.status === 'ready'
+  if (downloadable ? file.download_url === null : file.download_url !== null) {
+    throw new ViewerFilesContractError(
+      'Only a ready local PDF or text file has a download URL, and it always has one',
+    )
+  }
+  if (file.download_url !== null && !PAPER_FILE_DOWNLOAD_PATH_PATTERN.test(file.download_url)) {
+    throw new ViewerFilesContractError('Viewer file field "download_url" must be a paper file download path')
   }
   if (file.text_url !== null && (pdf || file.status !== 'ready')) {
     throw new ViewerFilesContractError('Only a ready text file has a text URL')

@@ -650,3 +650,57 @@ export const LIBRARY_FILES_COLUMN_TEXT = {
 export function filesCountAriaLabel(count: number): string {
   return count === 1 ? '1 file' : `${count.toLocaleString('en-US')} files`
 }
+
+// ---------------------------------------------------------------------------
+// Library per-file download and Row Download dialog supplemental notice (KANBAN-2179)
+// ---------------------------------------------------------------------------
+
+export type DownloadablePaperFileMode = 'local_pdf' | 'text'
+
+export const LIBRARY_DOWNLOAD_TEXT = {
+  downloadPdfLabel: 'Download PDF',
+  downloadPdfTooltip: 'Download original PDF',
+  downloadMarkdownLabel: 'Download .md',
+  downloadMarkdownTooltip: 'Download converted Markdown text',
+  openFilesInDetailsButton: 'Open Files in Details',
+  signInToDownload: 'Sign in again to download files from this paper.',
+} as const
+
+/** Visible label for a ready file's per-file Download button. */
+export function paperFileDownloadLabel(displayMode: DownloadablePaperFileMode): string {
+  return displayMode === 'local_pdf'
+    ? LIBRARY_DOWNLOAD_TEXT.downloadPdfLabel
+    : LIBRARY_DOWNLOAD_TEXT.downloadMarkdownLabel
+}
+
+/** Tooltip text for a ready file's per-file Download button. */
+export function paperFileDownloadTooltip(displayMode: DownloadablePaperFileMode): string {
+  return displayMode === 'local_pdf'
+    ? LIBRARY_DOWNLOAD_TEXT.downloadPdfTooltip
+    : LIBRARY_DOWNLOAD_TEXT.downloadMarkdownTooltip
+}
+
+/** Screen-reader label for a ready file's per-file Download button. */
+export function downloadFileAriaLabel(
+  fileName: string,
+  displayMode: DownloadablePaperFileMode,
+): string {
+  return `${paperFileDownloadLabel(displayMode)} for ${fileName}`
+}
+
+/** Error notice when a ready file's download artifact is unavailable (HTTP 404). */
+export function downloadFileUnavailableText(fileName: string): string {
+  return `${fileName} is not available to download.`
+}
+
+/** Error notice when downloading a ready file fails. */
+export function downloadFileFailedText(fileName: string): string {
+  return `Could not download ${fileName}.`
+}
+
+/** One-line notice in the Row Download dialog when the paper also has ready supplements. */
+export function supplementalFilesDownloadNoticeText(count: number): string {
+  return count === 1
+    ? 'This paper also has 1 supplemental file.'
+    : `This paper also has ${count.toLocaleString('en-US')} supplemental files.`
+}

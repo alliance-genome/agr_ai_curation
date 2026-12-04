@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -29,6 +29,7 @@ import removalCheckFixture from '@/test/fixtures/supplements/removal_check.json'
 import supplementAddMetadataFixture from '@/test/fixtures/supplements/supplement_add_metadata.json'
 import supplementWaitMetadataFixture from '@/test/fixtures/supplements/supplement_wait_metadata.json'
 
+import DocumentDownloadDialog from './DocumentDownloadDialog'
 import DocumentFilesSection, {
   PAPER_SOURCE_FILES_STALE_MS,
   clearPendingAddJobIds,
@@ -67,6 +68,7 @@ const FAILED_SUPPLEMENT_PAYLOAD: ViewerFilesPayload = {
       tab_order: 4,
       page_count: null,
       content_url: null,
+      download_url: null,
       text_url: null,
     },
   ],
@@ -85,6 +87,7 @@ const UPDATED_FIVE_FILES_PAYLOAD: ViewerFilesPayload = {
       tab_order: 4,
       page_count: null,
       content_url: null,
+      download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/22222222-2222-2222-2222-222222222223/download`,
       text_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/22222222-2222-2222-2222-222222222223/text`,
     },
   ],
@@ -139,6 +142,7 @@ interface StubApiOptions {
   onFetchJob?: (jobId: string, init?: RequestInit) => Response | Promise<Response>
   onRemovalCheck?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
   onRemoveFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
+  onDownloadFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
 }
 
 function stubApi(options: StubApiOptions = {}) {
@@ -200,6 +204,13 @@ function stubApi(options: StubApiOptions = {}) {
       }
       return await options.onRemoveFile(decodeURIComponent(removeFileMatch[1]!), init, url)
     }
+    const downloadFileMatch = /^\/api\/weaviate\/documents\/[^/]+\/files\/([^/]+)\/download$/.exec(url)
+    if (downloadFileMatch && method === 'GET') {
+      if (!options.onDownloadFile) {
+        throw new Error(`Unexpected file download without handler: ${url}`)
+      }
+      return await options.onDownloadFile(decodeURIComponent(downloadFileMatch[1]!), init, url)
+    }
     throw new Error(`Unexpected fetch: ${method} ${url}`)
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -248,9 +259,9 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     const list = await screen.findByRole('list', { name: 'Files in this paper' })
     const rows = within(list).getAllByRole('listitem')
     expect(rows.map((row) => row.textContent)).toEqual([
-      'made-up-paper.pdfMain paperPDFReady',
-      'Table_S1.xlsxSupplementTextReadyRemove',
-      'Figure_S2.pdfSupplementPDFReadyRemove',
+      'made-up-paper.pdfMain paperPDFReadyDownload PDF',
+      'Table_S1.xlsxSupplementTextReadyDownload .mdRemove',
+      'Figure_S2.pdfSupplementPDFReadyDownload PDFRemove',
       'Table_S3.docxSupplementTextBeing added',
     ])
   })
@@ -2344,7 +2355,13 @@ describe('DocumentFilesSection (Library Remove)', () => {
       paperFiles: {
         document_id: DOCUMENT_ID,
         files: [
-          { ...FOUR_FILES_PAYLOAD.files[0]!, status: 'failed', page_count: null, content_url: null },
+          {
+            ...FOUR_FILES_PAYLOAD.files[0]!,
+            status: 'failed',
+            page_count: null,
+            content_url: null,
+            download_url: null,
+          },
           FOUR_FILES_PAYLOAD.files[1]!,
         ],
       },
@@ -3030,6 +3047,7 @@ describe('DocumentFilesSection (Library Remove)', () => {
             tab_order: 1,
             page_count: null,
             content_url: null,
+            download_url: null,
             text_url: null,
           },
         ],
@@ -4275,6 +4293,335 @@ describe('DocumentFilesSection (Library Remove)', () => {
     const retainedProgressList = screen.getByRole('list', { name: 'Supplement files' })
     expect(within(retainedProgressList).getByText('Done_S1.xlsx')).toBeInTheDocument()
     expect(within(retainedProgressList).getByText('Failed_S2.xlsx')).toBeInTheDocument()
+  })
+
+  describe('Per-file download (KANBAN-2179)', () => {
+    it('shows Download PDF / Download .md with tooltips only on ready local_pdf and text files, and omits it on pending, failed, and proxied files', async () => {
+      const user = userEvent.setup()
+      const proxiedFileId = 'aaaaaaaa-0000-0000-0000-000000000006'
+      stubApi({
+        paperFiles: {
+          document_id: DOCUMENT_ID,
+          files: [
+            ...FAILED_SUPPLEMENT_PAYLOAD.files,
+            {
+              file_id: proxiedFileId,
+              role: 'supplement',
+              display_name: 'Proxied_S5.pdf',
+              display_mode: 'provider_pdf_proxy',
+              status: 'ready',
+              tab_order: 5,
+              page_count: 3,
+              content_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/${proxiedFileId}/content`,
+              download_url: null,
+              text_url: null,
+            },
+          ],
+        },
+      })
+
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+      const list = await screen.findByRole('list', { name: 'Files in this paper' })
+      const rows = within(list).getAllByRole('listitem')
+
+      // Ready local_pdf main paper: Download PDF + tooltip "Download original PDF"
+      const mainDownload = within(rows[0]!).getByRole('button', { name: 'Download PDF for made-up-paper.pdf' })
+      expect(mainDownload).toHaveTextContent('Download PDF')
+      expect(mainDownload).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' })
+      await user.hover(mainDownload)
+      expect(await screen.findByRole('tooltip')).toHaveTextContent('Download original PDF')
+      await user.unhover(mainDownload)
+
+      // Ready text supplement: Download .md + tooltip "Download converted Markdown text"
+      const mdDownload = within(rows[1]!).getByRole('button', { name: 'Download .md for Table_S1.xlsx' })
+      expect(mdDownload).toHaveTextContent('Download .md')
+      expect(mdDownload).toHaveStyle({ whiteSpace: 'nowrap', flexShrink: '0' })
+      await user.hover(mdDownload)
+      expect(await screen.findByRole('tooltip')).toHaveTextContent('Download converted Markdown text')
+      await user.unhover(mdDownload)
+
+      // Ready local_pdf supplement: Download PDF beside Remove
+      const pdfSuppDownload = within(rows[2]!).getByRole('button', { name: 'Download PDF for Figure_S2.pdf' })
+      expect(pdfSuppDownload).toHaveTextContent('Download PDF')
+      expect(within(rows[2]!).getByRole('button', { name: 'Remove Figure_S2.pdf' })).toBeInTheDocument()
+
+      // Pending, failed, and provider_pdf_proxy rows have no Download button
+      expect(within(rows[3]!).queryByRole('button', { name: /Download/ })).not.toBeInTheDocument()
+      expect(within(rows[4]!).queryByRole('button', { name: /Download/ })).not.toBeInTheDocument()
+      expect(within(rows[5]!).queryByRole('button', { name: /Download/ })).not.toBeInTheDocument()
+    })
+
+    it('downloads via authenticated fetch on download_url with Content-Disposition filename and prevents double-click races', async () => {
+      const createObjectUrlSpy = vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:paper-file-download')
+      const revokeObjectUrlSpy = vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => undefined)
+      const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+      const downloadedAttrs: Array<{ href: string; download: string }> = []
+      const originalAppendChild = document.body.appendChild.bind(document.body)
+      const appendChildSpy = vi.spyOn(document.body, 'appendChild').mockImplementation((node) => {
+        if (node instanceof HTMLAnchorElement) {
+          downloadedAttrs.push({ href: node.getAttribute('href') ?? '', download: node.download })
+        }
+        return originalAppendChild(node)
+      })
+
+      let resolveDownload!: (response: Response) => void
+      const downloadCalls: Array<{ fileId: string; url?: string; credentials?: RequestCredentials }> = []
+      stubApi({
+        onDownloadFile: (fileId, init, url) => {
+          downloadCalls.push({ fileId, url, credentials: init?.credentials })
+          return new Promise<Response>((resolve) => {
+            resolveDownload = resolve
+          })
+        },
+      })
+
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+      const downloadButton = await screen.findByRole('button', { name: 'Download .md for Table_S1.xlsx' })
+      // Two synchronous clicks back-to-back must only issue one download request.
+      fireEvent.click(downloadButton)
+      fireEvent.click(downloadButton)
+
+      await waitFor(() => {
+        expect(downloadButton).toBeDisabled()
+      })
+      expect(downloadCalls).toHaveLength(1)
+      expect(downloadCalls[0]).toEqual({
+        fileId: TEXT_SUPPLEMENT_FILE_ID,
+        url: `/api/weaviate/documents/${DOCUMENT_ID}/files/${TEXT_SUPPLEMENT_FILE_ID}/download`,
+        credentials: 'same-origin',
+      })
+
+      resolveDownload(
+        new Response('# Table S1\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="Table_S1.md"',
+          },
+        }),
+      )
+
+      await waitFor(() => {
+        expect(downloadButton).toBeEnabled()
+      })
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1)
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1)
+      expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:paper-file-download')
+      expect(downloadedAttrs).toEqual([
+        { href: 'blob:paper-file-download', download: 'Table_S1.md' },
+      ])
+
+      appendChildSpy.mockRestore()
+      anchorClickSpy.mockRestore()
+      revokeObjectUrlSpy.mockRestore()
+      createObjectUrlSpy.mockRestore()
+    })
+
+    it('surfaces clear dismissible errors when a per-file download returns 404, 401, or fails', async () => {
+      const user = userEvent.setup()
+      let nextResponse: () => Response | Promise<Response> = () =>
+        new Response(JSON.stringify({ detail: 'File download unavailable' }), { status: 404 })
+
+      stubApi({
+        onDownloadFile: () => nextResponse(),
+      })
+
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+      const pdfButton = await screen.findByRole('button', { name: 'Download PDF for made-up-paper.pdf' })
+      await user.click(pdfButton)
+      expect(await screen.findByText('made-up-paper.pdf is not available to download.')).toBeInTheDocument()
+
+      nextResponse = () => new Response(JSON.stringify({ detail: 'Unauthorized' }), { status: 401 })
+      await user.click(pdfButton)
+      expect(await screen.findByText('Sign in again to download files from this paper.')).toBeInTheDocument()
+
+      nextResponse = () => Promise.reject(new Error('network down'))
+      await user.click(pdfButton)
+      const failureAlert = await screen.findByText('Could not download made-up-paper.pdf.')
+      expect(failureAlert).toBeInTheDocument()
+
+      // Alert can be dismissed cleanly.
+      const alertNode = failureAlert.closest('[role="alert"]') as HTMLElement
+      await user.click(within(alertNode).getByRole('button', { name: 'Close' }))
+      await waitFor(() => {
+        expect(screen.queryByText('Could not download made-up-paper.pdf.')).not.toBeInTheDocument()
+      })
+    })
+
+    it('parses RFC 5987 language-tagged filenames, falls back to quoted escaped filenames, and removes the hidden anchor if click throws', async () => {
+      const user = userEvent.setup()
+      const createObjectUrlSpy = vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:cd-test')
+      const revokeObjectUrlSpy = vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => undefined)
+      const downloadedNames: string[] = []
+      let shouldThrowOnClick = false
+      const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        downloadedNames.push(this.download)
+        if (shouldThrowOnClick) {
+          throw new Error('click blocked')
+        }
+      })
+
+      let headerValue = 'attachment; filename*=UTF-8\'en\'Table%20S1.md'
+      stubApi({
+        onDownloadFile: () =>
+          new Response('# Table S1\n', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/markdown; charset=utf-8',
+              'Content-Disposition': headerValue,
+            },
+          }),
+      })
+
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+      const mdButton = await screen.findByRole('button', { name: 'Download .md for Table_S1.xlsx' })
+      await user.click(mdButton)
+      await waitFor(() => expect(downloadedNames).toEqual(['Table S1.md']))
+
+      // Malformed RFC 5987 falls through to quoted filename with escaped quotes.
+      headerValue = 'attachment; filename*=UTF-8\'\'%E0%A4%A; filename="Table \\"S1\\".md"'
+      await user.click(mdButton)
+      await waitFor(() => expect(downloadedNames).toEqual(['Table S1.md', 'Table "S1".md']))
+
+      // Hidden anchor is still removed and object URL revoked even if anchor.click() throws.
+      shouldThrowOnClick = true
+      await user.click(mdButton)
+      expect(await screen.findByText('Could not download Table_S1.xlsx.')).toBeInTheDocument()
+      expect(document.body.querySelectorAll('a[download]')).toHaveLength(0)
+      expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(3)
+
+      anchorClickSpy.mockRestore()
+      revokeObjectUrlSpy.mockRestore()
+      createObjectUrlSpy.mockRestore()
+    })
+
+    it('completes a pending post-removal viewer refresh when Row Download Dialog populates the shared paper-files cache', async () => {
+      const user = userEvent.setup()
+      const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+      const unsubscribe = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+      const sharedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      let filesGetCount = 0
+
+      const postRemovalPayload: ViewerFilesPayload = {
+        document_id: DOCUMENT_ID,
+        files: [
+          FOUR_FILES_PAYLOAD.files[0]!,
+          FOUR_FILES_PAYLOAD.files[2]!,
+          FOUR_FILES_PAYLOAD.files[3]!,
+        ],
+      }
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          const method = (init?.method ?? 'GET').toUpperCase()
+          if (url === PAPER_FILES_URL && method === 'GET') {
+            filesGetCount += 1
+            if (filesGetCount === 1) {
+              return jsonResponse(FOUR_FILES_PAYLOAD)
+            }
+            // Fail both direct post-removal GET and immediate recovery GET so pending marker stays set.
+            if (filesGetCount <= 3) {
+              return jsonResponse({ detail: 'temporary outage' }, 503)
+            }
+            return jsonResponse(postRemovalPayload)
+          }
+          if (url === SOURCE_FILES_URL && method === 'GET') {
+            return jsonResponse(fileListingFixture)
+          }
+          if (url.startsWith(ACTIVE_JOBS_URL_PREFIX) && method === 'GET') {
+            return jsonResponse({ jobs: [], total: 0, limit: 50, offset: 0 })
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/files/${TEXT_SUPPLEMENT_FILE_ID}/removal-check` && method === 'GET') {
+            return jsonResponse(removalCheckFor('removable_plain', { file_id: TEXT_SUPPLEMENT_FILE_ID }))
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/files/${TEXT_SUPPLEMENT_FILE_ID}` && method === 'DELETE') {
+            return jsonResponse({
+              document_id: DOCUMENT_ID,
+              file_id: TEXT_SUPPLEMENT_FILE_ID,
+              removed: true,
+              cleanup_finished: true,
+              ready_file_count: 2,
+            })
+          }
+          if (url === `/api/weaviate/documents/${DOCUMENT_ID}/download-info` && method === 'GET') {
+            return jsonResponse({
+              pdf_available: true,
+              pdf_size: 1024,
+              pdfx_json_available: false,
+              pdfx_json_size: null,
+              processed_json_available: true,
+              processed_json_size: 128,
+              source_markdown_available: false,
+              source_markdown_size: null,
+              viewer_mode: 'local_pdf',
+              filename: 'made-up-paper.pdf',
+            })
+          }
+          throw new Error(`Unexpected fetch: ${method} ${url}`)
+        }),
+      )
+
+      try {
+        const view = render(
+          <QueryClientProvider client={sharedClient}>
+            <DocumentFilesSection
+              documentId={DOCUMENT_ID}
+              providerLabel={PROVIDER}
+              providerShortLabel={PROVIDER_SHORT}
+              processingStatus="completed"
+              open
+              pollIntervalMs={20}
+            />
+          </QueryClientProvider>,
+        )
+
+        const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+        await waitFor(() => expect(removeButton).toBeEnabled())
+        await user.click(removeButton)
+        const confirmDialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+        await user.click(within(confirmDialog).getByRole('button', { name: 'Remove file' }))
+
+        await waitFor(() => {
+          expect(filesGetCount).toBe(3)
+          expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(true)
+        })
+        expect(viewerEvents).toHaveLength(0)
+
+        // Close Details and open Row Download Dialog on the same shared QueryClient.
+        view.rerender(
+          <QueryClientProvider client={sharedClient}>
+            <DocumentDownloadDialog
+              open
+              documentId={DOCUMENT_ID}
+              onClose={vi.fn()}
+              onOpenFilesInDetails={vi.fn()}
+            />
+          </QueryClientProvider>,
+        )
+
+        expect(await screen.findByText('This paper also has 1 supplemental file.')).toBeInTheDocument()
+        await waitFor(() => {
+          expect(viewerEvents).toHaveLength(1)
+          expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+        })
+        expect(viewerEvents[0]).toMatchObject({
+          documentId: DOCUMENT_ID,
+          refreshOnlyIfOpen: true,
+        })
+        expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+        ])
+      } finally {
+        unsubscribe()
+      }
+    })
   })
 })
 

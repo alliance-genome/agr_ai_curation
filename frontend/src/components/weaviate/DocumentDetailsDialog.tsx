@@ -45,6 +45,7 @@ interface DocumentDetailsDialogProps {
   open: boolean;
   documentId: string | null;
   documentSummary?: DocumentSummary;
+  focusSection?: 'files' | null;
   onClose: () => void;
   onDelete?: (id: string) => Promise<void> | void;
   onReembed?: (id: string) => Promise<void> | void;
@@ -103,6 +104,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   open,
   documentId,
   documentSummary,
+  focusSection = null,
   onClose,
   onDelete,
   onReembed,
@@ -116,6 +118,8 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const [deleting, setDeleting] = React.useState(false);
   const deleteInFlightRef = React.useRef(false);
   const deleteConfirmConsumedRef = React.useRef(true);
+  const [filesSectionNode, setFilesSectionNode] = React.useState<HTMLDivElement | null>(null);
+  const focusedFilesForDocRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
     if (!open) {
@@ -155,6 +159,39 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   const details = data ?? placeholderData ?? null;
   const fetchErrorMessage = error instanceof Error ? error.message : null;
   const isInitialLoading = !details && (isLoading || isFetching);
+
+  const focusFilesSection = React.useCallback((force = false) => {
+    if (!open || focusSection !== 'files' || !documentId || !details || !filesSectionNode) {
+      return;
+    }
+    if (!force && focusedFilesForDocRef.current === documentId) {
+      return;
+    }
+    focusedFilesForDocRef.current = documentId;
+    filesSectionNode.scrollIntoView?.({ block: 'nearest' });
+    filesSectionNode.focus?.({ preventScroll: true });
+  }, [open, focusSection, documentId, details, filesSectionNode]);
+
+  React.useEffect(() => {
+    if (!open || focusSection !== 'files') {
+      focusedFilesForDocRef.current = null;
+      return;
+    }
+    focusFilesSection(false);
+  }, [open, focusSection, focusFilesSection]);
+
+  const handleDialogEntered = React.useCallback(() => {
+    if (
+      open
+      && focusSection === 'files'
+      && documentId
+      && details
+      && filesSectionNode
+      && !filesSectionNode.contains(document.activeElement)
+    ) {
+      focusFilesSection(true);
+    }
+  }, [open, focusSection, documentId, details, filesSectionNode, focusFilesSection]);
 
   const handleManualRefresh = React.useCallback(() => {
     if (!documentId) {
@@ -300,6 +337,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
         onClose={deleting ? undefined : onClose}
         fullWidth
         maxWidth="md"
+        slotProps={{ transition: { onEntered: handleDialogEntered } }}
       >
         <DialogTitle sx={{ pb: 1 }}>
           <Box
@@ -381,14 +419,21 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
               </Grid>
               {documentId && (
                 <Grid size={12}>
-                  <DocumentFilesSection
-                    documentId={documentId}
-                    providerLabel={listedProviderLabel(sourceProvenance)}
-                    providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
-                    processingStatus={processingStatusCurrent}
-                    open={open}
-                    onFilesChanged={handleFilesChanged}
-                  />
+                  <Box
+                    ref={setFilesSectionNode}
+                    data-testid="document-details-files-section"
+                    tabIndex={-1}
+                    sx={{ outline: 'none' }}
+                  >
+                    <DocumentFilesSection
+                      documentId={documentId}
+                      providerLabel={listedProviderLabel(sourceProvenance)}
+                      providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
+                      processingStatus={processingStatusCurrent}
+                      open={open}
+                      onFilesChanged={handleFilesChanged}
+                    />
+                  </Box>
                 </Grid>
               )}
               <Grid size={12}>

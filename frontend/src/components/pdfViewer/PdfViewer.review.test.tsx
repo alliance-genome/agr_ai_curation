@@ -559,6 +559,7 @@ describe('P9b review fixes', () => {
         tab_order: 9,
         page_count: null,
         content_url: null,
+        download_url: `/api/weaviate/documents/${DOCUMENT_ID}/files/aaaaaaaa-0000-0000-0000-000000000099/download`,
         text_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/aaaaaaaa-0000-0000-0000-000000000099/text`,
       }
       act(() => {
@@ -777,7 +778,14 @@ describe('P9b review fixes', () => {
     stubViewerFetch()
     await showFourFilePaper()
     const failedSupplements = FOUR_FILES_PAYLOAD.files.filter((file) => file.role === 'supplement')
-      .map((file) => ({ ...file, status: 'failed' as const, content_url: null, text_url: null, page_count: null }))
+      .map((file) => ({
+        ...file,
+        status: 'failed' as const,
+        content_url: null,
+        download_url: null,
+        text_url: null,
+        page_count: null,
+      }))
     act(() => { showPaperFilesInViewer(DOCUMENT_ID, failedSupplements, { ownerToken: HOME_PDF_VIEWER_OWNER }) })
 
     expect(await screen.findByText(ALL_FILES_FAILED_MESSAGE)).toBeInTheDocument()
