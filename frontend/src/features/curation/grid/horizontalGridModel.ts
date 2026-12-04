@@ -9,6 +9,7 @@ import type {
   CurationCandidateSource,
   CurationCandidateStatus,
   CurationDraftField,
+  CurationWorkspaceLayout,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeProjectionRef,
   DomainEnvelopeReviewFieldResolution,
@@ -18,6 +19,7 @@ import type {
   DomainEnvelopeValidationStatus,
   DomainEnvelopeValidationSummaryProjection,
   FieldValidationResult,
+  FieldValidationStatus,
 } from '@/features/curation/types'
 import type { WorkspaceEnvelopeObjectReviewRow } from '@/features/curation/workspace/envelopeObjectReviewRows'
 import { objectSelectorLabel } from '@/features/curation/workspace/objectSelector'
@@ -43,6 +45,7 @@ export interface HorizontalGridColumn {
   readOnly: boolean
   groupKey: string | null
   groupLabel: string | null
+  needsAttention?: boolean
 }
 
 export interface HorizontalGridValidationProjection {
@@ -143,6 +146,7 @@ export interface HorizontalGridModel {
 export interface BuildHorizontalGridModelInput {
   candidates: readonly CurationCandidate[]
   envelopeReviewRows: readonly WorkspaceEnvelopeObjectReviewRow[]
+  workspaceLayout?: CurationWorkspaceLayout | null
 }
 
 interface HorizontalGridSourceRow {
@@ -155,6 +159,7 @@ interface HorizontalGridSourceRow {
 }
 
 interface FieldOccurrence {
+  row: HorizontalGridSourceRow
   candidate: CurationCandidate
   field: CurationDraftField
   fieldPath: string
@@ -163,6 +168,22 @@ interface FieldOccurrence {
   groupKey: string | null
   groupLabel: string | null
 }
+
+const BLOCKING_FIELD_VALIDATION_STATUSES: ReadonlySet<FieldValidationStatus> = new Set([
+  'ambiguous',
+  'not_found',
+  'invalid_format',
+  'conflict',
+  'unresolved',
+])
+
+// Backend emits informational warnings on skipped fields (no finding targeted
+// the field) and retains waived finding messages on overridden fields; neither
+// should cause an omitted layout column to return as needing attention.
+const NON_BLOCKING_WARNING_STATUSES: ReadonlySet<FieldValidationStatus> = new Set([
+  'skipped',
+  'overridden',
+])
 
 function divergenceTargetPath(field: CurationDraftField): string | null {
   if (resolveRenderAs(field) !== 'divergence') {
@@ -335,13 +356,15 @@ function adapterLayoutForField(
 }
 
 function fieldOccurrence(
-  candidate: CurationCandidate,
+  row: HorizontalGridSourceRow,
   field: CurationDraftField,
 ): FieldOccurrence {
+  const candidate = row.candidate
   const fieldPath = resolveEnvelopeFieldPath(field)
   const adapterLayout = adapterLayoutForField(candidate, fieldPath)
 
   return {
+    row,
     candidate,
     field,
     fieldPath,
@@ -362,12 +385,127 @@ function compareOccurrences(left: FieldOccurrence, right: FieldOccurrence): numb
   )
 }
 
+function isDescendantFieldPath(candidatePath: string, ancestorPath: string): boolean {
+  return (
+    candidatePath.startsWith(`${ancestorPath}.`)
+    || candidatePath.startsWith(`${ancestorPath}[`)
+  )
+}
+
+function summaryHasOpenFinding(
+  summary: DomainEnvelopeValidationSummaryProjection,
+): boolean {
+  return (
+    summary.open_finding_count > 0
+    || summary.findings.some((finding) => finding.finding_status === 'open')
+  )
+}
+
+function mostSpecificOwnedAncestorPath(
+  projectionPath: string,
+  candidateOwnerPaths: ReadonlySet<string>,
+): string | null {
+  let bestMatch: string | null = null
+  for (const ownerPath of candidateOwnerPaths) {
+    if (
+      isDescendantFieldPath(projectionPath, ownerPath)
+      && (bestMatch === null || ownerPath.length > bestMatch.length)
+    ) {
+      bestMatch = ownerPath
+    }
+  }
+  return bestMatch
+}
+
+// Resolve which field column on this row owns a validation summary:
+// - Exact match on a field present on this row always wins.
+// - For open descendant findings without an exact present field on this row,
+//   the deepest present ancestor column on this row owns it (avoiding routing
+//   a row's finding onto another row's "Not available" child column).
+// - Closed/resolved descendant summaries never attach to an ancestor column so
+//   a single resolved child cannot falsely confirm the whole parent field.
+// - Otherwise, exact match against any grid column preserves missing-field cell
+//   validation when no present ancestor column exists on this row.
+function ownerColumnPathForSummary(
+  summary: DomainEnvelopeValidationSummaryProjection,
+  rowPresentColumnPaths: ReadonlySet<string>,
+  allVisibleColumnPaths: ReadonlySet<string>,
+): string | null {
+  const normalized = normalizeFieldPath(summary.field_path)
+  if (normalized === null) {
+    return null
+  }
+  if (rowPresentColumnPaths.has(normalized)) {
+    return normalized
+  }
+  if (summaryHasOpenFinding(summary)) {
+    const ancestor = mostSpecificOwnedAncestorPath(normalized, rowPresentColumnPaths)
+    if (ancestor !== null) {
+      return ancestor
+    }
+  }
+  if (allVisibleColumnPaths.has(normalized)) {
+    return normalized
+  }
+  return null
+}
+
+function rowHasOpenFindingOnFieldPath(
+  row: HorizontalGridSourceRow,
+  fieldPath: string,
+  rowColumnPaths: ReadonlySet<string>,
+): boolean {
+  return row.validationSummaries.some((summary) => (
+    summaryHasOpenFinding(summary)
+    && ownerColumnPathForSummary(summary, rowColumnPaths, rowColumnPaths) === fieldPath
+  ))
+}
+
+function occurrenceNeedsAttention(
+  occurrence: FieldOccurrence,
+  rowColumnPaths: ReadonlySet<string>,
+): boolean {
+  const { field, fieldPath, row } = occurrence
+  if (field.stale_validation) {
+    return true
+  }
+
+  const staleFieldKeys = row.candidate.validation?.stale_field_keys ?? []
+  if (staleFieldKeys.includes(field.field_key) || staleFieldKeys.includes(fieldPath)) {
+    return true
+  }
+
+  const validationResult = field.validation_result
+  if (validationResult) {
+    if (BLOCKING_FIELD_VALIDATION_STATUSES.has(validationResult.status)) {
+      return true
+    }
+    if (
+      !NON_BLOCKING_WARNING_STATUSES.has(validationResult.status)
+      && validationResult.warnings.length > 0
+    ) {
+      return true
+    }
+  }
+
+  const resolution = row.resolutions.get(fieldPath)
+  if (resolution?.values.some((value) => value.override_disagreements.length > 0)) {
+    return true
+  }
+
+  return rowHasOpenFindingOnFieldPath(row, fieldPath, rowColumnPaths)
+}
+
 function buildFieldColumns(
   rows: readonly HorizontalGridSourceRow[],
+  workspaceLayout?: CurationWorkspaceLayout | null,
 ): HorizontalGridColumn[] {
   const occurrencesByPath = new Map<string, FieldOccurrence[]>()
+  const rowColumnPathsByCandidateId = new Map<string, Set<string>>()
 
   for (const row of rows) {
+    const rowColumnPaths = new Set<string>()
+    rowColumnPathsByCandidateId.set(row.candidate.candidate_id, rowColumnPaths)
     for (const field of row.candidate.draft.fields) {
       // Divergence fields preserve what the extractor proposed before validation.
       // When the candidate also has the canonical target, the proposal belongs in
@@ -376,14 +514,15 @@ function buildFieldColumns(
       if (!isGridColumnField(row, field)) {
         continue
       }
-      const occurrence = fieldOccurrence(row.candidate, field)
+      const occurrence = fieldOccurrence(row, field)
+      rowColumnPaths.add(occurrence.fieldPath)
       const occurrences = occurrencesByPath.get(occurrence.fieldPath) ?? []
       occurrences.push(occurrence)
       occurrencesByPath.set(occurrence.fieldPath, occurrences)
     }
   }
 
-  return [...occurrencesByPath.entries()]
+  const defaultColumns = [...occurrencesByPath.entries()]
     .map(([fieldPath, occurrences]) => {
       const orderedOccurrences = [...occurrences].sort(compareOccurrences)
       const representative = orderedOccurrences[0]
@@ -404,6 +543,50 @@ function buildFieldColumns(
       }
     })
     .sort((left, right) => left.order - right.order || compareStrings(left.fieldPath, right.fieldPath))
+
+  if (!workspaceLayout) {
+    return defaultColumns
+  }
+
+  const columnsByPath = new Map(
+    defaultColumns.map((column) => [column.fieldPath, column]),
+  )
+  const chosenColumns: HorizontalGridColumn[] = []
+  const chosenPaths = new Set<string>()
+
+  for (const rawPath of workspaceLayout.columns) {
+    const fieldPath = rawPath.trim()
+    if (!fieldPath || chosenPaths.has(fieldPath)) {
+      continue
+    }
+    const column = columnsByPath.get(fieldPath)
+    if (!column) {
+      continue
+    }
+    chosenPaths.add(fieldPath)
+    chosenColumns.push(column)
+  }
+
+  const returningColumns: HorizontalGridColumn[] = []
+  for (const column of defaultColumns) {
+    if (chosenPaths.has(column.fieldPath)) {
+      continue
+    }
+    const occurrences = occurrencesByPath.get(column.fieldPath) ?? []
+    const needsAttention = occurrences.some((occurrence) => {
+      const rowColumnPaths = rowColumnPathsByCandidateId.get(occurrence.candidate.candidate_id)
+        ?? new Set<string>()
+      return occurrenceNeedsAttention(occurrence, rowColumnPaths)
+    })
+    if (needsAttention) {
+      returningColumns.push({
+        ...column,
+        needsAttention: true,
+      })
+    }
+  }
+
+  return [...chosenColumns, ...returningColumns]
 }
 
 function compareEvidence(
@@ -622,6 +805,19 @@ function projectRow(
   const columnFieldPaths = new Set(
     fieldColumns.flatMap((column) => column.fieldPath === null ? [] : [column.fieldPath]),
   )
+  const rowPresentColumnPaths = new Set(
+    fieldColumns.flatMap((column) => (
+      column.fieldPath !== null && projectedFieldsByPath.has(column.fieldPath)
+        ? [column.fieldPath]
+        : []
+    )),
+  )
+  const summaryOwnerBySummary = new Map(
+    validationSummaries.map((projection) => [
+      projection,
+      ownerColumnPathForSummary(projection, rowPresentColumnPaths, columnFieldPaths),
+    ]),
+  )
   const context = contextForRow(row)
   const objectValidation = validationSummaries.filter((projection) =>
     isObjectLevelProjection(projection.field_path),
@@ -649,8 +845,12 @@ function projectRow(
       fieldPathMatches(projection.field_path, fieldPath),
     )
     const cellValidation = validationSummaries.filter((projection) =>
-      fieldPathMatches(projection.field_path, fieldPath),
+      summaryOwnerBySummary.get(projection) === fieldPath,
     )
+    const ownedOpenDescendantFinding = cellValidation.some((projection) => (
+      !fieldPathMatches(projection.field_path, fieldPath)
+      && summaryHasOpenFinding(projection)
+    ))
 
     const baseState = field ? fieldState(field, cellValidation) : null
     const resolution = field ? row.resolutions.get(fieldPath) ?? null : null
@@ -671,6 +871,7 @@ function projectRow(
       ? extractorComparison(row.candidate, field, fieldPath, canonicalUnresolved)
       : null
     const validatorResolved = !field?.stale_validation
+      && !ownedOpenDescendantFinding
       && cellValidation.some((summary) => summary.status === 'resolved')
       && cellValidation.every((summary) => (
         summary.status === 'resolved' || summary.status === 'waived'
@@ -696,13 +897,16 @@ function projectRow(
           ? baseState === 'needs-review' ? 'needs-review' : 'ai-unconfirmed'
           : baseState
       : null
-    // A value that reads unresolved is never presented as validated. A
-    // curator override is curator validated, unless a validator disagrees.
-    const projectedState = field && overridden.length > 0 && !canonicalUnresolved
-      ? overrideDisagreements.length > 0 ? 'needs-review' : 'resolved'
-      : canonicalUnresolved && comparedState === 'resolved'
-        ? 'needs-review'
-        : comparedState
+    // A value that reads unresolved is never presented as validated. An owned
+    // open descendant finding takes precedence over a curator override on
+    // another child in the same parent/list cell so the cell stays needs-review.
+    const projectedState = field && ownedOpenDescendantFinding
+      ? 'needs-review'
+      : field && overridden.length > 0 && !canonicalUnresolved
+        ? overrideDisagreements.length > 0 ? 'needs-review' : 'resolved'
+        : canonicalUnresolved && comparedState === 'resolved'
+          ? 'needs-review'
+          : comparedState
 
     return {
       columnKey: column.key,
@@ -744,10 +948,10 @@ function projectRow(
       const fieldPath = normalizeFieldPath(projection.field_path)
       return fieldPath !== null && !columnFieldPaths.has(fieldPath)
     }),
-    unmappedValidation: validationProjection(validationSummaries.filter((projection) => {
-      const fieldPath = normalizeFieldPath(projection.field_path)
-      return fieldPath !== null && !columnFieldPaths.has(fieldPath)
-    })),
+    unmappedValidation: validationProjection(validationSummaries.filter((projection) => (
+      normalizeFieldPath(projection.field_path) !== null
+      && summaryOwnerBySummary.get(projection) === null
+    ))),
   }
 }
 
@@ -832,7 +1036,7 @@ export function buildHorizontalGridModel(
   input: BuildHorizontalGridModelInput,
 ): HorizontalGridModel {
   const orderedRows = sourceRows(input).sort(compareRows)
-  const fieldColumns = buildFieldColumns(orderedRows)
+  const fieldColumns = buildFieldColumns(orderedRows, input.workspaceLayout ?? null)
 
   return {
     columns: [

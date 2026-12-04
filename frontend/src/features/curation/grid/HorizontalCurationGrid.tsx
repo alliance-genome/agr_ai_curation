@@ -708,6 +708,7 @@ export default function HorizontalCurationGrid({
                 return (
                   <TableCell
                     data-column-key={column.key}
+                    data-needs-attention={column.needsAttention ? 'true' : undefined}
                     data-pinned={isPinned ? 'true' : 'false'}
                     key={column.key}
                     scope="col"
@@ -729,6 +730,9 @@ export default function HorizontalCurationGrid({
                       minWidth: FIELD_COLUMN_WIDTH,
                       px: '9px',
                       py: '8px',
+                      borderTop: column.needsAttention
+                        ? `2px solid ${theme.palette.warning.main}`
+                        : undefined,
                       borderRight: `1px solid ${theme.palette.divider}`,
                       borderBottom: `1px solid ${theme.palette.divider}`,
                     }}
@@ -757,6 +761,22 @@ export default function HorizontalCurationGrid({
                               display: "block"
                             }}>
                             {column.groupLabel}
+                          </Typography>
+                        ) : null}
+                        {column.needsAttention ? (
+                          <Typography
+                            data-slot="column-needs-attention"
+                            noWrap
+                            title="Shown because a visible record has a validation issue on this field"
+                            variant="caption"
+                            sx={{
+                              color: theme.palette.mode === 'dark'
+                                ? theme.palette.warning.light
+                                : '#8a5b0d',
+                              display: "block",
+                              fontWeight: 700,
+                            }}>
+                            Needs attention
                           </Typography>
                         ) : null}
                       </Box>

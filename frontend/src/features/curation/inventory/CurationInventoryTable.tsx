@@ -116,7 +116,9 @@ function SortableHeader({
 }
 
 function renderObjectReviewSummary(session: CurationSessionSummary): string {
-  return `${session.progress.reviewed_candidates} reviewed`
+  const hiddenCount = session.progress.hidden_candidates ?? 0
+  const reviewedLabel = `${session.progress.reviewed_candidates} reviewed`
+  return hiddenCount > 0 ? `${reviewedLabel} · ${hiddenCount} hidden` : reviewedLabel
 }
 
 function renderRangeLabel(pageInfo?: CurationPageInfo): string {

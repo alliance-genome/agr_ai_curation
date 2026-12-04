@@ -102,4 +102,30 @@ describe('WorkspaceHeader', () => {
       color: mode === 'dark' ? modeTheme.palette.primary.light : modeTheme.palette.primary.main,
     })
   })
+
+  it('shows hidden count next to progress only when hidden_candidates is above 0', () => {
+    const { rerender } = renderHeader()
+    expect(screen.queryByText(/hidden/i)).not.toBeInTheDocument()
+
+    const sessionWithHidden = buildSession()
+    sessionWithHidden.progress = {
+      ...sessionWithHidden.progress,
+      total_candidates: 8,
+      reviewed_candidates: 0,
+      pending_candidates: 8,
+      hidden_candidates: 3,
+    }
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <MemoryRouter>
+          <WorkspaceHeader session={sessionWithHidden} />
+        </MemoryRouter>
+      </ThemeProvider>,
+    )
+
+    expect(screen.getByText('8 records')).toBeInTheDocument()
+    expect(screen.getByText('0/8')).toBeInTheDocument()
+    expect(screen.getByText('3 hidden')).toBeInTheDocument()
+  })
 })

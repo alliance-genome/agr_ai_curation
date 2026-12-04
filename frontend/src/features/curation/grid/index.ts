@@ -12,6 +12,7 @@ export type {
   HorizontalGridRowContext,
   HorizontalGridValidationProjection,
 } from './horizontalGridModel'
+export { default as HiddenRecordsPanel } from './HiddenRecordsPanel'
 export { default as HorizontalCurationGrid } from './HorizontalCurationGrid'
 export type {
   HorizontalCurationGridProps,
