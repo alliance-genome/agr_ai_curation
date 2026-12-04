@@ -129,7 +129,7 @@ def _create_persisted_batch(
             user_id=fixture.owner_id,
             flow_id=fixture.flow_id,
             documents=doc_inputs,
-            active_group_ids=["FB"],
+            active_group_ids=["GROUP_A"],
         )
         fixture.created_batch_ids.append(batch.id)
         return batch.id

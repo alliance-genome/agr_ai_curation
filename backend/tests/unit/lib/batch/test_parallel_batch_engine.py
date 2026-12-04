@@ -93,7 +93,7 @@ class _InMemoryBatchStore:
             review_pending_documents=0,
             review_exhausted_documents=0,
             interrupted_documents=0,
-            active_group_ids=["FB"],
+            active_group_ids=["GROUP_A"],
             lease_owner=None,
             lease_expires_at=None,
             started_at=None,
