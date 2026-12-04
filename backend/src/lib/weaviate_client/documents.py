@@ -252,7 +252,7 @@ def _list_documents_sync(
             from ...lib.document_files.service import ready_file_count
             from ...models.sql.pdf_document import PDFDocument as PGDocument
             from sqlalchemy import select
-            from sqlalchemy.orm import selectinload
+            from sqlalchemy.orm import joinedload
             from uuid import UUID
 
             weaviate_doc_ids = [str(obj.uuid) for obj in response.objects]
@@ -263,7 +263,7 @@ def _list_documents_sync(
             try:
                 pg_docs = db.execute(
                     select(PGDocument)
-                    .options(selectinload(PGDocument.reference_link))
+                    .options(joinedload(PGDocument.reference_link))
                     .where(
                         PGDocument.id.in_([UUID(doc_id) for doc_id in weaviate_doc_ids]),
                         PGDocument.user_id == db_user_id,  # T030: PostgreSQL ownership filter (integer)

@@ -662,7 +662,7 @@ def test_list_documents_sync_eager_loads_reference_link_and_preserves_origin_pur
         "external_ids": {"pmid": "88888", "doi": "10.1234/abc100"},
         "linked_at": now.isoformat(),
     }
-    # Second SQL execute is the PDFDocument listing query and must attach selectinload(reference_link).
+    # Second SQL execute is the PDFDocument listing query and must attach joinedload(reference_link).
     listing_stmt = executed_statements[1]
     assert any(
         "reference_link" in repr(getattr(opt, "path", opt))
