@@ -21,6 +21,7 @@ import type { UseAutosaveReturn } from '@/features/curation/workspace/useAutosav
 import theme, { createAppTheme, type ThemeMode } from '@/theme'
 import InteractiveHorizontalCurationGrid from './InteractiveHorizontalCurationGrid'
 import {
+  buildHorizontalGridModel,
   HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
   type HorizontalGridModel,
   type HorizontalGridValidationProjection,
@@ -1850,5 +1851,107 @@ describe('InteractiveHorizontalCurationGrid', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: 'Remove record' })).not.toBeInTheDocument()
     })
+  })
+
+  it('opens details for an omitted-field evidence anchor without a PDF locator without dispatching navigation', async () => {
+    const user = userEvent.setup()
+    const navigateEvidence = vi.fn()
+    const unsubscribe = onPDFViewerNavigateEvidence(navigateEvidence)
+    const omittedAnchor = unresolvedEvidenceProjection('omitted-field-anchor', 'attributes.widget_type')
+    const model = buildModel({
+      objectEvidence: [omittedAnchor],
+    })
+
+    renderGrid({ model })
+
+    const trigger = screen.getByRole('button', {
+      name: 'Show field evidence (attributes.widget_type) 1 for Reference one',
+    })
+    expect(trigger).toBeEnabled()
+
+    await user.click(trigger)
+
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      'No quoted passage is available for this evidence anchor.',
+    )
+    expect(navigateEvidence).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it('shows nested finding messages in the cell details popover for a returning Needs attention column', async () => {
+    const user = userEvent.setup()
+    const nestedSummary: DomainEnvelopeValidationSummaryProjection = {
+      ...resolvedSummary(),
+      summary_id: 'summary-nested-1',
+      field_path: 'citation.authors[0].name',
+      status: 'unresolved',
+      highest_severity: 'warning',
+      finding_count: 1,
+      open_finding_count: 1,
+      messages: ['Author entry 1 could not be verified'],
+      findings: [
+        {
+          finding_id: 'finding-nested-author',
+          envelope_id: 'envelope-1',
+          object_id: 'object-1',
+          object_type: 'Reference',
+          field_path: 'citation.authors[0].name',
+          envelope_revision: 3,
+          severity: 'warning',
+          finding_status: 'open',
+          summary_status: 'unresolved',
+          code: 'lookup_not_found',
+          message: 'Author entry 1 could not be verified',
+          details: {},
+        },
+      ],
+    }
+    const candidate = buildCandidate({ validation_summary_projections: [nestedSummary] })
+    const model = buildHorizontalGridModel({
+      candidates: [candidate],
+      envelopeReviewRows: [
+        {
+          candidate,
+          projectionRef: candidate.projection_ref!,
+          reviewRow: {
+            envelope_id: 'envelope-1',
+            object_id: 'object-1',
+            envelope_revision: 3,
+            domain_pack_id: 'fixture.pack',
+            domain_pack_version: '1.0.0',
+            object_type: 'Reference',
+            object_role: 'curatable_unit',
+            status: 'draft',
+            validation_state: 'unresolved',
+            projection_type: 'workspace_review_row',
+            projection_key: 'object-1',
+            display_label: 'Reference one',
+            secondary_label: null,
+            summary_fields: [],
+            schema_provider: null,
+            schema_ref: {},
+            object_model_ref: {},
+            model_field_ref: {},
+            metadata: {},
+          },
+          evidenceAnchors: [],
+          validationSummaries: [nestedSummary],
+        },
+      ],
+      workspaceLayout: { columns: ['identifiers.pmid'] },
+    })
+
+    renderGrid({ model, workspace: buildWorkspace(candidate) })
+
+    const authorsHeader = screen
+      .getAllByRole('columnheader')
+      .find((header) => header.getAttribute('data-column-key') === 'field:citation.authors')
+    expect(authorsHeader).toHaveAttribute('data-needs-attention', 'true')
+    expect(within(authorsHeader!).getByText('Needs attention')).toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole('button', { name: /^Show evidence and validation details for Authors:/ }),
+    )
+    expect(screen.getByRole('dialog')).toHaveTextContent('Author entry 1 could not be verified')
   })
 })

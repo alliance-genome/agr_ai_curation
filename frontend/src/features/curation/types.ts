@@ -626,10 +626,10 @@ export interface CurationLayoutHiddenBy {
 
 export interface CurationHiddenRecord {
   candidate_id: string
-  display_label?: string | null
-  layout_hidden_by?: CurationLayoutHiddenBy | null
-  envelope_id?: string | null
-  envelope_revision?: number | null
+  display_label: string | null
+  layout_hidden_by: CurationLayoutHiddenBy | null
+  envelope_id: string | null
+  envelope_revision: number | null
 }
 
 export interface CurationReviewSession extends CurationSessionSummary {

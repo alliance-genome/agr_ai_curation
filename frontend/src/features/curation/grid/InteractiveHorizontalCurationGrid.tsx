@@ -441,7 +441,9 @@ export default function InteractiveHorizontalCurationGrid({
           validatorResolved: false,
           validationMessages: [],
         })
-        navigateEvidence(projection)
+        if (command) {
+          navigateEvidence(projection)
+        }
       }}
       onSelect={() => selectCandidate(row.candidateId)}
     />

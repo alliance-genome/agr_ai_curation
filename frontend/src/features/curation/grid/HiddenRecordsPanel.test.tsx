@@ -19,8 +19,8 @@ const sampleHiddenRecords: CurationHiddenRecord[] = [
     candidate_id: 'cand-hidden-2',
     display_label: 'Widget Beta',
     layout_hidden_by: {
-      field_label: 'Widget type',
-      value: 'Placeholder kit',
+      field_label: '  Widget type  ',
+      value: '  Placeholder kit  ',
     },
     envelope_id: 'env-1',
     envelope_revision: 1,
@@ -28,7 +28,10 @@ const sampleHiddenRecords: CurationHiddenRecord[] = [
   {
     candidate_id: 'cand-hidden-3',
     display_label: null,
-    layout_hidden_by: null,
+    layout_hidden_by: {
+      field_label: '   ',
+      value: '   ',
+    },
     envelope_id: 'env-2',
     envelope_revision: 2,
   },

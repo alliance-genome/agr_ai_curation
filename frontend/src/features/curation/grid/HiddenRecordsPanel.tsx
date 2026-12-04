@@ -11,9 +11,10 @@ import {
 import type { CurationHiddenRecord } from '../types'
 
 function hiddenReasonText(record: CurationHiddenRecord): string {
-  const hiddenBy = record.layout_hidden_by
-  if (hiddenBy?.field_label && hiddenBy?.value) {
-    return `${hiddenBy.field_label}: ${hiddenBy.value}`
+  const fieldLabel = record.layout_hidden_by?.field_label?.trim()
+  const value = record.layout_hidden_by?.value?.trim()
+  if (fieldLabel && value) {
+    return `${fieldLabel}: ${value}`
   }
   return 'Hidden by flow layout'
 }

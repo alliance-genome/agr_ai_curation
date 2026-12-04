@@ -177,6 +177,14 @@ const BLOCKING_FIELD_VALIDATION_STATUSES: ReadonlySet<FieldValidationStatus> = n
   'unresolved',
 ])
 
+// Backend emits informational warnings on skipped fields (no finding targeted
+// the field) and retains waived finding messages on overridden fields; neither
+// should cause an omitted layout column to return as needing attention.
+const NON_BLOCKING_WARNING_STATUSES: ReadonlySet<FieldValidationStatus> = new Set([
+  'skipped',
+  'overridden',
+])
+
 function divergenceTargetPath(field: CurationDraftField): string | null {
   if (resolveRenderAs(field) !== 'divergence') {
     return null
@@ -377,27 +385,49 @@ function compareOccurrences(left: FieldOccurrence, right: FieldOccurrence): numb
   )
 }
 
-function fieldPathMatchesOrDescendsFrom(
+function isDescendantFieldPath(candidatePath: string, ancestorPath: string): boolean {
+  return (
+    candidatePath.startsWith(`${ancestorPath}.`)
+    || candidatePath.startsWith(`${ancestorPath}[`)
+  )
+}
+
+// Match an exact field path, or a descendant path (such as `attributes.items[0].name`
+// under `attributes.items`) when no more specific column owns that descendant path.
+function matchesCellValidationPath(
   projectionPath: string | null | undefined,
   fieldPath: string,
+  columnFieldPaths: ReadonlySet<string>,
 ): boolean {
   const normalized = normalizeFieldPath(projectionPath)
   if (normalized === null) {
     return false
   }
-  return (
-    normalized === fieldPath
-    || normalized.startsWith(`${fieldPath}.`)
-    || normalized.startsWith(`${fieldPath}[`)
-  )
+  if (normalized === fieldPath) {
+    return true
+  }
+  if (!isDescendantFieldPath(normalized, fieldPath) || columnFieldPaths.has(normalized)) {
+    return false
+  }
+  for (const otherPath of columnFieldPaths) {
+    if (
+      otherPath.length > fieldPath.length
+      && isDescendantFieldPath(otherPath, fieldPath)
+      && (normalized === otherPath || isDescendantFieldPath(normalized, otherPath))
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function rowHasOpenFindingOnFieldPath(
   row: HorizontalGridSourceRow,
   fieldPath: string,
+  columnFieldPaths: ReadonlySet<string>,
 ): boolean {
   return row.validationSummaries.some((summary) => (
-    fieldPathMatchesOrDescendsFrom(summary.field_path, fieldPath)
+    matchesCellValidationPath(summary.field_path, fieldPath, columnFieldPaths)
     && (
       summary.open_finding_count > 0
       || summary.findings.some((finding) => finding.finding_status === 'open')
@@ -405,7 +435,10 @@ function rowHasOpenFindingOnFieldPath(
   ))
 }
 
-function occurrenceNeedsAttention(occurrence: FieldOccurrence): boolean {
+function occurrenceNeedsAttention(
+  occurrence: FieldOccurrence,
+  allColumnPaths: ReadonlySet<string>,
+): boolean {
   const { field, fieldPath, row } = occurrence
   if (field.stale_validation) {
     return true
@@ -421,12 +454,20 @@ function occurrenceNeedsAttention(occurrence: FieldOccurrence): boolean {
     if (BLOCKING_FIELD_VALIDATION_STATUSES.has(validationResult.status)) {
       return true
     }
-    if (validationResult.warnings.length > 0) {
+    if (
+      !NON_BLOCKING_WARNING_STATUSES.has(validationResult.status)
+      && validationResult.warnings.length > 0
+    ) {
       return true
     }
   }
 
-  return rowHasOpenFindingOnFieldPath(row, fieldPath)
+  const resolution = row.resolutions.get(fieldPath)
+  if (resolution?.values.some((value) => value.override_disagreements.length > 0)) {
+    return true
+  }
+
+  return rowHasOpenFindingOnFieldPath(row, fieldPath, allColumnPaths)
 }
 
 function buildFieldColumns(
@@ -496,14 +537,16 @@ function buildFieldColumns(
     chosenColumns.push(column)
   }
 
+  const allColumnPaths = new Set(defaultColumns.map((column) => column.fieldPath))
   const returningColumns: HorizontalGridColumn[] = []
   for (const column of defaultColumns) {
     if (chosenPaths.has(column.fieldPath)) {
       continue
     }
     const occurrences = occurrencesByPath.get(column.fieldPath) ?? []
-    const needsAttention = occurrences.some(occurrenceNeedsAttention)
-      || rows.some((row) => rowHasOpenFindingOnFieldPath(row, column.fieldPath))
+    const needsAttention = occurrences.some((occurrence) =>
+      occurrenceNeedsAttention(occurrence, allColumnPaths),
+    ) || rows.some((row) => rowHasOpenFindingOnFieldPath(row, column.fieldPath, allColumnPaths))
     if (needsAttention) {
       returningColumns.push({
         ...column,
@@ -758,7 +801,7 @@ function projectRow(
       fieldPathMatches(projection.field_path, fieldPath),
     )
     const cellValidation = validationSummaries.filter((projection) =>
-      fieldPathMatches(projection.field_path, fieldPath),
+      matchesCellValidationPath(projection.field_path, fieldPath, columnFieldPaths),
     )
 
     const baseState = field ? fieldState(field, cellValidation) : null
@@ -855,7 +898,10 @@ function projectRow(
     }),
     unmappedValidation: validationProjection(validationSummaries.filter((projection) => {
       const fieldPath = normalizeFieldPath(projection.field_path)
-      return fieldPath !== null && !columnFieldPaths.has(fieldPath)
+      return fieldPath !== null && !fieldColumns.some((column) => (
+        column.fieldPath !== null
+        && matchesCellValidationPath(fieldPath, column.fieldPath, columnFieldPaths)
+      ))
     })),
   }
 }

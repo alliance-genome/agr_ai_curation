@@ -575,7 +575,6 @@ function CurationWorkspacePageContent({
 
       <RetiredRecordsPanel records={workspace.retired_records ?? []} onChanged={refreshAfterReview}
         beforeChange={async () => { if (!await autosave.flush()) throw new Error('Save your edits before restoring a record.') }} />
-      <HiddenRecordsPanel records={workspace.hidden_records ?? []} />
       {backgroundReviewError && <Alert severity="error">{backgroundReviewError}</Alert>}
       {tableError ? (
         <Alert severity="error">
@@ -743,6 +742,7 @@ function CurationWorkspacePageContent({
                 Review fields are unavailable for one or more objects.
               </Alert>
             ) : null}
+            <HiddenRecordsPanel records={workspace.hidden_records ?? []} />
           </Box>
         )}
       />

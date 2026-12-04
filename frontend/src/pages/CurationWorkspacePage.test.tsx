@@ -2217,8 +2217,12 @@ describe('CurationWorkspacePage', () => {
     expect(fieldHeaders[2]).toHaveAttribute('data-needs-attention', 'true')
     expect(within(fieldHeaders[2]!).getByText('Needs attention')).toBeInTheDocument()
 
-    // HiddenRecordsPanel starts collapsed and displays read-only rows on expand.
-    const hiddenButton = screen.getByRole('button', {
+    // HiddenRecordsPanel lives below the grid inside the work pane, starts collapsed, and displays read-only rows on expand.
+    const workPane = screen.getByTestId('curation-grid-work-pane')
+    const gridElement = within(workPane).getByTestId('horizontal-curation-grid')
+    const hiddenRegion = within(workPane).getByRole('region', { name: 'Hidden records' })
+    expect(gridElement.compareDocumentPosition(hiddenRegion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const hiddenButton = within(hiddenRegion).getByRole('button', {
       name: "Hidden by this flow's layout (2)",
     })
     expect(hiddenButton).toHaveAttribute('aria-expanded', 'false')

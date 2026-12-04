@@ -573,36 +573,48 @@ describe('HorizontalCurationGrid', () => {
     }
   })
 
-  it('shows the Needs attention header note only on returning columns', () => {
-    const attentionColumns: HorizontalGridColumn[] = [
-      columns[0]!,
-      columns[1]!,
-      {
-        ...columns[2]!,
-        needsAttention: true,
-      },
-    ]
-    const gridRow = row()
-    const attentionModel: HorizontalGridModel = {
-      columns: attentionColumns,
-      rows: [
+  it.each(['light', 'dark'] as const)(
+    'shows the Needs attention header note with accessible contrast in %s mode only on returning columns',
+    (mode) => {
+      const attentionColumns: HorizontalGridColumn[] = [
+        columns[0]!,
+        columns[1]!,
         {
-          ...gridRow,
-          cells: gridRow.cells.slice(0, 2),
+          ...columns[2]!,
+          needsAttention: true,
         },
-      ],
-    }
+      ]
+      const gridRow = row()
+      const attentionModel: HorizontalGridModel = {
+        columns: attentionColumns,
+        rows: [
+          {
+            ...gridRow,
+            cells: gridRow.cells.slice(0, 2),
+          },
+        ],
+      }
+      const modeTheme = createAppTheme(mode)
 
-    renderGrid(attentionModel)
+      render(
+        <ThemeProvider theme={modeTheme}>
+          <HorizontalCurationGrid model={attentionModel} />
+        </ThemeProvider>,
+      )
 
-    const headers = screen.getAllByRole('columnheader')
-    const alphaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:alpha')
-    const betaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:beta')
+      const headers = screen.getAllByRole('columnheader')
+      const alphaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:alpha')
+      const betaHeader = headers.find((header) => header.getAttribute('data-column-key') === 'field:beta')
 
-    expect(alphaHeader).not.toHaveAttribute('data-needs-attention')
-    expect(within(alphaHeader!).queryByText('Needs attention')).not.toBeInTheDocument()
+      expect(alphaHeader).not.toHaveAttribute('data-needs-attention')
+      expect(within(alphaHeader!).queryByText('Needs attention')).not.toBeInTheDocument()
 
-    expect(betaHeader).toHaveAttribute('data-needs-attention', 'true')
-    expect(within(betaHeader!).getByText('Needs attention')).toBeInTheDocument()
-  })
+      expect(betaHeader).toHaveAttribute('data-needs-attention', 'true')
+      const needsAttentionNote = within(betaHeader!).getByText('Needs attention')
+      expect(needsAttentionNote).toBeInTheDocument()
+      expect(needsAttentionNote).toHaveStyle({
+        color: mode === 'dark' ? modeTheme.palette.warning.light : '#8a5b0d',
+      })
+    },
+  )
 })

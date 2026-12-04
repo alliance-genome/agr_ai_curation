@@ -190,7 +190,7 @@ export function HorizontalGridContextCellContent({
   cell: HorizontalGridContextCell
   onEvidence: (
     projection: DomainEnvelopeEvidenceAnchorProjection,
-    command: EvidenceNavigationCommand,
+    command: EvidenceNavigationCommand | null,
     anchorEl: HTMLElement,
   ) => void
   onSelect: () => void
@@ -267,21 +267,24 @@ export function HorizontalGridContextCellContent({
             const evidenceActionLabel = fieldPath
               ? `field evidence (${fieldPath})`
               : 'object evidence'
+            const canOpenDetails = Boolean(command || fieldPath)
 
             return (
               <Tooltip
                 key={projection.anchor_id}
                 title={command
                   ? `Show ${evidenceActionLabel} ${evidenceNumber}`
-                  : 'Evidence location unavailable'}
+                  : fieldPath
+                    ? `Show ${evidenceActionLabel} ${evidenceNumber} (PDF location unavailable)`
+                    : 'Evidence location unavailable'}
               >
                 <span>
                   <IconButton
-                    aria-label={command
+                    aria-label={canOpenDetails
                       ? `Show ${evidenceActionLabel} ${evidenceNumber} for ${cell.value.identityLabel}`
                       : `${evidenceLabel} ${evidenceNumber} for ${cell.value.identityLabel} has no evidence location`}
-                    disabled={!command}
-                    onClick={command
+                    disabled={!canOpenDetails}
+                    onClick={canOpenDetails
                       ? (event) => {
                           onSelect()
                           onEvidence(projection, command, event.currentTarget)

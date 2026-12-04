@@ -1939,13 +1939,13 @@ describe('buildHorizontalGridModel', () => {
         },
       },
       {
-        label: 'validation_result warning on a skipped field',
+        label: 'actionable validation_result warning on a validated field',
         typeFieldOverrides: {
           validation_result: {
-            status: 'skipped' as const,
-            resolver: null,
+            status: 'validated' as const,
+            resolver: 'lookup',
             candidate_matches: [],
-            warnings: ['Unrecognized value'],
+            warnings: ['Synonym match requires verification'],
           },
         },
       },
@@ -2043,32 +2043,117 @@ describe('buildHorizontalGridModel', () => {
       },
     )
 
-    it('surfaces a removed column when a visible record has an open validation finding on that field or nested path', () => {
+    it('keeps omitted columns hidden when skipped or overridden fields carry informational or waived warnings', () => {
+      const layout = {
+        columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
+      }
+      const skippedWithWarning = widgetCandidate({
+        id: 'cand-skipped',
+        objectId: 'obj-skipped',
+        order: 0,
+        typeFieldOverrides: {
+          validation_result: {
+            status: 'skipped',
+            resolver: 'domain_envelope_validation_findings',
+            candidate_matches: [],
+            warnings: [
+              'No envelope validation findings targeted this field; '
+              + 'validation status was not inferred from the populated draft value.',
+            ],
+          },
+        },
+      })
+      const overriddenWithWaivedWarning = widgetCandidate({
+        id: 'cand-overridden',
+        objectId: 'obj-overridden',
+        order: 1,
+        typeFieldOverrides: {
+          validation_result: {
+            status: 'overridden',
+            resolver: 'domain_envelope_validation_findings',
+            candidate_matches: [],
+            warnings: ['Original finding message retained after curator waiver'],
+          },
+        },
+      })
+
+      const model = buildHorizontalGridModel({
+        candidates: [skippedWithWarning, overriddenWithWaivedWarning],
+        envelopeReviewRows: [
+          workspaceRow({ candidate: skippedWithWarning }),
+          workspaceRow({ candidate: overriddenWithWaivedWarning }),
+        ],
+        workspaceLayout: layout,
+      })
+
+      expect(model.columns.map((column) => column.fieldPath)).toEqual([
+        null,
+        'attributes.associated_target',
+        'attributes.widget_names',
+        'attributes.source',
+      ])
+    })
+
+    it('surfaces a removed column for exact and nested open findings and attaches descendant summaries to that cell', () => {
       const layout = {
         columns: ['attributes.associated_target', 'attributes.widget_names', 'attributes.source'],
       }
       const visible = widgetCandidate({ id: 'cand-1', objectId: 'obj-1', order: 0 })
-      const openSummary = validationProjection({
-        id: 'summary-open',
-        fieldPath: 'attributes.widget_type',
-        status: 'unresolved',
-        findings: 1,
-        openFindings: 1,
-      })
+      const nestedOpenSummary: DomainEnvelopeValidationSummaryProjection = {
+        ...validationProjection({
+          id: 'summary-nested-open',
+          fieldPath: 'attributes.widget_type[0].symbol',
+          status: 'unresolved',
+          findings: 1,
+          openFindings: 1,
+        }),
+        messages: ['Widget type item 1 symbol could not be matched'],
+        findings: [
+          {
+            finding_id: 'finding-nested-1',
+            envelope_id: 'envelope-1',
+            object_id: 'obj-1',
+            object_type: 'FixtureObject',
+            field_path: 'attributes.widget_type[0].symbol',
+            envelope_revision: 4,
+            severity: 'warning',
+            finding_status: 'open',
+            summary_status: 'unresolved',
+            code: 'lookup_not_found',
+            message: 'Widget type item 1 symbol could not be matched',
+            details: {},
+          },
+        ],
+      }
 
-      const withOpenFinding = buildHorizontalGridModel({
+      const withNestedOpenFinding = buildHorizontalGridModel({
         candidates: [visible],
-        envelopeReviewRows: [workspaceRow({ candidate: visible, validation: [openSummary] })],
+        envelopeReviewRows: [workspaceRow({ candidate: visible, validation: [nestedOpenSummary] })],
         workspaceLayout: layout,
       })
-      expect(withOpenFinding.columns.at(-1)).toMatchObject({
+      expect(withNestedOpenFinding.columns.at(-1)).toMatchObject({
         fieldPath: 'attributes.widget_type',
         needsAttention: true,
       })
+      const returningCell = withNestedOpenFinding.rows[0]!.cells.at(-1)!
+      expect(returningCell).toMatchObject({
+        fieldPath: 'attributes.widget_type',
+        state: 'needs-review',
+        validation: {
+          summaryCount: 1,
+          findingCount: 1,
+          openFindingCount: 1,
+          statuses: ['unresolved'],
+        },
+      })
+      expect(returningCell.validation.summaries.flatMap((summary) => summary.messages)).toEqual([
+        'Widget type item 1 symbol could not be matched',
+      ])
+      expect(withNestedOpenFinding.rows[0]!.unmappedValidation.summaryCount).toBe(0)
 
       const waivedSummary = validationProjection({
         id: 'summary-waived',
-        fieldPath: 'attributes.widget_type',
+        fieldPath: 'attributes.widget_type[0].symbol',
         status: 'waived',
         findings: 1,
         openFindings: 0,

@@ -772,7 +772,7 @@ export default function HorizontalCurationGrid({
                             sx={{
                               color: theme.palette.mode === 'dark'
                                 ? theme.palette.warning.light
-                                : theme.palette.warning.dark,
+                                : '#8a5b0d',
                               display: "block",
                               fontWeight: 700,
                             }}>
