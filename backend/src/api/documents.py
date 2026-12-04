@@ -36,6 +36,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import get_pdf_storage_path
+from ..lib.curation_workspace.document_reference import (
+    build_document_reference_link_summary,
+    find_document_reference,
+    link_owned_document_reference,
+    require_owned_document_can_be_linked,
+    unlink_owned_document_reference,
+)
 from ..lib.document_cleanup import (
     cleanup_document_curation_dependencies,
     delete_drain_context,
@@ -87,6 +94,7 @@ from ..lib.weaviate_helpers import get_tenant_name
 from ..models.api_schemas import (
     DocumentFilter,
     DocumentListResponse,
+    DocumentReferenceLinkSummary,
     DocumentResponse,
     DocumentSourceIdentifierImportRequest,
     DocumentSourceIdentifierResolveRequest,
@@ -107,6 +115,11 @@ from ..models.sql.pdf_document import (
     PDFDocumentFile,
 )
 from ..models.sql.pdf_processing_job import PdfJobStatus
+from ..schemas.curation_workspace import (
+    CurationDocumentReferenceRequest,
+    CurationDocumentReferenceResult,
+    CurationDocumentReferenceStatus,
+)
 from ..schemas.document_files import AddFilesRequest
 from ..schemas.documents import DocumentUpdateRequest, DocumentUpdateResponse
 from ..services.document_access import require_owned_document
@@ -380,6 +393,7 @@ def verify_document_ownership(
     *,
     for_update: bool = False,
     provisioned_user_id: int | None = None,
+    include_reference_link: bool = False,
 ) -> ViewerPDFDocument:
     """Verify document ownership and return document if authorized.
 
@@ -403,11 +417,14 @@ def verify_document_ownership(
     )
 
     document_uuid = _parse_document_uuid(document_id)
+    require_kwargs: dict[str, Any] = {"for_update": for_update}
+    if include_reference_link:
+        require_kwargs["include_reference_link"] = True
     return require_owned_document(
         db,
         document_uuid,
         owner_user_id,
-        for_update=for_update,
+        **require_kwargs,
     )
 
 
@@ -1419,7 +1436,13 @@ async def get_document_endpoint(
     session = SessionLocal()
     try:
         db_user = await provision_user_async(principal_from_claims(user))
-        pg_doc = verify_document_ownership(session, document_id, user, provisioned_user_id=db_user.id)
+        pg_doc = verify_document_ownership(
+            session,
+            document_id,
+            user,
+            provisioned_user_id=db_user.id,
+            include_reference_link=True,
+        )
     finally:
         session.close()
 
@@ -1443,6 +1466,7 @@ async def get_document_endpoint(
         )
 
         source_provenance = build_document_source_provenance(pg_doc)
+        reference_link = build_document_reference_link_summary(pg_doc)
 
         # T031: Return contract Document schema (document_endpoints.yaml)
         return DocumentResponse(
@@ -1479,6 +1503,11 @@ async def get_document_endpoint(
                 if source_provenance
                 else None
             ),
+            reference_link=(
+                DocumentReferenceLinkSummary(**reference_link)
+                if reference_link
+                else None
+            ),
         )
 
     except HTTPException:
@@ -1491,6 +1520,106 @@ async def get_document_endpoint(
             log_message=f"Error retrieving document {document_id}",
             exc=e,
         )
+
+
+def _require_document_source_import() -> None:
+    if not external_document_source_import_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="Document-source import is disabled",
+        )
+
+
+@router.post(
+    "/documents/{document_id}/reference/find",
+    response_model=CurationDocumentReferenceResult,
+)
+async def find_document_reference_endpoint(
+    payload: CurationDocumentReferenceRequest,
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+    db: Session = Depends(get_db),
+) -> CurationDocumentReferenceResult:
+    """Look up a literature-source reference for an owned uploaded document without saving."""
+    _require_document_source_import()
+    document_uuid = _parse_document_uuid(document_id)
+    db_user = await provision_user_async(principal_from_claims(user))
+    require_owned_document_can_be_linked(db, document_uuid, owner_user_id=db_user.id)
+    db.rollback()
+    return await find_document_reference(
+        payload.identifier,
+        request=request,
+        user_claims=user,
+    )
+
+
+@router.put(
+    "/documents/{document_id}/reference",
+    response_model=CurationDocumentReferenceResult,
+)
+async def link_document_reference_endpoint(
+    payload: CurationDocumentReferenceRequest,
+    request: Request,
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+    db: Session = Depends(get_db),
+) -> CurationDocumentReferenceResult:
+    """Resolve an identifier on the server and save the curator reference link for an owned document."""
+    _require_document_source_import()
+    document_uuid = _parse_document_uuid(document_id)
+    db_user = await provision_user_async(principal_from_claims(user))
+    require_owned_document_can_be_linked(db, document_uuid, owner_user_id=db_user.id)
+    db.rollback()
+    found = await find_document_reference(
+        payload.identifier,
+        request=request,
+        user_claims=user,
+    )
+    if found.status is not CurationDocumentReferenceStatus.FOUND:
+        return found
+    try:
+        result = link_owned_document_reference(
+            db,
+            document_uuid,
+            found,
+            owner_user_id=db_user.id,
+            actor_claims=user,
+        )
+        db.commit()
+        return result
+    except Exception:
+        if db.in_transaction():
+            db.rollback()
+        raise
+
+
+@router.delete(
+    "/documents/{document_id}/reference",
+    response_model=CurationDocumentReferenceResult,
+)
+async def unlink_document_reference_endpoint(
+    document_id: str = Path(..., description="Document ID"),
+    user: dict[str, Any] = get_auth_dependency(),
+    db: Session = Depends(get_db),
+) -> CurationDocumentReferenceResult:
+    """Remove a curator reference link from an owned uploaded document."""
+    _require_document_source_import()
+    document_uuid = _parse_document_uuid(document_id)
+    db_user = await provision_user_async(principal_from_claims(user))
+    try:
+        result = unlink_owned_document_reference(
+            db,
+            document_uuid,
+            owner_user_id=db_user.id,
+            actor_claims=user,
+        )
+        db.commit()
+        return result
+    except Exception:
+        if db.in_transaction():
+            db.rollback()
+        raise
 
 
 @router.patch("/documents/{document_id}", response_model=DocumentUpdateResponse)

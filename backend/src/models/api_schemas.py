@@ -108,6 +108,17 @@ class DocumentSourceProvenance(BaseModel):
     viewer_mode: Optional[str] = None
 
 
+class DocumentReferenceLinkSummary(BaseModel):
+    """Curator-managed literature reference link for an uploaded document."""
+
+    provider: str
+    reference_curie: str
+    reference_source: str = Field(default="curator_link")
+    reference_title: Optional[str] = None
+    external_ids: Optional[Dict[str, str | List[str]]] = None
+    linked_at: datetime
+
+
 class DocumentSourceIdentifierResolveRequest(BaseModel):
     """Request to resolve identifiers against the configured document source."""
 
@@ -294,4 +305,8 @@ class DocumentResponse(BaseModel):
     source_provenance: Optional[DocumentSourceProvenance] = Field(
         default=None,
         description="Non-secret upstream document-source provenance",
+    )
+    reference_link: Optional[DocumentReferenceLinkSummary] = Field(
+        default=None,
+        description="Curator-managed literature reference link for an uploaded document",
     )

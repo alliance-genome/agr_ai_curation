@@ -1,9 +1,10 @@
 """Find, link and read a document's reference in its literature source.
 
-A document's reference comes from one of two places. An import records where the
-file came from in the ``source_provider_*`` columns. A curator link says which
-paper an uploaded file is, and is kept apart so the file still reads as an upload
-everywhere that cares about its origin. Linking refuses imported documents, so a
+A document's reference comes from one of two places. An import (or MD5
+auto-match) records where the file came from in the ``source_provider_*``
+columns. A curator link says which paper an uploaded file is, and is kept apart
+so the file still reads as an upload everywhere that cares about its origin.
+Linking and unlinking refuse imported or MD5-auto-matched documents, so a
 document never has both.
 """
 
@@ -15,7 +16,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from src.lib.curation_workspace.models import (
     CurationActionLogEntry as SessionActionLogModel,
@@ -23,7 +24,7 @@ from src.lib.curation_workspace.models import (
 )
 from src.lib.curation_workspace.session_common import (
     _normalize_uuid,
-    actor_user_id,
+    actor_user_id as actor_subject_from_claims,
     build_actor_claims_payload,
 )
 from src.lib.curation_workspace.session_ownership import owned_by
@@ -34,10 +35,18 @@ from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceReferenceNotFound,
 )
+from src.lib.document_sources.provenance import sanitize_external_ids
 from src.lib.document_sources.registry import get_configured_document_source_provider
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.packages.document_source_provider_models import DevelopmentReaderUnavailable
-from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
+from src.models.sql.pdf_document import (
+    DOCUMENT_REFERENCE_AUDIT_ACTION_LINKED,
+    DOCUMENT_REFERENCE_AUDIT_ACTION_UNLINKED,
+    DocumentReferenceAuditLog,
+    DocumentReferenceLink,
+    PDFDocument,
+)
+from src.models.sql.user import User
 from src.schemas.curation_workspace import (
     CurationActionType,
     CurationActorType,
@@ -45,6 +54,7 @@ from src.schemas.curation_workspace import (
     CurationDocumentReferenceSource,
     CurationDocumentReferenceStatus,
 )
+from src.services.document_access import require_owned_document
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +87,7 @@ def effective_document_reference(document: Any) -> EffectiveDocumentReference | 
             curie=document.source_provider_reference_curie,
             source=CurationDocumentReferenceSource.IMPORTED,
         )
-    link = document.reference_link
+    link = getattr(document, "reference_link", None)
     if link is not None:
         return EffectiveDocumentReference(
             curie=link.reference_curie,
@@ -86,8 +96,30 @@ def effective_document_reference(document: Any) -> EffectiveDocumentReference | 
     return None
 
 
+def build_document_reference_link_summary(document: Any) -> dict[str, Any] | None:
+    """Serialize a document's curator-managed reference link for Documents API responses."""
+
+    link = getattr(document, "reference_link", None)
+    if link is None:
+        return None
+    linked_at = link.linked_at
+    return {
+        "provider": link.provider,
+        "reference_curie": link.reference_curie,
+        "reference_source": CurationDocumentReferenceSource.CURATOR_LINK.value,
+        "reference_title": getattr(link, "reference_title", None),
+        "external_ids": sanitize_external_ids(getattr(link, "external_ids", None)),
+        "linked_at": (
+            linked_at.isoformat() if isinstance(linked_at, datetime) else linked_at
+        ),
+    }
+
+
 def _has_imported_reference(document: PDFDocument) -> bool:
-    return bool(document.source_provider_reference_id or document.source_provider_reference_curie)
+    if document.source_provider_reference_id or document.source_provider_reference_curie:
+        return True
+    main_file = getattr(document, "main_file_or_none", None)
+    return bool(main_file is not None and getattr(main_file, "source_md5", None))
 
 
 def _session_or_404(db: Session, session_id: str | UUID, owner_sub: str | None) -> ReviewSessionModel:
@@ -110,7 +142,11 @@ def _document_or_404(
     *,
     for_update: bool = False,
 ) -> PDFDocument:
-    query = select(PDFDocument).where(PDFDocument.id == document_id)
+    query = (
+        select(PDFDocument)
+        .options(selectinload(PDFDocument.reference_link))
+        .where(PDFDocument.id == document_id)
+    )
     if for_update:
         query = query.with_for_update().execution_options(populate_existing=True)
     document = db.scalars(query).one_or_none()
@@ -127,6 +163,24 @@ def _refuse_link(document: PDFDocument) -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_IMPORTED_DETAIL)
     if document.reference_link is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ALREADY_LINKED_DETAIL)
+
+
+def require_owned_document_can_be_linked(
+    db: Session,
+    document_id: str | UUID,
+    *,
+    owner_user_id: int,
+) -> None:
+    """Refuse before a lookup when an owned document cannot take a curator link."""
+
+    document_uuid = _normalize_uuid(document_id, field_name="document_id")
+    document = require_owned_document(
+        db,
+        document_uuid,
+        owner_user_id,
+        include_reference_link=True,
+    )
+    _refuse_link(document)
 
 
 def require_document_can_be_linked(
@@ -243,6 +297,7 @@ async def find_document_reference(
         reference_curie=reference.reference_curie,
         reference_title=reference.title,
         provider=reference.provider,
+        external_ids=sanitize_external_ids(reference.external_ids),
     )
 
 
@@ -253,32 +308,230 @@ def _failure(
     return CurationDocumentReferenceResult(status=result_status, message=message)
 
 
-def _log_change(
+def _resolve_actor_db_user_id(
     db: Session,
     *,
-    session: ReviewSessionModel,
-    action_type: CurationActionType,
+    actor_db_user_id: int | None,
+    actor_sub: str | None,
+) -> int | None:
+    if actor_db_user_id is not None:
+        return actor_db_user_id
+    if not actor_sub:
+        return None
+    return db.scalar(select(User.id).where(User.auth_sub == actor_sub))
+
+
+def _record_audit_and_fan_out_sessions(
+    db: Session,
+    *,
+    document_id: UUID,
+    audit_action: str,
+    session_action_type: CurationActionType,
+    provider: str,
+    reference_curie: str,
+    external_ids: dict[str, str | list[str]] | None,
     occurred_at: datetime,
     actor_claims: dict[str, Any],
+    actor_db_user_id: int | None,
     message: str,
     metadata: dict[str, Any],
 ) -> None:
-    session.session_version += 1
-    session.updated_at = occurred_at
-    session.last_worked_at = occurred_at
-    db.add(session)
+    actor_sub = actor_subject_from_claims(actor_claims)
+    resolved_actor_id = _resolve_actor_db_user_id(
+        db,
+        actor_db_user_id=actor_db_user_id,
+        actor_sub=actor_sub,
+    )
     db.add(
-        SessionActionLogModel(
-            session_id=session.id,
-            action_type=action_type,
-            actor_type=CurationActorType.USER,
-            actor=build_actor_claims_payload(actor_claims),
-            occurred_at=occurred_at,
-            message=message,
-            action_metadata=metadata,
+        DocumentReferenceAuditLog(
+            document_id=document_id,
+            action=audit_action,
+            provider=provider,
+            reference_curie=reference_curie,
+            external_ids=external_ids,
+            actor_user_id=resolved_actor_id,
+            created_at=occurred_at,
         )
     )
+
+    owned_sessions = list(
+        db.scalars(
+            select(ReviewSessionModel)
+            .where(ReviewSessionModel.document_id == document_id)
+            .where(owned_by(actor_sub))
+            .order_by(ReviewSessionModel.id.asc())
+        ).all()
+    )
+    actor_payload = build_actor_claims_payload(actor_claims)
+    for review_session in owned_sessions:
+        review_session.session_version += 1
+        review_session.updated_at = occurred_at
+        review_session.last_worked_at = occurred_at
+        db.add(review_session)
+        db.add(
+            SessionActionLogModel(
+                session_id=review_session.id,
+                action_type=session_action_type,
+                actor_type=CurationActorType.USER,
+                actor=actor_payload,
+                occurred_at=occurred_at,
+                message=message,
+                action_metadata=dict(metadata),
+            )
+        )
     db.flush()
+
+
+def _link_locked_document(
+    db: Session,
+    *,
+    document: PDFDocument,
+    found: CurationDocumentReferenceResult,
+    actor_claims: dict[str, Any],
+    actor_db_user_id: int | None,
+) -> CurationDocumentReferenceResult:
+    _refuse_link(document)
+    now = datetime.now(timezone.utc)
+    external_ids = sanitize_external_ids(found.external_ids)
+    actor_sub = actor_subject_from_claims(actor_claims)
+    resolved_actor_id = _resolve_actor_db_user_id(
+        db,
+        actor_db_user_id=actor_db_user_id,
+        actor_sub=actor_sub,
+    )
+    document.reference_link = DocumentReferenceLink(
+        provider=found.provider,
+        reference_curie=found.reference_curie,
+        reference_title=found.reference_title,
+        external_ids=external_ids,
+        linked_by_user_id=resolved_actor_id,
+        linked_at=now,
+    )
+    db.add(document)
+    metadata: dict[str, Any] = {
+        "reference_curie": found.reference_curie,
+        "reference_title": found.reference_title,
+        "provider": found.provider,
+    }
+    if external_ids:
+        metadata["external_ids"] = external_ids
+    _record_audit_and_fan_out_sessions(
+        db,
+        document_id=document.id,
+        audit_action=DOCUMENT_REFERENCE_AUDIT_ACTION_LINKED,
+        session_action_type=CurationActionType.DOCUMENT_REFERENCE_LINKED,
+        provider=found.provider,
+        reference_curie=found.reference_curie,
+        external_ids=external_ids,
+        occurred_at=now,
+        actor_claims=actor_claims,
+        actor_db_user_id=resolved_actor_id,
+        message=f"Linked this paper to {found.reference_curie}",
+        metadata=metadata,
+    )
+    return found.model_copy(
+        update={
+            "status": CurationDocumentReferenceStatus.LINKED,
+            "message": f"Linked this paper to {found.reference_curie}.",
+            "external_ids": external_ids,
+        }
+    )
+
+
+def _unlink_locked_document(
+    db: Session,
+    *,
+    document: PDFDocument,
+    actor_claims: dict[str, Any],
+    actor_db_user_id: int | None,
+) -> CurationDocumentReferenceResult:
+    if _has_imported_reference(document):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_IMPORTED_DETAIL)
+    link = document.reference_link
+    if link is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_NOT_LINKED_DETAIL)
+    removed_curie = link.reference_curie
+    removed_provider = link.provider
+    removed_external_ids = sanitize_external_ids(link.external_ids)
+    now = datetime.now(timezone.utc)
+    document.reference_link = None
+    db.add(document)
+    metadata: dict[str, Any] = {
+        "reference_curie": removed_curie,
+        "provider": removed_provider,
+    }
+    if removed_external_ids:
+        metadata["external_ids"] = removed_external_ids
+    _record_audit_and_fan_out_sessions(
+        db,
+        document_id=document.id,
+        audit_action=DOCUMENT_REFERENCE_AUDIT_ACTION_UNLINKED,
+        session_action_type=CurationActionType.DOCUMENT_REFERENCE_UNLINKED,
+        provider=removed_provider,
+        reference_curie=removed_curie,
+        external_ids=removed_external_ids,
+        occurred_at=now,
+        actor_claims=actor_claims,
+        actor_db_user_id=actor_db_user_id,
+        message=f"Removed this paper's link to {removed_curie}",
+        metadata=metadata,
+    )
+    return CurationDocumentReferenceResult(
+        status=CurationDocumentReferenceStatus.UNLINKED,
+        message=f"Removed this paper's link to {removed_curie}.",
+    )
+
+
+def link_owned_document_reference(
+    db: Session,
+    document_id: str | UUID,
+    found: CurationDocumentReferenceResult,
+    *,
+    owner_user_id: int,
+    actor_claims: dict[str, Any],
+) -> CurationDocumentReferenceResult:
+    """Save a resolved reference for an owned document under row lock, without committing ``db``."""
+
+    document_uuid = _normalize_uuid(document_id, field_name="document_id")
+    document = require_owned_document(
+        db,
+        document_uuid,
+        owner_user_id,
+        for_update=True,
+        include_reference_link=True,
+    )
+    return _link_locked_document(
+        db,
+        document=document,
+        found=found,
+        actor_claims=actor_claims,
+        actor_db_user_id=owner_user_id,
+    )
+
+
+def unlink_owned_document_reference(
+    db: Session,
+    document_id: str | UUID,
+    *,
+    owner_user_id: int,
+    actor_claims: dict[str, Any],
+) -> CurationDocumentReferenceResult:
+    """Remove a curator link from an owned document under row lock, without committing ``db``."""
+
+    document_uuid = _normalize_uuid(document_id, field_name="document_id")
+    document = require_owned_document(
+        db,
+        document_uuid,
+        owner_user_id,
+        for_update=True,
+        include_reference_link=True,
+    )
+    return _unlink_locked_document(
+        db,
+        document=document,
+        actor_claims=actor_claims,
+        actor_db_user_id=owner_user_id,
+    )
 
 
 def link_document_reference(
@@ -287,37 +540,18 @@ def link_document_reference(
     found: CurationDocumentReferenceResult,
     *,
     actor_claims: dict[str, Any],
+    actor_user_id: int | None = None,
 ) -> CurationDocumentReferenceResult:
-    """Save a reference the server just resolved, without committing ``db``."""
+    """Save a reference the server just resolved for a session's document, without committing ``db``."""
 
-    session = _session_or_404(db, session_id, actor_user_id(actor_claims))
+    session = _session_or_404(db, session_id, actor_subject_from_claims(actor_claims))
     document = _document_or_404(db, session.document_id, for_update=True)
-    _refuse_link(document)
-    now = datetime.now(timezone.utc)
-    document.reference_link = DocumentReferenceLink(
-        provider=found.provider,
-        reference_curie=found.reference_curie,
-        linked_at=now,
-    )
-    db.add(document)
-    _log_change(
+    return _link_locked_document(
         db,
-        session=session,
-        action_type=CurationActionType.DOCUMENT_REFERENCE_LINKED,
-        occurred_at=now,
+        document=document,
+        found=found,
         actor_claims=actor_claims,
-        message=f"Linked this paper to {found.reference_curie}",
-        metadata={
-            "reference_curie": found.reference_curie,
-            "reference_title": found.reference_title,
-            "provider": found.provider,
-        },
-    )
-    return found.model_copy(
-        update={
-            "status": CurationDocumentReferenceStatus.LINKED,
-            "message": f"Linked this paper to {found.reference_curie}.",
-        }
+        actor_db_user_id=actor_user_id,
     )
 
 
@@ -326,41 +560,29 @@ def unlink_document_reference(
     session_id: str | UUID,
     *,
     actor_claims: dict[str, Any],
+    actor_user_id: int | None = None,
 ) -> CurationDocumentReferenceResult:
-    """Remove a curator link, without committing ``db``."""
+    """Remove a curator link from a session's document, without committing ``db``."""
 
-    session = _session_or_404(db, session_id, actor_user_id(actor_claims))
+    session = _session_or_404(db, session_id, actor_subject_from_claims(actor_claims))
     document = _document_or_404(db, session.document_id, for_update=True)
-    if _has_imported_reference(document):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_IMPORTED_DETAIL)
-    link = document.reference_link
-    if link is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_NOT_LINKED_DETAIL)
-    removed_curie = link.reference_curie
-    removed_provider = link.provider
-    now = datetime.now(timezone.utc)
-    document.reference_link = None
-    db.add(document)
-    _log_change(
+    return _unlink_locked_document(
         db,
-        session=session,
-        action_type=CurationActionType.DOCUMENT_REFERENCE_UNLINKED,
-        occurred_at=now,
+        document=document,
         actor_claims=actor_claims,
-        message=f"Removed this paper's link to {removed_curie}",
-        metadata={"reference_curie": removed_curie, "provider": removed_provider},
-    )
-    return CurationDocumentReferenceResult(
-        status=CurationDocumentReferenceStatus.UNLINKED,
-        message=f"Removed this paper's link to {removed_curie}.",
+        actor_db_user_id=actor_user_id,
     )
 
 
 __all__ = [
     "EffectiveDocumentReference",
+    "build_document_reference_link_summary",
     "effective_document_reference",
     "find_document_reference",
     "link_document_reference",
+    "link_owned_document_reference",
     "require_document_can_be_linked",
+    "require_owned_document_can_be_linked",
     "unlink_document_reference",
+    "unlink_owned_document_reference",
 ]

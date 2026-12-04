@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -107,7 +108,7 @@ def sanitize_document_source_provenance(raw: Any) -> dict[str, Any] | None:
         if value is not None:
             sanitized[key] = value
 
-    external_ids = _sanitize_external_ids(raw_mapping.get("external_ids"))
+    external_ids = sanitize_external_ids(raw_mapping.get("external_ids"))
     if external_ids:
         sanitized["external_ids"] = external_ids
 
@@ -207,8 +208,9 @@ def _string_or_none(value: object) -> str | None:
     return None
 
 
-def _sanitize_external_ids(value: object) -> dict[str, str | list[str]] | None:
-    if not isinstance(value, dict):
+def sanitize_external_ids(value: object) -> dict[str, str | list[str]] | None:
+    """Allowlist non-sensitive external publication identifiers."""
+    if not isinstance(value, Mapping):
         return None
 
     sanitized: dict[str, str | list[str]] = {}
@@ -222,7 +224,7 @@ def _sanitize_external_ids(value: object) -> dict[str, str | list[str]] | None:
             sanitized[key] = scalar_value
             continue
 
-        if isinstance(raw_value, list):
+        if isinstance(raw_value, Sequence) and not isinstance(raw_value, (str, bytes, bytearray)):
             values = [
                 item
                 for item in (_string_or_none(item) for item in raw_value)

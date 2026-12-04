@@ -33,7 +33,7 @@ from src.lib.curation_workspace.models import (
     DomainEnvelopeModel,
 )
 from src.models.sql.database import Base
-from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
+from src.models.sql.pdf_document import DocumentReferenceAuditLog, DocumentReferenceLink, PDFDocument
 from src.models.sql.pdf_document import PDFDocumentFile
 from src.models.sql.user import User
 from src.models.sql.validation_review import WorkspaceReviewOperation
@@ -64,6 +64,7 @@ OWNERSHIP_TABLES = [
     PDFDocument.__table__,
     PDFDocumentFile.__table__,
     DocumentReferenceLink.__table__,
+    DocumentReferenceAuditLog.__table__,
     CurationReviewSession.__table__,
     CurationSessionAgentRevision.__table__,
     CurationExtractionResultRecord.__table__,

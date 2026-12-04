@@ -775,7 +775,8 @@ async def link_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Resolve the identifier again on the server and save what it names."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
     require_document_can_be_linked(db, session_id, owner_sub=_require_current_user_id(user))
     db.rollback()
     found = await find_document_reference(
@@ -787,7 +788,13 @@ async def link_session_document_reference(
         return found
     return _run_curation_mutation(
         db,
-        lambda: link_document_reference(db, session_id, found, actor_claims=user),
+        lambda: link_document_reference(
+            db,
+            session_id,
+            found,
+            actor_claims=user,
+            actor_user_id=actor_db_user_id,
+        ),
     )
 
 
@@ -803,10 +810,16 @@ async def unlink_session_document_reference(
 ) -> CurationDocumentReferenceResult:
     """Remove a curator link from the session's document."""
     _require_document_source_import()
-    await provision_user_async(principal_from_claims(user))
+    acting_user = await provision_user_async(principal_from_claims(user))
+    actor_db_user_id = acting_user.id if acting_user is not None else None
     return _run_curation_mutation(
         db,
-        lambda: unlink_document_reference(db, session_id, actor_claims=user),
+        lambda: unlink_document_reference(
+            db,
+            session_id,
+            actor_claims=user,
+            actor_user_id=actor_db_user_id,
+        ),
     )
 
 

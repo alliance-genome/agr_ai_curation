@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -322,6 +323,14 @@ class PDFDocumentFile(Base):
         return f"<PDFDocumentFile(id={self.id}, document_id={self.document_id}, role='{self.role}')>"
 
 
+DOCUMENT_REFERENCE_AUDIT_ACTION_LINKED = "linked"
+DOCUMENT_REFERENCE_AUDIT_ACTION_UNLINKED = "unlinked"
+DOCUMENT_REFERENCE_AUDIT_ACTIONS = (
+    DOCUMENT_REFERENCE_AUDIT_ACTION_LINKED,
+    DOCUMENT_REFERENCE_AUDIT_ACTION_UNLINKED,
+)
+
+
 class DocumentReferenceLink(Base):
     """A curator's link from an uploaded document to its paper in the literature source."""
 
@@ -334,7 +343,58 @@ class DocumentReferenceLink(Base):
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     reference_curie: Mapped[str] = mapped_column(String(128), nullable=False)
+    reference_title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_ids: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    linked_by_user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.user_id", ondelete="SET NULL"),
+        nullable=True,
+    )
     linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     document: Mapped[PDFDocument] = relationship(back_populates="reference_link")
+
+
+class DocumentReferenceAuditLog(Base):
+    """Document-level audit trail for curator reference link and unlink actions."""
+
+    __tablename__ = "document_reference_audit_log"
+
+    id: Mapped[UUID] = mapped_column(
+        PostgresUUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+        server_default=func.gen_random_uuid(),
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        PostgresUUID(as_uuid=True),
+        ForeignKey("pdf_documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    reference_curie: Mapped[str] = mapped_column(String(128), nullable=False)
+    external_ids: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.user_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            _sql_in("action", DOCUMENT_REFERENCE_AUDIT_ACTIONS),
+            name="ck_document_reference_audit_log_action",
+        ),
+        Index(
+            "ix_document_reference_audit_log_document_created",
+            "document_id",
+            "created_at",
+        ),
+    )
 

@@ -522,6 +522,10 @@ class CurationDocumentReferenceResult(CurationWorkspaceBaseModel):
     reference_curie: Optional[str] = Field(default=None, description="Reference found or linked")
     reference_title: Optional[str] = Field(default=None, description="Title of that paper")
     provider: Optional[str] = Field(default=None, description="Source provider identifier")
+    external_ids: Optional[dict[str, str | list[str]]] = Field(
+        default=None,
+        description="Sanitized external publication identifiers (e.g., pmid, doi)",
+    )
 
 
 class CurationDocumentRef(CurationWorkspaceBaseModel):

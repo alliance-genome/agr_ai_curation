@@ -147,7 +147,10 @@ def _document_ref(document: PDFDocument | None) -> CurationDocumentRef:
     from src.lib.curation_workspace.document_reference import effective_document_reference
 
     reference = effective_document_reference(document)
-    external_ids = document.source_external_ids or {}
+    reference_link = getattr(document, "reference_link", None)
+    external_ids = document.source_external_ids or (
+        getattr(reference_link, "external_ids", None) or {}
+    )
     return CurationDocumentRef(
         document_id=str(document.id),
         title=document.title or document.filename,
