@@ -15,7 +15,7 @@ import type {
 import RightPanel from '@/components/RightPanel'
 import { INITIAL_TABS } from '@/types/ComponentProps'
 import { useAuth } from '@/contexts/AuthContext'
-import { useChatStream } from '@/hooks/useChatStream'
+import { type SendChatMessageOptions, useChatStream } from '@/hooks/useChatStream'
 import {
   getChatLocalStorageKeys,
   pruneChatMessageCacheMessages,
@@ -239,6 +239,59 @@ function HomePage() {
     stopStream,
     executeFlow,
   } = useChatStream(sessionId)
+
+  const isLoadingRef = useRef(isLoading)
+  isLoadingRef.current = isLoading
+  const activeTurnLauncherRef = useRef<'chat' | 'flow' | null>(null)
+  const pendingFlowLaunchRef = useRef<{
+    token: symbol
+    canceled: boolean
+    cancelWait: () => void
+  } | null>(null)
+
+  const canStartChatTurn = useCallback(
+    () => (
+      !isLoadingRef.current
+      && activeTurnLauncherRef.current === null
+      && pendingFlowLaunchRef.current === null
+    ),
+    [],
+  )
+
+  const handleChatSendMessage = useCallback(async (
+    message: string,
+    targetSessionId: string,
+    options?: SendChatMessageOptions,
+  ) => {
+    if (
+      isLoadingRef.current
+      || activeTurnLauncherRef.current !== null
+      || pendingFlowLaunchRef.current !== null
+    ) {
+      return
+    }
+    activeTurnLauncherRef.current = 'chat'
+    try {
+      await sendMessage(message, targetSessionId, options)
+    } finally {
+      if (activeTurnLauncherRef.current === 'chat') {
+        activeTurnLauncherRef.current = null
+      }
+    }
+  }, [sendMessage])
+
+  const handleStopStream = useCallback(() => {
+    let canceledPendingLaunch = false
+    if (pendingFlowLaunchRef.current) {
+      pendingFlowLaunchRef.current.canceled = true
+      pendingFlowLaunchRef.current.cancelWait()
+      pendingFlowLaunchRef.current = null
+      canceledPendingLaunch = true
+    }
+    if (sessionIdRef.current && (!canceledPendingLaunch || isLoadingRef.current)) {
+      void stopStream(sessionIdRef.current)
+    }
+  }, [stopStream])
 
   const clearDocumentLoadingTimeout = useCallback(() => {
     if (documentLoadingTimeoutIdRef.current === null) {
@@ -490,6 +543,9 @@ function HomePage() {
   // Read the committed Chat selection, never the PDF viewer's restoration cache.
   // Recheck after awaiting the session: a load/unload/navigation can supersede it.
   const handleExecuteFlow = useCallback(async (flowId: string) => {
+    if (isLoadingRef.current || activeTurnLauncherRef.current !== null || pendingFlowLaunchRef.current !== null) {
+      throw new Error('A chat turn or flow is already running.')
+    }
     const selection = documentContextRef.current
     const isCurrent = () => Boolean(
       selection
@@ -510,20 +566,54 @@ function HomePage() {
       )
     }
     requireCurrent()
-    const currentSessionId = await ensureSession()
-    requireCurrent()
-    const waitForPendingSave = chatReadingSummaryRef.current?.waitForPendingSave
-    if (waitForPendingSave) {
-      const saveResult = await waitForPendingSave(
-        currentSessionId,
-        selection!.documentId ?? null,
-      )
+
+    let resolveCancel!: () => void
+    const cancelPromise = new Promise<'canceled'>((resolve) => {
+      resolveCancel = () => resolve('canceled')
+    })
+    const launchToken = {
+      token: Symbol('flow-launch'),
+      canceled: false,
+      cancelWait: resolveCancel,
+    }
+    pendingFlowLaunchRef.current = launchToken
+
+    try {
+      const currentSessionId = await ensureSession()
+      if (launchToken.canceled || pendingFlowLaunchRef.current !== launchToken) {
+        return
+      }
       requireCurrent()
-      if (!saveResult.ok) {
-        throw new Error(saveResult.error || 'Failed to save Reading file selection.')
+      const waitForPendingSave = chatReadingSummaryRef.current?.waitForPendingSave
+      if (waitForPendingSave) {
+        const raceResult = await Promise.race([
+          waitForPendingSave(currentSessionId, selection!.documentId ?? null),
+          cancelPromise,
+        ])
+        if (raceResult === 'canceled' || launchToken.canceled || pendingFlowLaunchRef.current !== launchToken) {
+          return
+        }
+        requireCurrent()
+        if (!raceResult.ok) {
+          throw new Error(raceResult.error || 'Failed to save Reading file selection.')
+        }
+      }
+      if (isLoadingRef.current || activeTurnLauncherRef.current !== null) {
+        throw new Error('A chat turn is already running.')
+      }
+      activeTurnLauncherRef.current = 'flow'
+      try {
+        await executeFlow(flowId, currentSessionId, selection!.documentId)
+      } finally {
+        if (activeTurnLauncherRef.current === 'flow') {
+          activeTurnLauncherRef.current = null
+        }
+      }
+    } finally {
+      if (pendingFlowLaunchRef.current === launchToken) {
+        pendingFlowLaunchRef.current = null
       }
     }
-    await executeFlow(flowId, currentSessionId, selection!.documentId)
   }, [ensureSession, executeFlow])
 
   useEffect(() => {
@@ -597,7 +687,9 @@ function HomePage() {
           return
         }
 
-        const createdSession = latestCreatedSessionRef.current
+        const createdSession = latestCreatedSessionRef.current?.session_id === activeSessionId
+          ? latestCreatedSessionRef.current
+          : null
         setRestoredSessionReading({
           sessionId: activeSessionId,
           boundDocumentId: createdSession?.active_document_id ?? null,
@@ -606,9 +698,7 @@ function HomePage() {
           fileIds: createdSession?.reading_file_ids ?? null,
         })
         await rehydrateDocumentContext(
-          createdSession?.session_id === activeSessionId
-            ? createdSession.active_document
-            : null,
+          createdSession ? createdSession.active_document : null,
           documentOperation,
         )
 
@@ -981,11 +1071,12 @@ function HomePage() {
               restoredTranscript={restoredTranscript}
               restoredSessionReading={restoredSessionReading}
               onReadingSummaryChange={handleReadingSummaryChange}
+              canStartChatTurn={canStartChatTurn}
               events={events}
               eventStreamVersion={eventStreamVersion}
               processedEventCount={processedEventCount}
               isLoading={isLoading}
-              sendMessage={sendMessage}
+              sendMessage={handleChatSendMessage}
               markEventsProcessed={markEventsProcessed}
             />
           </Box>
@@ -1005,7 +1096,7 @@ function HomePage() {
               sseEvents={events}
               eventStreamVersion={eventStreamVersion}
               durableReconciliationVersion={durableReconciliationVersion}
-              onStop={() => sessionId && stopStream(sessionId)}
+              onStop={handleStopStream}
               isStreaming={isLoading}
               onExecuteFlow={handleExecuteFlow}
               readingSummary={chatReadingSummary}

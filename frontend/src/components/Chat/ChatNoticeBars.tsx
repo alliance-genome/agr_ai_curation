@@ -12,6 +12,7 @@ interface ChatNoticeBarsProps {
   showCurationDbWarning: boolean
   isLoading?: boolean
   isReadingSelectionEmpty?: boolean
+  isReadingBlocked?: boolean
   onRefineTextChange: (value: string) => void
   onRefineSubmit: () => void
   onSendQuickMessage: (text: string) => void
@@ -27,6 +28,7 @@ function ChatNoticeBars({
   showCurationDbWarning,
   isLoading = false,
   isReadingSelectionEmpty = false,
+  isReadingBlocked = false,
   onRefineTextChange,
   onRefineSubmit,
   onSendQuickMessage,
@@ -34,7 +36,7 @@ function ChatNoticeBars({
 }: ChatNoticeBarsProps) {
   const theme = useTheme()
   const prepStatusStyle = prepStatus ? buildNoticeStyle(theme, prepStatus.kind) : undefined
-  const quickSendDisabled = isLoading || isReadingSelectionEmpty
+  const quickSendDisabled = isLoading || isReadingSelectionEmpty || isReadingBlocked
 
   return (
     <>

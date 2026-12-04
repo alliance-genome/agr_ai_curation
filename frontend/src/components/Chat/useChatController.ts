@@ -150,6 +150,7 @@ export function useChatController({
   restoredTranscript = null,
   restoredSessionReading = null,
   onReadingSummaryChange,
+  canStartChatTurn,
   events,
   eventStreamVersion,
   processedEventCount,
@@ -253,10 +254,14 @@ export function useChatController({
     error: null,
   })
   const pendingSubmissionRef = useRef(false)
+  const isLoadingRef = useRef(isLoading)
+  const documentMutationEpochRef = useRef(0)
+  const documentUnloadInFlightRef = useRef(false)
   const readyFilesRef = useRef<ViewerFile[]>([])
-  const paperFilesStateRef = useRef<{ isLoading: boolean; isError: boolean }>({
+  const paperFilesStateRef = useRef<{ isLoading: boolean; isError: boolean; errorMessage: string | null }>({
     isLoading: false,
     isError: false,
+    errorMessage: null,
   })
   const messageStorageUserIdRef = useRef<string | null>(storageUserId)
   const storageUserIdRef = useRef<string | null>(storageUserId)
@@ -264,6 +269,7 @@ export function useChatController({
   const documentOperationRef = useRef<LatestIntentOperation | null>(null)
 
   const beginDocumentOperation = useCallback(() => {
+    documentMutationEpochRef.current += 1
     const operation = beginChatDocumentIntent()
     documentOperationRef.current = operation
     onDocumentContextChange?.(null)
@@ -300,12 +306,17 @@ export function useChatController({
   const paperFiles = usePaperFiles(activeDocument?.id ?? null)
 
   const activeDocumentId = activeDocument?.id ?? null
+  const paperFilesErrorMessage = paperFiles.isError
+    ? (paperFiles.error?.message || 'Unable to load paper files.')
+    : null
+  isLoadingRef.current = isLoading
   activeDocumentIdRef.current = activeDocumentId
   readingPreferenceRef.current = readingPreference
   readyFilesRef.current = paperFiles.readyFiles
   paperFilesStateRef.current = {
     isLoading: paperFiles.isLoading,
     isError: paperFiles.isError,
+    errorMessage: paperFilesErrorMessage,
   }
 
   const hasDocumentSessionMismatch = Boolean(
@@ -343,6 +354,10 @@ export function useChatController({
     isLoadingFiles: paperFiles.isLoading,
     isFilesError: paperFiles.isError,
   })
+  const readingFilesError = activeDocumentId && !isReadingSelectionEmpty
+    ? paperFilesErrorMessage
+    : null
+  const isReadingSendBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
 
   const waitForReadingSave = useCallback(async (
     expectedSessionId: string | null,
@@ -356,12 +371,19 @@ export function useChatController({
       if (!mountedRef.current) {
         return { ok: false, error: 'Chat view unmounted before Reading update finished.' }
       }
+      if (documentUnloadInFlightRef.current) {
+        return { ok: false, error: 'Document is being unloaded.' }
+      }
       if (
         latestSessionIdRef.current !== expectedSessionId
         || activeDocumentIdRef.current !== expectedDocumentId
       ) {
         return { ok: false, error: 'Active paper or session changed while saving Reading selection.' }
       }
+    }
+
+    if (documentUnloadInFlightRef.current) {
+      return { ok: false, error: 'Document is being unloaded.' }
     }
 
     if (
@@ -389,12 +411,15 @@ export function useChatController({
       }
     }
 
+    if (activeDocumentIdRef.current && paperFilesStateRef.current.isError) {
+      return {
+        ok: false,
+        error: paperFilesStateRef.current.errorMessage ?? 'Unable to load paper files.',
+      }
+    }
+
     return { ok: true }
   }, [])
-
-  const paperFilesErrorMessage = paperFiles.isError
-    ? (paperFiles.error?.message || 'Unable to load paper files.')
-    : null
 
   const readingSummary = useMemo<ChatReadingSummary | null>(() => {
     if (!activeDocumentId) {
@@ -1897,6 +1922,7 @@ export function useChatController({
     }
 
     const operation = beginDocumentOperation()
+    documentUnloadInFlightRef.current = true
     setIsUnloadingPDF(true)
     try {
       const response = await fetch('/api/chat/document', {
@@ -1941,6 +1967,7 @@ export function useChatController({
       alert('An error occurred while unloading the paper.')
     } finally {
       if (operation.ownsLatest()) {
+        documentUnloadInFlightRef.current = false
         setIsUnloadingPDF(false)
       }
     }
@@ -2099,8 +2126,17 @@ export function useChatController({
   ])
 
   const handleSendMessage = async () => {
-    if (!inputMessage.trim()) return
-    if (isLoading || pendingSubmissionRef.current || isReadingSelectionEmpty) return
+    const submittedDraft = inputMessage
+    if (!submittedDraft.trim()) return
+    if (
+      isLoadingRef.current
+      || pendingSubmissionRef.current
+      || isReadingSendBlocked
+      || documentUnloadInFlightRef.current
+      || (canStartChatTurn && !canStartChatTurn())
+    ) {
+      return
+    }
     if (!propSessionId) {
       console.error('No session ID available')
       return
@@ -2108,6 +2144,7 @@ export function useChatController({
 
     pendingSubmissionRef.current = true
     const expectedDocumentId = activeDocumentIdRef.current
+    const expectedDocEpoch = documentMutationEpochRef.current
     try {
       const saveResult = await waitForReadingSave(propSessionId, expectedDocumentId)
       if (
@@ -2115,14 +2152,17 @@ export function useChatController({
         || !mountedRef.current
         || latestSessionIdRef.current !== propSessionId
         || activeDocumentIdRef.current !== expectedDocumentId
+        || documentUnloadInFlightRef.current
+        || documentMutationEpochRef.current !== expectedDocEpoch
+        || isLoadingRef.current
+        || (canStartChatTurn && !canStartChatTurn())
       ) {
         return
       }
 
       setLimitNotices([])
 
-      const messageToSend = inputMessage
-      studioReminder.screen(messageToSend, messages)
+      studioReminder.screen(submittedDraft, messages)
       const turnId = buildTurnId()
       activeTurnIdRef.current = turnId
       rescuedTurnIdsRef.current.delete(turnId)
@@ -2131,18 +2171,18 @@ export function useChatController({
 
       const userMessage: Message = {
         role: 'user',
-        content: messageToSend,
+        content: submittedDraft,
         timestamp: new Date(),
         id: buildUserTurnMessageId(turnId),
         turnId,
       }
 
       setMessages(prev => [...prev, userMessage])
-      setInputMessage('')
+      setInputMessage(prev => (prev === submittedDraft ? '' : prev))
 
       try {
         // Use hook's sendMessage function
-        await sendMessage(messageToSend, propSessionId, { turnId })
+        await sendMessage(submittedDraft, propSessionId, { turnId })
         setRefinePrompt(null)
         setRefineText('')
       } catch (err) {
@@ -2169,7 +2209,15 @@ export function useChatController({
 
   const handleSendQuickMessage = async (text: string): Promise<boolean> => {
     if (!text.trim()) return false
-    if (isLoading || pendingSubmissionRef.current || isReadingSelectionEmpty) return false
+    if (
+      isLoadingRef.current
+      || pendingSubmissionRef.current
+      || isReadingSendBlocked
+      || documentUnloadInFlightRef.current
+      || (canStartChatTurn && !canStartChatTurn())
+    ) {
+      return false
+    }
     if (!propSessionId) {
       console.error('No session ID available')
       return false
@@ -2177,6 +2225,7 @@ export function useChatController({
 
     pendingSubmissionRef.current = true
     const expectedDocumentId = activeDocumentIdRef.current
+    const expectedDocEpoch = documentMutationEpochRef.current
     try {
       const saveResult = await waitForReadingSave(propSessionId, expectedDocumentId)
       if (
@@ -2184,6 +2233,10 @@ export function useChatController({
         || !mountedRef.current
         || latestSessionIdRef.current !== propSessionId
         || activeDocumentIdRef.current !== expectedDocumentId
+        || documentUnloadInFlightRef.current
+        || documentMutationEpochRef.current !== expectedDocEpoch
+        || isLoadingRef.current
+        || (canStartChatTurn && !canStartChatTurn())
       ) {
         return false
       }
@@ -2255,10 +2308,11 @@ export function useChatController({
   }
 
   const handleRefineSubmit = async () => {
-    if (!refineText.trim()) return
-    const sent = await handleSendQuickMessage(refineText)
+    const submittedRefineText = refineText
+    if (!submittedRefineText.trim()) return
+    const sent = await handleSendQuickMessage(submittedRefineText)
     if (sent) {
-      setRefineText('')
+      setRefineText(prev => (prev === submittedRefineText ? '' : prev))
     }
   }
 
@@ -2334,6 +2388,7 @@ export function useChatController({
     isLoadingPrepPreview,
     isPreparingCuration,
     isReadingSelectionEmpty,
+    isReadingSendBlocked,
     isResetting,
     isUnloadingPDF,
     limitNotices,
@@ -2348,6 +2403,7 @@ export function useChatController({
     prepSupplementalNotice,
     progressMessage,
     propSessionId,
+    readingFilesError,
     refinePrompt,
     refineText,
     sessionIdCopied,

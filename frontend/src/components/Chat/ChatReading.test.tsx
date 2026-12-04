@@ -694,4 +694,168 @@ describe('Chat Reading menu integration', () => {
     })
     expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeDisabled()
   })
+
+  it('blocks Chat sends with a distinct warning when paper files fail to load', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/pdf-viewer/documents/${DOC_ID}/files`) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: 'Files service down' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+      }
+      return baseFetch(input, init)
+    })
+
+    const { sendMessage } = renderReadingChat()
+
+    expect(
+      await screen.findByText('Unable to load files for Reading. Retry in the chat header to continue.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('Select at least one file in Reading to continue.'),
+    ).not.toBeInTheDocument()
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Blocked until files load')
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled()
+    await user.keyboard('{Enter}')
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('aborts a queued send when paper unload starts while a Reading PATCH is still in flight', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    let resolvePatch!: (value: Response) => void
+    const pendingPatch = new Promise<Response>((resolve) => {
+      resolvePatch = resolve
+    })
+    let resolveUnload!: (value: Response) => void
+    const pendingUnload = new Promise<Response>((resolve) => {
+      resolveUnload = resolve
+    })
+
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+        return pendingPatch
+      }
+      if (url === '/api/chat/document' && init?.method === 'DELETE') {
+        return pendingUnload
+      }
+      return baseFetch(input, init)
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const { sendMessage } = renderReadingChat()
+    await user.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Queued before unload')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    // Start unloading paper BEFORE the PATCH finishes (DELETE stays in-flight too).
+    await user.click(screen.getByRole('button', { name: /Unload paper/i }))
+
+    await act(async () => {
+      resolvePatch(
+        new Response(
+          JSON.stringify({
+            session: {
+              session_id: SESSION_ID,
+              chat_kind: 'assistant_chat',
+              active_document_id: DOC_ID,
+              reading_customized: true,
+              reading_document_id: DOC_ID,
+              reading_file_ids: [MAIN_FILE.file_id],
+              created_at: '2026-12-04T12:00:00Z',
+              updated_at: '2026-12-04T12:05:00Z',
+              recent_activity_at: '2026-12-04T12:05:00Z',
+            },
+            notice_message: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+    })
+    await Promise.resolve()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(
+      within(screen.getByTestId('messages-container')).queryByText('Queued before unload'),
+    ).not.toBeInTheDocument()
+    expect(textarea).toHaveValue('Queued before unload')
+
+    await act(async () => {
+      resolveUnload(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    })
+  })
+
+  it('preserves newer draft edits typed while waiting on a slow Reading PATCH', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    let resolvePatch!: (value: Response) => void
+    const pendingPatch = new Promise<Response>((resolve) => {
+      resolvePatch = resolve
+    })
+
+    const baseFetch = vi.mocked(global.fetch).getMockImplementation()!
+    vi.mocked(global.fetch).mockImplementation((input, init) => {
+      if (String(input) === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+        return pendingPatch
+      }
+      return baseFetch(input, init)
+    })
+
+    const { sendMessage } = renderReadingChat()
+    await user.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'First question')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    // User continues typing a follow-up while the PATCH is still in-flight.
+    await user.type(textarea, ' and follow-up notes')
+
+    await act(async () => {
+      resolvePatch(
+        new Response(
+          JSON.stringify({
+            session: {
+              session_id: SESSION_ID,
+              chat_kind: 'assistant_chat',
+              active_document_id: DOC_ID,
+              reading_customized: true,
+              reading_document_id: DOC_ID,
+              reading_file_ids: [MAIN_FILE.file_id],
+              created_at: '2026-12-04T12:00:00Z',
+              updated_at: '2026-12-04T12:05:00Z',
+              recent_activity_at: '2026-12-04T12:05:00Z',
+            },
+            notice_message: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+    })
+
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith(
+        'First question',
+        SESSION_ID,
+        expect.objectContaining({ turnId: expect.any(String) }),
+      )
+    })
+    // Newer draft text typed during the wait is NOT erased!
+    expect(textarea).toHaveValue('First question and follow-up notes')
+  })
 })

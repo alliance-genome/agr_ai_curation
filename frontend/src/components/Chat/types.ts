@@ -150,6 +150,11 @@ export interface ChatProps {
   onReadingSummaryChange?: (summary: ChatReadingSummary | null) => void
 
   /**
+   * Optional synchronous check confirming no sibling turn/flow launch owns the stream.
+   */
+  canStartChatTurn?: () => boolean
+
+  /**
    * Shared SSE events from useChatStream hook (lifted to HomePage).
    */
   events: SSEEvent[]
