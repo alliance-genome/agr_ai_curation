@@ -1723,6 +1723,7 @@ def _compile_flow_operations(
                 "output_filename_template",
                 "export_execution_mode",
                 "projection_plan",
+                "curation_layout",
             }
             for key in allowed.intersection(operation):
                 target["data"][key] = deepcopy(operation[key])
@@ -2974,6 +2975,10 @@ def _build_current_flow_manifest() -> Dict[str, Any]:
                 "tool": "get_current_flow_projection_plan",
                 "node_id": "<node_id>",
             },
+            "curation_layout": {
+                "tool": "get_current_flow_projection_plan",
+                "node_id": "<handoff_node_id>",
+            },
             "warnings": {"tool": "get_current_flow_validation_warnings"},
             "validation_schedule": {
                 "tool": "get_current_flow_validation_schedule",
@@ -3109,6 +3114,30 @@ def _get_current_flow_topology_handler():
             "validation_sidecars": [
                 sidecar.to_dict() for sidecar in projection.validation_sidecars
             ],
+            "curation_handoffs": [
+                {
+                    "handoff_node_id": str(node.get("id")),
+                    "has_curation_layout": isinstance(
+                        _flow_node_data(node).get("curation_layout"), Mapping
+                    ),
+                    "curation_layout": deepcopy(
+                        _flow_node_data(node).get("curation_layout")
+                    ),
+                    "earlier_control_node_ids": (
+                        list(
+                            projection.ordered_control_node_ids[
+                                : projection.ordered_control_node_ids.index(
+                                    str(node.get("id"))
+                                )
+                            ]
+                        )
+                        if str(node.get("id")) in projection.ordered_control_node_ids
+                        else []
+                    ),
+                }
+                for node in _nodes
+                if _flow_node_data(node).get("agent_id") == "curation_handoff"
+            ],
         }
         if section == "all":
             sections["all"] = [
@@ -3147,6 +3176,7 @@ def _get_current_flow_node_handler():
         excluded = {
             *_FLOW_INSTRUCTION_FIELDS,
             "projection_plan",
+            "curation_layout",
             "validation_attachments",
             "validation_groups",
         }
@@ -3168,6 +3198,7 @@ def _get_current_flow_node_handler():
             }
             | {
                 "projection_plan": isinstance(data.get("projection_plan"), Mapping),
+                "curation_layout": isinstance(data.get("curation_layout"), Mapping),
                 "validation_schedule": bool(
                     data.get("validation_attachments") or data.get("validation_groups")
                 ),
@@ -3340,8 +3371,67 @@ def _get_current_flow_projection_plan_handler():
         resolved = (node, state) if node is not None else None
         if resolved is None:
             return _flow_detail_error(f"Current flow has no node_id '{node_id}'")
+        node_data = _flow_node_data(resolved[0])
+        is_handoff = node_data.get("agent_id") == "curation_handoff"
         if view == "source_fields":
             state = resolved[1]
+            if is_handoff:
+                ordered_control = list(state[3].ordered_control_node_ids)
+                earlier_ids = (
+                    ordered_control[: ordered_control.index(str(node_id))]
+                    if str(node_id) in ordered_control
+                    else []
+                )
+                validation = _validate_exact_flow_for_current_user(
+                    _flow_context_definition(state[0]), phase="proposal",
+                )
+                handoff_sources = {
+                    source_id: validation.projection_fields_by_node[source_id]
+                    for source_id in earlier_ids
+                    if source_id in validation.projection_fields_by_node
+                }
+                source_steps = [
+                    {
+                        "source_node_id": source_id,
+                        "agent_id": _flow_node_data(state[2].get(source_id, {})).get("agent_id"),
+                        "agent_display_name": _flow_node_data(
+                            state[2].get(source_id, {})
+                        ).get("agent_display_name"),
+                        "curation_layout_supported": bool(
+                            handoff_sources[source_id].get("curation_layout_supported")
+                        ),
+                        "curation_layout_unsupported_reason": handoff_sources[source_id].get(
+                            "curation_layout_unsupported_reason"
+                        ),
+                    }
+                    for source_id in handoff_sources
+                ]
+                catalog = {
+                    "curation_layout": deepcopy(node_data.get("curation_layout")),
+                    "source_steps": source_steps,
+                    "sources": handoff_sources,
+                    "findings": [finding.to_dict() for finding in validation.findings],
+                    "usage": (
+                        "Configure curation_layout on this Curation Handoff step via update_step "
+                        "(or null to show all records and fields). Custom instructions on curation_handoff "
+                        "do nothing. Include only earlier steps with curation_layout_supported=true; "
+                        "built-in steps keep their full view. Use each field's ref verbatim in visible_fields "
+                        "and hide_rules[].field. Only curation_column_eligible=true fields may appear in "
+                        "visible_fields (set visible_fields=null to show all fields for a step), and "
+                        "curation_locked=true fields cannot be omitted from a non-null visible_fields. "
+                        "Only curation_rule_eligible=true fields may have hide_rules. Hide rules use exact "
+                        "case- and outer-whitespace-insensitive matching (no contains/regex; empty values never "
+                        "match); fixed-choice fields accept only values from enum_values."
+                    ),
+                }
+                return _exact_chunk_response(
+                    tool="get_current_flow_projection_plan",
+                    arguments={"node_id": str(node_id), "view": "source_fields", **identity},
+                    text=json.dumps(catalog, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                    limit=limit, cursor=cursor,
+                    response_metadata={**identity, "success": True, "node_id": str(node_id),
+                                       "view": "source_fields", "encoding": "canonical_json"},
+                )
             source_ids = {
                 source_id
                 for attachment in state[3].output_attachments
@@ -3379,9 +3469,10 @@ def _get_current_flow_projection_plan_handler():
             )
         if view not in {"plan", "complete_plan"}:
             return _flow_detail_error("Unknown projection view; use plan, complete_plan or source_fields.")
-        plan = _flow_node_data(resolved[0]).get("projection_plan")
+        plan_key = "curation_layout" if is_handoff else "projection_plan"
+        plan = node_data.get(plan_key)
         if not isinstance(plan, Mapping):
-            return _flow_detail_error(f"Node '{node_id}' has no projection_plan")
+            return _flow_detail_error(f"Node '{node_id}' has no {plan_key}")
         if view == "complete_plan":
             return _exact_chunk_response(
                 tool="get_current_flow_projection_plan",
@@ -3410,13 +3501,13 @@ def _get_current_flow_projection_plan_handler():
             return response
         if field not in plan:
             return _flow_detail_error(
-                f"projection_plan has no field '{field}'",
+                f"{plan_key} has no field '{field}'",
                 help_text=f"Available fields: {', '.join(fields)}",
             )
         found, selected = _json_pointer_value(plan[field], section)
         if not found:
             return _flow_detail_error(
-                f"projection_plan field '{field}' has no JSON Pointer section '{section}'"
+                f"{plan_key} field '{field}' has no JSON Pointer section '{section}'"
             )
         canonical_json = json.dumps(
             selected,
@@ -3681,6 +3772,14 @@ application-generated node IDs.""",
                             "output_filename_template": {"type": ["string", "null"]},
                             "export_execution_mode": {"type": "string", "enum": ["ai", "direct"]},
                             "projection_plan": {"type": ["object", "null"]},
+                            "curation_layout": {
+                                "type": ["object", "null"],
+                                "description": (
+                                    "For Curation Handoff steps only. Controls visible field order and "
+                                    "exact-match row hide rules for earlier custom-profile extraction steps; "
+                                    "set to null to show all records and fields."
+                                ),
+                            },
                             "enabled_attachment_ids": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -3876,7 +3975,7 @@ Do not infer omitted details; use the returned bounded detail calls.""",
         description=(
             "Use section=all to inspect all canonical topology sections together with bounded paging. "
             "For focused inspection use issues, "
-            "control_path, control_edges, output_bindings, or validation_sidecars."
+            "control_path, control_edges, output_bindings, validation_sidecars, or curation_handoffs."
         ),
         input_schema={
             "type": "object",
@@ -3890,6 +3989,7 @@ Do not infer omitted details; use the returned bounded detail calls.""",
                         "control_edges",
                         "output_bindings",
                         "validation_sidecars",
+                        "curation_handoffs",
                     ],
                 },
                 **page_properties,
@@ -3938,11 +4038,14 @@ Do not infer omitted details; use the returned bounded detail calls.""",
     registry.register(
         name="get_current_flow_projection_plan",
         description=(
-            "Use view=complete_plan to inspect the complete plan in one call. "
-            "List projection_plan fields or retrieve one explicit field/JSON-Pointer "
+            "Use view=complete_plan to inspect the complete formatter projection_plan (or curation_layout "
+            "on a Curation Handoff step) in one call. "
+            "List plan/layout fields or retrieve one explicit field/JSON-Pointer "
             "section as exact canonical JSON. Use view=source_fields to discover "
-            "authorized exact saved-profile formatter refs before authoring a plan, even "
-            "when no plan exists. Follow next_call for explicitly selected ranges or row pages."
+            "authorized exact saved-profile refs before authoring a projection_plan or curation_layout "
+            "(including curation_column_eligible, curation_rule_eligible, curation_locked, enum_values, "
+            "and curation_layout_supported on handoff sources), even when no plan or layout exists. "
+            "Follow next_call for explicitly selected ranges or row pages."
             " Use draft=candidate after a repair_required proposal to inspect its revised "
             "sources and plan; default draft=current inspects the captured editor draft. "
             "Copy next_call exactly, including draft_fingerprint. Repair with another "

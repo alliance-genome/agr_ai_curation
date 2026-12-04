@@ -79,6 +79,40 @@ describe('FlowProposalSummary', () => {
     expect(screen.getByText('Remove download columns: Tissue')).toBeVisible()
   })
 
+  it('summarizes Curation window layout updates with visible fields and hide rules', () => {
+    const layout = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: ['object.attribute.associated_item', 'object.attribute.widget_names'],
+          hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived', 'Experimental'] }],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before: null, after: layout },
+    ])
+    change.candidate.flow_definition.nodes.push({
+      id: 'handoff',
+      type: 'agent',
+      position: { x: 0, y: 120 },
+      data: {
+        agent_id: 'curation_handoff',
+        agent_display_name: 'Curation Handoff',
+        output_key: 'curation_handoff_output',
+        curation_layout: layout,
+      },
+    })
+    render(<FlowProposalSummary proposal={change} />)
+    expect(screen.getByText('Update Curation Handoff')).toBeVisible()
+    expect(
+      screen.getByText('Curation window layout (Gene expression): show fields in order: Associated item, Widget names'),
+    ).toBeVisible()
+    expect(
+      screen.getByText('Hide records from Gene expression where Widget type is "Archived" or "Experimental"'),
+    ).toBeVisible()
+  })
+
 })
 
 

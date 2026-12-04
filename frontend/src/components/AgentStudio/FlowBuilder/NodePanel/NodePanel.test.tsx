@@ -515,4 +515,63 @@ describe('shared flow step inspection', () => {
     expect(onApply).not.toHaveBeenCalled()
     expect(onDelete).not.toHaveBeenCalled()
   })
+
+  it('shows Curation window layout controls and AI help button on curation_handoff steps', async () => {
+    const user = userEvent.setup()
+    const onOutputHelp = vi.fn()
+    const handoffNode = buildNode({
+      agent_id: 'curation_handoff',
+      agent_display_name: 'Curation Handoff',
+      output_key: 'curation_handoff_output',
+      validation_attachments: [],
+      curation_layout: {
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: ['object.attribute.widget_names'],
+            hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived'] }],
+          },
+        ],
+      },
+    })
+    const { onApply } = renderPanel(handoffNode, {
+      onOutputHelp,
+      flowDefinition: {
+        version: '1.1',
+        entry_node_id: 'node_0',
+        nodes: [
+          {
+            id: 'node_custom',
+            type: 'agent',
+            position: { x: 0, y: 0 },
+            data: {
+              agent_id: 'ca_widget',
+              agent_display_name: 'Widget Extractor',
+              output_key: 'widget_out',
+            },
+          },
+        ],
+        edges: [],
+      },
+    })
+
+    expect(screen.getByText('What should the Curation window show?')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Selected records and fields' })).toBeChecked()
+    expect(screen.getByText(/Widget Extractor: 1 field, 1 hide rule \(1 value\)/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Choose fields and rows' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Need help with your layout? Chat with AI' }))
+    expect(onOutputHelp).toHaveBeenCalledWith(
+      'curation_handoff',
+      'Curation Handoff',
+      expect.stringContaining('Curation window layout'),
+    )
+
+    await user.click(screen.getByRole('radio', { name: 'All records and fields' }))
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(onApply).toHaveBeenCalledWith(
+      'node_1',
+      expect.objectContaining({ curation_layout: null }),
+    )
+  })
 })

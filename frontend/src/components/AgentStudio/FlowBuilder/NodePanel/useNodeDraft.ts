@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { AgentMetadata } from '@/services/agentStudioService'
 import { validationAttachmentForPersistence } from '../types'
-import type { AgentNode, AgentNodeData, ValidationAttachmentSelection } from '../types'
+import type { AgentNode, AgentNodeData, FlowCurationLayout, ValidationAttachmentSelection } from '../types'
 import { resolveOutputFormatterIncludeEvidence } from '../agentMetadataUtils'
 
 export const BUILT_IN_TEMPLATE_VARIABLES = [
@@ -49,6 +49,7 @@ export interface NodeDraftValues {
   customInstructions: string
   exportExecutionMode: 'ai' | 'direct'
   projectionPlan: Record<string, unknown> | null
+  curationLayout: FlowCurationLayout | null
   taskInstructions: string
   includeEvidence: boolean
   outputFilenameMode: OutputFilenameMode
@@ -90,6 +91,7 @@ function valuesFromNode(node: AgentNode, agentMetadata: Record<string, AgentMeta
     customInstructions: node.data.custom_instructions || '',
     exportExecutionMode: node.data.export_execution_mode || 'ai',
     projectionPlan: node.data.projection_plan || null,
+    curationLayout: node.data.curation_layout ?? null,
     taskInstructions: node.data.task_instructions || '',
     includeEvidence: resolveOutputFormatterIncludeEvidence(
       node.data.agent_id,
@@ -129,6 +131,7 @@ function summarizeChanges(initial: NodeDraftValues, current: NodeDraftValues, is
   if (turnedOn > 0) phrases.push(`turned on ${turnedOn === 1 ? 'one check' : `${turnedOn} checks`}`)
   if (initial.exportExecutionMode !== current.exportExecutionMode) phrases.push('changed how the file is created')
   if (JSON.stringify(initial.projectionPlan) !== JSON.stringify(current.projectionPlan)) phrases.push('changed the output fields')
+  if (JSON.stringify(initial.curationLayout) !== JSON.stringify(current.curationLayout)) phrases.push('changed the Curation window layout')
   if (initial.includeEvidence !== current.includeEvidence) phrases.push('changed the evidence option')
   if (
     initial.outputFilenameMode !== current.outputFilenameMode
@@ -235,6 +238,9 @@ export function useNodeDraft({ node, agentMetadata, isTaskInput, supportsFileOut
       ...values.executionSelection,
       export_execution_mode: values.exportExecutionMode,
       projection_plan: values.projectionPlan,
+      ...(node.data.agent_id === 'curation_handoff'
+        ? { curation_layout: values.curationLayout }
+        : {}),
       custom_instructions: values.customInstructions,
       include_evidence: includeEvidence,
       output_filename_template: supportsFileOutputNaming
@@ -264,6 +270,9 @@ export function useNodeDraft({ node, agentMetadata, isTaskInput, supportsFileOut
       ...values.executionSelection,
       export_execution_mode: values.exportExecutionMode,
       projection_plan: values.projectionPlan,
+      ...(node.data.agent_id === 'curation_handoff'
+        ? { curation_layout: values.curationLayout }
+        : {}),
       custom_instructions: values.customInstructions || undefined,
       include_evidence: includeEvidence,
       output_filename_template: supportsFileOutputNaming

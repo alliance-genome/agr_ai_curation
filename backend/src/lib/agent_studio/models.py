@@ -229,6 +229,7 @@ class FlowNodeContext(BaseModel):
     output_filename_template: Optional[str] = None
     export_execution_mode: Literal["ai", "direct"] = "ai"
     projection_plan: Optional[Dict[str, object]] = None
+    curation_layout: Optional[Dict[str, object]] = None
     output_key: str
     validation_attachments: List[Dict[str, object]] = Field(default_factory=list)
     validation_groups: List[Dict[str, object]] = Field(default_factory=list)

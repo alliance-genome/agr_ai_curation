@@ -1296,6 +1296,8 @@ export interface FlowDraftValidationResponse {
   projection_fields_by_node?: Record<string, {
     execution_receipt: AgentExecutionReceipt | null
     schema_fingerprint?: string
+    curation_layout_supported?: boolean
+    curation_layout_unsupported_reason?: string | null
     fields: Array<{
       ref: string
       profile_path?: string
@@ -1307,6 +1309,10 @@ export interface FlowDraftValidationResponse {
       required: boolean
       nullable: boolean
       enum_values: string[]
+      curation_column_eligible?: boolean
+      curation_rule_eligible?: boolean
+      curation_locked?: boolean
+      curation_lock_reason?: string | null
     }>
   }>
   artifact_kind: 'flow'

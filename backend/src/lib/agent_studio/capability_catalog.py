@@ -501,6 +501,7 @@ def _output_contract_records(
         ))
     if context.artifact_kind == "flow":
         from src.lib.flows.output_projection import FlowOutputProjectionPlan
+        from src.schemas.flows import FlowCurationLayout
 
         records.append(CapabilityRecord(
             kind="output_contract", resource_id="formatter_projection_plan",
@@ -512,6 +513,23 @@ def _output_contract_records(
                 "contract_kind": "formatter_projection_plan",
                 "json_schema": FlowOutputProjectionPlan.model_json_schema(),
                 "usage": "Set the formatter node's projection_plan with update_step. This describes projection metadata over saved extraction fields; it is not an extraction output mode and cannot contain authored rows.",
+            },
+        ))
+        records.append(CapabilityRecord(
+            kind="output_contract", resource_id="curation_handoff_layout",
+            name="Curation window layout",
+            description="Schema for Curation Handoff visible field order and exact-match row hide rules for earlier custom-profile extraction steps.",
+            selectable=False,
+            compatibility={"artifact_kind": "flow", "contract_kind": "curation_handoff_layout"},
+            detail={
+                "contract_kind": "curation_handoff_layout",
+                "json_schema": FlowCurationLayout.model_json_schema(),
+                "usage": (
+                    "Set the Curation Handoff step's curation_layout with update_step (or null for all records and fields). "
+                    "Custom-profile extraction steps only; built-in steps keep their full view. "
+                    "Inspect eligible fields, choices, and locks via get_current_flow_projection_plan(node_id, view='source_fields') and use each field's ref verbatim. "
+                    "Hide rules match exact values only (case- and outer-whitespace-insensitive, no contains or regex)."
+                ),
             },
         ))
     by_schema: dict[str, list[CapabilityRecord]] = {}

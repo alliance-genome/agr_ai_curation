@@ -230,6 +230,7 @@ const flowStateDefinition = (state: FlowState): FlowDefinition => ({
         : {}),
       ...(node.export_execution_mode !== undefined ? { export_execution_mode: node.export_execution_mode } : {}),
       ...(node.projection_plan !== undefined ? { projection_plan: node.projection_plan } : {}),
+      ...(node.curation_layout !== undefined ? { curation_layout: node.curation_layout } : {}),
       output_key: node.output_key,
       ...(node.validation_attachments !== undefined
         ? { validation_attachments: node.validation_attachments }
@@ -1176,6 +1177,7 @@ function FlowBuilderInner({
         output_filename_template: n.data.output_filename_template,
         export_execution_mode: n.data.export_execution_mode,
         projection_plan: n.data.projection_plan,
+        curation_layout: n.data.curation_layout,
         output_key: n.data.output_key,
         validation_attachments: n.data.validation_attachments,
         validation_groups: n.data.validation_groups,

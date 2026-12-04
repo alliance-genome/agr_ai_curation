@@ -553,6 +553,7 @@ function AgentStudioPage() {
             output_filename_template: node.output_filename_template,
             export_execution_mode: node.export_execution_mode,
             projection_plan: node.projection_plan,
+            curation_layout: node.curation_layout,
             output_key: node.output_key,
             validation_attachments: node.validation_attachments?.map((attachment) => (({
               ...attachment
@@ -623,6 +624,7 @@ function AgentStudioPage() {
             output_filename_template: node.output_filename_template,
             export_execution_mode: node.export_execution_mode,
             projection_plan: node.projection_plan,
+            curation_layout: node.curation_layout,
             output_key: node.output_key,
             validation_attachments: node.validation_attachments?.map((attachment) => ({ ...attachment })),
             validation_groups: node.validation_groups?.map((group) => ({ ...group })),

@@ -327,6 +327,13 @@ export interface FlowContextDefinition {
     output_filename_template?: string
     export_execution_mode?: 'ai' | 'direct'
     projection_plan?: Record<string, unknown> | null
+    curation_layout?: {
+      sources: Array<{
+        source_node_id: string
+        visible_fields: string[] | null
+        hide_rules: Array<{ field: string; values: string[] }>
+      }>
+    } | null
     output_key: string
     validation_attachments?: Array<Record<string, unknown>>
     validation_groups?: Array<Record<string, unknown>>

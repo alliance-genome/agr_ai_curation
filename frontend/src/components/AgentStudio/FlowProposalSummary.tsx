@@ -14,6 +14,7 @@ const settingNames: Record<string, string> = {
   output_filename_template: 'Download filename',
   export_execution_mode: 'How the file is created',
   projection_plan: 'Information in the download',
+  curation_layout: 'Curation window layout',
   output_key: 'Connection to other steps',
   agent_display_name: 'Step name',
   agent_description: 'Step description',
@@ -90,6 +91,49 @@ function projectionDetails(path: string, before: unknown, after: unknown, plan: 
   return details
 }
 
+const formatFieldRefForDisplay = (ref: unknown): string => {
+  if (typeof ref !== 'string') return 'field'
+  const stripped = ref.replace(/^object\.attribute\./, '').replace(/^detail_/, '')
+  const words = stripped.replaceAll('_', ' ').trim()
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : ref
+}
+
+function curationLayoutDetails(
+  layout: unknown,
+  nodes: FlowAuthoringProposal['candidate']['flow_definition']['nodes'],
+): string[] {
+  if (layout == null) {
+    return ['Curation window layout: show all records and fields.']
+  }
+  const sources = asList(asRecord(layout).sources)
+  if (!sources.length) {
+    return ['Curation window layout updated']
+  }
+  const details: string[] = []
+  for (const source of sources) {
+    const sourceId = typeof source.source_node_id === 'string' ? source.source_node_id : ''
+    const sourceLabel = nodes.find((item) => item.id === sourceId)?.data.agent_display_name || sourceId || 'source step'
+    const visible = Array.isArray(source.visible_fields)
+      ? source.visible_fields.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : null
+    const rules = asList(source.hide_rules)
+    if (visible !== null) {
+      details.push(`Curation window layout (${sourceLabel}): show fields in order: ${visible.map(formatFieldRefForDisplay).join(', ')}`)
+    } else {
+      details.push(`Curation window layout (${sourceLabel}): show all fields`)
+    }
+    for (const rule of rules) {
+      const values = Array.isArray(rule.values)
+        ? rule.values.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        : []
+      if (values.length) {
+        details.push(`Hide records from ${sourceLabel} where ${formatFieldRefForDisplay(rule.field)} is ${values.map((v) => JSON.stringify(v)).join(' or ')}`)
+      }
+    }
+  }
+  return details.length ? details : ['Curation window layout updated']
+}
+
 /** Curator-facing view of the exact diff; the full diff remains available below. */
 export default function FlowProposalSummary({ proposal }: { proposal: FlowAuthoringProposal }) {
   const { nodes, edges } = proposal.candidate.flow_definition
@@ -125,6 +169,8 @@ export default function FlowProposalSummary({ proposal }: { proposal: FlowAuthor
           }
         } else if (field === 'projection_plan') {
           projectionDetails(item.path, item.before, item.after, node.data.projection_plan ?? {}).forEach((detail) => details.add(detail))
+        } else if (field === 'curation_layout') {
+          curationLayoutDetails(node.data.curation_layout ?? null, nodes).forEach((detail) => details.add(detail))
         } else if (field === 'include_evidence') {
           details.add(value === false ? 'Leave supporting evidence out of the download' : 'Include supporting evidence in the download')
         } else if (field === 'agent_id') {
@@ -146,6 +192,7 @@ export default function FlowProposalSummary({ proposal }: { proposal: FlowAuthor
           if (attachment.state === 'active' && attachment.default_enabled && !attachment.enabled) details.add(`Validation turned off: ${attachment.curator_label || attachment.label || 'Validator'}`)
         }
         if (node.data.projection_plan) projectionDetails('projection_plan', undefined, node.data.projection_plan, node.data.projection_plan).forEach((detail) => details.add(detail))
+        if (node.data.curation_layout) curationLayoutDetails(node.data.curation_layout, nodes).forEach((detail) => details.add(detail))
         if (node.data.include_evidence === false) details.add('Supporting evidence will be left out of the download.')
       }
       changes.push({ title: `${added ? 'Add' : 'Update'} ${name}`, details: [...details] })

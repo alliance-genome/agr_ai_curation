@@ -68,6 +68,21 @@ export interface FlowNodePosition {
   y: number
 }
 
+export interface CurationLayoutHideRule {
+  field: string
+  values: string[]
+}
+
+export interface CurationLayoutSource {
+  source_node_id: string
+  visible_fields: string[] | null
+  hide_rules: CurationLayoutHideRule[]
+}
+
+export interface FlowCurationLayout {
+  sources: CurationLayoutSource[]
+}
+
 export interface FlowNodeData {
   agent_id: string
   agent_revision_id?: string | null
@@ -88,6 +103,8 @@ export interface FlowNodeData {
   /** For terminal formatter steps. Backend-validated projection plan for curation exports. */
   export_execution_mode?: 'ai' | 'direct'
   projection_plan?: Record<string, unknown> | null
+  /** For Curation Handoff steps only. Controls visible field order and exact-match row hide rules. */
+  curation_layout?: FlowCurationLayout | null
   output_key: string
   validation_attachments?: ValidationAttachmentSelection[]
   validation_groups?: ValidationAttachmentGroup[]
@@ -243,6 +260,9 @@ export const flowNodeDataForPersistence = (data: AgentNodeData): FlowNodeData =>
   if (data.projection_plan !== undefined) {
     persisted.projection_plan = data.projection_plan
   }
+  if (data.curation_layout !== undefined) {
+    persisted.curation_layout = data.curation_layout
+  }
   if (data.validation_attachments !== undefined) {
     persisted.validation_attachments = data.validation_attachments.map(validationAttachmentForPersistence)
   }
@@ -319,6 +339,7 @@ export interface FlowState {
     output_filename_template?: string
     export_execution_mode?: 'ai' | 'direct'
   projection_plan?: Record<string, unknown> | null
+    curation_layout?: FlowCurationLayout | null
     output_key: string
     validation_attachments?: ValidationAttachmentSelection[]
     validation_groups?: ValidationAttachmentGroup[]

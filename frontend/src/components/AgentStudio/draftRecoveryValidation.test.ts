@@ -29,4 +29,39 @@ describe('browser draft validation', () => {
     Object.assign(broken.draft.definition.nodes[0], { position: null })
     expect(isFlowRecovery(broken)).toBe(false)
   })
+  it('validates curation_layout on recovered flow drafts', () => {
+    const withLayout = structuredClone(flow)
+    Object.assign(withLayout.draft.definition.nodes[0].data, {
+      curation_layout: {
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: ['object.attribute.name'],
+            hide_rules: [{ field: 'object.attribute.kind', values: ['Archived'] }],
+          },
+        ],
+      },
+    })
+    expect(isFlowRecovery(withLayout)).toBe(true)
+
+    const withNullVisible = structuredClone(flow)
+    Object.assign(withNullVisible.draft.definition.nodes[0].data, {
+      curation_layout: {
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: null,
+            hide_rules: [],
+          },
+        ],
+      },
+    })
+    expect(isFlowRecovery(withNullVisible)).toBe(true)
+
+    const brokenLayout = structuredClone(flow)
+    Object.assign(brokenLayout.draft.definition.nodes[0].data, {
+      curation_layout: { sources: [{ source_node_id: 123 }] },
+    })
+    expect(isFlowRecovery(brokenLayout)).toBe(false)
+  })
 })
