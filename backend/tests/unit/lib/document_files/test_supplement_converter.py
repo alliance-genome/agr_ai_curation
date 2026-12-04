@@ -434,3 +434,81 @@ def test_convert_xlsx_rejects_sparse_extreme_coordinates_before_openpyxl(monkeyp
             sparse_row_buf.getvalue(), filename="sparse_row.xlsx", extension="xlsx", stem="sparse_row"
         )
     assert row_exc.value.code == "too_many_table_rows"
+
+
+def test_convert_xlsx_validates_dimension_resets_understated_and_maps_lazy_errors(monkeypatch) -> None:
+    # 1. Overstated <dimension ref="A1:XFD10"/> is refused before openpyxl opens the workbook.
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS", "50")
+    overstated_buf = io.BytesIO()
+    with zipfile.ZipFile(overstated_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<dimension ref="A1:XFD10"/>'
+            '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'
+            "</worksheet>",
+        )
+    with pytest.raises(SupplementValidationError) as dim_exc:
+        convert_supplement_to_markdown(
+            overstated_buf.getvalue(), filename="overdim.xlsx", extension="xlsx", stem="overdim"
+        )
+    assert dim_exc.value.code == "too_many_table_columns"
+
+    # 2. Understated <dimension ref="A1:A1"/> must NOT silently drop populated cells (reset_dimensions).
+    monkeypatch.delenv("DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS", raising=False)
+    valid_bytes = _build_xlsx_bytes({"Sheet1": [["Col1", "Col2"], ["Val1", "HiddenByDim"]]})
+    rewritten_buf = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(valid_bytes), "r") as src_zf,
+        zipfile.ZipFile(rewritten_buf, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf,
+    ):
+        for info in src_zf.infolist():
+            data = src_zf.read(info.filename)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                text = data.decode("utf-8")
+                if "<dimension" in text:
+                    import re as _re
+
+                    text = _re.sub(r'<dimension ref="[^"]*"\s*/>', '<dimension ref="A1:A1"/>', text)
+                else:
+                    text = text.replace("<sheetData>", '<dimension ref="A1:A1"/><sheetData>', 1)
+                data = text.encode("utf-8")
+            dst_zf.writestr(info.filename, data)
+    converted = convert_supplement_to_markdown(
+        rewritten_buf.getvalue(), filename="underdim.xlsx", extension="xlsx", stem="underdim"
+    )
+    assert "HiddenByDim" in converted.markdown
+
+    # 3. Corrupted lazy cell decoding (out-of-range shared string index) -> 422 invalid_office_file.
+    corrupt_sst_buf = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(valid_bytes), "r") as src_zf,
+        zipfile.ZipFile(corrupt_sst_buf, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf,
+    ):
+        for info in src_zf.infolist():
+            data = src_zf.read(info.filename)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                text = data.decode("utf-8")
+                text = text.replace(
+                    "<sheetData>",
+                    '<sheetData><row r="1"><c r="A1" t="s"><v>99999</v></c></row>',
+                    1,
+                )
+                # Keep only the corrupted row so openpyxl hits IndexError during iter_rows.
+                start = text.index("<sheetData>")
+                end = text.index("</sheetData>") + len("</sheetData>")
+                text = (
+                    text[:start]
+                    + '<sheetData><row r="1"><c r="A1" t="s"><v>99999</v></c></row></sheetData>'
+                    + text[end:]
+                )
+                data = text.encode("utf-8")
+            dst_zf.writestr(info.filename, data)
+    with pytest.raises(SupplementValidationError) as lazy_exc:
+        convert_supplement_to_markdown(
+            corrupt_sst_buf.getvalue(), filename="bad_sst.xlsx", extension="xlsx", stem="bad_sst"
+        )
+    assert lazy_exc.value.code == "invalid_office_file"
+    assert lazy_exc.value.status_code == 422

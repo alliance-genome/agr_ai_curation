@@ -572,6 +572,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert captured_commit[0]["provider_upload"].artifact.artifact_id == "77002"
     assert captured_commit[0]["reserved_job"] is not None
     assert captured_commit[0]["pre_prepared"] is not None
+    assert started_jobs[-1]["additional_text_bytes"] == captured_commit[0]["pre_prepared"][1].text_bytes
 
     # 5. Raw non-convertible file exceeding paper_text_limit is refused BEFORE calling provider!
     monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "1005")
@@ -867,6 +868,7 @@ def test_upload_endpoint_sanitizes_unexpected_errors_from_http_logs_and_sentry(
 
     reported: list[dict[str, Any]] = []
     monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
     monkeypatch.setattr(upload_mod, "upload_manual_supplement", _boom)
     monkeypatch.setattr(
         documents_api,
@@ -941,6 +943,182 @@ async def test_parse_supplement_pdf_forwards_save_artifacts_false(monkeypatch, t
             "save_artifacts": False,
         }
     ]
+
+
+def test_upload_endpoint_rejects_unauthorized_or_incomplete_paper_before_multipart_parsing(
+    monkeypatch,
+) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+    form_called = False
+
+    async def _fail_if_form_parsed(self: Any, **_kwargs: Any):
+        nonlocal form_called
+        form_called = True
+        raise AssertionError("request.form() must not parse multipart payload before preflight checks")
+
+    monkeypatch.setattr(documents_api.Request, "form", _fail_if_form_parsed)
+
+    # 1. Unauthorized / missing paper -> 404 without calling request.form().
+    def _not_found(*_a, **_kw):
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", _not_found)
+    resp_404 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+    )
+    assert resp_404.status_code == 404
+    assert form_called is False
+
+    # 2. Incomplete paper -> 409 without calling request.form().
+    monkeypatch.setattr(
+        upload_mod,
+        "_load_paper_upload_snapshot",
+        lambda *_a, **_kw: _snapshot(status="processing"),
+    )
+    resp_409 = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+    )
+    assert resp_409.status_code == 409
+    assert resp_409.json()["detail"]["code"] == "paper_not_completed"
+    assert form_called is False
+
+
+def test_upload_endpoint_reports_502_503_provider_outages_sanitized_to_sentry(monkeypatch) -> None:
+    client = _build_test_client(monkeypatch)
+    doc_id = uuid4()
+    _patch_provider_env(monkeypatch)
+    secret_filename = "private_outage_study.xlsx"
+    secret_token = "Bearer secret-outage-token-777"
+
+    async def _ctx(**_kw):
+        return DocumentSourceRequestContext(
+            ("org-a",), ("ORG_A",), ProviderBearerKind.CURATOR, secret_token
+        )
+
+    async def _raise_503(**_kw):
+        raise upload_mod.ManualSupplementUploadError(
+            503,
+            "provider_unavailable",
+            "The upstream document source is temporarily unavailable.",
+            can_retry_local_only=True,
+        )
+
+    reported: list[dict[str, Any]] = []
+    monkeypatch.setattr(documents_api, "_optional_document_source_context", _ctx)
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+    monkeypatch.setattr(upload_mod, "upload_manual_supplement", _raise_503)
+    monkeypatch.setattr(
+        documents_api,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append({"exc": exc, **kwargs}),
+    )
+
+    resp = client.post(
+        f"/api/weaviate/documents/{doc_id}/files/upload",
+        files={"file": (secret_filename, _make_xlsx_bytes(), "application/octet-stream")},
+        data={"save_to_provider": "true"},
+    )
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["code"] == "provider_unavailable"
+    assert resp.json()["detail"]["can_retry_local_only"] is True
+    assert len(reported) == 1
+    assert reported[0]["include_request"] is False
+    assert reported[0]["operation"] == "manual_supplement_provider_outage"
+    assert reported[0]["context"] == {"error_code": "provider_unavailable", "status_code": 503}
+    assert secret_filename not in str(reported[0]["exc"])
+    assert secret_token not in str(reported[0]["exc"])
+
+
+@pytest.mark.asyncio
+async def test_reserved_job_is_finalized_when_handoff_or_commit_prep_fails(monkeypatch) -> None:
+    doc_id = uuid4()
+    _patch_provider_env(monkeypatch)
+    monkeypatch.setattr(upload_mod, "_load_paper_upload_snapshot", lambda *_a, **_kw: _snapshot())
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+
+    failed_jobs: list[dict[str, Any]] = []
+    reserved = _fake_job(doc_id)
+    monkeypatch.setattr(upload_mod, "_start_manual_supplement_job", lambda **_kw: reserved)
+    monkeypatch.setattr(
+        upload_mod.pdf_job_service,
+        "update_progress",
+        lambda **_kw: reserved,
+    )
+    monkeypatch.setattr(
+        upload_mod.pdf_job_service,
+        "mark_failed",
+        lambda **kwargs: failed_jobs.append(kwargs),
+    )
+
+    # 1. resolve_weaviate() raising BEFORE _commit_text_supplement_sync must still mark reserved_job failed!
+    csv_provider = _FakeUploadProvider(returned_artifact_id="77901")
+    csv_upload = SimpleNamespace(
+        filename="Counts.csv",
+        read=_make_one_shot_reader(b"ID,Val\n1,10\n2,20\n"),
+    )
+    with pytest.raises(RuntimeError, match="weaviate down"):
+        await upload_mod.upload_manual_supplement(
+            document_id=doc_id,
+            owner_user_id=7,
+            owner_subject="user-sub-7",
+            file=csv_upload,  # type: ignore[arg-type]
+            save_to_provider=True,
+            group_id="ORG_A",
+            context=DocumentSourceRequestContext(
+                ("org-a",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+            ),
+            background_tasks=BackgroundTasks(),
+            weaviate_client_factory=lambda: (_ for _ in ()).throw(RuntimeError("weaviate down")),
+            provider_factory=lambda: csv_provider,
+        )
+    assert len(failed_jobs) == 1
+    assert str(failed_jobs[0]["job_id"]) == reserved.job_id
+    assert failed_jobs[0]["reconcile_document"] is False
+
+    # 2. _prepare_local_markdown_supplement() failing inside _commit_text_supplement_sync with reserved_job!
+    failed_jobs.clear()
+    reserved_two = _fake_job(doc_id)
+
+    async def _boom_prepare(**_kw):
+        raise RuntimeError("cleanup boom")
+
+    monkeypatch.setattr(upload_mod, "_prepare_local_markdown_supplement", _boom_prepare)
+    from src.lib.document_files.supplement_converter import (
+        ConvertedSupplementMarkdown,
+        ValidatedSupplementName,
+    )
+
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        await upload_mod._commit_text_supplement_sync(
+            document_id=doc_id,
+            owner_user_id=7,
+            owner_subject="user-sub-7",
+            name=ValidatedSupplementName("Counts.csv", "Counts", "csv", "text/csv"),
+            converted=ConvertedSupplementMarkdown("# Counts\n\n| A |\n| --- |\n| 1 |\n", b"x", "a" * 64, True),
+            provider_upload=None,
+            raw_content_md5=None,
+            weaviate_client=object(),
+            reserved_job=reserved_two,
+        )
+    assert len(failed_jobs) == 1
+    assert str(failed_jobs[0]["job_id"]) == reserved_two.job_id
+    assert failed_jobs[0]["reconcile_document"] is False
+
+
+def _make_one_shot_reader(payload: bytes):
+    sent = False
+
+    async def _read(_size: int = -1) -> bytes:
+        nonlocal sent
+        if sent:
+            return b""
+        sent = True
+        return payload
+
+    return _read
 
 
 async def _noop_checkpoint(_stage: str) -> None:

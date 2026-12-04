@@ -425,6 +425,19 @@ async def test_manual_supplement_upload_persists_canonical_files_and_deletes_cle
         assert paper_after is not None and paper_after.status == "completed"
         assert len(paper_after.files) == 3  # main + docx + pdf
 
+    # 5. Verify _start_manual_supplement_job rechecks paper_text_limit under the paper lock.
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "600")
+    with pytest.raises(upload_mod.ManualSupplementUploadError) as limit_exc:
+        upload_mod._start_manual_supplement_job(
+            document_id=doc_id,
+            owner_user_id=owner_id,
+            filename="TooBig.csv",
+            upload_mode="provider_raw_local_markdown",
+            additional_text_bytes=500,
+        )
+    assert limit_exc.value.status_code == 422
+    assert limit_exc.value.code == "paper_text_limit"
+
 
 def _make_fake_store_pieces(sink: list[tuple[int, int, list[Any]]]):
     async def _store(chunks: list[Any], _doc_id: str, _client: Any, _user: str, *, chunk_range: tuple[int, int]):

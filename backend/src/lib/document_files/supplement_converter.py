@@ -69,7 +69,16 @@ _W = f"{{{_WORD_NS}}}"
 _HEADING_STYLE_RE = re.compile(r"^(?:heading|titre|überschrift)\s*(\d+)$", re.IGNORECASE)
 _SPACE_RUN_RE = re.compile(r"[ \t]{2,}")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]")
-_CELL_REF_RE = re.compile(r"^([A-Za-z]{1,3})(\d+)$")
+_CELL_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
+_ARCHIVE_ERRORS = (
+    zipfile.BadZipFile,
+    zlib.error,
+    NotImplementedError,
+    EOFError,
+    OSError,
+    RuntimeError,
+    ValueError,
+)
 
 
 class SupplementValidationError(ValueError):
@@ -431,18 +440,9 @@ def _check_zip_container_safety(
     ratio_min_bytes = get_document_supplement_zip_ratio_min_uncompressed_bytes()
     compressed_size = max(1, len(content))
 
-    archive_errors = (
-        zipfile.BadZipFile,
-        zlib.error,
-        NotImplementedError,
-        EOFError,
-        OSError,
-        RuntimeError,
-        ValueError,
-    )
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))
-    except archive_errors as exc:
+    except _ARCHIVE_ERRORS as exc:
         raise SupplementValidationError(
             "invalid_office_file",
             "Uploaded Office file is not a valid archive.",
@@ -533,7 +533,7 @@ def _check_zip_container_safety(
                         member_buf.extend(chunk)
             except SupplementValidationError:
                 raise
-            except archive_errors as exc:
+            except _ARCHIVE_ERRORS as exc:
                 raise SupplementValidationError(
                     "invalid_office_file",
                     "Uploaded Office file could not be read or appears corrupted.",
@@ -573,6 +573,35 @@ def _col_letters_to_index(letters: str) -> int:
     return index
 
 
+def _validate_xlsx_dimension_ref(ref: str, *, max_rows: int, max_cols: int) -> None:
+    """Validate an Excel ``<dimension ref="..."/>`` range against row/column caps."""
+    parts = [part.strip() for part in ref.split(":") if part.strip()]
+    if not parts or len(parts) > 2:
+        return
+    for endpoint in parts:
+        match = _CELL_REF_RE.match(endpoint)
+        if not match:
+            continue
+        col_idx = _col_letters_to_index(match.group(1))
+        row_idx = int(match.group(2))
+        if col_idx > max_cols:
+            raise SupplementValidationError(
+                "too_many_table_columns",
+                f"Spreadsheet dimension exceeds the maximum supported column limit ({max_cols}).",
+                status_code=422,
+                measured_value=col_idx,
+                limit_value=max_cols,
+            )
+        if row_idx > max_rows:
+            raise SupplementValidationError(
+                "too_many_table_rows",
+                f"Spreadsheet dimension exceeds the maximum supported row limit ({max_rows}).",
+                status_code=422,
+                measured_value=row_idx,
+                limit_value=max_rows,
+            )
+
+
 def _validate_xlsx_worksheet_bounds(
     xml_members: dict[str, tuple[bytes, etree._Element]],
     *,
@@ -584,6 +613,19 @@ def _validate_xlsx_worksheet_bounds(
         tag = root.tag if isinstance(root.tag, str) else ""
         if not (tag == "worksheet" or tag.endswith("}worksheet")):
             continue
+        dimension_el = next(
+            (
+                child
+                for child in root
+                if isinstance(child.tag, str)
+                and (child.tag == "dimension" or child.tag.endswith("}dimension"))
+            ),
+            None,
+        )
+        if dimension_el is not None:
+            dim_ref = (dimension_el.get("ref") or "").strip()
+            if dim_ref:
+                _validate_xlsx_dimension_ref(dim_ref, max_rows=max_rows, max_cols=max_cols)
         sheet_data = next(
             (
                 child
@@ -699,6 +741,9 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
     try:
         for sheet_name in workbook.sheetnames:
             worksheet = workbook[sheet_name]
+            # Ignore understated/overstated <dimension> hints so populated cells are never
+            # omitted and spoofed dimensions cannot force empty-grid padding.
+            worksheet.reset_dimensions()
             sheet_rows: list[list[str]] = []
             max_used_col = 0
             sheet_cell_text_bytes = 0
@@ -759,6 +804,14 @@ def _convert_xlsx_to_markdown(content: bytes, *, title: str) -> str:
             output_bytes += 2 + len(section_text.encode("utf-8"))
             _check_output_byte_budget(output_bytes, max_output_bytes)
             sections.append(section_text)
+    except SupplementValidationError:
+        raise
+    except (IndexError, KeyError, TypeError, OverflowError, *_ARCHIVE_ERRORS) as exc:
+        raise SupplementValidationError(
+            "invalid_office_file",
+            "Uploaded Excel workbook could not be read or appears corrupted.",
+            status_code=422,
+        ) from exc
     finally:
         workbook.close()
 
