@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -22,6 +22,7 @@ from src.lib.document_sources.models import (
     SourceArtifactStatus,
     SourceConversionResult,
     SourceConversionStatus,
+    SourceReference,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class ChecksumImportCandidate:
     source_artifact: SourceArtifact
     converted_artifact: SourceArtifact | None = None
     provider_metadata_artifacts: tuple[SourceArtifact, ...] = ()
+    page_provenance_artifact: SourceArtifact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,10 +207,19 @@ async def select_checksum_import_candidate(
         )
 
     if selected_ready_artifact is not None:
+        page_provenance_artifact = page_provenance_artifact_for_converted_text(
+            provider=provider,
+            source_artifact=source_artifact,
+            converted_artifact=selected_ready_artifact,
+            artifacts=artifacts,
+            bearer_kind=bearer_kind,
+            authorized_group_ids=authorized_group_ids,
+        )
         candidate = ChecksumImportCandidate(
             source_artifact=source_artifact,
             converted_artifact=selected_ready_artifact,
             provider_metadata_artifacts=provider_metadata_artifacts,
+            page_provenance_artifact=page_provenance_artifact,
         )
         return _decision(
             provider=provider.provider_id,
@@ -276,8 +287,18 @@ async def select_checksum_import_candidate(
         log_provider_conversion_details(conversion_result)
         conversion_metadata = _conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
+            listing_reference: SourceReference | str = (
+                SourceReference(
+                    provider=provider.provider_id,
+                    reference_id=source_artifact.reference_id,
+                    reference_curie=source_artifact.reference_curie,
+                    open_access=True,
+                )
+                if source_artifact.access_policy.scope is SourceAccessScope.GLOBAL
+                else _reference_lookup_value(source_artifact)
+            )
             refreshed_artifacts = await provider.list_artifacts(
-                _reference_lookup_value(source_artifact),
+                listing_reference,
                 request_bearer_token=request_bearer_token,
             )
             converted_artifact, ambiguous_count = _select_reference_markdown_artifact(
@@ -303,10 +324,20 @@ async def select_checksum_import_candidate(
                     metadata={**conversion_metadata, "match_count": ambiguous_count},
                 )
             if converted_artifact is not None:
+                page_provenance_artifact = page_provenance_artifact_for_converted_text(
+                    provider=provider,
+                    source_artifact=source_artifact,
+                    converted_artifact=converted_artifact,
+                    artifacts=refreshed_artifacts,
+                    conversion_result=conversion_result,
+                    bearer_kind=bearer_kind,
+                    authorized_group_ids=authorized_group_ids,
+                )
                 candidate = ChecksumImportCandidate(
                     source_artifact=source_artifact,
                     converted_artifact=converted_artifact,
                     provider_metadata_artifacts=refreshed_metadata_artifacts,
+                    page_provenance_artifact=page_provenance_artifact,
                 )
                 return _decision(
                     conversion_answer=conversion_result,
@@ -457,6 +488,79 @@ def provider_metadata_artifacts_for_source(
                 artifact.artifact_id,
             ),
         )
+    )
+
+
+def page_provenance_artifact_for_converted_text(
+    *,
+    provider: DocumentSourceProvider,
+    source_artifact: SourceArtifact,
+    converted_artifact: SourceArtifact,
+    artifacts: Sequence[SourceArtifact] = (),
+    conversion_result: SourceConversionResult | None = None,
+    bearer_kind: ProviderBearerKind,
+    authorized_group_ids: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> SourceArtifact | None:
+    """Return the provider-declared page-provenance sidecar for a converted text artifact.
+
+    Enforces caller group authorization (when ``authorized_group_ids`` is given)
+    and, under a ``SERVICE`` bearer, requires the sidecar to be explicitly bound
+    to the authorized source PDF.
+    """
+
+    resolver = getattr(
+        provider,
+        "page_provenance_artifact_for_converted_text",
+        None,
+    )
+    if not callable(resolver):
+        return None
+    typed_resolver = cast(
+        Callable[..., SourceArtifact | None],
+        resolver,
+    )
+    candidate = typed_resolver(
+        source_artifact=source_artifact,
+        converted_artifact=converted_artifact,
+        artifacts=artifacts,
+        conversion_result=conversion_result,
+        authorized_group_ids=authorized_group_ids,
+        require_source_binding=bearer_kind is ProviderBearerKind.SERVICE,
+    )
+    if not isinstance(candidate, SourceArtifact):
+        return None
+    if bearer_kind is ProviderBearerKind.SERVICE and not artifact_is_bound_to_source(
+        candidate, source_artifact
+    ):
+        return None
+    if authorized_group_ids is not None and not source_artifact_is_authorized(
+        candidate,
+        authorized_group_ids=authorized_group_ids,
+    ):
+        return None
+    return candidate
+
+
+def conversion_page_provenance_status(
+    *,
+    provider: DocumentSourceProvider,
+    conversion_result: SourceConversionResult | None,
+    converted_artifact_id: str,
+) -> tuple[bool, str | None]:
+    """Return ``(declared, artifact_id_or_none)`` from a conversion response if supported."""
+
+    if conversion_result is None:
+        return False, None
+    resolver = getattr(provider, "conversion_page_provenance_status", None)
+    if not callable(resolver):
+        return False, None
+    typed_resolver = cast(
+        Callable[..., tuple[bool, str | None]],
+        resolver,
+    )
+    return typed_resolver(
+        conversion_result,
+        converted_artifact_id=converted_artifact_id,
     )
 
 

@@ -338,8 +338,12 @@ async def run_supplement_stage(
         add_allowed = True
         try:
             listing = await list_files(
-                UUID(document_id), owner_user_id=owner_user_id, provider=provider,
-                context=plan.request_context, caller_reports_download_outages=True,
+                UUID(document_id),
+                owner_user_id=owner_user_id,
+                provider=provider,
+                context=plan.request_context,
+                conversion_result=last_answer,
+                caller_reports_download_outages=True,
             )
         except DocumentSourceLoginExpired:
             listing = None
@@ -402,6 +406,7 @@ async def run_supplement_stage(
                     document_id=document_id, owner_user_id=owner_user_id,
                     listing=listing, sleep=sleep,
                     list_files_from_artifacts=list_files_from_artifacts,
+                    last_answer=last_answer,
                 )
 
         to_add = [stage.entries[key] for key in stage.ids_in(SupplementState.QUEUED)]
@@ -524,6 +529,7 @@ async def _poll_until_done(
     listing: FileListing,
     sleep: Callable[[float], Awaitable[None]],
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
+    last_answer: SourceConversionResult | None = None,
 ) -> tuple[bool, FileListing | None]:
     """Watch the provider's read-only file listing until every chosen file is converted.
 
@@ -605,6 +611,7 @@ async def _poll_until_done(
                 context=stage.plan.request_context,
                 reference=resolved_reference,
                 artifacts=artifacts,
+                conversion_result=last_answer,
                 caller_reports_download_outages=True,
             )
         except DocumentSourceLoginExpired:
@@ -671,6 +678,7 @@ async def _poll_until_done(
                         context=stage.plan.request_context,
                         reference=resolved_reference,
                         artifacts=latest_artifacts,
+                        conversion_result=last_answer,
                         check_unchecked=False,
                         caller_reports_download_outages=True,
                     )

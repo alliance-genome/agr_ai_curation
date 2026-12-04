@@ -66,7 +66,9 @@ def captured(monkeypatch):
     calls = {}
 
     async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
-                     owner_user_id, expected_reference_id=None, caller_reports_download_outages=False):
+                     owner_user_id, expected_reference_id=None, caller_reports_download_outages=False,
+                     conversion_result=None):
+        assert conversion_result is None
         calls.update(
             lookup=lookup, files=set(files_in_paper), expected=expected_reference_id, route=route.value,
             observations=dict(provider_observations),

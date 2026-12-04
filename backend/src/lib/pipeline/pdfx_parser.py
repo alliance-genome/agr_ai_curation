@@ -11,7 +11,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence
 
 import aiohttp
 
@@ -1086,6 +1086,7 @@ def markdown_to_pipeline_elements(
     markdown: str,
     *,
     page_provenance: Optional[MergedPageProvenance] = None,
+    line_content_byte_offsets: Optional[Sequence[Optional[int]]] = None,
 ) -> List[Dict[str, Any]]:
     """Convert merged markdown output into pipeline element dictionaries.
 
@@ -1102,6 +1103,8 @@ def markdown_to_pipeline_elements(
     text, benchmark text papers) claims no page.
     """
     lines, line_byte_starts = _markdown_lines_with_byte_starts(markdown)
+    if line_content_byte_offsets is not None and len(line_content_byte_offsets) != len(lines):
+        raise ValueError("line_content_byte_offsets length must match Markdown line count")
     elements: List[Dict[str, Any]] = []
     section_path: List[str] = []
     current_page: Optional[int] = None
@@ -1134,12 +1137,20 @@ def markdown_to_pipeline_elements(
         }.get(element_type, "paragraph")
         page_number = current_page
         if page_provenance is not None:
-            raw_line = lines[line_index]
-            leading_characters = len(raw_line) - len(raw_line.lstrip())
-            first_content_byte = line_byte_starts[line_index] + len(
-                raw_line[:leading_characters].encode("utf-8")
-            )
-            page_number = page_provenance.page_for_byte_offset(first_content_byte)
+            if line_content_byte_offsets is not None:
+                first_content_byte = line_content_byte_offsets[line_index]
+                page_number = (
+                    page_provenance.page_for_byte_offset(first_content_byte)
+                    if first_content_byte is not None
+                    else None
+                )
+            else:
+                raw_line = lines[line_index]
+                leading_characters = len(raw_line) - len(raw_line.lstrip())
+                first_content_byte = line_byte_starts[line_index] + len(
+                    raw_line[:leading_characters].encode("utf-8")
+                )
+                page_number = page_provenance.page_for_byte_offset(first_content_byte)
         metadata = {
             "element_id": f"md_element_{index}",
             "doc_item_label": doc_item_label,

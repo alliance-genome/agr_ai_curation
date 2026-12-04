@@ -2698,3 +2698,625 @@ async def test_two_main_pdf_paper_keeps_the_main_sidecars_of_the_text_it_imports
     sidecars = provider.provider_metadata_artifacts_for_source(artifacts[0], artifacts)
 
     assert [artifact.artifact_id for artifact in sidecars] == ["9001"]
+
+
+def _page_provenance_row(
+    referencefile_id: int,
+    *mods: str | None,
+    file_class: str,
+    display_name: str,
+    source: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _abc_show_all_row(
+        referencefile_id,
+        *mods,
+        file_class=file_class,
+        file_extension="json",
+        display_name=display_name,
+        source=source,
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_provenance_rows_map_to_page_provenance_role_and_are_excluded_from_supplements() -> None:
+    main_pdf = _abc_show_all_main_pdf(5001, None, display_name="paper_main")
+    supp_pdf = _abc_show_all_row(
+        6001, None, file_class="supplement", file_extension="pdf", display_name="Supp_S1"
+    )
+    main_prov = _page_provenance_row(
+        5003,
+        None,
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    supp_prov = _page_provenance_row(
+        6003,
+        None,
+        file_class="converted_page_provenance_supplement",
+        display_name="Supp_S1_merged",
+        source=_abc_source(supp_pdf),
+    )
+
+    artifacts = await _list_with_reference([main_pdf, supp_pdf, main_prov, supp_prov])
+    by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    for artifact_id, expected_parent in (("5003", "5001"), ("6003", "6001")):
+        prov = by_id[artifact_id]
+        assert prov.role is SourceArtifactRole.PAGE_PROVENANCE
+        assert prov.artifact_format is SourceArtifactFormat.JSON
+        assert prov.status is SourceArtifactStatus.AVAILABLE
+        assert prov.parent_artifact_id == expected_parent
+        assert provider.supplement_file_category(prov) is None
+        assert provider.is_main_text_artifact(prov) is False
+        assert provider.is_listed_converted_supplement_text(prov) is False
+        assert provider.is_reference_source_artifact(prov) is False
+
+    assert provider.provider_metadata_artifacts_for_source(by_id["5001"], artifacts) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_prov_id", [9101, "9101"])
+async def test_page_provenance_prefers_explicit_id_from_conversion_request(
+    raw_prov_id: int | str,
+) -> None:
+    from src.lib.document_sources.import_selection import (
+        page_provenance_artifact_for_converted_text,
+    )
+
+    fake_client = FakeABCLiteratureClient()
+    fake_client.conversion_payload = {
+        "reference_curie": "AGRKB:101",
+        "status": "converted",
+        "converted_classes": ["converted_merged_main", "converted_merged_supplement"],
+        "per_file_progress": [
+            {
+                "source": {"referencefile_id": 5001, "file_class": "main"},
+                "converted": {
+                    "referencefile_id": 5002,
+                    "file_class": "converted_merged_main",
+                    "display_name": "paper_main_merged",
+                    "page_provenance_referencefile_id": raw_prov_id,
+                },
+                "status": "success",
+            },
+            {
+                "source": {"referencefile_id": 6001, "file_class": "supplement"},
+                "converted": {
+                    "referencefile_id": 6002,
+                    "file_class": "converted_merged_supplement",
+                    "display_name": "Supp_S1_merged",
+                    "page_provenance_referencefile_id": 9202,
+                },
+                "status": "success",
+            },
+        ],
+    }
+    provider = provider_from_fake(fake_client)
+    conversion = await provider.request_conversion("AGRKB:101")
+
+    main_source = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="5001",
+        role=SourceArtifactRole.SOURCE_PDF,
+        artifact_format=SourceArtifactFormat.PDF,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="AGRKB:101",
+        display_name="paper_main",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("FB",)),
+        metadata={"file_class": "main", "file_extension": "pdf"},
+    )
+    main_converted = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="5002",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="AGRKB:101",
+        display_name="paper_main_merged",
+        metadata={"file_class": "converted_merged_main", "file_extension": "md"},
+    )
+    supp_source = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="6001",
+        role=SourceArtifactRole.SOURCE_PDF,
+        artifact_format=SourceArtifactFormat.PDF,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="AGRKB:101",
+        display_name="Supp_S1",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.ANY_GROUP),
+        metadata={"file_class": "supplement", "file_extension": "pdf"},
+    )
+    supp_converted = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="6002",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_curie="AGRKB:101",
+        parent_artifact_id="6001",
+        display_name="Supp_S1_merged",
+        metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
+    )
+
+    main_prov = page_provenance_artifact_for_converted_text(
+        provider=provider,
+        source_artifact=main_source,
+        converted_artifact=main_converted,
+        conversion_result=conversion,
+        bearer_kind=ProviderBearerKind.CURATOR,
+        authorized_group_ids=("FB",),
+    )
+    supp_prov = page_provenance_artifact_for_converted_text(
+        provider=provider,
+        source_artifact=supp_source,
+        converted_artifact=supp_converted,
+        conversion_result=conversion,
+        bearer_kind=ProviderBearerKind.CURATOR,
+        authorized_group_ids=("FB",),
+    )
+
+    assert main_prov is not None and main_prov.artifact_id == "9101"
+    assert main_prov.role is SourceArtifactRole.PAGE_PROVENANCE
+    assert main_prov.access_policy == main_source.access_policy
+    assert supp_prov is not None and supp_prov.artifact_id == "9202"
+    assert supp_prov.role is SourceArtifactRole.PAGE_PROVENANCE
+    assert supp_prov.access_policy == supp_source.access_policy
+    # Unauthorized group must not receive the synthesized provenance artifact.
+    assert (
+        page_provenance_artifact_for_converted_text(
+            provider=provider,
+            source_artifact=main_source,
+            converted_artifact=main_converted,
+            conversion_result=conversion,
+            bearer_kind=ProviderBearerKind.CURATOR,
+            authorized_group_ids=("WB",),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_provenance_respects_explicit_null_from_conversion_request() -> None:
+    main_pdf = _abc_show_all_main_pdf(5001, None, display_name="paper_main")
+    main_md = _abc_show_all_row(
+        5002,
+        None,
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    stale_prov = _page_provenance_row(
+        5003,
+        None,
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    artifacts = await _list_with_reference([main_pdf, main_md, stale_prov])
+    by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+
+    fake_client = FakeABCLiteratureClient()
+    fake_client.conversion_payload = {
+        "reference_curie": "AGRKB:101",
+        "status": "converted",
+        "converted_classes": ["converted_merged_main"],
+        "per_file_progress": [
+            {
+                "source": {"referencefile_id": 5001, "file_class": "main"},
+                "converted": {
+                    "referencefile_id": 5002,
+                    "file_class": "converted_merged_main",
+                    "display_name": "paper_main_merged",
+                    "page_provenance_referencefile_id": None,
+                },
+                "status": "success",
+            }
+        ],
+    }
+    provider = provider_from_fake(fake_client)
+    conversion = await provider.request_conversion("AGRKB:101")
+
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5001"],
+            converted_artifact=by_id["5002"],
+            artifacts=artifacts,
+            conversion_result=conversion,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_provenance_strict_show_all_matching_final_only_and_auth_filtering() -> None:
+    fb_main = _abc_show_all_main_pdf(5001, "FB", display_name="41902664")
+    pmc_main = _abc_show_all_main_pdf(5002, None, display_name="PMC13232752.1")
+    pmc_merged = _abc_show_all_row(
+        5010,
+        None,
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="PMC13232752.1_merged",
+        source=_abc_source(pmc_main),
+    )
+    pmc_prov = _page_provenance_row(
+        5011,
+        None,
+        file_class="converted_page_provenance_main",
+        display_name="PMC13232752.1_merged",
+        source=_abc_source(pmc_main),
+    )
+    pmc_prov_non_final = {
+        **_page_provenance_row(
+            5013,
+            None,
+            file_class="converted_page_provenance_main",
+            display_name="PMC13232752.1_merged",
+            source=_abc_source(pmc_main),
+        ),
+        "file_publication_status": "temp",
+    }
+    pmc_prov_wrong_name = _page_provenance_row(
+        5014,
+        None,
+        file_class="converted_page_provenance_main",
+        display_name="PMC13232752.1_merged_page_provenance",
+        source=_abc_source(pmc_main),
+    )
+    nxml_md = _abc_show_all_row(
+        5012,
+        None,
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="PMC13232752.1_nxml",
+    )
+    office_orig, office_md = _office_supplement_pair(5901, None, extension="xlsx")
+    office_prov = _page_provenance_row(
+        5903,
+        None,
+        file_class="converted_page_provenance_supplement",
+        display_name=office_md["display_name"],
+        source=_abc_source(office_orig),
+    )
+    supp1_pdf = _abc_show_all_row(
+        6001, None, file_class="supplement", file_extension="pdf", display_name="Supp_S1"
+    )
+    supp1_md = _abc_show_all_row(
+        6002,
+        None,
+        file_class="converted_merged_supplement",
+        file_extension="md",
+        display_name="Supp_S1_merged",
+        source=_abc_source(supp1_pdf),
+    )
+    supp2_pdf = _abc_show_all_row(
+        6101, None, file_class="supplement", file_extension="pdf", display_name="Supp_S2"
+    )
+    supp2_md = _abc_show_all_row(
+        6102,
+        None,
+        file_class="converted_merged_supplement",
+        file_extension="md",
+        display_name="Supp_S2_merged",
+        source=_abc_source(supp2_pdf),
+    )
+    supp2_prov_wb = _page_provenance_row(
+        6103,
+        "WB",
+        file_class="converted_page_provenance_supplement",
+        display_name="Supp_S2_merged",
+        source=_abc_source(supp2_pdf),
+    )
+    # Higher-ID unauthorized provenance row must not shadow authorized lower-ID 6103.
+    supp2_prov_fb_higher = _page_provenance_row(
+        6104,
+        "FB",
+        file_class="converted_page_provenance_supplement",
+        display_name="Supp_S2_merged",
+        source=_abc_source(supp2_pdf),
+    )
+
+    artifacts = await _list_with_reference(
+        [
+            fb_main,
+            pmc_main,
+            pmc_merged,
+            pmc_prov,
+            pmc_prov_non_final,
+            pmc_prov_wrong_name,
+            nxml_md,
+            office_orig,
+            office_md,
+            office_prov,
+            supp1_pdf,
+            supp1_md,
+            supp2_pdf,
+            supp2_md,
+            supp2_prov_wb,
+            supp2_prov_fb_higher,
+        ]
+    )
+    by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    # Viewer PDF 5001 must NOT accept PDF 5002's provenance map (5011).
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5001"],
+            converted_artifact=by_id["5010"],
+            artifacts=artifacts,
+            authorized_group_ids=("FB",),
+        )
+        is None
+    )
+    # Viewer PDF 5002 matches exact FINAL display_name provenance 5011 (ignoring temp 5013 & wrong name 5014).
+    matched_pmc = provider.page_provenance_artifact_for_converted_text(
+        source_artifact=by_id["5002"],
+        converted_artifact=by_id["5010"],
+        artifacts=artifacts,
+        authorized_group_ids=("FB",),
+    )
+    assert matched_pmc is not None and matched_pmc.artifact_id == "5011"
+
+    # Non-PDF (Office) source never receives PDF page provenance.
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5901"],
+            converted_artifact=by_id["5902"],
+            artifacts=artifacts,
+            authorized_group_ids=("WB",),
+        )
+        is None
+    )
+
+    # PMC XML (_nxml) main text must never attach PDF page provenance.
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5002"],
+            converted_artifact=by_id["5012"],
+            artifacts=artifacts,
+            authorized_group_ids=("FB",),
+        )
+        is None
+    )
+
+    # Supplement S2 picks authorized WB row 6103 (higher-ID FB row 6104 does not shadow it).
+    matched_supp2_wb = provider.page_provenance_artifact_for_converted_text(
+        source_artifact=by_id["6101"],
+        converted_artifact=by_id["6102"],
+        artifacts=artifacts,
+        authorized_group_ids=("WB",),
+    )
+    assert matched_supp2_wb is not None and matched_supp2_wb.artifact_id == "6103"
+    # Supplement S1 has no provenance and must not borrow S2's.
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["6001"],
+            converted_artifact=by_id["6002"],
+            artifacts=artifacts,
+            authorized_group_ids=("WB",),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_select_reference_import_candidate_attaches_page_provenance_from_show_all() -> None:
+    main_pdf = _abc_show_all_main_pdf(5001, None, display_name="paper_main")
+    main_md = _abc_show_all_row(
+        5002,
+        None,
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    main_prov = _page_provenance_row(
+        5003,
+        None,
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    fake_client = FakeABCLiteratureClient()
+    fake_client.external_lookup_payload = _abc_external_lookup(
+        "PMID:41000099", reference_curie="AGRKB:101", title="Paper with page provenance"
+    )
+    fake_client.show_reference_payload = _abc_reference_record()
+    fake_client.show_referencefiles_payload = [main_pdf, main_md, main_prov]  # type: ignore[assignment]
+
+    decision = await select_reference_import_candidate(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider=provider_from_fake(fake_client),
+        identifier="PMID:41000099",
+        authorized_group_ids=("FB",),
+        allow_conversion_request=False,
+    )
+
+    assert decision.status is ReferenceImportDecisionStatus.READY
+    assert decision.selected is not None
+    assert decision.selected.converted_artifact is not None
+    assert decision.selected.converted_artifact.artifact_id == "5002"
+    assert decision.selected.page_provenance_artifact is not None
+    assert decision.selected.page_provenance_artifact.artifact_id == "5003"
+
+
+@pytest.mark.asyncio
+async def test_service_bearer_filters_unbound_newer_page_provenance_before_ranking() -> None:
+    """Under SERVICE bearer, a newer unbound main sidecar must not shadow an older bound sidecar."""
+    from src.lib.document_sources.import_selection import (
+        page_provenance_artifact_for_converted_text,
+    )
+
+    main_pdf = _abc_show_all_main_pdf(5001, "WB", display_name="paper_main")
+    main_md = _abc_show_all_row(
+        5002,
+        "WB",
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    bound_older = _page_provenance_row(
+        5010,
+        "WB",
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    unbound_newer = _page_provenance_row(
+        5099,
+        "WB",
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=None,
+    )
+    artifacts = await _list_with_reference([main_pdf, main_md, bound_older, unbound_newer])
+    by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    selected = page_provenance_artifact_for_converted_text(
+        provider=provider,
+        source_artifact=by_id["5001"],
+        converted_artifact=by_id["5002"],
+        artifacts=artifacts,
+        bearer_kind=ProviderBearerKind.SERVICE,
+        authorized_group_ids=("WB",),
+    )
+
+    assert selected is not None
+    assert selected.artifact_id == "5010"
+
+
+@pytest.mark.asyncio
+async def test_show_all_page_provenance_requires_explicit_abc_display_name_not_filename_fallback() -> None:
+    """Missing ABC display_name must never fall back to filename/name for show_all matching."""
+    main_pdf = _abc_show_all_main_pdf(5001, "WB", display_name="paper_main")
+    main_md_without_display_name = {
+        "referencefile_id": 5002,
+        "reference_curie": "AGRKB:101",
+        "file_class": "converted_merged_main",
+        "file_extension": "md",
+        "file_publication_status": "final",
+        "filename": "paper_main_merged",
+        "source": _abc_source(main_pdf),
+        "referencefile_mods": _abc_mod_rows("WB"),
+    }
+    prov_without_display_name = {
+        "referencefile_id": 5003,
+        "reference_curie": "AGRKB:101",
+        "file_class": "converted_page_provenance_main",
+        "file_extension": "json",
+        "file_publication_status": "final",
+        "filename": "paper_main_merged",
+        "source": _abc_source(main_pdf),
+        "referencefile_mods": _abc_mod_rows("WB"),
+    }
+    artifacts = await _list_with_reference(
+        [main_pdf, main_md_without_display_name, prov_without_display_name]
+    )
+    by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    assert by_id["5002"].display_name == "paper_main_merged"
+    assert by_id["5003"].display_name == "paper_main_merged"
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5001"],
+            converted_artifact=by_id["5002"],
+            artifacts=artifacts,
+            authorized_group_ids=("WB",),
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [500, 502, 503, 504])
+async def test_list_artifacts_classifies_5xx_as_document_source_unavailable(
+    status_code: int,
+) -> None:
+    from agr_ai_curation_alliance.literature.client import ABCLiteratureHTTPError
+    from src.lib.document_sources.models import DocumentSourceUnavailable
+
+    fake_client = FakeABCLiteratureClient()
+
+    async def _fail_show(*_args, **_kwargs):
+        raise ABCLiteratureHTTPError(
+            f"ABC Literature returned HTTP {status_code}",
+            status_code=status_code,
+            endpoint="/reference/referencefile/show_all/AGRKB:101",
+        )
+
+    fake_client.show_referencefiles = _fail_show  # type: ignore[method-assign]
+    provider = provider_from_fake(fake_client)
+
+    with pytest.raises(DocumentSourceUnavailable, match="ABC Literature artifact listing failed"):
+        await provider.list_artifacts("AGRKB:101")
+
+
+@pytest.mark.asyncio
+async def test_sidecar_rediscovery_preserves_open_access_reference_for_no_mod_caller() -> None:
+    """Open-access SourceReference passed into sidecar rediscovery authorizes a no-MOD caller."""
+    from pathlib import Path
+
+    from src.lib.pdf_jobs import upload_execution_service as exec_module
+
+    main_pdf = _abc_show_all_main_pdf(5001, "WB", display_name="paper_main")
+    main_md = _abc_show_all_row(
+        5002,
+        "WB",
+        file_class="converted_merged_main",
+        file_extension="md",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    main_prov = _page_provenance_row(
+        5003,
+        "WB",
+        file_class="converted_page_provenance_main",
+        display_name="paper_main_merged",
+        source=_abc_source(main_pdf),
+    )
+    fake_client = FakeABCLiteratureClient()
+    fake_client.show_referencefiles_payload = [main_pdf, main_md, main_prov]  # type: ignore[assignment]
+    provider = provider_from_fake(fake_client)
+
+    open_reference = SourceReference(
+        provider="abc_literature",
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        open_access=True,
+    )
+    request = exec_module.ProviderMarkdownExecutionRequest(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        document_id="doc-oa",
+        job_id="job-oa",
+        user_id="user-1",
+        owner_user_id=42,
+        filename="paper.pdf",
+        file_path=Path("/tmp/paper.pdf"),
+        converted_artifact_id="5002",
+        curator_token="curator-token",
+        source_provenance={
+            "provider": "abc_literature",
+            "reference_curie": "AGRKB:101",
+            "pdf_artifact_id": "5001",
+            "access_scope": "global",
+        },
+        authorized_group_ids=(),
+        source_reference=open_reference,
+        page_provenance_artifact_id=None,
+        page_provenance_resolved=False,
+    )
+
+    _fig_ids, prov_id = await exec_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider,
+        request=request,
+        request_bearer_token="curator-token",
+    )
+
+    assert prov_id == "5003"

@@ -19,7 +19,7 @@ from src.lib.document_files.service import main_file_id, mark_file_failed, mark_
 from src.lib.document_sources.models import DocumentSourceError
 from src.lib.document_sources.figure_metadata import (
     apply_provider_figure_page_provenance,
-    append_provider_figure_metadata_markdown,
+    render_provider_figure_metadata_appendix,
 )
 from src.lib.document_sources.provenance import sanitize_document_source_provenance
 from src.lib.openai_agents.config import get_pdf_document_error_message_max_chars
@@ -27,6 +27,10 @@ from src.lib.observability.sentry import application_owned_terminal_failure_capt
 from src.lib.observability.runtime import report_runtime_exception
 from src.lib.observability.cost_context import costed_document_processing
 from src.lib.pipeline.orchestrator import ProcessingResult
+from src.lib.pipeline.pdfx_page_provenance import (
+    MergedPageProvenance,
+    parse_merged_page_provenance,
+)
 from src.lib.pipeline.processing_receipt import PDFProcessingReceipt
 from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.storage_permissions import ensure_writable_directory
@@ -97,6 +101,8 @@ class ProviderMarkdownIngestionRequest:
     filename: str | None = None
     strategy: ChunkingStrategy | None = None
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = ()
+    page_provenance_raw: bytes | str | None = None
+    expected_pdf_sha256: str | None = None
     caller_reports_figure_failure: bool = False
     receipt: PDFProcessingReceipt | None = None
 
@@ -113,9 +119,87 @@ class ProviderMarkdownIngestionResult:
     validation_warnings: list[str] = field(default_factory=list)
 
 
+def resolve_provider_page_provenance(
+    raw_page_provenance: MergedPageProvenance | bytes | str | None,
+    *,
+    markdown: str,
+    expected_pdf_sha256: str | None = None,
+    context_id: str | None = None,
+) -> MergedPageProvenance | None:
+    """Validate optional provider page provenance against exact Markdown and PDF bytes.
+
+    Any malformed payload, Markdown SHA-256/length mismatch, or viewer PDF
+    SHA-256 mismatch logs a sanitized warning and falls back to ``None`` so
+    imports never fail or attach wrong page numbers.
+    """
+
+    if raw_page_provenance is None:
+        return None
+    markdown_bytes = markdown.encode("utf-8")
+    if isinstance(raw_page_provenance, MergedPageProvenance):
+        if raw_page_provenance.markdown_size_bytes != len(markdown_bytes):
+            logger.warning(
+                "Ignoring provider page provenance for %s: merged Markdown size mismatch",
+                context_id or "document",
+                extra={"sentry_skip_event": True},
+            )
+            return None
+        resolved = raw_page_provenance
+    else:
+        if isinstance(raw_page_provenance, str):
+            raw_bytes = raw_page_provenance.encode("utf-8")
+        elif isinstance(raw_page_provenance, (bytes, bytearray)):
+            raw_bytes = bytes(raw_page_provenance)
+        else:
+            logger.warning(
+                "Ignoring provider page provenance for %s: unsupported payload type %s",
+                context_id or "document",
+                type(raw_page_provenance).__name__,
+                extra={"sentry_skip_event": True},
+            )
+            return None
+        try:
+            resolved = parse_merged_page_provenance(
+                raw_bytes, merged_markdown=markdown_bytes
+            )
+        except ValueError as exc:
+            logger.warning(
+                "Ignoring invalid provider page provenance for %s: %s",
+                context_id or "document",
+                exc,
+                extra={"sentry_skip_event": True},
+            )
+            return None
+
+    normalized_expected_pdf_sha256 = (
+        expected_pdf_sha256.strip().lower()
+        if isinstance(expected_pdf_sha256, str) and expected_pdf_sha256.strip()
+        else None
+    )
+    if normalized_expected_pdf_sha256 is None:
+        logger.warning(
+            "Ignoring provider page provenance for %s: missing expected PDF SHA-256",
+            context_id or "document",
+            extra={"sentry_skip_event": True},
+        )
+        return None
+    if resolved.pdf_sha256.lower() != normalized_expected_pdf_sha256:
+        logger.warning(
+            "Ignoring provider page provenance for %s: PDF SHA-256 mismatch",
+            context_id or "document",
+            extra={"sentry_skip_event": True},
+        )
+        return None
+    return resolved
+
+
 def provider_markdown_to_pipeline_elements(
     markdown: str,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
+    *,
+    page_provenance: MergedPageProvenance | bytes | str | None = None,
+    expected_pdf_sha256: str | None = None,
+    context_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Validate provider main-text Markdown and convert it to pipeline elements.
 
@@ -124,15 +208,30 @@ def provider_markdown_to_pipeline_elements(
     """
 
     warnings = _validate_provider_markdown(markdown)
-    enriched_markdown = append_provider_figure_metadata_markdown(
+    resolved_provenance = resolve_provider_page_provenance(
+        page_provenance,
+        markdown=markdown,
+        expected_pdf_sha256=expected_pdf_sha256,
+        context_id=context_id,
+    )
+    element_markdown, line_offsets = _prepare_element_markdown_with_source_offsets(
         markdown,
         provider_figure_metadata,
+        track_offsets=resolved_provenance is not None,
     )
-    element_markdown = _strip_markdown_image_assets(enriched_markdown)
+    if line_offsets is None:
+        resolved_provenance = None
 
     from src.lib.pipeline.pdfx_parser import markdown_to_pipeline_elements
 
-    elements = markdown_to_pipeline_elements(element_markdown)
+    if resolved_provenance is not None:
+        elements = markdown_to_pipeline_elements(
+            element_markdown,
+            page_provenance=resolved_provenance,
+            line_content_byte_offsets=line_offsets,
+        )
+    else:
+        elements = markdown_to_pipeline_elements(element_markdown)
     apply_provider_figure_page_provenance(
         elements,
         provider_figure_metadata,
@@ -185,12 +284,23 @@ async def ingest_provider_markdown_document(
             status="processing",
         )
         await asyncio.to_thread(mark_file_pending, file_id)
-        elements, warnings = await run_text_cleanup(
-            provider_markdown_to_pipeline_elements,
-            markdown,
-            request.provider_figure_metadata,
-            log_id=document_id,
-        )
+        if request.page_provenance_raw is not None:
+            elements, warnings = await run_text_cleanup(
+                provider_markdown_to_pipeline_elements,
+                markdown,
+                request.provider_figure_metadata,
+                page_provenance=request.page_provenance_raw,
+                expected_pdf_sha256=request.expected_pdf_sha256,
+                context_id=document_id,
+                log_id=document_id,
+            )
+        else:
+            elements, warnings = await run_text_cleanup(
+                provider_markdown_to_pipeline_elements,
+                markdown,
+                request.provider_figure_metadata,
+                log_id=document_id,
+            )
         stages_completed.append(ProcessingStage.PARSING)
 
         source_markdown_path = await _save_source_markdown(
@@ -519,10 +629,118 @@ def _validate_provider_markdown(markdown: str) -> list[str]:
     return diagnostics
 
 
+_IMAGE_ASSET_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
+
+
 def _strip_markdown_image_assets(markdown: str) -> str:
     """Drop image URLs while keeping alt text available to chunking."""
 
-    return re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", markdown)
+    return _IMAGE_ASSET_RE.sub(r"\1", markdown)
+
+
+def _strip_markdown_image_assets_with_source_offsets(
+    markdown: str,
+) -> tuple[str, list[int | None]]:
+    """Strip Markdown image URLs while retaining each line's first original UTF-8 byte."""
+
+    stripped_parts: list[str] = []
+    line_first_bytes: list[int | None] = [None]
+    orig_byte = 0
+    cursor = 0
+    prev_was_cr = False
+
+    def _consume_segment(text: str, start_byte: int) -> None:
+        nonlocal prev_was_cr
+        seg_byte = start_byte
+        idx = 0
+        length = len(text)
+        while idx < length:
+            ch = text[idx]
+            if ch == "\n":
+                if prev_was_cr:
+                    # Completes a CRLF split across a stripped empty-alt image.
+                    prev_was_cr = False
+                else:
+                    line_first_bytes.append(None)
+                seg_byte += 1
+                idx += 1
+                continue
+            if ch == "\r":
+                if idx + 1 < length and text[idx + 1] == "\n":
+                    prev_was_cr = False
+                    line_first_bytes.append(None)
+                    seg_byte += 2
+                    idx += 2
+                else:
+                    prev_was_cr = True
+                    line_first_bytes.append(None)
+                    seg_byte += 1
+                    idx += 1
+                continue
+            prev_was_cr = False
+            if line_first_bytes[-1] is None and not ch.isspace():
+                line_first_bytes[-1] = seg_byte
+            seg_byte += len(ch.encode("utf-8"))
+            idx += 1
+
+    for match in _IMAGE_ASSET_RE.finditer(markdown):
+        before = markdown[cursor : match.start()]
+        if before:
+            stripped_parts.append(before)
+            _consume_segment(before, orig_byte)
+            orig_byte += len(before.encode("utf-8"))
+        alt_prefix = markdown[match.start() : match.start(1)]
+        alt_text = match.group(1)
+        alt_start_byte = orig_byte + len(alt_prefix.encode("utf-8"))
+        if alt_text:
+            stripped_parts.append(alt_text)
+            _consume_segment(alt_text, alt_start_byte)
+        orig_byte += len(match.group(0).encode("utf-8"))
+        cursor = match.end()
+
+    tail = markdown[cursor:]
+    if tail:
+        stripped_parts.append(tail)
+        _consume_segment(tail, orig_byte)
+
+    return "".join(stripped_parts), line_first_bytes
+
+
+def _prepare_element_markdown_with_source_offsets(
+    markdown: str,
+    provider_figure_metadata: tuple[Mapping[str, Any], ...],
+    *,
+    track_offsets: bool,
+) -> tuple[str, list[int | None] | None]:
+    """Append figure metadata and strip image assets, optionally preserving original byte offsets."""
+
+    appendix = render_provider_figure_metadata_appendix(provider_figure_metadata)
+    if not track_offsets:
+        if not appendix:
+            return _strip_markdown_image_assets(markdown), None
+        base = markdown.rstrip()
+        separator = "\n\n---\n\n" if base else ""
+        return _strip_markdown_image_assets(f"{base}{separator}{appendix}\n"), None
+
+    if not appendix:
+        return _strip_markdown_image_assets_with_source_offsets(markdown)
+
+    base = markdown.rstrip()
+    if not base:
+        return _strip_markdown_image_assets(f"{appendix}\n"), None
+
+    from src.lib.pipeline.pdfx_parser import _markdown_lines_with_byte_starts
+
+    stripped_base, base_offsets = _strip_markdown_image_assets_with_source_offsets(base)
+    stripped_appendix = _strip_markdown_image_assets(f"\n\n---\n\n{appendix}\n")
+    element_markdown = f"{stripped_base}{stripped_appendix}"
+    total_lines = len(_markdown_lines_with_byte_starts(element_markdown)[0])
+    # If stripped_base ends with a bare CR (e.g. "Page 1\r![](x)"), joining the
+    # leading "\n" of stripped_appendix fuses into one CRLF; base_offsets[-1] is
+    # already the trailing None slot for that line, so only the remaining lines
+    # need padding.
+    line_offsets = base_offsets + [None] * (total_lines - len(base_offsets))
+    return element_markdown, line_offsets
 
 
 def _validation_issue_message(issue: object) -> str:

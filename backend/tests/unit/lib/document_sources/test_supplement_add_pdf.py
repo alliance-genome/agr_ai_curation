@@ -305,3 +305,162 @@ async def test_spooled_pdfs_are_closed_when_the_add_is_cancelled_before_writing(
         await _add(provider, [_chosen_pdf()], checkpoint=checkpoint)
 
     assert [item.file.closed for item in spooled] == [True]
+
+
+def _make_supplement_provenance(
+    markdown: bytes,
+    ranges: list[tuple[int, int, int, str]],
+    *,
+    pdf_bytes: bytes = PDF,
+) -> bytes:
+    import json
+
+    def _digest(value: bytes) -> str:
+        return hashlib.sha256(value).hexdigest()
+
+    items = []
+    method_counts: dict[str, int] = {}
+    method_bytes: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+    source_bytes: dict[str, int] = {}
+    for start, end, page, method in ranges:
+        size = end - start
+        method_counts[method] = method_counts.get(method, 0) + 1
+        method_bytes[method] = method_bytes.get(method, 0) + size
+        source_counts["grobid"] = source_counts.get("grobid", 0) + 1
+        source_bytes["grobid"] = source_bytes.get("grobid", 0) + size
+        items.append(
+            {
+                "byte_start": start,
+                "byte_end": end,
+                "page_number": page,
+                "candidate_pages": [page],
+                "method": method,
+                "source": "grobid",
+                "operation": None,
+                "evidence_digest": _digest(f"ev:{start}:{end}".encode()),
+                "range_id": _digest(f"rg:{start}:{end}".encode()),
+            }
+        )
+    payload: dict[str, object] = {
+        "schema": "pdfx-merged-page-provenance",
+        "contract_version": "merged-page-provenance-v1",
+        "pdf_sha256": _digest(pdf_bytes),
+        "merged_markdown_sha256": _digest(markdown),
+        "merged_markdown_size_bytes": len(markdown),
+        "audit_sha256": _digest(b"audit"),
+        "merge_contract_id": "pdfx-native-skeleton-primary-page-v1",
+        "source_map_sha256": {"grobid": _digest(b"map")},
+        "expected_page_count": 3,
+        "ranges": items,
+        "summary": {
+            "range_counts_by_method": dict(sorted(method_counts.items())),
+            "byte_counts_by_method": dict(sorted(method_bytes.items())),
+            "range_counts_by_source": dict(sorted(source_counts.items())),
+            "byte_counts_by_source": dict(sorted(source_bytes.items())),
+        },
+        "llm_receipts": [],
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["record_sha256"] = _digest(canonical)
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _rows_with_pdf_provenance():
+    from tests.unit.lib.document_sources.test_abc_literature_provider import _abc_show_all_row, _abc_source
+
+    supp_orig, supp_conv = _pair(50, "WB", extension="pdf", content=PDF_TEXT, md5=hashlib.md5(PDF).hexdigest())
+    supp_conv["display_name"] = "Made_up_S50_merged"
+    supp_prov = _abc_show_all_row(
+        52,
+        "WB",
+        file_class="converted_page_provenance_supplement",
+        file_extension="json",
+        display_name="Made_up_S50_merged",
+        source=_abc_source(supp_orig),
+    )
+    return [_abc_show_all_main_pdf(10, "WB"), supp_orig, supp_conv, supp_prov]
+
+
+@pytest.mark.asyncio
+async def test_pdf_supplement_with_matching_page_provenance_sets_real_page_numbers(monkeypatch, pdf_store):
+    table_start = PDF_TEXT.index(b"## Table S5")
+    prov_bytes = _make_supplement_provenance(
+        PDF_TEXT,
+        [(0, table_start, 1, "direct"), (table_start, len(PDF_TEXT), 3, "deterministic_owner")],
+    )
+    _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": prov_bytes})
+    _paper_lookup(monkeypatch)
+
+    result = await _add(provider, [_chosen_pdf()])
+
+    assert _by_id(result)["50"].outcome == "added"
+    (row,) = pdf_store["storage"].inserted
+    saved = pdf_store["storage"].saved_json[row.id]
+    pages_by_text = {element["text"]: element["metadata"]["page_number"] for element in saved}
+    assert pages_by_text["Supplementary methods"] == 1
+    assert pages_by_text["Made-up methods of the supplement."] == 1
+    assert pages_by_text["Table S5"] == 3
+    ((_, chunks),) = pdf_store["storage"].stored
+    methods_chunk = next(chunk for chunk in chunks if "Made-up methods" in chunk.content)
+    table_chunk = next(chunk for chunk in chunks if "Table S5" in chunk.content)
+    assert methods_chunk.page_number == 1
+    assert table_chunk.page_number == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_payload", "expect_outage_report"),
+    [
+        (_http_error(404), False),
+        (_http_error(502), True),
+        (b"{malformed-json", False),
+        (
+            _make_supplement_provenance(
+                b"# Other markdown\n", [(0, len(b"# Other markdown\n"), 2, "direct")]
+            ),
+            False,
+        ),
+        (
+            _make_supplement_provenance(
+                PDF_TEXT, [(0, len(PDF_TEXT), 2, "direct")], pdf_bytes=_pdf(2)
+            ),
+            False,
+        ),
+    ],
+)
+async def test_pdf_supplement_falls_back_to_pageless_when_provenance_fails_or_mismatches(
+    monkeypatch, pdf_store, bad_payload, expect_outage_report
+):
+    outage_reports = []
+    monkeypatch.setattr(
+        supplement_add,
+        "report_download_outage",
+        lambda **kwargs: outage_reports.append(kwargs),
+    )
+    _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": bad_payload})
+    _paper_lookup(monkeypatch)
+
+    result = await _add(provider, [_chosen_pdf()])
+
+    assert _by_id(result)["50"].outcome == "added"
+    ((_, chunks),) = pdf_store["storage"].stored
+    assert chunks and all(chunk.page_number is None for chunk in chunks)
+    if expect_outage_report:
+        assert len(outage_reports) == 1
+        assert outage_reports[0]["operation"] == "supplement_page_provenance_download_unavailable"
+        assert outage_reports[0]["counts"] == {"unavailable_count": 1}
+    else:
+        assert outage_reports == []
+
+
+@pytest.mark.asyncio
+async def test_pdf_supplement_propagates_login_expired_from_provenance_download(monkeypatch, pdf_store):
+    from src.lib.document_sources.models import DocumentSourceLoginExpired
+
+    _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": _http_error(401)})
+    _paper_lookup(monkeypatch)
+
+    with pytest.raises(DocumentSourceLoginExpired):
+        await _add(provider, [_chosen_pdf()])
+    assert list(pdf_store["spool"].iterdir()) == []

@@ -25,6 +25,7 @@ from src.lib.observability.cost_context import costed_document_processing
 from src.lib.document_sources.file_reasons import FileReason
 from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
+    conversion_page_provenance_status,
     log_provider_conversion_details,
 )
 from src.lib.document_sources.ingestion import (
@@ -35,6 +36,7 @@ from src.lib.document_sources.ingestion import (
 from src.lib.document_sources.main_text import select_preferred_main_text_artifact
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
+    DocumentSourceArtifactNotFound,
     DocumentSourceArtifactTooLarge,
     DocumentSourceError,
     DocumentSourceLoginExpired,
@@ -43,6 +45,7 @@ from src.lib.document_sources.models import (
     SourceArtifact,
     SourceConversionResult,
     SourceConversionStatus,
+    SourceReference,
 )
 from src.lib.document_sources.registry import (
     get_configured_document_source_provider,
@@ -253,6 +256,11 @@ class ProviderMarkdownExecutionRequest:
     source_provenance: Mapping[str, Any]
     file_path: Path
     figure_metadata_artifact_ids: tuple[str, ...] = ()
+    page_provenance_artifact_id: str | None = None
+    page_provenance_resolved: bool = False
+    expected_pdf_sha256: str | None = None
+    authorized_group_ids: tuple[str, ...] | None = None
+    source_reference: SourceReference | None = None
     supplements: SupplementPlan | None = None
     # The curator's login expiry (epoch seconds); ``None`` for the machine reader.
     login_expires_at: float | None = None
@@ -277,6 +285,9 @@ class ProviderConversionExecutionRequest:
     source_provenance: Mapping[str, Any]
     file_path: Path
     figure_metadata_artifact_ids: tuple[str, ...] = ()
+    expected_pdf_sha256: str | None = None
+    authorized_group_ids: tuple[str, ...] | None = None
+    source_reference: SourceReference | None = None
     supplements: SupplementPlan | None = None
     login_expires_at: float | None = None
     # The provider's answer to the import's own on-demand request, when it sent one.
@@ -869,6 +880,7 @@ class UploadExecutionService:
 
                 # Watch the provider's read-only listing for the main text; never
                 # re-send the conversion request, which can start or restart a job.
+                selected_sidecars: dict[str, str | None] = {}
                 try:
                     (
                         selected_artifact,
@@ -877,6 +889,8 @@ class UploadExecutionService:
                         provider=provider,
                         request=request,
                         curator_token=curator_token,
+                        conversion_result=last_result,
+                        sidecars_out=selected_sidecars,
                     )
                 except DocumentSourceLoginExpired:
                     raise
@@ -965,6 +979,13 @@ class UploadExecutionService:
                             bearer_kind=request.bearer_kind,
                             source_provenance=source_provenance,
                             figure_metadata_artifact_ids=figure_metadata_artifact_ids,
+                            page_provenance_artifact_id=selected_sidecars.get(
+                                "page_provenance_artifact_id"
+                            ),
+                            page_provenance_resolved=True,
+                            expected_pdf_sha256=request.expected_pdf_sha256,
+                            authorized_group_ids=request.authorized_group_ids,
+                            source_reference=request.source_reference,
                             file_path=request.file_path,
                             supplements=request.supplements,
                             login_expires_at=request.login_expires_at,
@@ -1104,9 +1125,11 @@ class UploadExecutionService:
         provider: DocumentSourceProvider,
         request: ProviderConversionExecutionRequest,
         curator_token: str,
+        conversion_result: SourceConversionResult | None = None,
+        sidecars_out: dict[str, str | None] | None = None,
     ) -> tuple[SourceArtifact | None, tuple[str, ...]]:
         artifacts = await provider.list_artifacts(
-            request.reference,
+            request.source_reference or request.reference,
             request_bearer_token=curator_token,
         )
         reference_key = str(request.reference or "").strip()
@@ -1133,6 +1156,16 @@ class UploadExecutionService:
         )
         if ambiguous_count > 1:
             raise RuntimeError("Provider conversion produced multiple equally preferred Markdown artifacts")
+        if selected is not None and sidecars_out is not None:
+            sidecars_out["page_provenance_artifact_id"] = _page_provenance_artifact_id_from_artifacts(
+                provider=provider,
+                artifacts=artifacts,
+                source_artifact_id=request.source_artifact_id,
+                converted_artifact=selected,
+                conversion_result=conversion_result,
+                bearer_kind=request.bearer_kind,
+                authorized_group_ids=request.authorized_group_ids,
+            )
         # ALL-620 sidecar provenance is canonical only after provider contract
         # selection; conversion-progress metadata contains unvalidated hints.
         return selected, _figure_metadata_artifact_ids_from_artifacts(
@@ -1209,7 +1242,10 @@ class UploadExecutionService:
                 raise PDFCancellationError("Processing cancelled by user request")
             converted_artifact_sha256 = hashlib.sha256(markdown_bytes).hexdigest()
             markdown = markdown_bytes.decode("utf-8")
-            figure_metadata_artifact_ids = await _figure_metadata_artifact_ids_for_markdown_request(
+            (
+                figure_metadata_artifact_ids,
+                page_provenance_artifact_id,
+            ) = await _sidecar_artifact_ids_for_markdown_request(
                 provider=provider,
                 request=request,
                 request_bearer_token=curator_token,
@@ -1219,6 +1255,19 @@ class UploadExecutionService:
                 artifact_ids=figure_metadata_artifact_ids,
                 request_bearer_token=curator_token,
             )
+            page_provenance_raw = await _download_provider_page_provenance_bytes(
+                provider=provider,
+                artifact_id=page_provenance_artifact_id,
+                request_bearer_token=curator_token,
+                document_id=request.document_id,
+            )
+            expected_pdf_sha256 = _non_empty_string(request.expected_pdf_sha256)
+            if (
+                expected_pdf_sha256 is None
+                and page_provenance_raw is not None
+                and request.file_path.is_file()
+            ):
+                expected_pdf_sha256 = await asyncio.to_thread(_sha256_file, request.file_path)
 
             pdf_job_service.update_progress(
                 job_id=request.job_id,
@@ -1247,6 +1296,8 @@ class UploadExecutionService:
                     },
                     filename=request.filename,
                     provider_figure_metadata=figure_metadata_entries,
+                    page_provenance_raw=page_provenance_raw,
+                    expected_pdf_sha256=expected_pdf_sha256,
                     caller_reports_figure_failure=True,
                     receipt=receipt,
                 ),
@@ -2013,13 +2064,50 @@ def _figure_metadata_artifact_ids_from_artifacts(
     )
 
 
-async def _figure_metadata_artifact_ids_for_markdown_request(
+def _page_provenance_artifact_id_from_artifacts(
+    *,
+    provider: DocumentSourceProvider,
+    artifacts: list[SourceArtifact],
+    source_artifact_id: str,
+    converted_artifact: SourceArtifact,
+    conversion_result: SourceConversionResult | None,
+    bearer_kind: ProviderBearerKind,
+    authorized_group_ids: tuple[str, ...] | None = None,
+) -> str | None:
+    from src.lib.document_sources.import_selection import (
+        page_provenance_artifact_for_converted_text,
+    )
+
+    source_artifact = next(
+        (
+            artifact
+            for artifact in artifacts
+            if artifact.artifact_id == source_artifact_id
+        ),
+        None,
+    )
+    if source_artifact is None:
+        return None
+    provenance_artifact = page_provenance_artifact_for_converted_text(
+        provider=provider,
+        source_artifact=source_artifact,
+        converted_artifact=converted_artifact,
+        artifacts=artifacts,
+        conversion_result=conversion_result,
+        bearer_kind=bearer_kind,
+        authorized_group_ids=authorized_group_ids,
+    )
+    return provenance_artifact.artifact_id if provenance_artifact is not None else None
+
+
+async def _sidecar_artifact_ids_for_markdown_request(
     *,
     provider: DocumentSourceProvider,
     request: ProviderMarkdownExecutionRequest,
     request_bearer_token: str,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], str | None]:
     artifact_ids = list(request.figure_metadata_artifact_ids)
+    page_provenance_artifact_id = _non_empty_string(request.page_provenance_artifact_id)
     source_provenance = request.source_provenance
     source_artifact_id = _first_non_empty_string(
         source_provenance.get("pdf_artifact_id"),
@@ -2030,33 +2118,102 @@ async def _figure_metadata_artifact_ids_for_markdown_request(
         source_provenance.get("reference_id"),
     )
     if source_artifact_id is None or reference is None:
-        return _dedupe_strings(artifact_ids)
+        return _dedupe_strings(artifact_ids), page_provenance_artifact_id
 
-    if artifact_ids:
-        return _dedupe_strings(artifact_ids)
-
-    if not callable(getattr(provider, "provider_metadata_artifacts_for_source", None)):
-        return _dedupe_strings(artifact_ids)
+    supports_figure_metadata = callable(
+        getattr(provider, "provider_metadata_artifacts_for_source", None)
+    )
+    supports_page_provenance = callable(
+        getattr(provider, "page_provenance_artifact_for_converted_text", None)
+    )
+    conversion_declared, conversion_prov_id = conversion_page_provenance_status(
+        provider=provider,
+        conversion_result=request.last_conversion_answer,
+        converted_artifact_id=request.converted_artifact_id,
+    )
+    page_provenance_authoritatively_null = (
+        conversion_declared and conversion_prov_id is None
+    )
+    needs_figure_metadata = not artifact_ids and supports_figure_metadata
+    needs_page_provenance = (
+        page_provenance_artifact_id is None
+        and supports_page_provenance
+        and not request.page_provenance_resolved
+        and not page_provenance_authoritatively_null
+    )
+    if not needs_figure_metadata and not needs_page_provenance:
+        return _dedupe_strings(artifact_ids), page_provenance_artifact_id
 
     try:
         artifacts = await provider.list_artifacts(
-            reference,
+            request.source_reference or reference,
             request_bearer_token=request_bearer_token,
         )
+    except DocumentSourceLoginExpired:
+        raise
+    except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
+        if needs_figure_metadata:
+            raise RuntimeError("Provider figure metadata discovery failed") from exc
+        logger.warning(
+            "Provider page provenance discovery unavailable for document %s (%s); "
+            "continuing without page numbers",
+            request.document_id,
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
+        return _dedupe_strings(artifact_ids), page_provenance_artifact_id
+    except DocumentSourceError as exc:
+        if needs_figure_metadata:
+            raise RuntimeError("Provider figure metadata discovery failed") from exc
+        _report_secondary_failure(
+            "Provider page provenance discovery failed; continuing without page numbers",
+            operation="provider_page_provenance_discovery_failed",
+            context={
+                "document_id": request.document_id,
+                "exception_type": type(exc).__name__,
+            },
+        )
+        return _dedupe_strings(artifact_ids), page_provenance_artifact_id
     except Exception as exc:
-        raise RuntimeError("Provider figure metadata discovery failed") from exc
+        if needs_figure_metadata:
+            raise RuntimeError("Provider figure metadata discovery failed") from exc
+        raise
 
-    return _dedupe_strings(
-        (
-            *artifact_ids,
-            *_figure_metadata_artifact_ids_from_artifacts(
+    discovered_figure_ids = (
+        _dedupe_strings(
+            (
+                *artifact_ids,
+                *_figure_metadata_artifact_ids_from_artifacts(
+                    provider=provider,
+                    artifacts=artifacts,
+                    source_artifact_id=source_artifact_id,
+                    bearer_kind=request.bearer_kind,
+                ),
+            )
+        )
+        if needs_figure_metadata
+        else _dedupe_strings(artifact_ids)
+    )
+    if needs_page_provenance:
+        converted_artifact = next(
+            (
+                artifact
+                for artifact in artifacts
+                if artifact.artifact_id == request.converted_artifact_id
+            ),
+            None,
+        )
+        if converted_artifact is not None:
+            page_provenance_artifact_id = _page_provenance_artifact_id_from_artifacts(
                 provider=provider,
                 artifacts=artifacts,
                 source_artifact_id=source_artifact_id,
+                converted_artifact=converted_artifact,
+                conversion_result=request.last_conversion_answer,
                 bearer_kind=request.bearer_kind,
-            ),
-        )
-    )
+                authorized_group_ids=request.authorized_group_ids,
+            )
+    return discovered_figure_ids, page_provenance_artifact_id
 
 
 def _dedupe_strings(values: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -2134,3 +2291,49 @@ async def _download_provider_figure_metadata_entries(
             )
         )
     return tuple(entries)
+
+
+def _sha256_file(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def _download_provider_page_provenance_bytes(
+    *,
+    provider: DocumentSourceProvider,
+    artifact_id: str | None,
+    request_bearer_token: str,
+    document_id: str,
+) -> bytes | None:
+    normalized_id = _non_empty_string(artifact_id)
+    if normalized_id is None:
+        return None
+    try:
+        return await provider.download_artifact(
+            normalized_id,
+            request_bearer_token=request_bearer_token,
+        )
+    except DocumentSourceLoginExpired:
+        raise
+    except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
+        logger.warning(
+            "Provider page provenance unavailable for document %s (%s); "
+            "continuing without page numbers",
+            document_id,
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
+        return None
+    except DocumentSourceError as exc:
+        _report_secondary_failure(
+            "Provider page provenance download failed; continuing without page numbers",
+            operation="provider_page_provenance_download_failed",
+            context={
+                "document_id": document_id,
+                "exception_type": type(exc).__name__,
+            },
+        )
+        return None

@@ -60,7 +60,10 @@ from src.lib.document_sources.identifier_import import (
     ReferenceImportDecisionStatus,
     decide_reference_import,
 )
-from src.lib.document_sources.import_selection import source_artifact_is_authorized
+from src.lib.document_sources.import_selection import (
+    page_provenance_artifact_for_converted_text,
+    source_artifact_is_authorized,
+)
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceArtifactNotFound,
@@ -72,6 +75,7 @@ from src.lib.document_sources.models import (
     ProviderBearerKind,
     SourceArtifact,
     SourceArtifactRole,
+    SourceConversionResult,
     SourceReference,
     SupplementFileCategory,
 )
@@ -169,6 +173,8 @@ class ListedFile:
     # All readable provider file ids that collapsed onto this entry (representative first);
     # used by the add to match duplicate copies against live paper rows; never sent to the browser.
     copy_provider_file_ids: tuple[str, ...] = ()
+    # Optional provider page-provenance sidecar for converted text; never sent to the browser.
+    page_provenance_artifact: SourceArtifact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,6 +449,7 @@ class _Candidate:
     category: SupplementFileCategory
     profile: FileProfile
     converted: SourceArtifact | None = None
+    page_provenance: SourceArtifact | None = None
     duplicates: list[SourceArtifact] = field(default_factory=list)
 
 
@@ -502,6 +509,7 @@ async def list_reference_files(
     provider_observations: Mapping[str, ProviderObservation],
     find_paper_in_library: Callable[[ReferenceImportDecision], Awaitable[str | None]] | None,
     artifacts: Sequence[SourceArtifact] | None = None,
+    conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
@@ -586,6 +594,8 @@ async def list_reference_files(
         provider,
         resolved_artifacts,
         authorized_group_ids=groups,
+        bearer_kind=bearer_kind,
+        conversion_result=conversion_result,
     )
 
     by_md5: dict[str, _Candidate] = {}
@@ -752,6 +762,7 @@ async def list_reference_files(
             source_artifact=original,
             converted_artifact=candidate.converted,
             copy_provider_file_ids=copy_ids,
+            page_provenance_artifact=candidate.page_provenance,
         ))
 
     return FileListing(
@@ -834,6 +845,8 @@ def visible_supplement_candidates(
     artifacts: Sequence[SourceArtifact],
     *,
     authorized_group_ids: tuple[str, ...] | list[str] | set[str],
+    bearer_kind: ProviderBearerKind = ProviderBearerKind.CURATOR,
+    conversion_result: SourceConversionResult | None = None,
 ) -> tuple[list[_Candidate], int]:
     """Return supplementary originals visible to ``authorized_group_ids`` and hidden count.
 
@@ -881,6 +894,17 @@ def visible_supplement_candidates(
             # rank decides; within one rank the newest, highest provider file id.
             newest_first = sorted(readable, key=_id_order, reverse=True)
             candidate.converted = min(newest_first, key=provider.supplement_text_artifact_sort_key)
+            provenance = page_provenance_artifact_for_converted_text(
+                provider=provider,
+                source_artifact=candidate.original,
+                converted_artifact=candidate.converted,
+                artifacts=artifacts,
+                conversion_result=conversion_result,
+                bearer_kind=bearer_kind,
+                authorized_group_ids=groups,
+            )
+            if provenance is not None:
+                candidate.page_provenance = provenance
         openable.append(candidate)
     return openable, not_shown
 

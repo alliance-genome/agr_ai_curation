@@ -1168,10 +1168,127 @@ async def test_intake_upload_enabled_provider_ready_dispatches_markdown_import(t
     assert provider_request.curator_token == "curator-token"
     assert provider_request.source_provenance["source_md5"] == FAKE_UPLOAD_MD5
     assert provider_request.file_path == tmp_path / record.main_file.file_path
+    assert provider_request.expected_pdf_sha256 == "sha256-source"
+    assert provider_request.authorized_group_ids == ("MGI",)
+    assert provider_request.conversion_requested is False
+    assert provider_request.last_conversion_answer is None
     assert provider.closed is True
     user_dir = tmp_path / "user-1"
     assert user_dir.exists()
     assert (tmp_path / record.main_file.file_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_intake_upload_preserves_conversion_answer_and_authoritative_null_page_provenance(
+    tmp_path,
+):
+    session = _FakeSession()
+    dispatch = _DispatchRecorder()
+    provider = _FakeDocumentSourceProvider()
+    provider.provider_id = "fake_provider"
+    conversion_answer = SourceConversionResult(
+        provider="fake_provider",
+        reference_id="ref-1",
+        reference_curie="AGRKB:101",
+        status=SourceConversionStatus.CONVERTED,
+        metadata={
+            "converted_files": [
+                {
+                    "referencefile_id": "markdown-1",
+                    "file_class": "converted_main",
+                    "page_provenance_referencefile_id": None,
+                }
+            ]
+        },
+    )
+
+    async def _selector(**kwargs):
+        source_artifact = SourceArtifact(
+            provider="fake_provider",
+            artifact_id="source-pdf-1",
+            role=SourceArtifactRole.SOURCE_PDF,
+            artifact_format=SourceArtifactFormat.PDF,
+            status=SourceArtifactStatus.AVAILABLE,
+            reference_id="ref-1",
+            reference_curie="AGRKB:101",
+            md5sum=kwargs["checksum"],
+            access_policy=SourceAccessPolicy(
+                scope=SourceAccessScope.RESTRICTED,
+                group_ids=("MGI",),
+            ),
+        )
+        converted_artifact = SourceArtifact(
+            provider="fake_provider",
+            artifact_id="markdown-1",
+            role=SourceArtifactRole.CONVERTED_TEXT,
+            artifact_format=SourceArtifactFormat.MARKDOWN,
+            status=SourceArtifactStatus.AVAILABLE,
+            reference_id="ref-1",
+            reference_curie="AGRKB:101",
+            access_policy=SourceAccessPolicy(
+                scope=SourceAccessScope.RESTRICTED,
+                group_ids=("MGI",),
+            ),
+        )
+        candidate = ChecksumImportCandidate(
+            source_artifact=source_artifact,
+            converted_artifact=converted_artifact,
+            page_provenance_artifact=None,
+        )
+        return ChecksumImportDecision(
+            status=ChecksumImportDecisionStatus.READY,
+            provider=kwargs["provider"].provider_id,
+            checksum=kwargs["checksum"],
+            selected=candidate,
+            candidates=(candidate,),
+            source_artifacts=(source_artifact,),
+            conversion_answer=conversion_answer,
+        )
+
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: session,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(
+            storage_path=storage_path,
+            checksum="sha256-sync-conv",
+        ),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=AsyncMock(return_value=None),
+        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-sync-conv"),
+        tenant_name_resolver=lambda _sub: "tenant-user-1",
+        document_source_import_enabled_fn=lambda: True,
+        document_source_provider_factory=lambda: provider,
+        checksum_import_selector=_selector,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+    )
+
+    await service.intake_upload(
+        background_tasks=BackgroundTasks(),
+        file=UploadFile(filename="paper.pdf", file=BytesIO(b"%PDF-1.7")),
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=("MGIStaff",),
+            authorized_group_ids=("MGI",),
+            curator_token="curator-token",
+        ),
+    )
+
+    assert len(dispatch.provider_markdown_calls) == 1
+    provider_request = dispatch.provider_markdown_calls[0]["request"]
+    assert provider_request.conversion_requested is True
+    assert provider_request.last_conversion_answer is conversion_answer
+    assert provider_request.page_provenance_resolved is True
+    assert provider_request.page_provenance_artifact_id is None
+    assert provider_request.expected_pdf_sha256 == "sha256-sync-conv"
+    assert provider_request.authorized_group_ids == ("MGI",)
+    assert provider_request.source_reference is not None
+    assert provider_request.source_reference.reference_curie == "AGRKB:101"
+    assert provider_request.source_reference.open_access is False
 
 
 @pytest.mark.asyncio

@@ -96,6 +96,7 @@ class MergedPageProvenance:
     markdown_size_bytes: int
     schema: str
     contract_version: str
+    pdf_sha256: str
     record_sha256: str
     expected_page_count: int
     summary: Mapping[str, Any]
@@ -268,6 +269,7 @@ def parse_merged_page_provenance(
         markdown_size_bytes=len(merged_markdown),
         schema=payload["schema"],
         contract_version=payload["contract_version"],
+        pdf_sha256=payload["pdf_sha256"],
         record_sha256=payload["record_sha256"],
         expected_page_count=page_count,
         summary=expected_summary,
