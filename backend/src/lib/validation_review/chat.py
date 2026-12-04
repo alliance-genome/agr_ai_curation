@@ -542,8 +542,13 @@ class ChatReview:
                 raise
 
     async def resume(self):
-        async with self.phase_lock:
-            return await self.until_stop(self._resume())
+        from src.lib.openai_agents.paper_run_budget import run_paper_budget_child
+
+        async def _locked_resume():
+            async with self.phase_lock:
+                return await self.until_stop(self._resume())
+
+        return await run_paper_budget_child(_locked_resume)
 
     async def _resume(self):
         records = await asyncio.to_thread(self.records, for_resume=True)

@@ -1016,12 +1016,17 @@ async def _await_finalization(awaitable, *, prior_error=None):
     return result
 
 
-async def _record_outcome_async(measurement, **kwargs):
+async def _record_outcome_async(
+    measurement,
+    *,
+    exclude_task: asyncio.Task[Any] | None = None,
+    **kwargs,
+):
     # Settlement, the runtime ledger and publication are one owned boundary.
     # SQL must not block the model's event loop or outlive its accounting owner.
     # Exclude the owning task from sibling cancellation so record_model_history
     # still commits before raise_if_paper_run_budget_exceeded() stops the turn.
-    owner_task = asyncio.current_task()
+    owner_task = exclude_task or asyncio.current_task()
     await _await_finalization(
         asyncio.to_thread(record_outcome, measurement, exclude_task=owner_task, **kwargs)
     )
@@ -1486,9 +1491,11 @@ class MeasuredModel(Model):
             raise
         from .run_history import record_model_history
         self._observe_tool_surface(measurement, response)
+        owner_task = asyncio.current_task()
         async def finalize_response():
             await _record_outcome_async(
                 measurement,
+                exclude_task=owner_task,
                 outcome="completed",
                 usage=usage_from_model_response(response),
                 raw_usage=measurement.get("_raw_provider_usage", getattr(response, "usage", None)),
@@ -1615,11 +1622,13 @@ class MeasuredModel(Model):
             await _await_finalization(finalize_stream_failure(exc), prior_error=exc)
             raise
         finally:
+            owner_task = asyncio.current_task()
             async def finalize_stream():
                 if terminal_response is not None:
                     self._observe_tool_surface(measurement, terminal_response)
                     await _record_outcome_async(
                         measurement,
+                        exclude_task=owner_task,
                         outcome=(terminal_type or "response.completed").removeprefix("response."),
                         usage=usage_from_provider_payload(getattr(terminal_response, "usage", None)),
                         raw_usage=measurement.get("_raw_provider_usage", getattr(terminal_response, "usage", None)),
@@ -1630,7 +1639,11 @@ class MeasuredModel(Model):
                     )
                 else:
                     self._observe_tool_surface(measurement, None)
-                    await _record_outcome_async(measurement, outcome="stream_closed_without_terminal_event")
+                    await _record_outcome_async(
+                        measurement,
+                        exclude_task=owner_task,
+                        outcome="stream_closed_without_terminal_event",
+                    )
             try:
                 await _await_finalization(finalize_stream(), prior_error=stream_error)
             finally:

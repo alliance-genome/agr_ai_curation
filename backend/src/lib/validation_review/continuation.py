@@ -235,7 +235,7 @@ def inspect(context, tool_names, check_followup=None):
     scope = context.history_scope
     status = admission.status(scope, context.episode_id)
     with store.SessionLocal.begin() as db:
-        ep, chain = admission.lock_episode(db, scope, context.episode_id, require_open=False)
+        ep, _ = admission.lock_episode(db, scope, context.episode_id, require_open=False)
         episode = selections.effective_episode(db, store._fact(db, ep.artifact_id, ep.id))
         permitted = allowed_units(episode)
         obligations = {item["target_id"]: item for item in episode["obligations"]

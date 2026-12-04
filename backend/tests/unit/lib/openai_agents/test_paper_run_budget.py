@@ -1475,3 +1475,129 @@ def test_end_to_end_flow_and_batch_preserve_saved_file_and_review_session_on_bud
         rf.get("file_id") == "file-saved-99" for rf in doc.result_files
     )
     assert doc.review_session_ids == ["rev-session-42"]
+
+
+@pytest.mark.asyncio
+async def test_track_current_task_is_refcounted_across_nested_scopes():
+    budget = PaperRunBudget(max_wall_seconds=3600.0, max_cost_usd=None, run_kind="chat")
+    task = asyncio.current_task()
+    assert task is not None
+
+    with budget.track_current_task():
+        assert budget._task_refcounts.get(task) == 1
+        with budget.track_current_task():
+            assert budget._task_refcounts.get(task) == 2
+        # Exiting inner scope must NOT drop the outer tracked task
+        assert budget._task_refcounts.get(task) == 1
+    assert task not in budget._task_refcounts
+
+
+@pytest.mark.asyncio
+async def test_closed_budget_never_trips_or_reports_sentry_and_quick_check_skips_failure_report(
+    monkeypatch,
+):
+    from src.lib.validation_review import quick_check
+
+    sentry_reports: list[dict] = []
+    monkeypatch.setattr(
+        budget_module,
+        "report_runtime_exception",
+        lambda exc, **kw: sentry_reports.append({"exc": exc, **kw}) or True,
+    )
+    snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.01",
+        output_price_per_token="0.01",
+    )
+    budget = PaperRunBudget(
+        max_wall_seconds=1.0,
+        max_cost_usd=Decimal("0.50"),
+        run_kind="flow",
+        pricing_snapshot=snapshot,
+    )
+    budget.close()
+    assert budget.trip_wall_clock_if_expired() is None
+    budget.record_usage(
+        request_id="post-close-1",
+        provider="openai",
+        model="gpt-test",
+        token_usage=TokenUsage(input_tokens=500, output_tokens=500, total_tokens=1000),
+    )
+    assert not budget.is_exceeded
+    assert sentry_reports == []
+
+    # quick_check._observe treats PaperRunBudgetExceededError as cancelled (no _report_failure)
+    reported_failures: list[str] = []
+    cancelled_packets: list[str] = []
+    monkeypatch.setattr(quick_check, "_report_failure", reported_failures.append)
+    monkeypatch.setattr(quick_check, "_log_cancelled", cancelled_packets.append)
+    monkeypatch.setattr(
+        quick_check,
+        "_prepare",
+        lambda *_a, **_kw: (
+            _ for _ in ()
+        ).throw(
+            PaperRunBudgetExceededError(
+                limit_type="wall_clock",
+                limit=3600.0,
+                observed=3601.0,
+                run_kind="chat",
+            )
+        ),
+    )
+    await quick_check._observe(SimpleNamespace(episode_id="ep-1"), "pkt-1", SimpleNamespace())
+    assert reported_failures == []
+    assert cancelled_packets == ["pkt-1"]
+
+
+@pytest.mark.asyncio
+async def test_sdk_producer_terminates_without_hang_when_budget_already_tripped(monkeypatch):
+    monkeypatch.setattr(budget_module, "report_runtime_exception", lambda *a, **kw: True)
+    monkeypatch.setattr(runner_module, "get_langfuse", lambda: None)
+
+    class _FakeStreamingResult:
+        is_complete = False
+
+        def cancel(self):
+            self.is_complete = True
+
+        async def stream_events(self):
+            if False:  # pragma: no cover
+                yield None
+
+    monkeypatch.setattr(
+        runner_module.Runner,
+        "run_streamed",
+        lambda *_a, **_kw: _FakeStreamingResult(),
+    )
+
+    budget = PaperRunBudget(max_wall_seconds=0.0, max_cost_usd=None, run_kind="chat")
+    with pytest.raises(PaperRunBudgetExceededError):
+        budget.check_before_admit()
+
+    with paper_run_budget_scope(budget):
+        events = await asyncio.wait_for(
+            _collect_async_gen(
+                runner_module.run_agent_streamed(
+                    context_messages=[{"role": "user", "content": "Extract"}],
+                    user_id="user-1",
+                    session_id="sess-pretripped",
+                    agent=SimpleNamespace(
+                        name="supervisor",
+                        model="gpt-test",
+                        tools=[],
+                        handoffs=[],
+                    ),
+                )
+            ),
+            timeout=2.0,
+        )
+
+    event_types = [e.get("type") for e in events]
+    assert "RUN_ERROR" in event_types
+    assert "RUN_FINISHED" not in event_types
+    run_error = next(e for e in events if e.get("type") == "RUN_ERROR")
+    assert run_error["data"]["error_type"] == "PaperRunBudgetExceededError"
+
+
+async def _collect_async_gen(gen):
+    return [item async for item in gen]

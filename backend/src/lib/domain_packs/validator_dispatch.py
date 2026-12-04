@@ -10,6 +10,7 @@ from __future__ import annotations
 from src.lib.openai_agents.paper_run_budget import (
     PaperRunBudgetExceededError,
     current_paper_run_budget,
+    paper_run_budget_error,
     raise_if_paper_run_budget_exceeded,
 )
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
@@ -1252,7 +1253,9 @@ def _run_validator_jobs(
                     except BaseException as exc:
                         first_error = exc
                 if first_error is not None:
-                    raise_if_paper_run_budget_exceeded()
+                    budget_exc = paper_run_budget_error(first_error)
+                    if budget_exc is not None:
+                        raise budget_exc from None
                     raise first_error
 
                 for result in completed_results:

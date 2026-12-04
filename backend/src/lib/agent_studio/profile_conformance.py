@@ -338,7 +338,14 @@ class ResolvedGenericProfile:
                              "field_path": {"type": "string", "const": "rationale"},
                              "value": {"type": "string", "minLength": 1},
                          }})
-        return {"type": "array", "minItems": 1, "items": {"anyOf": variants}}
+        from src.lib.openai_agents.config import get_builder_patch_max_updates
+
+        return {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": get_builder_patch_max_updates(),
+            "items": {"anyOf": variants},
+        }
 
     def validate_attributes(self, attributes: Any, *, candidate_id: str | None = None,
                             extractor_input: bool = False, bounded: bool = True) -> list[dict[str, Any]]:

@@ -134,10 +134,13 @@ as evidence and no longer interpreted as quotas.
 ## Limits and exact reads
 
 Structural settings remain documented in `.env.example` and forwarded to backend,
-benchmark worker and tests: 2 attempts/target, 2 extraction attempts per entry,
-16 extra attempts/document operation and 64/batch. Reviewer model calls, tools and
-whole-review deadlines are uncapped by default: leave `VALIDATION_REVIEW_REVIEWER_TURNS`,
-`VALIDATION_REVIEW_REVIEWER_TOOLS` and `VALIDATION_REVIEW_DEADLINE_SECONDS` blank.
+benchmark worker and tests: 2 attempts/target and 2 extraction attempts per entry.
+The former shared extra-attempt ceilings (`VALIDATION_REVIEW_EXTRA_PER_RUN` and
+`VALIDATION_REVIEW_EXTRA_PER_BATCH`) are retired in favor of the unified per-paper
+safety budget (`PAPER_RUN_MAX_WALL_SECONDS`, `PAPER_RUN_MAX_COST_USD`). Reviewer
+model calls, tools and whole-review deadlines are uncapped by default: leave
+`VALIDATION_REVIEW_REVIEWER_TURNS`, `VALIDATION_REVIEW_REVIEWER_TOOLS` and
+`VALIDATION_REVIEW_DEADLINE_SECONDS` blank.
 Positive values opt into operator caps. Existing frozen integer policies retain
 those caps and their consumed allowance; changing defaults does not refill them. Structural quota warnings remain at 75%/90%. The former
 reviewer/initial/reconsideration token ceiling settings are retired. Explicit
@@ -531,8 +534,7 @@ ownership checks are structural.
 
 One durable document operation may discover several extraction artifacts. Its
 `discovered_document_run` scope registers append-only coverage once per new
-artifact, adding only the existing per-target/episode allowances. The shared
-16-extra-attempt default is not multiplied by the number of extractors. Policy,
+artifact, adding only the existing per-target/episode allowances. Policy,
 existing episode deadlines and consumed budgets survive resume. All limits remain
 configured through the existing `VALIDATION_REVIEW_*` environment settings.
 
@@ -693,7 +695,7 @@ produce the same instructions. The rebuilt extractor must match the full saved
 contract to run. The scope rule (a record must be shown in the paper to answer
 the question) lives in the review protocol instead.
 Validation remains two total scientific attempts per target/binding lineage,
-subject to the same shared 16 document/64 batch extra-attempt pools.
+bounded at the paper level by the unified per-paper safety budget.
 
 The actual specialist input includes original values/evidence, current selected
 values, exact prior requests and answers, caveats, supervisor decisions/reasons,

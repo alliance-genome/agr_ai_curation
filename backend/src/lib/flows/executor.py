@@ -5027,6 +5027,14 @@ async def _execute_flow_impl(
         # nested runner so its provider teardown cannot be bypassed.
         try:
             await runner_stream.aclose()
+        except (PaperRunBudgetExceededError, asyncio.CancelledError) as close_exc:
+            close_budget_exc = paper_run_budget_error(close_exc)
+            if close_budget_exc is None:
+                raise
+            if budget_exceeded_error is None:
+                budget_exceeded_error = close_budget_exc
+            flow_status = "failed"
+            failure_reason = budget_exceeded_error.curator_message
         finally:
             # A review persists its first pass before its tool can complete.
             # Keep the source scope even when Stop closes the generator or
@@ -5570,6 +5578,36 @@ async def _execute_flow_impl(
             flow.name,
         )
 
+    late_budget_exc: Optional[PaperRunBudgetExceededError] = None
+    if flow_status == "completed" and not is_benchmark_provider_budget_active():
+        active_budget = current_paper_run_budget()
+        if active_budget is not None:
+            try:
+                active_budget.check_wall_clock()
+            except PaperRunBudgetExceededError as exc:
+                late_budget_exc = exc
+    if late_budget_exc is not None:
+        report_paper_run_budget_exceeded(
+            late_budget_exc,
+            budget=current_paper_run_budget(),
+        )
+        flow_status = "failed"
+        failure_reason = late_budget_exc.curator_message
+        output_status = "partial" if status_output_events else "none"
+        yield {
+            "type": "FLOW_ERROR",
+            "timestamp": _now_iso(),
+            "details": {
+                "reason": "paper_run_budget_exceeded",
+                "failure_category": "paper_run_budget_exceeded",
+                "error_type": "PaperRunBudgetExceededError",
+                "limit_type": late_budget_exc.limit_type,
+                "limit": late_budget_exc.limit,
+                "observed": round(late_budget_exc.observed, 6),
+                "message": late_budget_exc.curator_message,
+            },
+        }
+
     # Emit flow-specific completion event
     yield {
         "type": "FLOW_FINISHED",
@@ -5588,6 +5626,14 @@ async def _execute_flow_impl(
             ],
             "output_branches": output_branches,
             "failure_reason": failure_reason,
+            **(
+                {
+                    "error_type": "PaperRunBudgetExceededError",
+                    "budget_limit_type": late_budget_exc.limit_type,
+                }
+                if late_budget_exc is not None
+                else {}
+            ),
             "step_evidence_counts": _build_step_evidence_counts(completed_steps),
             "adapter_keys": _build_completed_step_adapter_keys(completed_steps),
             "extraction_handoff_audits": _build_flow_extraction_handoff_audits(

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import logging
@@ -340,7 +340,7 @@ class PaperRunBudget:
         self._warned_missing_pricing: bool = False
         self._exceeded: PaperRunBudgetExceededError | None = None
         self._sentry_reported: bool = False
-        self._tasks: set[asyncio.Task[Any]] = set()
+        self._task_refcounts: dict[asyncio.Task[Any], int] = {}
         self._sync_callbacks: set[Callable[[], None]] = set()
         self._wall_timer: threading.Timer | None = None
         self._closed: bool = False
@@ -512,7 +512,7 @@ class PaperRunBudget:
 
     @contextmanager
     def track_current_task(self) -> Iterator[None]:
-        """Track the active asyncio task so budget exhaustion cancels it across loops."""
+        """Track the active asyncio task with refcounting so nested scopes stay tracked."""
         task = asyncio.current_task()
         if task is None:
             yield
@@ -520,7 +520,7 @@ class PaperRunBudget:
         with self._lock:
             if self._exceeded is not None:
                 raise self._exceeded
-            self._tasks.add(task)
+            self._task_refcounts[task] = self._task_refcounts.get(task, 0) + 1
         try:
             yield
         except asyncio.CancelledError:
@@ -531,7 +531,11 @@ class PaperRunBudget:
             raise
         finally:
             with self._lock:
-                self._tasks.discard(task)
+                remaining = self._task_refcounts.get(task, 0) - 1
+                if remaining <= 0:
+                    self._task_refcounts.pop(task, None)
+                else:
+                    self._task_refcounts[task] = remaining
 
     def register_sync_cancel_callback(self, callback: Callable[[], None]) -> bool:
         """Register a synchronous wakeup/cancel callback; returns False if already tripped."""
@@ -594,10 +598,12 @@ class PaperRunBudget:
         observed: float,
         elapsed: float,
         exclude_task: asyncio.Task[Any] | None = None,
-    ) -> PaperRunBudgetExceededError:
+    ) -> PaperRunBudgetExceededError | None:
         with self._lock:
             if self._exceeded is not None:
                 return self._exceeded
+            if self._closed:
+                return None
             exc = PaperRunBudgetExceededError(
                 limit_type=limit_type,
                 limit=limit,
@@ -611,7 +617,7 @@ class PaperRunBudget:
             self._sentry_reported = True
             setattr(exc, "_ai_curation_sentry_captured", True)
             sentry_metrics = self._sentry_metrics_locked()
-            tasks = list(self._tasks)
+            tasks = list(self._task_refcounts)
             callbacks = list(self._sync_callbacks)
             timer = self._wall_timer
             self._wall_timer = None
@@ -632,38 +638,48 @@ class PaperRunBudget:
         with self._lock:
             if self._exceeded is not None:
                 raise self._exceeded
+            if self._closed:
+                return
             spent = self._spent_usd
 
         elapsed = self.elapsed_seconds
         if self.max_wall_seconds is not None and elapsed >= self.max_wall_seconds:
-            raise self._trip(
+            exc = self._trip(
                 limit_type="wall_clock",
                 limit=self.max_wall_seconds,
                 observed=elapsed,
                 elapsed=elapsed,
             )
+            if exc is not None:
+                raise exc
         if self.max_cost_usd is not None and spent >= self.max_cost_usd:
-            raise self._trip(
+            exc = self._trip(
                 limit_type="cost_usd",
                 limit=float(self.max_cost_usd),
                 observed=float(spent),
                 elapsed=elapsed,
             )
+            if exc is not None:
+                raise exc
 
     def check_wall_clock(self) -> None:
         """Raise immediately if exceeded or if live elapsed time crossed max_wall_seconds."""
         with self._lock:
             if self._exceeded is not None:
                 raise self._exceeded
+            if self._closed:
+                return
         if self.max_wall_seconds is not None:
             elapsed = self.elapsed_seconds
             if elapsed >= self.max_wall_seconds:
-                raise self._trip(
+                exc = self._trip(
                     limit_type="wall_clock",
                     limit=self.max_wall_seconds,
                     observed=elapsed,
                     elapsed=elapsed,
                 )
+                if exc is not None:
+                    raise exc
 
     def trip_wall_clock_if_expired(self) -> PaperRunBudgetExceededError | None:
         """Trip the wall-clock limit when an in-flight call or timer deadline expires."""
@@ -730,7 +746,8 @@ class PaperRunBudget:
             effective_service_tier=effective_service_tier,
         )
         if (
-            valuation.get("estimate_unavailable_reason") == "missing_usage_type_price"
+            valuation.get("estimate_unavailable_reason")
+            in {"missing_usage_type_price", "uncertain_bucket_price_condition"}
             and token_usage.input_tokens is not None
             and token_usage.output_tokens is not None
         ):
@@ -834,16 +851,6 @@ _active_paper_run_budget: ContextVar[PaperRunBudget | None] = ContextVar(
 
 def current_paper_run_budget() -> PaperRunBudget | None:
     return _active_paper_run_budget.get()
-
-
-def set_active_paper_run_budget(
-    budget: PaperRunBudget | None,
-) -> Token[PaperRunBudget | None]:
-    return _active_paper_run_budget.set(budget)
-
-
-def reset_active_paper_run_budget(token: Token[PaperRunBudget | None]) -> None:
-    _active_paper_run_budget.reset(token)
 
 
 @contextmanager

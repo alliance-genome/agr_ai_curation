@@ -70,7 +70,7 @@ from .langfuse_client import (
 )
 from .agents.supervisor_agent import create_supervisor_agent
 from .chat_compaction_session import build_standard_chat_session
-from .sdk_stream import log_websocket_close_during_stop
+from .sdk_stream import log_websocket_close_during_stop, owned_sdk_events
 from .curator_errors import classify_failure
 from .audit_labels import (
     BUILTIN_SPECIALIST_DISPLAY_NAMES,
@@ -1854,8 +1854,21 @@ async def _run_agent_with_owned_resources(
             """Background task that consumes SDK events and puts them on the queue."""
             nonlocal sdk_error
             try:
-                async for event in result.stream_events():
-                    await sdk_queue.put(("sdk", event))
+                budget = current_paper_run_budget()
+                with (
+                    budget.track_current_task()
+                    if budget is not None and not is_benchmark_provider_budget_active()
+                    else nullcontext()
+                ):
+                    async for event in owned_sdk_events(result):
+                        await sdk_queue.put(("sdk", event))
+            except asyncio.CancelledError as cancel_exc:
+                budget_exc = paper_run_budget_error(cancel_exc)
+                if budget_exc is not None:
+                    sdk_error = budget_exc
+                    await sdk_queue.put(("error", budget_exc))
+                    return
+                raise
             except Exception as e:
                 if sdk_stop_requested and isinstance(e, ConnectionClosedError):
                     log_websocket_close_during_stop(result)
@@ -1882,8 +1895,9 @@ async def _run_agent_with_owned_resources(
             finally:
                 await sdk_queue.put(None)  # Sentinel to signal completion
 
-        # Start SDK producer as background task
-        sdk_task = asyncio.create_task(run_paper_budget_child(sdk_producer))
+        # Start SDK producer as background task (registers inside its outer
+        # try/finally so the completion sentinel is always enqueued).
+        sdk_task = asyncio.create_task(sdk_producer())
         logger.info(
             "Started SDK producer task for concurrent streaming",
             extra={"trace_id": trace_id, "user_id": user_id},
@@ -1910,6 +1924,15 @@ async def _run_agent_with_owned_resources(
                 try:
                     item = await asyncio.wait_for(sdk_queue.get(), timeout=0.05)
                 except asyncio.TimeoutError:
+                    if sdk_task.done() and sdk_queue.empty():
+                        if sdk_error is not None:
+                            raise sdk_error
+                        if not sdk_task.cancelled():
+                            task_exc = sdk_task.exception()
+                            if task_exc is not None:
+                                raise task_exc
+                        raise_if_paper_run_budget_exceeded()
+                        break
                     # No SDK event yet, loop continues to check live_events
                     continue
 
@@ -3718,10 +3741,11 @@ async def _run_agent_streamed_impl(
         except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
             raise
         except Exception as e:
-            raise_if_provider_budget_exhausted()
-            raise_if_paper_run_budget_exceeded()
             if e is traced_runtime_exception:
                 raise
+            raise_if_provider_budget_exhausted()
+            if paper_run_budget_error(e) is not None:
+                raise paper_run_budget_error(e) from None
             logger.error(
                 "Failed to create span context: %s",
                 e,
