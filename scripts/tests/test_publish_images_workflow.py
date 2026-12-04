@@ -57,13 +57,18 @@ def load_yaml_document(path: Path) -> dict[str, Any]:
         return loaded
 
     if shutil.which("yq"):
-        raw = subprocess.check_output(
-            ["yq", "-o=json", ".", str(path)],
-            text=True,
-        )
-        loaded = json.loads(raw)
-        assert isinstance(loaded, dict), f"Expected top-level mapping in {path}"
-        return loaded
+        try:
+            raw = subprocess.check_output(
+                ["yq", "-o=json", ".", str(path)],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except subprocess.CalledProcessError:
+            raw = ""
+        if raw.strip():
+            loaded = json.loads(raw)
+            assert isinstance(loaded, dict), f"Expected top-level mapping in {path}"
+            return loaded
 
     if shutil.which("ruby"):
         raw = subprocess.check_output(
@@ -93,6 +98,15 @@ def _step_by_name(job: dict[str, Any], name: str) -> dict[str, Any]:
     raise AssertionError(f"Expected step named {name!r} in job {job.get('name')!r}")
 
 
+def _workflow_triggers(workflow: dict[str, Any]) -> dict[str, Any]:
+    # PyYAML (YAML 1.1) parses bare `on:` as boolean True; Ruby Psych + JSON
+    # stringifies that key to "true"; yq (YAML 1.2) keeps "on".
+    for key in ("on", True, "true"):
+        if key in workflow:
+            return workflow[key]
+    raise KeyError("Workflow document is missing an 'on' trigger block")
+
+
 class PublishImagesWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -101,12 +115,7 @@ class PublishImagesWorkflowTests(unittest.TestCase):
 
     def test_workflow_triggers_permissions_and_pr_check_names(self) -> None:
         self.assertEqual(self.workflow["name"], "Publish Runtime Images")
-        # PyYAML (YAML 1.1) parses bare `on:` as boolean True; yq (YAML 1.2) keeps "on".
-        triggers = (
-            self.workflow["on"]
-            if "on" in self.workflow
-            else self.workflow[True]
-        )
+        triggers = _workflow_triggers(self.workflow)
         self.assertIn("pull_request", triggers)
         self.assertIn("push", triggers)
         self.assertEqual(triggers["push"]["branches"], ["main"])
@@ -138,6 +147,35 @@ class PublishImagesWorkflowTests(unittest.TestCase):
         prepare_run = _step_by_name(self.jobs["prepare"], "Resolve publish lane")["run"]
         self.assertIn('should_publish="false"', prepare_run)
         self.assertIn('if [[ "${EVENT_NAME}" == "pull_request" ]]; then', prepare_run)
+        self.assertIn(
+            '^v[0-9]+\\.[0-9]+\\.[0-9]+([-.][0-9A-Za-z._-]+)?$',
+            prepare_run,
+        )
+
+    def test_run_blocks_avoid_direct_expression_interpolation(self) -> None:
+        for job_id, job in self.jobs.items():
+            for step in job.get("steps", []):
+                run_block = step.get("run")
+                if run_block:
+                    self.assertNotIn(
+                        "${{",
+                        run_block,
+                        f"Job {job_id!r} step {step.get('name')!r} must route expressions via env:",
+                    )
+
+        package_step = _step_by_name(
+            self.jobs["package-core"],
+            "Build split package artifacts and pinned env template",
+        )
+        self.assertEqual(
+            package_step.get("env"),
+            {
+                "PUBLISH_LANE": "${{ needs.prepare.outputs.publish_lane }}",
+                "REF_NAME": "${{ needs.prepare.outputs.ref_name }}",
+                "SHORT_SHA": "${{ needs.prepare.outputs.short_sha }}",
+            },
+        )
+        self.assertIn('--ref-name "${REF_NAME}"', package_step["run"])
 
     def test_build_images_covers_all_runtime_images_on_native_amd64_and_arm64(self) -> None:
         build_job = self.jobs["build-images"]
@@ -203,6 +241,9 @@ class PublishImagesWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(required_step, step_names)
 
+        upload_step = _step_by_name(build_job, "Upload platform digest metadata")
+        self.assertNotIn("retention-days", upload_step["with"])
+
     def test_publish_images_merges_and_verifies_multiarch_manifest(self) -> None:
         publish_job = self.jobs["publish-images"]
         self.assertEqual(set(publish_job["needs"]), {"prepare", "build-images"})
@@ -222,11 +263,32 @@ class PublishImagesWorkflowTests(unittest.TestCase):
             for key, value in expected.items():
                 self.assertEqual(actual[key], value, f"publish-images {artifact_id}.{key}")
 
+        amd64_dl = _step_by_name(publish_job, "Download amd64 platform digest metadata")
+        arm64_dl = _step_by_name(publish_job, "Download arm64 platform digest metadata")
+        self.assertEqual(
+            amd64_dl["with"],
+            {
+                "name": "published-image-digest-${{ matrix.artifact_id }}-amd64",
+                "path": "image-digests",
+            },
+        )
+        self.assertEqual(
+            arm64_dl["with"],
+            {
+                "name": "published-image-digest-${{ matrix.artifact_id }}-arm64",
+                "path": "image-digests",
+            },
+        )
+        for step in publish_job["steps"]:
+            if str(step.get("uses", "")).startswith("actions/download-artifact"):
+                self.assertNotIn("pattern", step.get("with", {}))
+
         merge_step = _step_by_name(
             publish_job,
             "Create, push, and verify multi-arch manifest",
         )
         merge_run = merge_step["run"]
+        self.assertIn("set -euo pipefail", merge_run)
         self.assertIn("docker buildx imagetools create", merge_run)
         self.assertIn('"${REPOSITORY}@${amd64_digest}"', merge_run)
         self.assertIn('"${REPOSITORY}@${arm64_digest}"', merge_run)
@@ -234,6 +296,7 @@ class PublishImagesWorkflowTests(unittest.TestCase):
         self.assertIn('.platform.os == "linux" and .platform.architecture == "amd64"', merge_run)
         self.assertIn('.platform.os == "linux" and .platform.architecture == "arm64"', merge_run)
         self.assertIn("(.manifests | length) == 2", merge_run)
+        self.assertIn('[[ "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]', merge_run)
 
         metadata_step = _step_by_name(publish_job, "Write image metadata")
         self.assertIn('platforms: ["linux/amd64", "linux/arm64"]', metadata_step["run"])

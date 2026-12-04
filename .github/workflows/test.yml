@@ -20,6 +20,7 @@ on:
       - 'trace_review/**'
       - 'agent_tests/**'
       - 'docs/testing/executable-flow-graph-parity.json'
+      - '.github/workflows/publish-images.yml'
       - '.github/workflows/test.yml'
   push:
     branches: [main, develop]
@@ -40,6 +41,7 @@ on:
       - 'trace_review/**'
       - 'agent_tests/**'
       - 'docs/testing/executable-flow-graph-parity.json'
+      - '.github/workflows/publish-images.yml'
       - '.github/workflows/test.yml'
 
 permissions:

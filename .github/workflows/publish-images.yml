@@ -50,7 +50,7 @@ jobs:
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             publish_lane="pr"
             artifact_label="pr-${short_sha}"
-          elif [[ "${REF_TYPE}" == "tag" && "${REF_NAME}" == v* ]]; then
+          elif [[ "${REF_TYPE}" == "tag" && "${REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?$ ]]; then
             publish_lane="release"
             should_publish="true"
             artifact_label="${REF_NAME}"
@@ -468,7 +468,6 @@ jobs:
           if-no-files-found: error
           name: published-image-digest-${{ matrix.image.artifact_id }}-${{ matrix.target.arch }}
           path: image-digests/${{ matrix.target.arch }}.json
-          retention-days: 1
 
   publish-images:
     name: Publish ${{ matrix.display_name }} multi-arch manifest
@@ -529,12 +528,17 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Download platform digest metadata
+      - name: Download amd64 platform digest metadata
         uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
+          name: published-image-digest-${{ matrix.artifact_id }}-amd64
           path: image-digests
-          pattern: published-image-digest-${{ matrix.artifact_id }}-*
+
+      - name: Download arm64 platform digest metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: published-image-digest-${{ matrix.artifact_id }}-arm64
+          path: image-digests
 
       - name: Resolve image tags
         id: tags
@@ -573,6 +577,8 @@ jobs:
           PRIMARY_REF: ${{ steps.tags.outputs.primary_ref }}
           REPOSITORY: ${{ matrix.repository }}
         run: |
+          set -euo pipefail
+
           for arch in amd64 arm64; do
             meta_file="image-digests/${arch}.json"
             if [[ -f "${meta_file}" ]]; then
@@ -648,6 +654,13 @@ jobs:
               exit 1
             fi
           done
+
+          if [[ "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            :
+          else
+            echo "Expected a valid sha256 multi-arch index digest, got '${index_digest}'." >&2
+            exit 1
+          fi
 
           docker buildx imagetools inspect "${PRIMARY_REF}"
 
@@ -728,13 +741,17 @@ jobs:
 
       - name: Build split package artifacts and pinned env template
         shell: bash
+        env:
+          PUBLISH_LANE: ${{ needs.prepare.outputs.publish_lane }}
+          REF_NAME: ${{ needs.prepare.outputs.ref_name }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
         run: |
           mkdir -p dist/runtime-assets
           bash scripts/release/prepare_publish_artifacts.sh \
-            --lane "${{ needs.prepare.outputs.publish_lane }}" \
+            --lane "${PUBLISH_LANE}" \
             --output-dir "dist/runtime-assets" \
-            --ref-name "${{ needs.prepare.outputs.ref_name }}" \
-            --short-sha "${{ needs.prepare.outputs.short_sha }}"
+            --ref-name "${REF_NAME}" \
+            --short-sha "${SHORT_SHA}"
 
       - name: Upload split runtime assets
         uses: actions/upload-artifact@v4
