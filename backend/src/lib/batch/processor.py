@@ -358,6 +358,8 @@ def _process_claimed_document(
     flow: CurationFlow, cognito_sub: str, lease_owner: UUID,
 ) -> None:
     batch_id = batch.id
+    batch_doc_id = batch_doc.id
+    document_id = batch_doc.document_id
     try:
         _require_running_batch(db, batch, lease_owner=lease_owner)
         _process_single_document(db, batch, batch_doc, flow, cognito_sub, lease_owner=lease_owner)
@@ -365,10 +367,10 @@ def _process_claimed_document(
         raise
     except Exception as error:
         db.rollback()
-        _report_document_failure(error, batch_id, batch_doc)
+        _report_document_failure(error, batch_id, batch_doc_id, document_id)
         try:
             batch = db.get(Batch, batch_id)
-            batch_doc = db.get(BatchDocument, batch_doc.id)
+            batch_doc = db.get(BatchDocument, batch_doc_id)
             if not batch or not batch_doc:
                 return
             _require_running_batch(db, batch, lock_for_update=True, lease_owner=lease_owner)
@@ -384,20 +386,21 @@ def _process_claimed_document(
             raise
         except SQLAlchemyError as db_error:
             db.rollback()
-            _report_document_failure(db_error, batch_id, batch_doc)
+            _report_document_failure(db_error, batch_id, batch_doc_id, document_id)
 
 
 def _report_document_failure(
     error: Exception,
     batch_id: UUID,
-    batch_doc: BatchDocument,
+    batch_doc_id: UUID,
+    document_id: UUID,
 ) -> None:
     """Report an unhandled document failure once while preserving loop progress."""
     if isinstance(error, BatchSelectedFileUnavailableError):
         logger.warning(
             "Batch document failed because selected files are unavailable: batch_id=%s, doc_id=%s",
             batch_id,
-            batch_doc.document_id,
+            document_id,
             extra={"sentry_skip_event": True},
         )
         return
@@ -405,7 +408,7 @@ def _report_document_failure(
         logger.warning(
             "Batch document failed after upstream Sentry reporting: batch_id=%s, doc_id=%s",
             batch_id,
-            batch_doc.document_id,
+            document_id,
             extra={"sentry_skip_event": True},
         )
         return
@@ -419,7 +422,7 @@ def _report_document_failure(
             "Database error processing document (%s): batch_id=%s, doc_id=%s",
             error_name,
             batch_id,
-            batch_doc.document_id,
+            document_id,
             extra={"sentry_skip_event": True},
         )
         report_background_task_exception(
@@ -428,15 +431,15 @@ def _report_document_failure(
             tags={
                 "component": "batch",
                 "batch_id": batch_id,
-                "document_id": batch_doc.document_id,
-                "batch_document_id": batch_doc.id,
+                "document_id": document_id,
+                "batch_document_id": batch_doc_id,
             },
         )
         return
     logger.exception(
         "Error processing document: batch_id=%s, doc_id=%s",
         batch_id,
-        batch_doc.document_id,
+        document_id,
         exc_info=(type(error), error, error.__traceback__),
         extra={"sentry_skip_event": True},
     )
@@ -446,8 +449,8 @@ def _report_document_failure(
         tags={
             "component": "batch",
             "batch_id": batch_id,
-            "document_id": batch_doc.document_id,
-            "batch_document_id": batch_doc.id,
+            "document_id": document_id,
+            "batch_document_id": batch_doc_id,
         },
     )
 
@@ -1063,12 +1066,21 @@ async def _execute_flow_for_document(
                     )
 
     except Exception as e:
-        logger.error(
-            "Flow execution failed for document %s: %s",
-            document_id,
-            str(e),
-            extra={"sentry_skip_event": True},
-        )
+        db_error = _find_sqlalchemy_error(e)
+        if db_error is not None:
+            logger.error(
+                "Flow execution failed with database error for document %s (%s)",
+                document_id,
+                type(db_error).__name__,
+                extra={"sentry_skip_event": True},
+            )
+        else:
+            logger.error(
+                "Flow execution failed for document %s: %s",
+                document_id,
+                str(e),
+                extra={"sentry_skip_event": True},
+            )
         # Publish error event before re-raising
         error_event = {
             "type": "BATCH_DOCUMENT_ERROR",

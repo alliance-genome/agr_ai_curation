@@ -347,14 +347,18 @@ class TestCreateBatchMocked:
             )
         mock_db.add.assert_not_called()
 
-    def test_create_batch_rejects_missing_documents_with_truncation(self):
+    def test_create_batch_rejects_missing_documents(self):
         mock_db = Mock()
         mock_db.scalars.return_value.all.return_value = []
         service = BatchService(mock_db)
         docs = [BatchDocumentInput(document_id=uuid4(), selected_file_ids=[uuid4()]) for _ in range(7)]
 
-        with pytest.raises(BatchValidationError, match="and 2 more"):
+        with pytest.raises(BatchValidationError) as exc_info:
             service.create_batch(user_id=1, flow_id=uuid4(), documents=docs, active_group_ids=[])
+        message = str(exc_info.value)
+        for doc in docs:
+            assert str(doc.document_id) in message
+        assert "more" not in message
 
     def test_create_batch_rejects_duplicate_document_ids(self):
         doc_id = uuid4()

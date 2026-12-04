@@ -360,6 +360,66 @@ async def test_create_batch_maps_batch_validation_error_to_400(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_create_batch_sanitizes_db_write_error_without_leaking_filenames(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    _mock_auth(monkeypatch)
+    flow_id = uuid4()
+    flow = SimpleNamespace(id=flow_id, user_id=11, is_active=True, name="My Flow", flow_definition={"nodes": []})
+    rollbacks = []
+    flow_query = SimpleNamespace(filter=lambda *_args, **_kwargs: SimpleNamespace(first=lambda: flow))
+    db = SimpleNamespace(
+        query=lambda _model: flow_query,
+        rollback=lambda: rollbacks.append(True),
+    )
+    monkeypatch.setattr(batch_api, "validate_flow_for_batch", lambda *_args, **_kwargs: BatchValidationResponse(valid=True, errors=[]))
+
+    private_name = "private_create_table_s8.xlsx"
+
+    def _raise_db_error(**_kwargs):
+        raise OperationalError(
+            "INSERT INTO batch_documents (selected_file_names) VALUES (%(names)s)",
+            {"names": {"file-1": private_name}},
+            RuntimeError(f"db write failed for {private_name}"),
+        )
+
+    monkeypatch.setattr(
+        batch_api,
+        "BatchService",
+        lambda _db: SimpleNamespace(create_batch=_raise_db_error),
+    )
+    sentry_reports = []
+    monkeypatch.setattr(
+        "src.lib.http_errors.report_runtime_exception",
+        lambda exc, **kwargs: sentry_reports.append((exc, kwargs)) or True,
+    )
+    caplog.set_level(logging.ERROR, logger=batch_api.logger.name)
+
+    background_tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        await batch_api.create_batch(
+            BatchCreateRequest(flow_id=flow_id, documents=[_doc_input()]),
+            background_tasks,
+            {"sub": "u-1"},
+            db,
+        )
+
+    assert exc.value.status_code == 500
+    assert exc.value.detail == "Failed to create batch"
+    assert rollbacks == [True]
+    assert background_tasks.tasks == []
+    assert len(sentry_reports) == 1
+    reported_exc, reported_kwargs = sentry_reports[0]
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert "OperationalError" in str(reported_exc)
+    assert private_name not in str(reported_exc)
+    assert private_name not in str(reported_kwargs)
+    assert private_name not in str(exc.value)
+    assert private_name not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_running_count_endpoint(monkeypatch):
     _mock_auth(monkeypatch, user_id=8)
     service = SimpleNamespace(

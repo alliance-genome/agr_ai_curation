@@ -1203,9 +1203,13 @@ def test_end_to_end_mocked_run_covers_all_stages_and_cleanup(monkeypatch, tmp_pa
     assert evidence["stages"]["stage4_flow"]["probe_term"] == "XYL-7741"
     assert ids["supp1_xlsx_fid"] in evidence["stages"]["stage4_flow"]["quoted_supplement_file_ids"]
 
-    # Stage 5 batch verified for both multi-file papers under MAIN_FILE_ONLY scope
+    # Stage 5 batch verified for both multi-file papers with explicit selected_file_ids
     s5 = evidence["stages"]["stage5_batch"]
-    assert s5["batch_reading_scope"] == "main_file_only (KANBAN-2133)"
+    assert s5["batch_reading_scope"] == "selected_files"
+    assert s5["selected_file_ids_by_document"] == {
+        ids["doc1_id"]: [ids["main1_fid"], ids["supp1_pdf_fid"], ids["supp1_xlsx_fid"]],
+        ids["doc2_id"]: [ids["main2_fid"], ids["supp2_docx_fid"]],
+    }
     assert s5["completed_documents"] == 2
     assert s5["failed_documents"] == 0
     assert s5["review_pending_documents"] == 0

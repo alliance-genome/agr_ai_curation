@@ -134,13 +134,8 @@ class BatchService:
             str(doc_id) for doc_id in requested_doc_ids if doc_id not in found_doc_ids
         ]
         if missing_doc_ids:
-            suffix = (
-                f" and {len(missing_doc_ids) - 5} more"
-                if len(missing_doc_ids) > 5
-                else ""
-            )
             raise BatchValidationError(
-                f"Documents not found or not accessible: {', '.join(missing_doc_ids[:5])}{suffix}"
+                f"Documents not found or not accessible: {', '.join(missing_doc_ids)}"
             )
 
         if all(not item.selected_file_ids for item in documents):

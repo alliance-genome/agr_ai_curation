@@ -1564,7 +1564,7 @@ def test_resolve_reading_scope_fails_naming_removed_file_without_sentry_capture(
     assert "Table S1.xlsx" in published[-1]["error_message"]
 
     caplog.set_level(logging.WARNING, logger=processor.logger.name)
-    processor._report_document_failure(exc_info.value, batch.id, batch_doc)
+    processor._report_document_failure(exc_info.value, batch.id, batch_doc.id, batch_doc.document_id)
     assert report_calls == []
     assert "Table S1.xlsx" not in caplog.text
 
@@ -1654,13 +1654,35 @@ def test_resolve_reading_scope_names_physically_deleted_file_from_selected_file_
 def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeypatch, caplog):
     from sqlalchemy.exc import OperationalError
 
-    batch, batch_doc, flow = _build_batch_context()
+    batch, raw_batch_doc, flow = _build_batch_context()
     private_name = "private_assay_table_s9.xlsx"
     db_exc = OperationalError(
         "UPDATE batch_documents SET files_read = %(files_read)s",
         {"files_read": [{"file_name": private_name}]},
         RuntimeError(f"write failed for {private_name}"),
     )
+
+    class _ExpiringBatchDoc:
+        def __init__(self, inner):
+            object.__setattr__(self, "_inner", inner)
+            object.__setattr__(self, "_expired", False)
+
+        def expire(self):
+            object.__setattr__(self, "_expired", True)
+
+        def reload(self):
+            object.__setattr__(self, "_expired", False)
+
+        def __getattr__(self, name):
+            if object.__getattribute__(self, "_expired"):
+                raise RuntimeError(f"Accessed expired ORM attribute '{name}' after rollback")
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+        def __setattr__(self, name, value):
+            setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    batch_doc = _ExpiringBatchDoc(raw_batch_doc)
+    batch.documents = [batch_doc]
 
     class _FailingCommitDB:
         def __init__(self):
@@ -1671,10 +1693,12 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
             if model is processor.Batch:
                 return batch
             if model is processor.BatchDocument:
+                batch_doc.reload()
                 return batch_doc
             return None
 
         def refresh(self, _obj, **_kwargs):
+            batch_doc.reload()
             return None
 
         def commit(self):
@@ -1685,7 +1709,8 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
         def rollback(self):
             self.rollbacks += 1
             if self.commit_count >= 1:
-                batch_doc.status = BatchDocumentStatus.PROCESSING
+                raw_batch_doc.status = BatchDocumentStatus.PROCESSING
+            batch_doc.expire()
 
     db = _FailingCommitDB()
 
@@ -1733,6 +1758,49 @@ def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeyp
         assert private_name not in str(reported_exc)
         assert private_name not in str(reported_kwargs)
     assert private_name not in caplog.text
+
+
+def test_execute_flow_for_document_does_not_log_raw_sqlalchemy_params(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    private_name = "private_flow_table_s7.xlsx"
+    db_exc = OperationalError(
+        "SELECT * FROM pdf_document_files WHERE display_name = %(name)s",
+        {"name": private_name},
+        RuntimeError(f"query failed for {private_name}"),
+    )
+
+    async def _failing_flow(**_kwargs):
+        if False:
+            yield {}
+        raise db_exc
+
+    published = []
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", _failing_flow)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda _bid, evt: published.append(evt)),
+    )
+    monkeypatch.setattr("src.lib.context.set_current_user_id", lambda _uid: None)
+    monkeypatch.setattr("src.lib.context.set_current_session_id", lambda _sid: None)
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
+
+    with pytest.raises(OperationalError):
+        asyncio.run(
+            processor._execute_flow_for_document(
+                flow=SimpleNamespace(name="Batch Flow"),
+                document_id=str(uuid4()),
+                cognito_sub="auth-sub",
+                batch_id=str(uuid4()),
+                active_groups=[],
+                db_user_id=7,
+            )
+        )
+
+    assert "OperationalError" in caplog.text
+    assert private_name not in caplog.text
+    assert published and private_name not in str(published)
 
 
 @pytest.mark.parametrize("outcome_mode", ["review_pending", "completed"])

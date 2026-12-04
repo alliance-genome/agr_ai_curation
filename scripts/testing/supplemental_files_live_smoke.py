@@ -2743,20 +2743,21 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 checks=checks,
             )
 
+            batch_documents = [
+                {
+                    "document_id": primary_doc_id,
+                    "selected_file_ids": [_viewer_file_id(f) for f in ready_viewer_files],
+                },
+                {
+                    "document_id": secondary_doc_id,
+                    "selected_file_ids": [_viewer_file_id(f) for f in sec_ready_files],
+                },
+            ]
             batch_id = dev_smoke.create_batch(
                 base_url=base_url,
                 headers=headers,
                 flow_id=batch_flow_id,
-                documents=[
-                    {
-                        "document_id": primary_doc_id,
-                        "selected_file_ids": [_viewer_file_id(f) for f in ready_viewer_files],
-                    },
-                    {
-                        "document_id": secondary_doc_id,
-                        "selected_file_ids": [_viewer_file_id(f) for f in sec_ready_files],
-                    },
-                ],
+                documents=batch_documents,
                 checks=checks,
             )
             evidence["resources"]["batch_id"] = batch_id
@@ -2834,7 +2835,11 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
 
             evidence["stages"]["stage5_batch"] = {
                 "skipped": False,
-                "batch_reading_scope": "main_file_only (KANBAN-2133)",
+                "batch_reading_scope": "selected_files",
+                "selected_file_ids_by_document": {
+                    entry["document_id"]: list(entry["selected_file_ids"])
+                    for entry in batch_documents
+                },
                 "secondary_document_id": secondary_doc_id,
                 "secondary_supplement_file_id": sec_supp_file_id,
                 "secondary_total_chunks": sec_total_chunks,

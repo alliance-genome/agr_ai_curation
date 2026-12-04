@@ -14,11 +14,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from .auth import get_auth_dependency
 from ..lib.http_errors import raise_sanitized_http_exception
+from ..lib.observability.runtime import sanitized_runtime_error
 from ..lib.batch.service import BatchService, BatchValidationError
 from ..lib.batch.download import prepare_batch_zip
 from ..lib.batch.summaries import BatchFilter, BatchQueryError, terminal_summaries, lookup_summaries
@@ -132,6 +134,18 @@ async def create_batch(
         )
     except BatchValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        safe_error = sanitized_runtime_error(
+            f"Batch creation persistence failed ({type(exc).__name__})"
+        )
+        raise_sanitized_http_exception(
+            logger,
+            status_code=500,
+            detail="Failed to create batch",
+            log_message=f"Database error creating batch ({type(exc).__name__})",
+            exc=safe_error,
+        )
 
     # Start background processing
     logger.info("Starting background task for batch_id=%s", batch.id)
