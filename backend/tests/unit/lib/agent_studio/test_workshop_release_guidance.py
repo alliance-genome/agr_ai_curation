@@ -291,23 +291,82 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         "supplement conversion wait lasts up to 3 hours (polling every 60 s after the main paper becomes ready)",
         "DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT",
         "View Details -> Files",
+        "Upload file in View Details -> Files",
+        '"Also save to ABC"',
         '"Delete this paper?"',
-        "batch runs read the main file only",
-        "benchmark snapshots refuse supplement evidence",
+        "Reading scope, batches, and benchmarks",
+        "Now reading: (reading_changed)",
+        '"Set for all papers"',
+        "BATCH_MAX_PARALLEL_PAPERS",
+        "MAX_PARALLEL_VALIDATORS",
+        "Benchmark snapshots still refuse supplement evidence.",
         "500 rows at a time",
         "p.Tyr318*",
         "w_1118",
         "<UAS:GFP>",
+        "verified page_provenance sidecar matching the PDF",
         "hides its false page 1",
         "determined it by bookkeeping",
         "DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES",
-        "when literature importing is enabled, unmatched uploaded papers show Not linked to ABC Literature",
+        "Documents -> Library -> View Details -> Source",
         "Unlink appears only after a curator-created link exists.",
-        "get_trace_summary lists files_read",
+        "get_trace_summary reports reading_scope and selected_file_ids alongside files_read",
+        'inspect_saved_studio_resource(action="recent_batches")',
+        'inspect_saved_studio_resource(action="batch", batch_id=...)',
         "extraction.files_read events",
         "evidence.unrecorded_records_dropped",
     ):
         assert phrase in result["content"]
+
+
+def test_v0130_studio_prompts_and_docs_parity():
+    import yaml
+
+    template = (ROOT / "packages/alliance/config/agent_studio_system_prompt.md").read_text(encoding="utf-8")
+    domain_envelopes = _alliance_guide("domain_envelopes")
+    assert "XML, Office/text files, or converted PDFs without verified page provenance" in domain_envelopes
+    assert "omit page when the file has no real page numbers (such as converted text)." not in domain_envelopes
+
+    paper_files = _alliance_guide("paper_files_and_supplements")
+    assert "batch runs read the main file only" not in paper_files
+    assert "Manually uploaded PDFs cannot add files from ABC." not in paper_files
+    assert "converted-text files (ABC XML, Word, Excel, or converted text) have no real pages" not in paper_files
+    assert "Reading file selection in Chat, Flows, or Batches, manual supplement upload" in template
+
+    domain_workflows = _alliance_guide("domain_workflows")
+    for phrase in (
+        "Gene expression topic tag:",
+        "ATP:0000041",
+        "disease-model-only",
+        "splicing-only",
+        "nothing is written to ABC in v0.13.0",
+    ):
+        assert phrase in domain_workflows
+
+    for topic_id in ("trace_investigation", "trace_and_log_tools"):
+        topic_text = _alliance_guide(topic_id)
+        assert "`reading_scope`" in topic_text
+        assert "`selected_file_ids`" in topic_text
+        assert "`files_read`" in topic_text
+
+    limits_guide = _alliance_guide("tool_discovery_and_limits")
+    assert "unified server-configured per-paper wall-clock and USD safety limit" in limits_guide
+    assert "retired per-specialist deadline" in limits_guide
+
+    prompt_builder_src = (
+        ROOT / "backend/src/lib/agent_studio/prompt_builder.py"
+    ).read_text(encoding="utf-8")
+    assert "fixed columns or export execution mode, or Curation window layout, or fixing a stale output layout" in prompt_builder_src
+
+    topic_docs = yaml.safe_load(
+        (ROOT / "packages/alliance/agents/gene_expression_topic_tag/docs.yaml").read_text(encoding="utf-8")
+    )
+    assert "ATP:0000041" in topic_docs["summary"]
+    limitations_text = "\n".join(topic_docs["limitations"])
+    assert "disease-model-only" in limitations_text
+    assert "splicing-only" in limitations_text
+    assert "Documents -> Library -> View Details -> Source" in limitations_text
+    assert "cannot be submitted to ABC until then" not in limitations_text
 
 
 def test_v0120_studio_readiness_updates_cover_writers_stopped_review_and_document_rules():

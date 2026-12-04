@@ -75,6 +75,15 @@ def serialize_chat_history_session(record: ChatSessionRecord) -> Dict[str, Any]:
         "title": record.title,
         "generated_title": record.generated_title,
         "active_document_id": str(record.active_document_id) if record.active_document_id else None,
+        "reading_customized": bool(record.reading_customized),
+        "reading_document_id": (
+            str(record.reading_document_id) if record.reading_document_id is not None else None
+        ),
+        "reading_file_ids": (
+            [str(file_id) for file_id in record.reading_file_ids]
+            if record.reading_file_ids is not None
+            else None
+        ),
         "created_at": record.created_at.isoformat(),
         "updated_at": record.updated_at.isoformat(),
         "last_message_at": record.last_message_at.isoformat() if record.last_message_at else None,

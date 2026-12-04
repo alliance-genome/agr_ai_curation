@@ -1,5 +1,5 @@
 # Curator-facing documentation for the Gene Expression Topic Tag Agent.
-summary: "Reads a paper and proposes whether it has data for the topic \"gene expression in wild type\", with its reasoning and the supporting passages, for a curator to sign off. Accepted topic tags can be downloaded from the review workspace as plain JSON or TSV."
+summary: "Reads a paper and proposes whether it has data for the topic \"gene expression in wild type\" (ATP:0000041), with its reasoning and the supporting passages, for a curator to sign off. Accepted topic tags can be downloaded from the review workspace as plain JSON or TSV."
 capabilities:
   - name: "Paper-level topic decision"
     description: "Decides whether the paper reports its own results on gene expression in wild-type organisms. A paper without that data gets a negated proposal, so the answer is recorded either way."
@@ -18,7 +18,7 @@ avoid_when:
   - "When there is no loaded paper, since it cannot work from chat text alone."
 limitations:
   - "Covers one topic, gene expression in wild type, and assigns the proposal to the curator's sole active Alliance MOD group."
-  - "Looks for low-throughput results on where or when genes or proteins are expressed in wild type, including locations inside a cell. Borderline findings get a positive proposal with an explanation. High-throughput surveys, changes in level alone, mutant-only results, and known patterns shown only as controls or markers do not qualify on their own. WormBase proposals cover C. elegans."
+  - "Looks for low-throughput results on where or when genes or proteins are expressed in wild type, including locations inside a cell. Borderline findings get a positive proposal with an explanation. High-throughput surveys, changes in level alone, mutant-only or disease-model-only results, splicing-only results, and known patterns shown only as controls or markers do not qualify on their own. WormBase proposals cover C. elegans."
   - "Proposes one tag per paper."
-  - "A paper uploaded directly, rather than imported from ABC, may have no ABC reference. A curator can link it on the review screen, and it cannot be submitted to ABC until then."
+  - "A paper uploaded directly, rather than imported from ABC, may have no ABC reference. A curator can link it in Documents -> Library -> View Details -> Source or on the review screen so the paper's ABC reference ID is included in JSON exports."
   - "Nothing is written to ABC by this agent."

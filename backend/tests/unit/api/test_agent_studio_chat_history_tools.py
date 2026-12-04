@@ -722,3 +722,63 @@ def test_handle_tool_call_get_chat_turn_same_turn_returns_only_persisted_rows(mo
     assert result["messages"][0]["fields"]["content"]["length"] == len(
         "Current same-turn request already persisted."
     )
+
+
+def test_serialize_chat_history_session_exposes_reading_selection_fields():
+    from uuid import uuid4
+    from src.lib.agent_studio.chat_session import serialize_chat_history_session
+
+    default_record = _session_record(
+        session_id="sess-default",
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    default_serialized = serialize_chat_history_session(default_record)
+    assert default_serialized["reading_customized"] is False
+    assert default_serialized["reading_document_id"] is None
+    assert default_serialized["reading_file_ids"] is None
+
+    doc_uuid = uuid4()
+    file_a = uuid4()
+    file_b = str(uuid4())
+    custom_record = ChatSessionRecord(
+        session_id="sess-custom",
+        user_auth_sub="auth-sub-1",
+        title="Custom Reading",
+        generated_title=None,
+        active_document_id=doc_uuid,
+        reading_customized=True,
+        reading_document_id=doc_uuid,
+        reading_file_ids=(file_a, file_b),  # type: ignore[arg-type]
+        created_at=datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        last_message_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        deleted_at=None,
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    custom_serialized = serialize_chat_history_session(custom_record)
+    assert custom_serialized["active_document_id"] == str(doc_uuid)
+    assert custom_serialized["reading_customized"] is True
+    assert custom_serialized["reading_document_id"] == str(doc_uuid)
+    assert custom_serialized["reading_file_ids"] == [str(file_a), file_b]
+    assert isinstance(custom_serialized["reading_file_ids"], list)
+    assert all(isinstance(item, str) for item in custom_serialized["reading_file_ids"])
+
+
+def test_chat_and_trace_summary_tool_descriptions_surface_reading_fields():
+    from src.api.agent_studio_opus_tools import (
+        GET_CHAT_CONVERSATION_TOOL,
+        GET_TRACE_SUMMARY_TOOL,
+    )
+
+    conv_desc = GET_CHAT_CONVERSATION_TOOL["description"]
+    for token in (
+        "reading_customized",
+        "reading_document_id",
+        "reading_file_ids",
+        "reading_changed",
+    ):
+        assert token in conv_desc
+
+    trace_desc = GET_TRACE_SUMMARY_TOOL["description"]
+    for token in ("reading_scope", "selected_file_ids", "files_read", "tool_calls_rollup"):
+        assert token in trace_desc
