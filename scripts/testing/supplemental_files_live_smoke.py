@@ -2715,17 +2715,12 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                     f"Secondary probe {sec_probe.probe_term!r} unexpectedly appeared in main source_markdown",
                 )
 
-            # NOTE (v0.12.0 / KANBAN-2133): Batches intentionally run under
-            # `ReadingScope.MAIN_FILE_ONLY` in `backend/src/lib/batch/processor.py`
-            # (supplements-in-batches is tracked separately in KANBAN-2133).
-            # Reuse `dev_smoke.build_batch_plumbing_flow_definition("json")` here
-            # to verify that multi-file papers with attached supplements complete
-            # 2/2 cleanly through POST /api/batches and produce valid JSON ZIP
-            # payloads. When KANBAN-2133 enables supplements in batches, upgrade
-            # this stage to assert supplemental file_id quotes in batch outputs.
+            # KANBAN-2133: Submit explicit per-paper selected_file_ids for both
+            # multi-file papers and verify 2/2 complete cleanly through POST /api/batches
+            # and produce valid JSON ZIP payloads.
             print_step(
                 "Stage 5: Creating, validating, and running two-document batch on papers with "
-                "attached supplements (ReadingScope.MAIN_FILE_ONLY per KANBAN-2133)"
+                "attached supplements (explicit per-paper selected_file_ids per KANBAN-2133)"
             )
             batch_flow_id = dev_smoke.create_flow(
                 base_url=base_url,
@@ -2733,7 +2728,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 name=f"Supplemental Smoke Batch {uuid4().hex[:8]}",
                 description=(
                     "Temporary live smoke batch flow verifying papers with attached supplements "
-                    "under v0.12.0 MAIN_FILE_ONLY batch scope"
+                    "using explicit per-paper selected_file_ids"
                 ),
                 flow_definition=dev_smoke.build_batch_plumbing_flow_definition("json"),
                 checks=checks,
@@ -2752,7 +2747,16 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 base_url=base_url,
                 headers=headers,
                 flow_id=batch_flow_id,
-                document_ids=[primary_doc_id, secondary_doc_id],
+                documents=[
+                    {
+                        "document_id": primary_doc_id,
+                        "selected_file_ids": [_viewer_file_id(f) for f in ready_viewer_files],
+                    },
+                    {
+                        "document_id": secondary_doc_id,
+                        "selected_file_ids": [_viewer_file_id(f) for f in sec_ready_files],
+                    },
+                ],
                 checks=checks,
             )
             evidence["resources"]["batch_id"] = batch_id

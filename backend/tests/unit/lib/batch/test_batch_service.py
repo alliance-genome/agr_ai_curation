@@ -269,9 +269,13 @@ class TestCreateBatchMocked:
         mock_db.refresh.side_effect = lambda x: None
         mock_db.scalars.return_value.all.return_value = [doc_id for doc_id, _ in docs_and_files]
         mock_db.execute.return_value.all.return_value = [
-            SimpleNamespace(document_id=doc_id, id=file_id)
+            SimpleNamespace(
+                document_id=doc_id,
+                id=file_id,
+                display_name=f"file-{idx}.pdf",
+            )
             for doc_id, file_ids in docs_and_files
-            for file_id in file_ids
+            for idx, file_id in enumerate(file_ids)
         ]
         return mock_db
 
@@ -313,12 +317,18 @@ class TestCreateBatchMocked:
         assert [doc.position for doc in batch_docs] == [0, 1, 2]
         assert batch_docs[0].status == BatchDocumentStatus.PENDING
         assert batch_docs[0].selected_file_ids == [str(f1a), str(f1b)]
+        assert batch_docs[0].selected_file_names == {
+            str(f1a): "file-0.pdf",
+            str(f1b): "file-1.pdf",
+        }
         assert batch_docs[0].skip_reason is None
         assert batch_docs[1].status == BatchDocumentStatus.SKIPPED
         assert batch_docs[1].selected_file_ids == []
+        assert batch_docs[1].selected_file_names == {}
         assert batch_docs[1].skip_reason == DEFAULT_SKIP_REASON
         assert batch_docs[2].status == BatchDocumentStatus.PENDING
         assert batch_docs[2].selected_file_ids == [str(f3a)]
+        assert batch_docs[2].selected_file_names == {str(f3a): "file-0.pdf"}
 
     def test_create_batch_rejects_all_skipped_documents(self):
         doc1, doc2 = uuid4(), uuid4()

@@ -103,7 +103,7 @@ class BatchService:
         self,
         user_id: int,
         documents: Sequence[BatchDocumentInput],
-    ) -> list[tuple[UUID, list[str]]]:
+    ) -> list[tuple[UUID, list[str], dict[str, str]]]:
         """Validate document ownership, file readiness, and runnable-document invariants."""
         if not documents:
             raise BatchValidationError("At least one document is required")
@@ -116,13 +116,8 @@ class BatchService:
             else:
                 seen_doc_ids.add(item.document_id)
         if duplicate_doc_ids:
-            suffix = (
-                f" and {len(duplicate_doc_ids) - 5} more"
-                if len(duplicate_doc_ids) > 5
-                else ""
-            )
             raise BatchValidationError(
-                f"Duplicate document IDs in batch request: {', '.join(duplicate_doc_ids[:5])}{suffix}"
+                f"Duplicate document IDs in batch request: {', '.join(sorted(set(duplicate_doc_ids)))}"
             )
 
         requested_doc_ids = [item.document_id for item in documents]
@@ -162,7 +157,11 @@ class BatchService:
             )
         )
         ready_rows = self.db.execute(
-            select(PDFDocumentFile.document_id, PDFDocumentFile.id)
+            select(
+                PDFDocumentFile.document_id,
+                PDFDocumentFile.id,
+                PDFDocumentFile.display_name,
+            )
             .join(PDFDocument, PDFDocument.id == PDFDocumentFile.document_id)
             .where(
                 PDFDocumentFile.document_id.in_(requested_doc_ids),
@@ -178,19 +177,21 @@ class BatchService:
             )
         ).all()
 
-        ready_by_doc: dict[UUID, list[UUID]] = defaultdict(list)
+        ready_by_doc: dict[UUID, list[tuple[UUID, str]]] = defaultdict(list)
         for row in ready_rows:
-            ready_by_doc[row.document_id].append(row.id)
+            ready_by_doc[row.document_id].append(
+                (row.id, str(getattr(row, "display_name", "") or ""))
+            )
 
         invalid_file_ids: list[str] = []
-        prepared: list[tuple[UUID, list[str]]] = []
+        prepared: list[tuple[UUID, list[str], dict[str, str]]] = []
         for item in documents:
             requested_for_doc = list(dict.fromkeys(item.selected_file_ids))
             if not requested_for_doc:
-                prepared.append((item.document_id, []))
+                prepared.append((item.document_id, [], {}))
                 continue
             ordered_ready = ready_by_doc.get(item.document_id, [])
-            ready_set = set(ordered_ready)
+            ready_set = {file_id for file_id, _name in ordered_ready}
             missing_for_doc = [
                 str(file_id)
                 for file_id in requested_for_doc
@@ -202,20 +203,20 @@ class BatchService:
             requested_set = set(requested_for_doc)
             canonical_selected = [
                 str(file_id)
-                for file_id in ordered_ready
+                for file_id, _name in ordered_ready
                 if file_id in requested_set
             ]
-            prepared.append((item.document_id, canonical_selected))
+            selected_names = {
+                str(file_id): display_name
+                for file_id, display_name in ordered_ready
+                if file_id in requested_set and display_name
+            }
+            prepared.append((item.document_id, canonical_selected, selected_names))
 
         if invalid_file_ids:
-            suffix = (
-                f" and {len(invalid_file_ids) - 5} more"
-                if len(invalid_file_ids) > 5
-                else ""
-            )
             raise BatchValidationError(
                 "Selected files are not ready or do not belong to the requested documents: "
-                f"{', '.join(invalid_file_ids[:5])}{suffix}"
+                f"{', '.join(sorted(set(invalid_file_ids)))}"
             )
 
         return prepared
@@ -243,7 +244,7 @@ class BatchService:
                 or if all documents have empty selected_file_ids.
         """
         prepared = self._validate_and_prepare_documents(user_id, documents)
-        skipped_count = sum(1 for _doc_id, selected in prepared if not selected)
+        skipped_count = sum(1 for _doc_id, selected, _names in prepared if not selected)
 
         logger.info(
             "Creating batch: user_id=%s, flow_id=%s, doc_count=%d, skipped_count=%d",
@@ -265,7 +266,7 @@ class BatchService:
         self.db.flush()  # Get batch.id for foreign key
 
         # Create batch document records
-        for position, (doc_id, selected_file_ids) in enumerate(prepared):
+        for position, (doc_id, selected_file_ids, selected_file_names) in enumerate(prepared):
             is_skipped = not selected_file_ids
             batch_doc = BatchDocument(
                 batch_id=batch.id,
@@ -277,6 +278,7 @@ class BatchService:
                     else BatchDocumentStatus.PENDING
                 ),
                 selected_file_ids=selected_file_ids,
+                selected_file_names=selected_file_names,
                 files_read=None,
                 skip_reason=DEFAULT_SKIP_REASON if is_skipped else None,
             )
@@ -453,6 +455,8 @@ class BatchService:
                 error_message="Batch cancelled; saved extraction and review history are retained",
                 processed_at=datetime.now(timezone.utc)))
         batch = self.db.get(Batch, batch_id)
+        if batch is not None:
+            self.db.expire(batch)
         self.recompute_batch_counters(batch)
 
     def cancel_running_batch_for_lease(

@@ -656,7 +656,7 @@ async def test_canonical_batch_processes_two_documents_serially_without_replay(
     from src.lib.flows import executor
     from src.models.sql.batch import Batch, BatchDocument, BatchDocumentStatus, BatchStatus
     from src.models.sql.curation_flow import CurationFlow
-    from src.models.sql.pdf_document import PDFDocument
+    from src.models.sql.pdf_document import FILE_STATUS_READY, PDFDocument, PDFDocumentFile
     from src.models.sql.file_output import FileOutput
     from src.lib.curation_workspace.models import CurationExtractionResultRecord
     from agr_ai_curation_alliance.tools import weaviate_search
@@ -723,8 +723,25 @@ async def test_canonical_batch_processes_two_documents_serially_without_replay(
         batch_id = batch.id
         batch_catalog_agents.batch_id = batch_id
         for position, document_id in enumerate(document_ids):
-            db.add(BatchDocument(batch_id=batch_id, document_id=UUID(document_id),
-                position=position, status=BatchDocumentStatus.PENDING))
+            main_file = db.scalars(
+                select(PDFDocumentFile)
+                .where(
+                    PDFDocumentFile.document_id == UUID(document_id),
+                    PDFDocumentFile.status == FILE_STATUS_READY,
+                )
+                .order_by(PDFDocumentFile.tab_order.asc(), PDFDocumentFile.id.asc())
+            ).first()
+            assert main_file is not None
+            db.add(
+                BatchDocument(
+                    batch_id=batch_id,
+                    document_id=UUID(document_id),
+                    position=position,
+                    status=BatchDocumentStatus.PENDING,
+                    selected_file_ids=[str(main_file.id)],
+                    selected_file_names={str(main_file.id): main_file.display_name},
+                )
+            )
 
     await asyncio.to_thread(processor.process_batch_task, batch_id)
     with store.SessionLocal() as db:

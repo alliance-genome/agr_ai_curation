@@ -287,9 +287,26 @@ def test_live_batch_processing_two_pdfs_openai(monkeypatch: pytest.MonkeyPatch):
             validate_payload = validate_resp.json()
             assert validate_payload.get("valid") is True, validate_payload
 
+            batch_documents = []
+            for doc_id in uploaded_doc_ids:
+                files_resp = live_client.get(
+                    f"/api/pdf-viewer/documents/{doc_id}/files",
+                    headers=headers,
+                )
+                assert files_resp.status_code == 200, files_resp.text
+                ready_file_ids = [
+                    str(entry["file_id"])
+                    for entry in (files_resp.json().get("files") or [])
+                    if str(entry.get("status") or "").lower() == "ready" and entry.get("file_id")
+                ]
+                assert ready_file_ids, files_resp.text
+                batch_documents.append(
+                    {"document_id": doc_id, "selected_file_ids": ready_file_ids}
+                )
+
             create_batch_resp = live_client.post(
                 "/api/batches",
-                json={"flow_id": flow_id, "document_ids": uploaded_doc_ids},
+                json={"flow_id": flow_id, "documents": batch_documents},
                 headers=headers,
             )
             assert create_batch_resp.status_code == 201, create_batch_resp.text

@@ -1044,6 +1044,13 @@ def _install_full_mock_backend(monkeypatch, smoke, *, fail_cleanup_doc_id: str |
         if method == "GET" and url.endswith(f"/api/flows/{batch_flow_id}/validate-batch"):
             return resp(200, {"valid": True})
         if method == "POST" and url.endswith("/api/batches"):
+            assert "document_ids" not in (json_body or {})
+            docs_payload = (json_body or {}).get("documents")
+            assert isinstance(docs_payload, list) and len(docs_payload) == 2
+            assert docs_payload[0]["document_id"] == doc1_id
+            assert docs_payload[0]["selected_file_ids"]
+            assert docs_payload[1]["document_id"] == doc2_id
+            assert docs_payload[1]["selected_file_ids"]
             return resp(201, {"id": batch_id})
         if method == "GET" and url.endswith(f"/api/batches/{batch_id}"):
             return resp(

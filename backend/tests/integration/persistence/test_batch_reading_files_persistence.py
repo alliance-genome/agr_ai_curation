@@ -298,7 +298,7 @@ def test_migration_f2133_schema_enum_constraints_and_forward_only_downgrade(alem
     assert "skipped_documents" in batch_cols
 
     doc_cols = {col["name"] for col in inspector.get_columns("batch_documents")}
-    assert {"selected_file_ids", "files_read", "skip_reason"} <= doc_cols
+    assert {"selected_file_ids", "selected_file_names", "files_read", "skip_reason"} <= doc_cols
 
     with SessionLocal() as db:
         enum_values = set(
@@ -338,6 +338,7 @@ def test_migration_f2133_schema_enum_constraints_and_forward_only_downgrade(alem
                     position=0,
                     status=BatchDocumentStatus.PENDING,
                     selected_file_ids=None,
+                    selected_file_names=None,
                     files_read=None,
                 )
             )
@@ -346,17 +347,24 @@ def test_migration_f2133_schema_enum_constraints_and_forward_only_downgrade(alem
         with SessionLocal() as db:
             sql_nulls = db.execute(
                 text(
-                    "SELECT selected_file_ids IS NULL, files_read IS NULL "
+                    "SELECT selected_file_ids IS NULL, selected_file_names IS NULL, files_read IS NULL "
                     "FROM batch_documents WHERE id = :id"
                 ),
                 {"id": doc_row_id},
             ).one()
-            assert sql_nulls == (True, True)
+            assert sql_nulls == (True, True, True)
 
         with SessionLocal() as db:
             row = db.get(BatchDocument, doc_row_id)
             assert row is not None
             row.selected_file_ids = {"not": "an-array"}  # type: ignore[assignment]
+            with pytest.raises(IntegrityError):
+                db.flush()
+            db.rollback()
+
+            row = db.get(BatchDocument, doc_row_id)
+            assert row is not None
+            row.selected_file_names = ["not", "an", "object"]  # type: ignore[assignment]
             with pytest.raises(IntegrityError):
                 db.flush()
             db.rollback()
@@ -561,6 +569,10 @@ def test_processor_enforces_selected_scope_persists_files_read_and_streams_sse(
 
     assert batch_status_evt["skipped_documents"] == 1
     assert batch_complete_evt["skipped_documents"] == 1
+    assert batch_status_evt["document_provenance"][str(f["doc_a"])]["selected_file_ids"] == [str(f["supp1_a"])]
+    assert batch_status_evt["document_provenance"][str(f["doc_b"])]["skip_reason"] == DEFAULT_SKIP_REASON
+    assert batch_complete_evt["document_provenance"][str(f["doc_a"])]["files_read"][0]["file_id"] == str(f["supp1_a"])
+    assert batch_complete_evt["document_provenance"][str(f["doc_b"])]["status"] == "skipped"
     assert doc_events[str(f["doc_a"])]["selected_file_ids"] == [str(f["supp1_a"])]
     assert doc_events[str(f["doc_a"])]["files_read"][0]["file_id"] == str(f["supp1_a"])
     assert doc_events[str(f["doc_a"])]["skip_reason"] is None
@@ -662,3 +674,223 @@ def test_processor_review_stop_persists_files_read_and_removed_file_fails_cleanl
         assert doc_a_row.files_read is None
         assert "Table S1.xlsx" in (doc_a_row.error_message or "")
         assert "removed" in (doc_a_row.error_message or "")
+
+
+def test_physically_deleted_file_still_names_removed_file_and_failed_plus_skipped_completes(
+    batch_reading_fixture,
+    monkeypatch,
+):
+    """Physical deletion of a PDFDocumentFile row names the file via selected_file_names; 1 failed + 1 skipped completes."""
+    f = batch_reading_fixture
+
+    with SessionLocal() as db:
+        batch = BatchService(db).create_batch(
+            user_id=f["owner_id"],
+            flow_id=f["flow_id"],
+            documents=[
+                BatchDocumentInput(
+                    document_id=f["doc_a"],
+                    selected_file_ids=[f["main_a"], f["supp1_a"]],
+                ),
+                BatchDocumentInput(document_id=f["doc_b"], selected_file_ids=[]),
+            ],
+            active_group_ids=[],
+        )
+        f["created_batch_ids"].append(batch.id)
+        batch_id = batch.id
+
+        # Physically delete supp1_a (matching file_removal.py completed removal).
+        supp_row = db.get(PDFDocumentFile, f["supp1_a"])
+        assert supp_row is not None
+        db.delete(supp_row)
+        db.commit()
+
+    monkeypatch.setattr(
+        "src.lib.flows.executor.execute_flow",
+        lambda **_kwargs: pytest.fail("Flow must not execute when a selected file was deleted"),
+    )
+
+    processor.process_batch_task(batch_id)
+
+    with SessionLocal() as db:
+        reloaded = BatchService(db).get_batch(batch_id, f["owner_id"])
+        assert reloaded is not None
+        assert reloaded.status == BatchStatus.COMPLETED
+        assert reloaded.total_documents == 2
+        assert reloaded.completed_documents == 0
+        assert reloaded.failed_documents == 1
+        assert reloaded.skipped_documents == 1
+        assert reloaded.documents[0].status == BatchDocumentStatus.FAILED
+        assert "'Table S1.xlsx' (removed)" in (reloaded.documents[0].error_message or "")
+        assert reloaded.documents[1].status == BatchDocumentStatus.SKIPPED
+        assert reloaded.documents[1].skip_reason == DEFAULT_SKIP_REASON
+
+
+def test_cancel_batch_preserves_skipped_rows_and_counter(batch_reading_fixture):
+    f = batch_reading_fixture
+
+    with SessionLocal() as db:
+        service = BatchService(db)
+        batch = service.create_batch(
+            user_id=f["owner_id"],
+            flow_id=f["flow_id"],
+            documents=[
+                BatchDocumentInput(document_id=f["doc_a"], selected_file_ids=[f["main_a"]]),
+                BatchDocumentInput(document_id=f["doc_b"], selected_file_ids=[]),
+            ],
+            active_group_ids=[],
+        )
+        f["created_batch_ids"].append(batch.id)
+
+        cancelled = service.cancel_batch(batch.id, f["owner_id"])
+        assert cancelled is not None
+        assert cancelled.status == BatchStatus.CANCELLED
+        assert cancelled.skipped_documents == 1
+        assert cancelled.completed_documents == 0
+        assert cancelled.failed_documents == 0
+        assert cancelled.documents[0].status == BatchDocumentStatus.PENDING
+        assert cancelled.documents[1].status == BatchDocumentStatus.SKIPPED
+        assert cancelled.documents[1].skip_reason == DEFAULT_SKIP_REASON
+        batch_id = batch.id
+
+    with SessionLocal() as verify_db:
+        persisted = BatchService(verify_db).get_batch(batch_id, f["owner_id"])
+        assert persisted is not None
+        assert persisted.status == BatchStatus.CANCELLED
+        assert persisted.skipped_documents == 1
+        assert persisted.documents[1].status == BatchDocumentStatus.SKIPPED
+
+
+def test_migration_f2133_backfills_pending_rows_in_active_batches_only():
+    import importlib.util
+    import os
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine
+
+    migration_path = (
+        Path(__file__).resolve().parents[3]
+        / "alembic"
+        / "versions"
+        / "f2133a1b2c3d_add_batch_reading_files_and_skipped_status.py"
+    )
+    spec = importlib.util.spec_from_file_location("f2133_backfill_test", migration_path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    schema_name = f"batch_f2133_backfill_{uuid4().hex}"
+    test_engine = create_engine(os.environ["DATABASE_URL"])
+    active_batch_id = uuid4()
+    completed_batch_id = uuid4()
+    doc_active_id = uuid4()
+    doc_done_id = uuid4()
+    main_active_file_id = uuid4()
+    main_done_file_id = uuid4()
+    active_pending_row = uuid4()
+    active_completed_row = uuid4()
+    completed_batch_row = uuid4()
+
+    try:
+        with test_engine.connect() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+            conn.commit()
+            try:
+                conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TYPE batchstatus AS ENUM ('pending', 'running', 'completed', 'cancelled');
+                        CREATE TYPE batchdocumentstatus AS ENUM (
+                            'pending', 'processing', 'completed', 'failed',
+                            'review_pending', 'review_exhausted', 'interrupted'
+                        );
+                        CREATE TABLE batches (
+                            id uuid PRIMARY KEY,
+                            status batchstatus NOT NULL
+                        );
+                        CREATE TABLE batch_documents (
+                            id uuid PRIMARY KEY,
+                            batch_id uuid NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+                            document_id uuid NOT NULL,
+                            status batchdocumentstatus NOT NULL
+                        );
+                        CREATE TABLE pdf_document_files (
+                            id uuid PRIMARY KEY,
+                            document_id uuid NOT NULL,
+                            role text NOT NULL,
+                            display_name text NOT NULL,
+                            status text NOT NULL,
+                            tab_order integer NOT NULL
+                        );
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO batches (id, status) VALUES (:a, 'running'), (:c, 'completed')"
+                    ),
+                    {"a": active_batch_id, "c": completed_batch_id},
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO pdf_document_files (id, document_id, role, display_name, status, tab_order)
+                        VALUES
+                            (:f1, :d1, 'main', 'active-main.pdf', 'ready', 0),
+                            (:f2, :d2, 'main', 'done-main.pdf', 'ready', 0)
+                        """
+                    ),
+                    {
+                        "f1": main_active_file_id,
+                        "d1": doc_active_id,
+                        "f2": main_done_file_id,
+                        "d2": doc_done_id,
+                    },
+                )
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO batch_documents (id, batch_id, document_id, status)
+                        VALUES
+                            (:r1, :ba, :d1, 'pending'),
+                            (:r2, :ba, :d2, 'completed'),
+                            (:r3, :bc, :d1, 'pending')
+                        """
+                    ),
+                    {
+                        "r1": active_pending_row,
+                        "r2": active_completed_row,
+                        "r3": completed_batch_row,
+                        "ba": active_batch_id,
+                        "bc": completed_batch_id,
+                        "d1": doc_active_id,
+                        "d2": doc_done_id,
+                    },
+                )
+                conn.commit()
+
+                with Operations.context(MigrationContext.configure(conn)):
+                    migration.upgrade()
+                conn.commit()
+
+                rows = {
+                    row.id: (row.selected_file_ids, row.selected_file_names)
+                    for row in conn.execute(
+                        text(
+                            "SELECT id, selected_file_ids, selected_file_names FROM batch_documents"
+                        )
+                    )
+                }
+                assert rows[active_pending_row] == (
+                    [str(main_active_file_id)],
+                    {str(main_active_file_id): "active-main.pdf"},
+                )
+                assert rows[active_completed_row] == (None, None)
+                assert rows[completed_batch_row] == (None, None)
+            finally:
+                conn.rollback()
+                conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+                conn.commit()
+    finally:
+        test_engine.dispose()

@@ -1630,3 +1630,221 @@ def test_review_stop_captures_and_persists_files_read_from_run_trace(monkeypatch
             "invocation_ids": None,
         }
     ]
+
+
+def test_resolve_reading_scope_names_physically_deleted_file_from_selected_file_names():
+    batch, batch_doc, _flow = _build_batch_context()
+    deleted_id = uuid4()
+    batch_doc.selected_file_ids = [str(deleted_id)]
+    batch_doc.selected_file_names = {str(deleted_id): "Deleted Table S3.xlsx"}
+
+    db = Mock()
+    db.execute.side_effect = [
+        SimpleNamespace(first=lambda: SimpleNamespace(id=batch_doc.document_id, filename="paper.pdf")),
+        SimpleNamespace(all=lambda: []),
+    ]
+
+    with pytest.raises(
+        processor.BatchSelectedFileUnavailableError,
+        match=r"'Deleted Table S3\.xlsx' \(removed\)",
+    ):
+        _real_resolve_batch_document_reading_scope(db, batch, batch_doc)
+
+
+def test_db_write_error_sanitizes_bound_filenames_before_logs_and_sentry(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+
+    batch, batch_doc, flow = _build_batch_context()
+    private_name = "private_assay_table_s9.xlsx"
+    db_exc = OperationalError(
+        "UPDATE batch_documents SET files_read = %(files_read)s",
+        {"files_read": [{"file_name": private_name}]},
+        RuntimeError(f"write failed for {private_name}"),
+    )
+
+    class _FailingCommitDB:
+        def __init__(self):
+            self.commit_count = 0
+            self.rollbacks = 0
+
+        def get(self, model, _identifier):
+            if model is processor.Batch:
+                return batch
+            if model is processor.BatchDocument:
+                return batch_doc
+            return None
+
+        def refresh(self, _obj, **_kwargs):
+            return None
+
+        def commit(self):
+            self.commit_count += 1
+            if self.commit_count >= 2:
+                raise db_exc
+
+        def rollback(self):
+            self.rollbacks += 1
+            if self.commit_count >= 1:
+                batch_doc.status = BatchDocumentStatus.PROCESSING
+
+    db = _FailingCommitDB()
+
+    async def _fake_execute_flow_for_document(**_kwargs):
+        return (
+            [
+                {
+                    "file_id": "00000000-0000-0000-0000-000000000123",
+                    "filename": "result.json",
+                    "download_url": "/api/files/00000000-0000-0000-0000-000000000123/download",
+                }
+            ],
+            [],
+            "complete",
+            [],
+            None,
+            None,
+        )
+
+    sentry_calls = []
+    monkeypatch.setattr(processor, "_execute_flow_for_document", _fake_execute_flow_for_document)
+    monkeypatch.setattr(
+        processor,
+        "report_background_task_exception",
+        lambda exc, **kwargs: sentry_calls.append((exc, kwargs)),
+    )
+    caplog.set_level(logging.ERROR, logger=processor.logger.name)
+
+    processor._process_claimed_document(
+        db=db,
+        service=BatchService(db),
+        batch=batch,
+        batch_doc=batch_doc,
+        flow=flow,
+        cognito_sub="auth-sub",
+        lease_owner=None,
+    )
+
+    assert sentry_calls
+    for reported_exc, reported_kwargs in sentry_calls:
+        assert isinstance(reported_exc, RuntimeError)
+        assert reported_exc.__cause__ is None
+        assert reported_exc.__context__ is None
+        assert "OperationalError" in str(reported_exc)
+        assert private_name not in str(reported_exc)
+        assert private_name not in str(reported_kwargs)
+    assert private_name not in caplog.text
+
+
+@pytest.mark.parametrize("outcome_mode", ["review_pending", "completed"])
+def test_files_read_lookup_failure_preserves_saved_outcome(monkeypatch, outcome_mode, caplog):
+    db = Mock()
+    batch, document, flow = _build_batch_context()
+    private_name = "private_provenance_table_s4.xlsx"
+
+    async def execute(**_kwargs):
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-files-read-err"}}
+        if outcome_mode == "review_pending":
+            yield {
+                "type": "FLOW_FINISHED",
+                "data": {
+                    "status": "review_pending",
+                    "review_reason": "Needs curator signoff",
+                    "review_details": {"episode_id": "ep-99"},
+                },
+            }
+        else:
+            yield {
+                "type": "FLOW_FINISHED",
+                "data": {
+                    "status": "completed",
+                    "output_status": "complete",
+                    "output_branches": [
+                        {
+                            "source_node_id": "extract",
+                            "output_node_id": "format",
+                            "status": "completed",
+                            "output": {
+                                "type": "CHAT_OUTPUT_READY",
+                                "formatter_node_id": "format",
+                                "extraction_outcome": "no_results",
+                            },
+                        }
+                    ],
+                },
+            }
+
+    runtime_reports = []
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", execute)
+    monkeypatch.setattr(
+        processor,
+        "files_read_for_result",
+        Mock(side_effect=RuntimeError(f"corrupt row referencing {private_name}")),
+    )
+    monkeypatch.setattr(
+        processor,
+        "report_runtime_exception",
+        lambda exc, **kwargs: runtime_reports.append((exc, kwargs)) or True,
+    )
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
+    )
+    caplog.set_level(logging.WARNING, logger=processor.logger.name)
+
+    processor._process_single_document(db, batch, document, flow, "auth-sub")
+
+    expected_status = (
+        BatchDocumentStatus.REVIEW_PENDING
+        if outcome_mode == "review_pending"
+        else BatchDocumentStatus.COMPLETED
+    )
+    assert document.status == expected_status
+    assert document.files_read is None
+    if outcome_mode == "review_pending":
+        assert document.error_message == "Needs curator signoff"
+        assert document.review_details == {"episode_id": "ep-99"}
+    assert len(runtime_reports) == 1
+    reported_exc, reported_kwargs = runtime_reports[0]
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert private_name not in str(reported_exc)
+    assert reported_kwargs["operation"] == "capture_files_read"
+    assert private_name not in caplog.text
+
+
+def test_execute_flow_for_document_closes_generator_inside_reading_scope(monkeypatch):
+    scope_at_close = []
+    doc_id = str(uuid4())
+    file_id = str(uuid4())
+    expected_scope = SelectedFilesScope(doc_id, frozenset({file_id}))
+
+    async def _fake_execute_flow(**_kwargs):
+        try:
+            yield {"type": "FILE_READY", "details": None}
+        finally:
+            scope_at_close.append(current_reading_scope())
+
+    monkeypatch.setattr("src.lib.flows.executor.execute_flow", _fake_execute_flow)
+    monkeypatch.setattr(
+        processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr("src.lib.context.set_current_user_id", lambda _uid: None)
+    monkeypatch.setattr("src.lib.context.set_current_session_id", lambda _sid: None)
+
+    with processor.reading_scope(expected_scope):
+        with pytest.raises(processor.BatchFlowExecutionError, match="canonical result-file payload"):
+            asyncio.run(
+                processor._execute_flow_for_document(
+                    flow=SimpleNamespace(name="Batch Flow"),
+                    document_id=doc_id,
+                    cognito_sub="auth-sub",
+                    batch_id=str(uuid4()),
+                    active_groups=[],
+                    db_user_id=7,
+                )
+            )
+
+    assert scope_at_close == [expected_scope]

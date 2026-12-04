@@ -131,6 +131,9 @@ class BatchDocument(Base):
     selected_file_ids: Mapped[list[str] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
+    selected_file_names: Mapped[dict[str, str] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     files_read: Mapped[list[dict] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
@@ -148,6 +151,10 @@ class BatchDocument(Base):
         CheckConstraint(
             "selected_file_ids IS NULL OR jsonb_typeof(selected_file_ids) = 'array'",
             name="ck_batch_documents_selected_file_ids_array",
+        ),
+        CheckConstraint(
+            "selected_file_names IS NULL OR jsonb_typeof(selected_file_names) = 'object'",
+            name="ck_batch_documents_selected_file_names_object",
         ),
         CheckConstraint(
             "files_read IS NULL OR jsonb_typeof(files_read) = 'array'",

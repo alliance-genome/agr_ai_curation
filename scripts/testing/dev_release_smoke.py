@@ -2499,19 +2499,58 @@ def validate_batch_flow(
     return response.json_body
 
 
+def get_ready_document_file_ids(
+    *,
+    base_url: str,
+    headers: Dict[str, str],
+    document_id: str,
+    checks: list[Dict[str, Any]],
+) -> list[str]:
+    response = http_request(
+        "GET",
+        f"{base_url}/api/pdf-viewer/documents/{urllib.parse.quote(document_id)}/files",
+        headers=headers,
+        timeout=20.0,
+    )
+    require(
+        response.status_code == 200 and isinstance(response.json_body, dict),
+        f"Unexpected document files response for {document_id}: {response.status_code} {response.text}",
+    )
+    files = response.json_body.get("files") or []
+    ready_file_ids = [
+        str(entry["file_id"]).strip()
+        for entry in files
+        if isinstance(entry, dict)
+        and str(entry.get("status") or "").strip().lower() == "ready"
+        and str(entry.get("file_id") or "").strip()
+    ]
+    require(
+        bool(ready_file_ids),
+        f"Document {document_id} has no ready files for batch execution: {response.text}",
+    )
+    append_check(
+        checks,
+        step="list_ready_document_files",
+        ok=True,
+        status_code=response.status_code,
+        payload={"document_id": document_id, "ready_file_ids": ready_file_ids},
+    )
+    return ready_file_ids
+
+
 def create_batch(
     *,
     base_url: str,
     headers: Dict[str, str],
     flow_id: str,
-    document_ids: list[str],
+    documents: list[Dict[str, Any]],
     checks: list[Dict[str, Any]],
 ) -> str:
     response = http_request(
         "POST",
         f"{base_url}/api/batches",
         headers=headers,
-        json_body={"flow_id": flow_id, "document_ids": document_ids},
+        json_body={"flow_id": flow_id, "documents": documents},
         timeout=30.0,
     )
     require(
@@ -3371,11 +3410,32 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
                 )
 
                 print_step(f"Creating the batch plumbing {output_format.upper()} run")
+                primary_ready_file_ids = get_ready_document_file_ids(
+                    base_url=base_url,
+                    headers=headers,
+                    document_id=primary_document_id,
+                    checks=checks,
+                )
+                secondary_ready_file_ids = get_ready_document_file_ids(
+                    base_url=base_url,
+                    headers=headers,
+                    document_id=secondary_document_id,
+                    checks=checks,
+                )
                 batch_plumbing_id = create_batch(
                     base_url=base_url,
                     headers=headers,
                     flow_id=batch_plumbing_flow_id,
-                    document_ids=[primary_document_id, secondary_document_id],
+                    documents=[
+                        {
+                            "document_id": primary_document_id,
+                            "selected_file_ids": primary_ready_file_ids,
+                        },
+                        {
+                            "document_id": secondary_document_id,
+                            "selected_file_ids": secondary_ready_file_ids,
+                        },
+                    ],
                     checks=checks,
                 )
                 evidence["resources"]["batch_plumbing_ids"][output_format] = (
@@ -3451,11 +3511,22 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             )
 
             print_step("Creating the real batch extraction run")
+            extraction_ready_file_ids = get_ready_document_file_ids(
+                base_url=base_url,
+                headers=headers,
+                document_id=primary_document_id,
+                checks=checks,
+            )
             batch_extraction_id = create_batch(
                 base_url=base_url,
                 headers=headers,
                 flow_id=batch_extraction_flow_id,
-                document_ids=[primary_document_id],
+                documents=[
+                    {
+                        "document_id": primary_document_id,
+                        "selected_file_ids": extraction_ready_file_ids,
+                    }
+                ],
                 checks=checks,
             )
             evidence["resources"]["batch_extraction_id"] = batch_extraction_id

@@ -74,6 +74,20 @@ def _batch_partial_document_count(batch: Any) -> int:
     )
 
 
+def _batch_document_provenance(batch: Any) -> Dict[str, Dict[str, Any]]:
+    """Lightweight per-document reading provenance keyed by document_id."""
+
+    return {
+        str(doc.document_id): {
+            "status": doc.status.value,
+            "selected_file_ids": getattr(doc, "selected_file_ids", None),
+            "files_read": getattr(doc, "files_read", None),
+            "skip_reason": getattr(doc, "skip_reason", None),
+        }
+        for doc in (getattr(batch, "documents", None) or [])
+    }
+
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -129,6 +143,7 @@ def read_snapshot(batch_id: UUID, user_id: int, previous: Snapshot) -> Snapshot:
                 "review_exhausted_documents": batch.review_exhausted_documents,
                 "interrupted_documents": batch.interrupted_documents,
                 "partial_documents": _batch_partial_document_count(batch),
+                "document_provenance": _batch_document_provenance(batch),
             }
             counts = (
                 batch.completed_documents,
