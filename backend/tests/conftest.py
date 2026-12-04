@@ -277,3 +277,18 @@ def _bootstrap_weaviate_schema() -> None:
 def bootstrap_shared_weaviate_schema():
     """Session bootstrap for tests that touch Weaviate-backed routes."""
     _bootstrap_weaviate_schema()
+
+
+@pytest.fixture(autouse=True)
+def reopen_shared_worker_pools():
+    """Ensure FastAPI TestClient lifespan teardowns do not leave shared pools gated closed for later tests."""
+    from src.lib.batch.processor import reopen_batch_paper_pool
+    from src.lib.domain_packs.validator_dispatch import reopen_extraction_validator_pool
+
+    reopen_batch_paper_pool()
+    reopen_extraction_validator_pool()
+    try:
+        yield
+    finally:
+        reopen_batch_paper_pool()
+        reopen_extraction_validator_pool()
