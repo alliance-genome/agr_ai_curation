@@ -7,13 +7,13 @@ Supports batch-level lease heartbeating and cancellation fan-out across all
 in-flight papers.
 
 Architecture:
-    BackgroundTasks runs one batch coordinator per active batch in a thread
-    pool. Each coordinator submits pending papers into the shared process-wide
-    bounded paper pool so concurrent batches never exceed
-    ``BATCH_MAX_PARALLEL_PAPERS`` total active papers. Each paper runs in its
-    own worker thread with its own ``asyncio.run()`` event loop and opens
-    short-lived SQLAlchemy sessions only at DB checkpoints (never held across
-    ``asyncio.run()`` and never shared across threads).
+    Each active batch runs in a tracked detached batch coordinator thread
+    (or startup recovery task). Each coordinator submits pending papers into
+    the shared process-wide bounded paper pool so concurrent batches never
+    exceed ``BATCH_MAX_PARALLEL_PAPERS`` total active papers. Each paper runs
+    in its own worker thread with its own ``asyncio.run()`` event loop and
+    opens short-lived SQLAlchemy sessions only at DB checkpoints (never held
+    across ``asyncio.run()`` and never shared across threads).
 
     Events from the flow executor are published to the BatchEventBroadcaster,
     which allows the SSE endpoint to stream them to the frontend in real-time.
@@ -25,7 +25,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -507,193 +507,121 @@ def _maintain_batch_lease(
     batch_id: UUID,
     lease_owner: UUID,
     *,
-    stop_signal: Optional[_BatchStopSignal] = None,
-    thread_observer: Optional[_BatchThreadObserver] = None,
+    stop_signal: _BatchStopSignal,
+    thread_observer: _BatchThreadObserver,
     lease_deadline: Optional[float] = None,
 ):
     """Run the single batch-level lease heartbeat, cancellation monitor, and independent lease fence."""
     stopped = threading.Event()
     lease_seconds = get_batch_worker_lease_seconds()
     heartbeat_seconds = get_batch_worker_heartbeat_seconds()
+    cancel_interval = get_batch_cancel_poll_interval_seconds()
+    poll_interval = min(float(heartbeat_seconds), cancel_interval)
+    initial_deadline = (
+        lease_deadline
+        if lease_deadline is not None
+        else time.monotonic() + lease_seconds
+    )
+    timer_lock = threading.Lock()
+    active_timer: list[Optional[threading.Timer]] = [None]
 
-    def _noop_cancel() -> None:
-        return None
+    def _on_deadline_expired() -> None:
+        if stopped.is_set() or stop_signal.is_stopped:
+            return
+        logger.warning(
+            "Batch local lease deadline expired; fencing active papers: batch_id=%s",
+            batch_id,
+        )
+        stop_signal.trigger_lease_lost()
 
-    cancel_deadline_timer: Callable[[], None] = _noop_cancel
+    def _arm_deadline_timer(deadline_mono: float) -> None:
+        delay = max(0.0, deadline_mono - time.monotonic())
+        with timer_lock:
+            old = active_timer[0]
+            if old is not None:
+                old.cancel()
+            if stopped.is_set() or stop_signal.is_stopped:
+                active_timer[0] = None
+                return
+            timer = threading.Timer(delay, _on_deadline_expired)
+            timer.daemon = True
+            timer.name = f"batch-lease-fence-{batch_id}"
+            active_timer[0] = timer
+            timer.start()
 
-    if stop_signal is None:
-        def heartbeat() -> None:
-            while not stopped.wait(heartbeat_seconds):
-                try:
-                    with get_db_session() as heartbeat_db:
-                        if not BatchService(heartbeat_db).heartbeat_batch_lease(
+    def _cancel_deadline_timer() -> None:
+        with timer_lock:
+            old = active_timer[0]
+            active_timer[0] = None
+        if old is not None:
+            old.cancel()
+
+    _arm_deadline_timer(initial_deadline)
+
+    def monitor() -> None:
+        current_deadline = initial_deadline
+        next_heartbeat = time.monotonic() + heartbeat_seconds
+        while True:
+            remaining_to_expiry = current_deadline - time.monotonic()
+            if remaining_to_expiry <= 0:
+                _on_deadline_expired()
+                return
+            wait_timeout = min(poll_interval, remaining_to_expiry)
+            if stopped.wait(wait_timeout):
+                return
+            thread_observer.sample_all()
+            if stop_signal.is_stopped:
+                return
+            tick_started = time.monotonic()
+            if tick_started >= current_deadline:
+                _on_deadline_expired()
+                return
+            heartbeat_due = tick_started >= next_heartbeat
+            try:
+                with get_db_session() as monitor_db:
+                    service = BatchService(monitor_db)
+                    if service.is_batch_cancelled(batch_id):
+                        logger.info(
+                            "Batch monitor observed cancellation: batch_id=%s",
+                            batch_id,
+                        )
+                        stop_signal.trigger_cancelled()
+                        return
+                    if heartbeat_due:
+                        if not service.heartbeat_batch_lease(
                             batch_id,
                             lease_owner,
                             lease_seconds,
                         ):
-                            logger.info(
-                                "Batch lease heartbeat lost ownership: batch_id=%s", batch_id
-                            )
+                            if service.is_batch_cancelled(batch_id):
+                                logger.info(
+                                    "Batch monitor observed cancellation during heartbeat: batch_id=%s",
+                                    batch_id,
+                                )
+                                stop_signal.trigger_cancelled()
+                            else:
+                                logger.info(
+                                    "Batch lease heartbeat lost ownership: batch_id=%s",
+                                    batch_id,
+                                )
+                                stop_signal.trigger_lease_lost()
                             return
-                except Exception as exc:
-                    _log_monitor_check_error(
-                        exc,
-                        message_prefix="Batch lease heartbeat failed",
-                        batch_id=batch_id,
-                    )
-
-        thread = threading.Thread(
-            target=heartbeat,
-            name=f"batch-lease-{batch_id}",
-            daemon=True,
-        )
-    else:
-        cancel_interval = get_batch_cancel_poll_interval_seconds()
-        poll_interval = min(float(heartbeat_seconds), cancel_interval)
-        initial_deadline = (
-            lease_deadline
-            if lease_deadline is not None
-            else time.monotonic() + lease_seconds
-        )
-        timer_lock = threading.Lock()
-        active_timer: list[Optional[threading.Timer]] = [None]
-
-        def _on_deadline_expired() -> None:
-            if stopped.is_set() or stop_signal.is_stopped:
-                return
-            logger.warning(
-                "Batch local lease deadline expired; fencing active papers: batch_id=%s",
-                batch_id,
-            )
-            stop_signal.trigger_lease_lost()
-
-        def _arm_deadline_timer(deadline_mono: float) -> None:
-            delay = max(0.0, deadline_mono - time.monotonic())
-            with timer_lock:
-                old = active_timer[0]
-                if old is not None:
-                    old.cancel()
-                if stopped.is_set() or stop_signal.is_stopped:
-                    active_timer[0] = None
-                    return
-                timer = threading.Timer(delay, _on_deadline_expired)
-                timer.daemon = True
-                timer.name = f"batch-lease-fence-{batch_id}"
-                active_timer[0] = timer
-                timer.start()
-
-        def _cancel_deadline_timer() -> None:
-            with timer_lock:
-                old = active_timer[0]
-                active_timer[0] = None
-            if old is not None:
-                old.cancel()
-
-        cancel_deadline_timer = _cancel_deadline_timer
-        _arm_deadline_timer(initial_deadline)
-
-        def monitor() -> None:
-            current_deadline = initial_deadline
-            next_heartbeat = time.monotonic() + heartbeat_seconds
-            while True:
-                remaining_to_expiry = current_deadline - time.monotonic()
-                if remaining_to_expiry <= 0:
-                    _on_deadline_expired()
-                    return
-                wait_timeout = min(poll_interval, remaining_to_expiry)
-                if stopped.wait(wait_timeout):
-                    return
-                if thread_observer is not None:
-                    thread_observer.sample_all()
-                if stop_signal.is_stopped:
-                    return
-                tick_started = time.monotonic()
-                if tick_started >= current_deadline:
-                    _on_deadline_expired()
-                    return
-                heartbeat_due = tick_started >= next_heartbeat
-                try:
-                    with get_db_session() as monitor_db:
-                        service = BatchService(monitor_db)
-                        if service.is_batch_cancelled(batch_id):
-                            logger.info(
-                                "Batch monitor observed cancellation: batch_id=%s",
-                                batch_id,
-                            )
-                            stop_signal.trigger_cancelled()
-                            return
-                        if heartbeat_due:
-                            if not service.heartbeat_batch_lease(
-                                batch_id,
-                                lease_owner,
-                                lease_seconds,
-                            ):
-                                if service.is_batch_cancelled(batch_id):
-                                    logger.info(
-                                        "Batch monitor observed cancellation during heartbeat: batch_id=%s",
-                                        batch_id,
-                                    )
-                                    stop_signal.trigger_cancelled()
-                                else:
-                                    logger.info(
-                                        "Batch lease heartbeat lost ownership: batch_id=%s",
-                                        batch_id,
-                                    )
-                                    stop_signal.trigger_lease_lost()
-                                return
-                            current_deadline = tick_started + lease_seconds
-                            next_heartbeat = tick_started + heartbeat_seconds
-                            _arm_deadline_timer(current_deadline)
-                except Exception as exc:
-                    _log_monitor_check_error(
-                        exc,
-                        message_prefix="Batch lease/cancel monitor check failed",
-                        batch_id=batch_id,
-                    )
-                    if time.monotonic() >= current_deadline:
-                        _on_deadline_expired()
-                        return
-
-        thread = threading.Thread(
-            target=monitor,
-            name=f"batch-monitor-{batch_id}",
-            daemon=True,
-        )
-
-    thread.start()
-    try:
-        yield
-    finally:
-        stopped.set()
-        cancel_deadline_timer()
-        thread.join()
-
-
-@contextmanager
-def _watch_batch_cancellation(batch_id: UUID, stop_signal: _BatchStopSignal):
-    """Lightweight standalone cancellation watcher for direct callers without a batch monitor."""
-    stopped = threading.Event()
-    interval = get_batch_cancel_poll_interval_seconds()
-
-    def watch() -> None:
-        while not stopped.wait(interval):
-            if stop_signal.is_stopped:
-                return
-            try:
-                with get_db_session() as db:
-                    if BatchService(db).is_batch_cancelled(batch_id):
-                        stop_signal.trigger_cancelled()
-                        return
+                        current_deadline = tick_started + lease_seconds
+                        next_heartbeat = tick_started + heartbeat_seconds
+                        _arm_deadline_timer(current_deadline)
             except Exception as exc:
                 _log_monitor_check_error(
                     exc,
-                    message_prefix="Batch cancellation poll failed",
+                    message_prefix="Batch lease/cancel monitor check failed",
                     batch_id=batch_id,
                 )
+                if time.monotonic() >= current_deadline:
+                    _on_deadline_expired()
+                    return
 
     thread = threading.Thread(
-        target=watch,
-        name=f"batch-cancel-{batch_id}",
+        target=monitor,
+        name=f"batch-monitor-{batch_id}",
         daemon=True,
     )
     thread.start()
@@ -701,6 +629,7 @@ def _watch_batch_cancellation(batch_id: UUID, stop_signal: _BatchStopSignal):
         yield
     finally:
         stopped.set()
+        _cancel_deadline_timer()
         thread.join()
 
 
@@ -924,7 +853,6 @@ def process_batch_task(
                 plan,
                 stop_signal=stop_signal,
                 thread_observer=thread_observer,
-                _already_registered=True,
             )
     finally:
         if owns_registration:
@@ -990,32 +918,12 @@ def _prepare_claimed_batch_plan(
     )
 
 
-def _process_claimed_batch(
-    db: Session,
-    service: BatchService,
-    batch: Batch,
-    lease_owner: UUID,
-    *,
-    stop_signal: Optional[_BatchStopSignal] = None,
-    thread_observer: Optional[_BatchThreadObserver] = None,
-) -> None:
-    """Process only pending documents under an already-acquired durable lease."""
-    plan = _prepare_claimed_batch_plan(db, service, batch, lease_owner)
-    if plan is None:
-        return
-    _run_claimed_batch_plan(
-        plan,
-        stop_signal=stop_signal,
-        thread_observer=thread_observer,
-    )
-
-
 def _execute_batch_document_worker(
     plan: _ClaimedBatchPlan,
     pending_doc: _PendingBatchDocument,
     *,
     stop_signal: _BatchStopSignal,
-    thread_observer: Optional[_BatchThreadObserver] = None,
+    thread_observer: _BatchThreadObserver,
 ) -> tuple[int, str]:
     """Execute one batch document in an isolated worker thread with short-lived sessions."""
     paper_threads = PeakThreadTracker()
@@ -1029,8 +937,7 @@ def _execute_batch_document_worker(
         flow_definition=copy.deepcopy(plan.flow_definition),
     )
 
-    if thread_observer is not None:
-        thread_observer.register_paper(paper_threads)
+    thread_observer.register_paper(paper_threads)
     try:
         with document_cancellation_scope() as document:
             try:
@@ -1063,8 +970,7 @@ def _execute_batch_document_worker(
                     stop_signal.trigger_lease_lost()
                 logger.info("Batch processing stopped: %s", stopped)
     finally:
-        if thread_observer is not None:
-            thread_observer.unregister_paper(paper_threads)
+        thread_observer.unregister_paper(paper_threads)
 
     return paper_threads.sample(), paper_threads.source
 
@@ -1072,26 +978,22 @@ def _execute_batch_document_worker(
 def _run_claimed_batch_plan(
     plan: _ClaimedBatchPlan,
     *,
-    stop_signal: Optional[_BatchStopSignal] = None,
-    thread_observer: Optional[_BatchThreadObserver] = None,
-    _already_registered: bool = False,
+    stop_signal: _BatchStopSignal,
+    thread_observer: _BatchThreadObserver,
 ) -> None:
     """Run all pending documents in ``plan`` through the bounded parallel paper pool."""
-    active_stop = stop_signal or _BatchStopSignal(plan.batch_id)
-    observer = thread_observer or _BatchThreadObserver(PeakThreadTracker())
-    tracker = observer.batch_tracker
+    tracker = thread_observer.batch_tracker
     max_parallel = get_batch_max_parallel_papers()
 
     pending_iter = iter(plan.pending_documents)
     in_flight: dict[concurrent.futures.Future[tuple[int, str]], _PendingBatchDocument] = {}
     wakeup = threading.Event()
-    coordinator_done = threading.Event()
 
     def _on_future_done(_future: concurrent.futures.Future[tuple[int, str]]) -> None:
         wakeup.set()
 
     def _submit_next() -> bool:
-        if active_stop.is_stopped:
+        if stop_signal.is_stopped:
             return False
         try:
             pending_doc = next(pending_iter)
@@ -1102,134 +1004,116 @@ def _run_claimed_batch_plan(
                 _execute_batch_document_worker,
                 plan,
                 pending_doc,
-                stop_signal=active_stop,
-                thread_observer=observer,
+                stop_signal=stop_signal,
+                thread_observer=thread_observer,
             )
         except BatchProcessingStopped:
-            active_stop.trigger_shutdown()
+            stop_signal.trigger_shutdown()
             return False
         in_flight[future] = pending_doc
         future.add_done_callback(_on_future_done)
-        observer.sample_all()
+        thread_observer.sample_all()
         return True
 
-    coordinator_key: Optional[int] = None
-    can_run = True
-    if not _already_registered:
-        coordinator_key = _register_batch_coordinator(active_stop, coordinator_done)
-        if coordinator_key is None:
-            active_stop.trigger_shutdown()
-            can_run = False
-
+    registered_wakeup = stop_signal.register_sync_wakeup(wakeup.set)
     try:
-        cancel_watcher = (
-            _watch_batch_cancellation(plan.batch_id, active_stop)
-            if stop_signal is None and can_run
-            else nullcontext()
+        if registered_wakeup:
+            for _ in range(max_parallel):
+                if not _submit_next():
+                    break
+
+        while in_flight:
+            wakeup.clear()
+            if stop_signal.is_stopped:
+                for pending_future in list(in_flight):
+                    pending_future.cancel()
+
+            completed = [future for future in list(in_flight) if future.done()]
+            if not completed:
+                wakeup.wait()
+                continue
+
+            for future in completed:
+                pending_doc = in_flight.pop(future)
+                if future.cancelled():
+                    continue
+                try:
+                    paper_result = future.result()
+                    if (
+                        isinstance(paper_result, tuple)
+                        and len(paper_result) == 2
+                        and isinstance(paper_result[0], int)
+                    ):
+                        tracker.record(paper_result[0], source=paper_result[1])
+                except Exception as exc:
+                    _report_document_failure(
+                        exc,
+                        plan.batch_id,
+                        pending_doc.batch_doc_id,
+                        pending_doc.document_id,
+                    )
+                if not stop_signal.is_stopped and len(in_flight) < max_parallel:
+                    _submit_next()
+    finally:
+        stop_signal.unregister_sync_wakeup(wakeup.set)
+        if in_flight:
+            still_running = [
+                pending_future
+                for pending_future in list(in_flight)
+                if not pending_future.cancel()
+            ]
+            if still_running:
+                concurrent.futures.wait(still_running)
+
+    thread_observer.sample_all()
+    if stop_signal.is_stopped:
+        if stop_signal.is_shutdown:
+            _release_batch_lease_on_shutdown(plan.batch_id, plan.lease_owner)
+        logger.info(
+            "Batch stopped: batch_id=%s, reason=%s, max_parallel_papers=%d, "
+            "peak_threads=%d, thread_count_source=%s",
+            plan.batch_id,
+            stop_signal.stop_reason,
+            max_parallel,
+            tracker.peak,
+            tracker.source,
+            extra={
+                "batch_id": str(plan.batch_id),
+                "stop_reason": stop_signal.stop_reason,
+                "max_parallel_papers": max_parallel,
+                "peak_threads": tracker.peak,
+                "thread_count_source": tracker.source,
+            },
         )
-        with cancel_watcher:
-            registered_wakeup = active_stop.register_sync_wakeup(wakeup.set)
-            try:
-                if registered_wakeup and can_run:
-                    for _ in range(max_parallel):
-                        if not _submit_next():
-                            break
+        return
 
-                while in_flight:
-                    wakeup.clear()
-                    if active_stop.is_stopped:
-                        for pending_future in list(in_flight):
-                            pending_future.cancel()
-
-                    completed = [future for future in list(in_flight) if future.done()]
-                    if not completed:
-                        wakeup.wait()
-                        continue
-
-                    for future in completed:
-                        pending_doc = in_flight.pop(future)
-                        if future.cancelled():
-                            continue
-                        try:
-                            paper_result = future.result()
-                            if (
-                                isinstance(paper_result, tuple)
-                                and len(paper_result) == 2
-                                and isinstance(paper_result[0], int)
-                            ):
-                                tracker.record(paper_result[0], source=paper_result[1])
-                        except Exception as exc:
-                            _report_document_failure(
-                                exc,
-                                plan.batch_id,
-                                pending_doc.batch_doc_id,
-                                pending_doc.document_id,
-                            )
-                        if not active_stop.is_stopped and len(in_flight) < max_parallel:
-                            _submit_next()
-            finally:
-                active_stop.unregister_sync_wakeup(wakeup.set)
-                if in_flight:
-                    still_running = [
-                        pending_future
-                        for pending_future in list(in_flight)
-                        if not pending_future.cancel()
-                    ]
-                    if still_running:
-                        concurrent.futures.wait(still_running)
-
-        observer.sample_all()
-        if active_stop.is_stopped:
-            if active_stop.is_shutdown:
-                _release_batch_lease_on_shutdown(plan.batch_id, plan.lease_owner)
+    with get_db_session() as db:
+        service = BatchService(db)
+        if service.complete_running_batch(plan.batch_id, plan.lease_owner):
+            completed_batch = db.get(Batch, plan.batch_id)
+            completed_count = completed_batch.completed_documents if completed_batch else 0
+            failed_count = completed_batch.failed_documents if completed_batch else 0
+            skipped_count = completed_batch.skipped_documents if completed_batch else 0
             logger.info(
-                "Batch stopped: batch_id=%s, reason=%s, max_parallel_papers=%d, "
-                "peak_threads=%d, thread_count_source=%s",
+                "Batch completed: batch_id=%s, completed=%d, failed=%d, skipped=%d, "
+                "max_parallel_papers=%d, peak_threads=%d, thread_count_source=%s",
                 plan.batch_id,
-                active_stop.stop_reason,
+                completed_count,
+                failed_count,
+                skipped_count,
                 max_parallel,
                 tracker.peak,
                 tracker.source,
                 extra={
                     "batch_id": str(plan.batch_id),
-                    "stop_reason": active_stop.stop_reason,
+                    "completed_documents": completed_count,
+                    "failed_documents": failed_count,
+                    "skipped_documents": skipped_count,
                     "max_parallel_papers": max_parallel,
                     "peak_threads": tracker.peak,
                     "thread_count_source": tracker.source,
                 },
             )
-            return
-
-        with get_db_session() as db:
-            service = BatchService(db)
-            if service.complete_running_batch(plan.batch_id, plan.lease_owner):
-                completed_batch = db.get(Batch, plan.batch_id)
-                completed_count = completed_batch.completed_documents if completed_batch else 0
-                failed_count = completed_batch.failed_documents if completed_batch else 0
-                skipped_count = completed_batch.skipped_documents if completed_batch else 0
-                logger.info(
-                    "Batch completed: batch_id=%s, completed=%d, failed=%d, skipped=%d, "
-                    "max_parallel_papers=%d, peak_threads=%d, thread_count_source=%s",
-                    plan.batch_id,
-                    completed_count,
-                    failed_count,
-                    skipped_count,
-                    max_parallel,
-                    tracker.peak,
-                    tracker.source,
-                    extra={
-                        "batch_id": str(plan.batch_id),
-                        "completed_documents": completed_count,
-                        "failed_documents": failed_count,
-                        "skipped_documents": skipped_count,
-                        "max_parallel_papers": max_parallel,
-                        "peak_threads": tracker.peak,
-                        "thread_count_source": tracker.source,
-                    },
-                )
-    finally:
-        if not _already_registered:
-            _unregister_batch_coordinator(coordinator_key, coordinator_done)
 
 
 def _find_sqlalchemy_error(error: BaseException) -> Optional[SQLAlchemyError]:
@@ -1252,7 +1136,7 @@ def _process_claimed_document(
     cognito_sub: str,
     lease_owner: Optional[UUID],
     *,
-    stop_signal: Optional[_BatchStopSignal] = None,
+    stop_signal: _BatchStopSignal,
     position: Optional[int] = None,
     total_documents: Optional[int] = None,
     paper_threads: Optional[PeakThreadTracker] = None,
@@ -1514,8 +1398,8 @@ def _process_single_document(
     flow: Any,
     cognito_sub: str,
     *,
+    stop_signal: _BatchStopSignal,
     lease_owner: Optional[UUID] = None,
-    stop_signal: Optional[_BatchStopSignal] = None,
     document_id: Optional[UUID] = None,
     position: Optional[int] = None,
     total_documents: Optional[int] = None,
@@ -1609,8 +1493,7 @@ def _process_single_document(
             # so cancellation during agent authorization prevents flow start.
             _require_running_batch(scope_db, scope_batch, lease_owner=lease_owner)
 
-        if stop_signal is not None:
-            stop_signal.raise_if_stopped()
+        stop_signal.raise_if_stopped()
 
         # Phase 2: Execute async flow with ZERO DB session held by the processor.
         tracker.sample()
@@ -1823,29 +1706,15 @@ def _process_single_document(
         raise
 
 
-def _is_batch_cancelled_sync(batch_id: UUID) -> bool:
-    with get_db_session() as db:
-        return BatchService(db).is_batch_cancelled(batch_id)
-
-
 async def _run_document_until_cancelled(
     *,
     batch_id: UUID,
-    stop_signal: Optional[_BatchStopSignal] = None,
+    stop_signal: _BatchStopSignal,
     **flow_inputs,
 ):
     """Run one document's async flow and cancel promptly when the batch stops."""
     document = current_document.get()
     assert document is not None
-
-    local_watcher = None
-    active_stop = stop_signal
-    if active_stop is None:
-        active_stop = _BatchStopSignal(batch_id)
-        if await asyncio.to_thread(_is_batch_cancelled_sync, batch_id):
-            raise BatchCancelled(f"Batch {batch_id} was cancelled")
-        local_watcher = _watch_batch_cancellation(batch_id, active_stop)
-        local_watcher.__enter__()
 
     loop = asyncio.get_running_loop()
     flow_task: Optional[asyncio.Task[Any]] = None
@@ -1855,19 +1724,19 @@ async def _run_document_until_cancelled(
             flow_task.cancel()
 
     try:
-        active_stop.raise_if_stopped()
-        active_stop.register_document(document)
+        stop_signal.raise_if_stopped()
+        stop_signal.register_document(document)
         flow_task = asyncio.create_task(
             _execute_flow_for_document(batch_id=str(batch_id), **flow_inputs)
         )
-        if not active_stop.register_loop_wakeup(loop, _cancel_flow_task):
+        if not stop_signal.register_loop_wakeup(loop, _cancel_flow_task):
             flow_task.cancel()
-            active_stop.raise_if_stopped()
+            stop_signal.raise_if_stopped()
 
         try:
             return await flow_task
         except BaseException as error:
-            stop_error = active_stop.stop_exception()
+            stop_error = stop_signal.stop_exception()
             raised_error = stop_error if stop_error is not None else error
             document.stop()
             if not flow_task.done():
@@ -1890,10 +1759,8 @@ async def _run_document_until_cancelled(
             await asyncio.gather(flow_task, return_exceptions=True)
         raise
     finally:
-        active_stop.unregister_loop_wakeup(loop, _cancel_flow_task)
-        active_stop.unregister_document(document)
-        if local_watcher is not None:
-            local_watcher.__exit__(None, None, None)
+        stop_signal.unregister_loop_wakeup(loop, _cancel_flow_task)
+        stop_signal.unregister_document(document)
 
 
 async def _execute_flow_for_document(
