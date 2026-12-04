@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import {
   Alert,
@@ -54,6 +54,8 @@ export interface DocumentReferenceControlProps {
 }
 
 const REFRESH_FAILED_MESSAGE = 'Saved, but the screen did not refresh. Reload this page.'
+const CONFLICT_REFRESH_FAILED_MESSAGE =
+  'This paper changed elsewhere, and the screen could not refresh. Reload this page.'
 
 function isOutOfDate(error: unknown): boolean {
   if (error instanceof CurationWorkspaceRequestError) {
@@ -111,7 +113,15 @@ function LinkDialog({
   const [foundIdentifier, setFoundIdentifier] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [isBusy, setIsBusy] = useState(false)
+  const mountedRef = useRef(true)
   const examples = presentation?.identifierExamples?.join(', ')
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const handleFind = useCallback(async (event: FormEvent) => {
     event.preventDefault()
@@ -124,6 +134,9 @@ function LinkDialog({
     setFound(null)
     try {
       const result = await actions.find(trimmed)
+      if (!mountedRef.current) {
+        return
+      }
       if (result.status === 'found') {
         setFound(result)
         setFoundIdentifier(trimmed)
@@ -131,12 +144,17 @@ function LinkDialog({
         setError(result.message)
       }
     } catch (findError) {
+      if (!mountedRef.current) {
+        return
+      }
       setError(errorMessage(findError))
       if (isOutOfDate(findError)) {
         onOutOfDate()
       }
     } finally {
-      setIsBusy(false)
+      if (mountedRef.current) {
+        setIsBusy(false)
+      }
     }
   }, [actions, identifier, isBusy, onOutOfDate])
 
@@ -146,6 +164,9 @@ function LinkDialog({
     try {
       // Save exactly the identifier whose paper the curator is looking at.
       const result = await actions.link(foundIdentifier)
+      if (!mountedRef.current) {
+        return
+      }
       if (result.status === 'linked') {
         onLinked()
         return
@@ -153,13 +174,18 @@ function LinkDialog({
       setFound(null)
       setError(result.message)
     } catch (linkError) {
+      if (!mountedRef.current) {
+        return
+      }
       setFound(null)
       setError(errorMessage(linkError))
       if (isOutOfDate(linkError)) {
         onOutOfDate()
       }
     } finally {
-      setIsBusy(false)
+      if (mountedRef.current) {
+        setIsBusy(false)
+      }
     }
   }, [actions, foundIdentifier, onLinked, onOutOfDate])
 
@@ -251,30 +277,59 @@ export default function DocumentReferenceControl({
   const [dialog, setDialog] = useState<'link' | 'unlink' | null>(null)
   const [unlinkError, setUnlinkError] = useState<string | null>(null)
   const [isUnlinking, setIsUnlinking] = useState(false)
-  const [refreshFailed, setRefreshFailed] = useState(false)
+  const [refreshFailureReason, setRefreshFailureReason] = useState<'saved' | 'conflict' | null>(null)
+  const mountedRef = useRef(true)
   const label = presentation?.displayLabel ?? 'the literature source'
   const shortLabel = resolveProviderShortLabelFromMetadata(presentation)
   const reference = document.reference_curie ?? null
   const isImported = document.reference_source === 'imported'
   const canChange = importEnabled && !isImported
+  const refreshFailureMessage =
+    refreshFailureReason === 'saved'
+      ? REFRESH_FAILED_MESSAGE
+      : refreshFailureReason === 'conflict'
+        ? CONFLICT_REFRESH_FAILED_MESSAGE
+        : null
 
-  // The change is already committed here, so a failed refresh must not read as a failed change.
-  const refreshHeader = useCallback(async () => {
-    setRefreshFailed(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Clear stale modal state if the document's reference state flips (e.g., after a 409 refresh).
+  useEffect(() => {
+    if (
+      (dialog === 'link' && (Boolean(reference) || isImported))
+      || (dialog === 'unlink' && (!reference || isImported))
+    ) {
+      setDialog(null)
+      setUnlinkError(null)
+    }
+  }, [dialog, isImported, reference])
+
+  // Distinguish post-commit refresh failures from rejected 409 conflict refreshes.
+  const refreshHeader = useCallback(async (reason: 'saved' | 'conflict') => {
+    if (mountedRef.current) {
+      setRefreshFailureReason(null)
+    }
     try {
       await onChanged()
     } catch {
-      setRefreshFailed(true)
+      if (mountedRef.current) {
+        setRefreshFailureReason(reason)
+      }
     }
   }, [onChanged])
 
   const handleLinked = useCallback(() => {
     setDialog(null)
-    void refreshHeader()
+    void refreshHeader('saved')
   }, [refreshHeader])
 
   const handleOutOfDate = useCallback(() => {
-    void refreshHeader()
+    void refreshHeader('conflict')
   }, [refreshHeader])
 
   const handleUnlink = useCallback(async () => {
@@ -282,15 +337,23 @@ export default function DocumentReferenceControl({
     setUnlinkError(null)
     try {
       await actions.unlink()
+      if (!mountedRef.current) {
+        return
+      }
       setDialog(null)
-      void refreshHeader()
+      void refreshHeader('saved')
     } catch (error) {
+      if (!mountedRef.current) {
+        return
+      }
       setUnlinkError(errorMessage(error))
       if (isOutOfDate(error)) {
-        void refreshHeader()
+        void refreshHeader('conflict')
       }
     } finally {
-      setIsUnlinking(false)
+      if (mountedRef.current) {
+        setIsUnlinking(false)
+      }
     }
   }, [actions, refreshHeader])
 
@@ -361,7 +424,7 @@ export default function DocumentReferenceControl({
     const canLink = !reference && canChange
     const canUnlink = Boolean(reference) && canChange && document.reference_source === 'curator_link'
 
-    if (!canLink && !canUnlink && !sourceCheckFailed && !refreshFailed) {
+    if (!canLink && !canUnlink && !sourceCheckFailed && !refreshFailureMessage) {
       return null
     }
 
@@ -386,9 +449,9 @@ export default function DocumentReferenceControl({
             </Button>
           </>
         ) : null}
-        {refreshFailed ? (
+        {refreshFailureMessage ? (
           <Typography variant="caption" sx={{ color: 'warning.main' }}>
-            {REFRESH_FAILED_MESSAGE}
+            {refreshFailureMessage}
           </Typography>
         ) : null}
         {canLink ? (
@@ -421,7 +484,7 @@ export default function DocumentReferenceControl({
     )
   }
 
-  if (!reference && !canChange && !sourceCheckFailed) {
+  if (!reference && !canChange && !sourceCheckFailed && !refreshFailureMessage) {
     return null
   }
 
@@ -453,9 +516,9 @@ export default function DocumentReferenceControl({
           </Button>
         </>
       ) : null}
-      {refreshFailed ? (
+      {refreshFailureMessage ? (
         <Typography variant="caption" sx={{ color: 'warning.main' }}>
-          {REFRESH_FAILED_MESSAGE}
+          {refreshFailureMessage}
         </Typography>
       ) : null}
       {!reference && canChange ? (

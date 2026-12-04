@@ -13,9 +13,11 @@ import {
   addDocumentSourceFiles,
   checkDocumentFileRemoval,
   fetchActivePdfJobsForDocument,
+  broadcastDocumentReferenceChanged,
   fetchDocumentList,
   findLibraryDocumentReference,
   linkLibraryDocumentReference,
+  subscribeDocumentReferenceChanged,
   unlinkLibraryDocumentReference,
   fetchDocumentSourceFiles,
   fetchDocumentSourceProviderConfiguration,
@@ -1197,6 +1199,70 @@ describe('weaviate service', () => {
         '/api/weaviate/documents/doc-1/reference',
         expect.objectContaining({ method: 'DELETE' }),
       );
+    });
+
+    it('broadcasts document reference changes across tabs while ignoring same-tab echoes', () => {
+      const channels = new Set<FakeBroadcastChannel>();
+      class FakeBroadcastChannel {
+        readonly name: string;
+        private listeners = new Set<(event: MessageEvent<unknown>) => void>();
+
+        constructor(name: string) {
+          this.name = name;
+          channels.add(this);
+        }
+
+        addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.add(listener);
+          }
+        }
+
+        removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.delete(listener);
+          }
+        }
+
+        postMessage(data: unknown) {
+          for (const target of channels) {
+            if (target !== this && target.name === this.name) {
+              for (const listener of target.listeners) {
+                listener({ data } as MessageEvent<unknown>);
+              }
+            }
+          }
+        }
+
+        close() {
+          channels.delete(this);
+        }
+      }
+
+      vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+      try {
+        const listener = vi.fn();
+        const unsubscribe = subscribeDocumentReferenceChanged(listener);
+
+        // Same-tab broadcast must not echo back to listeners in the originating tab.
+        broadcastDocumentReferenceChanged('doc-same-tab');
+        expect(listener).not.toHaveBeenCalled();
+
+        // Broadcast from another tab must be delivered to local subscribers.
+        const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference');
+        remoteChannel.postMessage({
+          type: 'document-reference-changed',
+          documentId: 'doc-remote-tab',
+          senderId: 'other-tab-id',
+        });
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledWith('doc-remote-tab');
+
+        remoteChannel.close();
+        unsubscribe();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 

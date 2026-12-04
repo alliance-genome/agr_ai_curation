@@ -23,6 +23,7 @@ import {
 } from '@mui/icons-material';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  broadcastDocumentReferenceChanged,
   dispatchDocumentsListInvalidated,
   DocumentDetailData,
   DocumentSummary,
@@ -261,7 +262,6 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     enabled: open && Boolean(documentId) && Boolean(details) && !isImportedDocument,
     retry: false,
     refetchOnWindowFocus: false,
-    staleTime: 5 * 60_000,
   });
 
   const referenceControlPresentation = React.useMemo(() => {
@@ -273,9 +273,11 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     return providerConfigQuery.data?.presentation ?? null;
   }, [isImportedDocument, providerConfigQuery.data?.presentation, sourceProvenance]);
 
+  const providerMatchesLink =
+    !referenceLink || providerConfigQuery.data?.provider === referenceLink.provider;
   const referenceShortLabel = isImportedDocument
     ? (sourceProvenance?.providerMetadata?.shortLabel?.trim() || null)
-    : (providerConfigQuery.data?.presentation?.shortLabel?.trim() || null);
+    : (providerMatchesLink ? (providerConfigQuery.data?.presentation?.shortLabel?.trim() || null) : null);
   const referenceFieldLabel = referenceShortLabel ? `${referenceShortLabel} Reference` : 'Reference';
 
   const referenceTarget = React.useMemo<DocumentReferenceTarget>(() => ({
@@ -307,15 +309,6 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     if (!documentId) {
       return;
     }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['documents'] }),
-      queryClient.invalidateQueries({ queryKey: ['document', documentId] }),
-      queryClient.invalidateQueries({ queryKey: ['curation-workspace'] }),
-      queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
-      queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
-      queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
-      refetch({ throwOnError: true }),
-    ]);
     let directRefreshPromise: Promise<void> | undefined;
     dispatchDocumentsListInvalidated(
       onRefreshRequestedRef.current
@@ -324,8 +317,28 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
           }
         : undefined,
     );
-    if (directRefreshPromise) {
-      await directRefreshPromise;
+    broadcastDocumentReferenceChanged(documentId);
+
+    const invalidationsPromise = Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['documents'] }),
+      queryClient.invalidateQueries({ queryKey: ['document', documentId], refetchType: 'none' }),
+      queryClient.invalidateQueries({ queryKey: ['curation-workspace'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+    ]);
+
+    const results = await Promise.allSettled([
+      invalidationsPromise,
+      refetch({ throwOnError: true }),
+      directRefreshPromise ?? Promise.resolve(),
+    ]);
+
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (rejected) {
+      throw rejected.reason;
     }
   }, [documentId, queryClient, refetch]);
 
@@ -410,7 +423,10 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     return accessGroupIds?.length ? accessGroupIds.join(', ') : null;
   }, [sourceProvenance]);
 
-  const sourceReferenceText = documentSourceReferenceLabel(sourceProvenance);
+  const importedReferenceText =
+    sourceProvenance?.referenceCurie?.trim()
+    || sourceProvenance?.referenceId?.trim()
+    || documentSourceReferenceLabel(sourceProvenance);
 
   return (
     <>
@@ -533,8 +549,9 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                     <Typography variant="subtitle2">
                       Source
                     </Typography>
-                    {documentId && (
+                    {open && documentId && (
                       <DocumentReferenceControl
+                        key={documentId}
                         actions={referenceActions}
                         disabled={deleting}
                         document={referenceTarget}
@@ -558,7 +575,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                         {renderInfoItem('Origin', documentSourceProviderLabel(sourceProvenance))}
                         {renderInfoItem(
                           referenceFieldLabel,
-                          sourceReferenceText
+                          importedReferenceText
                         )}
                         {renderInfoItem('External IDs', externalIdsText)}
                         {renderInfoItem('Source MD5', sourceProvenance?.sourceMd5)}

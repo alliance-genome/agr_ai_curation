@@ -285,6 +285,70 @@ describe('DocumentReferenceControl', () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
   })
 
+  it('shows conflict-refresh warning (never Saved) when refresh fails after a 409 conflict', async () => {
+    mockActions.find.mockRejectedValue(
+      new CurationWorkspaceRequestError(409, 'This paper is already linked.', null),
+    )
+    const { onChanged } = renderControl()
+    onChanged.mockRejectedValue(new Error('Refresh failed.'))
+
+    await findPaper()
+
+    expect(await screen.findByText('This paper is already linked.')).toBeInTheDocument()
+    expect(
+      await screen.findByText(
+        'This paper changed elsewhere, and the screen could not refresh. Reload this page.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('Saved, but the screen did not refresh. Reload this page.'),
+    ).not.toBeInTheDocument()
+  })
+
+  it('clears stale Link dialog state after a post-409 state flip so it does not reopen later', async () => {
+    mockActions.find.mockRejectedValue(
+      new CurationWorkspaceRequestError(409, 'This paper is already linked.', null),
+    )
+    const onChanged = vi.fn().mockResolvedValue(undefined)
+    const view = render(
+      <DocumentReferenceControl
+        actions={mockActions}
+        document={document()}
+        importEnabled
+        onChanged={onChanged}
+        presentation={presentation}
+      />,
+    )
+
+    await findPaper()
+    expect(await screen.findByText('This paper is already linked.')).toBeInTheDocument()
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+
+    // Parent refreshes document to linked state -> effect clears dialog state.
+    view.rerender(
+      <DocumentReferenceControl
+        actions={mockActions}
+        document={document({ reference_curie: 'SOURCE:9', reference_source: 'curator_link' })}
+        importEnabled
+        onChanged={onChanged}
+        presentation={presentation}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    // If document later becomes unlinked again, the stale Link dialog must NOT pop back open.
+    view.rerender(
+      <DocumentReferenceControl
+        actions={mockActions}
+        document={document({ reference_curie: null, reference_source: null })}
+        importEnabled
+        onChanged={onChanged}
+        presentation={presentation}
+      />,
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
   it('refreshes when a documents API 409 ApiHttpError reports stale state', async () => {
     mockActions.find.mockRejectedValue(
       new ApiHttpError('This paper is already linked.', 409),

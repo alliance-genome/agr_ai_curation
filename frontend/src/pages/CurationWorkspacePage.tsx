@@ -67,8 +67,10 @@ import DocumentReferenceControl, {
 } from '@/features/curation/workspace/DocumentReferenceControl'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
 import {
+  broadcastDocumentReferenceChanged,
   dispatchDocumentsListInvalidated,
   fetchDocumentSourceProviderConfiguration,
+  subscribeDocumentReferenceChanged,
 } from '@/services/weaviate'
 import WorkspaceShell from '@/features/curation/workspace/WorkspaceShell'
 import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceSessionNavigation'
@@ -444,16 +446,52 @@ function CurationWorkspacePageContent({
   }), [workspace.session.session_id])
 
   const handleDocumentReferenceChanged = useCallback(async () => {
-    await Promise.all([
+    dispatchDocumentsListInvalidated()
+    broadcastDocumentReferenceChanged(workspaceDocument.document_id)
+    const invalidationsPromise = Promise.all([
       queryClient.invalidateQueries({ queryKey: ['documents'] }),
       queryClient.invalidateQueries({ queryKey: ['document', workspaceDocument.document_id] }),
+      queryClient.invalidateQueries({
+        queryKey: ['curation-workspace'],
+        predicate: (query) => query.queryKey[1] !== workspace.session.session_id,
+      }),
       queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
     ])
-    dispatchDocumentsListInvalidated()
-    await refreshAfterReview()
-  }, [queryClient, refreshAfterReview, workspaceDocument.document_id])
+    const results = await Promise.allSettled([
+      invalidationsPromise,
+      refreshAfterReview(),
+    ])
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (rejected) {
+      throw rejected.reason
+    }
+  }, [queryClient, refreshAfterReview, workspace.session.session_id, workspaceDocument.document_id])
+
+  useEffect(() => subscribeDocumentReferenceChanged((changedDocumentId) => {
+    void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
+    void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
+    void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })
+    void queryClient.invalidateQueries({
+      queryKey: ['curation-workspace'],
+      predicate: (query) => query.queryKey[1] !== workspace.session.session_id,
+    })
+    if (changedDocumentId === workspaceDocument.document_id && !autosave.hasPendingEdits) {
+      void refreshWorkspace(activeCandidateId).catch(() => {
+        // Best-effort cross-tab header sync; active edits and manual refresh remain unaffected.
+      })
+    }
+  }), [
+    activeCandidateId,
+    autosave.hasPendingEdits,
+    queryClient,
+    refreshWorkspace,
+    workspace.session.session_id,
+    workspaceDocument.document_id,
+  ])
   const documentSourceQuery = useQuery({
     queryKey: ['document-source-provider'],
     queryFn: fetchDocumentSourceProviderConfiguration,
@@ -626,6 +664,7 @@ function CurationWorkspacePageContent({
           <WorkspaceHeader
             referenceSlot={(
               <DocumentReferenceControl
+                key={workspace.session.session_id}
                 actions={documentReferenceActions}
                 document={workspaceDocument}
                 importEnabled={documentSourceQuery.data?.importEnabled === true}

@@ -1652,3 +1652,66 @@ export function dispatchDocumentsListInvalidated(runDirectCallback?: () => void)
     documentsListRefreshHandledInDispatch = previousHandled;
   }
 }
+
+const DOCUMENT_REFERENCE_CHANNEL_NAME = 'ai-curation:document-reference';
+const DOCUMENT_REFERENCE_TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+interface DocumentReferenceChangedBroadcast {
+  type: 'document-reference-changed';
+  documentId: string;
+  senderId?: string;
+}
+
+/** Notify other open browser tabs that a document's literature reference link changed. */
+export function broadcastDocumentReferenceChanged(documentId: string): void {
+  if (!documentId || typeof BroadcastChannel === 'undefined') {
+    return;
+  }
+  try {
+    const channel = new BroadcastChannel(DOCUMENT_REFERENCE_CHANNEL_NAME);
+    const payload: DocumentReferenceChangedBroadcast = {
+      type: 'document-reference-changed',
+      documentId,
+      senderId: DOCUMENT_REFERENCE_TAB_ID,
+    };
+    channel.postMessage(payload);
+    channel.close();
+  } catch {
+    // Ignore environments where BroadcastChannel is unavailable or restricted.
+  }
+}
+
+/** Subscribe to document-reference link changes broadcast from other browser tabs. */
+export function subscribeDocumentReferenceChanged(
+  listener: (documentId: string) => void,
+): () => void {
+  if (typeof BroadcastChannel === 'undefined') {
+    return () => {};
+  }
+  let channel: BroadcastChannel;
+  try {
+    channel = new BroadcastChannel(DOCUMENT_REFERENCE_CHANNEL_NAME);
+  } catch {
+    return () => {};
+  }
+  const handleMessage = (event: MessageEvent<unknown>) => {
+    const data = event.data as Partial<DocumentReferenceChangedBroadcast> | null;
+    if (
+      data
+      && data.type === 'document-reference-changed'
+      && typeof data.documentId === 'string'
+      && data.documentId.length > 0
+      && data.senderId !== DOCUMENT_REFERENCE_TAB_ID
+    ) {
+      listener(data.documentId);
+    }
+  };
+  channel.addEventListener('message', handleMessage);
+  return () => {
+    channel.removeEventListener('message', handleMessage);
+    channel.close();
+  };
+}

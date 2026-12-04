@@ -439,7 +439,6 @@ const DocumentList: React.FC<DocumentListProps> = ({
     enabled: hasCuratorLinkedUpload,
     retry: false,
     refetchOnWindowFocus: false,
-    staleTime: 5 * 60_000,
   });
   const providerConfig = providerConfigQuery.data ?? null;
   const { user } = useAuth();
