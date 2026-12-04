@@ -176,13 +176,31 @@ function curationLayoutDetails(
       if (rules.length === 0 && prevRules.length > 0) {
         details.push(`Remove hide rules for ${sourceLabel}; show all records`)
       } else {
-        const afterRuleFields = new Set(
-          rules.map((rule) => (typeof rule.field === 'string' ? rule.field.trim() : '')).filter(Boolean),
-        )
-        for (const prevRule of prevRules) {
-          const prevField = typeof prevRule.field === 'string' ? prevRule.field.trim() : ''
-          if (prevField && !afterRuleFields.has(prevField)) {
-            details.push(`Stop hiding records from ${sourceLabel} by ${formatFieldRefForDisplay(prevField)}`)
+        const collectValuesByField = (ruleList: Record<string, unknown>[]): Map<string, string[]> => {
+          const map = new Map<string, string[]>()
+          for (const rule of ruleList) {
+            const fieldKey = typeof rule.field === 'string' ? rule.field.trim() : ''
+            if (!fieldKey) continue
+            const values = Array.isArray(rule.values)
+              ? rule.values.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              : []
+            if (!values.length) continue
+            const existing = map.get(fieldKey) ?? []
+            map.set(fieldKey, [...existing, ...values])
+          }
+          return map
+        }
+        const prevValuesByField = collectValuesByField(prevRules)
+        const afterValuesByField = collectValuesByField(rules)
+
+        for (const [prevField, prevValues] of prevValuesByField) {
+          const afterValues = afterValuesByField.get(prevField) ?? []
+          const afterNormalized = new Set(afterValues.map((v) => v.trim().toLowerCase()))
+          const removedValues = prevValues.filter((v) => !afterNormalized.has(v.trim().toLowerCase()))
+          if (removedValues.length) {
+            details.push(
+              `Stop hiding records from ${sourceLabel} where ${formatFieldRefForDisplay(prevField)} is ${removedValues.map((v) => JSON.stringify(v)).join(' or ')}`,
+            )
           }
         }
         for (const rule of rules) {

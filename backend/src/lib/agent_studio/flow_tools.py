@@ -1428,6 +1428,17 @@ def _save_equivalent_flow_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
             for attachment in data.get("validation_attachments") or []:
                 omit_null_properties(attachment)
                 attachment.pop("export_blocking", None)
+            raw_layout = data.get("curation_layout")
+            if isinstance(raw_layout, Mapping):
+                from pydantic import ValidationError
+                from src.schemas.flows import FlowCurationLayout
+
+                try:
+                    data["curation_layout"] = FlowCurationLayout.model_validate(
+                        raw_layout
+                    ).model_dump(mode="json")
+                except ValidationError:
+                    pass
     return payload
 
 

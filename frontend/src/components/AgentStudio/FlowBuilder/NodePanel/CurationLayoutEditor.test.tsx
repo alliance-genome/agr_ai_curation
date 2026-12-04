@@ -305,7 +305,7 @@ describe('CurationLayoutEditor', () => {
     })
   })
 
-  it('blocks saving when a saved fixed-choice value is no longer offered until removed, and switches back to all records and fields', async () => {
+  it('blocks saving when canonical validation rejects a removed fixed-choice value, allows removing it, and switches back to all records and fields', async () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     const staleLayout: FlowCurationLayout = {
@@ -322,6 +322,20 @@ describe('CurationLayoutEditor', () => {
         },
       ],
     }
+    mocks.validate
+      .mockResolvedValueOnce(catalogResponse)
+      .mockResolvedValueOnce({
+        ...catalogResponse,
+        valid: false,
+        findings: [
+          {
+            code: 'curation_layout_choice_unavailable',
+            severity: 'error',
+            path: 'flow_definition.nodes.node_handoff.data.curation_layout',
+            message: "The Curation window layout hides 'Retired choice', but Widget type no longer offers that choice.",
+          },
+        ],
+      })
     render(
       <CurationLayoutEditor
         nodeId="node_handoff"
@@ -338,7 +352,11 @@ describe('CurationLayoutEditor', () => {
     const dialog = await screen.findByRole('dialog')
 
     expect(within(dialog).getByText(/no longer offers these saved choices/i)).toBeInTheDocument()
-    expect(within(dialog).getByRole('button', { name: 'Use this layout' })).toBeDisabled()
+    await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
+    expect(
+      await within(dialog).findByText(/Widget type no longer offers that choice/i),
+    ).toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
 
     // Remove stale chip
     const staleChip = within(dialog).getByText('Retired choice').closest('.MuiChip-root')
@@ -348,7 +366,7 @@ describe('CurationLayoutEditor', () => {
     await user.click(deleteIcon!)
 
     await waitFor(() => {
-      expect(within(dialog).getByRole('button', { name: 'Use this layout' })).toBeEnabled()
+      expect(within(dialog).queryByText(/no longer offers these saved choices/i)).not.toBeInTheDocument()
     })
 
     // Cancel does not call onChange
@@ -522,6 +540,107 @@ describe('CurationLayoutEditor', () => {
           },
         ],
       })
+    })
+  })
+
+  it('does not block Unicode casefold enum matches like STRASSE for Straße before canonical validation', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const unicodeCatalog = {
+      projection_fields_by_node: {
+        node_custom: {
+          execution_receipt: null,
+          schema_fingerprint: 'sha256:unicode',
+          curation_layout_supported: true,
+          fields: [
+            {
+              ref: 'object.attribute.street_kind',
+              profile_path: 'attributes.street_kind',
+              label: 'Street kind',
+              value_type: 'string',
+              schema_kind: 'enum',
+              array_depth: 0,
+              required: false,
+              nullable: true,
+              enum_values: ['Straße', 'Platz'],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+          ],
+        },
+      },
+    }
+    mocks.validate.mockResolvedValue(unicodeCatalog)
+
+    const savedUnicodeLayout: FlowCurationLayout = {
+      sources: [
+        {
+          source_node_id: 'node_custom',
+          visible_fields: null,
+          hide_rules: [{ field: 'object.attribute.street_kind', values: ['STRASSE'] }],
+        },
+      ],
+    }
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={savedUnicodeLayout}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Choose fields and rows' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('checkbox', { name: 'Straße' })).toBeChecked()
+    expect(within(dialog).queryByText(/no longer offers these saved choices/i)).not.toBeInTheDocument()
+    const saveButton = within(dialog).getByRole('button', { name: 'Use this layout' })
+    expect(saveButton).toBeEnabled()
+    await user.click(saveButton)
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith(savedUnicodeLayout)
+    })
+  })
+
+  it('disables editing controls while canonical validation is pending so mid-flight edits cannot be lost', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    let resolveValidation: ((value: unknown) => void) | null = null
+    mocks.validate
+      .mockResolvedValueOnce(catalogResponse)
+      .mockImplementationOnce(
+        () => new Promise((resolve) => { resolveValidation = resolve }),
+      )
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={null}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('radio', { name: 'Selected records and fields' }))
+    const dialog = await screen.findByRole('dialog')
+    const sourceCheckbox = within(dialog).getByRole('checkbox', { name: 'Show Widget Extractor: Source' })
+    await user.click(sourceCheckbox)
+
+    const saveButton = within(dialog).getByRole('button', { name: 'Use this layout' })
+    await user.click(saveButton)
+
+    // Controls are disabled while validation is pending
+    expect(sourceCheckbox).toBeDisabled()
+    expect(within(dialog).getByRole('button', { name: 'Add a rule' })).toBeDisabled()
+    expect(saveButton).toBeDisabled()
+    expect(onChange).not.toHaveBeenCalled()
+
+    resolveValidation!({ ...catalogResponse, valid: true, findings: [] })
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledTimes(1)
     })
   })
 })

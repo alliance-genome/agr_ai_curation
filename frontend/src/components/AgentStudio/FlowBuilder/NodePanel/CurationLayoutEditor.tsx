@@ -74,6 +74,13 @@ interface SourceDraft {
   hideRules: HideRuleDraft[]
 }
 
+function enumChoiceMatches(left: string, right: string): boolean {
+  const a = left.trim()
+  const b = right.trim()
+  if (!a || !b) return false
+  return a.toLowerCase() === b.toLowerCase() || a.toUpperCase() === b.toUpperCase()
+}
+
 function effectiveRuleValues(rule: HideRuleDraft, fixedChoice: boolean): string[] {
   const cleaned = rule.values.map((v) => v.trim()).filter(Boolean)
   if (fixedChoice) return cleaned
@@ -326,12 +333,21 @@ export default function CurationLayoutEditor({
   }
 
   function updateSourceDraft(stepId: string, updater: (draft: SourceDraft) => SourceDraft) {
+    request.current += 1
+    setSubmitting(false)
     setSubmitError('')
     setSourceDrafts((current) => {
       const existing = current[stepId]
       if (!existing) return current
       return { ...current, [stepId]: updater(existing) }
     })
+  }
+
+  function removeUnavailableSource(stepId: string) {
+    request.current += 1
+    setSubmitting(false)
+    setSubmitError('')
+    setUnavailableSourceIds((current) => current.filter((id) => id !== stepId))
   }
 
   function toggleField(stepId: string, ref: string, locked: boolean) {
@@ -392,13 +408,12 @@ export default function CurationLayoutEditor({
   }
 
   function toggleEnumChoice(stepId: string, ruleId: string, choice: string) {
-    const normalizedChoice = choice.trim().toLowerCase()
     updateHideRule(stepId, ruleId, (rule) => {
-      const exists = rule.values.some((item) => item.trim().toLowerCase() === normalizedChoice)
+      const exists = rule.values.some((item) => enumChoiceMatches(item, choice))
       return {
         ...rule,
         values: exists
-          ? rule.values.filter((item) => item.trim().toLowerCase() !== normalizedChoice)
+          ? rule.values.filter((item) => !enumChoiceMatches(item, choice))
           : [...rule.values, choice],
       }
     })
@@ -459,15 +474,6 @@ export default function CurationLayoutEditor({
         const cleanedValues = effectiveRuleValues(rule, fixedChoice)
         if (cleanedValues.length === 0) {
           return `Choose or add at least one value for the ${field.label} hide rule, or remove the rule.`
-        }
-        if (fixedChoice) {
-          const allowed = new Set(
-            (field.enum_values ?? []).map((choice) => choice.trim().toLowerCase()),
-          )
-          const invalidChoice = cleanedValues.find((v) => !allowed.has(v.toLowerCase()))
-          if (invalidChoice) {
-            return `Remove '${invalidChoice}' from the ${field.label} hide rule because it is no longer an available choice.`
-          }
         }
       }
     }
@@ -657,9 +663,7 @@ export default function CurationLayoutEditor({
                       color="error"
                       variant="outlined"
                       label={nodeLabelById.get(stepId) || stepId}
-                      onDelete={() =>
-                        setUnavailableSourceIds((current) => current.filter((id) => id !== stepId))
-                      }
+                      onDelete={submitting ? undefined : () => removeUnavailableSource(stepId)}
                     />
                   ))}
                 </Box>
@@ -737,7 +741,7 @@ export default function CurationLayoutEditor({
                             color="error"
                             variant="outlined"
                             label={humanizeFieldRef(ref)}
-                            onDelete={() => removeUnavailableField(step.stepId, ref)}
+                            onDelete={submitting ? undefined : () => removeUnavailableField(step.stepId, ref)}
                           />
                         ))}
                       </Box>
@@ -776,7 +780,7 @@ export default function CurationLayoutEditor({
                                 id={checkboxId}
                                 size="small"
                                 checked={locked ? true : row.checked}
-                                disabled={locked}
+                                disabled={locked || submitting}
                                 slotProps={{
                                   input: { 'aria-label': `Show ${step.label}: ${field.label}` },
                                 }}
@@ -818,7 +822,7 @@ export default function CurationLayoutEditor({
                                   <IconButton
                                     size="small"
                                     aria-label={`Move ${field.label} up`}
-                                    disabled={rowIndex === 0}
+                                    disabled={rowIndex === 0 || submitting}
                                     onClick={() => moveField(step.stepId, rowIndex, -1)}
                                   >
                                     <ArrowUpwardIcon fontSize="small" />
@@ -830,7 +834,7 @@ export default function CurationLayoutEditor({
                                   <IconButton
                                     size="small"
                                     aria-label={`Move ${field.label} down`}
-                                    disabled={rowIndex === draft.fieldRows.length - 1}
+                                    disabled={rowIndex === draft.fieldRows.length - 1 || submitting}
                                     onClick={() => moveField(step.stepId, rowIndex, 1)}
                                   >
                                     <ArrowDownwardIcon fontSize="small" />
@@ -856,7 +860,7 @@ export default function CurationLayoutEditor({
                       size="small"
                       variant="outlined"
                       startIcon={<AddIcon />}
-                      disabled={step.ruleFields.length === 0}
+                      disabled={step.ruleFields.length === 0 || submitting}
                       onClick={() => addHideRule(step.stepId, step.ruleFields)}
                       sx={{ textTransform: 'none' }}
                     >
@@ -880,11 +884,10 @@ export default function CurationLayoutEditor({
                     const ruleField = ruleFieldByRef.get(rule.field)
                     const fixedChoice = ruleField ? isFixedChoiceCatalogField(ruleField) : false
                     const enumValues = ruleField?.enum_values ?? []
-                    const allowedChoiceSet = new Set(enumValues.map((c) => c.trim().toLowerCase()))
                     const unavailableChoices = fixedChoice
                       ? rule.values
                         .map((v, idx) => ({ value: v, idx }))
-                        .filter(({ value: v }) => v.trim() && !allowedChoiceSet.has(v.trim().toLowerCase()))
+                        .filter(({ value: v }) => v.trim() && !enumValues.some((choice) => enumChoiceMatches(v, choice)))
                       : []
 
                     return (
@@ -907,6 +910,7 @@ export default function CurationLayoutEditor({
                             select
                             size="small"
                             label="Hide records where"
+                            disabled={submitting}
                             value={rule.field}
                             onChange={(event) => {
                               const nextField = event.target.value
@@ -931,15 +935,18 @@ export default function CurationLayoutEditor({
                             ))}
                           </TextField>
                           <Tooltip title="Remove rule">
-                            <IconButton
-                              size="small"
-                              color="error"
-                              aria-label={`Remove rule ${ruleIndex + 1}`}
-                              onClick={() => removeHideRule(step.stepId, rule.id)}
-                              sx={{ ml: 'auto' }}
-                            >
-                              <DeleteOutlineIcon fontSize="small" />
-                            </IconButton>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color="error"
+                                disabled={submitting}
+                                aria-label={`Remove rule ${ruleIndex + 1}`}
+                                onClick={() => removeHideRule(step.stepId, rule.id)}
+                                sx={{ ml: 'auto' }}
+                              >
+                                <DeleteOutlineIcon fontSize="small" />
+                              </IconButton>
+                            </span>
                           </Tooltip>
                         </Box>
 
@@ -952,7 +959,7 @@ export default function CurationLayoutEditor({
                         {ruleField && fixedChoice && (
                           <Box sx={{ display: 'grid', gap: 0.75 }}>
                             {unavailableChoices.length > 0 && (
-                              <Alert severity="error">
+                              <Alert severity="warning">
                                 <Box sx={{ display: 'grid', gap: 0.5 }}>
                                   <Typography variant="body2">
                                     {ruleField.label} no longer offers these saved choices. Remove them before saving.
@@ -965,7 +972,7 @@ export default function CurationLayoutEditor({
                                         color="error"
                                         variant="outlined"
                                         label={choice}
-                                        onDelete={() => removeRuleValue(step.stepId, rule.id, idx)}
+                                        onDelete={submitting ? undefined : () => removeRuleValue(step.stepId, rule.id, idx)}
                                       />
                                     ))}
                                   </Box>
@@ -975,7 +982,7 @@ export default function CurationLayoutEditor({
                             <FormGroup row sx={{ gap: 0.5 }}>
                               {enumValues.map((choice) => {
                                 const checked = rule.values.some(
-                                  (v) => v.trim().toLowerCase() === choice.trim().toLowerCase(),
+                                  (v) => enumChoiceMatches(v, choice),
                                 )
                                 return (
                                   <FormControlLabel
@@ -984,6 +991,7 @@ export default function CurationLayoutEditor({
                                       <Checkbox
                                         size="small"
                                         checked={checked}
+                                        disabled={submitting}
                                         onChange={() => toggleEnumChoice(step.stepId, rule.id, choice)}
                                       />
                                     )}
@@ -1004,7 +1012,7 @@ export default function CurationLayoutEditor({
                                     key={`${val}-${valIndex}`}
                                     size="small"
                                     label={val}
-                                    onDelete={() => removeRuleValue(step.stepId, rule.id, valIndex)}
+                                    onDelete={submitting ? undefined : () => removeRuleValue(step.stepId, rule.id, valIndex)}
                                   />
                                 ))}
                               </Box>
@@ -1013,6 +1021,7 @@ export default function CurationLayoutEditor({
                               <TextField
                                 size="small"
                                 fullWidth
+                                disabled={submitting}
                                 placeholder="Type an exact value to hide"
                                 value={rule.pendingValue}
                                 slotProps={{
@@ -1035,7 +1044,7 @@ export default function CurationLayoutEditor({
                               <Button
                                 size="small"
                                 variant="outlined"
-                                disabled={!rule.pendingValue.trim()}
+                                disabled={!rule.pendingValue.trim() || submitting}
                                 onClick={() => addTextRuleValue(step.stepId, rule.id)}
                                 sx={{ textTransform: 'none', flexShrink: 0 }}
                               >

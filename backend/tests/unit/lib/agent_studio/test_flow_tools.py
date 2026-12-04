@@ -3159,6 +3159,39 @@ def test_proposal_candidate_payload_preserves_curation_layout_nulls_and_defaults
     assert source_entry["visible_fields"] == ["object.attribute.widget_names"]
     assert source_entry["hide_rules"] == []
 
+    # Sparse recovered baseline (omitting both visible_fields and hide_rules) produces zero diff
+    sparse_baseline = {
+        **saved,
+        "nodes": [
+            *saved["nodes"][:2],
+            {
+                **saved["nodes"][2],
+                "data": {
+                    **saved["nodes"][2]["data"],
+                    "curation_layout": {
+                        "sources": [
+                            {"source_node_id": "custom_extract"},
+                        ]
+                    },
+                },
+            },
+        ],
+    }
+    sparse_before = flow_tools._save_equivalent_flow_payload(sparse_baseline)
+    sparse_candidate = flow_tools._proposal_candidate_payload(
+        FlowDefinition.model_validate(sparse_baseline)
+    )
+    assert flow_tools._exact_flow_diff(sparse_before, sparse_candidate) == []
+    assert sparse_before["nodes"][2]["data"]["curation_layout"] == {
+        "sources": [
+            {
+                "source_node_id": "custom_extract",
+                "visible_fields": None,
+                "hide_rules": [],
+            }
+        ]
+    }
+
 
 def test_curation_layout_tool_schema_inlines_strict_contract_without_unresolved_refs():
     schema = flow_tools._curation_layout_tool_schema()

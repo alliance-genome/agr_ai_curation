@@ -169,6 +169,48 @@ describe('FlowProposalSummary', () => {
     expect(screen.getByText('Remove hide rules for Gene expression; show all records')).toBeVisible()
   })
 
+  it('summarizes removed hide-rule values on the same field alongside surviving values', () => {
+    const before = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: null,
+          hide_rules: [{ field: 'object.attribute.status', values: ['Archived', 'Draft'] }],
+        },
+      ],
+    }
+    const after = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: null,
+          hide_rules: [{ field: 'object.attribute.status', values: ['Draft'] }],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before, after },
+    ])
+    change.candidate.flow_definition.nodes.push({
+      id: 'handoff',
+      type: 'agent',
+      position: { x: 0, y: 120 },
+      data: {
+        agent_id: 'curation_handoff',
+        agent_display_name: 'Curation Handoff',
+        output_key: 'curation_handoff_output',
+        curation_layout: after,
+      },
+    })
+    render(<FlowProposalSummary proposal={change} />)
+    expect(
+      screen.getByText('Stop hiding records from Gene expression where Status is "Archived"'),
+    ).toBeVisible()
+    expect(
+      screen.getByText('Hide records from Gene expression where Status is "Draft"'),
+    ).toBeVisible()
+  })
+
 })
 
 
