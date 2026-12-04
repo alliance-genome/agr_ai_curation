@@ -108,14 +108,23 @@ _FILES_READ_FIELDS = (
     "converted_artifact_sha256",
     "removed",
 )
-_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'\"\)\],;]+")
+_QUOTED_PATH_RE = re.compile(
+    r"""(?P<quote>['"])(?:[A-Za-z]:[\\/][^'"\r\n]+|\\\\[^'"\r\n\\]+\\[^'"\r\n]+|/[A-Za-z0-9._@+-][^'"\r\n]*)(?P=quote)"""
+)
+_WINDOWS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'\"\)\],;]+"
+)
 _POSIX_PATH_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s'\"(\[=]))/(?:[A-Za-z0-9._@+-]+/)+[A-Za-z0-9._@+-]*"
+    r"(?:(?<=^)|(?<=[\s'\"(\[=]))/(?:(?:\.[A-Za-z0-9._@+-]+)|(?:[A-Za-z0-9._@+-]+/)+[A-Za-z0-9._@+-]*)"
 )
 
 
 def _sanitize_error_message(message: str) -> str:
-    redacted = _WINDOWS_PATH_RE.sub("[redacted path]", message)
+    redacted = _QUOTED_PATH_RE.sub(
+        lambda m: f"{m.group('quote')}[redacted path]{m.group('quote')}",
+        message,
+    )
+    redacted = _WINDOWS_PATH_RE.sub("[redacted path]", redacted)
     return _POSIX_PATH_RE.sub("[redacted path]", redacted)
 
 
@@ -179,8 +188,12 @@ def _batch_summary(row) -> dict:
 
 
 def _batch_result_file_summaries(row) -> list[dict]:
+    try:
+        manifest = canonical_result_files(row)
+    except ValueError as exc:
+        raise RuntimeError("Stored batch result manifest is malformed") from exc
     summaries = []
-    for item in canonical_result_files(row):
+    for item in manifest:
         summary: dict = {}
         for key in ("file_id", "filename", "format", "formatter_label", "source_label"):
             value = item.get(key)

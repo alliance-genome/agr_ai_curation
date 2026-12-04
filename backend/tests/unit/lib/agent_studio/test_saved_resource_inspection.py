@@ -876,7 +876,7 @@ def test_batch_detail_returns_owned_batch_and_document_reading_and_skip_fields(m
 
 def test_batch_detail_redacts_host_paths_in_error_message_and_rejects_malformed_result_files(monkeypatch):
     monkeypatch.setenv("AGENT_STUDIO_FLOW_RUN_FAILURE_REASON_MAX_CHARS", "400")
-    batch = _batch_row(total_documents=3, completed_documents=0, failed_documents=3, skipped_documents=0)
+    batch = _batch_row(total_documents=6, completed_documents=0, failed_documents=6, skipped_documents=0)
     posix_err_doc = _batch_doc_row(
         position=0,
         status="failed",
@@ -886,20 +886,41 @@ def test_batch_detail_redacts_host_paths_in_error_message_and_rejects_malformed_
     win_err_doc = _batch_doc_row(
         position=1,
         status="failed",
-        error_message="OSError: cannot write C:\\data\\outputs\\run1\\file.tsv",
+        error_message="OSError: cannot write 'C:\\Program Files\\app\\out.csv' or C:\\data\\outputs\\run1\\file.tsv",
+        output_status="failed",
+    )
+    unc_err_doc = _batch_doc_row(
+        position=2,
+        status="failed",
+        error_message="OSError: unreachable '\\\\server\\share\\my dir\\file.csv' and \\\\server\\share\\dir\\file.csv",
+        output_status="failed",
+    )
+    dotfile_err_doc = _batch_doc_row(
+        position=3,
+        status="failed",
+        error_message="Permission denied reading /.env, '/app', or \"/.secret\"",
         output_status="failed",
     )
     curator_err_doc = _batch_doc_row(
-        position=2,
+        position=4,
         status="failed",
-        error_message="Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed)",
+        error_message=(
+            "Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed); "
+            "ATP:0000041 docs at https://example.org/api/v1/resource"
+        ),
         output_status="failed",
     )
 
     batch_result = MagicMock()
     batch_result.one_or_none.return_value = batch
     docs_result = MagicMock()
-    docs_result.all.return_value = [posix_err_doc, win_err_doc, curator_err_doc]
+    docs_result.all.return_value = [
+        posix_err_doc,
+        win_err_doc,
+        unc_err_doc,
+        dotfile_err_doc,
+        curator_err_doc,
+    ]
     db = MagicMock()
     db.execute.side_effect = [batch_result, docs_result]
 
@@ -913,20 +934,33 @@ def test_batch_detail_redacts_host_paths_in_error_message_and_rejects_malformed_
         "PermissionError: [Errno 13] Permission denied: '[redacted path]'"
     )
     assert "/app/data/outputs" not in result["documents"][0]["error_message"]
-    assert result["documents"][1]["error_message"] == "OSError: cannot write [redacted path]"
+    assert result["documents"][1]["error_message"] == (
+        "OSError: cannot write '[redacted path]' or [redacted path]"
+    )
+    assert "Program Files" not in result["documents"][1]["error_message"]
     assert "C:\\data" not in result["documents"][1]["error_message"]
     assert result["documents"][2]["error_message"] == (
-        "Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed)"
+        "OSError: unreachable '[redacted path]' and [redacted path]"
+    )
+    assert "\\\\server" not in result["documents"][2]["error_message"]
+    assert result["documents"][3]["error_message"] == (
+        "Permission denied reading [redacted path], '[redacted path]', or \"[redacted path]\""
+    )
+    assert "/.env" not in result["documents"][3]["error_message"]
+    assert "/.secret" not in result["documents"][3]["error_message"]
+    assert result["documents"][4]["error_message"] == (
+        "Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed); "
+        "ATP:0000041 docs at https://example.org/api/v1/resource"
     )
 
-    # Malformed stored result_files manifest fails loudly via canonical_result_files.
+    # Malformed stored result_files manifest raises operational RuntimeError (not caller ValueError).
     bad_doc = _batch_doc_row(position=0, status="completed", result_files="not-a-list")
     batch_result_bad = MagicMock()
     batch_result_bad.one_or_none.return_value = batch
     docs_result_bad = MagicMock()
     docs_result_bad.all.return_value = [bad_doc]
     db.execute.side_effect = [batch_result_bad, docs_result_bad]
-    with pytest.raises(ValueError, match="invalid canonical result_files manifest"):
+    with pytest.raises(RuntimeError, match="Stored batch result manifest is malformed"):
         inspection.inspect_saved_resource(
             db,
             user_id=42,

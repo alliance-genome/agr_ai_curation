@@ -333,7 +333,7 @@ def get_chat_conversation_payload(
     user_auth_sub: str,
     cursor: str | None,
     limit: int,
-    serialize_session: Callable[[ChatSessionRecord], Dict[str, Any]] = serialize_chat_history_session,
+    serialize_session: Callable[..., Dict[str, Any]] = serialize_chat_history_session,
 ) -> Dict[str, Any]:
     message_cursor = decode_chat_message_cursor(cursor)
     detail = repository.get_session_detail(
@@ -429,7 +429,7 @@ def get_chat_turn_payload(
     start: int | None,
     max_chars: int | None,
     field_hash: str | None,
-    serialize_session: Callable[[ChatSessionRecord], Dict[str, Any]] = serialize_chat_history_session,
+    serialize_session: Callable[..., Dict[str, Any]] = serialize_chat_history_session,
 ) -> Dict[str, Any]:
     session = repository.get_session(
         session_id=session_id,
