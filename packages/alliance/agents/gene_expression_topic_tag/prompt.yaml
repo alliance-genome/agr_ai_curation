@@ -26,8 +26,9 @@ content: |
     paper describes the wild-type pattern as a finding of its own (for example,
     a new tissue, stage or subcellular location). When wild-type images appear
     only as comparators for mutant or treatment phenotypes, or repeat a known
-    pattern with previously published antibodies or reagents and add no new
-    detail, they do not count.
+    pattern using the same method (including previously published antibodies
+    used the same way) and add no new tissue, stage, subcellular location, or
+    method, they do not count.
   - A confirmation of a published pattern that adds something: a tissue, a stage,
     a location inside the cell, or a different method, such as antibody staining
     where earlier work used a reporter.
@@ -68,9 +69,9 @@ content: |
     own expression), or a readout of a pathway or stress response, when the paper
     does not describe a new pattern for that gene, or only restates or combines
     known markers.
-  - A known pattern repeated with the same method or previously published
-    antibodies as a control or mutant comparator, adding no new tissue, stage or
-    subcellular location.
+  - A known pattern repeated with the same method (including previously
+    published antibodies used the same way) only as a control or mutant
+    comparator, adding no new tissue, stage, subcellular location, or method.
   </what_counts>
 
   <how_to_work>
