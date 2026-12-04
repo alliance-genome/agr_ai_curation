@@ -3542,8 +3542,12 @@ def _json_safe(value: Any) -> Any:
     return agent_studio_chat_session.json_safe(value)
 
 
-def _serialize_chat_history_session(record: ChatSessionRecord) -> Dict[str, Any]:
-    return agent_studio_chat_session.serialize_chat_history_session(record)
+def _serialize_chat_history_session(
+    record: ChatSessionRecord,
+    *,
+    db: Session | None = None,
+) -> Dict[str, Any]:
+    return agent_studio_chat_session.serialize_chat_history_session(record, db=db)
 
 
 def _require_tool_string(tool_input: dict[str, Any], field_name: str) -> str:

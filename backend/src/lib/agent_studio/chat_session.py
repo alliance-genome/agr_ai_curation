@@ -32,6 +32,7 @@ from src.lib.chat_history_repository import (
     encode_chat_session_cursor,
     encode_chat_message_cursor,
 )
+from src.lib.chat_reading_files import reconcile_session_reading_summary
 from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE
 from src.lib.openai_agents.chat_compaction_session import CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
@@ -68,27 +69,57 @@ def json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
-def serialize_chat_history_session(record: ChatSessionRecord) -> Dict[str, Any]:
+def serialize_chat_history_session(
+    record: ChatSessionRecord,
+    *,
+    db: Session | None = None,
+) -> Dict[str, Any]:
+    if db is not None:
+        reading_customized, reading_document_id, reading_file_ids = (
+            reconcile_session_reading_summary(
+                db,
+                session=record,
+                user_auth_sub=record.user_auth_sub,
+            )
+        )
+    elif (
+        record.reading_customized
+        and record.active_document_id is not None
+        and record.reading_document_id == record.active_document_id
+    ):
+        reading_customized = True
+        reading_document_id = str(record.reading_document_id)
+        reading_file_ids = [str(file_id) for file_id in (record.reading_file_ids or ())]
+    else:
+        reading_customized = False
+        reading_document_id = None
+        reading_file_ids = None
+
     return {
         "session_id": record.session_id,
         "chat_kind": record.chat_kind,
         "title": record.title,
         "generated_title": record.generated_title,
         "active_document_id": str(record.active_document_id) if record.active_document_id else None,
-        "reading_customized": bool(record.reading_customized),
-        "reading_document_id": (
-            str(record.reading_document_id) if record.reading_document_id is not None else None
-        ),
-        "reading_file_ids": (
-            [str(file_id) for file_id in record.reading_file_ids]
-            if record.reading_file_ids is not None
-            else None
-        ),
+        "reading_customized": reading_customized,
+        "reading_document_id": reading_document_id,
+        "reading_file_ids": reading_file_ids,
         "created_at": record.created_at.isoformat(),
         "updated_at": record.updated_at.isoformat(),
         "last_message_at": record.last_message_at.isoformat() if record.last_message_at else None,
         "recent_activity_at": record.recent_activity_at.isoformat(),
     }
+
+
+def _serialize_session_for_repository(
+    serialize_session: Callable[..., Dict[str, Any]],
+    record: ChatSessionRecord,
+    repository: Any,
+) -> Dict[str, Any]:
+    db = getattr(repository, "_db", None)
+    if db is not None and hasattr(db, "execute") and hasattr(db, "scalars"):
+        return serialize_session(record, db=db)
+    return serialize_session(record)
 
 
 def serialize_chat_history_session_summary(record: ChatSessionRecord) -> Dict[str, Any]:
@@ -361,7 +392,9 @@ def get_chat_conversation_payload(
             "contract_version": "chat_conversation_recall.v1",
             "view": "message_page",
             "chat_kind": chat_kind,
-            "session": serialize_session(detail.session),
+            "session": _serialize_session_for_repository(
+                serialize_session, detail.session, repository
+            ),
             "total_message_count": total_messages,
             "returned_range": {
                 "start": range_start,
@@ -537,7 +570,9 @@ def get_chat_turn_payload(
         return {
             "success": False,
             "error": "Chat turn not found.",
-            "session": serialize_session(session),
+            "session": _serialize_session_for_repository(
+                serialize_session, session, repository
+            ),
             "turn_id": turn_id,
         }
 
@@ -594,7 +629,9 @@ def get_chat_turn_payload(
             "contract_version": "chat_turn_recall.v1",
             "view": "row_page",
             "chat_kind": session.chat_kind,
-            "session": serialize_session(session),
+            "session": _serialize_session_for_repository(
+                serialize_session, session, repository
+            ),
             "turn_id": turn_id,
             "total_message_count": total_messages,
             "returned_range": {

@@ -293,10 +293,15 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         "View Details -> Files",
         "Upload file in View Details -> Files",
         '"Also save to ABC"',
+        '"Retry with ABC"',
+        '"Upload locally only"',
+        "later background conversion failures are reported on the job in the PDF Jobs panel",
+        "Manually uploaded PDFs still cannot pull existing supplements from ABC, even after linking to an ABC reference",
         '"Delete this paper?"',
         "Reading scope, batches, and benchmarks",
         "Now reading: (reading_changed)",
         '"Set for all papers"',
+        "Start is disabled and batch creation is rejected if every paper has no selected files",
         "BATCH_MAX_PARALLEL_PAPERS",
         "MAX_PARALLEL_VALIDATORS",
         "Benchmark snapshots still refuse supplement evidence.",
@@ -330,8 +335,9 @@ def test_v0130_studio_prompts_and_docs_parity():
     paper_files = _alliance_guide("paper_files_and_supplements")
     assert "batch runs read the main file only" not in paper_files
     assert "Manually uploaded PDFs cannot add files from ABC." not in paper_files
+    assert "unless linked to an ABC reference first" not in paper_files
     assert "converted-text files (ABC XML, Word, Excel, or converted text) have no real pages" not in paper_files
-    assert "Reading file selection in Chat, Flows, or Batches, manual supplement upload" in template
+    assert "Reading selection (Chat/Flows/Batches), supplement uploads" in template
 
     domain_workflows = _alliance_guide("domain_workflows")
     for phrase in (
@@ -356,7 +362,7 @@ def test_v0130_studio_prompts_and_docs_parity():
     prompt_builder_src = (
         ROOT / "backend/src/lib/agent_studio/prompt_builder.py"
     ).read_text(encoding="utf-8")
-    assert "fixed columns or export execution mode, or Curation window layout, or fixing a stale output layout" in prompt_builder_src
+    assert "fixed columns, export execution mode, or Curation window layout, or fixing a stale layout" in prompt_builder_src
 
     topic_docs = yaml.safe_load(
         (ROOT / "packages/alliance/agents/gene_expression_topic_tag/docs.yaml").read_text(encoding="utf-8")

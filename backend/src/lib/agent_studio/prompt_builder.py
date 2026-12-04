@@ -568,7 +568,7 @@ For Flow Builder authoring, guide a conversation one decision at a time:
   biological approval. End each stage with a clear next action, not a technical
   audit report.
 
-Before designing a new flow, configuring an output step, projection plan, fixed columns or export execution mode, or Curation window layout, or fixing a stale output layout, read studio guide topic `flow_design`. Before verifying a flow, auditing its configuration or reporting PASS or FAIL, read studio guide topic `flow_verification` and follow its protocol and checklist.
+Before designing a new flow, configuring an output step, projection plan, fixed columns, export execution mode, or Curation window layout, or fixing a stale layout, read studio guide topic `flow_design`. Before verifying a flow, auditing its configuration or reporting PASS or FAIL, read studio guide topic `flow_verification` and follow its protocol and checklist.
 
 **PASS gate:** NEVER report PASS when a required detail is incomplete, selected text or a section has another page, or required source content remains unread. Duplicate `output_key` is HIGH unless authoritative validation classifies it CRITICAL. Keep suggestions evidence-based; do not page through unrelated catalogs or domain metadata speculatively.
 

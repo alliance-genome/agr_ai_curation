@@ -724,9 +724,14 @@ def test_handle_tool_call_get_chat_turn_same_turn_returns_only_persisted_rows(mo
     )
 
 
-def test_serialize_chat_history_session_exposes_reading_selection_fields():
+def test_serialize_chat_history_session_exposes_reading_selection_fields(monkeypatch):
+    from unittest.mock import MagicMock
     from uuid import uuid4
-    from src.lib.agent_studio.chat_session import serialize_chat_history_session
+    from src.lib import chat_reading_files
+    from src.lib.agent_studio.chat_session import (
+        get_chat_conversation_payload,
+        serialize_chat_history_session,
+    )
 
     default_record = _session_record(
         session_id="sess-default",
@@ -738,6 +743,7 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields():
     assert default_serialized["reading_file_ids"] is None
 
     doc_uuid = uuid4()
+    other_doc_uuid = uuid4()
     file_a = uuid4()
     file_b = str(uuid4())
     custom_record = ChatSessionRecord(
@@ -762,6 +768,118 @@ def test_serialize_chat_history_session_exposes_reading_selection_fields():
     assert custom_serialized["reading_file_ids"] == [str(file_a), file_b]
     assert isinstance(custom_serialized["reading_file_ids"], list)
     assert all(isinstance(item, str) for item in custom_serialized["reading_file_ids"])
+
+    # Customized-empty ("Nothing selected") keeps reading_customized=True and [].
+    empty_selected = ChatSessionRecord(
+        session_id="sess-empty-selection",
+        user_auth_sub="auth-sub-1",
+        title="Nothing Selected",
+        generated_title=None,
+        active_document_id=doc_uuid,
+        reading_customized=True,
+        reading_document_id=doc_uuid,
+        reading_file_ids=(),
+        created_at=datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        last_message_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        deleted_at=None,
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    empty_serialized = serialize_chat_history_session(empty_selected, db=MagicMock())
+    assert empty_serialized["reading_customized"] is True
+    assert empty_serialized["reading_document_id"] == str(doc_uuid)
+    assert empty_serialized["reading_file_ids"] == []
+
+    # Stale or deleted paper (active_document_id None or reading_document_id != active_document_id)
+    # resets serialized reading state to False / None / None.
+    deleted_paper = ChatSessionRecord(
+        session_id="sess-deleted-paper",
+        user_auth_sub="auth-sub-1",
+        title="Deleted Paper",
+        generated_title=None,
+        active_document_id=None,
+        reading_customized=True,
+        reading_document_id=None,
+        reading_file_ids=(file_b,),
+        created_at=datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        last_message_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        deleted_at=None,
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    mismatched_paper = ChatSessionRecord(
+        session_id="sess-switched-paper",
+        user_auth_sub="auth-sub-1",
+        title="Switched Paper",
+        generated_title=None,
+        active_document_id=doc_uuid,
+        reading_customized=True,
+        reading_document_id=other_doc_uuid,
+        reading_file_ids=(file_b,),
+        created_at=datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        last_message_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        deleted_at=None,
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    for stale in (deleted_paper, mismatched_paper):
+        for db_arg in (None, MagicMock()):
+            serialized_stale = serialize_chat_history_session(stale, db=db_arg)
+            assert serialized_stale["reading_customized"] is False
+            assert serialized_stale["reading_document_id"] is None
+            assert serialized_stale["reading_file_ids"] is None
+
+    # When db is available (including via get_chat_conversation_payload repository._db),
+    # removed supplements are reconciled out of reading_file_ids.
+    fake_db = MagicMock()
+    monkeypatch.setattr(
+        chat_reading_files,
+        "list_ready_paper_files",
+        lambda _db, *, document_id, user_auth_sub: [
+            SimpleNamespace(file_id=str(file_a)),
+        ],
+    )
+    reconciled_partial = serialize_chat_history_session(custom_record, db=fake_db)
+    assert reconciled_partial["reading_customized"] is True
+    assert reconciled_partial["reading_document_id"] == str(doc_uuid)
+    assert reconciled_partial["reading_file_ids"] == [str(file_a)]
+
+    # If only removed supplements were stored, reconciliation yields [] (customized-empty).
+    removed_only = ChatSessionRecord(
+        session_id="sess-removed-supp",
+        user_auth_sub="auth-sub-1",
+        title="Removed Supplement",
+        generated_title=None,
+        active_document_id=doc_uuid,
+        reading_customized=True,
+        reading_document_id=doc_uuid,
+        reading_file_ids=(file_b,),
+        created_at=datetime(2026, 4, 20, 12, 0, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        last_message_at=datetime(2026, 4, 20, 12, 5, tzinfo=timezone.utc),
+        deleted_at=None,
+        chat_kind=ASSISTANT_CHAT_KIND,
+    )
+    fake_repo = SimpleNamespace(
+        _db=fake_db,
+        get_session_detail=lambda **_kw: ChatSessionDetail(
+            session=removed_only,
+            messages=[],
+            next_message_cursor=None,
+        ),
+        count_messages=lambda **_kw: 0,
+    )
+    convo = get_chat_conversation_payload(
+        repository=fake_repo,
+        session_id="sess-removed-supp",
+        user_auth_sub="auth-sub-1",
+        cursor=None,
+        limit=10,
+    )
+    assert convo["success"] is True
+    assert convo["session"]["reading_customized"] is True
+    assert convo["session"]["reading_document_id"] == str(doc_uuid)
+    assert convo["session"]["reading_file_ids"] == []
 
 
 def test_chat_and_trace_summary_tool_descriptions_surface_reading_fields():

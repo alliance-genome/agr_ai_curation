@@ -57,12 +57,9 @@ DIAGNOSTIC_TOOLS_TEXT = "- **`fixture_diagnostic_tool`** - " + "d" * 1_290
 # 49,064 / 70,597 / 69,023, so these fail on the pre-change builder.
 # ALL-1622 adds the `paper_files_and_supplements` Alliance Studio guide topic
 # (+310 chars in the Studio Guide index), bringing none to 18,246 and flows to 26,790.
-# v0.13.0 parity expands `paper_files_and_supplements` read_when (+78 chars) and
-# adds `Curation window layout` to the Flows critical instruction (+27 chars),
-# bringing flows to 27,063.
 STUDIO_BUDGETS = {
     "none": 18_400,
-    "flows": 27_150,
+    "flows": 27_000,
     "agent_workshop": 30_000,
 }
 # ALL-1287 added 885 chars of inspect_results guidance (18,967 -> 19,852 before
