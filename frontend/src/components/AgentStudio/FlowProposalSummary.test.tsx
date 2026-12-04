@@ -113,6 +113,62 @@ describe('FlowProposalSummary', () => {
     ).toBeVisible()
   })
 
+  it('summarizes removed sources, removed hide rules, and Object-only empty visible_fields', () => {
+    const before = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: ['object.attribute.widget_names'],
+          hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived'] }],
+        },
+        {
+          source_node_id: 'extract_b',
+          visible_fields: ['object.attribute.source'],
+          hide_rules: [],
+        },
+      ],
+    }
+    const after = {
+      sources: [
+        {
+          source_node_id: 'extract',
+          visible_fields: [],
+          hide_rules: [],
+        },
+      ],
+    }
+    const change = proposal([
+      { kind: 'changed', path: 'flow_definition.nodes.handoff.data.curation_layout', before, after },
+    ])
+    change.candidate.flow_definition.nodes.push(
+      {
+        id: 'extract_b',
+        type: 'agent',
+        position: { x: 0, y: 60 },
+        data: {
+          agent_id: 'ca_second',
+          agent_display_name: 'Second Extractor',
+          output_key: 'second_out',
+        },
+      },
+      {
+        id: 'handoff',
+        type: 'agent',
+        position: { x: 0, y: 120 },
+        data: {
+          agent_id: 'curation_handoff',
+          agent_display_name: 'Curation Handoff',
+          output_key: 'curation_handoff_output',
+          curation_layout: after,
+        },
+      },
+    )
+    render(<FlowProposalSummary proposal={change} />)
+    expect(screen.getByText('Curation window layout (Second Extractor): show all records and fields')).toBeVisible()
+    expect(screen.getByText('Curation window layout (Gene expression): show Object column only')).toBeVisible()
+    expect(screen.getByText('Remove hide rules for Gene expression; show all records')).toBeVisible()
+  })
+
 })
 
 

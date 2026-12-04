@@ -237,27 +237,29 @@ describe('CurationLayoutEditor', () => {
     expect(onChange).not.toHaveBeenCalled()
     await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
 
-    expect(onChange).toHaveBeenCalledWith({
-      sources: [
-        {
-          source_node_id: 'node_custom',
-          visible_fields: [
-            'object.attribute.associated_item',
-            'object.attribute.widget_names',
-            'object.attribute.source',
-          ],
-          hide_rules: [
-            {
-              field: 'object.attribute.widget_type',
-              values: ['Archived', 'Experimental'],
-            },
-          ],
-        },
-      ],
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: [
+              'object.attribute.associated_item',
+              'object.attribute.widget_names',
+              'object.attribute.source',
+            ],
+            hide_rules: [
+              {
+                field: 'object.attribute.widget_type',
+                values: ['Archived', 'Experimental'],
+              },
+            ],
+          },
+        ],
+      })
     })
   })
 
-  it('supports typed text hide rules with chips and exact-wording note, and emits visible_fields null when only rules are added', async () => {
+  it('supports typed text hide rules with chips and exact-wording note, commits pending input on save, and emits visible_fields null when only rules are added', async () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     render(
@@ -281,21 +283,25 @@ describe('CurationLayoutEditor', () => {
     const input = within(ruleBox).getByRole('textbox', { name: 'Exact value to hide for Source' })
     await user.type(input, 'Supplier Alpha{enter}')
     expect(within(ruleBox).getByText('Supplier Alpha')).toBeInTheDocument()
+    // Type a second value without pressing Enter to confirm it is committed on save
+    await user.type(input, 'Supplier Beta')
 
     await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
-    expect(onChange).toHaveBeenCalledWith({
-      sources: [
-        {
-          source_node_id: 'node_custom',
-          visible_fields: null,
-          hide_rules: [
-            {
-              field: 'object.attribute.source',
-              values: ['Supplier Alpha'],
-            },
-          ],
-        },
-      ],
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: null,
+            hide_rules: [
+              {
+                field: 'object.attribute.source',
+                values: ['Supplier Alpha', 'Supplier Beta'],
+              },
+            ],
+          },
+        ],
+      })
     })
   })
 
@@ -355,5 +361,167 @@ describe('CurationLayoutEditor', () => {
     // Switching radio to All records and fields clears layout to null
     await user.click(await screen.findByRole('radio', { name: 'All records and fields' }))
     expect(onChange).toHaveBeenCalledWith(null)
+  })
+
+  it('handles layouts with omitted visible_fields or hide_rules defensively without crashing', async () => {
+    const user = userEvent.setup()
+    const sparseLayout = {
+      sources: [
+        {
+          source_node_id: 'node_custom',
+        },
+      ],
+    } as unknown as FlowCurationLayout
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={sparseLayout}
+        onChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Widget Extractor: all fields, no hide rules.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Choose fields and rows' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(
+      within(dialog).getByRole('checkbox', { name: 'Show Widget Extractor: Source' }),
+    ).toBeChecked()
+  })
+
+  it('preserves explicit full-list visible_fields when editing only a hide rule', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const allRefs = [
+      'object.attribute.widget_names',
+      'object.attribute.source',
+      'object.attribute.associated_item',
+      'object.attribute.widget_type',
+      'object.attribute.copy_count',
+    ]
+    const explicitFullLayout: FlowCurationLayout = {
+      sources: [
+        {
+          source_node_id: 'node_custom',
+          visible_fields: allRefs,
+          hide_rules: [],
+        },
+      ],
+    }
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={explicitFullLayout}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Choose fields and rows' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Add a rule' }))
+    const ruleBox = within(dialog).getByTestId('curation-hide-rule-node_custom-0')
+    await user.click(within(ruleBox).getByRole('combobox'))
+    await user.click(within(await screen.findByRole('listbox')).getByRole('option', { name: 'Widget type' }))
+    await user.click(within(ruleBox).getByRole('checkbox', { name: 'Archived' }))
+
+    await user.click(within(dialog).getByRole('button', { name: 'Use this layout' }))
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: allRefs,
+            hide_rules: [{ field: 'object.attribute.widget_type', values: ['Archived'] }],
+          },
+        ],
+      })
+    })
+  })
+
+  it('allows empty visible_fields when no fields are locked and surfaces canonical server layout errors', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const unlockedCatalog = {
+      projection_fields_by_node: {
+        node_custom: {
+          execution_receipt: null,
+          schema_fingerprint: 'sha256:unlocked',
+          curation_layout_supported: true,
+          fields: [
+            {
+              ref: 'object.attribute.source',
+              profile_path: 'attributes.source',
+              label: 'Source',
+              value_type: 'string',
+              schema_kind: 'string',
+              array_depth: 0,
+              required: false,
+              nullable: true,
+              enum_values: [],
+              curation_column_eligible: true,
+              curation_rule_eligible: true,
+              curation_locked: false,
+              curation_lock_reason: null,
+            },
+          ],
+        },
+      },
+    }
+    mocks.validate
+      .mockResolvedValueOnce(unlockedCatalog)
+      .mockResolvedValueOnce({
+        ...unlockedCatalog,
+        valid: false,
+        findings: [
+          {
+            code: 'curation_layout_multiple_handoffs',
+            severity: 'error',
+            path: 'flow_definition.nodes.node_handoff.data.curation_layout',
+            message: 'Only one Curation Handoff step in a flow can set a Curation window layout.',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ ...unlockedCatalog, valid: true, findings: [] })
+
+    render(
+      <CurationLayoutEditor
+        nodeId="node_handoff"
+        definition={flowDefinition}
+        value={null}
+        onChange={onChange}
+      />,
+    )
+
+    await user.click(screen.getByRole('radio', { name: 'Selected records and fields' }))
+    const dialog = await screen.findByRole('dialog')
+    await user.click(within(dialog).getByRole('checkbox', { name: 'Show Widget Extractor: Source' }))
+
+    // Empty visible_fields is allowed (Object column only)
+    const saveButton = within(dialog).getByRole('button', { name: 'Use this layout' })
+    expect(saveButton).toBeEnabled()
+
+    // First save click gets canonical server error and stays open without calling onChange
+    await user.click(saveButton)
+    expect(
+      await within(dialog).findByText('Only one Curation Handoff step in a flow can set a Curation window layout.'),
+    ).toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
+
+    // Second save click succeeds and emits visible_fields: []
+    await user.click(saveButton)
+    await waitFor(() => {
+      expect(onChange).toHaveBeenCalledWith({
+        sources: [
+          {
+            source_node_id: 'node_custom',
+            visible_fields: [],
+            hide_rules: [],
+          },
+        ],
+      })
+    })
   })
 })

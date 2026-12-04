@@ -99,38 +99,104 @@ const formatFieldRefForDisplay = (ref: unknown): string => {
 }
 
 function curationLayoutDetails(
-  layout: unknown,
+  path: string,
+  before: unknown,
+  after: unknown,
+  currentLayout: unknown,
   nodes: FlowAuthoringProposal['candidate']['flow_definition']['nodes'],
 ): string[] {
-  if (layout == null) {
+  const property = path.split('curation_layout.')[1]?.split('.')[0]
+  if (!property && after == null) {
     return ['Curation window layout: show all records and fields.']
   }
-  const sources = asList(asRecord(layout).sources)
-  if (!sources.length) {
-    return ['Curation window layout updated']
+
+  const labelForSource = (sourceId: string): string =>
+    nodes.find((item) => item.id === sourceId)?.data.agent_display_name || sourceId || 'source step'
+
+  const beforeSources = !property
+    ? (before == null ? [] : asList(asRecord(before).sources))
+    : property === 'sources'
+      ? asList(before)
+      : []
+  const afterSources = !property
+    ? (after == null ? [] : asList(asRecord(after).sources))
+    : property === 'sources'
+      ? asList(after)
+      : asList(asRecord(currentLayout).sources)
+
+  const beforeById = new Map<string, Record<string, unknown>>()
+  for (const source of beforeSources) {
+    if (typeof source.source_node_id === 'string' && source.source_node_id) {
+      beforeById.set(source.source_node_id, source)
+    }
   }
+  const afterById = new Map<string, Record<string, unknown>>()
+  for (const source of afterSources) {
+    if (typeof source.source_node_id === 'string' && source.source_node_id) {
+      afterById.set(source.source_node_id, source)
+    }
+  }
+
   const details: string[] = []
-  for (const source of sources) {
+
+  // Report sources removed from the layout (returning to full view)
+  for (const [sourceId] of beforeById) {
+    if (!afterById.has(sourceId)) {
+      details.push(`Curation window layout (${labelForSource(sourceId)}): show all records and fields`)
+    }
+  }
+
+  for (const source of afterSources) {
     const sourceId = typeof source.source_node_id === 'string' ? source.source_node_id : ''
-    const sourceLabel = nodes.find((item) => item.id === sourceId)?.data.agent_display_name || sourceId || 'source step'
+    const prev = beforeById.get(sourceId)
+    if (prev && JSON.stringify(prev) === JSON.stringify(source)) {
+      continue
+    }
+    const sourceLabel = labelForSource(sourceId)
     const visible = Array.isArray(source.visible_fields)
       ? source.visible_fields.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : null
-    const rules = asList(source.hide_rules)
-    if (visible !== null) {
-      details.push(`Curation window layout (${sourceLabel}): show fields in order: ${visible.map(formatFieldRefForDisplay).join(', ')}`)
-    } else {
-      details.push(`Curation window layout (${sourceLabel}): show all fields`)
+    const prevVisible = prev && Array.isArray(prev.visible_fields)
+      ? prev.visible_fields.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : null
+
+    if (!prev || JSON.stringify(prevVisible) !== JSON.stringify(visible)) {
+      if (visible === null) {
+        details.push(`Curation window layout (${sourceLabel}): show all fields`)
+      } else if (visible.length === 0) {
+        details.push(`Curation window layout (${sourceLabel}): show Object column only`)
+      } else {
+        details.push(`Curation window layout (${sourceLabel}): show fields in order: ${visible.map(formatFieldRefForDisplay).join(', ')}`)
+      }
     }
-    for (const rule of rules) {
-      const values = Array.isArray(rule.values)
-        ? rule.values.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-        : []
-      if (values.length) {
-        details.push(`Hide records from ${sourceLabel} where ${formatFieldRefForDisplay(rule.field)} is ${values.map((v) => JSON.stringify(v)).join(' or ')}`)
+
+    const rules = asList(source.hide_rules)
+    const prevRules = prev ? asList(prev.hide_rules) : []
+    if (!prev || JSON.stringify(prevRules) !== JSON.stringify(rules)) {
+      if (rules.length === 0 && prevRules.length > 0) {
+        details.push(`Remove hide rules for ${sourceLabel}; show all records`)
+      } else {
+        const afterRuleFields = new Set(
+          rules.map((rule) => (typeof rule.field === 'string' ? rule.field.trim() : '')).filter(Boolean),
+        )
+        for (const prevRule of prevRules) {
+          const prevField = typeof prevRule.field === 'string' ? prevRule.field.trim() : ''
+          if (prevField && !afterRuleFields.has(prevField)) {
+            details.push(`Stop hiding records from ${sourceLabel} by ${formatFieldRefForDisplay(prevField)}`)
+          }
+        }
+        for (const rule of rules) {
+          const values = Array.isArray(rule.values)
+            ? rule.values.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            : []
+          if (values.length) {
+            details.push(`Hide records from ${sourceLabel} where ${formatFieldRefForDisplay(rule.field)} is ${values.map((v) => JSON.stringify(v)).join(' or ')}`)
+          }
+        }
       }
     }
   }
+
   return details.length ? details : ['Curation window layout updated']
 }
 
@@ -170,7 +236,7 @@ export default function FlowProposalSummary({ proposal }: { proposal: FlowAuthor
         } else if (field === 'projection_plan') {
           projectionDetails(item.path, item.before, item.after, node.data.projection_plan ?? {}).forEach((detail) => details.add(detail))
         } else if (field === 'curation_layout') {
-          curationLayoutDetails(node.data.curation_layout ?? null, nodes).forEach((detail) => details.add(detail))
+          curationLayoutDetails(item.path, item.before, item.after, node.data.curation_layout ?? null, nodes).forEach((detail) => details.add(detail))
         } else if (field === 'include_evidence') {
           details.add(value === false ? 'Leave supporting evidence out of the download' : 'Include supporting evidence in the download')
         } else if (field === 'agent_id') {
@@ -192,7 +258,7 @@ export default function FlowProposalSummary({ proposal }: { proposal: FlowAuthor
           if (attachment.state === 'active' && attachment.default_enabled && !attachment.enabled) details.add(`Validation turned off: ${attachment.curator_label || attachment.label || 'Validator'}`)
         }
         if (node.data.projection_plan) projectionDetails('projection_plan', undefined, node.data.projection_plan, node.data.projection_plan).forEach((detail) => details.add(detail))
-        if (node.data.curation_layout) curationLayoutDetails(node.data.curation_layout, nodes).forEach((detail) => details.add(detail))
+        if (node.data.curation_layout) curationLayoutDetails('curation_layout', undefined, node.data.curation_layout, node.data.curation_layout, nodes).forEach((detail) => details.add(detail))
         if (node.data.include_evidence === false) details.add('Supporting evidence will be left out of the download.')
       }
       changes.push({ title: `${added ? 'Add' : 'Update'} ${name}`, details: [...details] })

@@ -43,6 +43,7 @@ import {
   isFixedChoiceCatalogField,
   loadFlowFieldCatalog,
   moveListItem,
+  validateFlowDraftCandidate,
   type FlowFieldCatalogEntry,
   type FlowFieldCatalogMap,
 } from './fieldCatalogUtils'
@@ -67,9 +68,22 @@ interface HideRuleDraft {
 
 interface SourceDraft {
   sourceNodeId: string
+  hadExplicitVisibleFields: boolean
   fieldRows: FieldRowDraft[]
   unavailableFieldRefs: string[]
   hideRules: HideRuleDraft[]
+}
+
+function effectiveRuleValues(rule: HideRuleDraft, fixedChoice: boolean): string[] {
+  const cleaned = rule.values.map((v) => v.trim()).filter(Boolean)
+  if (fixedChoice) return cleaned
+  const pending = rule.pendingValue.trim()
+  if (!pending) return cleaned
+  const normalizedPending = pending.toLowerCase()
+  if (cleaned.some((item) => item.toLowerCase() === normalizedPending)) {
+    return cleaned
+  }
+  return [...cleaned, pending]
 }
 
 export interface CurationLayoutEditorProps {
@@ -90,25 +104,30 @@ function summarizeCurationLayout(
   layout: FlowCurationLayout,
   definition?: FlowDefinition,
 ): string {
-  if (!layout.sources.length) {
+  const sources = Array.isArray(layout.sources) ? layout.sources : []
+  if (!sources.length) {
     return 'All extracted records and fields appear in the Curation window.'
   }
   const nodeNameById = new Map(
     (definition?.nodes ?? []).map((node) => [node.id, node.data.agent_display_name || node.id]),
   )
   const parts: string[] = []
-  for (const source of layout.sources) {
+  for (const source of sources) {
     const stepName = nodeNameById.get(source.source_node_id) || source.source_node_id
-    const fieldText = source.visible_fields === null
+    const visibleFields = Array.isArray(source.visible_fields) ? source.visible_fields : null
+    const fieldText = visibleFields === null
       ? 'all fields'
-      : `${source.visible_fields.length} ${source.visible_fields.length === 1 ? 'field' : 'fields'}`
-    const hideValueCount = source.hide_rules.reduce(
-      (sum, rule) => sum + rule.values.filter((v) => v.trim().length > 0).length,
+      : visibleFields.length === 0
+        ? 'Object column only'
+        : `${visibleFields.length} ${visibleFields.length === 1 ? 'field' : 'fields'}`
+    const hideRules = Array.isArray(source.hide_rules) ? source.hide_rules : []
+    const hideValueCount = hideRules.reduce(
+      (sum, rule) => sum + (Array.isArray(rule.values) ? rule.values : []).filter((v) => v.trim().length > 0).length,
       0,
     )
-    const ruleText = source.hide_rules.length === 0
+    const ruleText = hideRules.length === 0
       ? 'no hide rules'
-      : `${source.hide_rules.length} hide ${source.hide_rules.length === 1 ? 'rule' : 'rules'} (${hideValueCount} ${hideValueCount === 1 ? 'value' : 'values'})`
+      : `${hideRules.length} hide ${hideRules.length === 1 ? 'rule' : 'rules'} (${hideValueCount} ${hideValueCount === 1 ? 'value' : 'values'})`
     parts.push(`${stepName}: ${fieldText}, ${ruleText}`)
   }
   return parts.join('; ') + '.'
@@ -176,11 +195,12 @@ function buildInitialSourceDrafts(
 
     let fieldRows: FieldRowDraft[]
     const unavailableFieldRefs: string[] = []
-    if (savedSource && savedSource.visible_fields !== null) {
+    const hadExplicitVisibleFields = Boolean(savedSource && Array.isArray(savedSource.visible_fields))
+    if (savedSource && Array.isArray(savedSource.visible_fields)) {
       const seen = new Set<string>()
       fieldRows = []
       for (const rawRef of savedSource.visible_fields) {
-        const ref = rawRef.trim()
+        const ref = typeof rawRef === 'string' ? rawRef.trim() : ''
         if (!ref || seen.has(ref)) continue
         seen.add(ref)
         if (eligibleByRef.has(ref)) {
@@ -198,15 +218,17 @@ function buildInitialSourceDrafts(
       fieldRows = eligibleFields.map((field) => ({ ref: field.ref, checked: true }))
     }
 
-    const hideRules: HideRuleDraft[] = (savedSource?.hide_rules ?? []).map((rule) => ({
+    const savedRules = Array.isArray(savedSource?.hide_rules) ? savedSource.hide_rules : []
+    const hideRules: HideRuleDraft[] = savedRules.map((rule) => ({
       id: nextRuleId(),
-      field: rule.field.trim(),
-      values: [...rule.values],
+      field: typeof rule.field === 'string' ? rule.field.trim() : '',
+      values: Array.isArray(rule.values) ? [...rule.values] : [],
       pendingValue: '',
     }))
 
     drafts[stepId] = {
       sourceNodeId: stepId,
+      hadExplicitVisibleFields,
       fieldRows,
       unavailableFieldRefs,
       hideRules,
@@ -230,7 +252,9 @@ export default function CurationLayoutEditor({
 
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const [submitError, setSubmitError] = useState('')
   const [catalog, setCatalog] = useState<FlowFieldCatalogMap>({})
   const [base, setBase] = useState('')
   const [sourceDrafts, setSourceDrafts] = useState<Record<string, SourceDraft>>({})
@@ -268,6 +292,8 @@ export default function CurationLayoutEditor({
 
   function close() {
     request.current += 1
+    setSubmitting(false)
+    setSubmitError('')
     setOpen(false)
   }
 
@@ -276,7 +302,9 @@ export default function CurationLayoutEditor({
     const generation = ++request.current
     setOpen(true)
     setLoading(true)
+    setSubmitting(false)
     setError('')
+    setSubmitError('')
     setBase(JSON.stringify(definition))
     try {
       const loadedCatalog = await loadFlowFieldCatalog(definition)
@@ -298,6 +326,7 @@ export default function CurationLayoutEditor({
   }
 
   function updateSourceDraft(stepId: string, updater: (draft: SourceDraft) => SourceDraft) {
+    setSubmitError('')
     setSourceDrafts((current) => {
       const existing = current[stepId]
       if (!existing) return current
@@ -398,6 +427,18 @@ export default function CurationLayoutEditor({
     }))
   }
 
+  const anotherHandoffHasLayout = useMemo(
+    () => Boolean(
+      definition?.nodes.some(
+        (node) =>
+          node.id !== nodeId
+          && node.data.agent_id === 'curation_handoff'
+          && node.data.curation_layout != null,
+      ),
+    ),
+    [definition, nodeId],
+  )
+
   const validationError = useMemo(() => {
     if (unavailableSourceIds.length > 0) {
       return 'Remove unavailable steps from the saved layout before saving.'
@@ -408,20 +449,18 @@ export default function CurationLayoutEditor({
       if (draft.unavailableFieldRefs.length > 0) {
         return `Remove unavailable fields from ${step.label} before saving.`
       }
-      if (step.eligibleFields.length > 0 && !draft.fieldRows.some((row) => row.checked)) {
-        return `Keep at least one field visible for ${step.label}.`
-      }
       const ruleFieldByRef = new Map(step.ruleFields.map((field) => [field.ref, field]))
       for (const rule of draft.hideRules) {
         const field = ruleFieldByRef.get(rule.field)
         if (!field) {
           return `Update or remove the unavailable hide rule on ${step.label}.`
         }
-        const cleanedValues = rule.values.map((v) => v.trim()).filter(Boolean)
+        const fixedChoice = isFixedChoiceCatalogField(field)
+        const cleanedValues = effectiveRuleValues(rule, fixedChoice)
         if (cleanedValues.length === 0) {
           return `Choose or add at least one value for the ${field.label} hide rule, or remove the rule.`
         }
-        if (isFixedChoiceCatalogField(field)) {
+        if (fixedChoice) {
           const allowed = new Set(
             (field.enum_values ?? []).map((choice) => choice.trim().toLowerCase()),
           )
@@ -435,8 +474,7 @@ export default function CurationLayoutEditor({
     return ''
   }, [sourceDrafts, supportedSteps, unavailableSourceIds])
 
-  function done() {
-    if (readOnly || validationError) return
+  function buildNextLayout(): FlowCurationLayout | null {
     const sources: CurationLayoutSource[] = []
     for (const step of supportedSteps) {
       const draft = sourceDrafts[step.stepId]
@@ -445,20 +483,76 @@ export default function CurationLayoutEditor({
       const defaultRefs = step.eligibleFields.map((field) => field.ref)
       const isDefaultFields = checkedRefs.length === defaultRefs.length
         && checkedRefs.every((ref, idx) => ref === defaultRefs[idx])
-      const hideRules: CurationLayoutHideRule[] = draft.hideRules.map((rule) => ({
-        field: rule.field.trim(),
-        values: rule.values.map((v) => v.trim()).filter(Boolean),
-      }))
-      if (!isDefaultFields || hideRules.length > 0) {
+      const keepExplicitVisibleFields = !isDefaultFields || draft.hadExplicitVisibleFields
+      const ruleFieldByRef = new Map(step.ruleFields.map((field) => [field.ref, field]))
+      const hideRules: CurationLayoutHideRule[] = draft.hideRules.map((rule) => {
+        const field = ruleFieldByRef.get(rule.field)
+        const fixedChoice = field ? isFixedChoiceCatalogField(field) : false
+        return {
+          field: rule.field.trim(),
+          values: effectiveRuleValues(rule, fixedChoice),
+        }
+      })
+      if (keepExplicitVisibleFields || hideRules.length > 0) {
         sources.push({
           source_node_id: step.stepId,
-          visible_fields: isDefaultFields ? null : checkedRefs,
+          visible_fields: keepExplicitVisibleFields ? checkedRefs : null,
           hide_rules: hideRules,
         })
       }
     }
-    onChange(sources.length > 0 ? { sources } : null)
-    close()
+    return sources.length > 0 ? { sources } : null
+  }
+
+  async function done() {
+    if (readOnly || validationError || submitting || !definition) return
+    const nextLayout = buildNextLayout()
+    if (nextLayout === null) {
+      onChange(null)
+      close()
+      return
+    }
+    if (anotherHandoffHasLayout) {
+      setSubmitError(
+        'Only one Curation Handoff step in a flow can set a Curation window layout. Open the extra Curation Handoff step and switch it back to all records and fields.',
+      )
+      return
+    }
+    const generation = ++request.current
+    setSubmitting(true)
+    setSubmitError('')
+    const candidateDefinition: FlowDefinition = {
+      ...definition,
+      nodes: definition.nodes.map((node) => (
+        node.id === nodeId
+          ? { ...node, data: { ...node.data, curation_layout: nextLayout } }
+          : node
+      )),
+    }
+    try {
+      const validation = await validateFlowDraftCandidate(candidateDefinition)
+      if (generation !== request.current) return
+      const layoutError = (validation.findings ?? []).find(
+        (finding) =>
+          finding.severity === 'error'
+          && (
+            finding.code.startsWith('curation_layout_')
+            || finding.path === `flow_definition.nodes.${nodeId}.data.curation_layout`
+          ),
+      )
+      if (layoutError) {
+        setSubmitError(layoutError.message)
+        return
+      }
+      onChange(nextLayout)
+      close()
+    } catch {
+      if (generation === request.current) {
+        setSubmitError('Could not verify this layout with the server. Try again.')
+      }
+    } finally {
+      if (generation === request.current) setSubmitting(false)
+    }
   }
 
   return (
@@ -954,7 +1048,7 @@ export default function CurationLayoutEditor({
                           </Box>
                         )}
 
-                        {ruleField && rule.values.filter((v) => v.trim().length > 0).length === 0 && (
+                        {ruleField && effectiveRuleValues(rule, fixedChoice).length === 0 && (
                           <Typography variant="caption" color="error">
                             Choose or add at least one value, or remove this rule.
                           </Typography>
@@ -970,17 +1064,27 @@ export default function CurationLayoutEditor({
           {!loading && !error && validationError && (
             <Alert severity="error">{validationError}</Alert>
           )}
+          {!loading && !error && submitError && (
+            <Alert severity="error">{submitError}</Alert>
+          )}
         </DialogContent>
         <DialogActions sx={{ px: 2.5, py: 1.5, justifyContent: 'space-between', gap: 2 }}>
           <Typography variant="caption" color="text.secondary">
             Hidden records stay pending in a collapsed read-only list in the Curation window.
           </Typography>
           <Box sx={{ display: 'flex', gap: 1, ml: 'auto' }}>
-            <Button onClick={close}>Cancel</Button>
+            <Button onClick={close} disabled={submitting}>Cancel</Button>
             <Button
               variant="contained"
-              onClick={done}
-              disabled={loading || Boolean(error) || stale || Boolean(validationError) || supportedSteps.length === 0}
+              onClick={() => void done()}
+              disabled={
+                loading
+                || submitting
+                || Boolean(error)
+                || stale
+                || Boolean(validationError)
+                || (supportedSteps.length === 0 && value === null)
+              }
             >
               Use this layout
             </Button>

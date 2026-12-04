@@ -44,9 +44,15 @@ export function moveListItem<T>(items: T[], index: number, delta: number): T[] {
   return next
 }
 
-export async function loadFlowFieldCatalog(definition: FlowDefinition): Promise<FlowFieldCatalogMap> {
+export async function validateFlowDraftCandidate(
+  definition: FlowDefinition,
+): Promise<FlowDraftValidationResponse> {
   const digest = sha256(new TextEncoder().encode(canonicalAuthoringJson(definition)))
   const fingerprint = `sha256:${Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
-  const result = await validateFlowDraft(definition, 'pre_apply', fingerprint, fingerprint)
+  return validateFlowDraft(definition, 'pre_apply', fingerprint, fingerprint)
+}
+
+export async function loadFlowFieldCatalog(definition: FlowDefinition): Promise<FlowFieldCatalogMap> {
+  const result = await validateFlowDraftCandidate(definition)
   return result.projection_fields_by_node || {}
 }

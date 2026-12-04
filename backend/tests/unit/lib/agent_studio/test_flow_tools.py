@@ -3059,3 +3059,117 @@ def test_studio_guide_and_prompt_cover_curation_layout_and_preserve_cascade_reti
     assert "update_step.curation_layout" in flow_design
     assert "Custom instructions on `curation_handoff` still do nothing" in flow_design
     assert "BDSC" in flow_design
+
+
+def test_proposal_candidate_payload_preserves_curation_layout_nulls_and_defaults():
+    from src.schemas.flows import FlowDefinition
+
+    saved = FlowDefinition.model_validate(
+        {
+            "version": "1.1",
+            "entry_node_id": "task",
+            "nodes": [
+                {
+                    "id": "task",
+                    "type": "task_input",
+                    "position": {"x": 0, "y": 0},
+                    "data": {
+                        "agent_id": "task_input",
+                        "agent_display_name": "Instructions",
+                        "output_key": "task_input",
+                        "task_instructions": "Extract widgets.",
+                    },
+                },
+                {
+                    "id": "custom_extract",
+                    "type": "agent",
+                    "position": {"x": 0, "y": 100},
+                    "data": {
+                        "agent_id": "ca_widget_extractor",
+                        "agent_display_name": "Widget Extractor",
+                        "output_key": "widget_out",
+                    },
+                },
+                {
+                    "id": "handoff",
+                    "type": "agent",
+                    "position": {"x": 0, "y": 200},
+                    "data": {
+                        "agent_id": "curation_handoff",
+                        "agent_display_name": "Curation Handoff",
+                        "output_key": "curation_handoff_output",
+                        "curation_layout": {
+                            "sources": [
+                                {
+                                    "source_node_id": "custom_extract",
+                                    "visible_fields": None,
+                                    "hide_rules": [
+                                        {
+                                            "field": "object.attribute.widget_type",
+                                            "values": ["Archived"],
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    },
+                },
+            ],
+            "edges": [
+                {"id": "e1", "source": "task", "target": "custom_extract"},
+                {"id": "e2", "source": "custom_extract", "target": "handoff"},
+            ],
+        }
+    ).model_dump(mode="json")
+
+    before = flow_tools._save_equivalent_flow_payload(saved)
+    candidate = flow_tools._proposal_candidate_payload(FlowDefinition.model_validate(saved))
+    assert flow_tools._exact_flow_diff(before, candidate) == []
+    handoff_layout = candidate["nodes"][2]["data"]["curation_layout"]
+    assert handoff_layout["sources"][0]["visible_fields"] is None
+    assert handoff_layout["sources"][0]["hide_rules"] == [
+        {"field": "object.attribute.widget_type", "values": ["Archived"]}
+    ]
+
+    # Omitted hide_rules and omitted visible_fields serialize canonically with defaults
+    omitted_defaults = FlowDefinition.model_validate(
+        {
+            **saved,
+            "nodes": [
+                *saved["nodes"][:2],
+                {
+                    **saved["nodes"][2],
+                    "data": {
+                        **saved["nodes"][2]["data"],
+                        "curation_layout": {
+                            "sources": [
+                                {
+                                    "source_node_id": "custom_extract",
+                                    "visible_fields": ["object.attribute.widget_names"],
+                                }
+                            ]
+                        },
+                    },
+                },
+            ],
+        }
+    )
+    omitted_candidate = flow_tools._proposal_candidate_payload(omitted_defaults)
+    source_entry = omitted_candidate["nodes"][2]["data"]["curation_layout"]["sources"][0]
+    assert source_entry["visible_fields"] == ["object.attribute.widget_names"]
+    assert source_entry["hide_rules"] == []
+
+
+def test_curation_layout_tool_schema_inlines_strict_contract_without_unresolved_refs():
+    schema = flow_tools._curation_layout_tool_schema()
+    assert "anyOf" in schema
+    assert {"type": "null"} in schema["anyOf"]
+    object_branch = next(branch for branch in schema["anyOf"] if branch.get("type") == "object")
+    assert "$defs" not in object_branch
+    assert "$ref" not in json.dumps(schema)
+    assert object_branch["additionalProperties"] is False
+    source_schema = object_branch["properties"]["sources"]["items"]
+    assert source_schema["additionalProperties"] is False
+    rule_schema = source_schema["properties"]["hide_rules"]["items"]
+    assert rule_schema["additionalProperties"] is False
+    assert set(rule_schema["properties"]) == {"field", "values"}

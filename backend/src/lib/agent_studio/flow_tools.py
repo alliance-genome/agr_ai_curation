@@ -1441,6 +1441,12 @@ def _proposal_candidate_payload(candidate: "FlowDefinition") -> Dict[str, Any]:
             node["data"]["execution_receipt"] = source.data.execution_receipt.model_dump(
                 mode="json", exclude_unset=True,
             )
+        curation_layout = getattr(source.data, "curation_layout", None)
+        if curation_layout is not None:
+            # Preserve explicit visible_fields=None and hide_rules=[] canonically.
+            node["data"]["curation_layout"] = curation_layout.model_dump(
+                mode="json",
+            )
     return _save_equivalent_flow_payload(payload)
 
 
@@ -3636,6 +3642,40 @@ def _get_current_flow_validation_schedule_handler():
 # Tool Registration
 # =============================================================================
 
+def _curation_layout_tool_schema() -> Dict[str, Any]:
+    """Inline FlowCurationLayout JSON schema alongside null for update_step."""
+
+    from src.schemas.flows import FlowCurationLayout
+
+    raw = FlowCurationLayout.model_json_schema()
+    defs = raw.get("$defs") or {}
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        if not isinstance(node, Mapping):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            target_key = ref.removeprefix("#/$defs/")
+            if target_key in defs:
+                return _resolve(defs[target_key])
+        return {
+            key: _resolve(value)
+            for key, value in node.items()
+            if key != "$defs"
+        }
+
+    return {
+        "anyOf": [_resolve(raw), {"type": "null"}],
+        "description": (
+            "For Curation Handoff steps only. Controls visible field order and "
+            "exact-match row hide rules for earlier custom-profile extraction steps; "
+            "set to null to show all records and fields."
+        ),
+    }
+
+
 def register_flow_tools() -> None:
     """Register all flow tools with the DiagnosticToolRegistry.
 
@@ -3772,14 +3812,7 @@ application-generated node IDs.""",
                             "output_filename_template": {"type": ["string", "null"]},
                             "export_execution_mode": {"type": "string", "enum": ["ai", "direct"]},
                             "projection_plan": {"type": ["object", "null"]},
-                            "curation_layout": {
-                                "type": ["object", "null"],
-                                "description": (
-                                    "For Curation Handoff steps only. Controls visible field order and "
-                                    "exact-match row hide rules for earlier custom-profile extraction steps; "
-                                    "set to null to show all records and fields."
-                                ),
-                            },
+                            "curation_layout": _curation_layout_tool_schema(),
                             "enabled_attachment_ids": {
                                 "type": "array",
                                 "items": {"type": "string"},
