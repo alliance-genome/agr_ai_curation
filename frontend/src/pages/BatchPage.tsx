@@ -1,5 +1,30 @@
-import type { BatchSummary, BatchListResponse } from '../types/batch';
+import type {
+  BatchDocumentProvenance,
+  BatchDocumentResponse,
+  BatchDocumentStatus,
+  BatchFileRead,
+  BatchListResponse,
+  BatchOutputBranch,
+  BatchResponse,
+  BatchResultFile,
+  BatchSummary,
+} from '../types/batch';
 import { subscribeToBatchProgress } from './batchProgressStream';
+import {
+  canShowFilesReadProvenance,
+  DEFAULT_BATCH_SKIP_REASON,
+  formatFileReadItemLabel,
+  formatFilesReadSummary,
+  formatRunCountSummary,
+  getSetupSkipWarning,
+  parseDocumentProvenanceMap,
+  parseOptionalFilesRead,
+  parseOptionalSelectedFileIds,
+  parseOptionalSkipReason,
+  reconcileSelectedFileIds,
+  selectFileIdsForShortcut,
+  type BatchReadingShortcut,
+} from './batchReadingHelpers';
 import React, { useCallback, useRef, useState, useEffect } from 'react';
 import {
   Box,
@@ -37,6 +62,9 @@ import {
   ContentCopy as ContentCopyIcon,
   RateReview as RateReviewIcon,
   InfoOutlined as InfoOutlinedIcon,
+  Block as SkippedIcon,
+  ExpandMore as ExpandMoreIcon,
+  ExpandLess as ExpandLessIcon,
 } from '@mui/icons-material';
 import { useLocation, useNavigate } from 'react-router-dom';
 import AuditPanel from '../components/AuditPanel';
@@ -49,6 +77,8 @@ import AuthoritativeReviewAndCurateButton from '@/features/curation/components/A
 import { listFlows, type FlowSummaryResponse } from '@/services/agentStudioService';
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache';
 import { safeGetJson, safeRemoveItem, safeSetJson } from '@/lib/browserStorage';
+import FileReadingMenu, { getReadyViewerFiles } from '@/components/documents/FileReadingMenu';
+import { fetchViewerFiles, type ViewerFile } from '@/components/pdfViewer/viewerFiles';
 import SetAsideRecordsDialog, { type SetAsidePaper } from '@/features/curation/setAside/SetAsideRecordsDialog';
 import {
   type FlowSetAsideSummary,
@@ -99,29 +129,17 @@ const isValidAuditEventType = (type: string): type is AuditEventType => {
 
 // Batch status types
 type BatchStatus = 'setup' | 'running' | 'completed' | 'cancelled';
-type DocumentStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'review_pending' | 'review_exhausted' | 'interrupted';
-
-interface BatchResultFile {
-  file_id: string;
-  filename: string;
-  download_url: string;
-  format?: string;
-  formatter_node_id?: string;
-  source_node_id?: string;
-  formatter_label?: string;
-  source_label?: string;
-  source_extraction_result_ids?: string[];
-  source_keys?: string[];
-  source_envelope_ids?: string[];
-}
+type DocumentStatus = BatchDocumentStatus;
 
 interface BatchStatusStreamEvent {
   type: 'BATCH_STATUS';
   completed_documents: number;
   failed_documents: number;
+  skipped_documents: number;
   review_pending_documents: number;
   review_exhausted_documents: number;
   interrupted_documents: number;
+  document_provenance?: Record<string, BatchDocumentProvenance>;
 }
 
 interface DocumentStatusStreamEventBase {
@@ -130,6 +148,9 @@ interface DocumentStatusStreamEventBase {
   batch_document_id: string;
   document_id: string;
   position: number;
+  selected_file_ids?: string[] | null;
+  files_read?: BatchFileRead[] | null;
+  skip_reason?: string | null;
   result_files: BatchResultFile[];
   output_status?: BatchDocument['output_status'];
   output_branches?: BatchOutputBranch[];
@@ -154,11 +175,13 @@ interface BatchCompleteStreamEvent {
   status: 'completed' | 'cancelled';
   completed_documents: number;
   failed_documents: number;
+  skipped_documents: number;
   review_pending_documents: number;
   review_exhausted_documents: number;
   interrupted_documents: number;
   partial_documents: number;
   total_documents: number;
+  document_provenance?: Record<string, BatchDocumentProvenance>;
 }
 
 interface BatchErrorStreamEvent {
@@ -185,7 +208,16 @@ type BatchStreamEvent =
   | BatchErrorStreamEvent
   | FlowBatchStreamEvent;
 
-const DOCUMENT_STATUSES = ['pending', 'processing', 'completed', 'failed', 'review_pending', 'review_exhausted', 'interrupted'] as const;
+const DOCUMENT_STATUSES = [
+  'pending',
+  'processing',
+  'completed',
+  'failed',
+  'skipped',
+  'review_pending',
+  'review_exhausted',
+  'interrupted',
+] as const;
 const BATCH_COMPLETION_STATUSES = ['completed', 'cancelled'] as const;
 
 export const requireBatchResultFiles = (value: unknown, documentId: unknown): BatchResultFile[] => {
@@ -234,7 +266,7 @@ const requireBatchEventEnum = <T extends string>(
 };
 
 /**
- * Records the review set aside on a completed paper (ALL-1561): the run summary
+ * Records the review set aside on a completed paper: the run summary
  * in `review_details.set_aside`, or null when the review set nothing aside.
  * Stopped papers keep their own review details and have no such summary.
  */
@@ -254,20 +286,6 @@ export const readBatchSetAside = (
   }
   return summary;
 };
-
-interface BatchOutputBranch {
-  source_node_id: string;
-  output_node_id: string;
-  formatter_label?: string;
-  source_label?: string;
-  status: 'completed' | 'missing';
-  failure_reason?: string;
-  output?: {
-    type?: string;
-    extraction_outcome?: string;
-    formatter_node_id?: string;
-  } | null;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -297,6 +315,9 @@ export interface BatchDocument {
   document_id: string;
   title: string;
   status: DocumentStatus;
+  selected_file_ids?: string[] | null;
+  files_read?: BatchFileRead[] | null;
+  skip_reason?: string | null;
   result_files: BatchResultFile[];
   output_status?: 'complete' | 'partial' | 'none' | 'failed';
   output_branches?: BatchOutputBranch[];
@@ -312,33 +333,15 @@ export interface BatchDocument {
   set_aside: FlowSetAsideSummary | null;
 }
 
-interface BatchDocumentPayload {
-  id: string;
-  document_id: string;
-  document_title?: string | null;
-  position: number;
-  status: DocumentStatus;
-  result_files: BatchResultFile[];
-  output_status?: 'complete' | 'partial' | 'none' | 'failed';
-  output_branches?: BatchOutputBranch[];
-  error_message?: string;
-  processing_time_ms?: number;
-  trace_id?: string;
-  adapter_keys?: string[];
-  extraction_result_ids?: string[];
-  extraction_result_refs?: Array<Record<string, unknown>>;
-  flow_run_id?: string;
-  origin_session_id?: string;
-  review_session_ids?: string[] | null;
-  review_details?: Record<string, unknown> | null;
-}
-
-export function mapBatchDocument(doc: BatchDocumentPayload): BatchDocument {
+export function mapBatchDocument(doc: BatchDocumentResponse): BatchDocument {
   return {
     id: doc.id,
     document_id: doc.document_id,
     title: doc.document_title || `Document ${doc.position + 1}`,
     status: doc.status,
+    selected_file_ids: parseOptionalSelectedFileIds(doc.selected_file_ids, `Batch document ${doc.document_id}`) ?? null,
+    files_read: parseOptionalFilesRead(doc.files_read, `Batch document ${doc.document_id}`) ?? null,
+    skip_reason: parseOptionalSkipReason(doc.skip_reason, `Batch document ${doc.document_id}`) ?? null,
     result_files: doc.result_files,
     output_status: doc.output_status,
     output_branches: doc.output_branches,
@@ -355,6 +358,31 @@ export function mapBatchDocument(doc: BatchDocumentPayload): BatchDocument {
   };
 }
 
+function applyDocumentProvenance(
+  documents: BatchDocument[],
+  provenance: Record<string, BatchDocumentProvenance> | undefined,
+): BatchDocument[] {
+  if (!provenance) return documents;
+  return documents.map((doc) => {
+    const entry = provenance[doc.document_id];
+    if (!entry) return doc;
+    return {
+      ...doc,
+      status: entry.status,
+      selected_file_ids: entry.selected_file_ids !== null ? entry.selected_file_ids : doc.selected_file_ids,
+      files_read: entry.files_read !== null ? entry.files_read : doc.files_read,
+      skip_reason: entry.skip_reason !== null ? entry.skip_reason : doc.skip_reason,
+    };
+  });
+}
+
+interface SetupDocumentFilesState {
+  status: 'loading' | 'ready' | 'error';
+  files: ViewerFile[];
+  readyFiles: ViewerFile[];
+  error: string | null;
+}
+
 interface BatchState {
   status: BatchStatus;
   documents: BatchDocument[];
@@ -362,6 +390,7 @@ interface BatchState {
   flowValidation: { valid: boolean; errors: string[] } | null;
   completedCount: number;
   failedCount: number;
+  skippedCount: number;
   reviewPendingCount: number;
   reviewExhaustedCount: number;
   interruptedCount: number;
@@ -373,8 +402,7 @@ const BatchPage: React.FC = () => {
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  // Get selected document IDs from navigation state
-  const selectedDocumentIds: string[] = location.state?.selectedDocumentIds || [];
+  // Get selected documents from navigation state
   const selectedDocuments: { id: string; title: string }[] = location.state?.selectedDocuments || [];
 
   // Batch state
@@ -385,6 +413,9 @@ const BatchPage: React.FC = () => {
       document_id: doc.id,
       title: doc.title,
       status: 'pending',
+      selected_file_ids: null,
+      files_read: null,
+      skip_reason: null,
       result_files: [],
       review_session_ids: [],
       set_aside: null,
@@ -393,9 +424,235 @@ const BatchPage: React.FC = () => {
     flowValidation: null,
     completedCount: 0,
     failedCount: 0,
+    skippedCount: 0,
     reviewPendingCount: 0, reviewExhaustedCount: 0, interruptedCount: 0,
     totalCount: selectedDocuments.length,
   });
+
+  // Per-paper ready files & Reading selection state in Batch Setup
+  const [filesByDocId, setFilesByDocId] = useState<Record<string, SetupDocumentFilesState>>({});
+  const [selectedFileIdsByDocId, setSelectedFileIdsByDocId] = useState<Record<string, string[]>>({});
+  const [clearedBySupplementsOnlyDocIds, setClearedBySupplementsOnlyDocIds] = useState<Set<string>>(() => new Set());
+  const [isStartingBatch, setIsStartingBatch] = useState(false);
+
+  // Expanded "Read:" provenance rows keyed by batch document ID
+  const [expandedReadDocIds, setExpandedReadDocIds] = useState<Record<string, boolean>>({});
+  const toggleExpandedFilesRead = useCallback((batchDocId: string) => {
+    setExpandedReadDocIds((prev) => ({ ...prev, [batchDocId]: !prev[batchDocId] }));
+  }, []);
+
+  // Sync setup documents when navigating back to /batch with updated selection state
+  const lastLocationKeyRef = useRef(location.key);
+  useEffect(() => {
+    if (location.key === lastLocationKeyRef.current) {
+      return;
+    }
+    lastLocationKeyRef.current = location.key;
+    const incoming: { id: string; title: string }[] | undefined = location.state?.selectedDocuments;
+    if (!incoming || batchState.status !== 'setup') {
+      return;
+    }
+    setBatchState((prev) => ({
+      ...prev,
+      documents: incoming.map((doc, index) => ({
+        id: `bd-${index}`,
+        document_id: doc.id,
+        title: doc.title,
+        status: 'pending',
+        selected_file_ids: null,
+        files_read: null,
+        skip_reason: null,
+        result_files: [],
+        review_session_ids: [],
+        set_aside: null,
+      })),
+      totalCount: incoming.length,
+    }));
+  }, [location.key, location.state, batchState.status]);
+
+  // Fetch ready files for all selected papers when entering Batch Setup
+  const fileFetchControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const requestedFileDocIdsRef = useRef<Set<string>>(new Set());
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const controllers = fileFetchControllersRef.current;
+    const requestedIds = requestedFileDocIdsRef.current;
+    return () => {
+      isMountedRef.current = false;
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+      requestedIds.clear();
+    };
+  }, []);
+
+  const loadDocumentFiles = useCallback(async (docId: string) => {
+    const existingController = fileFetchControllersRef.current.get(docId);
+    if (existingController) {
+      existingController.abort();
+    }
+    const controller = new AbortController();
+    fileFetchControllersRef.current.set(docId, controller);
+
+    setFilesByDocId((prev) => ({
+      ...prev,
+      [docId]: {
+        status: 'loading',
+        files: prev[docId]?.files ?? [],
+        readyFiles: prev[docId]?.readyFiles ?? [],
+        error: null,
+      },
+    }));
+
+    try {
+      const payload = await fetchViewerFiles(docId, controller.signal);
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      const readyFiles = getReadyViewerFiles(payload.files);
+      setFilesByDocId((prev) => ({
+        ...prev,
+        [docId]: {
+          status: 'ready',
+          files: payload.files,
+          readyFiles,
+          error: null,
+        },
+      }));
+      setSelectedFileIdsByDocId((prev) => ({
+        ...prev,
+        [docId]: reconcileSelectedFileIds(readyFiles, prev[docId]),
+      }));
+    } catch (error) {
+      if (!isMountedRef.current || controller.signal.aborted) {
+        return;
+      }
+      console.error(`Failed to load files for document ${docId}:`, error);
+      setFilesByDocId((prev) => ({
+        ...prev,
+        [docId]: {
+          status: 'error',
+          files: [],
+          readyFiles: [],
+          error: error instanceof Error ? error.message : 'Failed to load paper files',
+        },
+      }));
+    } finally {
+      if (fileFetchControllersRef.current.get(docId) === controller) {
+        fileFetchControllersRef.current.delete(docId);
+      }
+    }
+  }, []);
+
+  const setupDocIdsKey = batchState.status === 'setup'
+    ? batchState.documents.map((doc) => doc.document_id).join('\0')
+    : '';
+
+  useEffect(() => {
+    if (batchState.status !== 'setup') {
+      for (const controller of fileFetchControllersRef.current.values()) {
+        controller.abort();
+      }
+      fileFetchControllersRef.current.clear();
+      requestedFileDocIdsRef.current.clear();
+      return;
+    }
+
+    const currentIds = setupDocIdsKey ? setupDocIdsKey.split('\0') : [];
+    const currentSet = new Set(currentIds);
+
+    for (const [docId, controller] of fileFetchControllersRef.current.entries()) {
+      if (!currentSet.has(docId)) {
+        controller.abort();
+        fileFetchControllersRef.current.delete(docId);
+      }
+    }
+    for (const docId of Array.from(requestedFileDocIdsRef.current)) {
+      if (!currentSet.has(docId)) {
+        requestedFileDocIdsRef.current.delete(docId);
+      }
+    }
+
+    setFilesByDocId((prev) => {
+      const next: Record<string, SetupDocumentFilesState> = {};
+      let changed = false;
+      for (const [docId, entry] of Object.entries(prev)) {
+        if (currentSet.has(docId)) {
+          next[docId] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setSelectedFileIdsByDocId((prev) => {
+      const next: Record<string, string[]> = {};
+      let changed = false;
+      for (const [docId, ids] of Object.entries(prev)) {
+        if (currentSet.has(docId)) {
+          next[docId] = ids;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    setClearedBySupplementsOnlyDocIds((prev) => {
+      const next = new Set<string>();
+      let changed = false;
+      for (const docId of prev) {
+        if (currentSet.has(docId)) {
+          next.add(docId);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    for (const docId of currentIds) {
+      if (!requestedFileDocIdsRef.current.has(docId)) {
+        requestedFileDocIdsRef.current.add(docId);
+        void loadDocumentFiles(docId);
+      }
+    }
+  }, [batchState.status, setupDocIdsKey, loadDocumentFiles]);
+
+  const handleDocumentReadingChange = useCallback((docId: string, nextSelectedIds: string[]) => {
+    setSelectedFileIdsByDocId((prev) => ({
+      ...prev,
+      [docId]: nextSelectedIds,
+    }));
+    setClearedBySupplementsOnlyDocIds((prev) => {
+      if (!prev.has(docId)) return prev;
+      const next = new Set(prev);
+      next.delete(docId);
+      return next;
+    });
+  }, []);
+
+  const handleApplyReadingShortcut = useCallback((shortcut: BatchReadingShortcut) => {
+    const nextSelections: Record<string, string[]> = {};
+    const nextClearedBySupplementsOnly = new Set<string>();
+
+    for (const doc of batchState.documents) {
+      const fileState = filesByDocId[doc.document_id];
+      const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
+      const nextIds = selectFileIdsForShortcut(readyFiles, shortcut);
+      nextSelections[doc.document_id] = nextIds;
+      if (shortcut === 'supplements_only' && nextIds.length === 0) {
+        nextClearedBySupplementsOnly.add(doc.document_id);
+      }
+    }
+
+    setSelectedFileIdsByDocId(nextSelections);
+    setClearedBySupplementsOnlyDocIds(nextClearedBySupplementsOnly);
+  }, [batchState.documents, filesByDocId]);
 
   // Available flows
   const [flows, setFlows] = useState<FlowSummaryResponse[]>([]);
@@ -590,14 +847,29 @@ const BatchPage: React.FC = () => {
               'failed_documents',
               data.type,
             );
+            const skippedDocuments = requireBatchEventNumber(
+              data.skipped_documents,
+              'skipped_documents',
+              data.type,
+            );
+            const provenance = parseDocumentProvenanceMap(
+              data.document_provenance,
+              data.type,
+              DOCUMENT_STATUSES,
+            );
             const counts = {
               completedCount: completedDocuments,
               failedCount: failedDocuments,
+              skippedCount: skippedDocuments,
               reviewPendingCount: requireBatchEventNumber(data.review_pending_documents, 'review_pending_documents', data.type),
               reviewExhaustedCount: requireBatchEventNumber(data.review_exhausted_documents, 'review_exhausted_documents', data.type),
               interruptedCount: requireBatchEventNumber(data.interrupted_documents, 'interrupted_documents', data.type),
             };
-            setBatchState(prev => ({ ...prev, ...counts }));
+            setBatchState(prev => ({
+              ...prev,
+              ...counts,
+              documents: applyDocumentProvenance(prev.documents, provenance),
+            }));
             return true; // Accepted the progress snapshot that starts each subscription.
           }
 
@@ -611,6 +883,18 @@ const BatchPage: React.FC = () => {
             if (branches !== undefined && !(Array.isArray(branches) && branches.every(isBatchOutputBranch))) {
               throw new Error(`DOCUMENT_STATUS event for ${docId} has corrupted output_branches`);
             }
+            const parsedSelectedFileIds = parseOptionalSelectedFileIds(
+              data.selected_file_ids,
+              `DOCUMENT_STATUS event for ${docId}`,
+            );
+            const parsedFilesRead = parseOptionalFilesRead(
+              data.files_read,
+              `DOCUMENT_STATUS event for ${docId}`,
+            );
+            const parsedSkipReason = parseOptionalSkipReason(
+              data.skip_reason,
+              `DOCUMENT_STATUS event for ${docId}`,
+            );
             const setAside = readBatchSetAside(docStatus, data.review_details, docId);
 
             // Reconnects repeat durable document statuses. Use the same audit ID on replay.
@@ -660,6 +944,17 @@ const BatchPage: React.FC = () => {
                   agent: 'Batch Processor',
                 },
               }, statusAuditId);
+            } else if (docStatus === 'skipped') {
+              addAuditEvent({
+                type: 'DOMAIN_SKIPPED',
+                timestamp: new Date(),
+                sessionId: batchId,
+                details: {
+                  friendlyName: `Skipped: ${docTitle}`,
+                  reason: parsedSkipReason || DEFAULT_BATCH_SKIP_REASON,
+                  agent: 'Batch Processor',
+                },
+              }, statusAuditId);
             }
 
             // Update document state separately
@@ -670,6 +965,15 @@ const BatchPage: React.FC = () => {
                   return {
                     ...d,
                     status: docStatus,
+                    selected_file_ids: Object.prototype.hasOwnProperty.call(data, 'selected_file_ids')
+                      ? (parsedSelectedFileIds ?? d.selected_file_ids)
+                      : d.selected_file_ids,
+                    files_read: Object.prototype.hasOwnProperty.call(data, 'files_read')
+                      ? (parsedFilesRead ?? d.files_read)
+                      : d.files_read,
+                    skip_reason: Object.prototype.hasOwnProperty.call(data, 'skip_reason')
+                      ? (parsedSkipReason ?? d.skip_reason)
+                      : d.skip_reason,
                     result_files: resultFiles,
                     output_status: data.output_status ?? d.output_status,
                     output_branches: branches ?? d.output_branches,
@@ -706,12 +1010,19 @@ const BatchPage: React.FC = () => {
               data.type,
             );
             const failedDocs = requireBatchEventNumber(data.failed_documents, 'failed_documents', data.type);
+            const skippedDocs = requireBatchEventNumber(data.skipped_documents, 'skipped_documents', data.type);
             const reviewPending = requireBatchEventNumber(data.review_pending_documents, 'review_pending_documents', data.type);
             const reviewExhausted = requireBatchEventNumber(data.review_exhausted_documents, 'review_exhausted_documents', data.type);
             const interrupted = requireBatchEventNumber(data.interrupted_documents, 'interrupted_documents', data.type);
             const partialDocs = requireBatchEventNumber(data.partial_documents, 'partial_documents', data.type);
             const totalDocs = requireBatchEventNumber(data.total_documents, 'total_documents', data.type);
+            const provenance = parseDocumentProvenanceMap(
+              data.document_provenance,
+              data.type,
+              DOCUMENT_STATUSES,
+            );
             const fullySuccessfulDocs = Math.max(0, completedDocs - partialDocs);
+            const skippedSummarySuffix = skippedDocs > 0 ? `, ${skippedDocs} skipped` : '';
 
             // Add completion audit event
             addAuditEvent({
@@ -721,7 +1032,7 @@ const BatchPage: React.FC = () => {
               details: {
                 message: status === 'cancelled'
                   ? 'Batch processing cancelled'
-                  : `Batch completed: ${fullySuccessfulDocs} successful, ${partialDocs} partial, ${failedDocs} failed, ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted`,
+                  : `Batch completed: ${fullySuccessfulDocs} successful, ${partialDocs} partial, ${failedDocs} failed${skippedSummarySuffix}, ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted`,
                 totalSteps: totalDocs,
               },
             });
@@ -731,7 +1042,9 @@ const BatchPage: React.FC = () => {
               status: status === 'cancelled' ? 'cancelled' : 'completed',
               completedCount: completedDocs,
               failedCount: failedDocs,
+              skippedCount: skippedDocs,
               reviewPendingCount: reviewPending, reviewExhaustedCount: reviewExhausted, interruptedCount: interrupted,
+              documents: applyDocumentProvenance(prev.documents, provenance),
             }));
             stop();
             // Show toast notification
@@ -743,23 +1056,23 @@ const BatchPage: React.FC = () => {
               });
             } else if (reviewPending + reviewExhausted + interrupted > 0) {
               setSnackbar({open: true, severity: 'warning',
-                message: `Batch finished: ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted. Saved results are retained.`});
+                message: `Batch finished: ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted${skippedSummarySuffix}. Saved results are retained.`});
             } else if (failedDocs > 0) {
               setSnackbar({
                 open: true,
-                message: `Batch completed: ${fullySuccessfulDocs} complete, ${partialDocs} partial, ${failedDocs} failed, ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted`,
+                message: `Batch completed: ${fullySuccessfulDocs} complete, ${partialDocs} partial, ${failedDocs} failed${skippedSummarySuffix}, ${reviewPending} awaiting review, ${reviewExhausted} review limits reached, ${interrupted} interrupted`,
                 severity: 'error',
               });
             } else if (partialDocs > 0) {
               setSnackbar({
                 open: true,
-                message: `Batch completed with partial output: ${fullySuccessfulDocs} complete, ${partialDocs} partial`,
+                message: `Batch completed with partial output: ${fullySuccessfulDocs} complete, ${partialDocs} partial${skippedSummarySuffix}`,
                 severity: 'warning',
               });
             } else {
               setSnackbar({
                 open: true,
-                message: `Batch completed successfully: ${completedDocs} documents processed`,
+                message: `Batch completed successfully: ${completedDocs} documents processed${skippedSummarySuffix}`,
                 severity: 'success',
               });
             }
@@ -864,8 +1177,9 @@ const BatchPage: React.FC = () => {
             credentials: 'include',
           });
           if (!response.ok) return;
-          const batch = await response.json();
+          const batch: BatchResponse = await response.json();
 
+          setExpandedReadDocIds({});
           setActiveBatchId(runningBatch.id);
           setBatchState({
             status: batch.status === 'pending' ? 'running' : batch.status,
@@ -874,6 +1188,7 @@ const BatchPage: React.FC = () => {
             flowValidation: null,
             completedCount: batch.completed_documents,
             failedCount: batch.failed_documents,
+            skippedCount: batch.skipped_documents ?? 0,
             reviewPendingCount: batch.review_pending_documents,
             reviewExhaustedCount: batch.review_exhausted_documents,
             interruptedCount: batch.interrupted_documents,
@@ -890,14 +1205,38 @@ const BatchPage: React.FC = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSummaries, loadingRecentBatches, hasAutoResumed, activeBatchId, batchState.status]);
 
+  // Derived setup file-loading and runnable counts
+  const setupDocuments = batchState.status === 'setup' ? batchState.documents : [];
+  const anyFilesLoading = setupDocuments.some((doc) => {
+    const fileState = filesByDocId[doc.document_id];
+    return !fileState || fileState.status === 'loading';
+  });
+  const anyFilesError = setupDocuments.some((doc) => filesByDocId[doc.document_id]?.status === 'error');
+  const runnableDocumentCount = setupDocuments.filter(
+    (doc) => (selectedFileIdsByDocId[doc.document_id] ?? []).length > 0,
+  ).length;
+
   // Start batch processing
   const handleStartBatch = async () => {
-    if (!batchState.selectedFlowId || !batchState.flowValidation?.valid) {
+    if (
+      !batchState.selectedFlowId
+      || !batchState.flowValidation?.valid
+      || batchState.documents.length === 0
+      || anyFilesLoading
+      || anyFilesError
+      || runnableDocumentCount === 0
+      || isStartingBatch
+    ) {
       return;
     }
 
-    setActiveBatchId(null);
-    setBatchState(prev => ({ ...prev, status: 'running' }));
+    const documentsPayload = batchState.documents.map((doc) => ({
+      document_id: doc.document_id,
+      selected_file_ids: selectedFileIdsByDocId[doc.document_id] ?? [],
+    }));
+    const skippedCount = documentsPayload.length - runnableDocumentCount;
+
+    setIsStartingBatch(true);
 
     try {
       const response = await fetch('/api/batches', {
@@ -906,7 +1245,7 @@ const BatchPage: React.FC = () => {
         credentials: 'include',
         body: JSON.stringify({
           flow_id: batchState.selectedFlowId,
-          document_ids: selectedDocumentIds,
+          documents: documentsPayload,
         }),
       });
 
@@ -923,10 +1262,31 @@ const BatchPage: React.FC = () => {
         throw new Error(message);
       }
 
-      const batch = await response.json();
+      const batch: Partial<BatchResponse> & { id: string } = await response.json();
 
-      // Store batch ID and connect to SSE for real-time updates
+      setExpandedReadDocIds({});
       setActiveBatchId(batch.id);
+      setBatchState((prev) => {
+        if (Array.isArray(batch.documents)) {
+          return {
+            ...prev,
+            status: batch.status === 'completed' || batch.status === 'cancelled' ? batch.status : 'running',
+            documents: batch.documents.map(mapBatchDocument),
+            completedCount: batch.completed_documents ?? 0,
+            failedCount: batch.failed_documents ?? 0,
+            skippedCount: batch.skipped_documents ?? skippedCount,
+            reviewPendingCount: batch.review_pending_documents ?? 0,
+            reviewExhaustedCount: batch.review_exhausted_documents ?? 0,
+            interruptedCount: batch.interrupted_documents ?? 0,
+            totalCount: batch.total_documents ?? batch.documents.length,
+          };
+        }
+        return {
+          ...prev,
+          status: 'running',
+          skippedCount,
+        };
+      });
 
       replaceAuditEvents([]);
       // Add initial audit event for batch start
@@ -935,18 +1295,21 @@ const BatchPage: React.FC = () => {
         timestamp: new Date(),
         sessionId: batch.id,
         details: {
-          message: `Starting batch processing: ${selectedDocumentIds.length} documents`,
+          message: skippedCount > 0
+            ? `Starting batch processing: ${runnableDocumentCount} of ${documentsPayload.length} documents (${skippedCount} skipped)`
+            : `Starting batch processing: ${documentsPayload.length} documents`,
         },
       });
     } catch (error) {
       console.error('Failed to start batch:', error);
-      setBatchState(prev => ({ ...prev, status: 'setup' }));
       // CR-8: Show user-facing error message
       setSnackbar({
         open: true,
         message: error instanceof Error ? error.message : 'Failed to start batch processing',
         severity: 'error',
       });
+    } finally {
+      setIsStartingBatch(false);
     }
   };
 
@@ -1122,8 +1485,9 @@ const BatchPage: React.FC = () => {
       if (!response.ok) {
         throw new Error('Failed to load batch');
       }
-      const batch = await response.json();
+      const batch: BatchResponse = await response.json();
 
+      setExpandedReadDocIds({});
       // Set the active batch ID for downloads
       setActiveBatchId(batchId);
 
@@ -1135,9 +1499,10 @@ const BatchPage: React.FC = () => {
         flowValidation: null,
         completedCount: batch.completed_documents,
         failedCount: batch.failed_documents,
-            reviewPendingCount: batch.review_pending_documents,
-            reviewExhaustedCount: batch.review_exhausted_documents,
-            interruptedCount: batch.interrupted_documents,
+        skippedCount: batch.skipped_documents ?? 0,
+        reviewPendingCount: batch.review_pending_documents,
+        reviewExhaustedCount: batch.review_exhausted_documents,
+        interruptedCount: batch.interrupted_documents,
         totalCount: batch.total_documents,
       });
 
@@ -1175,6 +1540,8 @@ const BatchPage: React.FC = () => {
         return <SuccessIcon color="success" />;
       case 'failed':
         return <ErrorIcon color="error" />;
+      case 'skipped':
+        return <SkippedIcon color="disabled" />;
       case 'review_pending':
       case 'review_exhausted':
       case 'interrupted':
@@ -1193,7 +1560,7 @@ const BatchPage: React.FC = () => {
   } as Partial<Record<DocumentStatus, string>>)[status];
   const reviewedStopCount = batchState.reviewPendingCount + batchState.reviewExhaustedCount + batchState.interruptedCount;
 
-  // Papers that finished with records the review set aside (ALL-1561)
+  // Papers that finished with records the review set aside
   const setAsideDocuments = batchState.documents.filter(
     (doc): doc is BatchDocument & { set_aside: FlowSetAsideSummary } => doc.status === 'completed' && doc.set_aside !== null,
   );
@@ -1249,197 +1616,410 @@ const BatchPage: React.FC = () => {
     );
   };
 
+  const renderSkippedRowSecondary = (doc: BatchDocument) => (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mt: 0.25, pr: 4 }}>
+      <Chip
+        label="Skipped"
+        size="small"
+        variant="outlined"
+        sx={{ height: 20, fontSize: '0.7rem' }}
+      />
+      <Typography variant="caption" color="text.secondary">
+        {doc.skip_reason?.trim() || DEFAULT_BATCH_SKIP_REASON}
+      </Typography>
+    </Box>
+  );
+
+  const renderFilesReadRowSection = (doc: BatchDocument) => {
+    if (!canShowFilesReadProvenance(doc.status) || !Array.isArray(doc.files_read) || doc.files_read.length === 0) {
+      return null;
+    }
+    const isExpanded = Boolean(expandedReadDocIds[doc.id]);
+    const summaryLabel = formatFilesReadSummary(doc.files_read);
+    return (
+      <Box sx={{ mt: 0.5, pr: 9 }}>
+        <Button
+          type="button"
+          size="small"
+          variant="text"
+          color="inherit"
+          aria-expanded={isExpanded}
+          onClick={() => toggleExpandedFilesRead(doc.id)}
+          endIcon={isExpanded ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />}
+          sx={{
+            p: 0,
+            minWidth: 0,
+            minHeight: 0,
+            textTransform: 'none',
+            fontSize: '0.75rem',
+            fontWeight: 400,
+            color: 'text.secondary',
+            justifyContent: 'flex-start',
+            textAlign: 'left',
+            '& .MuiButton-endIcon': { ml: 0.25 },
+          }}
+        >
+          {summaryLabel}
+        </Button>
+        {isExpanded && (
+          <Box
+            component="ul"
+            sx={{
+              m: 0,
+              mt: 0.25,
+              pl: 2,
+              listStyleType: 'disc',
+            }}
+          >
+            {doc.files_read.map((file) => (
+              <Typography
+                key={file.file_id}
+                component="li"
+                variant="caption"
+                color="text.secondary"
+                sx={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+              >
+                {formatFileReadItemLabel(file)}
+              </Typography>
+            ))}
+          </Box>
+        )}
+      </Box>
+    );
+  };
+
   // Calculate progress percentage
+  const processedCount = batchState.completedCount + batchState.failedCount + batchState.skippedCount + reviewedStopCount;
   const progressPercent = batchState.totalCount > 0
-    ? ((batchState.completedCount + batchState.failedCount + reviewedStopCount) / batchState.totalCount) * 100
+    ? (processedCount / batchState.totalCount) * 100
     : 0;
 
   // Render setup panel (left side)
-  const renderSetupPanel = () => (
-    <Paper sx={{ p: 3, height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Typography variant="h6" gutterBottom>
-        Batch Setup
-      </Typography>
+  const renderSetupPanel = () => {
+    const shortcutsDisabled = batchState.documents.length === 0 || anyFilesLoading || anyFilesError;
+    const startDisabled =
+      !batchState.selectedFlowId
+      || !batchState.flowValidation?.valid
+      || batchState.documents.length === 0
+      || anyFilesLoading
+      || anyFilesError
+      || runnableDocumentCount === 0
+      || isStartingBatch;
 
-      {/* Documents Section */}
-      <Box sx={{ mb: 3 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
-          <Typography variant="subtitle2" sx={{
-            color: "text.secondary"
-          }}>
-            Documents ({batchState.documents.length} selected)
-          </Typography>
-          <Button size="small" onClick={handleChangeDocuments}>
-            Change
-          </Button>
-        </Box>
-
-        {batchState.documents.length === 0 ? (
-          <Alert severity="info" sx={{ mb: 2 }}>
-            No documents selected. Go to the Documents page to select documents for batch processing.
-            <Button
-              size="small"
-              startIcon={<AddIcon />}
-              onClick={handleChangeDocuments}
-              sx={{ mt: 1, display: 'block' }}
-            >
-              Select Documents
-            </Button>
-          </Alert>
-        ) : (
-          <Paper variant="outlined" sx={{ maxHeight: 200, overflow: 'auto' }}>
-            <List dense>
-              {batchState.documents.map((doc) => (
-                <ListItem
-                  key={doc.id}
-                  secondaryAction={
-                    <IconButton
-                      edge="end"
-                      size="small"
-                      onClick={(e) => handleDocumentMenuOpen(e, doc)}
-                      aria-label="document actions"
-                    >
-                      <MoreVertIcon fontSize="small" />
-                    </IconButton>
-                  }
-                >
-                  <ListItemIcon sx={{ minWidth: 36 }}>
-                    <DocumentIcon fontSize="small" />
-                  </ListItemIcon>
-                  <ListItemText
-                    primary={doc.title}
-                    sx={{ pr: 2 }}
-                    slotProps={{
-                      primary: { noWrap: true }
-                    }}
-                  />
-                </ListItem>
-              ))}
-            </List>
-          </Paper>
-        )}
-      </Box>
-
-      <Divider sx={{ my: 2 }} />
-
-      {/* Flow Selection */}
-      <Box sx={{ mb: 3 }}>
-        <Typography variant="subtitle2" gutterBottom sx={{
-          color: "text.secondary"
-        }}>
-          Flow
+    return (
+      <Paper sx={{ p: 3, height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <Typography variant="h6" gutterBottom>
+          Batch Setup
         </Typography>
-        <FormControl fullWidth size="small">
-          <InputLabel>Select a flow</InputLabel>
-          <Select
-            value={batchState.selectedFlowId || ''}
-            label="Select a flow"
-            onChange={(e) => handleFlowChange(e.target.value)}
-            disabled={loadingFlows || batchState.documents.length === 0}
-          >
-            {flows.map((flow) => (
-              <MenuItem key={flow.id} value={flow.id}>
-                {flow.name}
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
 
-        {flowLoadError && (
-          <Alert severity="error" sx={{ mt: 1 }}>
-            {flowLoadError}
-          </Alert>
-        )}
-
-        {/* Flow Validation Status */}
-        {batchState.flowValidation && (
-          <Box sx={{ mt: 1 }}>
-            {batchState.flowValidation.valid ? (
-              <Alert severity="success" sx={{ py: 0.5 }}>
-                Valid: PDF input, file output
-              </Alert>
-            ) : (
-              <Alert severity="error" sx={{ py: 0.5 }}>
-                {batchState.flowValidation.errors.map((err, i) => (
-                  <div key={i}>{err}</div>
-                ))}
-              </Alert>
-            )}
-          </Box>
-        )}
-      </Box>
-
-      {/* Recent Batches Section */}
-      {recentBatches.length > 0 && (
-        <>
-          <Divider sx={{ my: 2 }} />
-          <Box sx={{ mb: 2 }}>
-            <Typography variant="subtitle2" gutterBottom sx={{
+        {/* Documents Section */}
+        <Box sx={{ mb: 2.5 }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
+            <Typography variant="subtitle2" sx={{
               color: "text.secondary"
             }}>
-              Recent Batches
+              Documents ({batchState.documents.length} selected)
             </Typography>
-            <Paper variant="outlined" sx={{ maxHeight: 180, overflow: 'auto' }}>
-              <List dense>
-                {recentBatches.map((batch) => (
-                  <ListItem
-                    key={batch.id}
-                    onClick={() => handleViewRecentBatch(batch.id)}
-                    sx={{
-                      cursor: 'pointer',
-                      '&:hover': { bgcolor: 'action.hover' },
-                    }}
-                  >
-                    <ListItemText
-                      primary={
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                          <Typography variant="body2" noWrap sx={{ flexGrow: 1 }}>
-                            {batch.flow_name || `Batch ${batch.id.slice(0, 8)}`}
-                          </Typography>
-                          <Chip
-                            label={batch.status}
-                            size="small"
-                            color={getBatchStatusColor(batch.status)}
-                            sx={{ height: 20, fontSize: '0.7rem' }}
-                          />
-                        </Box>
-                      }
-                      secondary={
-                        <Typography variant="caption" sx={{
-                          color: "text.secondary"
-                        }}>
-                          {batch.completed_documents}/{batch.total_documents} docs •{' '}
-                          {new Date(batch.created_at).toLocaleDateString()}
-                        </Typography>
-                      }
-                    />
-                  </ListItem>
-                ))}
-              </List>
-            </Paper>
+            <Button size="small" onClick={handleChangeDocuments}>
+              Change
+            </Button>
           </Box>
-        </>
-      )}
 
-      <Box sx={{ flexGrow: 1 }} />
+          {batchState.documents.length === 0 ? (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              No documents selected. Go to the Documents page to select documents for batch processing.
+              <Button
+                size="small"
+                startIcon={<AddIcon />}
+                onClick={handleChangeDocuments}
+                sx={{ mt: 1, display: 'block' }}
+              >
+                Select Documents
+              </Button>
+            </Alert>
+          ) : (
+            <>
+              {/* Batch-wide Reading shortcuts */}
+              <Box sx={{ mb: 1.5 }}>
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ display: 'block', fontWeight: 600, mb: 0.75 }}
+                >
+                  Set for all papers
+                </Typography>
+                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="outlined"
+                    disabled={shortcutsDisabled}
+                    onClick={() => handleApplyReadingShortcut('all')}
+                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
+                  >
+                    All files
+                  </Button>
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="outlined"
+                    disabled={shortcutsDisabled}
+                    onClick={() => handleApplyReadingShortcut('main_only')}
+                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
+                  >
+                    Main paper only
+                  </Button>
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="outlined"
+                    disabled={shortcutsDisabled}
+                    onClick={() => handleApplyReadingShortcut('supplements_only')}
+                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
+                  >
+                    Supplements only
+                  </Button>
+                </Box>
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                  Shortcuts tick the menus below.
+                </Typography>
+              </Box>
 
-      {/* Start Button */}
-      <Button
-        variant="contained"
-        size="large"
-        startIcon={<StartIcon />}
-        onClick={handleStartBatch}
-        disabled={
-          !batchState.selectedFlowId ||
-          !batchState.flowValidation?.valid ||
-          batchState.documents.length === 0
-        }
-        fullWidth
-      >
-        Start Batch
-      </Button>
-    </Paper>
-  );
+              <Paper variant="outlined" sx={{ maxHeight: 280, overflow: 'auto' }}>
+                <List dense>
+                  {batchState.documents.map((doc) => {
+                    const fileState = filesByDocId[doc.document_id];
+                    const isFileLoading = !fileState || fileState.status === 'loading';
+                    const fileError = fileState?.status === 'error' ? fileState.error : null;
+                    const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
+                    const selectedIds = selectedFileIdsByDocId[doc.document_id] ?? [];
+                    const skipWarning = fileState?.status === 'ready'
+                      ? getSetupSkipWarning(
+                        readyFiles,
+                        selectedIds,
+                        clearedBySupplementsOnlyDocIds.has(doc.document_id),
+                      )
+                      : null;
+
+                    return (
+                      <ListItem
+                        key={doc.id}
+                        alignItems="flex-start"
+                        secondaryAction={
+                          <IconButton
+                            edge="end"
+                            size="small"
+                            onClick={(e) => handleDocumentMenuOpen(e, doc)}
+                            aria-label="document actions"
+                          >
+                            <MoreVertIcon fontSize="small" />
+                          </IconButton>
+                        }
+                      >
+                        <ListItemIcon sx={{ minWidth: 32, mt: 0.5 }}>
+                          <DocumentIcon fontSize="small" />
+                        </ListItemIcon>
+                        <ListItemText
+                          primary={doc.title}
+                          secondary={
+                            <Box sx={{ mt: 0.5 }}>
+                              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', maxWidth: '100%' }}>
+                                <Typography variant="caption" color="text.secondary">
+                                  Reading:
+                                </Typography>
+                                {isFileLoading ? (
+                                  <Typography variant="caption" color="text.secondary">
+                                    Loading files…
+                                  </Typography>
+                                ) : fileError ? (
+                                  <Box
+                                    role="alert"
+                                    sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}
+                                  >
+                                    <Typography variant="caption" color="error">
+                                      {fileError}
+                                    </Typography>
+                                    <Button
+                                      type="button"
+                                      size="small"
+                                      variant="text"
+                                      onClick={() => void loadDocumentFiles(doc.document_id)}
+                                      sx={{ minWidth: 0, p: 0, textTransform: 'none', fontSize: '0.75rem' }}
+                                    >
+                                      Retry
+                                    </Button>
+                                  </Box>
+                                ) : (
+                                  <FileReadingMenu
+                                    files={readyFiles}
+                                    selectedFileIds={selectedIds}
+                                    onChange={(nextIds) => handleDocumentReadingChange(doc.document_id, nextIds)}
+                                    ariaLabel="Reading"
+                                    size="small"
+                                  />
+                                )}
+                              </Box>
+                              {skipWarning && (
+                                <Typography
+                                  variant="caption"
+                                  color="text.secondary"
+                                  sx={{ display: 'block', mt: 0.5 }}
+                                >
+                                  {skipWarning}
+                                </Typography>
+                              )}
+                            </Box>
+                          }
+                          sx={{ pr: 3, my: 0.25 }}
+                          slotProps={{
+                            primary: { noWrap: true },
+                            secondary: { component: 'div' },
+                          }}
+                        />
+                      </ListItem>
+                    );
+                  })}
+                </List>
+              </Paper>
+            </>
+          )}
+        </Box>
+
+        <Divider sx={{ my: 2 }} />
+
+        {/* Flow Selection */}
+        <Box sx={{ mb: 3 }}>
+          <Typography variant="subtitle2" gutterBottom sx={{
+            color: "text.secondary"
+          }}>
+            Flow
+          </Typography>
+          <FormControl fullWidth size="small">
+            <InputLabel>Select a flow</InputLabel>
+            <Select
+              value={batchState.selectedFlowId || ''}
+              label="Select a flow"
+              onChange={(e) => handleFlowChange(e.target.value)}
+              disabled={loadingFlows || batchState.documents.length === 0}
+            >
+              {flows.map((flow) => (
+                <MenuItem key={flow.id} value={flow.id}>
+                  {flow.name}
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+
+          {flowLoadError && (
+            <Alert severity="error" sx={{ mt: 1 }}>
+              {flowLoadError}
+            </Alert>
+          )}
+
+          {/* Flow Validation Status */}
+          {batchState.flowValidation && (
+            <Box sx={{ mt: 1 }}>
+              {batchState.flowValidation.valid ? (
+                <Alert severity="success" sx={{ py: 0.5 }}>
+                  Valid: PDF input, file output
+                </Alert>
+              ) : (
+                <Alert severity="error" sx={{ py: 0.5 }}>
+                  {batchState.flowValidation.errors.map((err, i) => (
+                    <div key={i}>{err}</div>
+                  ))}
+                </Alert>
+              )}
+            </Box>
+          )}
+        </Box>
+
+        {/* Recent Batches Section */}
+        {recentBatches.length > 0 && (
+          <>
+            <Divider sx={{ my: 2 }} />
+            <Box sx={{ mb: 2 }}>
+              <Typography variant="subtitle2" gutterBottom sx={{
+                color: "text.secondary"
+              }}>
+                Recent Batches
+              </Typography>
+              <Paper variant="outlined" sx={{ maxHeight: 180, overflow: 'auto' }}>
+                <List dense>
+                  {recentBatches.map((batch) => (
+                    <ListItem
+                      key={batch.id}
+                      onClick={() => handleViewRecentBatch(batch.id)}
+                      sx={{
+                        cursor: 'pointer',
+                        '&:hover': { bgcolor: 'action.hover' },
+                      }}
+                    >
+                      <ListItemText
+                        primary={
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                            <Typography variant="body2" noWrap sx={{ flexGrow: 1 }}>
+                              {batch.flow_name || `Batch ${batch.id.slice(0, 8)}`}
+                            </Typography>
+                            <Chip
+                              label={batch.status}
+                              size="small"
+                              color={getBatchStatusColor(batch.status)}
+                              sx={{ height: 20, fontSize: '0.7rem' }}
+                            />
+                          </Box>
+                        }
+                        secondary={
+                          <Typography variant="caption" sx={{
+                            color: "text.secondary"
+                          }}>
+                            {batch.completed_documents}/{batch.total_documents} docs
+                            {batch.skipped_documents > 0 ? ` • ${batch.skipped_documents} skipped` : ''} •{' '}
+                            {new Date(batch.created_at).toLocaleDateString()}
+                          </Typography>
+                        }
+                      />
+                    </ListItem>
+                  ))}
+                </List>
+              </Paper>
+            </Box>
+          </>
+        )}
+
+        <Box sx={{ flexGrow: 1 }} />
+
+        {anyFilesError && (
+          <Alert severity="error" sx={{ mb: 1.5, py: 0.5 }}>
+            Could not load files for one or more selected papers. Retry before starting.
+          </Alert>
+        )}
+
+        {/* Run count + Start Button */}
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap' }}>
+          {batchState.documents.length > 0 && (
+            <Typography variant="body2" color="text.secondary" sx={{ fontWeight: 500 }}>
+              {anyFilesLoading
+                ? 'Loading files…'
+                : anyFilesError
+                  ? 'File list unavailable'
+                  : formatRunCountSummary(runnableDocumentCount, batchState.documents.length)}
+            </Typography>
+          )}
+          <Button
+            variant="contained"
+            size="large"
+            startIcon={<StartIcon />}
+            onClick={handleStartBatch}
+            disabled={startDisabled}
+            sx={{ flexGrow: batchState.documents.length === 0 ? 1 : 0, ml: 'auto' }}
+          >
+            Start Batch
+          </Button>
+        </Box>
+      </Paper>
+    );
+  };
 
   // Render running panel (left side during processing)
   const renderRunningPanel = () => (
@@ -1452,7 +2032,7 @@ const BatchPage: React.FC = () => {
       <Box sx={{ mb: 3 }}>
         <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
           <Typography variant="body2">
-            {batchState.completedCount + batchState.failedCount + reviewedStopCount} / {batchState.totalCount}
+            {processedCount} / {batchState.totalCount}
           </Typography>
           <Typography variant="body2">{Math.round(progressPercent)}%</Typography>
         </Box>
@@ -1465,6 +2045,7 @@ const BatchPage: React.FC = () => {
           {batchState.documents.map((doc) => (
             <ListItem
               key={doc.id}
+              alignItems="flex-start"
               secondaryAction={
                 <Box sx={{ display: 'flex', gap: 0.5 }}>
                   {doc.status === 'completed' && activeBatchId && (
@@ -1490,20 +2071,28 @@ const BatchPage: React.FC = () => {
                 </Box>
               }
             >
-              <ListItemIcon sx={{ minWidth: 36 }}>
+              <ListItemIcon sx={{ minWidth: 36, mt: 0.5 }}>
                 {getStatusIcon(doc.status)}
               </ListItemIcon>
               <ListItemText
                 primary={doc.title}
                 secondary={
-                  doc.status === 'processing' ? 'Processing...' :
-                  doc.status === 'completed' ? `${doc.processing_time_ms}ms` :
-                  doc.status === 'failed' ? doc.error_message :
-                  reviewOutcomeLabel(doc.status) || 'Pending'
+                  <>
+                    {doc.status === 'skipped'
+                      ? renderSkippedRowSecondary(doc)
+                      : (
+                        doc.status === 'processing' ? 'Processing...' :
+                        doc.status === 'completed' ? `${doc.processing_time_ms}ms` :
+                        doc.status === 'failed' ? doc.error_message :
+                        reviewOutcomeLabel(doc.status) || 'Pending'
+                      )}
+                    {renderFilesReadRowSection(doc)}
+                  </>
                 }
                 sx={{ pr: 2 }}
                 slotProps={{
-                  primary: { noWrap: true }
+                  primary: { noWrap: true },
+                  secondary: { component: 'div' },
                 }}
               />
             </ListItem>
@@ -1558,6 +2147,14 @@ const BatchPage: React.FC = () => {
           {batchState.reviewPendingCount > 0 && <Chip size="small" color="warning" label={`${batchState.reviewPendingCount} awaiting review`} />}
           {batchState.reviewExhaustedCount > 0 && <Chip size="small" color="warning" label={`${batchState.reviewExhaustedCount} review limits reached`} />}
           {batchState.interruptedCount > 0 && <Chip size="small" color="warning" label={`${batchState.interruptedCount} interrupted`} />}
+          {batchState.skippedCount > 0 && (
+            <Chip
+              icon={<SkippedIcon />}
+              label={`${batchState.skippedCount} skipped`}
+              variant="outlined"
+              size="small"
+            />
+          )}
           {batchState.failedCount > 0 && (
             <Chip
               icon={<ErrorIcon />}
@@ -1608,6 +2205,7 @@ const BatchPage: React.FC = () => {
           {batchState.documents.map((doc) => (
             <ListItem
               key={doc.id}
+              alignItems="flex-start"
               secondaryAction={
                 <Box sx={{ display: 'flex', gap: 0.5 }}>
                   {doc.status === 'completed' && activeBatchId && (
@@ -1647,20 +2245,25 @@ const BatchPage: React.FC = () => {
                 </Box>
               }
             >
-              <ListItemIcon sx={{ minWidth: 36 }}>
+              <ListItemIcon sx={{ minWidth: 36, mt: 0.5 }}>
                 {getStatusIcon(doc.status)}
               </ListItemIcon>
               <ListItemText
                 primary={doc.title}
                 secondary={
                   <>
-                    {reviewOutcomeLabel(doc.status) || (doc.status === 'failed'
-                      ? doc.error_message
-                      : doc.result_files.length
-                        ? `${doc.output_status === 'partial' ? 'Partial output · ' : ''}${doc.result_files
-                          .map((resultFile) => `${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`)
-                          .join(' · ')}${getMissingOutputSummary(doc) ? ` · Missing: ${getMissingOutputSummary(doc)}` : ''}${getEmptyOutputSummary(doc) ? ` · ${getEmptyOutputSummary(doc)}` : ''}`
-                        : getEmptyOutputSummary(doc) || undefined)}
+                    {doc.status === 'skipped'
+                      ? renderSkippedRowSecondary(doc)
+                      : (
+                        reviewOutcomeLabel(doc.status) || (doc.status === 'failed'
+                          ? doc.error_message
+                          : doc.result_files.length
+                            ? `${doc.output_status === 'partial' ? 'Partial output · ' : ''}${doc.result_files
+                              .map((resultFile) => `${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`)
+                              .join(' · ')}${getMissingOutputSummary(doc) ? ` · Missing: ${getMissingOutputSummary(doc)}` : ''}${getEmptyOutputSummary(doc) ? ` · ${getEmptyOutputSummary(doc)}` : ''}`
+                            : getEmptyOutputSummary(doc) || undefined)
+                      )}
+                    {renderFilesReadRowSection(doc)}
                     {doc.status === 'completed' && doc.set_aside && renderSetAsideRowNotice(doc, doc.set_aside)}
                   </>
                 }
@@ -1689,17 +2292,25 @@ const BatchPage: React.FC = () => {
         <Button
           variant="outlined"
           startIcon={<AddIcon />}
-          onClick={() => setBatchState(prev => ({
-            ...prev,
-            status: 'setup',
-            documents: [],
-            selectedFlowId: null,
-            flowValidation: null,
-            completedCount: 0,
-            failedCount: 0,
-    reviewPendingCount: 0, reviewExhaustedCount: 0, interruptedCount: 0,
-            totalCount: 0,
-          }))}
+          onClick={() => {
+            setActiveBatchId(null);
+            setExpandedReadDocIds({});
+            setFilesByDocId({});
+            setSelectedFileIdsByDocId({});
+            setClearedBySupplementsOnlyDocIds(new Set());
+            setBatchState(prev => ({
+              ...prev,
+              status: 'setup',
+              documents: [],
+              selectedFlowId: null,
+              flowValidation: null,
+              completedCount: 0,
+              failedCount: 0,
+              skippedCount: 0,
+              reviewPendingCount: 0, reviewExhaustedCount: 0, interruptedCount: 0,
+              totalCount: 0,
+            }));
+          }}
           fullWidth
         >
           Start New Batch
