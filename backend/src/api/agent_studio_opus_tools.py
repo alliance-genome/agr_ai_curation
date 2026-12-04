@@ -567,7 +567,7 @@ GET_CHAT_TURN_TOOL = {
 
 GET_TRACE_SUMMARY_TOOL = {
     "name": "get_trace_summary",
-    "description": "Get a bounded lightweight trace summary. ALWAYS CALL THIS FIRST when analyzing a trace. Omitted domain-envelope and unique-tool collections include exact aggregate continuations.",
+    "description": "Get a bounded lightweight trace summary including timing, cost, errors, and a whole-trace tool_calls_rollup (counts by agent/validator and tool, plus failed or rejected calls with call IDs). ALWAYS CALL THIS FIRST when analyzing a trace. Use the rollup for whole-trace questions before paging individual tool calls.",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -582,7 +582,7 @@ GET_TRACE_SUMMARY_TOOL = {
 
 GET_TOOL_CALLS_SUMMARY_TOOL = {
     "name": "get_tool_calls_summary",
-    "description": "Get one bounded page of lightweight tool-call summaries without exact values. Follow pagination, then use get_tool_call_detail with a call_id and field for exact chunks.",
+    "description": "Get one bounded page of lightweight tool-call summaries without exact values. Narrow with tool_name, agent, or status (e.g., failed, rejected, failed_or_rejected) rather than paging every tool call in a large trace; inspect specific call_ids with get_tool_call_detail.",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -609,6 +609,21 @@ GET_TOOL_CALLS_SUMMARY_TOOL = {
                 "default": 0,
                 "minimum": 0,
                 "maximum": _TRACE_REVIEW_PAGE_SIZE,
+            },
+            "tool_name": {
+                "type": "string",
+                "maxLength": _TRACE_REVIEW_SUMMARY_MAX_CHARS,
+                "description": "Optional exact filter by tool name (e.g., 'search_document').",
+            },
+            "agent": {
+                "type": "string",
+                "maxLength": _TRACE_REVIEW_SUMMARY_MAX_CHARS,
+                "description": "Optional exact filter by owning agent or validator name.",
+            },
+            "status": {
+                "type": "string",
+                "maxLength": _TRACE_REVIEW_SUMMARY_MAX_CHARS,
+                "description": "Optional filter by structured call status (e.g., 'failed', 'rejected', 'failed_or_rejected', 'error', 'completed').",
             },
         },
         "required": ["trace_id"],

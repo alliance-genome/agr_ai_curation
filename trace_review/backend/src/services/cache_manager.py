@@ -37,51 +37,63 @@ class CacheManager:
         self.ttl_hours = ttl_hours
         self.lock = threading.Lock()
 
-    def _get_active_entry(self, trace_id: str) -> Optional[CacheEntry]:
-        entry = self.cache.get(trace_id)
+    @staticmethod
+    def make_key(trace_id: str, source: str) -> str:
+        """Build a strictly source-scoped cache key."""
+        if not source or not str(source).strip():
+            raise ValueError("source is required for cache keys")
+        return f"{source}:{trace_id}"
+
+    def _get_active_entry(self, key: str) -> Optional[CacheEntry]:
+        entry = self.cache.get(key)
         if not entry:
             return None
 
         if entry.is_expired():
-            del self.cache[trace_id]
+            del self.cache[key]
             return None
 
         return entry
 
-    def get(self, trace_id: str) -> Optional[Dict[str, Any]]:
+    def get(self, trace_id: str, *, source: str) -> Optional[Dict[str, Any]]:
         """
-        Get cached trace data by ID
-        Returns None if not found or expired
+        Get cached trace data strictly scoped to (source, trace_id).
+        Returns None if not found or expired.
         """
+        key = self.make_key(trace_id, source)
         with self.lock:
-            entry = self._get_active_entry(trace_id)
+            entry = self._get_active_entry(key)
             if entry is None:
                 return None
             return entry.to_dict()
 
-    def get_status(self, trace_id: str) -> Optional[str]:
-        """Return the cached entry status when present."""
+    def get_status(self, trace_id: str, *, source: str) -> Optional[str]:
+        """Return the cached entry status strictly scoped to (source, trace_id)."""
+        key = self.make_key(trace_id, source)
         with self.lock:
-            entry = self._get_active_entry(trace_id)
+            entry = self._get_active_entry(key)
             if entry is None:
                 return None
             return entry.cache_status
 
-    def delete(self, trace_id: str) -> bool:
-        """Delete one cached trace entry if present."""
+    def delete(self, trace_id: str, *, source: str) -> bool:
+        """Delete one cached trace entry strictly scoped to (source, trace_id)."""
+        key = self.make_key(trace_id, source)
         with self.lock:
-            return self.cache.pop(trace_id, None) is not None
+            return self.cache.pop(key, None) is not None
 
     def set(
         self,
         trace_id: str,
         data: Dict[str, Any],
         *,
+        source: str,
         cache_status: str = "stable",
         ttl_hours: Optional[float] = None,
         ttl_seconds: Optional[int] = None,
     ) -> None:
-        """Store trace data in cache"""
+        """Store trace data in cache strictly scoped to (source, trace_id)."""
+        key = self.make_key(trace_id, source)
         with self.lock:
             if ttl_seconds is not None:
                 effective_ttl_hours = ttl_seconds / 3600
@@ -90,7 +102,12 @@ class CacheManager:
             else:
                 effective_ttl_hours = self.ttl_hours
 
-            self.cache[trace_id] = CacheEntry(data, effective_ttl_hours, cache_status)
+            stored_data = (
+                {**data, "source": source}
+                if data.get("source") != source
+                else data
+            )
+            self.cache[key] = CacheEntry(stored_data, effective_ttl_hours, cache_status)
 
     def clear_all(self) -> int:
         """

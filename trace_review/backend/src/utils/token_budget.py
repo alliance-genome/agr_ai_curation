@@ -62,12 +62,16 @@ def create_lightweight_tool_call_summary(tool_call: Dict) -> Dict:
         text = str(value)
         return text if text else default
 
+    from ..analyzers.tool_calls import ToolCallAnalyzer
+
+    outcome = ToolCallAnalyzer.classify_call_outcome(tool_call)
     summary: Dict[str, Any] = {
         "call_id": display_value(tool_call.get("call_id"), "N/A"),
         "name": display_value(tool_call.get("name"), "unknown"),
+        "agent": display_value(tool_call.get("agent"), "unknown"),
         "time": display_value(time_value, "N/A"),
         "duration": display_value(tool_call.get("duration"), "N/A"),
-        "status": display_value(tool_call.get("status"), "N/A"),
+        "status": display_value(outcome.get("status"), "N/A"),
     }
     domain_envelope = tool_call.get("domain_envelope")
     if isinstance(domain_envelope, dict) and domain_envelope.get("found"):

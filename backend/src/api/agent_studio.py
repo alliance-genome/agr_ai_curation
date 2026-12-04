@@ -2758,6 +2758,9 @@ async def _execute_tool_call(
                 get_agent_studio_trace_review_page_size(),
             ),
             item_offset=tool_input.get("item_offset", 0),
+            tool_name=tool_input.get("tool_name"),
+            agent=tool_input.get("agent"),
+            status=tool_input.get("status"),
         )
 
     elif tool_name == "get_tool_calls_page":

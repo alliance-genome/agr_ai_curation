@@ -5,7 +5,7 @@ Provides a comprehensive overview of a trace including all key metrics.
 This analyzer combines data from multiple sources to give a complete
 picture of what happened during an agent run.
 """
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from collections import defaultdict
 
 from .conversation import ConversationAnalyzer
@@ -18,7 +18,15 @@ class TraceSummaryAnalyzer:
     """Provides comprehensive trace summaries"""
 
     @classmethod
-    def analyze(cls, trace: Dict, observations: List[Dict]) -> Dict:
+    def analyze(
+        cls,
+        trace: Dict,
+        observations: List[Dict],
+        *,
+        tool_calls_analysis: Optional[Dict[str, Any]] = None,
+        conversation: Optional[Dict[str, Any]] = None,
+        domain_envelope: Optional[Dict[str, Any]] = None,
+    ) -> Dict:
         """
         Generate a comprehensive trace summary.
 
@@ -103,7 +111,8 @@ class TraceSummaryAnalyzer:
         }
 
         # Tool call summary
-        tool_calls_analysis = ToolCallAnalyzer.extract_tool_calls(observations)
+        if tool_calls_analysis is None:
+            tool_calls_analysis = ToolCallAnalyzer.extract_tool_calls(observations)
         tool_counts = {
             tool_name: sum(
                 1 for call in tool_calls_analysis.get("tool_calls", [])
@@ -121,13 +130,14 @@ class TraceSummaryAnalyzer:
             ),
         }
 
-        trace_scores = trace.get("scores")
-        raw_scores = trace_scores if isinstance(trace_scores, list) else None
-        domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(
-            raw_trace,
-            observations,
-            scores=raw_scores,
-        )
+        if domain_envelope is None:
+            trace_scores = trace.get("scores")
+            raw_scores = trace_scores if isinstance(trace_scores, list) else None
+            domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(
+                raw_trace,
+                observations,
+                scores=raw_scores,
+            )
 
         # Error detection
         errors = []
@@ -172,7 +182,12 @@ class TraceSummaryAnalyzer:
         }
 
         # Extract clean response using ConversationAnalyzer
-        conversation = ConversationAnalyzer.extract_conversation(raw_trace, observations)
+        if conversation is None:
+            conversation = ConversationAnalyzer.extract_conversation(
+                raw_trace,
+                observations,
+                domain_envelope=domain_envelope,
+            )
         response_text = conversation.get("assistant_response", "")
 
         # Create response preview (first 500 chars)

@@ -231,7 +231,8 @@ def test_agent_studio_system_prompt_uses_bounded_trace_review_contracts():
 
     assert "get_trace_reconstruction(trace_id, section, limit, offset)" in prompt, source_path
     assert "get_trace_payloads(trace_id, sort, section, limit, offset)" in prompt, source_path
-    assert "get_tool_calls_summary(trace_id, page, page_size)" in prompt, source_path
+    assert "get_tool_calls_summary(trace_id, page, page_size, tool_name, agent, status)" in prompt, source_path
+    assert "whole-trace `tool_calls_rollup`" in prompt, source_path
     assert "get_trace_conversation(trace_id, field, start, max_chars)" in prompt, source_path
     assert "get_tool_call_detail(trace_id, call_id, field, start, max_chars)" in prompt, source_path
     assert "Follow `next_call` until `complete=true`" in prompt, source_path

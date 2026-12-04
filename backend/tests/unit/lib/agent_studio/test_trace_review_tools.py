@@ -547,3 +547,140 @@ async def test_trace_boundary_reports_transport_and_decode_failure_once(monkeypa
     assert result['status'] == 'error'
     assert len(captures) == 1
     assert 'PRIVATE' not in str(captures)
+
+
+@pytest.mark.asyncio
+async def test_get_claude_endpoint_evaluates_timeout_env_at_call_time(monkeypatch):
+    capture = {}
+    monkeypatch.setenv("AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS", "77")
+    _patch_async_client(monkeypatch, exc=httpx.TimeoutException("slow"), capture=capture)
+    monkeypatch.setattr(tools, "report_runtime_exception", lambda *a, **k: None)
+
+    result = await tools._get_claude_endpoint("/traces/t1/summary")
+
+    assert capture["timeout"] == httpx.Timeout(77.0)
+    assert result["status"] == "error"
+    assert "77s exceeded" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        lambda: tools.get_trace_summary("856df16f1752cb53ee43dcb2f5ecfd16"),
+        lambda: tools.get_tool_calls_summary("856df16f1752cb53ee43dcb2f5ecfd16"),
+        lambda: tools.get_tool_calls_page("856df16f1752cb53ee43dcb2f5ecfd16"),
+        lambda: tools.get_tool_call_detail("856df16f1752cb53ee43dcb2f5ecfd16", "call-1", "input"),
+        lambda: tools.get_trace_conversation("856df16f1752cb53ee43dcb2f5ecfd16", "user_query"),
+        lambda: tools.get_trace_view("856df16f1752cb53ee43dcb2f5ecfd16", "trace_summary"),
+    ],
+)
+async def test_all_six_legacy_trace_tools_use_env_timeout_and_report_runtime_exceptions(
+    monkeypatch,
+    tool_call,
+):
+    monkeypatch.setenv("AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS", "64")
+
+    # 1. Timeout uses configured timeout and reports once (no partial data)
+    captures = []
+    req_capture = {}
+    monkeypatch.setattr(tools, "report_runtime_exception", lambda *a, **k: captures.append((a, k)))
+    _patch_async_client(monkeypatch, exc=httpx.TimeoutException("timeout"), capture=req_capture)
+    timeout_result = await tool_call()
+    assert timeout_result["status"] == "error"
+    assert req_capture["timeout"] == httpx.Timeout(64.0)
+    assert "64s exceeded" in timeout_result["error"]
+    assert len(captures) == 1
+
+    # 2. HTTP 503 reports once
+    captures.clear()
+    _patch_async_client(monkeypatch, response=_FakeResponse(503, {}))
+    server_err_result = await tool_call()
+    assert server_err_result["status"] == "error"
+    assert len(captures) == 1
+
+    # 3. Unexpected request error reports once
+    captures.clear()
+    _patch_async_client(monkeypatch, exc=RuntimeError("boom"))
+    unexpected_result = await tool_call()
+    assert unexpected_result["status"] == "error"
+    assert len(captures) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_tool_calls_summary_forwards_optional_filters(monkeypatch):
+    capture = {}
+    _patch_async_client(
+        monkeypatch,
+        response=_FakeResponse(200, {"data": {"tool_calls": []}, "token_info": {"estimated_tokens": 20}}),
+        capture=capture,
+    )
+
+    result = await tools.get_tool_calls_summary(
+        "856df16f1752cb53ee43dcb2f5ecfd16",
+        page=2,
+        page_size=5,
+        tool_name="curation_db_query",
+        agent="gene_validation",
+        status="failed",
+    )
+
+    assert result["status"] == "success"
+    assert capture["params"]["tool_name"] == "curation_db_query"
+    assert capture["params"]["agent"] == "gene_validation"
+    assert capture["params"]["status"] == "failed"
+
+
+def test_trace_review_rollup_and_single_flight_config_getters(monkeypatch):
+    from src.lib.openai_agents import config as agent_config
+
+    monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", raising=False)
+    monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", raising=False)
+    monkeypatch.delenv("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", raising=False)
+    monkeypatch.delenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", raising=False)
+    assert agent_config.get_trace_review_tool_rollup_failed_limit() == 25
+    assert agent_config.get_trace_review_tool_rollup_error_snippet_max_chars() == 200
+    assert agent_config.get_trace_review_tool_rollup_group_limit() == 50
+    assert agent_config.get_trace_review_single_flight_wait_timeout_seconds() == 60.0
+
+    monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT", "12")
+    monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS", "120")
+    monkeypatch.setenv("TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT", "15")
+    monkeypatch.setenv("TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", "42.5")
+    assert agent_config.get_trace_review_tool_rollup_failed_limit() == 12
+    assert agent_config.get_trace_review_tool_rollup_error_snippet_max_chars() == 120
+    assert agent_config.get_trace_review_tool_rollup_group_limit() == 15
+    assert agent_config.get_trace_review_single_flight_wait_timeout_seconds() == 42.5
+
+
+@pytest.mark.asyncio
+async def test_migrated_trace_tools_return_structured_error_on_malformed_arguments():
+    valid_id = "856df16f1752cb53ee43dcb2f5ecfd16"
+
+    bad_trace_id = await tools.get_trace_summary(123)  # type: ignore[arg-type]
+    assert bad_trace_id["status"] == "error"
+    assert "Invalid trace_id" in bad_trace_id["error"]
+
+    bad_page = await tools.get_tool_calls_summary(valid_id, page=None)  # type: ignore[arg-type]
+    assert bad_page["status"] == "error"
+    assert "page" in bad_page["error"]
+
+    bad_filter = await tools.get_tool_calls_summary(valid_id, tool_name=123)  # type: ignore[arg-type]
+    assert bad_filter["status"] == "error"
+    assert "tool_name" in bad_filter["error"]
+
+    bad_page_arg = await tools.get_tool_calls_page(valid_id, page=True)  # type: ignore[arg-type]
+    assert bad_page_arg["status"] == "error"
+    assert "page" in bad_page_arg["error"]
+
+    bad_detail = await tools.get_tool_call_detail(valid_id, 999, "input")  # type: ignore[arg-type]
+    assert bad_detail["status"] == "error"
+    assert "call_id" in bad_detail["error"]
+
+    bad_conv = await tools.get_trace_conversation(valid_id, "user_query", start=None)  # type: ignore[arg-type]
+    assert bad_conv["status"] == "error"
+    assert "start" in bad_conv["error"]
+
+    bad_view = await tools.get_trace_view(valid_id, "trace_summary", offset=None)  # type: ignore[arg-type]
+    assert bad_view["status"] == "error"
+    assert "offset" in bad_view["error"]

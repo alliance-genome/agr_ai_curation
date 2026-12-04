@@ -14,13 +14,20 @@ class AgentContextAnalyzer:
     """Analyzes agent configuration and context from traces"""
 
     @classmethod
-    def analyze(cls, trace: Dict, observations: List[Dict]) -> Dict:
+    def analyze(
+        cls,
+        trace: Dict,
+        observations: List[Dict],
+        *,
+        domain_envelope: Optional[Dict[str, Any]] = None,
+    ) -> Dict:
         """
         Analyze agent configuration and context.
 
         Args:
             trace: Complete trace data from Langfuse (raw_trace)
             observations: List of all observations
+            domain_envelope: Optional precomputed DomainEnvelopeTraceAnalyzer output
 
         Returns:
             Dictionary with agent context including:
@@ -31,7 +38,8 @@ class AgentContextAnalyzer:
         """
         # Extract raw_trace if wrapped
         raw_trace = trace.get("raw_trace", trace)
-        domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(raw_trace, observations)
+        if domain_envelope is None:
+            domain_envelope = DomainEnvelopeTraceAnalyzer.analyze(raw_trace, observations)
 
         # Get trace-level metadata
         trace_metadata = raw_trace.get("metadata", {})

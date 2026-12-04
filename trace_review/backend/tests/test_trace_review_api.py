@@ -316,13 +316,14 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["status"], "success")
         self.assertEqual(response["cache_status"], "transient")
 
-        cached = request.app.state.cache_manager.get("trace-inflight-1234")
+        cached = request.app.state.cache_manager.get("trace-inflight-1234", source="local")
         self.assertIsNotNone(cached)
 
         summary_view = await traces.get_trace_view(
             "trace-inflight-1234",
             "summary",
             request,
+            source="local",
         )
 
         self.assertEqual(summary_view["trace_id"], "trace-inflight-1234")
@@ -361,7 +362,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response["status"], "success")
         self.assertEqual(response["cache_status"], "miss")
-        self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234"), "stable")
+        self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234", source="local"), "stable")
 
     @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
@@ -396,7 +397,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response["status"], "success")
         self.assertEqual(response["cache_status"], "transient")
-        self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234"), "transient")
+        self.assertEqual(request.app.state.cache_manager.get_status("trace-inflight-1234", source="local"), "transient")
 
     @patch("src.api.traces.AgentConfigAnalyzer.extract_agent_configs", return_value={})
     @patch("src.api.traces.DocumentHierarchyAnalyzer.analyze", return_value={})
@@ -654,7 +655,7 @@ class TraceReviewApiTests(unittest.IsolatedAsyncioTestCase):
         extractor_cls: Mock,
     ):
         request = self._make_request()
-        request.app.state.cache_manager.set("trace-corrupt", {"analysis": {"summary": {}}})
+        request.app.state.cache_manager.set("trace-corrupt", {"analysis": {"summary": {}}}, source="remote")
 
         extractor = extractor_cls.return_value
         extractor.list_session_traces.return_value = {

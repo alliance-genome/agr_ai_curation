@@ -18,7 +18,7 @@ from .extraction_followup import FACTS as FOLLOWUP_FACTS
 # v3: document_hierarchy reads the per-file outline; section reads show the file
 #     and the section answer codes (ALL-1460, P8c).
 # v4: document_hierarchy counts each parent once and retains unnamed files (ALL-1697).
-ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v4"
+ANALYZER_SCHEMA_VERSION = "extraction_timeline_analyzer.v5"
 EVENT_SCHEMA_VERSION = "extraction_trace_event.v1"
 EVIDENCE_REVISIONS_SCHEMA_VERSION = "evidence_revisions.v1"
 SUMMARY_TEXT_LIMIT = 500
@@ -842,8 +842,18 @@ class ExtractionTimelineAnalyzer:
         return sorted(events, key=_sort_key)
 
     @staticmethod
-    def _observation_tool_events(trace_id: str, observations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        tool_calls = ToolCallAnalyzer.extract_tool_calls(observations).get("tool_calls", [])
+    def _observation_tool_events(
+        trace_id: str,
+        observations: List[Dict[str, Any]],
+        *,
+        tool_calls_analysis: Optional[Mapping[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        extracted = (
+            tool_calls_analysis
+            if tool_calls_analysis is not None
+            else ToolCallAnalyzer.extract_tool_calls(observations)
+        )
+        tool_calls = extracted.get("tool_calls", [])
         events: List[Dict[str, Any]] = []
         for index, call in enumerate(tool_calls, start=1):
             event_type = (
@@ -902,6 +912,7 @@ class ExtractionTimelineAnalyzer:
         sibling_trace_ids: Optional[Iterable[str]] = None,
         sibling_observations_by_trace_id: Optional[Mapping[str, List[Dict[str, Any]]]] = None,
         feedback_trace_data: Optional[Mapping[str, Any]] = None,
+        tool_calls_analysis: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         sibling_ids = [sibling_id for sibling_id in (sibling_trace_ids or []) if sibling_id != trace_id]
         observations_by_trace_id = {trace_id: observations}
@@ -936,7 +947,13 @@ class ExtractionTimelineAnalyzer:
         observation_events = [
             event
             for observation_trace_id, trace_observations in observations_by_trace_id.items()
-            for event in ExtractionTimelineAnalyzer._observation_tool_events(observation_trace_id, trace_observations)
+            for event in ExtractionTimelineAnalyzer._observation_tool_events(
+                observation_trace_id,
+                trace_observations,
+                tool_calls_analysis=(
+                    tool_calls_analysis if observation_trace_id == trace_id else None
+                ),
+            )
         ]
 
         durable_sources = [*durable_events, *observation_durable_events, *feedback_events]
