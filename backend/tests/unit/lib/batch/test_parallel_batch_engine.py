@@ -186,7 +186,7 @@ class _InMemoryBatchStore:
 
 @pytest.fixture
 def in_memory_batch_env(monkeypatch):
-    processor.shutdown_batch_paper_pool(wait=True)
+    processor.reset_batch_paper_pool()
     store = _InMemoryBatchStore()
     completed_batches: list[UUID] = []
     heartbeat_calls: list[UUID] = []
@@ -285,7 +285,7 @@ def in_memory_batch_env(monkeypatch):
         heartbeat_calls=heartbeat_calls,
         heartbeat_result=heartbeat_result,
     )
-    processor.shutdown_batch_paper_pool(wait=True)
+    processor.reset_batch_paper_pool()
 
 
 def _ok_result(document_id: str):
@@ -356,12 +356,20 @@ def test_single_batch_runs_papers_in_parallel_and_logs_peak_threads(
     assert len(completion_logs) == 1
     assert completion_logs[0].peak_threads >= 1
     assert completion_logs[0].max_parallel_papers == 3
+    assert completion_logs[0].thread_count_source in {
+        "proc_self_status",
+        "python_threading_fallback",
+    }
 
     doc_logs = [
         record for record in caplog.records if "Document completed:" in record.getMessage()
     ]
     assert len(doc_logs) == 3
     assert all(record.peak_threads >= 1 for record in doc_logs)
+    assert all(
+        record.thread_count_source in {"proc_self_status", "python_threading_fallback"}
+        for record in doc_logs
+    )
 
 
 def test_single_code_path_with_max_parallel_one(in_memory_batch_env, monkeypatch) -> None:
@@ -629,3 +637,182 @@ def test_skipped_papers_at_creation_and_runtime_do_not_leak_slots(
     assert len(executed_docs) == 2
     assert str(batch.documents[0].document_id) not in executed_docs
     assert str(runtime_skipped_doc.document_id) not in executed_docs
+
+
+def test_shutdown_stops_and_joins_active_batch_and_blocks_pool_respawn(
+    in_memory_batch_env,
+    monkeypatch,
+) -> None:
+    """App shutdown must stop in-flight papers, cancel queued work, join coordinators,
+    preserve lease-recovery state (no interrupt_batch_document or complete_running_batch),
+    and prevent pool respawn during shutdown."""
+    monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.5")
+    batch = in_memory_batch_env.store.add_batch(doc_count=4)
+
+    two_running = threading.Barrier(2)
+    cancelled_docs: list[str] = []
+    interrupted_calls: list[Any] = []
+    lock = threading.Lock()
+
+    monkeypatch.setattr(
+        "src.lib.validation_review.flow_steps.interrupt_batch_document",
+        lambda **kwargs: interrupted_calls.append(kwargs),
+    )
+
+    async def fake_execute_flow(*, document_id, **_kwargs):
+        doc_cancel = current_document.get()
+        assert doc_cancel is not None
+        with doc_cancel.track_current_task():
+            await asyncio.to_thread(two_running.wait, 5.0)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                with lock:
+                    cancelled_docs.append(document_id)
+                raise
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
+
+    batch_thread = threading.Thread(
+        target=processor.process_batch_task,
+        args=(batch.id,),
+        daemon=True,
+    )
+    batch_thread.start()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with in_memory_batch_env.store.lock:
+            processing = sum(
+                d.status == BatchDocumentStatus.PROCESSING for d in batch.documents
+            )
+        if processing == 2:
+            break
+        time.sleep(0.01)
+
+    processor.shutdown_batch_paper_pool(wait=True)
+    batch_thread.join(timeout=5.0)
+    assert not batch_thread.is_alive()
+
+    assert len(cancelled_docs) == 2
+    assert interrupted_calls == []
+    assert in_memory_batch_env.completed_batches == []
+    assert processor._BATCH_PAPER_POOL is None
+    assert sum(d.status == BatchDocumentStatus.PENDING for d in batch.documents) == 2
+
+    # Submissions during shutdown must fail without respawning a pool.
+    with pytest.raises(processor.BatchProcessingStopped, match="shutting down"):
+        processor._submit_batch_paper(lambda: None)
+    assert processor._BATCH_PAPER_POOL is None
+
+
+def test_monitor_fences_active_papers_on_local_lease_expiry_and_sanitizes_db_errors(
+    in_memory_batch_env,
+    monkeypatch,
+    caplog,
+) -> None:
+    """During a sustained DB outage, the monitor must fence active papers once the
+    local confirmed lease deadline passes, and must never log raw SQLAlchemy params."""
+    from sqlalchemy.exc import OperationalError
+
+    monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0.02)
+    monkeypatch.setattr(processor, "get_batch_worker_lease_seconds", lambda: 0.08)
+
+    batch = in_memory_batch_env.store.add_batch(doc_count=2)
+    secret_param = "secret-monitor-sql-param-value"
+    db_outage = OperationalError(
+        "SELECT status FROM batches WHERE secret = %(secret)s",
+        {"secret": secret_param},
+        RuntimeError(f"connection lost for {secret_param}"),
+    )
+
+    outage_armed = threading.Event()
+    both_running = threading.Barrier(2)
+    fenced_docs: list[str] = []
+    lock = threading.Lock()
+
+    def failing_cancel_check(_service, _batch_id):
+        if outage_armed.is_set():
+            raise db_outage
+        return False
+
+    monkeypatch.setattr(BatchService, "is_batch_cancelled", failing_cancel_check)
+
+    async def fake_execute_flow(*, document_id, **_kwargs):
+        doc_cancel = current_document.get()
+        assert doc_cancel is not None
+        with doc_cancel.track_current_task():
+            await asyncio.to_thread(both_running.wait, 5.0)
+            outage_armed.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                with lock:
+                    fenced_docs.append(document_id)
+                raise
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
+    caplog.set_level(logging.WARNING, logger=processor.logger.name)
+
+    processor.process_batch_task(batch.id)
+
+    assert len(fenced_docs) == 2
+    assert in_memory_batch_env.completed_batches == []
+    assert secret_param not in caplog.text
+    assert "OperationalError" in caplog.text
+    assert "local lease deadline expired" in caplog.text
+
+
+def test_periodic_monitor_ticks_update_active_per_paper_peak_threads(
+    in_memory_batch_env,
+    monkeypatch,
+    caplog,
+) -> None:
+    """A transient thread spike inside asyncio.run() must be captured on the active
+    paper's peak_threads via periodic monitor sampling."""
+    monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "1")
+    monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.01")
+    batch = in_memory_batch_env.store.add_batch(doc_count=1)
+
+    in_flow = threading.Event()
+    saw_spike = threading.Event()
+
+    def fake_thread_count_with_source():
+        if in_flow.is_set():
+            saw_spike.set()
+            return 99, "proc_self_status"
+        return 11, "proc_self_status"
+
+    monkeypatch.setattr(
+        processor,
+        "get_thread_count_with_source",
+        fake_thread_count_with_source,
+    )
+    monkeypatch.setattr(
+        "src.lib.observability.loop_monitor.get_thread_count_with_source",
+        lambda *_a, **_kw: (11, "proc_self_status"),
+    )
+
+    async def fake_execute_flow(*, document_id, **_kwargs):
+        in_flow.set()
+        try:
+            await asyncio.to_thread(saw_spike.wait, 5.0)
+            return _ok_result(document_id)
+        finally:
+            in_flow.clear()
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", fake_execute_flow)
+    caplog.set_level(logging.INFO, logger=processor.logger.name)
+
+    processor.process_batch_task(batch.id)
+
+    assert saw_spike.is_set()
+    doc_logs = [
+        record for record in caplog.records if "Document completed:" in record.getMessage()
+    ]
+    assert len(doc_logs) == 1
+    assert doc_logs[0].peak_threads == 99
+    assert doc_logs[0].thread_count_source == "proc_self_status"

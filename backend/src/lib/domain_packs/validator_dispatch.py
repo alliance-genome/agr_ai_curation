@@ -95,7 +95,12 @@ _EXTRACTION_VALIDATOR_POOL_LOCK = threading.Lock()
 _EXTRACTION_VALIDATOR_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 _EXTRACTION_VALIDATOR_POOL_MAX_WORKERS: int | None = None
 _EXTRACTION_VALIDATOR_POOL_IN_FLIGHT = 0
+_EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN = False
 _EXTRACTION_VALIDATOR_WORKER_STATE = threading.local()
+
+
+def _in_extraction_validator_worker() -> bool:
+    return bool(getattr(_EXTRACTION_VALIDATOR_WORKER_STATE, "active", False))
 
 
 def _run_in_extraction_validator_pool_worker(
@@ -133,6 +138,8 @@ def _submit_to_extraction_validator_pool(
     stale_pool: concurrent.futures.ThreadPoolExecutor | None = None
 
     with _EXTRACTION_VALIDATOR_POOL_LOCK:
+        if _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN:
+            raise RuntimeError("Extraction validator pool is shutting down")
         if _EXTRACTION_VALIDATOR_POOL is None:
             _EXTRACTION_VALIDATOR_POOL = concurrent.futures.ThreadPoolExecutor(
                 max_workers=configured_workers,
@@ -172,18 +179,39 @@ def _submit_to_extraction_validator_pool(
     return future
 
 
-def shutdown_extraction_validator_pool(*, wait: bool = True) -> None:
-    """Shut down and reset the shared extraction validator pool (for app shutdown and tests)."""
+def reopen_extraction_validator_pool() -> None:
+    """Allow lazy pool creation again (used on app startup and test resets)."""
+    global _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN
+    with _EXTRACTION_VALIDATOR_POOL_LOCK:
+        _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN = False
+
+
+def shutdown_extraction_validator_pool(
+    *,
+    wait: bool = True,
+    allow_restart: bool = False,
+) -> None:
+    """Shut down the shared extraction validator pool and gate respawn during shutdown."""
     global _EXTRACTION_VALIDATOR_POOL
     global _EXTRACTION_VALIDATOR_POOL_MAX_WORKERS
+    global _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN
 
     with _EXTRACTION_VALIDATOR_POOL_LOCK:
+        _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN = True
         pool = _EXTRACTION_VALIDATOR_POOL
         _EXTRACTION_VALIDATOR_POOL = None
         _EXTRACTION_VALIDATOR_POOL_MAX_WORKERS = None
 
     if pool is not None:
-        pool.shutdown(wait=wait)
+        pool.shutdown(wait=wait, cancel_futures=True)
+
+    if allow_restart:
+        reopen_extraction_validator_pool()
+
+
+def reset_extraction_validator_pool() -> None:
+    """Shut down and re-enable the shared extraction validator pool (for test isolation)."""
+    shutdown_extraction_validator_pool(wait=True, allow_restart=True)
 # Cap on how many deduped validator jobs a single batch run may carry when a
 # binding does not configure ``batch_max_size``. Large extractions (hundreds of
 # annotations) collapse into one batch_key; without a cap the batch agent would
@@ -1135,7 +1163,9 @@ def _run_validator_jobs(
     batch_validator_run_count = 0
     validator_batch_groups: list[dict[str, Any]] = []
     worker_count = max(1, min(max_parallel_validators, len(run_groups)))
-    if worker_count == 1:
+    if _in_extraction_validator_worker():
+        # Nested dispatch from inside an active pool worker runs inline so
+        # multi-group re-entry can never deadlock a saturated shared pool.
         for run_group in run_groups:
             result = _execute_validator_run_group(
                 run_group,
@@ -1179,20 +1209,38 @@ def _run_validator_jobs(
                     in_flight,
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
+                # Inspect every completed future in this wakeup before refilling
+                # so a failure prevents submitting extra replacement groups.
+                completed_results: list[_ValidatorRunGroupResult] = []
+                first_error: BaseException | None = None
                 for future in done:
                     in_flight.pop(future, None)
-                    result = future.result()
+                    if first_error is not None:
+                        continue
+                    try:
+                        completed_results.append(future.result())
+                    except BaseException as exc:
+                        first_error = exc
+                if first_error is not None:
+                    raise first_error
+
+                for result in completed_results:
                     group_results.update(result.dedupe_group_results)
                     validator_agent_run_count += result.validator_agent_run_count
                     batch_validator_run_count += result.batch_validator_run_count
                     validator_batch_groups.extend(result.batch_summaries)
-                    _submit_next()
+                for _ in completed_results:
+                    if len(in_flight) >= worker_count or not _submit_next():
+                        break
         finally:
             if in_flight:
-                for pending in list(in_flight):
-                    pending.cancel()
-                # Drain already-running work and its usage records before returning.
-                concurrent.futures.wait(in_flight)
+                still_running = [
+                    pending for pending in list(in_flight) if not pending.cancel()
+                ]
+                if still_running:
+                    # Drain only already-running work and its usage records; do
+                    # not block behind cancelled queued work.
+                    concurrent.futures.wait(still_running)
 
     result_by_request_id: dict[str, DomainValidatorResultBase] = {}
     for group_index, group in enumerate(grouped_jobs):
@@ -3717,6 +3765,8 @@ __all__ = [
     "dispatch_validator_jobs",
     "group_dispatch_context",
     "preflight_unresolved_validator_result",
+    "reopen_extraction_validator_pool",
+    "reset_extraction_validator_pool",
     "resolve_group_scoped_validator_matches",
     "run_package_scoped_validator_agent_batch",
     "run_package_scoped_validator_agent_batch_in_worker_thread",

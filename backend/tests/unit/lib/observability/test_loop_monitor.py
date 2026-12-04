@@ -13,41 +13,54 @@ import pytest
 from src.lib.observability.loop_monitor import (
     MainLoopLagMonitor,
     PeakThreadTracker,
+    THREAD_COUNT_SOURCE_PROC,
+    THREAD_COUNT_SOURCE_PYTHON_FALLBACK,
     get_os_thread_count,
+    get_thread_count_with_source,
 )
 
 
-def test_get_os_thread_count_reads_proc_status(tmp_path: Path) -> None:
+def test_get_os_thread_count_reads_proc_status_and_reports_source(tmp_path: Path) -> None:
     status_file = tmp_path / "status"
     status_file.write_text(
         "Name:\tpython3\nState:\tR (running)\nThreads:\t37\nPid:\t1234\n",
         encoding="utf-8",
     )
 
+    assert get_thread_count_with_source(status_path=status_file) == (
+        37,
+        THREAD_COUNT_SOURCE_PROC,
+    )
     assert get_os_thread_count(status_path=status_file) == 37
 
 
-def test_get_os_thread_count_falls_back_when_proc_status_unavailable(tmp_path: Path) -> None:
+def test_get_os_thread_count_falls_back_with_explicit_python_source(tmp_path: Path) -> None:
     missing = tmp_path / "missing_status"
-    assert get_os_thread_count(status_path=missing) == threading.active_count()
+    count, source = get_thread_count_with_source(status_path=missing)
+    assert count == threading.active_count()
+    assert source == THREAD_COUNT_SOURCE_PYTHON_FALLBACK
 
     malformed = tmp_path / "malformed_status"
     malformed.write_text("Name:\tpython3\nThreads:\tnot-a-number\n", encoding="utf-8")
-    assert get_os_thread_count(status_path=malformed) == threading.active_count()
+    count, source = get_thread_count_with_source(status_path=malformed)
+    assert count == threading.active_count()
+    assert source == THREAD_COUNT_SOURCE_PYTHON_FALLBACK
 
 
-def test_peak_thread_tracker_tracks_high_water_mark() -> None:
-    tracker = PeakThreadTracker(initial=5)
+def test_peak_thread_tracker_tracks_high_water_mark_and_source() -> None:
+    tracker = PeakThreadTracker(initial=5, source=THREAD_COUNT_SOURCE_PROC)
     assert tracker.peak == 5
     assert tracker.current == 5
+    assert tracker.source == THREAD_COUNT_SOURCE_PROC
 
-    assert tracker.record(12) == 12
+    assert tracker.record(12, source=THREAD_COUNT_SOURCE_PROC) == 12
     assert tracker.peak == 12
     assert tracker.current == 12
 
-    assert tracker.record(7) == 12
+    assert tracker.record(7, source=THREAD_COUNT_SOURCE_PYTHON_FALLBACK) == 12
     assert tracker.peak == 12
     assert tracker.current == 7
+    assert tracker.source == THREAD_COUNT_SOURCE_PYTHON_FALLBACK
 
 
 @pytest.mark.asyncio
@@ -69,6 +82,10 @@ async def test_main_loop_lag_monitor_warns_above_threshold_and_closes_cleanly(
         assert snapshot["peak_lag_ms"] >= 15.0
         assert snapshot["warn_count"] >= 1
         assert snapshot["os_threads"] >= 1
+        assert snapshot["thread_count_source"] in {
+            THREAD_COUNT_SOURCE_PROC,
+            THREAD_COUNT_SOURCE_PYTHON_FALLBACK,
+        }
 
         warnings = [
             record
@@ -79,6 +96,10 @@ async def test_main_loop_lag_monitor_warns_above_threshold_and_closes_cleanly(
         assert warnings[0].sentry_skip_event is True
         assert warnings[0].lag_ms >= 15.0
         assert warnings[0].os_threads >= 1
+        assert warnings[0].thread_count_source in {
+            THREAD_COUNT_SOURCE_PROC,
+            THREAD_COUNT_SOURCE_PYTHON_FALLBACK,
+        }
     finally:
         await monitor.close()
 

@@ -43,7 +43,7 @@ def migrated_database():
 
 @pytest.fixture
 def parallel_batch_fixture():
-    processor.shutdown_batch_paper_pool(wait=True)
+    processor.reset_batch_paper_pool()
     suffix = uuid4().hex[:10]
     owner_sub = f"parallel-batch-owner-{suffix}"
     created_batch_ids: list[UUID] = []
@@ -109,7 +109,7 @@ def parallel_batch_fixture():
             created_batch_ids=created_batch_ids,
         )
     finally:
-        processor.shutdown_batch_paper_pool(wait=True)
+        processor.reset_batch_paper_pool()
         with SessionLocal() as db, db.begin():
             if created_batch_ids:
                 db.execute(delete(Batch).where(Batch.id.in_(created_batch_ids)))

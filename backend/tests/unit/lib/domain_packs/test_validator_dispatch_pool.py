@@ -13,6 +13,7 @@ from src.lib.domain_packs import validator_dispatch
 from src.lib.domain_packs.validator_dispatch import (
     _ValidatorRunGroup,
     _ValidatorRunGroupResult,
+    reset_extraction_validator_pool,
     run_package_scoped_validator_agent_in_worker_thread,
     shutdown_extraction_validator_pool,
 )
@@ -20,9 +21,9 @@ from src.lib.domain_packs.validator_dispatch import (
 
 @pytest.fixture(autouse=True)
 def clean_validator_pool():
-    shutdown_extraction_validator_pool(wait=True)
+    reset_extraction_validator_pool()
     yield
-    shutdown_extraction_validator_pool(wait=True)
+    reset_extraction_validator_pool()
 
 
 def _fake_job(request_id: str) -> SimpleNamespace:
@@ -106,6 +107,189 @@ def test_concurrent_dispatches_share_one_process_wide_bounded_pool(monkeypatch) 
         assert meta["validator_agent_run_count"] == 4
 
 
+def test_single_group_external_callers_still_share_process_wide_cap(monkeypatch) -> None:
+    """Two concurrent external callers with 1 run group each must still obey MAX_PARALLEL_VALIDATORS=1."""
+    monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "1")
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    worker_threads: set[str] = set()
+
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_dedupe_validator_jobs",
+        lambda jobs: [[job] for job in jobs],
+    )
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_plan_validator_run_groups",
+        lambda grouped_jobs: [
+            _ValidatorRunGroup(dedupe_group_indexes=(idx,))
+            for idx in range(len(grouped_jobs))
+        ],
+    )
+
+    def fake_execute_group(run_group, *, grouped_jobs, **_kwargs):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            worker_threads.add(threading.current_thread().name)
+        try:
+            time.sleep(0.03)
+            idx = run_group.dedupe_group_indexes[0]
+            job = grouped_jobs[idx][0]
+            return _ValidatorRunGroupResult(
+                dedupe_group_results={idx: [f"ok:{job.request.request_id}"]},
+                validator_agent_run_count=1,
+                batch_validator_run_count=0,
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(validator_dispatch, "_execute_validator_run_group", fake_execute_group)
+
+    def run_single_group(paper_idx: int):
+        results, _items, _meta = validator_dispatch._run_validator_jobs(
+            [_fake_job(f"single-{paper_idx}")],
+            history_binding=None,
+            agent_runner=lambda *_a, **_kw: None,
+            batch_runner=lambda *_a, **_kw: None,
+            event_emitter=None,
+            max_parallel_validators=1,
+        )
+        return results
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as callers:
+        f1 = callers.submit(run_single_group, 1)
+        f2 = callers.submit(run_single_group, 2)
+        assert f1.result(timeout=5) == ["ok:single-1"]
+        assert f2.result(timeout=5) == ["ok:single-2"]
+
+    assert peak_active == 1
+    assert len(worker_threads) == 1
+    assert next(iter(worker_threads)).startswith("domain-validator-dispatch")
+
+
+def test_nested_multi_group_reentry_inside_pool_worker_runs_inline_without_deadlock(
+    monkeypatch,
+) -> None:
+    """Multi-group _run_validator_jobs called from inside a saturated pool worker must not deadlock."""
+    monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "1")
+    seen_threads: list[str] = []
+
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_dedupe_validator_jobs",
+        lambda jobs: [[job] for job in jobs],
+    )
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_plan_validator_run_groups",
+        lambda grouped_jobs: [
+            _ValidatorRunGroup(dedupe_group_indexes=(idx,))
+            for idx in range(len(grouped_jobs))
+        ],
+    )
+
+    def fake_execute_group(run_group, *, grouped_jobs, **_kwargs):
+        seen_threads.append(threading.current_thread().name)
+        idx = run_group.dedupe_group_indexes[0]
+        job = grouped_jobs[idx][0]
+        return _ValidatorRunGroupResult(
+            dedupe_group_results={idx: [f"nested:{job.request.request_id}"]},
+            validator_agent_run_count=1,
+            batch_validator_run_count=0,
+        )
+
+    monkeypatch.setattr(validator_dispatch, "_execute_validator_run_group", fake_execute_group)
+
+    def outer():
+        outer_thread = threading.current_thread().name
+        results, _items, _meta = validator_dispatch._run_validator_jobs(
+            [_fake_job("n1"), _fake_job("n2"), _fake_job("n3")],
+            history_binding=None,
+            agent_runner=lambda *_a, **_kw: None,
+            batch_runner=lambda *_a, **_kw: None,
+            event_emitter=None,
+            max_parallel_validators=3,
+        )
+        return outer_thread, results
+
+    outer_thread, results = validator_dispatch._submit_to_extraction_validator_pool(
+        outer
+    ).result(timeout=5)
+
+    assert results == ["nested:n1", "nested:n2", "nested:n3"]
+    assert outer_thread.startswith("domain-validator-dispatch")
+    assert seen_threads == [outer_thread, outer_thread, outer_thread]
+
+
+def test_done_batch_checks_all_completed_futures_before_refilling_and_cancels_queued(
+    monkeypatch,
+) -> None:
+    """If one future in the same completed wakeup fails, no replacement group is submitted
+    and queued futures are cancelled rather than waited on."""
+    monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "2")
+    submitted_ids: list[str] = []
+    lock = threading.Lock()
+    both_started = threading.Barrier(2)
+
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_dedupe_validator_jobs",
+        lambda jobs: [[job] for job in jobs],
+    )
+    monkeypatch.setattr(
+        validator_dispatch,
+        "_plan_validator_run_groups",
+        lambda grouped_jobs: [
+            _ValidatorRunGroup(dedupe_group_indexes=(idx,))
+            for idx in range(len(grouped_jobs))
+        ],
+    )
+
+    def fake_execute_group(run_group, *, grouped_jobs, **_kwargs):
+        idx = run_group.dedupe_group_indexes[0]
+        req_id = grouped_jobs[idx][0].request.request_id
+        with lock:
+            submitted_ids.append(req_id)
+        if req_id in {"g0", "g1"}:
+            both_started.wait(timeout=5.0)
+        if req_id == "g1":
+            raise RuntimeError("boom in g1")
+        return _ValidatorRunGroupResult(
+            dedupe_group_results={idx: [f"ok:{req_id}"]},
+            validator_agent_run_count=1,
+            batch_validator_run_count=0,
+        )
+
+    # Force concurrent.futures.wait to return both g0 (succeeded) and g1 (failed)
+    # in the exact same done set so order in `done` cannot accidentally refill g2.
+    real_wait = concurrent.futures.wait
+
+    def wait_all(fs, **_kwargs):
+        return real_wait(fs, return_when=concurrent.futures.ALL_COMPLETED)
+
+    monkeypatch.setattr(validator_dispatch, "_execute_validator_run_group", fake_execute_group)
+    monkeypatch.setattr(concurrent.futures, "wait", wait_all)
+
+    with pytest.raises(RuntimeError, match="boom in g1"):
+        validator_dispatch._run_validator_jobs(
+            [_fake_job("g0"), _fake_job("g1"), _fake_job("g2")],
+            history_binding=None,
+            agent_runner=lambda *_a, **_kw: None,
+            batch_runner=lambda *_a, **_kw: None,
+            event_emitter=None,
+            max_parallel_validators=2,
+        )
+
+    assert set(submitted_ids) == {"g0", "g1"}
+    assert "g2" not in submitted_ids
+
+
 def test_per_dispatch_cap_lower_than_pool_cap_is_respected(monkeypatch) -> None:
     monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "6")
 
@@ -186,7 +370,7 @@ def test_worker_thread_helper_runs_inline_inside_pool_worker_without_deadlock(mo
     assert seen_threads == [outer_thread]
 
 
-def test_shutdown_extraction_validator_pool_allows_clean_reinitialization(monkeypatch) -> None:
+def test_shutdown_extraction_validator_pool_blocks_respawn_until_reset(monkeypatch) -> None:
     monkeypatch.setenv("MAX_PARALLEL_VALIDATORS", "2")
     first = validator_dispatch._submit_to_extraction_validator_pool(lambda: "one").result(timeout=5)
     assert first == "one"
@@ -195,6 +379,11 @@ def test_shutdown_extraction_validator_pool_allows_clean_reinitialization(monkey
     shutdown_extraction_validator_pool(wait=True)
     assert validator_dispatch._EXTRACTION_VALIDATOR_POOL is None
 
+    with pytest.raises(RuntimeError, match="shutting down"):
+        validator_dispatch._submit_to_extraction_validator_pool(lambda: "blocked")
+    assert validator_dispatch._EXTRACTION_VALIDATOR_POOL is None
+
+    reset_extraction_validator_pool()
     second = validator_dispatch._submit_to_extraction_validator_pool(lambda: "two").result(timeout=5)
     assert second == "two"
     assert validator_dispatch._EXTRACTION_VALIDATOR_POOL is not None

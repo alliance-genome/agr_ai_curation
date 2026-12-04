@@ -17,14 +17,19 @@ logger = logging.getLogger(__name__)
 
 _PROC_SELF_STATUS = Path("/proc/self/status")
 
+THREAD_COUNT_SOURCE_PROC = "proc_self_status"
+THREAD_COUNT_SOURCE_PYTHON_FALLBACK = "python_threading_fallback"
 
-def get_os_thread_count(status_path: Path = _PROC_SELF_STATUS) -> int:
-    """Return total OS thread count for this process.
+
+def get_thread_count_with_source(
+    status_path: Path = _PROC_SELF_STATUS,
+) -> tuple[int, str]:
+    """Return ``(thread_count, source)`` distinguishing OS procfs from Python fallback.
 
     Reads ``Threads:`` from ``/proc/self/status`` so native threads (gRPC,
     OpenSSL, etc.) counted against container ``pids_limit`` are included,
-    falling back cleanly to ``threading.active_count()`` when procfs is
-    unavailable or unparseable.
+    falling back cleanly to ``threading.active_count()`` (Python threads only)
+    when procfs is unavailable or unparseable.
     """
     try:
         text = status_path.read_text(encoding="utf-8")
@@ -33,30 +38,49 @@ def get_os_thread_count(status_path: Path = _PROC_SELF_STATUS) -> int:
                 raw = line.split(":", 1)[1].strip()
                 count = int(raw)
                 if count > 0:
-                    return count
+                    return count, THREAD_COUNT_SOURCE_PROC
                 break
     except (OSError, ValueError):
         pass
-    return threading.active_count()
+    return threading.active_count(), THREAD_COUNT_SOURCE_PYTHON_FALLBACK
+
+
+def get_os_thread_count(status_path: Path = _PROC_SELF_STATUS) -> int:
+    """Return total OS thread count for this process (with Python fallback)."""
+    count, _source = get_thread_count_with_source(status_path=status_path)
+    return count
 
 
 class PeakThreadTracker:
     """Thread-safe high-water mark tracker for OS thread counts."""
 
-    def __init__(self, *, initial: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        *,
+        initial: Optional[int] = None,
+        source: Optional[str] = None,
+    ) -> None:
         self._lock = threading.Lock()
-        start = initial if initial is not None else get_os_thread_count()
+        if initial is not None:
+            start = initial
+            resolved_source = source or THREAD_COUNT_SOURCE_PROC
+        else:
+            start, resolved_source = get_thread_count_with_source()
         self._current = start
         self._peak = start
+        self._source = resolved_source
 
     def sample(self) -> int:
-        """Read current OS thread count and update peak."""
-        return self.record(get_os_thread_count())
+        """Read current thread count (and source) and update peak."""
+        count, source = get_thread_count_with_source()
+        return self.record(count, source=source)
 
-    def record(self, count: int) -> int:
+    def record(self, count: int, *, source: Optional[str] = None) -> int:
         """Record an externally sampled thread count and update peak."""
         with self._lock:
             self._current = count
+            if source is not None:
+                self._source = source
             if count > self._peak:
                 self._peak = count
             return self._peak
@@ -70,6 +94,11 @@ class PeakThreadTracker:
     def current(self) -> int:
         with self._lock:
             return self._current
+
+    @property
+    def source(self) -> str:
+        with self._lock:
+            return self._source
 
 
 class MainLoopLagMonitor:
@@ -122,7 +151,8 @@ class MainLoopLagMonitor:
         return self._sample_count
 
     def snapshot(self) -> dict[str, Any]:
-        """Return current lag metrics alongside current OS thread count."""
+        """Return current lag metrics alongside current thread count and source."""
+        thread_count, thread_source = get_thread_count_with_source()
         return {
             "check_interval_seconds": self._interval_seconds,
             "warn_threshold_ms": self._warn_threshold_ms,
@@ -130,7 +160,8 @@ class MainLoopLagMonitor:
             "peak_lag_ms": round(self._peak_lag_ms, 2),
             "warn_count": self._warn_count,
             "sample_count": self._sample_count,
-            "os_threads": get_os_thread_count(),
+            "os_threads": thread_count,
+            "thread_count_source": thread_source,
         }
 
     def start(self) -> None:
@@ -158,21 +189,23 @@ class MainLoopLagMonitor:
                     self._peak_lag_ms = lag_ms
                 if lag_ms > warn_ms:
                     self._warn_count += 1
-                    os_threads = get_os_thread_count()
+                    thread_count, thread_source = get_thread_count_with_source()
                     logger.warning(
                         "Main event loop lag %.1fms exceeded threshold %.1fms "
-                        "(peak_lag_ms=%.1f, os_threads=%d)",
+                        "(peak_lag_ms=%.1f, os_threads=%d, thread_count_source=%s)",
                         lag_ms,
                         warn_ms,
                         self._peak_lag_ms,
-                        os_threads,
+                        thread_count,
+                        thread_source,
                         extra={
                             "operation": "main_loop_lag_warning",
                             "lag_ms": round(lag_ms, 2),
                             "peak_lag_ms": round(self._peak_lag_ms, 2),
                             "warn_threshold_ms": warn_ms,
                             "check_interval_seconds": interval,
-                            "os_threads": os_threads,
+                            "os_threads": thread_count,
+                            "thread_count_source": thread_source,
                             "sentry_skip_event": True,
                         },
                     )

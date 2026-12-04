@@ -535,8 +535,12 @@ async def lifespan(app: FastAPI):
         logger.error("The application cannot start without Weaviate database connection!")
         raise  # Fail fast - don't start if DB isn't ready
 
+    from src.lib.batch.processor import reopen_batch_paper_pool
     from src.lib.batch.recovery import schedule_startup_batch_recovery
+    from src.lib.domain_packs.validator_dispatch import reopen_extraction_validator_pool
 
+    reopen_batch_paper_pool()
+    reopen_extraction_validator_pool()
     recovered_batch_count = schedule_startup_batch_recovery()
     logger.info("Batch recovery startup scan dispatched %d batch(es)", recovered_batch_count)
 
@@ -572,6 +576,9 @@ async def lifespan(app: FastAPI):
 
         try:
             await app.state.main_loop_lag_monitor.close()
+            # Stop and join active parallel batches before tearing down shared
+            # validator/tool pools or closing Weaviate.
+            await asyncio.to_thread(shutdown_batch_paper_pool)
             await review_worker.stop()
             await app.state.connections_health_monitor.close()
             from src.lib.document_sources.supplement_wait import stop_supplement_stages
