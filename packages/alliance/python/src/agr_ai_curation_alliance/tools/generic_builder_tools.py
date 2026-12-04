@@ -297,6 +297,15 @@ class GenericPatchInput(_StrictToolModel):
     candidate_id: StrictStr
     updates: List[GenericPatchUpdateInput] = Field(min_length=1)
 
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GenericPatchUpdateInput]
+    ) -> List[GenericPatchUpdateInput]:
+        from .agr_curation import validate_builder_patch_updates
+
+        return list(validate_builder_patch_updates(value))
+
 
 class GenericDiscardInput(_StrictToolModel):
     candidate_id: StrictStr

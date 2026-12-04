@@ -1223,9 +1223,9 @@ def _run_validator_jobs(
         active_budget = current_paper_run_budget()
         with _EXTRACTION_VALIDATOR_POOL_LOCK:
             _ACTIVE_DISPATCH_WAKEUPS.add(wakeup)
-        if active_budget is not None and not active_budget.register_sync_cancel_callback(wakeup.set):
-            raise_if_paper_run_budget_exceeded()
         try:
+            if active_budget is not None and not active_budget.register_sync_cancel_callback(wakeup.set):
+                raise_if_paper_run_budget_exceeded()
             for _ in range(worker_count):
                 raise_if_paper_run_budget_exceeded()
                 if not _submit_next():

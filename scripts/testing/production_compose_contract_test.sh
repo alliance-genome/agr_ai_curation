@@ -470,7 +470,7 @@ PY
 empty_limits_env="${temp_dir}/empty-limits.env"
 empty_limits_prod="${temp_dir}/empty-limits-prod.json"
 empty_limits_dev="${temp_dir}/empty-limits-dev.json"
-sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD))=[0-9.]+$/\1=/' \
+sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES)=[0-9.]+$/\1=/' \
   "${env_file}" >"${empty_limits_env}"
 docker compose --env-file "${empty_limits_env}" -f "${compose_file}" config --format json >"${empty_limits_prod}"
 AGR_DEV_ENV_FILE="${empty_limits_env}" docker compose --env-file "${empty_limits_env}" \
@@ -488,6 +488,8 @@ for path in sys.argv[2:]:
     assert services["backend"]["environment"]["DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"] == "", path
     assert services["backend"]["environment"]["PAPER_RUN_MAX_WALL_SECONDS"] == "", path
     assert services["backend"]["environment"]["PAPER_RUN_MAX_COST_USD"] == "", path
+    for service in ("backend", "benchmark_worker"):
+        assert services[service]["environment"]["BUILDER_PATCH_MAX_UPDATES"] == "", (path, service)
     for key, default, _ in settings:
         if default.isdigit():
             for service in ("backend", "benchmark_worker"):

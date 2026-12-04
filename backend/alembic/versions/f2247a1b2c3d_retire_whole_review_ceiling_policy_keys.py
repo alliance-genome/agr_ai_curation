@@ -45,7 +45,8 @@ def upgrade() -> None:
                         - ARRAY['extra_per_run', 'extra_per_batch', 'decision_entries', 'evidence_refs'],
                     false
                 )
-                WHERE contract ? 'policy'
+                WHERE jsonb_typeof(contract) = 'object'
+                  AND jsonb_typeof(contract->'policy') = 'object'
                   AND (contract->'policy') ?| ARRAY[
                       'extra_per_run',
                       'extra_per_batch',
@@ -65,7 +66,8 @@ def upgrade() -> None:
                     'null'::jsonb,
                     false
                 )
-                WHERE contract ? 'allowances'
+                WHERE jsonb_typeof(contract) = 'object'
+                  AND jsonb_typeof(contract->'allowances') = 'object'
                   AND (contract->'allowances') ? 'extra_attempts'
                   AND (contract->'allowances'->'extra_attempts') <> 'null'::jsonb
                 """
@@ -91,24 +93,33 @@ def upgrade() -> None:
                 """
                 UPDATE validation_review_episodes
                 SET
-                    policy = policy
-                        - ARRAY['extra_per_run', 'extra_per_batch', 'decision_entries', 'evidence_refs'],
+                    policy = CASE
+                        WHEN jsonb_typeof(policy) = 'object'
+                        THEN policy
+                            - ARRAY['extra_per_run', 'extra_per_batch', 'decision_entries', 'evidence_refs']
+                        ELSE policy
+                    END,
                     allowances = CASE
-                        WHEN allowances ? 'extra_attempts'
+                        WHEN jsonb_typeof(allowances) = 'object'
+                         AND allowances ? 'extra_attempts'
                          AND (allowances->'extra_attempts') <> 'null'::jsonb
                         THEN jsonb_set(allowances, '{extra_attempts}', 'null'::jsonb, false)
                         ELSE allowances
                     END
-                WHERE policy ?| ARRAY[
-                      'extra_per_run',
-                      'extra_per_batch',
-                      'decision_entries',
-                      'evidence_refs'
-                  ]
+                WHERE (
+                    jsonb_typeof(policy) = 'object'
+                    AND policy ?| ARRAY[
+                        'extra_per_run',
+                        'extra_per_batch',
+                        'decision_entries',
+                        'evidence_refs'
+                    ]
+                )
                    OR (
-                      allowances ? 'extra_attempts'
-                      AND (allowances->'extra_attempts') <> 'null'::jsonb
-                  )
+                    jsonb_typeof(allowances) = 'object'
+                    AND allowances ? 'extra_attempts'
+                    AND (allowances->'extra_attempts') <> 'null'::jsonb
+                )
                 """
             )
         )

@@ -1233,8 +1233,10 @@ def _report_document_failure(
             extra={"sentry_skip_event": True},
         )
         return
-    if getattr(error, "sentry_already_reported", False) or getattr(
-        error, "_ai_curation_sentry_captured", False
+    if (
+        getattr(error, "sentry_already_reported", False)
+        or getattr(error, "_ai_curation_sentry_captured", False)
+        or paper_run_budget_error(error) is not None
     ):
         logger.warning(
             "Batch document failed after upstream Sentry reporting: batch_id=%s, doc_id=%s",
@@ -1978,6 +1980,11 @@ async def _execute_flow_for_document(
                         ]
                     if finished_data.get("error_type") == "PaperRunBudgetExceededError":
                         flow_budget_exceeded = True
+                        raw_preserved_sessions = finished_data.get("review_session_ids")
+                        if isinstance(raw_preserved_sessions, list) and not review_session_ids:
+                            review_session_ids = [
+                                str(sid) for sid in raw_preserved_sessions if str(sid).strip()
+                            ]
                     if finished_data.get("status") == "failed" and not flow_failure_message:
                         flow_failure_message = str(
                             finished_data.get("failure_reason")
@@ -2066,7 +2073,15 @@ async def _execute_flow_for_document(
             "details": {"error": _batch_failure_message(budget_exc)},
         }
         broadcaster.publish_sync(batch_uuid, error_event)
-        raise budget_exc from None
+        preserved_sessions = review_session_ids or pending_review_session_ids
+        raise BatchFlowExecutionError(
+            budget_exc.curator_message,
+            sentry_already_reported=True,
+            output_branches=flow_output_branches,
+            preserve_saved_results=True,
+            preserved_result_files=result_files or None,
+            preserved_review_session_ids=preserved_sessions or None,
+        ) from budget_exc
     except Exception as e:
         budget_exc = paper_run_budget_error(e)
         if budget_exc is not None:
@@ -2096,6 +2111,16 @@ async def _execute_flow_for_document(
             "details": {"error": _batch_failure_message(e)},
         }
         broadcaster.publish_sync(batch_uuid, error_event)
+        if budget_exc is not None:
+            preserved_sessions = review_session_ids or pending_review_session_ids
+            raise BatchFlowExecutionError(
+                budget_exc.curator_message,
+                sentry_already_reported=True,
+                output_branches=flow_output_branches,
+                preserve_saved_results=True,
+                preserved_result_files=result_files or None,
+                preserved_review_session_ids=preserved_sessions or None,
+            ) from budget_exc
         raise
 
     if review_outcome is not None:

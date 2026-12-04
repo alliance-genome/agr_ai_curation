@@ -17,11 +17,10 @@ from src.lib.openai_agents.paper_run_budget import (
     current_paper_run_budget,
     is_benchmark_provider_budget_active,
     paper_run_budget_error,
+    paper_run_budget_scope,
     raise_if_paper_run_budget_exceeded,
     report_paper_run_budget_exceeded,
-    reset_active_paper_run_budget,
     run_paper_budget_child,
-    set_active_paper_run_budget,
 )
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import asyncio
@@ -1874,6 +1873,7 @@ async def _run_agent_with_owned_resources(
                             defer_terminal_failure_capture
                             or provider_policy_error(e) is not None
                             or reported_group_refusal(e) is not None
+                            or paper_run_budget_error(e) is not None
                         ),
                     },
                     exc_info=True,
@@ -1883,7 +1883,7 @@ async def _run_agent_with_owned_resources(
                 await sdk_queue.put(None)  # Sentinel to signal completion
 
         # Start SDK producer as background task
-        sdk_task = asyncio.create_task(sdk_producer())
+        sdk_task = asyncio.create_task(run_paper_budget_child(sdk_producer))
         logger.info(
             "Started SDK producer task for concurrent streaming",
             extra={"trace_id": trace_id, "user_id": user_id},
@@ -2938,11 +2938,16 @@ async def run_agent_streamed(
     propagate_runtime_exceptions: bool = False,
     inline_chat_persistence: bool = False,
 ) -> AsyncGenerator[Dict[str, Any], None]:
-    owned_paper_budget_token = None
-    if current_paper_run_budget() is None and not is_benchmark_provider_budget_active():
-        owned_paper_budget_token = set_active_paper_run_budget(
-            PaperRunBudget.from_env(run_kind="chat")
-        )
+    existing_budget = current_paper_run_budget()
+    created_paper_budget = False
+    if existing_budget is not None:
+        active_paper_budget: PaperRunBudget | None = existing_budget
+    elif is_benchmark_provider_budget_active():
+        active_paper_budget = None
+    else:
+        active_paper_budget = await PaperRunBudget.from_env_async(run_kind="chat")
+        active_paper_budget.start_wall_timer()
+        created_paper_budget = True
     inner = _run_agent_streamed_impl(
         context_messages=context_messages,
         user_id=user_id,
@@ -2968,20 +2973,30 @@ async def run_agent_streamed(
         inline_chat_persistence=inline_chat_persistence,
     )
     try:
-        async for event in inner:
+        while True:
+            # Bind and reset around each anext so yielded events never leak this
+            # run's paper budget into interleaved streams in the same task.
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                try:
+                    event = await anext(inner)
+                except StopAsyncIteration:
+                    return
             yield event
     finally:
         try:
-            await inner.aclose()
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                await inner.aclose()
         finally:
-            if owned_paper_budget_token is not None:
-                _safe_reset_run_context_token(
-                    label="paper_run_budget",
-                    reset_fn=reset_active_paper_run_budget,
-                    token=owned_paper_budget_token,
-                    trace_id=None,
-                    user_id=user_id,
-                )
+            if created_paper_budget and active_paper_budget is not None:
+                active_paper_budget.close()
 
 
 async def _run_agent_streamed_impl(
@@ -3434,7 +3449,10 @@ async def _run_agent_streamed_impl(
                             status_message=budget_exc.curator_message,
                             metadata={
                                 "paper_run_budget_exceeded": True,
+                                "failure_category": "paper_run_budget_exceeded",
                                 "budget_limit_type": budget_exc.limit_type,
+                                "budget_limit": budget_exc.limit,
+                                "budget_observed": round(budget_exc.observed, 6),
                             },
                         )
                         trace_final_output = {
@@ -3545,7 +3563,10 @@ async def _run_agent_streamed_impl(
                             status_message=budget_exc.curator_message,
                             metadata={
                                 "paper_run_budget_exceeded": True,
+                                "failure_category": "paper_run_budget_exceeded",
                                 "budget_limit_type": budget_exc.limit_type,
+                                "budget_limit": budget_exc.limit,
+                                "budget_observed": round(budget_exc.observed, 6),
                             },
                         )
                         trace_final_output = {

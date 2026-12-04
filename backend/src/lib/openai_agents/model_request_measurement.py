@@ -962,6 +962,7 @@ def record_outcome(
     error_type: str | None = None,
     raw_usage: Any = None,
     sdk_normalized_usage: bool = False,
+    exclude_task: asyncio.Task[Any] | None = None,
 ) -> None:
     """Attach the provider outcome/usage to the measurement and publish it once."""
 
@@ -982,6 +983,7 @@ def record_outcome(
         raw_usage=raw_usage,
         sdk_normalized_usage=sdk_normalized_usage,
         usage=usage,
+        exclude_task=exclude_task,
     )
     measurement["outcome"] = outcome
     measurement["provider_usage"] = dict(usage or {"status": "not_reported"})
@@ -1017,7 +1019,12 @@ async def _await_finalization(awaitable, *, prior_error=None):
 async def _record_outcome_async(measurement, **kwargs):
     # Settlement, the runtime ledger and publication are one owned boundary.
     # SQL must not block the model's event loop or outlive its accounting owner.
-    await _await_finalization(asyncio.to_thread(record_outcome, measurement, **kwargs))
+    # Exclude the owning task from sibling cancellation so record_model_history
+    # still commits before raise_if_paper_run_budget_exceeded() stops the turn.
+    owner_task = asyncio.current_task()
+    await _await_finalization(
+        asyncio.to_thread(record_outcome, measurement, exclude_task=owner_task, **kwargs)
+    )
 
 
 def _publish(measurement: dict[str, Any]) -> None:

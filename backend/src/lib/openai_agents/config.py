@@ -1706,7 +1706,7 @@ def get_builder_patch_max_updates() -> int:
     """Maximum field updates accepted in a single builder patch_* tool call.
 
     Controlled by BUILDER_PATCH_MAX_UPDATES (positive integer, default 50).
-    Alliance package tools read the same environment variable directly.
+    Isolated package builder tools read the same environment variable directly.
     """
     name = "BUILDER_PATCH_MAX_UPDATES"
     raw = _get_env(name, "50").strip()

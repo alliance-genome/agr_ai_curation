@@ -143,10 +143,12 @@ those caps and their consumed allowance; changing defaults does not refill them.
 reviewer/initial/reconsideration token ceiling settings are retired. Explicit
 curator renewal preserves previous history. Extractor/formatter limits are unchanged.
 
-Protocol transport defaults are 8000 reason/instruction characters, 100 decision
-entries, 100 evidence references and 64KiB serialized history pages. Oversized
-inputs are rejected, not truncated. Grouped review and escaped/non-ASCII multi-page
-fixtures exercise these contracts. The delivery lease defaults to 60 seconds.
+Protocol transport defaults are 8000 reason/instruction characters and 64KiB
+serialized history pages; per-call decision-entry and evidence-reference counts
+are uncapped (retired alongside the shared extra-attempt ceilings in favor of
+the per-paper wall-clock and USD safety budget). Oversized inputs are rejected,
+not truncated. Grouped review and escaped/non-ASCII multi-page fixtures exercise
+these contracts. The delivery lease defaults to 60 seconds.
 
 Packets pin original extraction, complete fact references, decisions, prerequisites
 and budget snapshots. `read_validation_history` returns canonical ASCII JSON byte

@@ -410,6 +410,8 @@ async def chat_endpoint(
                                     "sentry_skip_event": (
                                         resolved_route.mode == "flow"
                                         or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                                        or event_data.get("error_type") == "PaperRunBudgetExceededError"
+                                        or event_data.get("failure_category") == "paper_run_budget_exceeded"
                                     ),
                                 },
                             )
@@ -1088,6 +1090,8 @@ async def chat_stream_endpoint(
                                     "sentry_skip_event": (
                                         resolved_route.mode == "flow"
                                         or event_data.get("error_type") in REPORTED_GROUP_REFUSAL_CODES
+                                        or event_data.get("error_type") == "PaperRunBudgetExceededError"
+                                        or event_data.get("failure_category") == "paper_run_budget_exceeded"
                                     ),
                                 },
                             )

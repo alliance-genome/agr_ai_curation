@@ -992,6 +992,11 @@ def test_batch_processor_marks_doc_failed_preserves_saved_work_and_isolates_pape
         "inaccessible_flow_agent_keys",
         lambda *_a, **_kw: [],
     )
+    monkeypatch.setattr(
+        batch_processor,
+        "_validate_file_ownership",
+        lambda *_a, **_kw: True,
+    )
 
     seen_budgets: list[PaperRunBudget] = []
 
@@ -1051,3 +1056,422 @@ def test_batch_processor_marks_doc_failed_preserves_saved_work_and_isolates_pape
     assert doc_1.review_session_ids == ["rev-saved-1"]
     # Doc 2 gets its own fresh per-paper budget and completes normally
     assert doc_2.status == BatchDocumentStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_interleaved_chat_and_flow_streams_do_not_bleed_paper_budget_context(monkeypatch):
+    monkeypatch.setattr(runner_module, "get_langfuse", lambda: None)
+    seen_chat_budgets: dict[str, list[PaperRunBudget]] = {"paper-1": [], "paper-2": []}
+
+    async def _fake_chat_review(*, user_message, **_kwargs):
+        seen_chat_budgets[user_message].append(current_paper_run_budget())
+        yield {"type": "TEXT_DELTA", "data": {"delta": "chunk-1"}}
+        seen_chat_budgets[user_message].append(current_paper_run_budget())
+        yield {"type": "RUN_FINISHED", "data": {"response": "done"}}
+
+    monkeypatch.setattr(runner_module, "_run_agent_with_chat_review", _fake_chat_review)
+
+    s1 = runner_module.run_agent_streamed(
+        context_messages=[{"role": "user", "content": "paper-1"}],
+        user_id="user-1",
+        session_id="paper-1",
+        agent=SimpleNamespace(name="sup", model="gpt-test"),
+    )
+    s2 = runner_module.run_agent_streamed(
+        context_messages=[{"role": "user", "content": "paper-2"}],
+        user_id="user-1",
+        session_id="paper-2",
+        agent=SimpleNamespace(name="sup", model="gpt-test"),
+    )
+    try:
+        # Advance s1 past RUN_STARTED + SUPERVISOR_START into first _fake_chat_review yield
+        while True:
+            ev1 = await anext(s1)
+            assert current_paper_run_budget() is None  # Never leaked across yield!
+            if ev1.get("type") == "TEXT_DELTA":
+                break
+        while True:
+            ev2 = await anext(s2)
+            assert current_paper_run_budget() is None  # Never leaked across yield!
+            if ev2.get("type") == "TEXT_DELTA":
+                break
+        # Resume s1, then s2
+        ev1_end = await anext(s1)
+        assert ev1_end.get("type") == "RUN_FINISHED"
+        assert current_paper_run_budget() is None
+        ev2_end = await anext(s2)
+        assert ev2_end.get("type") == "RUN_FINISHED"
+        assert current_paper_run_budget() is None
+    finally:
+        await s1.aclose()
+        await s2.aclose()
+
+    assert len(seen_chat_budgets["paper-1"]) == 2
+    assert len(seen_chat_budgets["paper-2"]) == 2
+    assert seen_chat_budgets["paper-1"][0] is seen_chat_budgets["paper-1"][1]
+    assert seen_chat_budgets["paper-2"][0] is seen_chat_budgets["paper-2"][1]
+    assert seen_chat_budgets["paper-1"][0] is not seen_chat_budgets["paper-2"][0]
+
+
+@pytest.mark.asyncio
+async def test_active_wall_clock_timer_cancels_blocked_tool_and_sync_wait(monkeypatch):
+    monkeypatch.setattr(budget_module, "report_runtime_exception", lambda *a, **kw: True)
+    budget = PaperRunBudget(
+        max_wall_seconds=0.06,
+        max_cost_usd=None,
+        run_kind="flow",
+    )
+    sync_wakeup = threading.Event()
+    assert budget.register_sync_cancel_callback(sync_wakeup.set) is True
+    budget.start_wall_timer()
+
+    async def _blocked_non_llm_tool():
+        await asyncio.sleep(5.0)
+
+    try:
+        with paper_run_budget_scope(budget):
+            with pytest.raises(PaperRunBudgetExceededError) as exc_info:
+                await run_paper_budget_child(_blocked_non_llm_tool)
+        assert exc_info.value.limit_type == "wall_clock"
+        assert sync_wakeup.wait(timeout=1.0)
+    finally:
+        budget.close()
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_streamed_specialists_cost_trip_cancels_sibling(monkeypatch):
+    monkeypatch.setattr(budget_module, "report_runtime_exception", lambda *a, **kw: True)
+    from src.lib.openai_agents.paper_run_budget import guarded_paper_budget_await
+
+    snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.01",
+        output_price_per_token="0.01",
+    )
+    budget = PaperRunBudget(
+        max_wall_seconds=3600.0,
+        max_cost_usd=Decimal("1.00"),
+        run_kind="chat",
+        pricing_snapshot=snapshot,
+    )
+    spec_b_entered = asyncio.Event()
+    spec_b_cancelled = asyncio.Event()
+
+    async def _specialist_b():
+        spec_b_entered.set()
+        try:
+            return await guarded_paper_budget_await(lambda: asyncio.sleep(30.0))
+        except PaperRunBudgetExceededError:
+            spec_b_cancelled.set()
+            raise
+
+    async def _specialist_a():
+        await spec_b_entered.wait()
+        budget.record_usage(
+            request_id="spec-a-call",
+            provider="openai",
+            model="gpt-test",
+            token_usage=TokenUsage(input_tokens=150, output_tokens=0, total_tokens=150),
+        )
+        budget.check_before_admit()
+
+    with paper_run_budget_scope(budget):
+        task_b = asyncio.create_task(run_paper_budget_child(_specialist_b))
+        task_a = asyncio.create_task(run_paper_budget_child(_specialist_a))
+        outcomes = await asyncio.gather(task_a, task_b, return_exceptions=True)
+
+    assert isinstance(outcomes[0], PaperRunBudgetExceededError)
+    assert isinstance(outcomes[1], PaperRunBudgetExceededError)
+    assert outcomes[0].limit_type == "cost_usd"
+    assert outcomes[1].limit_type == "cost_usd"
+    assert spec_b_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_thread_does_not_cancel_owning_task_before_history_commit(monkeypatch):
+    monkeypatch.setattr(budget_module, "report_runtime_exception", lambda *a, **kw: True)
+    history_committed: list[str] = []
+
+    async def _fake_record_model_history(_history, kind, _payload, *, outcome=None):
+        history_committed.append(f"{kind}:{outcome}")
+
+    monkeypatch.setattr(
+        "src.lib.openai_agents.run_history.record_model_history",
+        _fake_record_model_history,
+    )
+    snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.01",
+        output_price_per_token="0.01",
+    )
+    inner = _FakeInnerModel(input_tokens=200, output_tokens=10)
+    model = _measured_model(inner)
+    budget = PaperRunBudget(
+        max_wall_seconds=3600.0,
+        max_cost_usd=Decimal("1.00"),
+        run_kind="chat",
+        pricing_snapshot=snapshot,
+    )
+
+    with paper_run_budget_scope(budget):
+        with budget.track_current_task():
+            with pytest.raises(PaperRunBudgetExceededError) as exc_info:
+                await model.get_response(
+                    "sys", "turn", ModelSettings(), [], None, [], SimpleNamespace()
+                )
+    assert exc_info.value.limit_type == "cost_usd"
+    assert "model_output:completed" in history_committed
+
+
+def test_paper_run_budget_error_does_not_mask_unrelated_storage_errors():
+    from src.lib.openai_agents.paper_run_budget import paper_run_budget_error
+
+    budget = PaperRunBudget(max_wall_seconds=0.0, max_cost_usd=None, run_kind="chat")
+    with pytest.raises(PaperRunBudgetExceededError):
+        budget.check_before_admit()
+
+    with paper_run_budget_scope(budget):
+        unrelated = RuntimeError("HistoryStorageUnavailable: disk full")
+        assert paper_run_budget_error(unrelated) is None
+        assert paper_run_budget_error(asyncio.CancelledError()) is budget.exceeded_error
+
+
+@pytest.mark.asyncio
+async def test_configured_pricing_snapshot_load_failure_raises_and_nonzero_unpriced_buckets_not_zeroed(
+    monkeypatch, caplog
+):
+    from src.lib.openai_agents.paper_run_budget import PaperRunBudgetPricingSnapshotError
+
+    monkeypatch.setenv("COST_PRICING_SNAPSHOT_ID", "sha256-missing-snapshot")
+    monkeypatch.setattr(
+        budget_module,
+        "load_snapshot",
+        lambda _db, _sid: (_ for _ in ()).throw(LookupError("missing")),
+    )
+    with pytest.raises(PaperRunBudgetPricingSnapshotError):
+        PaperRunBudget.from_env(run_kind="batch")
+    with pytest.raises(PaperRunBudgetPricingSnapshotError):
+        await PaperRunBudget.from_env_async(run_kind="chat")
+
+    # Nonzero reported reasoning_tokens against a snapshot lacking output_reasoning_tokens
+    # must NOT be silently zeroed, and must NOT permanently consume request_id.
+    minimal_snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.001",
+        output_price_per_token="0.002",
+        include_optional_buckets=False,
+    )
+    budget = PaperRunBudget(
+        max_wall_seconds=3600.0,
+        max_cost_usd=Decimal("10.00"),
+        run_kind="chat",
+        pricing_snapshot=minimal_snapshot,
+    )
+    with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.paper_run_budget"):
+        budget.record_usage(
+            request_id="req-reasoning-1",
+            provider="openai",
+            model="gpt-test",
+            token_usage=TokenUsage(
+                input_tokens=1000,
+                output_tokens=500,
+                total_tokens=1500,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                reasoning_tokens=200,
+            ),
+        )
+    assert budget.spent_usd == Decimal("0")
+    assert "req-reasoning-1" not in budget._recorded_request_ids
+
+    # If the same request_id later arrives with a priceable usage shape (or snapshot),
+    # it is still charged once because the unpriced attempt did not poison dedup.
+    budget.pricing_snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.001",
+        output_price_per_token="0.002",
+        include_optional_buckets=True,
+    )
+    budget.record_usage(
+        request_id="req-reasoning-1",
+        provider="openai",
+        model="gpt-test",
+        token_usage=TokenUsage(
+            input_tokens=1000,
+            output_tokens=500,
+            total_tokens=1500,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            reasoning_tokens=200,
+        ),
+    )
+    assert budget.spent_usd == Decimal("2.000")
+    assert "req-reasoning-1" in budget._recorded_request_ids
+
+
+def test_end_to_end_flow_and_batch_preserve_saved_file_and_review_session_on_budget_stop(
+    monkeypatch,
+):
+    monkeypatch.setattr(budget_module, "report_runtime_exception", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        "src.lib.validation_review.admission.create_scope",
+        lambda *a, **kw: "batch-scope",
+    )
+
+    saved_file = {
+        "file_id": "file-saved-99",
+        "filename": "genes.tsv",
+        "format": "tsv",
+        "download_url": "/api/files/file-saved-99/download",
+    }
+    monkeypatch.setattr(
+        flow_executor,
+        "create_flow_supervisor",
+        lambda **kw: SimpleNamespace(
+            name="sup",
+            _flow_execution_state={
+                "completed_steps": [],
+                "evidence_registry": SimpleNamespace(records=lambda: []),
+                "persisted_extraction_results": [
+                    {"extraction_result_id": "ext-1", "agent_key": "gene"}
+                ],
+                "curation_handoff": {
+                    "review_session_ids": ["rev-session-42"],
+                    "adapter_keys": ["gene"],
+                },
+            },
+        ),
+    )
+
+    async def _fake_streamed(**_kwargs):
+        yield {"type": "FILE_READY", "details": dict(saved_file)}
+        raise PaperRunBudgetExceededError(
+            limit_type="cost_usd",
+            limit=15.0,
+            observed=15.35,
+            run_kind="batch",
+        )
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", _fake_streamed)
+
+    batch = SimpleNamespace(
+        id=uuid4(),
+        user_id=7,
+        status=BatchStatus.RUNNING,
+        total_documents=1,
+        completed_documents=0,
+        failed_documents=0,
+        skipped_documents=0,
+        active_group_ids=["GROUP_A"],
+        lease_owner=None,
+        lease_expires_at=None,
+    )
+    doc = SimpleNamespace(
+        id=uuid4(),
+        document_id=uuid4(),
+        position=0,
+        status=BatchDocumentStatus.PENDING,
+        selected_file_ids=[str(uuid4())],
+        files_read=None,
+        skip_reason=None,
+        result_files=None,
+        output_status=None,
+        output_branches=None,
+        review_session_ids=None,
+        processing_time_ms=None,
+        processed_at=None,
+        error_message=None,
+    )
+    batch.documents = [doc]
+    flow_def = {
+        "version": "1.1",
+        "entry_node_id": "n1",
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "task_input",
+                "position": {"x": 0, "y": 0},
+                "data": {"agent_id": "task_input", "task_instructions": "Extract"},
+            },
+            {
+                "id": "n2",
+                "type": "agent",
+                "position": {"x": 200, "y": 0},
+                "data": {"agent_id": "gene", "step_goal": "Extract genes"},
+            },
+        ],
+        "edges": [{"id": "e1", "source": "n1", "target": "n2"}],
+    }
+    flow = SimpleNamespace(
+        id=uuid4(),
+        name="Batch Flow",
+        flow_definition=flow_def,
+        execution_spec=None,
+    )
+
+    class _FakeDB:
+        def get(self, model, identifier):
+            if model is batch_processor.Batch:
+                return batch
+            if model is batch_processor.BatchDocument and identifier == doc.id:
+                return doc
+            return None
+
+        def refresh(self, *_a, **_kw):
+            pass
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def execute(self, *_a, **_kw):
+            return Mock()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        batch_processor,
+        "_resolve_batch_document_reading_scope",
+        lambda _db, _b, d: (
+            "paper.pdf",
+            SelectedFilesScope(str(d.document_id), frozenset(d.selected_file_ids)),
+        ),
+    )
+    monkeypatch.setattr(
+        batch_processor.BatchService,
+        "recompute_batch_counters",
+        lambda _self, _batch: None,
+    )
+    monkeypatch.setattr(
+        batch_processor,
+        "get_batch_broadcaster",
+        lambda: SimpleNamespace(publish_sync=lambda *_a, **_kw: None),
+    )
+    monkeypatch.setattr(
+        batch_processor,
+        "inaccessible_flow_agent_keys",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        batch_processor,
+        "_validate_file_ownership",
+        lambda *_a, **_kw: True,
+    )
+
+    with batch_processor.document_cancellation_scope():
+        with pytest.raises(batch_processor.BatchFlowExecutionError):
+            batch_processor._process_single_document(
+                batch_id=batch.id,
+                batch_doc_id=doc.id,
+                flow=flow,
+                cognito_sub="user-7",
+                stop_signal=batch_processor._BatchStopSignal(batch.id),
+                session_factory=lambda: _FakeDB(),
+            )
+
+    assert doc.status == BatchDocumentStatus.FAILED
+    assert "$15.00 USD" in (doc.error_message or "")
+    assert "preserved" in (doc.error_message or "")
+    assert doc.result_files is not None and any(
+        rf.get("file_id") == "file-saved-99" for rf in doc.result_files
+    )
+    assert doc.review_session_ids == ["rev-session-42"]

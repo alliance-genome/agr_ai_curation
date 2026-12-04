@@ -617,11 +617,7 @@ async def _run_streaming_specialist_tool(
     if input_rejection is not None:
         return input_rejection
 
-    async def _runner_coro_factory(
-        validated_handoff_callback: Optional[
-            Callable[[SupervisorExtractionHandoff], None]
-        ] = None,
-    ) -> str:
+    async def _runner_coro_factory() -> str:
         validated_handoff: SupervisorExtractionHandoff | None = None
 
         def _record_validated_handoff(handoff: SupervisorExtractionHandoff) -> None:
@@ -629,8 +625,6 @@ async def _run_streaming_specialist_tool(
             validated_handoff = handoff
             if ledger is not None:
                 ledger.record_extraction_handoff(tool_name, query, handoff)
-            if validated_handoff_callback is not None:
-                validated_handoff_callback(handoff)
 
         try:
             specialist_input = _build_specialist_input(
@@ -658,6 +652,8 @@ async def _run_streaming_specialist_tool(
             exc.tool_name = tool_name
             raise
 
+    from src.lib.openai_agents.paper_run_budget import run_paper_budget_child
+
     # In standard chat the supervisor is built fresh per turn with a ledger
     # closed over here (NOT a tool argument, so the model-visible schema stays
     # (query)). It collapses identical concurrent calls, short-circuits
@@ -671,21 +667,21 @@ async def _run_streaming_specialist_tool(
             from src.lib.openai_agents.streaming_tools import is_builder_materializer_agent
             review = ACTIVE_CHAT_REVIEW.get()
             if review is None or not (getattr(agent, "generic_profile", None) is not None or is_builder_materializer_agent(agent)):
-                return await _runner_coro_factory()
+                return await run_paper_budget_child(_runner_coro_factory)
             dispatch = await asyncio.to_thread(chat_dispatch.claim, review, tool_name, query)
             if not dispatch["claimed"]:
                 if dispatch["state"] == "completed":
                     return dispatch["result"]["output"] + "\nAuthoritative validation review: " + json.dumps(await asyncio.to_thread(review.supervisor_handoff))
                 return json.dumps({"state": "pending", "reason": "previous_dispatch_not_completed",
                     "message": "Inspect saved results and review history. Do not repeat extraction; a prior submission may still be running."})
-            output = await _runner_coro_factory()
+            output = await run_paper_budget_child(_runner_coro_factory)
             await asyncio.to_thread(chat_dispatch.complete, review, dispatch["id"], {"output": output})
             await review.resume()
             return output + "\nAuthoritative validation review: " + json.dumps(await asyncio.to_thread(review.supervisor_handoff))
 
         return await ledger.run_or_replay(tool_name, query, durable_run)
 
-    return await _runner_coro_factory()
+    return await run_paper_budget_child(_runner_coro_factory)
 
 
 def _build_specialist_input(

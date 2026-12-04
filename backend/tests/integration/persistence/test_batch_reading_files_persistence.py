@@ -289,7 +289,7 @@ def _record_files_read_event(
 
 def test_migration_f2133_schema_enum_constraints_and_forward_only_downgrade(alembic_config):
     scripts = ScriptDirectory.from_config(alembic_config)
-    assert scripts.get_heads() == ["f2133a1b2c3d"]
+    assert scripts.get_heads() == ["f2247a1b2c3d"]
     with pytest.raises(RuntimeError, match="forward-only"):
         scripts.get_revision("f2133a1b2c3d").module.downgrade()
 

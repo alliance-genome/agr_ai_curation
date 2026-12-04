@@ -308,6 +308,15 @@ class GOPatchInput(_StrictToolModel):
     candidate_id: StrictStr
     updates: List[GOPatchUpdateInput] = Field(min_length=1)
 
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GOPatchUpdateInput]
+    ) -> List[GOPatchUpdateInput]:
+        from .agr_curation import validate_builder_patch_updates
+
+        return list(validate_builder_patch_updates(value))
+
 
 class GODiscardInput(_StrictToolModel):
     candidate_id: StrictStr

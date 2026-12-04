@@ -35,6 +35,14 @@ from agr_ai_curation_alliance.tools.gene_builder_tools import (
     GenePatchUpdateInput,
     GeneStageInput,
 )
+from agr_ai_curation_alliance.tools.generic_builder_tools import (
+    GenericPatchInput,
+    GenericPatchUpdateInput,
+)
+from agr_ai_curation_alliance.tools.go_builder_tools import (
+    GOPatchInput,
+    GOPatchUpdateInput,
+)
 from agr_ai_curation_alliance.tools.phenotype_builder_tools import (
     ConditionRelationInput as PhenotypeConditionRelationInput,
     ExperimentalConditionInput as PhenotypeConditionInput,
@@ -354,6 +362,32 @@ def _patch_builders():
                     DiseasePatchUpdateInput(
                         field_path="rationale",
                         string_value=f"note {i}",
+                    )
+                    for i in range(count)
+                ],
+            ),
+        ),
+        (
+            "generic",
+            lambda count: GenericPatchInput(
+                candidate_id="cand-1",
+                updates=[
+                    GenericPatchUpdateInput(
+                        field_path="rationale",
+                        value=f"note {i}",
+                    )
+                    for i in range(count)
+                ],
+            ),
+        ),
+        (
+            "go",
+            lambda count: GOPatchInput(
+                candidate_id="cand-1",
+                updates=[
+                    GOPatchUpdateInput(
+                        field_path="rationale",
+                        value=f"note {i}",
                     )
                     for i in range(count)
                 ],

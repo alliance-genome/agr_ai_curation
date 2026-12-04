@@ -25,9 +25,8 @@ from src.lib.openai_agents.paper_run_budget import (
     current_paper_run_budget,
     is_benchmark_provider_budget_active,
     paper_run_budget_error,
+    paper_run_budget_scope,
     report_paper_run_budget_exceeded,
-    reset_active_paper_run_budget,
-    set_active_paper_run_budget,
 )
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import asyncio
@@ -4320,11 +4319,16 @@ async def execute_flow(
     on_file_queued: Callable[[dict[str, Any]], None] | None = None,
     on_incomplete_review: Callable[[dict[str, Any]], None] | None = None,
 ) -> AsyncGenerator[dict, None]:
-    owned_paper_budget_token = None
-    if current_paper_run_budget() is None and not is_benchmark_provider_budget_active():
-        owned_paper_budget_token = set_active_paper_run_budget(
-            PaperRunBudget.from_env(run_kind="flow")
-        )
+    existing_budget = current_paper_run_budget()
+    created_paper_budget = False
+    if existing_budget is not None:
+        active_paper_budget: PaperRunBudget | None = existing_budget
+    elif is_benchmark_provider_budget_active():
+        active_paper_budget = None
+    else:
+        active_paper_budget = await PaperRunBudget.from_env_async(run_kind="flow")
+        active_paper_budget.start_wall_timer()
+        created_paper_budget = True
     inner = _execute_flow_impl(
         flow=flow,
         user_id=user_id,
@@ -4348,20 +4352,30 @@ async def execute_flow(
         on_incomplete_review=on_incomplete_review,
     )
     try:
-        async for event in inner:
+        while True:
+            # Bind and reset around each anext so yielded events never leak this
+            # paper's budget into interleaved streams in the same task.
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                try:
+                    event = await anext(inner)
+                except StopAsyncIteration:
+                    return
             yield event
     finally:
         try:
-            await inner.aclose()
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                await inner.aclose()
         finally:
-            if owned_paper_budget_token is not None:
-                try:
-                    reset_active_paper_run_budget(owned_paper_budget_token)
-                except ValueError:
-                    logger.warning(
-                        "[Flow Executor] Skipped paper_run_budget context reset after async context switch",
-                        extra={"session_id": session_id, "user_id": user_id},
-                    )
+            if created_paper_budget and active_paper_budget is not None:
+                active_paper_budget.close()
 
 
 async def _execute_flow_impl(
@@ -5037,13 +5051,72 @@ async def _execute_flow_impl(
 
     if budget_exceeded_error is None and not is_benchmark_provider_budget_active():
         active_budget = current_paper_run_budget()
-        if active_budget is not None and active_budget.exceeded_error is not None:
-            budget_exceeded_error = active_budget.exceeded_error
+        if active_budget is not None:
+            try:
+                active_budget.check_wall_clock()
+            except PaperRunBudgetExceededError as exc:
+                budget_exceeded_error = exc
     if budget_exceeded_error is not None:
         report_paper_run_budget_exceeded(
             budget_exceeded_error,
             budget=current_paper_run_budget(),
         )
+        # Preserve already-saved FILE_READY outputs and committed curation handoff
+        # sessions from earlier completed steps while explicitly marking the flow FAILED.
+        preserved_file_events = [
+            output_event
+            for output_event in pending_output_events
+            if output_event.get("type") == "FILE_READY"
+        ]
+        for output_event in preserved_file_events:
+            yield output_event
+        preserved_outputs = [
+            {
+                "type": output_event.get("type"),
+                **dict(output_event.get("details") or {}),
+            }
+            for output_event in preserved_file_events
+        ]
+        preserved_by_formatter = {
+            str((output_event.get("details") or {}).get("formatter_node_id") or ""): output_event
+            for output_event in preserved_file_events
+            if str((output_event.get("details") or {}).get("formatter_node_id") or "")
+        }
+        preserved_output_branches = [
+            (
+                {
+                    **attachment,
+                    "status": "completed",
+                    "output": {
+                        "type": preserved_by_formatter[attachment["output_node_id"]].get("type"),
+                        **dict(preserved_by_formatter[attachment["output_node_id"]].get("details") or {}),
+                    },
+                }
+                if attachment["output_node_id"] in preserved_by_formatter
+                else {
+                    **attachment,
+                    "status": "missing",
+                    "output": None,
+                }
+            )
+            for attachment in expected_output_attachments
+        ]
+        curation_handoff_state = flow_execution_state.get("curation_handoff")
+        preserved_review_session_ids = list(
+            (curation_handoff_state or {}).get("review_session_ids") or []
+        ) if isinstance(curation_handoff_state, Mapping) else []
+        if preserved_review_session_ids:
+            yield {
+                "type": CURATION_HANDOFF_READY_EVENT,
+                "timestamp": _now_iso(),
+                "details": {
+                    "review_session_ids": preserved_review_session_ids,
+                    "adapter_keys": list(
+                        (curation_handoff_state or {}).get("adapter_keys") or []
+                    ),
+                    "document_id": document_id,
+                },
+            }
         yield {
             "type": "FLOW_ERROR",
             "timestamp": _now_iso(),
@@ -5064,10 +5137,11 @@ async def _execute_flow_impl(
                 **terminal_source_data(),
                 **incomplete_review,
                 "status": "failed",
-                "output_status": "none",
-                "output_count": 0,
-                "outputs": [],
-                "output_branches": [],
+                "output_status": "partial" if preserved_outputs else "none",
+                "output_count": len(preserved_outputs),
+                "outputs": preserved_outputs,
+                "output_branches": preserved_output_branches,
+                "review_session_ids": preserved_review_session_ids,
                 "failure_reason": budget_exceeded_error.curator_message,
                 "error_type": "PaperRunBudgetExceededError",
                 "budget_limit_type": budget_exceeded_error.limit_type,

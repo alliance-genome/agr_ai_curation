@@ -70,26 +70,19 @@ def _recoverable_tool(function, *, lines):
         try:
             result = await function(*args, **kwargs)
         except ReviewStopped as exc:
-            if not (
-                exc.reason
-                in {
-                    "scientific_attempts_exhausted",
-                    "fresh_prerequisite_adapter_required",
-                    "prerequisite_review_pending",
-                    "prerequisite_reconsideration_required",
-                    "non_validator_prerequisite",
-                    "required_inputs_unavailable",
-                    "source_input_changed",
-                    "extraction_attempts_exhausted",
-                    "saved_extractor_contract_unavailable",
-                    "fresh_extraction_required",
-                    "configured_extractor_changed",
-                }
-                or (
-                    exc.reason == "budget_exhausted"
-                    and exc.resource == "extra_attempts"
-                )
-            ):
+            if exc.reason not in {
+                "scientific_attempts_exhausted",
+                "fresh_prerequisite_adapter_required",
+                "prerequisite_review_pending",
+                "prerequisite_reconsideration_required",
+                "non_validator_prerequisite",
+                "required_inputs_unavailable",
+                "source_input_changed",
+                "extraction_attempts_exhausted",
+                "saved_extractor_contract_unavailable",
+                "fresh_extraction_required",
+                "configured_extractor_changed",
+            }:
                 raise
             result = {
                 "state": "not_applied",

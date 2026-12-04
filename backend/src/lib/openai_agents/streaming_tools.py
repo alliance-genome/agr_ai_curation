@@ -16,7 +16,9 @@ immediately, allowing real-time visibility into specialist agent activity.
 
 from src.lib.openai_agents.paper_run_budget import (
     PaperRunBudgetExceededError,
+    paper_run_budget_error,
     raise_if_paper_run_budget_exceeded,
+    run_paper_budget_child,
 )
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import copy
@@ -4796,7 +4798,8 @@ async def run_specialist_with_events(
         The specialist's final output as a string
     """
     async with AsyncExitStack() as resources:
-        return await _stream_specialist(
+        return await run_paper_budget_child(
+            _stream_specialist,
             agent=agent,
             input_text=input_text,
             specialist_name=specialist_name,
@@ -5897,6 +5900,7 @@ async def _stream_specialist(
             extra={"sentry_skip_event": (
                 terminal_failure_capture_owned() or provider_policy_error(e) is not None
                 or reported_group_refusal(e) is not None
+                or paper_run_budget_error(e) is not None
             )},
         )
         if type(e).__name__ == "MaxTurnsExceeded" and structured_finalization_state.incomplete_payload:

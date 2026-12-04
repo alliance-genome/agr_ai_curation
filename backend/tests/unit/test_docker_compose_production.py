@@ -117,7 +117,6 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
          get_weaviate_import_verify_interval_seconds, ("backend", "benchmark_worker")),
         ("BATCH_CANCEL_POLL_INTERVAL_SECONDS", 1, 0.25, get_batch_cancel_poll_interval_seconds, ("backend",)),
         ("BATCH_MAX_PARALLEL_PAPERS", 1, 3, get_batch_max_parallel_papers, ("backend",)),
-        ("BUILDER_PATCH_MAX_UPDATES", 50, 75, get_builder_patch_max_updates, ("backend", "benchmark_worker")),
         ("MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS", 1.0, 0.5, get_main_loop_lag_check_interval_seconds, ("backend",)),
         ("MAIN_LOOP_LAG_WARN_MS", 100.0, 250.0, get_main_loop_lag_warn_ms, ("backend",)),
         ("CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS", 45, 8.5,
@@ -555,6 +554,26 @@ def test_compose_forwards_paper_run_safety_limits_preserving_empty_string(
     assert getter() is None
     monkeypatch.setenv(name, "0")
     assert getter() is None
+
+
+def test_compose_forwards_builder_patch_max_updates_preserving_empty_string(monkeypatch):
+    production = _load_compose()["services"]
+    development = _load_dev_compose()["services"]
+    expected_ref = "${BUILDER_PATCH_MAX_UPDATES-50}"
+    for service in ("backend", "benchmark_worker"):
+        assert production[service]["environment"]["BUILDER_PATCH_MAX_UPDATES"] == expected_ref
+        dev_env = development[service]["environment"]
+        if isinstance(dev_env, list):
+            dev_env = _list_environment(dev_env)
+        assert dev_env["BUILDER_PATCH_MAX_UPDATES"] == expected_ref
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)["BUILDER_PATCH_MAX_UPDATES"] == "50"
+    monkeypatch.delenv("BUILDER_PATCH_MAX_UPDATES", raising=False)
+    assert get_builder_patch_max_updates() == 50
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "75")
+    assert get_builder_patch_max_updates() == 75
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "")
+    with pytest.raises(ValueError, match="BUILDER_PATCH_MAX_UPDATES"):
+        get_builder_patch_max_updates()
 
 
 def test_retired_specialist_deadline_and_whole_review_ceilings_are_declared_nowhere():

@@ -249,9 +249,6 @@ def inspect(context, tool_names, check_followup=None):
         validation_roots = {roots[tid] for tid, obligation in obligations.items()
                             if obligation["mode"] == "validation"}
         attempted = counts(db, ep, validation_roots) if validation_roots else {}
-        extra_available = all(admission._allowances(db, row).get("extra_attempts") is None
-                              or row.charged.get("extra_attempts", 0) < admission._allowances(db, row)["extra_attempts"]
-                              for row in [*chain, ep])
         works = list(db.scalars(select(ValidationReviewWork).where(
             ValidationReviewWork.episode_id == ep.id)))
         from .extraction_scheduling import followup_available
@@ -278,7 +275,7 @@ def inspect(context, tool_names, check_followup=None):
             root = roots[tid]
             mode = obligations[tid]["mode"]
             used = attempted.get(root, 0)
-            can_attempt = used < ep.policy["attempts_per_target"] and (not used or extra_available)
+            can_attempt = used < ep.policy["attempts_per_target"]
             repair = can_attempt and (
                 (followup_ok and "validate_selected_extraction_source" in tool_names)
                 or (used > 0 and "request_validation_reconsideration" in tool_names))

@@ -844,9 +844,15 @@ class FanoutExtraction:
     # -- writers ----------------------------------------------------------------
 
     async def _run_writers(self, slices: Sequence[tuple[int, ...]]) -> list[WriterOutcome]:
+        from .paper_run_budget import run_paper_budget_child
+
         writer_count = len(slices)
         tasks = [
-            asyncio.create_task(self._run_writer_with_reruns(index, writer_count, positions))
+            asyncio.create_task(
+                run_paper_budget_child(
+                    self._run_writer_with_reruns, index, writer_count, positions
+                )
+            )
             for index, positions in enumerate(slices, start=1)
         ]
         primary = None

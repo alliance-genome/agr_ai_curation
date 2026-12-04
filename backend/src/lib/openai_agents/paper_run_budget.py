@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Any, Literal, ParamSpec, TypeVar
 
+from agr_cost_pricing import matching_definition
+
 from src.lib.cost_ledger.facts import TokenUsage
 from src.lib.cost_ledger.pricing import load_snapshot, value_usage
 from src.lib.observability.runtime import report_runtime_exception
@@ -29,6 +31,7 @@ _UNSET = object()
 
 _PRICING_SNAPSHOT_CACHE_LOCK = threading.Lock()
 _PRICING_SNAPSHOT_CACHE: dict[str, dict[str, Any]] = {}
+_SENTRY_FALLBACK_LOCK = threading.Lock()
 
 
 def clear_pricing_snapshot_cache() -> None:
@@ -72,6 +75,10 @@ def _format_curator_message(
         "Any results already saved earlier in the run were preserved. "
         "Review the saved work before starting a new run."
     )
+
+
+class PaperRunBudgetPricingSnapshotError(RuntimeError):
+    """Raised when a configured COST_PRICING_SNAPSHOT_ID cannot be loaded."""
 
 
 class PaperRunBudgetExceededError(RuntimeError):
@@ -126,16 +133,27 @@ def _sanitized_budget_exception(
         return sanitized
 
 
+def _get_cached_pricing_snapshot(snapshot_id: str) -> dict[str, Any] | None:
+    with _PRICING_SNAPSHOT_CACHE_LOCK:
+        return _PRICING_SNAPSHOT_CACHE.get(snapshot_id)
+
+
 def _load_configured_pricing_snapshot() -> tuple[dict[str, Any] | None, str | None]:
-    """Load and cache the configured content-addressed pricing snapshot safely."""
+    """Load and cache the configured content-addressed pricing snapshot.
+
+    Unconfigured ``COST_PRICING_SNAPSHOT_ID`` returns ``(None, reason)`` so the
+    run logs one warning and continues with wall-clock enforcement. When an ID
+    IS configured, load/DB/integrity failures raise a sanitized
+    ``PaperRunBudgetPricingSnapshotError`` instead of silently disabling the
+    USD safety limit.
+    """
     from src.lib.openai_agents.config import get_cost_pricing_snapshot_id
 
     snapshot_id = get_cost_pricing_snapshot_id()
     if not snapshot_id:
         return None, "no_pricing_snapshot_configured"
 
-    with _PRICING_SNAPSHOT_CACHE_LOCK:
-        cached = _PRICING_SNAPSHOT_CACHE.get(snapshot_id)
+    cached = _get_cached_pricing_snapshot(snapshot_id)
     if cached is not None:
         return cached, None
 
@@ -145,10 +163,14 @@ def _load_configured_pricing_snapshot() -> tuple[dict[str, Any] | None, str | No
         with SessionLocal() as db:
             snapshot = load_snapshot(db, snapshot_id)
     except Exception as exc:
-        return None, f"pricing_snapshot_load_failed:{type(exc).__name__}"
+        raise PaperRunBudgetPricingSnapshotError(
+            f"Configured pricing snapshot could not be loaded ({type(exc).__name__})."
+        ) from None
 
     if snapshot is None:
-        return None, "pricing_snapshot_missing"
+        raise PaperRunBudgetPricingSnapshotError(
+            "Configured pricing snapshot was not found."
+        )
 
     with _PRICING_SNAPSHOT_CACHE_LOCK:
         _PRICING_SNAPSHOT_CACHE[snapshot_id] = snapshot
@@ -165,37 +187,13 @@ def is_benchmark_provider_budget_active() -> bool:
     return has_provider_invocation_observer() or is_provider_usage_capture_active()
 
 
-def report_paper_run_budget_exceeded(
+def _emit_sanitized_sentry_event(
     exc: PaperRunBudgetExceededError,
     *,
-    budget: "PaperRunBudget | None" = None,
-    run_kind: str | None = None,
+    run_kind: str,
+    metrics: Mapping[str, Any],
 ) -> bool:
-    """Capture one sanitized, request-free Sentry event for a budget stop."""
-    if getattr(exc, "_ai_curation_sentry_captured", False):
-        return False
-
-    resolved_run_kind = run_kind or exc.run_kind
-    metrics: dict[str, Any] = {}
-    if budget is not None:
-        with budget._lock:
-            if budget._sentry_reported:
-                setattr(exc, "_ai_curation_sentry_captured", True)
-                return False
-            budget._sentry_reported = True
-            resolved_run_kind = resolved_run_kind or budget.run_kind
-            metrics = {
-                "model_calls_recorded": budget._model_calls_recorded,
-                "unpriced_calls": budget._unpriced_calls,
-                "max_wall_seconds": budget.max_wall_seconds,
-                "max_cost_usd": (
-                    float(budget.max_cost_usd)
-                    if budget.max_cost_usd is not None
-                    else None
-                ),
-            }
-
-    resolved_run_kind = resolved_run_kind or "unknown"
+    """Emit one sanitized, request-free Sentry event outside any budget lock."""
     sanitized_exc = _sanitized_budget_exception(exc)
     context: dict[str, Any] = {
         "limit_type": exc.limit_type,
@@ -209,7 +207,7 @@ def report_paper_run_budget_exceeded(
         "spent_usd": (
             round(exc.spent_usd, 6) if exc.spent_usd is not None else None
         ),
-        "run_kind": resolved_run_kind,
+        "run_kind": run_kind,
         **metrics,
     }
     captured = report_runtime_exception(
@@ -219,7 +217,7 @@ def report_paper_run_budget_exceeded(
         tags={
             "failure_category": "paper_run_budget_exceeded",
             "budget_limit_type": exc.limit_type,
-            "run_kind": resolved_run_kind,
+            "run_kind": run_kind,
         },
         context=context,
         fingerprint=["paper_run_budget_exceeded", exc.limit_type],
@@ -231,10 +229,80 @@ def report_paper_run_budget_exceeded(
         exc.limit_type,
         exc.observed,
         exc.limit,
-        resolved_run_kind,
+        run_kind,
         extra={"sentry_skip_event": True},
     )
     return captured
+
+
+def report_paper_run_budget_exceeded(
+    exc: PaperRunBudgetExceededError,
+    *,
+    budget: "PaperRunBudget | None" = None,
+    run_kind: str | None = None,
+) -> bool:
+    """Capture one sanitized, request-free Sentry event for a budget stop."""
+    resolved_run_kind = run_kind or exc.run_kind
+    metrics: dict[str, Any] = {}
+    if budget is not None:
+        with budget._lock:
+            if budget._sentry_reported or getattr(exc, "_ai_curation_sentry_captured", False):
+                setattr(exc, "_ai_curation_sentry_captured", True)
+                return False
+            budget._sentry_reported = True
+            setattr(exc, "_ai_curation_sentry_captured", True)
+            resolved_run_kind = resolved_run_kind or budget.run_kind
+            metrics = budget._sentry_metrics_locked()
+    else:
+        with _SENTRY_FALLBACK_LOCK:
+            if getattr(exc, "_ai_curation_sentry_captured", False):
+                return False
+            setattr(exc, "_ai_curation_sentry_captured", True)
+
+    return _emit_sanitized_sentry_event(
+        exc,
+        run_kind=resolved_run_kind or "unknown",
+        metrics=metrics,
+    )
+
+
+def _catalog_priced_bucket_keys(
+    snapshot: Mapping[str, Any],
+    *,
+    provider: str | None,
+    model: str | None,
+    timestamp: datetime,
+) -> set[str] | None:
+    """Return all usage-type price keys defined across tiers for the matched model."""
+    if not provider or not model:
+        return None
+    definitions = (snapshot.get("providers") or {}).get(provider, [])
+    if not definitions:
+        return None
+    try:
+        definition = matching_definition(definitions, model, timestamp.isoformat())
+    except ValueError:
+        return None
+    if definition is None:
+        return None
+    priced_keys: set[str] = set()
+    tiers = definition.get("pricingTiers") or definition.get("pricing_tiers") or []
+    if tiers:
+        for tier in tiers:
+            prices = tier.get("prices") or {}
+            for key, value in prices.items():
+                if value is not None:
+                    priced_keys.add(str(key))
+    else:
+        prices = definition.get("prices") or {}
+        for key, value in prices.items():
+            if value is not None:
+                priced_keys.add(str(key))
+        if definition.get("inputPrice") is not None:
+            priced_keys.add("input")
+        if definition.get("outputPrice") is not None:
+            priced_keys.add("output")
+    return priced_keys
 
 
 class PaperRunBudget:
@@ -249,6 +317,7 @@ class PaperRunBudget:
         pricing_snapshot: dict[str, Any] | None = None,
         pricing_load_reason: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        arm_wall_timer: bool | None = None,
     ) -> None:
         self.max_wall_seconds: float | None = (
             float(max_wall_seconds) if max_wall_seconds is not None else None
@@ -258,6 +327,9 @@ class PaperRunBudget:
         )
         self.run_kind: str = run_kind
         self._clock = clock
+        self._arm_wall_timer: bool = (
+            (clock is time.monotonic) if arm_wall_timer is None else bool(arm_wall_timer)
+        )
         self.started_at: float = clock()
         self.pricing_snapshot: dict[str, Any] | None = pricing_snapshot
         self._lock = threading.Lock()
@@ -270,6 +342,8 @@ class PaperRunBudget:
         self._sentry_reported: bool = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._sync_callbacks: set[Callable[[], None]] = set()
+        self._wall_timer: threading.Timer | None = None
+        self._closed: bool = False
 
         if self.max_cost_usd is not None and self.pricing_snapshot is None:
             self._warn_pricing_unavailable_locked(
@@ -308,6 +382,89 @@ class PaperRunBudget:
             pricing_load_reason=load_reason,
             clock=clock,
         )
+
+    @classmethod
+    async def from_env_async(
+        cls,
+        *,
+        run_kind: str = "chat",
+        pricing_snapshot: Any = _UNSET,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> "PaperRunBudget":
+        """Build a paper budget without blocking the event loop on cold snapshot DB reads."""
+        from src.lib.openai_agents.config import (
+            get_cost_pricing_snapshot_id,
+            get_paper_run_max_cost_usd,
+            get_paper_run_max_wall_seconds,
+        )
+
+        max_wall_seconds = get_paper_run_max_wall_seconds()
+        max_cost_usd = get_paper_run_max_cost_usd()
+        resolved_snapshot: dict[str, Any] | None = None
+        load_reason: str | None = None
+        if max_cost_usd is not None:
+            if pricing_snapshot is _UNSET:
+                snapshot_id = get_cost_pricing_snapshot_id()
+                if not snapshot_id:
+                    resolved_snapshot, load_reason = None, "no_pricing_snapshot_configured"
+                else:
+                    cached = _get_cached_pricing_snapshot(snapshot_id)
+                    if cached is not None:
+                        resolved_snapshot, load_reason = cached, None
+                    else:
+                        resolved_snapshot, load_reason = await asyncio.to_thread(
+                            _load_configured_pricing_snapshot
+                        )
+            else:
+                resolved_snapshot = pricing_snapshot
+                if resolved_snapshot is None:
+                    load_reason = "no_pricing_snapshot"
+        return cls(
+            max_wall_seconds=max_wall_seconds,
+            max_cost_usd=max_cost_usd,
+            run_kind=run_kind,
+            pricing_snapshot=resolved_snapshot,
+            pricing_load_reason=load_reason,
+            clock=clock,
+        )
+
+    def _sentry_metrics_locked(self) -> dict[str, Any]:
+        return {
+            "model_calls_recorded": self._model_calls_recorded,
+            "unpriced_calls": self._unpriced_calls,
+            "max_wall_seconds": self.max_wall_seconds,
+            "max_cost_usd": (
+                float(self.max_cost_usd) if self.max_cost_usd is not None else None
+            ),
+        }
+
+    def start_wall_timer(self) -> None:
+        """Arm the active paper-wide wall-clock deadline timer if enabled."""
+        if not self._arm_wall_timer or self.max_wall_seconds is None:
+            return
+        with self._lock:
+            if self._closed or self._exceeded is not None or self._wall_timer is not None:
+                return
+            remaining = max(0.0, self.max_wall_seconds - self.elapsed_seconds)
+            timer = threading.Timer(remaining, self._on_wall_timer_expired)
+            timer.daemon = True
+            self._wall_timer = timer
+        timer.start()
+
+    def _on_wall_timer_expired(self) -> None:
+        with self._lock:
+            if self._closed or self._exceeded is not None:
+                return
+        self.trip_wall_clock_if_expired()
+
+    def close(self) -> None:
+        """Stop the active wall-clock timer when the paper scope finishes."""
+        with self._lock:
+            self._closed = True
+            timer = self._wall_timer
+            self._wall_timer = None
+        if timer is not None:
+            timer.cancel()
 
     @property
     def elapsed_seconds(self) -> float:
@@ -393,6 +550,10 @@ class PaperRunBudget:
         exc: PaperRunBudgetExceededError,
         tasks: list[asyncio.Task[Any]],
         callbacks: list[Callable[[], None]],
+        *,
+        exclude_task: asyncio.Task[Any] | None,
+        should_report_sentry: bool,
+        sentry_metrics: Mapping[str, Any],
     ) -> None:
         try:
             current_task = asyncio.current_task()
@@ -400,7 +561,7 @@ class PaperRunBudget:
             current_task = None
 
         for task in tasks:
-            if task is current_task or task.done():
+            if task is current_task or task is exclude_task or task.done():
                 continue
             try:
                 loop = task.get_loop()
@@ -418,7 +579,12 @@ class PaperRunBudget:
                     extra={"sentry_skip_event": True},
                 )
 
-        report_paper_run_budget_exceeded(exc, budget=self)
+        if should_report_sentry:
+            _emit_sanitized_sentry_event(
+                exc,
+                run_kind=self.run_kind,
+                metrics=sentry_metrics,
+            )
 
     def _trip(
         self,
@@ -427,6 +593,7 @@ class PaperRunBudget:
         limit: float,
         observed: float,
         elapsed: float,
+        exclude_task: asyncio.Task[Any] | None = None,
     ) -> PaperRunBudgetExceededError:
         with self._lock:
             if self._exceeded is not None:
@@ -440,9 +607,24 @@ class PaperRunBudget:
                 elapsed_seconds=elapsed,
             )
             self._exceeded = exc
+            should_report_sentry = not self._sentry_reported
+            self._sentry_reported = True
+            setattr(exc, "_ai_curation_sentry_captured", True)
+            sentry_metrics = self._sentry_metrics_locked()
             tasks = list(self._tasks)
             callbacks = list(self._sync_callbacks)
-        self._cancel_siblings_and_report(exc, tasks, callbacks)
+            timer = self._wall_timer
+            self._wall_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._cancel_siblings_and_report(
+            exc,
+            tasks,
+            callbacks,
+            exclude_task=exclude_task,
+            should_report_sentry=should_report_sentry,
+            sentry_metrics=sentry_metrics,
+        )
         return exc
 
     def check_before_admit(self) -> None:
@@ -468,8 +650,23 @@ class PaperRunBudget:
                 elapsed=elapsed,
             )
 
+    def check_wall_clock(self) -> None:
+        """Raise immediately if exceeded or if live elapsed time crossed max_wall_seconds."""
+        with self._lock:
+            if self._exceeded is not None:
+                raise self._exceeded
+        if self.max_wall_seconds is not None:
+            elapsed = self.elapsed_seconds
+            if elapsed >= self.max_wall_seconds:
+                raise self._trip(
+                    limit_type="wall_clock",
+                    limit=self.max_wall_seconds,
+                    observed=elapsed,
+                    elapsed=elapsed,
+                )
+
     def trip_wall_clock_if_expired(self) -> PaperRunBudgetExceededError | None:
-        """Trip the wall-clock limit when an in-flight call's deadline expires."""
+        """Trip the wall-clock limit when an in-flight call or timer deadline expires."""
         with self._lock:
             if self._exceeded is not None:
                 return self._exceeded
@@ -492,21 +689,25 @@ class PaperRunBudget:
         token_usage: TokenUsage,
         effective_service_tier: str | None = None,
         timestamp: datetime | None = None,
+        exclude_task: asyncio.Task[Any] | None = None,
     ) -> None:
         """Accumulate live estimated USD spend from one completed model call."""
         if token_usage.status == "missing":
             return
 
         with self._lock:
-            if request_id is not None:
-                if request_id in self._recorded_request_ids:
-                    return
-                self._recorded_request_ids.add(request_id)
-            self._model_calls_recorded += 1
+            if request_id is not None and request_id in self._recorded_request_ids:
+                return
             max_cost = self.max_cost_usd
             snapshot = self.pricing_snapshot
 
         if max_cost is None:
+            with self._lock:
+                if request_id is not None:
+                    if request_id in self._recorded_request_ids:
+                        return
+                    self._recorded_request_ids.add(request_id)
+                self._model_calls_recorded += 1
             return
 
         if snapshot is None:
@@ -519,11 +720,12 @@ class PaperRunBudget:
                 )
             return
 
+        effective_timestamp = timestamp or datetime.now(timezone.utc)
         valuation = value_usage(
             token_usage,
             provider=provider,
             model=model,
-            timestamp=timestamp or datetime.now(timezone.utc),
+            timestamp=effective_timestamp,
             snapshot=snapshot,
             effective_service_tier=effective_service_tier,
         )
@@ -531,28 +733,57 @@ class PaperRunBudget:
             valuation.get("estimate_unavailable_reason") == "missing_usage_type_price"
             and token_usage.input_tokens is not None
             and token_usage.output_tokens is not None
-            and (
-                token_usage.cache_read_tokens is None
-                or token_usage.cache_write_tokens is None
-                or token_usage.reasoning_tokens is None
-            )
         ):
-            normalized_usage = TokenUsage(
-                input_tokens=token_usage.input_tokens,
-                output_tokens=token_usage.output_tokens,
-                total_tokens=token_usage.total_tokens,
-                cache_read_tokens=token_usage.cache_read_tokens or 0,
-                cache_write_tokens=token_usage.cache_write_tokens or 0,
-                reasoning_tokens=token_usage.reasoning_tokens or 0,
-            )
-            valuation = value_usage(
-                normalized_usage,
+            priced_keys = _catalog_priced_bucket_keys(
+                snapshot,
                 provider=provider,
                 model=model,
-                timestamp=timestamp or datetime.now(timezone.utc),
-                snapshot=snapshot,
-                effective_service_tier=effective_service_tier,
+                timestamp=effective_timestamp,
             )
+            if priced_keys is not None and "input" in priced_keys and "output" in priced_keys:
+                # Only zero ABSENT (None) optional sub-buckets whose price key does
+                # not exist in this model's catalog (e.g., OpenAI omitting cache writes
+                # when no input_cache_creation price exists). Never zero a nonzero
+                # reported count or a separately priced bucket.
+                norm_cache_read = (
+                    0
+                    if token_usage.cache_read_tokens is None
+                    and "input_cached_tokens" not in priced_keys
+                    else token_usage.cache_read_tokens
+                )
+                norm_cache_write = (
+                    0
+                    if token_usage.cache_write_tokens is None
+                    and "input_cache_creation" not in priced_keys
+                    else token_usage.cache_write_tokens
+                )
+                norm_reasoning = (
+                    0
+                    if token_usage.reasoning_tokens is None
+                    and "output_reasoning_tokens" not in priced_keys
+                    else token_usage.reasoning_tokens
+                )
+                if (
+                    norm_cache_read != token_usage.cache_read_tokens
+                    or norm_cache_write != token_usage.cache_write_tokens
+                    or norm_reasoning != token_usage.reasoning_tokens
+                ):
+                    normalized_usage = TokenUsage(
+                        input_tokens=token_usage.input_tokens,
+                        output_tokens=token_usage.output_tokens,
+                        total_tokens=token_usage.total_tokens,
+                        cache_read_tokens=norm_cache_read,
+                        cache_write_tokens=norm_cache_write,
+                        reasoning_tokens=norm_reasoning,
+                    )
+                    valuation = value_usage(
+                        normalized_usage,
+                        provider=provider,
+                        model=model,
+                        timestamp=effective_timestamp,
+                        snapshot=snapshot,
+                        effective_service_tier=effective_service_tier,
+                    )
 
         raw_cost = valuation.get("cost")
         parsed_cost: Decimal | None = None
@@ -567,6 +798,11 @@ class PaperRunBudget:
         trip_args: tuple[float, float, float] | None = None
         with self._lock:
             if parsed_cost is not None:
+                if request_id is not None:
+                    if request_id in self._recorded_request_ids:
+                        return
+                    self._recorded_request_ids.add(request_id)
+                self._model_calls_recorded += 1
                 self._spent_usd += parsed_cost
             else:
                 self._unpriced_calls += 1
@@ -586,6 +822,7 @@ class PaperRunBudget:
                 limit=limit_val,
                 observed=observed_val,
                 elapsed=elapsed_val,
+                exclude_task=exclude_task,
             )
 
 
@@ -616,6 +853,7 @@ def paper_run_budget_scope(
     run_kind: str = "chat",
 ) -> Iterator[PaperRunBudget | None]:
     """Bind a per-paper safety budget unless a benchmark cell budget owns this run."""
+    owns_budget = False
     if budget is None:
         if is_benchmark_provider_budget_active():
             yield None
@@ -625,11 +863,15 @@ def paper_run_budget_scope(
             yield existing
             return
         budget = PaperRunBudget.from_env(run_kind=run_kind)
+        owns_budget = True
+        budget.start_wall_timer()
     token = _active_paper_run_budget.set(budget)
     try:
         yield budget
     finally:
         _active_paper_run_budget.reset(token)
+        if owns_budget:
+            budget.close()
 
 
 def admit_paper_run_budget() -> None:
@@ -642,28 +884,33 @@ def admit_paper_run_budget() -> None:
 
 
 def raise_if_paper_run_budget_exceeded() -> None:
-    """Re-raise the terminal budget failure if the active paper run tripped."""
+    """Re-raise the terminal budget failure if the active paper run tripped or expired."""
     if is_benchmark_provider_budget_active():
         return
     budget = _active_paper_run_budget.get()
     if budget is not None:
-        exceeded = budget.exceeded_error
-        if exceeded is not None:
-            raise exceeded
+        budget.check_wall_clock()
 
 
 def paper_run_budget_error(
     error: BaseException | None,
 ) -> PaperRunBudgetExceededError | None:
-    """Extract a ``PaperRunBudgetExceededError`` from an exception chain or active budget."""
+    """Extract a ``PaperRunBudgetExceededError`` from an explicit chain or budget cancellation.
+
+    Never converts unrelated exceptions (such as persistence/DB errors) into
+    a budget failure solely because an ambient budget tripped concurrently.
+    """
     seen: set[int] = set()
     current = error
+    saw_cancelled = error is None
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, PaperRunBudgetExceededError):
             return current
+        if isinstance(current, asyncio.CancelledError):
+            saw_cancelled = True
         current = current.__cause__ or current.__context__
-    if not is_benchmark_provider_budget_active():
+    if saw_cancelled and not is_benchmark_provider_budget_active():
         budget = _active_paper_run_budget.get()
         if budget is not None:
             return budget.exceeded_error
@@ -695,6 +942,7 @@ def record_paper_run_measurement_usage(
     raw_usage: Any = None,
     sdk_normalized_usage: bool = False,
     usage: Mapping[str, Any] | None = None,
+    exclude_task: asyncio.Task[Any] | None = None,
 ) -> None:
     """Feed usage from ``MeasuredModel.record_outcome`` into the active paper budget."""
     if is_benchmark_provider_budget_active():
@@ -723,6 +971,7 @@ def record_paper_run_measurement_usage(
         model=measurement.get("model"),
         token_usage=token_usage,
         effective_service_tier=measurement.get("effective_service_tier"),
+        exclude_task=exclude_task,
     )
 
 
@@ -763,8 +1012,48 @@ def record_paper_run_provider_usage(record: Any) -> None:
     )
 
 
+def record_paper_run_quick_check_usage(
+    *,
+    provider: str,
+    model: str,
+    usage_totals: Mapping[str, Any] | None,
+    request_id: str | None = None,
+) -> None:
+    """Feed shadow quick-check usage into the active paper budget."""
+    if is_benchmark_provider_budget_active() or not isinstance(usage_totals, Mapping):
+        return
+    budget = _active_paper_run_budget.get()
+    if budget is None:
+        return
+    input_tokens = usage_totals.get("input")
+    output_tokens = usage_totals.get("output")
+    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+        return
+    token_usage = TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=input_tokens + output_tokens,
+        cache_read_tokens=(
+            usage_totals.get("cached_input")
+            if isinstance(usage_totals.get("cached_input"), int)
+            else None
+        ),
+        cache_write_tokens=(
+            usage_totals.get("cache_write_input")
+            if isinstance(usage_totals.get("cache_write_input"), int)
+            else None
+        ),
+    )
+    budget.record_usage(
+        request_id=request_id,
+        provider=provider,
+        model=model,
+        token_usage=token_usage,
+    )
+
+
 async def guarded_paper_budget_await(factory: Callable[[], Awaitable[Any]]) -> Any:
-    """Enforce the active paper wall-clock limit without constructing inner coroutines on rejection."""
+    """Enforce the active paper wall-clock limit and track the awaiting task."""
     if is_benchmark_provider_budget_active():
         return await factory()
     budget = _active_paper_run_budget.get()
@@ -772,18 +1061,19 @@ async def guarded_paper_budget_await(factory: Callable[[], Awaitable[Any]]) -> A
         return await factory()
     budget.check_before_admit()
     remaining = budget.remaining_wall_seconds()
-    if remaining is None:
-        return await factory()
-    deadline = asyncio.timeout(remaining)
-    try:
-        async with deadline:
+    with budget.track_current_task():
+        if remaining is None:
             return await factory()
-    except TimeoutError:
-        if deadline.expired():
-            exc = budget.trip_wall_clock_if_expired()
-            if exc is not None:
-                raise exc from None
-        raise
+        deadline = asyncio.timeout(remaining)
+        try:
+            async with deadline:
+                return await factory()
+        except TimeoutError:
+            if deadline.expired():
+                exc = budget.trip_wall_clock_if_expired()
+                if exc is not None:
+                    raise exc from None
+            raise
 
 
 P = ParamSpec("P")
