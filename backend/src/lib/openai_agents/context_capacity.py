@@ -409,12 +409,14 @@ class NativeCapacityRequest:
     """Pinned SDK wire construction plus the official token-count/compact APIs."""
 
     def __init__(self, model, settings, *, instructions, tools, output_schema, handoffs,
-                 previous_response_id=None, conversation_id=None, prompt=None, compact_call=None):
+                 previous_response_id=None, conversation_id=None, prompt=None, compact_call=None,
+                 run_developer_context=None):
         from .model_context_view import ContextRecoveryError
         from src.lib.config.models_loader import get_model
         from .config import get_agent_context_capacity_headroom_tokens, get_agent_model_capacity_overrides
         self.model = model
         self.client = model._get_client()
+        self.run_developer_context = run_developer_context
         self.kwargs = dict(system_instructions=instructions, model_settings=settings,
             tools=tools, output_schema=output_schema, handoffs=handoffs,
             previous_response_id=previous_response_id, conversation_id=conversation_id, prompt=prompt)
@@ -458,7 +460,12 @@ class NativeCapacityRequest:
     def _wire(self, items):
         from openai import Omit, NotGiven
         from .model_context_view import ContextRecoveryError
-        wire = self.model._build_response_create_kwargs(input=self.prepare_input(items), **self.kwargs)
+        wire_items = self.prepare_input(items)
+        if self.run_developer_context:
+            from .stable_prompts import inject_run_developer_context
+
+            wire_items = inject_run_developer_context(wire_items, self.run_developer_context)
+        wire = self.model._build_response_create_kwargs(input=wire_items, **self.kwargs)
         extra = wire.get("extra_body") or {}
         if not isinstance(extra, dict):
             raise ContextRecoveryError("Responses extra_body must be a mapping.")

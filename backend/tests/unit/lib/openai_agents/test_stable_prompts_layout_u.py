@@ -960,3 +960,134 @@ def test_append_and_get_run_developer_context_helpers():
     append_run_developer_context(agent, "Part 1")
     append_run_developer_context(agent, "Part 2")
     assert get_run_developer_context(agent) == "Part 1\n\nPart 2"
+
+
+# ---------------------------------------------------------------------------
+# Native OpenAI capacity counting & compaction with Layout U context
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_native_capacity_request_accounts_for_run_developer_context_without_compacting_it(
+    monkeypatch,
+):
+    from agents.models.openai_responses import OpenAIResponsesModel
+    from src.lib.openai_agents.context_capacity import ContextCapacityPolicy, NativeCapacityRequest
+
+    # Tight model capacity so items alone fit under input_limit (500 - 100 = 400 bytes),
+    # while items + run_developer_context exceed input_limit and force token counting.
+    monkeypatch.setenv(
+        "AGENT_MODEL_CAPACITY_OVERRIDES_JSON",
+        json.dumps(
+            {
+                "gpt-capacity-test": {
+                    "context_window_tokens": 600,
+                    "max_input_tokens": 500,
+                    "max_output_tokens": 100,
+                }
+            }
+        ),
+    )
+    monkeypatch.setenv("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", "100")
+
+    count_bodies: list[dict] = []
+    compact_inputs: list[list] = []
+
+    async def fake_count(**body):
+        count_bodies.append(body)
+        return SimpleNamespace(input_tokens=250)
+
+    async def fake_compact(items, *, model, instructions):
+        compact_inputs.append(list(items))
+        return SimpleNamespace(output=[{"type": "compaction", "encrypted_content": "opaque"}])
+
+    fake_client = SimpleNamespace(
+        responses=SimpleNamespace(
+            input_tokens=SimpleNamespace(count=fake_count),
+        )
+    )
+    responses_model = OpenAIResponsesModel(model="gpt-capacity-test", openai_client=fake_client)
+    setattr(responses_model, "_agr_provider_id", "openai")
+
+    large_doc_context = "Document outline: " + ("X" * 450)
+    user_items = [{"role": "user", "content": "Extract genes."}]
+
+    without_ctx = NativeCapacityRequest(
+        responses_model,
+        ModelSettings(),
+        instructions="Static instructions.",
+        tools=[],
+        output_schema=None,
+        handoffs=[],
+        compact_call=fake_compact,
+    )
+    with_ctx = NativeCapacityRequest(
+        responses_model,
+        ModelSettings(),
+        instructions="Static instructions.",
+        tools=[],
+        output_schema=None,
+        handoffs=[],
+        compact_call=fake_compact,
+        run_developer_context=large_doc_context,
+    )
+
+    # Without run_developer_context, user_items alone provably fit under 400 bytes.
+    assert without_ctx.provable_fit_bytes(user_items) is not None
+    # With run_developer_context, provable_fit_bytes accounts for the injected developer item
+    # and refuses to skip token counting.
+    assert with_ctx.provable_fit_bytes(user_items) is None
+
+    # count() sends the Layout U injected developer message to responses.input_tokens.count.
+    assert await with_ctx.count(user_items) == 250
+    assert count_bodies[-1]["input"] == [
+        {"role": "user", "content": "Extract genes."},
+        {"role": "developer", "content": large_doc_context},
+    ]
+
+    # compact() never passes the synthetic Layout U developer item to /compact.
+    compacted = await with_ctx.compact(user_items)
+    assert compacted == [{"type": "compaction", "encrypted_content": "opaque"}]
+    assert compact_inputs == [user_items]
+
+    # End-to-end through MeasuredModel + ContextCapacityPolicy:
+    # count sees run_developer_context once, policy.last_input stays canonical (no synthetic
+    # developer item), and the outbound inner model call receives it exactly once.
+    outbound_calls: list[dict] = []
+
+    async def fake_inner_get_response(system_instructions, input, *args, **kwargs):
+        outbound_calls.append({"instructions": system_instructions, "input": input})
+        return ModelResponse(output=[], usage=Usage(), response_id="resp-cap-1")
+
+    responses_model.get_response = fake_inner_get_response
+    agent = StablePromptAgent(
+        name="Extractor",
+        instructions="Static instructions.",
+        run_developer_context=large_doc_context,
+    )
+    policy = ContextCapacityPolicy()
+    wrapped = MeasuredModel(responses_model, agent=agent, provider_hint="openai", context_policy=policy)
+
+    count_bodies.clear()
+    await wrapped.get_response(
+        "Static instructions.",
+        "Extract genes.",
+        ModelSettings(),
+        [],
+        None,
+        [],
+        None,
+    )
+
+    assert len(count_bodies) == 1
+    assert count_bodies[0]["input"] == [
+        {"role": "user", "content": "Extract genes."},
+        {"role": "developer", "content": large_doc_context},
+    ]
+    assert policy.last_input == [{"role": "user", "content": "Extract genes."}]
+    assert len(outbound_calls) == 1
+    assert outbound_calls[0]["instructions"] == "Static instructions."
+    assert outbound_calls[0]["input"] == [
+        {"role": "user", "content": "Extract genes."},
+        {"role": "developer", "content": large_doc_context},
+    ]

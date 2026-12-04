@@ -143,9 +143,6 @@ class DocumentHierarchyAnalyzer:
                 if first_pdf_context is None and context_text:
                     first_pdf_context = context_text
 
-        if first_pdf_context is not None:
-            return first_pdf_context
-
         # Second pass: Fall back to developer input / instructions content check
         for obs in observations:
             if obs.get("type") != "GENERATION":
@@ -155,7 +152,7 @@ class DocumentHierarchyAnalyzer:
             if cls._has_document_context(context_text):
                 return context_text
 
-        return None
+        return first_pdf_context
 
     @classmethod
     def _extract_document_name(cls, instructions: str) -> Optional[str]:

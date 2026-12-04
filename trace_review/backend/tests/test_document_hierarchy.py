@@ -186,6 +186,34 @@ File 1 of 1: {name} (main paper, PDF, 1 chunks, chunks 0 to 0)
         self.assertEqual(result["structure_type"], "hierarchy")
         self.assertEqual(result["top_level_sections"], ["Materials and Methods", "Results", "Sheet1"])
 
+    def test_pass2_finds_document_structure_when_earlier_pdf_tool_observation_lacks_it(self):
+        observations = [
+            {
+                "type": "GENERATION",
+                "metadata": {
+                    "instructions": "Static PDF specialist instructions without outline.",
+                    "tools": [{"name": "search_document"}],
+                },
+                "input": [{"role": "user", "content": "Warmup turn."}],
+            },
+            {
+                "type": "GENERATION",
+                "metadata": {
+                    "instructions": "Static instructions without tool metadata.",
+                },
+                "input": [
+                    {"role": "user", "content": "Extract genes."},
+                    {"role": "developer", "content": OUTLINE},
+                ],
+            },
+        ]
+        result = DocumentHierarchyAnalyzer.analyze({}, observations)
+
+        self.assertTrue(result["found"])
+        self.assertEqual(result["document_name"], "paper.pdf")
+        self.assertEqual(result["structure_type"], "hierarchy")
+        self.assertEqual(result["top_level_sections"], ["Materials and Methods", "Results", "Sheet1"])
+
 
 if __name__ == "__main__":
     unittest.main()

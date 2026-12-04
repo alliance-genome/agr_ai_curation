@@ -1273,7 +1273,8 @@ class MeasuredModel(Model):
         measurement["tool_surface"] = surface.summary()
 
     async def _prepare_context(self, instructions, input, settings, tools, output_schema, handoffs,
-                               previous_response_id, conversation_id, prompt):
+                               previous_response_id, conversation_id, prompt,
+                               *, run_developer_context: str | None = None):
         from .context_capacity import NativeCapacityRequest
         from .context_compaction import native_compaction_settings
         from .model_context_view import ContextRecoveryError
@@ -1302,7 +1303,8 @@ class MeasuredModel(Model):
             )
         request = NativeCapacityRequest(self._inner, settings, instructions=instructions, tools=tools,
             output_schema=output_schema, handoffs=handoffs, previous_response_id=previous_response_id,
-            conversation_id=conversation_id, prompt=prompt, compact_call=compact)
+            conversation_id=conversation_id, prompt=prompt, compact_call=compact,
+            run_developer_context=run_developer_context)
         items = [{"role": "user", "content": input}] if isinstance(input, str) else input
         from .extraction_trace_events import write_extraction_trace_event
         try:
@@ -1388,7 +1390,8 @@ class MeasuredModel(Model):
             conversation_id=conversation_id,
         )
         input, model_settings = await self._prepare_context(system_instructions, input, model_settings,
-            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt)
+            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt,
+            run_developer_context=run_developer_context)
         system_instructions, input = self._apply_run_developer_context(
             system_instructions,
             input,
@@ -1481,7 +1484,8 @@ class MeasuredModel(Model):
             conversation_id=conversation_id,
         )
         input, model_settings = await self._prepare_context(system_instructions, input, model_settings,
-            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt)
+            tools, output_schema, handoffs, previous_response_id, conversation_id, prompt,
+            run_developer_context=run_developer_context)
         system_instructions, input = self._apply_run_developer_context(
             system_instructions,
             input,

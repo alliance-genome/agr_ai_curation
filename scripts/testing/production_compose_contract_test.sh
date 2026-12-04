@@ -183,7 +183,7 @@ host_overrides=(
   PACKAGE_RUNNER_RESPONSE_MAX_BYTES=65536
   BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.25
   AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=12000
-  STABLE_PROMPTS_LAYOUT_U_ENABLED=false
+  STABLE_PROMPTS_LAYOUT_U_ENABLED=true
   LANGFUSE_TIMEOUT=13
   CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS=8.5
   WEAVIATE_CHUNK_FETCH_PAGE_SIZE=60
@@ -578,7 +578,7 @@ settings = (
     ("PACKAGE_RUNNER_RESPONSE_MAX_BYTES", ("backend", "benchmark_worker"), "8388608", "131072", "65536"),
     ("BATCH_CANCEL_POLL_INTERVAL_SECONDS", ("backend",), "1", "0.5", "0.25"),
     ("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", ("backend", "benchmark_worker"), "20000", "11000", "12000"),
-    ("STABLE_PROMPTS_LAYOUT_U_ENABLED", ("backend", "benchmark_worker"), "true", "false", "false"),
+    ("STABLE_PROMPTS_LAYOUT_U_ENABLED", ("backend", "benchmark_worker"), "true", "false", "true"),
     ("LANGFUSE_TIMEOUT", ("backend", "benchmark_worker"), "5", "9", "13"),
     ("WEAVIATE_CHUNK_FETCH_PAGE_SIZE", ("backend", "benchmark_worker"), "250", "40", "60"),
     ("VITE_QUERY_STALE_TIME_MS", ("frontend",), "30000", "7500", "12000"),
