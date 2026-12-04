@@ -1,8 +1,9 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
 import {
   Alert,
   Button,
+  Chip,
   Dialog,
   DialogActions,
   DialogContent,
@@ -13,32 +14,57 @@ import {
   Typography,
 } from '@mui/material'
 
-import {
-  CurationWorkspaceRequestError,
-  findDocumentReference,
-  linkDocumentReference,
-  unlinkDocumentReference,
-} from '@/features/curation/services/curationWorkspaceService'
+import { CurationWorkspaceRequestError } from '@/features/curation/services/curationWorkspaceService'
 import type {
-  CurationDocumentRef,
   CurationDocumentReferenceResult,
+  CurationDocumentReferenceSource,
 } from '@/features/curation/types'
-import type { DocumentSourceProviderMetadata } from '@/services/weaviate'
+import {
+  ApiHttpError,
+  type DocumentSourceProviderMetadata,
+} from '@/services/weaviate'
+import {
+  formatExternalIdsText,
+  resolveProviderShortLabelFromMetadata,
+} from '@/utils/documentSourcePresentation'
+
+export interface DocumentReferenceTarget {
+  title?: string | null
+  filename?: string | null
+  reference_curie?: string | null
+  reference_source?: CurationDocumentReferenceSource | null
+}
+
+export interface DocumentReferenceActions {
+  find: (identifier: string) => Promise<CurationDocumentReferenceResult>
+  link: (identifier: string) => Promise<CurationDocumentReferenceResult>
+  unlink: () => Promise<CurationDocumentReferenceResult>
+}
 
 export interface DocumentReferenceControlProps {
-  document: CurationDocumentRef
+  actions: DocumentReferenceActions
+  disabled?: boolean
+  document: DocumentReferenceTarget
   importEnabled: boolean
   onChanged: () => Promise<void> | void
   onRetrySource?: () => void
   presentation: DocumentSourceProviderMetadata | null
-  sessionId: string
   sourceCheckFailed?: boolean
+  variant?: 'inline' | 'header-action'
 }
 
 const REFRESH_FAILED_MESSAGE = 'Saved, but the screen did not refresh. Reload this page.'
+const CONFLICT_REFRESH_FAILED_MESSAGE =
+  'This paper changed elsewhere, and the screen could not refresh. Reload this page.'
 
 function isOutOfDate(error: unknown): boolean {
-  return error instanceof CurationWorkspaceRequestError && error.status === 409
+  if (error instanceof CurationWorkspaceRequestError) {
+    return error.status === 409
+  }
+  if (error instanceof ApiHttpError) {
+    return error.httpStatus === 409
+  }
+  return false
 }
 
 function errorMessage(error: unknown): string {
@@ -46,13 +72,14 @@ function errorMessage(error: unknown): string {
 }
 
 function ComparedPaper({ heading, lines }: { heading: string; lines: Array<string | null | undefined> }) {
+  const visibleLines = lines.filter((line): line is string => Boolean(line))
   return (
     <Stack spacing={0.25} sx={{ flex: 1, minWidth: 0 }}>
       <Typography variant="overline" sx={{ color: 'text.secondary', lineHeight: 1.4 }}>
         {heading}
       </Typography>
-      {lines.filter(Boolean).map((line) => (
-        <Typography key={line} variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+      {visibleLines.map((line, index) => (
+        <Typography key={`${index}-${line}`} variant="body2" sx={{ overflowWrap: 'anywhere' }}>
           {line}
         </Typography>
       ))}
@@ -61,17 +88,18 @@ function ComparedPaper({ heading, lines }: { heading: string; lines: Array<strin
 }
 
 interface LinkDialogProps {
-  document: CurationDocumentRef
+  actions: DocumentReferenceActions
+  document: DocumentReferenceTarget
   label: string
   onCancel: () => void
   onLinked: () => void
   onOutOfDate: () => void
   open: boolean
   presentation: DocumentSourceProviderMetadata | null
-  sessionId: string
 }
 
 function LinkDialog({
+  actions,
   document,
   label,
   onCancel,
@@ -79,14 +107,21 @@ function LinkDialog({
   onOutOfDate,
   open,
   presentation,
-  sessionId,
 }: LinkDialogProps) {
   const [identifier, setIdentifier] = useState('')
   const [found, setFound] = useState<CurationDocumentReferenceResult | null>(null)
   const [foundIdentifier, setFoundIdentifier] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [isBusy, setIsBusy] = useState(false)
+  const mountedRef = useRef(true)
   const examples = presentation?.identifierExamples?.join(', ')
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const handleFind = useCallback(async (event: FormEvent) => {
     event.preventDefault()
@@ -98,7 +133,10 @@ function LinkDialog({
     setError(null)
     setFound(null)
     try {
-      const result = await findDocumentReference(sessionId, trimmed)
+      const result = await actions.find(trimmed)
+      if (!mountedRef.current) {
+        return
+      }
       if (result.status === 'found') {
         setFound(result)
         setFoundIdentifier(trimmed)
@@ -106,37 +144,52 @@ function LinkDialog({
         setError(result.message)
       }
     } catch (findError) {
+      if (!mountedRef.current) {
+        return
+      }
       setError(errorMessage(findError))
       if (isOutOfDate(findError)) {
         onOutOfDate()
       }
     } finally {
-      setIsBusy(false)
+      if (mountedRef.current) {
+        setIsBusy(false)
+      }
     }
-  }, [identifier, isBusy, onOutOfDate, sessionId])
+  }, [actions, identifier, isBusy, onOutOfDate])
 
   const handleConfirm = useCallback(async () => {
     setIsBusy(true)
     setError(null)
     try {
       // Save exactly the identifier whose paper the curator is looking at.
-      const result = await linkDocumentReference(sessionId, foundIdentifier)
+      const result = await actions.link(foundIdentifier)
       if (result.status === 'linked') {
+        // Always notify the caller after a committed link so caches and other tabs
+        // stay synchronized even if this modal unmounted while the PUT was in flight.
         onLinked()
+        return
+      }
+      if (!mountedRef.current) {
         return
       }
       setFound(null)
       setError(result.message)
     } catch (linkError) {
-      setFound(null)
-      setError(errorMessage(linkError))
       if (isOutOfDate(linkError)) {
         onOutOfDate()
       }
+      if (!mountedRef.current) {
+        return
+      }
+      setFound(null)
+      setError(errorMessage(linkError))
     } finally {
-      setIsBusy(false)
+      if (mountedRef.current) {
+        setIsBusy(false)
+      }
     }
-  }, [foundIdentifier, onLinked, onOutOfDate, sessionId])
+  }, [actions, foundIdentifier, onLinked, onOutOfDate])
 
   return (
     <Dialog fullWidth maxWidth="sm" onClose={isBusy ? undefined : onCancel} open={open}>
@@ -164,7 +217,7 @@ function LinkDialog({
             />
             <Button
               disabled={isBusy || identifier.trim() === ''}
-              sx={{ alignSelf: 'flex-start', height: 40 }}
+              sx={{ alignSelf: 'flex-start', height: 40, whiteSpace: 'nowrap', flexShrink: 0 }}
               type="submit"
               variant="outlined"
             >
@@ -182,7 +235,11 @@ function LinkDialog({
                 />
                 <ComparedPaper
                   heading={`Found in ${label}`}
-                  lines={[found.reference_title, found.reference_curie]}
+                  lines={[
+                    found.reference_title,
+                    found.reference_curie,
+                    formatExternalIdsText(found.external_ids),
+                  ]}
                 />
               </Stack>
             </Stack>
@@ -190,11 +247,16 @@ function LinkDialog({
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button disabled={isBusy} onClick={onCancel}>
+        <Button disabled={isBusy} onClick={onCancel} sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
           Cancel
         </Button>
         {found ? (
-          <Button disabled={isBusy} onClick={() => void handleConfirm()} variant="contained">
+          <Button
+            disabled={isBusy}
+            onClick={() => void handleConfirm()}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            variant="contained"
+          >
             Link this paper
           </Button>
         ) : null}
@@ -204,59 +266,229 @@ function LinkDialog({
 }
 
 export default function DocumentReferenceControl({
+  actions,
+  disabled = false,
   document,
   importEnabled,
   onChanged,
   onRetrySource,
   presentation,
-  sessionId,
   sourceCheckFailed = false,
+  variant = 'inline',
 }: DocumentReferenceControlProps) {
   const [dialog, setDialog] = useState<'link' | 'unlink' | null>(null)
   const [unlinkError, setUnlinkError] = useState<string | null>(null)
   const [isUnlinking, setIsUnlinking] = useState(false)
-  const [refreshFailed, setRefreshFailed] = useState(false)
+  const [refreshFailureReason, setRefreshFailureReason] = useState<'saved' | 'conflict' | null>(null)
+  const mountedRef = useRef(true)
   const label = presentation?.displayLabel ?? 'the literature source'
-  const reference = document.reference_curie
-  const canChange = importEnabled
+  const shortLabel = resolveProviderShortLabelFromMetadata(presentation)
+  const reference = document.reference_curie ?? null
+  const isImported = document.reference_source === 'imported'
+  const canChange = importEnabled && !isImported
+  const refreshFailureMessage =
+    refreshFailureReason === 'saved'
+      ? REFRESH_FAILED_MESSAGE
+      : refreshFailureReason === 'conflict'
+        ? CONFLICT_REFRESH_FAILED_MESSAGE
+        : null
 
-  // The change is already committed here, so a failed refresh must not read as a failed change.
-  const refreshHeader = useCallback(async () => {
-    setRefreshFailed(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Clear stale modal state if the document's reference state flips (e.g., after a 409 refresh).
+  useEffect(() => {
+    if (
+      (dialog === 'link' && (Boolean(reference) || isImported))
+      || (dialog === 'unlink' && (!reference || isImported))
+    ) {
+      setDialog(null)
+      setUnlinkError(null)
+    }
+  }, [dialog, isImported, reference])
+
+  // Distinguish post-commit refresh failures from rejected 409 conflict refreshes.
+  const refreshHeader = useCallback(async (reason: 'saved' | 'conflict') => {
+    if (mountedRef.current) {
+      setRefreshFailureReason(null)
+    }
     try {
       await onChanged()
     } catch {
-      setRefreshFailed(true)
+      if (mountedRef.current) {
+        setRefreshFailureReason(reason)
+      }
     }
   }, [onChanged])
 
   const handleLinked = useCallback(() => {
-    setDialog(null)
-    void refreshHeader()
+    if (mountedRef.current) {
+      setDialog(null)
+    }
+    void refreshHeader('saved')
   }, [refreshHeader])
 
   const handleOutOfDate = useCallback(() => {
-    void refreshHeader()
+    void refreshHeader('conflict')
   }, [refreshHeader])
 
   const handleUnlink = useCallback(async () => {
     setIsUnlinking(true)
     setUnlinkError(null)
     try {
-      await unlinkDocumentReference(sessionId)
-      setDialog(null)
-      void refreshHeader()
-    } catch (error) {
-      setUnlinkError(errorMessage(error))
-      if (isOutOfDate(error)) {
-        void refreshHeader()
+      await actions.unlink()
+      if (mountedRef.current) {
+        setDialog(null)
       }
+      // Always notify caches and other tabs after a committed unlink even if unmounted mid-DELETE.
+      void refreshHeader('saved')
+    } catch (error) {
+      if (isOutOfDate(error)) {
+        void refreshHeader('conflict')
+      }
+      if (!mountedRef.current) {
+        return
+      }
+      setUnlinkError(errorMessage(error))
     } finally {
-      setIsUnlinking(false)
+      if (mountedRef.current) {
+        setIsUnlinking(false)
+      }
     }
-  }, [refreshHeader, sessionId])
+  }, [actions, refreshHeader])
 
-  if (!reference && !canChange && !sourceCheckFailed) {
+  const dialogs = (
+    <>
+      {dialog === 'link' && !reference && !isImported ? (
+        <LinkDialog
+          actions={actions}
+          document={document}
+          label={label}
+          onCancel={() => setDialog(null)}
+          onLinked={handleLinked}
+          onOutOfDate={handleOutOfDate}
+          open
+          presentation={presentation}
+        />
+      ) : null}
+      <Dialog
+        fullWidth
+        maxWidth="xs"
+        onClose={isUnlinking ? undefined : () => setDialog(null)}
+        open={dialog === 'unlink' && Boolean(reference) && !isImported}
+      >
+        <DialogTitle>Unlink this paper?</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2}>
+            <DialogContentText variant="body2">
+              This removes the link to {reference}. The curated records stay as they are.
+            </DialogContentText>
+            {unlinkError ? <Alert severity="warning">{unlinkError}</Alert> : null}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            disabled={isUnlinking}
+            onClick={() => setDialog(null)}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
+            Cancel
+          </Button>
+          <Button
+            disabled={isUnlinking}
+            onClick={() => void handleUnlink()}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            variant="contained"
+          >
+            Unlink this paper
+          </Button>
+        </DialogActions>
+      </Dialog>
+    </>
+  )
+
+  if (variant === 'header-action') {
+    if (isImported) {
+      return (
+        <Chip
+          color="primary"
+          data-testid="document-reference-imported-badge"
+          label={shortLabel ? `Imported from ${shortLabel}` : 'Imported from literature source'}
+          size="small"
+          sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          variant="outlined"
+        />
+      )
+    }
+
+    const canLink = !reference && canChange
+    const canUnlink = Boolean(reference) && canChange && document.reference_source === 'curator_link'
+
+    if (!canLink && !canUnlink && !sourceCheckFailed && !refreshFailureMessage) {
+      return null
+    }
+
+    return (
+      <Stack
+        data-testid="document-reference"
+        direction="row"
+        spacing={1}
+        sx={{ alignItems: 'center', flexShrink: 0 }}
+      >
+        {sourceCheckFailed ? (
+          <>
+            <Typography variant="caption" sx={{ color: 'warning.main' }}>
+              Could not check the literature source.
+            </Typography>
+            <Button
+              onClick={onRetrySource}
+              size="small"
+              sx={{ minWidth: 0, whiteSpace: 'nowrap', flexShrink: 0 }}
+            >
+              Try again
+            </Button>
+          </>
+        ) : null}
+        {refreshFailureMessage ? (
+          <Typography variant="caption" sx={{ color: 'warning.main' }}>
+            {refreshFailureMessage}
+          </Typography>
+        ) : null}
+        {canLink ? (
+          <Button
+            disabled={disabled}
+            onClick={() => setDialog('link')}
+            size="small"
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            variant="outlined"
+          >
+            {shortLabel ? `Link to ${shortLabel}` : 'Link to literature source'}
+          </Button>
+        ) : null}
+        {canUnlink ? (
+          <Button
+            disabled={disabled}
+            onClick={() => {
+              setUnlinkError(null)
+              setDialog('unlink')
+            }}
+            size="small"
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+            variant="outlined"
+          >
+            Unlink
+          </Button>
+        ) : null}
+        {dialogs}
+      </Stack>
+    )
+  }
+
+  if (!reference && !canChange && !sourceCheckFailed && !refreshFailureMessage) {
     return null
   }
 
@@ -282,75 +514,42 @@ export default function DocumentReferenceControl({
           <Button
             onClick={onRetrySource}
             size="small"
-            sx={{ minWidth: 0, py: 0, fontSize: '0.72rem' }}
+            sx={{ minWidth: 0, py: 0, fontSize: '0.72rem', whiteSpace: 'nowrap', flexShrink: 0 }}
           >
             Try again
           </Button>
         </>
       ) : null}
-      {refreshFailed ? (
+      {refreshFailureMessage ? (
         <Typography variant="caption" sx={{ color: 'warning.main' }}>
-          {REFRESH_FAILED_MESSAGE}
+          {refreshFailureMessage}
         </Typography>
       ) : null}
       {!reference && canChange ? (
         <Button
           aria-label={`Link to ${label}`}
+          disabled={disabled}
           onClick={() => setDialog('link')}
           size="small"
-          sx={{ minWidth: 0, py: 0, fontSize: '0.72rem' }}
+          sx={{ minWidth: 0, py: 0, fontSize: '0.72rem', whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           Link
         </Button>
       ) : null}
       {reference && canChange && document.reference_source === 'curator_link' ? (
         <Button
+          disabled={disabled}
           onClick={() => {
             setUnlinkError(null)
             setDialog('unlink')
           }}
           size="small"
-          sx={{ minWidth: 0, py: 0, fontSize: '0.72rem' }}
+          sx={{ minWidth: 0, py: 0, fontSize: '0.72rem', whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           Unlink
         </Button>
       ) : null}
-      {dialog === 'link' && !reference ? (
-        <LinkDialog
-          document={document}
-          label={label}
-          onCancel={() => setDialog(null)}
-          onLinked={handleLinked}
-          onOutOfDate={handleOutOfDate}
-          open
-          presentation={presentation}
-          sessionId={sessionId}
-        />
-      ) : null}
-      <Dialog
-        fullWidth
-        maxWidth="xs"
-        onClose={isUnlinking ? undefined : () => setDialog(null)}
-        open={dialog === 'unlink' && Boolean(reference)}
-      >
-        <DialogTitle>Unlink this paper?</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2}>
-            <DialogContentText variant="body2">
-              This removes the link to {reference}. The curated records stay as they are.
-            </DialogContentText>
-            {unlinkError ? <Alert severity="warning">{unlinkError}</Alert> : null}
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button disabled={isUnlinking} onClick={() => setDialog(null)}>
-            Cancel
-          </Button>
-          <Button disabled={isUnlinking} onClick={() => void handleUnlink()} variant="contained">
-            Unlink this paper
-          </Button>
-        </DialogActions>
-      </Dialog>
+      {dialogs}
     </Stack>
   )
 }

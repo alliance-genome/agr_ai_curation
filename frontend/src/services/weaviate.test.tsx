@@ -13,7 +13,12 @@ import {
   addDocumentSourceFiles,
   checkDocumentFileRemoval,
   fetchActivePdfJobsForDocument,
+  broadcastDocumentReferenceChanged,
   fetchDocumentList,
+  findLibraryDocumentReference,
+  linkLibraryDocumentReference,
+  subscribeDocumentReferenceChanged,
+  unlinkLibraryDocumentReference,
   fetchDocumentSourceFiles,
   fetchDocumentSourceProviderConfiguration,
   fetchPdfJob,
@@ -1091,6 +1096,173 @@ describe('weaviate service', () => {
       });
 
       expect(normalized.documents[0]?.ready_file_count).toBe(3);
+    });
+
+    it('normalizes curator-managed reference_link summaries on list and detail responses', () => {
+      const normalized = normalizeDocumentListResponse({
+        documents: [{
+          document_id: 'doc-linked',
+          user_id: 'user-1',
+          filename: 'linked.pdf',
+          title: 'Linked Upload',
+          status: 'COMPLETED',
+          upload_timestamp: '2026-12-01T00:00:00Z',
+          processing_started_at: null,
+          processing_completed_at: null,
+          file_size_bytes: 1024,
+          weaviate_tenant: 'tenant-user-1',
+          chunk_count: 10,
+          vector_count: 10,
+          embedding_status: 'completed',
+          error_message: null,
+          source_provenance: null,
+          reference_link: {
+            provider: 'abc_literature',
+            reference_curie: 'AGRKB:101000000055784',
+            reference_source: 'curator_link',
+            reference_title: 'Canonical Paper Title',
+            external_ids: { pmid: '23970418', doi: '10.1234/example' },
+            linked_at: '2026-12-03T12:00:00Z',
+          },
+        }],
+        total: 1,
+        limit: 20,
+        offset: 0,
+      });
+
+      expect(normalized.documents[0]?.referenceLink).toEqual({
+        provider: 'abc_literature',
+        referenceCurie: 'AGRKB:101000000055784',
+        referenceSource: 'curator_link',
+        referenceTitle: 'Canonical Paper Title',
+        externalIds: { pmid: '23970418', doi: '10.1234/example' },
+        linkedAt: '2026-12-03T12:00:00Z',
+      });
+    });
+  });
+
+  describe('library document reference API', () => {
+    it('calls find, link, and unlink endpoints on /api/weaviate/documents/{id}/reference', async () => {
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            status: 'found',
+            message: 'Found.',
+            reference_curie: 'AGRKB:101',
+            reference_title: 'Paper Title',
+            external_ids: { pmid: '12345' },
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            status: 'linked',
+            message: 'Linked.',
+            reference_curie: 'AGRKB:101',
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            status: 'unlinked',
+            message: 'Unlinked.',
+          }),
+        });
+
+      const found = await findLibraryDocumentReference('doc-1', 'PMID:12345');
+      expect(found.status).toBe('found');
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        1,
+        '/api/weaviate/documents/doc-1/reference/find',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ identifier: 'PMID:12345' }),
+        }),
+      );
+
+      const linked = await linkLibraryDocumentReference('doc-1', 'PMID:12345');
+      expect(linked.status).toBe('linked');
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        2,
+        '/api/weaviate/documents/doc-1/reference',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({ identifier: 'PMID:12345' }),
+        }),
+      );
+
+      const unlinked = await unlinkLibraryDocumentReference('doc-1');
+      expect(unlinked.status).toBe('unlinked');
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        3,
+        '/api/weaviate/documents/doc-1/reference',
+        expect.objectContaining({ method: 'DELETE' }),
+      );
+    });
+
+    it('broadcasts document reference changes across tabs while ignoring same-tab echoes', () => {
+      const channels = new Set<FakeBroadcastChannel>();
+      class FakeBroadcastChannel {
+        readonly name: string;
+        private listeners = new Set<(event: MessageEvent<unknown>) => void>();
+
+        constructor(name: string) {
+          this.name = name;
+          channels.add(this);
+        }
+
+        addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.add(listener);
+          }
+        }
+
+        removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+          if (type === 'message') {
+            this.listeners.delete(listener);
+          }
+        }
+
+        postMessage(data: unknown) {
+          for (const target of channels) {
+            if (target !== this && target.name === this.name) {
+              for (const listener of target.listeners) {
+                listener({ data } as MessageEvent<unknown>);
+              }
+            }
+          }
+        }
+
+        close() {
+          channels.delete(this);
+        }
+      }
+
+      vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+      try {
+        const listener = vi.fn();
+        const unsubscribe = subscribeDocumentReferenceChanged(listener);
+
+        // Same-tab broadcast must not echo back to listeners in the originating tab.
+        broadcastDocumentReferenceChanged('doc-same-tab');
+        expect(listener).not.toHaveBeenCalled();
+
+        // Broadcast from another tab must be delivered to local subscribers.
+        const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference');
+        remoteChannel.postMessage({
+          type: 'document-reference-changed',
+          documentId: 'doc-remote-tab',
+          senderId: 'other-tab-id',
+        });
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledWith('doc-remote-tab');
+
+        remoteChannel.close();
+        unsubscribe();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 

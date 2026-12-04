@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   columnOrderingFeature,
   columnResizingFeature,
@@ -62,6 +63,7 @@ import {
 import DeleteDocumentDialog, { getPaperDisplayName } from './DeleteDocumentDialog';
 import DocumentDetailsDialog from './DocumentDetailsDialog';
 import DocumentDownloadDialog from './DocumentDownloadDialog';
+import { documentSourceProviderConfigQueryKey } from './DocumentFilesSection';
 import EditDocumentDialog from './EditDocumentDialog';
 import {
   LIBRARY_FILES_COLUMN_TEXT,
@@ -69,14 +71,17 @@ import {
 } from './paperFileReasonText';
 import {
   DocumentSummary,
+  fetchDocumentSourceProviderConfiguration,
   isActiveDocumentStatus,
   DocumentSourceProvenance,
   usePdfExtractionHealth,
 } from '../../services/weaviate';
 import { emitGlobalToast } from '../../lib/globalNotifications';
 import {
+  documentReferenceLinkLabel,
   documentSourceProviderLabel,
   documentSourceReferenceLabel,
+  resolveLinkedProviderBadgeLabel,
 } from '../../utils/documentSourcePresentation';
 import {
   uploadPdfDocument,
@@ -424,6 +429,18 @@ const DocumentList: React.FC<DocumentListProps> = ({
 }) => {
   const extractionHealthQuery = usePdfExtractionHealth({ enabled: showUploadControls });
   const extractionHealth = extractionHealthQuery.data;
+  const hasCuratorLinkedUpload = useMemo(
+    () => documents.some((doc) => !doc.sourceProvenance && Boolean(doc.referenceLink)),
+    [documents],
+  );
+  const providerConfigQuery = useQuery({
+    queryKey: documentSourceProviderConfigQueryKey(),
+    queryFn: ({ signal }) => fetchDocumentSourceProviderConfiguration({ signal }),
+    enabled: hasCuratorLinkedUpload,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const providerConfig = providerConfigQuery.data ?? null;
   const { user } = useAuth();
   const preferenceUserId = user?.uid ?? null;
 
@@ -890,42 +907,123 @@ const DocumentList: React.FC<DocumentListProps> = ({
       enableSorting: false,
       cell: ({ getValue, row }) => {
         const source: DocumentSourceProvenance | null = getValue() ?? row.original.sourceProvenance ?? null;
-        const providerLabel = documentSourceProviderLabel(source);
-        const referenceLabel = documentSourceReferenceLabel(source);
-        const statusLabel = source?.importStatus ?? source?.artifactStatus ?? null;
+        const referenceLink = row.original.referenceLink ?? null;
+
+        if (source) {
+          const providerLabel = documentSourceProviderLabel(source);
+          const referenceLabel = documentSourceReferenceLabel(source);
+          const statusLabel = source.importStatus ?? source.artifactStatus ?? null;
+
+          return (
+            <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
+              <Stack
+                direction="row"
+                spacing={0.5}
+                useFlexGap
+                sx={{
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                }}>
+                <Chip
+                  label={providerLabel}
+                  size="small"
+                  variant="filled"
+                  color="primary"
+                  sx={{ flexShrink: 0 }}
+                />
+                {statusLabel && (
+                  <Chip label={statusLabel} size="small" variant="outlined" sx={{ flexShrink: 0 }} />
+                )}
+              </Stack>
+              <Tooltip title={referenceLabel}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  sx={{
+                    color: 'text.secondary',
+                    display: 'block',
+                    maxWidth: '100%',
+                  }}>
+                  {referenceLabel}
+                </Typography>
+              </Tooltip>
+            </Stack>
+          );
+        }
+
+        if (referenceLink) {
+          const linkedBadgeLabel = resolveLinkedProviderBadgeLabel(referenceLink, providerConfig);
+          const linkedReferenceLabel = documentReferenceLinkLabel(referenceLink);
+
+          return (
+            <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
+              <Stack
+                direction="row"
+                spacing={0.5}
+                useFlexGap
+                sx={{
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                }}>
+                <Chip
+                  label="Uploaded PDF"
+                  size="small"
+                  variant="outlined"
+                  color="default"
+                  sx={{ flexShrink: 0 }}
+                />
+                <Chip
+                  label={linkedBadgeLabel}
+                  size="small"
+                  variant="outlined"
+                  color="success"
+                  sx={{ flexShrink: 0 }}
+                />
+              </Stack>
+              <Tooltip title={linkedReferenceLabel}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  sx={{
+                    color: 'text.secondary',
+                    display: 'block',
+                    maxWidth: '100%',
+                  }}>
+                  {linkedReferenceLabel}
+                </Typography>
+              </Tooltip>
+            </Stack>
+          );
+        }
 
         return (
           <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
             <Stack
               direction="row"
               spacing={0.5}
+              useFlexGap
               sx={{
-                alignItems: "center",
-                minWidth: 0
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                minWidth: 0,
               }}>
               <Chip
-                label={providerLabel}
+                label="Uploaded PDF"
                 size="small"
-                variant={source ? 'filled' : 'outlined'}
-                color={source ? 'primary' : 'default'}
+                variant="outlined"
+                color="default"
                 sx={{ flexShrink: 0 }}
               />
-              {statusLabel && (
-                <Chip label={statusLabel} size="small" variant="outlined" sx={{ flexShrink: 0 }} />
-              )}
+              <Chip
+                label="Not linked"
+                size="small"
+                variant="outlined"
+                color="warning"
+                sx={{ flexShrink: 0 }}
+              />
             </Stack>
-            <Tooltip title={referenceLabel}>
-              <Typography
-                variant="caption"
-                noWrap
-                sx={{
-                  color: "text.secondary",
-                  display: 'block',
-                  maxWidth: '100%'
-                }}>
-                {referenceLabel}
-              </Typography>
-            </Tooltip>
           </Stack>
         );
       },
@@ -1057,6 +1155,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
     handleReembedRow,
     handleViewDetails,
     hasMetadataUpdate,
+    providerConfig,
   ]);
 
   const tanStackSorting = useMemo(() => toTanStackSorting(sortModel), [sortModel]);

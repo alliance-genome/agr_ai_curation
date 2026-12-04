@@ -327,12 +327,91 @@ describe('DocumentList', () => {
     expect(screen.getByText('Genome Archive')).toBeInTheDocument();
     expect(screen.getByText('CATALOG: CAT-123')).toBeInTheDocument();
     expect(screen.queryByText('ARCHIVE:101')).not.toBeInTheDocument();
-    expect(screen.getByText('Local PDF')).toBeInTheDocument();
     expect(screen.getByText('Uploaded PDF')).toBeInTheDocument();
+    expect(screen.getByText('Not linked')).toBeInTheDocument();
     expect(screen.getByText('Genome Archive').closest('.MuiChip-root')).toHaveStyle({
       flexShrink: '0',
     });
     expect(screen.getByText('imported').closest('.MuiChip-root')).toHaveStyle({ flexShrink: '0' });
+  });
+
+  it('distinguishes ABC-imported, Uploaded + Linked to ABC, and Uploaded + Not linked states in the Source column', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/weaviate/documents/source-provider') {
+        return new Response(
+          JSON.stringify({
+            provider: 'abc_literature',
+            import_enabled: true,
+            presentation: {
+              display_label: 'ABC Literature',
+              short_label: 'ABC',
+              reference_label_priority: ['external_ids.pmid', 'reference_curie'],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const docs = [
+        createTestDocument({
+          id: 'doc-imported',
+          filename: 'abc-imported.pdf',
+          sourceProvenance: {
+            provider: 'abc_literature',
+            providerMetadata: {
+              displayLabel: 'ABC Literature',
+              shortLabel: 'ABC',
+              referenceLabelPriority: ['external_ids.pmid', 'reference_curie'],
+            },
+            referenceCurie: 'AGRKB:101000000055784',
+            externalIds: { pmid: '23970418' },
+            importStatus: 'imported',
+          },
+          referenceLink: null,
+        }),
+        createTestDocument({
+          id: 'doc-linked-upload',
+          filename: 'linked-upload.pdf',
+          sourceProvenance: null,
+          referenceLink: {
+            provider: 'abc_literature',
+            referenceCurie: 'AGRKB:101000000099999',
+            referenceSource: 'curator_link',
+            referenceTitle: 'Linked Uploaded Paper',
+            externalIds: { pmid: '31415926', doi: '10.1234/linked' },
+            linkedAt: '2026-12-03T12:00:00Z',
+          },
+        }),
+        createTestDocument({
+          id: 'doc-unlinked-upload',
+          filename: 'unlinked-upload.pdf',
+          sourceProvenance: null,
+          referenceLink: null,
+        }),
+      ];
+
+      render(<DocumentList {...defaultProps} documents={docs} totalCount={3} />);
+
+      const importedRow = screen.getByText('abc-imported.pdf').closest('tr') as HTMLElement;
+      expect(within(importedRow).getByText('ABC Literature')).toBeInTheDocument();
+      expect(within(importedRow).getByText('PMID: 23970418')).toBeInTheDocument();
+      expect(within(importedRow).queryByText('Uploaded PDF')).not.toBeInTheDocument();
+
+      const linkedRow = screen.getByText('linked-upload.pdf').closest('tr') as HTMLElement;
+      expect(within(linkedRow).getByText('Uploaded PDF')).toBeInTheDocument();
+      expect(await within(linkedRow).findByText('Linked to ABC')).toBeInTheDocument();
+      expect(within(linkedRow).getByText('PMID: 31415926 · AGRKB:101000000099999')).toBeInTheDocument();
+
+      const unlinkedRow = screen.getByText('unlinked-upload.pdf').closest('tr') as HTMLElement;
+      expect(within(unlinkedRow).getByText('Uploaded PDF')).toBeInTheDocument();
+      expect(within(unlinkedRow).getByText('Not linked')).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('displays loading state', () => {

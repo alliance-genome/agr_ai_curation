@@ -37,7 +37,11 @@ import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
   executeCurationSubmission,
+  fetchCurationWorkspace,
+  findDocumentReference,
+  linkDocumentReference,
   submitCurationCandidateDecision,
+  unlinkDocumentReference,
 } from '@/features/curation/services/curationWorkspaceService'
 import AddManualObjectDialog, {
   type ManualObjectDraft,
@@ -59,9 +63,17 @@ import {
 } from '@/features/curation/workspace/CurationWorkspaceContext'
 import { CurationWorkspaceRuntimeProvider } from '@/features/curation/workspace/CurationWorkspaceRuntimeProvider'
 import { resolveHydratedCandidateId } from '@/features/curation/workspace/useSessionHydration'
-import DocumentReferenceControl from '@/features/curation/workspace/DocumentReferenceControl'
+import DocumentReferenceControl, {
+  type DocumentReferenceActions,
+} from '@/features/curation/workspace/DocumentReferenceControl'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
-import { fetchDocumentSourceProviderConfiguration } from '@/services/weaviate'
+import {
+  broadcastDocumentReferenceChanged,
+  dispatchDocumentsListInvalidated,
+  fetchDocumentSourceProviderConfiguration,
+  subscribeDocumentReferenceChanged,
+} from '@/services/weaviate'
+import { logger } from '@/services/logger'
 import WorkspaceShell from '@/features/curation/workspace/WorkspaceShell'
 import WorkspaceSessionNavigation from '@/features/curation/workspace/WorkspaceSessionNavigation'
 import {
@@ -428,6 +440,115 @@ function CurationWorkspacePageContent({
     if (!await autosave.flush()) throw new Error('Save your current edits before refreshing the completed validation.')
     await refreshWorkspace(activeCandidateId)
   }, [autosave, activeCandidateId, refreshWorkspace])
+
+  const documentReferenceActions = useMemo<DocumentReferenceActions>(() => ({
+    find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
+    link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
+    unlink: () => unlinkDocumentReference(workspace.session.session_id),
+  }), [workspace.session.session_id])
+
+  const [referenceSyncWarning, setReferenceSyncWarning] = useState<string | null>(null)
+
+  const handleDocumentReferenceChanged = useCallback(async () => {
+    setReferenceSyncWarning(null)
+    dispatchDocumentsListInvalidated()
+    broadcastDocumentReferenceChanged(workspaceDocument.document_id)
+    const invalidationsPromise = Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['documents'] }),
+      queryClient.invalidateQueries({ queryKey: ['document', workspaceDocument.document_id] }),
+      queryClient.invalidateQueries({
+        queryKey: ['curation-workspace'],
+        predicate: (query) => query.queryKey[1] !== workspace.session.session_id,
+      }),
+      queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
+      queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+    ])
+    const results = await Promise.allSettled([
+      invalidationsPromise,
+      refreshAfterReview(),
+    ])
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
+    if (rejected) {
+      throw rejected.reason
+    }
+  }, [queryClient, refreshAfterReview, workspace.session.session_id, workspaceDocument.document_id])
+
+  useEffect(() => {
+    setReferenceSyncWarning(null)
+    let active = true
+    const currentSessionId = workspace.session.session_id
+    const currentDocumentId = workspaceDocument.document_id
+
+    const unsubscribe = subscribeDocumentReferenceChanged((changedDocumentId) => {
+      void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
+      void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
+      void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })
+      void queryClient.invalidateQueries({
+        queryKey: ['curation-workspace'],
+        predicate: (query) => query.queryKey[1] !== currentSessionId,
+      })
+      if (changedDocumentId !== currentDocumentId) {
+        return
+      }
+      // Fetch fresh session metadata and merge only document reference fields plus monotonic
+      // session_version so pending or in-flight candidate edits and drafts are never overwritten.
+      void fetchCurationWorkspace(currentSessionId)
+        .then((refreshed) => {
+          if (!active) {
+            return
+          }
+          setReferenceSyncWarning(null)
+          const refreshedDoc = refreshed.session.document
+          setWorkspace((current) => ({
+            ...current,
+            session: {
+              ...current.session,
+              session_version: Math.max(
+                current.session.session_version,
+                refreshed.session.session_version,
+              ),
+              document: {
+                ...current.session.document,
+                pmid: refreshedDoc.pmid,
+                doi: refreshedDoc.doi,
+                citation_label: refreshedDoc.citation_label,
+                reference_curie: refreshedDoc.reference_curie,
+                reference_source: refreshedDoc.reference_source,
+                reference_title: refreshedDoc.reference_title,
+              },
+            },
+          }))
+        })
+        .catch((error: unknown) => {
+          logger.warn('Failed to refresh document reference after cross-tab update', {
+            component: 'curation-workspace-page',
+            action: 'crossTabReferenceSync',
+            sessionId: currentSessionId,
+            metadata: {
+              documentId: currentDocumentId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          })
+          if (active) {
+            setReferenceSyncWarning(
+              "This paper's reference changed elsewhere, and the screen could not refresh. Reload this page.",
+            )
+          }
+        })
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [
+    queryClient,
+    setWorkspace,
+    workspace.session.session_id,
+    workspaceDocument.document_id,
+  ])
   const documentSourceQuery = useQuery({
     queryKey: ['document-source-provider'],
     queryFn: fetchDocumentSourceProviderConfiguration,
@@ -573,6 +694,12 @@ function CurationWorkspacePageContent({
         </Alert>
       ) : null}
 
+      {referenceSyncWarning ? (
+        <Alert severity="warning">
+          {referenceSyncWarning}
+        </Alert>
+      ) : null}
+
       <RetiredRecordsPanel records={workspace.retired_records ?? []} onChanged={refreshAfterReview}
         beforeChange={async () => { if (!await autosave.flush()) throw new Error('Save your edits before restoring a record.') }} />
       {backgroundReviewError && <Alert severity="error">{backgroundReviewError}</Alert>}
@@ -600,12 +727,13 @@ function CurationWorkspacePageContent({
           <WorkspaceHeader
             referenceSlot={(
               <DocumentReferenceControl
+                key={workspace.session.session_id}
+                actions={documentReferenceActions}
                 document={workspaceDocument}
                 importEnabled={documentSourceQuery.data?.importEnabled === true}
-                onChanged={refreshAfterReview}
+                onChanged={handleDocumentReferenceChanged}
                 onRetrySource={() => void documentSourceQuery.refetch()}
                 presentation={documentSourceQuery.data?.presentation ?? null}
-                sessionId={workspace.session.session_id}
                 sourceCheckFailed={documentSourceQuery.isError}
               />
             )}

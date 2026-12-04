@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useState, useEffect, useMemo, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Alert, Box, Button, Paper, Snackbar, Typography } from '@mui/material';
 import { PlaylistPlay as BatchIcon } from '@mui/icons-material';
 import { useNavigate } from 'react-router-dom';
@@ -9,6 +10,7 @@ import type {
 import {
   fetchDocumentList,
   markDocumentsListRefreshHandled,
+  subscribeDocumentReferenceChanged,
   subscribeDocumentsListInvalidated,
   useDeleteDocument,
   useReembedDocument,
@@ -81,6 +83,7 @@ function DocumentsPageSectionFallback() {
 
 const DocumentsPage: React.FC = () => {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [totalCount, setTotalCount] = useState(0);
@@ -198,12 +201,21 @@ const DocumentsPage: React.FC = () => {
     const unsubscribe = subscribeDocumentsListInvalidated(() => {
       void handleRefresh();
     });
+    const unsubscribeCrossTabReference = subscribeDocumentReferenceChanged((changedDocumentId) => {
+      void queryClient.invalidateQueries({ queryKey: ['documents'] });
+      void queryClient.invalidateQueries({
+        queryKey: ['document', changedDocumentId],
+        refetchType: 'inactive',
+      });
+      void handleRefresh();
+    });
     return () => {
       mountedRef.current = false;
       unsubscribe();
+      unsubscribeCrossTabReference();
       requestControllerRef.current?.abort();
     };
-  }, [handleRefresh]);
+  }, [handleRefresh, queryClient]);
 
   useEffect(() => {
     console.log('[DocumentsPage] Mounted – triggering initial refresh');
