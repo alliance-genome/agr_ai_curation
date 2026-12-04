@@ -1381,3 +1381,73 @@ async def test_ingest_provider_markdown_falls_back_to_pageless_on_invalid_or_mis
     assert stored_chunks
     assert all(chunk.page_number is None for chunk in stored_chunks)
     assert any(expected_warning in rec.getMessage() for rec in caplog.records)
+
+
+def test_provider_page_provenance_rejects_mismatched_pdf_sha256(caplog) -> None:
+    markdown = "# Results\n\nSignal from cells.\n"
+    encoded = markdown.encode("utf-8")
+    provenance_raw = _make_page_provenance_json(
+        encoded,
+        [(0, len(encoded), 2, "direct")],
+    )
+    expected_pdf_sha = hashlib.sha256(b"different-viewer-pdf-bytes").hexdigest()
+
+    with caplog.at_level("WARNING", logger=ingestion.__name__):
+        elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
+            markdown,
+            (),
+            page_provenance=provenance_raw,
+            expected_pdf_sha256=expected_pdf_sha,
+            context_id="doc-pdf-mismatch",
+        )
+
+    assert elements
+    assert all(el["metadata"]["page_number"] is None for el in elements)
+    assert any("PDF SHA-256 mismatch" in rec.getMessage() for rec in caplog.records)
+
+
+def test_strip_image_assets_preserves_crlf_boundary_and_appendix_alignment() -> None:
+    markdown = "# A\r![](empty.png)\n## B\r![](trailing.png)"
+    encoded = markdown.encode("utf-8")
+    b_start = encoded.index(b"## B")
+    provenance_raw = _make_page_provenance_json(
+        encoded,
+        [
+            (0, b_start, 1, "direct"),
+            (b_start, len(encoded), 4, "direct"),
+        ],
+    )
+    figure_entry = normalize_provider_figure_metadata_sidecar(
+        b'{"figure_label":"Figure 1","caption_text":"Legend text.","page_index":2}',
+        metadata_artifact_id="fig-crlf",
+    )
+
+    elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
+        markdown,
+        (figure_entry,),
+        page_provenance=provenance_raw,
+        expected_pdf_sha256=hashlib.sha256(b"pdf-bytes").hexdigest(),
+        context_id="doc-crlf",
+    )
+
+    pages_by_text = {el["text"]: el["metadata"]["page_number"] for el in elements}
+    assert pages_by_text["A"] == 1
+    assert pages_by_text["B"] == 4
+    legend = next(el for el in elements if "Legend text." in el["text"])
+    assert legend["metadata"]["page_number"] == 3
+
+
+def test_markdown_to_pipeline_elements_rejects_mismatched_line_offset_length() -> None:
+    markdown = "# Heading\n\nBody.\n"
+    encoded = markdown.encode("utf-8")
+    provenance = ingestion.resolve_provider_page_provenance(
+        _make_page_provenance_json(encoded, [(0, len(encoded), 1, "direct")]),
+        markdown=markdown,
+    )
+
+    with pytest.raises(ValueError, match="line_content_byte_offsets length"):
+        markdown_to_pipeline_elements(
+            markdown,
+            page_provenance=provenance,
+            line_content_byte_offsets=[0],
+        )

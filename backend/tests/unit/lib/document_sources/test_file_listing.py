@@ -1255,27 +1255,47 @@ async def test_non_401_provider_error_reports_drained_sibling_store_failure_once
 
 @pytest.mark.asyncio
 async def test_page_provenance_files_are_excluded_from_user_listing_and_attached_internally():
+    from src.lib.document_sources.models import SourceConversionResult, SourceConversionStatus
+
     main_pdf = _abc_show_all_main_pdf(10, "WB", display_name="Paper_Main")
     main_prov = _abc_show_all_row(
         12,
         "WB",
         file_class="converted_page_provenance_main",
         file_extension="json",
-        display_name="Paper_Main_merged_page_provenance",
+        display_name="Paper_Main_merged",
         source=_abc_source(main_pdf),
     )
     office_orig, office_conv = _pair(20, "WB", extension="xlsx", content=GOOD_TABLE)
     pdf_orig, pdf_conv = _pair(50, "WB", extension="pdf", content=GOOD_TABLE)
     pdf_conv["display_name"] = "Made_up_S50_merged"
-    supp_prov = _abc_show_all_row(
+    supp_prov_wb = _abc_show_all_row(
         52,
         "WB",
         file_class="converted_page_provenance_supplement",
         file_extension="json",
-        display_name="Made_up_S50_merged_page_provenance",
+        display_name="Made_up_S50_merged",
         source=_abc_source(pdf_orig),
     )
-    rows = [main_pdf, main_prov, office_orig, office_conv, pdf_orig, pdf_conv, supp_prov]
+    # Higher-ID unauthorized FB provenance row must not shadow authorized WB row 52.
+    supp_prov_fb = _abc_show_all_row(
+        53,
+        "FB",
+        file_class="converted_page_provenance_supplement",
+        file_extension="json",
+        display_name="Made_up_S50_merged",
+        source=_abc_source(pdf_orig),
+    )
+    rows = [
+        main_pdf,
+        main_prov,
+        office_orig,
+        office_conv,
+        pdf_orig,
+        pdf_conv,
+        supp_prov_wb,
+        supp_prov_fb,
+    ]
 
     listing, _ = await _listing(rows, payloads={"21": GOOD_TABLE, "51": GOOD_TABLE})
     files = _by_id(listing)
@@ -1283,6 +1303,7 @@ async def test_page_provenance_files_are_excluded_from_user_listing_and_attached
     assert set(files) == {"10", "20", "50"}
     assert "12" not in files
     assert "52" not in files
+    assert "53" not in files
     assert listing.not_shown_count == 0
     assert listing.duplicate_copies_count == 0
 
@@ -1293,3 +1314,44 @@ async def test_page_provenance_files_are_excluded_from_user_listing_and_attached
     payload = listing_to_payload(listing)
     assert [item["provider_file_id"] for item in payload["files"]] == ["10", "20", "50"]
     assert all("page_provenance_artifact" not in item for item in payload["files"])
+
+    # Authoritative null in conversion_result suppresses show_all provenance for supplement 50.
+    client = _Client({"21": GOOD_TABLE, "51": GOOD_TABLE})
+    client.show_reference_payload = _abc_reference_record()
+    client.show_referencefiles_payload = rows  # type: ignore[assignment]
+    provider = provider_from_fake(client)
+    reference = await provider.resolve_reference("AGRKB:101", request_bearer_token="curator-token")
+    store = _Store()
+    null_conversion = SourceConversionResult(
+        provider="abc_literature",
+        status=SourceConversionStatus.CONVERTED,
+        per_file_progress=(
+            {
+                "source": {"referencefile_id": 50},
+                "converted": {
+                    "referencefile_id": 51,
+                    "file_class": "converted_merged_supplement",
+                    "display_name": "Made_up_S50_merged",
+                    "page_provenance_referencefile_id": None,
+                },
+                "status": "success",
+            },
+        ),
+    )
+    listing_with_null = await list_reference_files(
+        provider=provider,
+        reference=reference,
+        authorized_group_ids=("WB",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        request_bearer_token="curator-token",
+        files_in_paper=("10",),
+        limits=_limits(),
+        check_limit=20,
+        load_stored=store.load,
+        save_assessment=store.save,
+        route=ListingRoute.PAPER,
+        provider_observations={},
+        find_paper_in_library=None,
+        conversion_result=null_conversion,
+    )
+    assert _by_id(listing_with_null)["50"].page_provenance_artifact is None

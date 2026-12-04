@@ -31,6 +31,7 @@ from src.lib.document_sources.file_reasons import (
 from src.lib.document_sources.models import (
     DocumentSourceProvider,
     SourceArtifact,
+    SourceConversionResult,
     SourceReference,
 )
 from src.models.sql.database import SessionLocal
@@ -145,6 +146,7 @@ async def _list_resolved(
     owner_user_id: int,
     expected_reference_id: str | None = None,
     artifacts: Sequence[SourceArtifact] | None = None,
+    conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
@@ -177,6 +179,7 @@ async def _list_resolved(
             _library_lookup(provider.provider_id, owner_user_id) if route is ListingRoute.IDENTIFIER else None
         ),
         artifacts=artifacts,
+        conversion_result=conversion_result,
         check_unchecked=check_unchecked,
         caller_reports_download_outages=caller_reports_download_outages,
     )
@@ -192,6 +195,7 @@ async def _list(
     provider_observations: Mapping[str, ProviderObservation],
     owner_user_id: int,
     expected_reference_id: str | None = None,
+    conversion_result: SourceConversionResult | None = None,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
     token = (context.curator_token or "").strip()
@@ -208,6 +212,7 @@ async def _list(
         provider_observations=provider_observations,
         owner_user_id=owner_user_id,
         expected_reference_id=expected_reference_id,
+        conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
     )
 
@@ -300,6 +305,7 @@ async def list_files_for_paper(
     owner_user_id: int,
     provider: DocumentSourceProvider,
     context: DocumentSourceRequestContext,
+    conversion_result: SourceConversionResult | None = None,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
     """List an imported paper's provider files; only papers imported from the provider have them.
@@ -321,6 +327,7 @@ async def list_files_for_paper(
         provider, paper.reference_curie, context, paper.file_ids,
         route=ListingRoute.PAPER, provider_observations=paper.provider_observations,
         owner_user_id=owner_user_id, expected_reference_id=paper.reference_id,
+        conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
     )
 
@@ -333,6 +340,7 @@ async def list_files_for_paper_from_artifacts(
     context: DocumentSourceRequestContext,
     reference: SourceReference,
     artifacts: Sequence[SourceArtifact],
+    conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
@@ -369,6 +377,7 @@ async def list_files_for_paper_from_artifacts(
         owner_user_id=owner_user_id,
         expected_reference_id=paper.reference_id,
         artifacts=artifacts,
+        conversion_result=conversion_result,
         check_unchecked=check_unchecked,
         caller_reports_download_outages=caller_reports_download_outages,
     )

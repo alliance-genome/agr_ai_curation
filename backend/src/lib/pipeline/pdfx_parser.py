@@ -1103,6 +1103,8 @@ def markdown_to_pipeline_elements(
     text, benchmark text papers) claims no page.
     """
     lines, line_byte_starts = _markdown_lines_with_byte_starts(markdown)
+    if line_content_byte_offsets is not None and len(line_content_byte_offsets) != len(lines):
+        raise ValueError("line_content_byte_offsets length must match Markdown line count")
     elements: List[Dict[str, Any]] = []
     section_path: List[str] = []
     current_page: Optional[int] = None

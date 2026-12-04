@@ -591,6 +591,7 @@ async def decide_reference_import(
             converted_artifact=selected_artifact,
             artifacts=artifacts,
             bearer_kind=bearer_kind,
+            authorized_group_ids=authorized_group_ids,
         )
         candidate = ReferenceImportCandidate(
             reference=reference,
@@ -710,6 +711,7 @@ async def decide_reference_import(
                     artifacts=refreshed_artifacts,
                     conversion_result=conversion_result,
                     bearer_kind=bearer_kind,
+                    authorized_group_ids=authorized_group_ids,
                 )
                 candidate = ReferenceImportCandidate(
                     reference=reference,
@@ -1018,6 +1020,7 @@ class IdentifierImportService:
                             result = await self._finish_import(
                                 item, background_tasks=dispatch_tasks, user=user, db_user=db_user,
                                 curator_token=curator_token, bearer_kind=document_source_context.bearer_kind,
+                                authorized_group_ids=tuple(document_source_context.authorized_group_ids),
                                 login_expires_at=login_expires_at, recheck_duplicate=bool(imported),
                             )
                         selected = item.decision.selected
@@ -1301,6 +1304,7 @@ class IdentifierImportService:
         db_user: ProvisionedUser,
         curator_token: str,
         bearer_kind: ProviderBearerKind,
+        authorized_group_ids: tuple[str, ...] = (),
         login_expires_at: float | None,
         recheck_duplicate: bool,
     ) -> IdentifierImportItemResult:
@@ -1317,6 +1321,7 @@ class IdentifierImportService:
                 background_tasks=background_tasks, normalized=item.normalized, user=user, db_user=db_user,
                 pdf=item.download, decision=item.decision, source_provenance=item.provenance,
                 curator_token=curator_token, bearer_kind=bearer_kind,
+                authorized_group_ids=authorized_group_ids,
                 wait_for_conversion=item.decision.waits_for_conversion, supplements=item.supplements,
                 login_expires_at=login_expires_at,
             )
@@ -1375,6 +1380,7 @@ class IdentifierImportService:
         source_provenance: Mapping[str, Any],
         curator_token: str,
         bearer_kind: ProviderBearerKind,
+        authorized_group_ids: tuple[str, ...] = (),
         wait_for_conversion: bool = False,
         supplements: Any = None,
         login_expires_at: float | None = None,
@@ -1558,6 +1564,9 @@ class IdentifierImportService:
                             if decision.selected.page_provenance_artifact is not None
                             else None
                         ),
+                        page_provenance_resolved=True,
+                        expected_pdf_sha256=raw_checksum,
+                        authorized_group_ids=authorized_group_ids,
                         file_path=saved_path,
                         supplements=supplements,
                         login_expires_at=login_expires_at,
@@ -1583,6 +1592,8 @@ class IdentifierImportService:
                             artifact.artifact_id
                             for artifact in decision.selected.provider_metadata_artifacts
                         ),
+                        expected_pdf_sha256=raw_checksum,
+                        authorized_group_ids=authorized_group_ids,
                         file_path=saved_path,
                         supplements=supplements,
                         login_expires_at=login_expires_at,

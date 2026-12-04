@@ -5760,3 +5760,226 @@ async def test_execute_provider_conversion_forwards_discovered_page_provenance(m
 
     assert len(ingested) == 1
     assert ingested[0].page_provenance_raw == prov_payload
+
+
+@pytest.mark.asyncio
+async def test_execute_provider_markdown_reports_outage_once_and_propagates_login_expired(
+    monkeypatch,
+):
+    from src.lib.document_sources.models import (
+        DocumentSourceLoginExpired,
+        DocumentSourceUnavailable,
+    )
+
+    # 1) 502/unavailable reports once via runtime reporting and completes page-less.
+    reported = []
+    monkeypatch.setattr(
+        service_module.runtime,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+    provider = _Provider()
+    provider.payloads = {"markdown-1": b"# Results\n\nBody.\n"}
+    provider.download_errors = {"prov-502": DocumentSourceUnavailable("storage down")}
+    ingested = []
+    completed = []
+    failed = []
+    _quiet_jobs(monkeypatch, completed, failed)
+    monkeypatch.setattr(service_module, "get_connection", lambda: "weaviate-client")
+    service = UploadExecutionService(
+        pipeline_tracker=_Tracker(),
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=AsyncMock(side_effect=lambda req, **_kw: ingested.append(req)),
+    )
+
+    await service.execute_provider_markdown(
+        ProviderMarkdownExecutionRequest(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            document_id="doc-502",
+            job_id="job-502",
+            user_id="user-1",
+            owner_user_id=42,
+            filename="paper.pdf",
+            file_path=Path("/tmp/nonexistent-paper.pdf"),
+            converted_artifact_id="markdown-1",
+            curator_token="curator-token",
+            source_provenance={"provider": "abc_literature", "access_scope": "global"},
+            page_provenance_artifact_id="prov-502",
+            page_provenance_resolved=True,
+        )
+    )
+    assert len(ingested) == 1 and ingested[0].page_provenance_raw is None
+    assert len(reported) == 1
+    assert reported[0][1]["operation"] == "provider_page_provenance_download_failed"
+
+    # 2) 401 login-expired propagates and fails the job with login_expired instead of completing page-less.
+    reported.clear()
+    ingested.clear()
+    failed.clear()
+    provider_401 = _Provider()
+    provider_401.payloads = {"markdown-1": b"# Results\n\nBody.\n"}
+    provider_401.download_errors = {"prov-401": DocumentSourceLoginExpired("expired")}
+    monkeypatch.setattr(service_module, "update_document_status_detailed", AsyncMock(return_value={"success": True}))
+    service_401 = UploadExecutionService(
+        pipeline_tracker=_Tracker(),
+        document_source_provider_factory=lambda: provider_401,
+        provider_markdown_ingestion_fn=AsyncMock(side_effect=lambda req, **_kw: ingested.append(req)),
+    )
+    monkeypatch.setattr(service_401, "_sync_provider_markdown_sql_failure", AsyncMock())
+
+    await service_401.execute_provider_markdown(
+        ProviderMarkdownExecutionRequest(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            document_id="doc-401",
+            job_id="job-401",
+            user_id="user-1",
+            owner_user_id=42,
+            filename="paper.pdf",
+            file_path=Path("/tmp/nonexistent-paper.pdf"),
+            converted_artifact_id="markdown-1",
+            curator_token="curator-token",
+            source_provenance={"provider": "abc_literature", "access_scope": "global"},
+            page_provenance_artifact_id="prov-401",
+            page_provenance_resolved=True,
+        )
+    )
+    assert ingested == []
+    assert len(failed) == 1
+    assert failed[0]["supplement_failure_reason"] == "login_expired"
+
+
+@pytest.mark.asyncio
+async def test_sidecar_discovery_checks_page_provenance_with_figure_ids_and_respects_authoritative_null(
+    monkeypatch,
+):
+    from src.lib.document_sources.models import DocumentSourceUnavailable
+
+    source_pdf = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="source-pdf-1",
+        role=SourceArtifactRole.SOURCE_PDF,
+        artifact_format=SourceArtifactFormat.PDF,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "main", "file_extension": "pdf"},
+    )
+    converted_md = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="markdown-88",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        parent_artifact_id="source-pdf-1",
+        display_name="paper_merged",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "converted_merged_main", "file_extension": "md"},
+    )
+    prov_artifact = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="prov-99",
+        role=SourceArtifactRole.PAGE_PROVENANCE,
+        artifact_format=SourceArtifactFormat.JSON,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        parent_artifact_id="source-pdf-1",
+        display_name="paper_merged",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={
+            "file_class": "converted_page_provenance_main",
+            "file_extension": "json",
+            "file_publication_status": "final",
+        },
+    )
+
+    # Case 1: figure_metadata_artifact_ids already populated, provenance not yet resolved -> still discovers prov-99.
+    provider = _Provider()
+    provider.artifacts = [source_pdf, converted_md, prov_artifact]
+    provider.page_provenance_artifact_for_converted_text = (  # type: ignore[attr-defined]
+        lambda **_kwargs: prov_artifact
+    )
+    provider.conversion_page_provenance_status = (  # type: ignore[attr-defined]
+        lambda result, *, converted_artifact_id: (
+            (True, None)
+            if result.per_file_progress
+            and result.per_file_progress[0]["converted"]["referencefile_id"] == converted_artifact_id
+            and result.per_file_progress[0]["converted"]["page_provenance_referencefile_id"] is None
+            else (False, None)
+        )
+    )
+    base_request = ProviderMarkdownExecutionRequest(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        document_id="doc-sidecar",
+        job_id="job-sidecar",
+        user_id="user-1",
+        owner_user_id=42,
+        filename="paper.pdf",
+        file_path=Path("/tmp/paper.pdf"),
+        converted_artifact_id="markdown-88",
+        curator_token="curator-token",
+        source_provenance={
+            "provider": "abc_literature",
+            "reference_curie": "AGRKB:101",
+            "pdf_artifact_id": "source-pdf-1",
+            "access_scope": "global",
+        },
+        figure_metadata_artifact_ids=("meta-1",),
+        page_provenance_artifact_id=None,
+        page_provenance_resolved=False,
+    )
+    fig_ids, prov_id = await service_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider,
+        request=base_request,
+        request_bearer_token="curator-token",
+    )
+    assert fig_ids == ("meta-1",)
+    assert prov_id == "prov-99"
+    assert len(provider.list_artifact_calls) == 1
+
+    # Case 2: provenance-only list_artifacts raises DocumentSourceUnavailable -> degrades cleanly to None.
+    async def _fail_list(*_args, **_kwargs):
+        raise DocumentSourceUnavailable("temporary outage")
+
+    provider.list_artifacts = _fail_list  # type: ignore[assignment]
+    fig_ids_2, prov_id_2 = await service_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider,
+        request=base_request,
+        request_bearer_token="curator-token",
+    )
+    assert fig_ids_2 == ("meta-1",)
+    assert prov_id_2 is None
+
+    # Case 3: last_conversion_answer authoritatively declares null -> does NOT call list_artifacts or reverse null.
+    provider_null = _Provider()
+    provider_null.artifacts = [source_pdf, converted_md, prov_artifact]
+    provider_null.page_provenance_artifact_for_converted_text = (  # type: ignore[attr-defined]
+        lambda **_kwargs: prov_artifact
+    )
+    provider_null.conversion_page_provenance_status = provider.conversion_page_provenance_status  # type: ignore[attr-defined]
+    null_request = replace(
+        base_request,
+        last_conversion_answer=SourceConversionResult(
+            provider="abc_literature",
+            status=SourceConversionStatus.CONVERTED,
+            per_file_progress=(
+                {
+                    "converted": {
+                        "referencefile_id": "markdown-88",
+                        "page_provenance_referencefile_id": None,
+                    }
+                },
+            ),
+        ),
+    )
+    fig_ids_3, prov_id_3 = await service_module._sidecar_artifact_ids_for_markdown_request(
+        provider=provider_null,
+        request=null_request,
+        request_bearer_token="curator-token",
+    )
+    assert fig_ids_3 == ("meta-1",)
+    assert prov_id_3 is None
+    assert provider_null.list_artifact_calls == []

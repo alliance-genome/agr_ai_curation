@@ -70,6 +70,8 @@ from src.lib.document_sources.file_listing import (
 from src.lib.document_sources.file_reasons import ADD_REFUSAL_REASONS, FileReason, SupplementState
 from src.lib.document_sources.import_selection import source_artifact_is_authorized
 from src.lib.document_sources.models import (
+    DocumentSourceAccessDenied,
+    DocumentSourceArtifactNotFound,
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
@@ -560,93 +562,122 @@ async def _check_and_write(
     pdf_cap = get_document_file_max_pdf_bytes()
     file_count = paper.file_count
     text_total = paper.ready_text_bytes
-    for chosen in ordered:
-        await stage_checkpoint("checking_files")
-        file_id = chosen.provider_file_id
-        listed = listed_by_id.get(file_id)
-        if listed is None:
-            outcomes[file_id] = FileOutcome(file_id, "left_out", FileReason.FILE_NOT_IN_REFERENCE)
-            continue
-        public_display_name = _public_display_name(listed)
-        storage_name = _storage_display_name(listed)
-
-        def left_out(reason: FileReason, measured: int | None = None, limit: int | None = None) -> FileOutcome:
-            return FileOutcome(
-                file_id, "left_out", reason, measured_value=measured, limit_value=limit,
-                display_name=public_display_name,
-            )
-
-        if listed.in_this_paper or any(cid in paper.live_provider_file_ids for cid in _listed_copy_ids(listed)):
-            outcomes[file_id] = left_out(FileReason.ALREADY_IN_PAPER)
-            continue
-        if listed.status is not ListedFileStatus.READY or listed.converted_artifact is None or listed.file_role is None:
-            outcomes[file_id] = left_out(FileReason.FILE_NOT_TICKABLE)
-            continue
-        if listed.file_role != FILE_ROLE_SUPPLEMENT:
-            # A paper's main file is never added to an existing paper.
-            outcomes[file_id] = left_out(FileReason.FILE_NOT_TICKABLE)
-            continue
-        if (
-            normalize_md5(listed.converted_md5) != normalize_md5(chosen.converted_md5)
-            or normalize_md5(listed.md5) != normalize_md5(chosen.md5)
-        ):
-            outcomes[file_id] = left_out(FileReason.FILE_CHANGED_SINCE_LISTED)
-            continue
-        if file_count + 1 > max_files:
-            outcomes[file_id] = left_out(FileReason.PAPER_FILE_LIMIT, file_count + 1, max_files)
-            continue
-
-        checked = await _download_and_check(
-            provider, listed, token=token, download_cap=download_cap, limits=limits,
-        )
-        if isinstance(checked, FileOutcome):
-            outcomes[file_id] = left_out(checked.reason_code, checked.measured_value, checked.limit_value)
-            continue
-        markdown, sha256 = checked
-        page_provenance_raw = (
-            await _download_page_provenance(
-                provider,
-                listed.page_provenance_artifact,
-                token=token,
-                context_id=listed.provider_file_id,
-            )
-            if listed.page_provenance_artifact is not None
-            else None
-        )
-
-        prepared = await _prepare(
-            listed,
-            markdown,
-            document_id=document_id,
-            display_name=storage_name,
-            page_provenance=page_provenance_raw,
-        )
-        if prepared is None:
-            outcomes[file_id] = left_out(FileReason.MARKDOWN_INVALID)
-            continue
-        if text_total + prepared.text_bytes > max_text_bytes:
-            outcomes[file_id] = left_out(FileReason.PAPER_TEXT_LIMIT, text_total + prepared.text_bytes, max_text_bytes)
-            continue
-        pdf = None
-        if listed.source_artifact.artifact_format is SourceArtifactFormat.PDF:
-            # A PDF supplement is added with its PDF, never as text alone (N3).
-            spooled = await _download_pdf(provider, listed, token=token, cap=pdf_cap)
-            if isinstance(spooled, FileOutcome):
-                outcomes[file_id] = left_out(spooled.reason_code, spooled.measured_value, spooled.limit_value)
+    provenance_outage_count = 0
+    try:
+        for chosen in ordered:
+            await stage_checkpoint("checking_files")
+            file_id = chosen.provider_file_id
+            listed = listed_by_id.get(file_id)
+            if listed is None:
+                outcomes[file_id] = FileOutcome(file_id, "left_out", FileReason.FILE_NOT_IN_REFERENCE)
                 continue
-            pdf = spooled
-        text_total += prepared.text_bytes
-        file_count += 1
-        accepted.append(_Accepted(
-            listed=listed,
-            storage_name=storage_name,
-            public_display_name=public_display_name,
-            markdown=markdown,
-            sha256=sha256,
-            prepared=prepared,
-            file_id=uuid.uuid4(),
-            pdf=pdf,
-        ))
+            public_display_name = _public_display_name(listed)
+            storage_name = _storage_display_name(listed)
+
+            def left_out(reason: FileReason, measured: int | None = None, limit: int | None = None) -> FileOutcome:
+                return FileOutcome(
+                    file_id, "left_out", reason, measured_value=measured, limit_value=limit,
+                    display_name=public_display_name,
+                )
+
+            if listed.in_this_paper or any(cid in paper.live_provider_file_ids for cid in _listed_copy_ids(listed)):
+                outcomes[file_id] = left_out(FileReason.ALREADY_IN_PAPER)
+                continue
+            if listed.status is not ListedFileStatus.READY or listed.converted_artifact is None or listed.file_role is None:
+                outcomes[file_id] = left_out(FileReason.FILE_NOT_TICKABLE)
+                continue
+            if listed.file_role != FILE_ROLE_SUPPLEMENT:
+                # A paper's main file is never added to an existing paper.
+                outcomes[file_id] = left_out(FileReason.FILE_NOT_TICKABLE)
+                continue
+            if (
+                normalize_md5(listed.converted_md5) != normalize_md5(chosen.converted_md5)
+                or normalize_md5(listed.md5) != normalize_md5(chosen.md5)
+            ):
+                outcomes[file_id] = left_out(FileReason.FILE_CHANGED_SINCE_LISTED)
+                continue
+            if file_count + 1 > max_files:
+                outcomes[file_id] = left_out(FileReason.PAPER_FILE_LIMIT, file_count + 1, max_files)
+                continue
+
+            checked = await _download_and_check(
+                provider, listed, token=token, download_cap=download_cap, limits=limits,
+            )
+            if isinstance(checked, FileOutcome):
+                outcomes[file_id] = left_out(checked.reason_code, checked.measured_value, checked.limit_value)
+                continue
+            markdown, sha256 = checked
+
+            pdf = None
+            if listed.source_artifact.artifact_format is SourceArtifactFormat.PDF:
+                # A PDF supplement is added with its PDF, never as text alone (N3).
+                # Download and hash it before preparing elements so page provenance
+                # is verified against the exact retained PDF SHA-256.
+                spooled = await _download_pdf(provider, listed, token=token, cap=pdf_cap)
+                if isinstance(spooled, FileOutcome):
+                    outcomes[file_id] = left_out(spooled.reason_code, spooled.measured_value, spooled.limit_value)
+                    continue
+                pdf = spooled
+
+            try:
+                page_provenance_raw = None
+                if listed.page_provenance_artifact is not None and pdf is not None:
+                    page_provenance_raw, is_outage = await _download_page_provenance(
+                        provider,
+                        listed.page_provenance_artifact,
+                        token=token,
+                        context_id=listed.provider_file_id,
+                    )
+                    if is_outage:
+                        provenance_outage_count += 1
+
+                prepared = await _prepare(
+                    listed,
+                    markdown,
+                    document_id=document_id,
+                    display_name=storage_name,
+                    page_provenance=page_provenance_raw,
+                    expected_pdf_sha256=pdf.sha256 if pdf is not None else None,
+                )
+                if prepared is None:
+                    if pdf is not None:
+                        pdf.file.close()
+                    outcomes[file_id] = left_out(FileReason.MARKDOWN_INVALID)
+                    continue
+                if text_total + prepared.text_bytes > max_text_bytes:
+                    if pdf is not None:
+                        pdf.file.close()
+                    outcomes[file_id] = left_out(
+                        FileReason.PAPER_TEXT_LIMIT,
+                        text_total + prepared.text_bytes,
+                        max_text_bytes,
+                    )
+                    continue
+            except BaseException:
+                if pdf is not None:
+                    pdf.file.close()
+                raise
+
+            text_total += prepared.text_bytes
+            file_count += 1
+            accepted.append(_Accepted(
+                listed=listed,
+                storage_name=storage_name,
+                public_display_name=public_display_name,
+                markdown=markdown,
+                sha256=sha256,
+                prepared=prepared,
+                file_id=uuid.uuid4(),
+                pdf=pdf,
+            ))
+    finally:
+        if provenance_outage_count:
+            report_download_outage(
+                component="document_files",
+                operation="supplement_page_provenance_download_unavailable",
+                message="Document source unavailable while downloading supplement page provenance",
+                counts={"unavailable_count": provenance_outage_count},
+            )
 
     if accepted:
         skipped = await _write(
@@ -828,15 +859,33 @@ async def _download_page_provenance(
     *,
     token: str,
     context_id: str,
-) -> bytes | None:
-    """Download optional supplement page provenance, falling back to None on any error."""
+) -> tuple[bytes | None, bool]:
+    """Download optional supplement page provenance, returning ``(bytes, is_outage)``.
+
+    Re-raises ``DocumentSourceLoginExpired`` (401). Missing or forbidden sidecars
+    log a sanitized warning without outage reporting; availability/5xx errors mark
+    ``is_outage=True`` so the caller reports the outage once while continuing
+    without page numbers.
+    """
 
     async with _download_limiter():
         try:
-            return await provider.download_artifact(
+            content = await provider.download_artifact(
                 provenance_artifact.artifact_id,
                 request_bearer_token=token,
             )
+            return content, False
+        except DocumentSourceLoginExpired:
+            raise
+        except (DocumentSourceArtifactNotFound, DocumentSourceAccessDenied) as exc:
+            logger.warning(
+                "Provider page provenance unavailable for supplement %s (%s); "
+                "continuing without page numbers",
+                context_id,
+                type(exc).__name__,
+                extra={"sentry_skip_event": True},
+            )
+            return None, False
         except DocumentSourceError as exc:
             logger.warning(
                 "Provider page provenance download failed for supplement %s (%s); "
@@ -845,7 +894,7 @@ async def _download_page_provenance(
                 type(exc).__name__,
                 extra={"sentry_skip_event": True},
             )
-            return None
+            return None, True
 
 
 async def _prepare(
@@ -855,6 +904,7 @@ async def _prepare(
     document_id: UUID,
     display_name: str,
     page_provenance: bytes | str | None = None,
+    expected_pdf_sha256: str | None = None,
 ):
     """Clean up, section by structure and chunk one file. ``None`` when its text cannot be read."""
 
@@ -874,6 +924,7 @@ async def _prepare(
                 markdown,
                 (),
                 page_provenance=page_provenance,
+                expected_pdf_sha256=expected_pdf_sha256,
                 context_id=listed.provider_file_id,
                 log_id=listed.provider_file_id,
             )

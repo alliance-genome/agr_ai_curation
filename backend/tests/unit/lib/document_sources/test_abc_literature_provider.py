@@ -2727,14 +2727,14 @@ async def test_page_provenance_rows_map_to_page_provenance_role_and_are_excluded
         5003,
         None,
         file_class="converted_page_provenance_main",
-        display_name="paper_main_merged_page_provenance",
+        display_name="paper_main_merged",
         source=_abc_source(main_pdf),
     )
     supp_prov = _page_provenance_row(
         6003,
         None,
         file_class="converted_page_provenance_supplement",
-        display_name="Supp_S1_merged_page_provenance",
+        display_name="Supp_S1_merged",
         source=_abc_source(supp_pdf),
     )
 
@@ -2761,6 +2761,10 @@ async def test_page_provenance_rows_map_to_page_provenance_role_and_are_excluded
 async def test_page_provenance_prefers_explicit_id_from_conversion_request(
     raw_prov_id: int | str,
 ) -> None:
+    from src.lib.document_sources.import_selection import (
+        page_provenance_artifact_for_converted_text,
+    )
+
     fake_client = FakeABCLiteratureClient()
     fake_client.conversion_payload = {
         "reference_curie": "AGRKB:101",
@@ -2800,6 +2804,7 @@ async def test_page_provenance_prefers_explicit_id_from_conversion_request(
         status=SourceArtifactStatus.AVAILABLE,
         reference_curie="AGRKB:101",
         display_name="paper_main",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("FB",)),
         metadata={"file_class": "main", "file_extension": "pdf"},
     )
     main_converted = SourceArtifact(
@@ -2820,6 +2825,7 @@ async def test_page_provenance_prefers_explicit_id_from_conversion_request(
         status=SourceArtifactStatus.AVAILABLE,
         reference_curie="AGRKB:101",
         display_name="Supp_S1",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.ANY_GROUP),
         metadata={"file_class": "supplement", "file_extension": "pdf"},
     )
     supp_converted = SourceArtifact(
@@ -2834,21 +2840,41 @@ async def test_page_provenance_prefers_explicit_id_from_conversion_request(
         metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
     )
 
-    main_prov = provider.page_provenance_artifact_for_converted_text(
+    main_prov = page_provenance_artifact_for_converted_text(
+        provider=provider,
         source_artifact=main_source,
         converted_artifact=main_converted,
         conversion_result=conversion,
+        bearer_kind=ProviderBearerKind.CURATOR,
+        authorized_group_ids=("FB",),
     )
-    supp_prov = provider.page_provenance_artifact_for_converted_text(
+    supp_prov = page_provenance_artifact_for_converted_text(
+        provider=provider,
         source_artifact=supp_source,
         converted_artifact=supp_converted,
         conversion_result=conversion,
+        bearer_kind=ProviderBearerKind.CURATOR,
+        authorized_group_ids=("FB",),
     )
 
     assert main_prov is not None and main_prov.artifact_id == "9101"
     assert main_prov.role is SourceArtifactRole.PAGE_PROVENANCE
+    assert main_prov.access_policy == main_source.access_policy
     assert supp_prov is not None and supp_prov.artifact_id == "9202"
     assert supp_prov.role is SourceArtifactRole.PAGE_PROVENANCE
+    assert supp_prov.access_policy == supp_source.access_policy
+    # Unauthorized group must not receive the synthesized provenance artifact.
+    assert (
+        page_provenance_artifact_for_converted_text(
+            provider=provider,
+            source_artifact=main_source,
+            converted_artifact=main_converted,
+            conversion_result=conversion,
+            bearer_kind=ProviderBearerKind.CURATOR,
+            authorized_group_ids=("WB",),
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -2866,7 +2892,7 @@ async def test_page_provenance_respects_explicit_null_from_conversion_request() 
         5003,
         None,
         file_class="converted_page_provenance_main",
-        display_name="paper_main_merged_page_provenance",
+        display_name="paper_main_merged",
         source=_abc_source(main_pdf),
     )
     artifacts = await _list_with_reference([main_pdf, main_md, stale_prov])
@@ -2905,7 +2931,7 @@ async def test_page_provenance_respects_explicit_null_from_conversion_request() 
 
 
 @pytest.mark.asyncio
-async def test_page_provenance_matches_show_all_for_main_and_supplements_without_cross_matching() -> None:
+async def test_page_provenance_strict_show_all_matching_final_only_and_auth_filtering() -> None:
     fb_main = _abc_show_all_main_pdf(5001, "FB", display_name="41902664")
     pmc_main = _abc_show_all_main_pdf(5002, None, display_name="PMC13232752.1")
     pmc_merged = _abc_show_all_row(
@@ -2920,6 +2946,23 @@ async def test_page_provenance_matches_show_all_for_main_and_supplements_without
         5011,
         None,
         file_class="converted_page_provenance_main",
+        display_name="PMC13232752.1_merged",
+        source=_abc_source(pmc_main),
+    )
+    pmc_prov_non_final = {
+        **_page_provenance_row(
+            5013,
+            None,
+            file_class="converted_page_provenance_main",
+            display_name="PMC13232752.1_merged",
+            source=_abc_source(pmc_main),
+        ),
+        "file_publication_status": "temp",
+    }
+    pmc_prov_wrong_name = _page_provenance_row(
+        5014,
+        None,
+        file_class="converted_page_provenance_main",
         display_name="PMC13232752.1_merged_page_provenance",
         source=_abc_source(pmc_main),
     )
@@ -2929,6 +2972,14 @@ async def test_page_provenance_matches_show_all_for_main_and_supplements_without
         file_class="converted_merged_main",
         file_extension="md",
         display_name="PMC13232752.1_nxml",
+    )
+    office_orig, office_md = _office_supplement_pair(5901, None, extension="xlsx")
+    office_prov = _page_provenance_row(
+        5903,
+        None,
+        file_class="converted_page_provenance_supplement",
+        display_name=office_md["display_name"],
+        source=_abc_source(office_orig),
     )
     supp1_pdf = _abc_show_all_row(
         6001, None, file_class="supplement", file_extension="pdf", display_name="Supp_S1"
@@ -2952,50 +3003,101 @@ async def test_page_provenance_matches_show_all_for_main_and_supplements_without
         display_name="Supp_S2_merged",
         source=_abc_source(supp2_pdf),
     )
-    supp2_prov = _page_provenance_row(
+    supp2_prov_wb = _page_provenance_row(
         6103,
-        None,
+        "WB",
         file_class="converted_page_provenance_supplement",
-        display_name="Supp_S2_merged_page_provenance",
+        display_name="Supp_S2_merged",
+        source=_abc_source(supp2_pdf),
+    )
+    # Higher-ID unauthorized provenance row must not shadow authorized lower-ID 6103.
+    supp2_prov_fb_higher = _page_provenance_row(
+        6104,
+        "FB",
+        file_class="converted_page_provenance_supplement",
+        display_name="Supp_S2_merged",
         source=_abc_source(supp2_pdf),
     )
 
     artifacts = await _list_with_reference(
-        [fb_main, pmc_main, pmc_merged, pmc_prov, nxml_md, supp1_pdf, supp1_md, supp2_pdf, supp2_md, supp2_prov]
+        [
+            fb_main,
+            pmc_main,
+            pmc_merged,
+            pmc_prov,
+            pmc_prov_non_final,
+            pmc_prov_wrong_name,
+            nxml_md,
+            office_orig,
+            office_md,
+            office_prov,
+            supp1_pdf,
+            supp1_md,
+            supp2_pdf,
+            supp2_md,
+            supp2_prov_wb,
+            supp2_prov_fb_higher,
+        ]
     )
     by_id = {artifact.artifact_id: artifact for artifact in artifacts}
     provider = provider_from_fake(FakeABCLiteratureClient())
 
-    # Main PDF chosen is FB (5001), converted merged Markdown came from PMC (5002): matches 5011.
-    matched_main = provider.page_provenance_artifact_for_converted_text(
-        source_artifact=by_id["5001"],
-        converted_artifact=by_id["5010"],
-        artifacts=artifacts,
-    )
-    assert matched_main is not None and matched_main.artifact_id == "5011"
-
-    # PMC XML (_nxml) main text must never attach PDF page provenance.
+    # Viewer PDF 5001 must NOT accept PDF 5002's provenance map (5011).
     assert (
         provider.page_provenance_artifact_for_converted_text(
             source_artifact=by_id["5001"],
-            converted_artifact=by_id["5012"],
+            converted_artifact=by_id["5010"],
             artifacts=artifacts,
+            authorized_group_ids=("FB",),
+        )
+        is None
+    )
+    # Viewer PDF 5002 matches exact FINAL display_name provenance 5011 (ignoring temp 5013 & wrong name 5014).
+    matched_pmc = provider.page_provenance_artifact_for_converted_text(
+        source_artifact=by_id["5002"],
+        converted_artifact=by_id["5010"],
+        artifacts=artifacts,
+        authorized_group_ids=("FB",),
+    )
+    assert matched_pmc is not None and matched_pmc.artifact_id == "5011"
+
+    # Non-PDF (Office) source never receives PDF page provenance.
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5901"],
+            converted_artifact=by_id["5902"],
+            artifacts=artifacts,
+            authorized_group_ids=("WB",),
         )
         is None
     )
 
-    # Supplement S2 matches its own provenance (6103); Supplement S1 has none and must not borrow S2's.
-    matched_supp2 = provider.page_provenance_artifact_for_converted_text(
+    # PMC XML (_nxml) main text must never attach PDF page provenance.
+    assert (
+        provider.page_provenance_artifact_for_converted_text(
+            source_artifact=by_id["5002"],
+            converted_artifact=by_id["5012"],
+            artifacts=artifacts,
+            authorized_group_ids=("FB",),
+        )
+        is None
+    )
+
+    # Supplement S2 picks authorized WB row 6103 (higher-ID FB row 6104 does not shadow it).
+    matched_supp2_wb = provider.page_provenance_artifact_for_converted_text(
         source_artifact=by_id["6101"],
         converted_artifact=by_id["6102"],
         artifacts=artifacts,
+        authorized_group_ids=("WB",),
     )
-    assert matched_supp2 is not None and matched_supp2.artifact_id == "6103"
+    assert matched_supp2_wb is not None and matched_supp2_wb.artifact_id == "6103"
+    # Supplement S1 has no provenance and must not borrow S2's.
     assert (
         provider.page_provenance_artifact_for_converted_text(
             source_artifact=by_id["6001"],
             converted_artifact=by_id["6002"],
             artifacts=artifacts,
+            authorized_group_ids=("WB",),
         )
         is None
     )
@@ -3016,7 +3118,7 @@ async def test_select_reference_import_candidate_attaches_page_provenance_from_s
         5003,
         None,
         file_class="converted_page_provenance_main",
-        display_name="paper_main_merged_page_provenance",
+        display_name="paper_main_merged",
         source=_abc_source(main_pdf),
     )
     fake_client = FakeABCLiteratureClient()

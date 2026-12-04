@@ -203,6 +203,8 @@ class ProviderChecksumImportPlan:
     wait_for_conversion: bool = False
     figure_metadata_artifact_ids: tuple[str, ...] = ()
     page_provenance_artifact_id: str | None = None
+    page_provenance_resolved: bool = False
+    authorized_group_ids: tuple[str, ...] = ()
     # The provider's answer when the checksum decision sent its on-demand request,
     # and when it was sent.
     conversion_answer: SourceConversionResult | None = None
@@ -574,7 +576,12 @@ class UploadIntakeService:
                 source_provenance=provider_import_plan.source_provenance,
                 figure_metadata_artifact_ids=provider_import_plan.figure_metadata_artifact_ids,
                 page_provenance_artifact_id=provider_import_plan.page_provenance_artifact_id,
+                page_provenance_resolved=provider_import_plan.page_provenance_resolved,
+                expected_pdf_sha256=raw_checksum,
+                authorized_group_ids=provider_import_plan.authorized_group_ids,
                 file_path=saved_path,
+                conversion_requested=provider_import_plan.conversion_answer is not None,
+                last_conversion_answer=provider_import_plan.conversion_answer,
             )
             await self.upload_execution_service.dispatch_provider_markdown_execution(
                 background_tasks=background_tasks,
@@ -597,6 +604,8 @@ class UploadIntakeService:
                     bearer_kind=provider_import_plan.bearer_kind,
                     source_provenance=provider_import_plan.source_provenance,
                     figure_metadata_artifact_ids=provider_import_plan.figure_metadata_artifact_ids,
+                    expected_pdf_sha256=raw_checksum,
+                    authorized_group_ids=provider_import_plan.authorized_group_ids,
                     file_path=saved_path,
                     conversion_answer=provider_import_plan.conversion_answer,
                 ),
@@ -832,6 +841,11 @@ class UploadIntakeService:
                 if decision.selected.page_provenance_artifact is not None
                 else None
             ),
+            page_provenance_resolved=(
+                decision.selected.page_provenance_artifact is not None
+                or decision.conversion_answer is not None
+            ),
+            authorized_group_ids=tuple(document_source_context.authorized_group_ids),
             conversion_answer=decision.conversion_answer,
             conversion_requested_at=decision.conversion_requested_at,
         )

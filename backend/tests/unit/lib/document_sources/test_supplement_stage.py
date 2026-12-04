@@ -129,7 +129,16 @@ class _Paper:
         self.reused_listings = 0
         self.store = None
 
-    async def list_files(self, document_id, *, owner_user_id, provider, context, caller_reports_download_outages):
+    async def list_files(
+        self,
+        document_id,
+        *,
+        owner_user_id,
+        provider,
+        context,
+        caller_reports_download_outages,
+        conversion_result=None,
+    ):
         from tests.unit.lib.document_sources.test_file_listing import _Store
 
         self.listings += 1
@@ -149,7 +158,7 @@ class _Paper:
 
     async def list_files_from_artifacts(
         self, document_id, *, owner_user_id, provider, context, reference, artifacts,
-        caller_reports_download_outages, check_unchecked=True,
+        caller_reports_download_outages, check_unchecked=True, conversion_result=None,
     ):
         from src.lib.document_sources.file_listing import ListingRoute, list_reference_files
         from tests.unit.lib.document_sources.test_file_listing import _Store, _limits
@@ -174,6 +183,7 @@ class _Paper:
             artifacts=artifacts,
             check_unchecked=check_unchecked,
             caller_reports_download_outages=caller_reports_download_outages,
+            conversion_result=conversion_result,
         )
 
 

@@ -307,7 +307,12 @@ async def test_spooled_pdfs_are_closed_when_the_add_is_cancelled_before_writing(
     assert [item.file.closed for item in spooled] == [True]
 
 
-def _make_supplement_provenance(markdown: bytes, ranges: list[tuple[int, int, int, str]]) -> bytes:
+def _make_supplement_provenance(
+    markdown: bytes,
+    ranges: list[tuple[int, int, int, str]],
+    *,
+    pdf_bytes: bytes = PDF,
+) -> bytes:
     import json
 
     def _digest(value: bytes) -> str:
@@ -340,7 +345,7 @@ def _make_supplement_provenance(markdown: bytes, ranges: list[tuple[int, int, in
     payload: dict[str, object] = {
         "schema": "pdfx-merged-page-provenance",
         "contract_version": "merged-page-provenance-v1",
-        "pdf_sha256": _digest(PDF),
+        "pdf_sha256": _digest(pdf_bytes),
         "merged_markdown_sha256": _digest(markdown),
         "merged_markdown_size_bytes": len(markdown),
         "audit_sha256": _digest(b"audit"),
@@ -371,7 +376,7 @@ def _rows_with_pdf_provenance():
         "WB",
         file_class="converted_page_provenance_supplement",
         file_extension="json",
-        display_name="Made_up_S50_merged_page_provenance",
+        display_name="Made_up_S50_merged",
         source=_abc_source(supp_orig),
     )
     return [_abc_show_all_main_pdf(10, "WB"), supp_orig, supp_conv, supp_prov]
@@ -405,17 +410,34 @@ async def test_pdf_supplement_with_matching_page_provenance_sets_real_page_numbe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "bad_payload",
+    ("bad_payload", "expect_outage_report"),
     [
-        _http_error(404),
-        _http_error(502),
-        b"{malformed-json",
-        _make_supplement_provenance(b"# Other markdown\n", [(0, len(b"# Other markdown\n"), 2, "direct")]),
+        (_http_error(404), False),
+        (_http_error(502), True),
+        (b"{malformed-json", False),
+        (
+            _make_supplement_provenance(
+                b"# Other markdown\n", [(0, len(b"# Other markdown\n"), 2, "direct")]
+            ),
+            False,
+        ),
+        (
+            _make_supplement_provenance(
+                PDF_TEXT, [(0, len(PDF_TEXT), 2, "direct")], pdf_bytes=_pdf(2)
+            ),
+            False,
+        ),
     ],
 )
 async def test_pdf_supplement_falls_back_to_pageless_when_provenance_fails_or_mismatches(
-    monkeypatch, pdf_store, bad_payload
+    monkeypatch, pdf_store, bad_payload, expect_outage_report
 ):
+    outage_reports = []
+    monkeypatch.setattr(
+        supplement_add,
+        "report_download_outage",
+        lambda **kwargs: outage_reports.append(kwargs),
+    )
     _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": bad_payload})
     _paper_lookup(monkeypatch)
 
@@ -424,3 +446,21 @@ async def test_pdf_supplement_falls_back_to_pageless_when_provenance_fails_or_mi
     assert _by_id(result)["50"].outcome == "added"
     ((_, chunks),) = pdf_store["storage"].stored
     assert chunks and all(chunk.page_number is None for chunk in chunks)
+    if expect_outage_report:
+        assert len(outage_reports) == 1
+        assert outage_reports[0]["operation"] == "supplement_page_provenance_download_unavailable"
+        assert outage_reports[0]["counts"] == {"unavailable_count": 1}
+    else:
+        assert outage_reports == []
+
+
+@pytest.mark.asyncio
+async def test_pdf_supplement_propagates_login_expired_from_provenance_download(monkeypatch, pdf_store):
+    from src.lib.document_sources.models import DocumentSourceLoginExpired
+
+    _, provider = _provider(_rows_with_pdf_provenance(), {**PAYLOADS, "52": _http_error(401)})
+    _paper_lookup(monkeypatch)
+
+    with pytest.raises(DocumentSourceLoginExpired):
+        await _add(provider, [_chosen_pdf()])
+    assert list(pdf_store["spool"].iterdir()) == []

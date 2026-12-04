@@ -8,6 +8,7 @@ import logging
 import re
 from typing import Any, Self, TypeGuard
 
+from src.lib.document_sources.import_selection import source_artifact_is_authorized
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceArtifactNotFound,
@@ -531,6 +532,19 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             )
         )
 
+    def conversion_page_provenance_status(
+        self,
+        result: SourceConversionResult,
+        *,
+        converted_artifact_id: str,
+    ) -> tuple[bool, str | None]:
+        """Return ``(declared, artifact_id_or_none)`` from ABC's conversion response."""
+
+        return _conversion_page_provenance_id(
+            result,
+            converted_artifact_id=converted_artifact_id,
+        )
+
     def page_provenance_artifact_for_converted_text(
         self,
         *,
@@ -538,17 +552,22 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         converted_artifact: SourceArtifact,
         artifacts: Sequence[SourceArtifact] = (),
         conversion_result: SourceConversionResult | None = None,
+        authorized_group_ids: tuple[str, ...] | list[str] | set[str] | None = None,
     ) -> SourceArtifact | None:
         """Return the ABC page-provenance JSON sidecar for a PDF-converted Markdown artifact.
 
         Prefers the explicit ``page_provenance_referencefile_id`` from
         ``conversion_request`` when present (respecting explicit ``null`` so
         PMC XML and pre-SCRUM-6977 conversions remain page-less), and otherwise
-        matches ``converted_page_provenance_main`` /
-        ``converted_page_provenance_supplement`` rows from ``show_all`` by
-        source PDF and display name. Exact Markdown SHA-256 verification still
-        runs at ingestion time.
+        matches ``FINAL`` ``converted_page_provenance_main`` /
+        ``converted_page_provenance_supplement`` rows from ``show_all`` by exact
+        ``display_name`` match with ``converted_artifact`` and non-conflicting
+        source PDF binding. Caller group authorization is applied before
+        selecting the newest candidate. Exact Markdown and PDF SHA-256
+        verification still runs at ingestion time.
         """
+        if source_artifact.artifact_format is not SourceArtifactFormat.PDF:
+            return None
         if _artifact_is_tei_derived(converted_artifact) or _display_name_is_nxml_derived(
             converted_artifact.display_name
         ):
@@ -581,8 +600,13 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                     None,
                 )
                 if listed is not None:
+                    if authorized_group_ids is not None and not source_artifact_is_authorized(
+                        listed,
+                        authorized_group_ids=authorized_group_ids,
+                    ):
+                        return None
                     return listed
-                return SourceArtifact(
+                synthesized = SourceArtifact(
                     provider=self.provider_id,
                     artifact_id=explicit_id,
                     role=SourceArtifactRole.PAGE_PROVENANCE,
@@ -590,107 +614,64 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                     status=SourceArtifactStatus.AVAILABLE,
                     reference_id=converted_artifact.reference_id,
                     reference_curie=converted_artifact.reference_curie,
+                    access_policy=source_artifact.access_policy,
                     metadata={
                         "file_class": expected_class,
                         "file_extension": "json",
+                        "file_publication_status": _PUBLISHED_STATUS,
                     },
                 )
+                if authorized_group_ids is not None and not source_artifact_is_authorized(
+                    synthesized,
+                    authorized_group_ids=authorized_group_ids,
+                ):
+                    return None
+                return synthesized
 
-        candidates = [
-            artifact
-            for artifact in artifacts
-            if artifact.role is SourceArtifactRole.PAGE_PROVENANCE
-            and artifact.artifact_format is SourceArtifactFormat.JSON
-            and artifact.status in {
-                SourceArtifactStatus.AVAILABLE,
-                SourceArtifactStatus.UNKNOWN,
-            }
-            and _artifact_file_class(artifact) == expected_class
-            and _same_reference(converted_artifact, artifact)
-        ]
-        if not candidates:
+        converted_display_name = str(converted_artifact.display_name or "").strip()
+        if not converted_display_name:
+            return None
+        converted_source_id = _provenance_source_id(converted_artifact)
+        if (
+            converted_source_id is not None
+            and converted_source_id != source_artifact.artifact_id
+        ):
             return None
 
-        if is_supplement:
-            bound = [
-                artifact
-                for artifact in candidates
-                if _provenance_source_id(artifact) == source_artifact.artifact_id
-            ]
-            if bound:
-                candidates = bound
-            elif all(_provenance_source_id(artifact) is None for artifact in candidates):
-                matched_by_name = [
-                    artifact
-                    for artifact in candidates
-                    if _page_provenance_display_name_matches(
-                        artifact,
-                        converted_artifact=converted_artifact,
-                        source_artifact=source_artifact,
-                    )
-                ]
-                if not matched_by_name:
-                    return None
-                candidates = matched_by_name
-            else:
-                return None
-
-            name_matched = [
-                artifact
-                for artifact in candidates
-                if _page_provenance_display_name_matches(
-                    artifact,
-                    converted_artifact=converted_artifact,
-                    source_artifact=source_artifact,
+        candidates: list[SourceArtifact] = []
+        for artifact in artifacts:
+            if (
+                artifact.role is not SourceArtifactRole.PAGE_PROVENANCE
+                or artifact.artifact_format is not SourceArtifactFormat.JSON
+                or artifact.status is not SourceArtifactStatus.AVAILABLE
+                or not _is_published(artifact)
+                or _artifact_file_class(artifact) != expected_class
+                or not _same_reference(converted_artifact, artifact)
+            ):
+                continue
+            if str(artifact.display_name or "").strip() != converted_display_name:
+                continue
+            cand_source_id = _provenance_source_id(artifact)
+            if cand_source_id is not None and (
+                cand_source_id != source_artifact.artifact_id
+                or (
+                    converted_source_id is not None
+                    and cand_source_id != converted_source_id
                 )
-            ]
-            return max(name_matched or candidates, key=_artifact_id_sort_key)
-
-        converted_source_id = _provenance_source_id(converted_artifact)
-        if converted_source_id is not None:
-            by_converted_source = [
-                artifact
-                for artifact in candidates
-                if _provenance_source_id(artifact) == converted_source_id
-            ]
-            if by_converted_source:
-                name_matched = [
-                    artifact
-                    for artifact in by_converted_source
-                    if _page_provenance_display_name_matches(
-                        artifact,
-                        converted_artifact=converted_artifact,
-                        source_artifact=source_artifact,
-                    )
-                ]
-                return max(
-                    name_matched or by_converted_source,
-                    key=_artifact_id_sort_key,
-                )
-
-        by_name = [
-            artifact
-            for artifact in candidates
-            if _page_provenance_display_name_matches(
+            ):
+                continue
+            if is_supplement and cand_source_id != source_artifact.artifact_id:
+                continue
+            if authorized_group_ids is not None and not source_artifact_is_authorized(
                 artifact,
-                converted_artifact=converted_artifact,
-                source_artifact=source_artifact,
-            )
-        ]
-        if by_name:
-            return max(by_name, key=_artifact_id_sort_key)
+                authorized_group_ids=authorized_group_ids,
+            ):
+                continue
+            candidates.append(artifact)
 
-        by_source = [
-            artifact
-            for artifact in candidates
-            if _provenance_source_id(artifact) == source_artifact.artifact_id
-        ]
-        if by_source:
-            return max(by_source, key=_artifact_id_sort_key)
-
-        if len(candidates) == 1:
-            return candidates[0]
-        return None
+        if not candidates:
+            return None
+        return max(candidates, key=_artifact_id_sort_key)
 
     async def list_artifacts(
         self,
@@ -777,7 +758,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 source_reference_curie=(
                     original.reference_curie if original is not None else None
                 ),
-                default_available_when_status_missing=True,
+                default_available_when_status_missing=False,
                 null_mod_grants_any_group=True,
             )
         artifacts: list[SourceArtifact] = []
@@ -1465,60 +1446,6 @@ def _conversion_page_provenance_id(
             return True, prov_id
         saw_explicit_null = True
     return (True, None) if saw_explicit_null else (False, None)
-
-
-def _strip_known_suffix(value: str, suffixes: tuple[str, ...]) -> str:
-    lowered = value.strip().lower()
-    for suffix in suffixes:
-        if lowered.endswith(suffix):
-            return lowered[: -len(suffix)]
-    return lowered
-
-
-def _page_provenance_display_name_matches(
-    candidate: SourceArtifact,
-    *,
-    converted_artifact: SourceArtifact,
-    source_artifact: SourceArtifact,
-) -> bool:
-    cand_stem = _strip_known_suffix(
-        str(candidate.display_name or ""),
-        (".json",),
-    )
-    if not cand_stem:
-        return False
-    cand_base = cand_stem.removesuffix("_page_provenance").removesuffix("_merged")
-    conv_stem = _strip_known_suffix(
-        str(converted_artifact.display_name or ""),
-        (".markdown", ".md"),
-    )
-    if conv_stem:
-        conv_base = conv_stem.removesuffix("_merged")
-        expected = {
-            stem
-            for stem in (
-                conv_stem,
-                f"{conv_stem}_page_provenance",
-                conv_base,
-                f"{conv_base}_page_provenance",
-            )
-            if stem
-        }
-        return cand_stem in expected or (bool(conv_base) and cand_base == conv_base)
-
-    source_stem = _strip_known_suffix(
-        str(source_artifact.display_name or ""),
-        (".pdf",),
-    )
-    if not source_stem:
-        return False
-    expected = {
-        source_stem,
-        f"{source_stem}_merged",
-        f"{source_stem}_page_provenance",
-        f"{source_stem}_merged_page_provenance",
-    }
-    return cand_stem in expected or cand_base == source_stem
 
 
 def _expected_figure_metadata_file_class(

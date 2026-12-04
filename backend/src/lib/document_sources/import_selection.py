@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+import inspect
 import logging
 from typing import Any, cast
 
@@ -212,6 +213,7 @@ async def select_checksum_import_candidate(
             converted_artifact=selected_ready_artifact,
             artifacts=artifacts,
             bearer_kind=bearer_kind,
+            authorized_group_ids=authorized_group_ids,
         )
         candidate = ChecksumImportCandidate(
             source_artifact=source_artifact,
@@ -319,6 +321,7 @@ async def select_checksum_import_candidate(
                     artifacts=refreshed_artifacts,
                     conversion_result=conversion_result,
                     bearer_kind=bearer_kind,
+                    authorized_group_ids=authorized_group_ids,
                 )
                 candidate = ChecksumImportCandidate(
                     source_artifact=source_artifact,
@@ -486,11 +489,13 @@ def page_provenance_artifact_for_converted_text(
     artifacts: Sequence[SourceArtifact] = (),
     conversion_result: SourceConversionResult | None = None,
     bearer_kind: ProviderBearerKind,
+    authorized_group_ids: tuple[str, ...] | list[str] | set[str] | None = None,
 ) -> SourceArtifact | None:
     """Return the provider-declared page-provenance sidecar for a converted text artifact.
 
-    Under a ``SERVICE`` bearer only sidecars explicitly bound to the authorized
-    source PDF are accepted.
+    Enforces caller group authorization (when ``authorized_group_ids`` is given)
+    and, under a ``SERVICE`` bearer, requires the sidecar to be explicitly bound
+    to the authorized source PDF.
     """
 
     resolver = getattr(
@@ -504,19 +509,58 @@ def page_provenance_artifact_for_converted_text(
         Callable[..., SourceArtifact | None],
         resolver,
     )
-    candidate = typed_resolver(
-        source_artifact=source_artifact,
-        converted_artifact=converted_artifact,
-        artifacts=artifacts,
-        conversion_result=conversion_result,
-    )
+    kwargs: dict[str, Any] = {
+        "source_artifact": source_artifact,
+        "converted_artifact": converted_artifact,
+        "artifacts": artifacts,
+        "conversion_result": conversion_result,
+    }
+    if authorized_group_ids is not None:
+        try:
+            params = inspect.signature(typed_resolver).parameters
+            if "authorized_group_ids" in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            ):
+                kwargs["authorized_group_ids"] = authorized_group_ids
+        except (TypeError, ValueError):
+            pass
+    candidate = typed_resolver(**kwargs)
     if not isinstance(candidate, SourceArtifact):
         return None
     if bearer_kind is ProviderBearerKind.SERVICE and not artifact_is_bound_to_source(
         candidate, source_artifact
     ):
         return None
+    if authorized_group_ids is not None and not source_artifact_is_authorized(
+        candidate,
+        authorized_group_ids=authorized_group_ids,
+    ):
+        return None
     return candidate
+
+
+def conversion_page_provenance_status(
+    *,
+    provider: DocumentSourceProvider,
+    conversion_result: SourceConversionResult | None,
+    converted_artifact_id: str,
+) -> tuple[bool, str | None]:
+    """Return ``(declared, artifact_id_or_none)`` from a conversion response if supported."""
+
+    if conversion_result is None:
+        return False, None
+    resolver = getattr(provider, "conversion_page_provenance_status", None)
+    if not callable(resolver):
+        return False, None
+    typed_resolver = cast(
+        Callable[..., tuple[bool, str | None]],
+        resolver,
+    )
+    return typed_resolver(
+        conversion_result,
+        converted_artifact_id=converted_artifact_id,
+    )
 
 
 def _access_policy_is_authorized(
