@@ -93,6 +93,7 @@ class SourceArtifactRole(str, Enum):
     SOURCE_SUPPLEMENT = "source_supplement"
     CONVERTED_TEXT = "converted_text"
     PROVIDER_METADATA = "provider_metadata"
+    PAGE_PROVENANCE = "page_provenance"
 
 
 class SupplementFileCategory(str, Enum):

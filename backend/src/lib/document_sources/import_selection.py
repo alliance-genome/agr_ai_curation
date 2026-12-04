@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -48,6 +48,7 @@ class ChecksumImportCandidate:
     source_artifact: SourceArtifact
     converted_artifact: SourceArtifact | None = None
     provider_metadata_artifacts: tuple[SourceArtifact, ...] = ()
+    page_provenance_artifact: SourceArtifact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,10 +206,18 @@ async def select_checksum_import_candidate(
         )
 
     if selected_ready_artifact is not None:
+        page_provenance_artifact = page_provenance_artifact_for_converted_text(
+            provider=provider,
+            source_artifact=source_artifact,
+            converted_artifact=selected_ready_artifact,
+            artifacts=artifacts,
+            bearer_kind=bearer_kind,
+        )
         candidate = ChecksumImportCandidate(
             source_artifact=source_artifact,
             converted_artifact=selected_ready_artifact,
             provider_metadata_artifacts=provider_metadata_artifacts,
+            page_provenance_artifact=page_provenance_artifact,
         )
         return _decision(
             provider=provider.provider_id,
@@ -303,10 +312,19 @@ async def select_checksum_import_candidate(
                     metadata={**conversion_metadata, "match_count": ambiguous_count},
                 )
             if converted_artifact is not None:
+                page_provenance_artifact = page_provenance_artifact_for_converted_text(
+                    provider=provider,
+                    source_artifact=source_artifact,
+                    converted_artifact=converted_artifact,
+                    artifacts=refreshed_artifacts,
+                    conversion_result=conversion_result,
+                    bearer_kind=bearer_kind,
+                )
                 candidate = ChecksumImportCandidate(
                     source_artifact=source_artifact,
                     converted_artifact=converted_artifact,
                     provider_metadata_artifacts=refreshed_metadata_artifacts,
+                    page_provenance_artifact=page_provenance_artifact,
                 )
                 return _decision(
                     conversion_answer=conversion_result,
@@ -458,6 +476,47 @@ def provider_metadata_artifacts_for_source(
             ),
         )
     )
+
+
+def page_provenance_artifact_for_converted_text(
+    *,
+    provider: DocumentSourceProvider,
+    source_artifact: SourceArtifact,
+    converted_artifact: SourceArtifact,
+    artifacts: Sequence[SourceArtifact] = (),
+    conversion_result: SourceConversionResult | None = None,
+    bearer_kind: ProviderBearerKind,
+) -> SourceArtifact | None:
+    """Return the provider-declared page-provenance sidecar for a converted text artifact.
+
+    Under a ``SERVICE`` bearer only sidecars explicitly bound to the authorized
+    source PDF are accepted.
+    """
+
+    resolver = getattr(
+        provider,
+        "page_provenance_artifact_for_converted_text",
+        None,
+    )
+    if not callable(resolver):
+        return None
+    typed_resolver = cast(
+        Callable[..., SourceArtifact | None],
+        resolver,
+    )
+    candidate = typed_resolver(
+        source_artifact=source_artifact,
+        converted_artifact=converted_artifact,
+        artifacts=artifacts,
+        conversion_result=conversion_result,
+    )
+    if not isinstance(candidate, SourceArtifact):
+        return None
+    if bearer_kind is ProviderBearerKind.SERVICE and not artifact_is_bound_to_source(
+        candidate, source_artifact
+    ):
+        return None
+    return candidate
 
 
 def _access_policy_is_authorized(

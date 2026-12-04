@@ -5580,3 +5580,183 @@ async def test_provider_conversion_handoff_refuses_main_paper_over_limit(
     ]
     assert sql_failures == [(request.document_id, expected)]
     assert index_status_write.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_provider_markdown_downloads_and_forwards_page_provenance(monkeypatch):
+    tracker = _Tracker()
+    provider = _Provider()
+    prov_payload = b'{"schema":"pdfx-merged-page-provenance"}'
+    provider.payloads = {
+        "markdown-1": b"# Results\n\nBody.\n",
+        "prov-1": prov_payload,
+    }
+    ingestion_calls = []
+
+    async def _ingest(request, *, weaviate_client):
+        ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service_module, "get_connection", lambda: "weaviate-client")
+    monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_kwargs: None)
+    monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
+    monkeypatch.setattr(service_module.pdf_job_service, "update_progress", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_completed",
+        lambda **kwargs: SimpleNamespace(status=PdfJobStatus.COMPLETED.value, message=kwargs["message"]),
+    )
+
+    await service.execute_provider_markdown(
+        ProviderMarkdownExecutionRequest(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            document_id="doc-prov",
+            job_id="job-prov",
+            user_id="user-1",
+            owner_user_id=42,
+            filename="paper.pdf",
+            file_path=Path("/tmp/paper.pdf"),
+            converted_artifact_id="markdown-1",
+            curator_token="curator-token",
+            source_provenance={"provider": "abc_literature", "access_scope": "global"},
+            page_provenance_artifact_id="prov-1",
+        )
+    )
+
+    assert len(ingestion_calls) == 1
+    assert ingestion_calls[0]["request"].page_provenance_raw == prov_payload
+    assert tracker.calls[-1]["stage"] == ProcessingStage.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_execute_provider_markdown_continues_pageless_when_provenance_download_fails(
+    monkeypatch, caplog
+):
+    from src.lib.document_sources.models import DocumentSourceArtifactNotFound
+
+    tracker = _Tracker()
+    provider = _Provider()
+    provider.payloads = {"markdown-1": b"# Results\n\nBody.\n"}
+    provider.download_errors = {"prov-missing": DocumentSourceArtifactNotFound("missing")}
+    ingestion_calls = []
+
+    async def _ingest(request, *, weaviate_client):
+        ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service_module, "get_connection", lambda: "weaviate-client")
+    monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_kwargs: None)
+    monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
+    monkeypatch.setattr(service_module.pdf_job_service, "update_progress", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        service_module.pdf_job_service,
+        "mark_completed",
+        lambda **kwargs: SimpleNamespace(status=PdfJobStatus.COMPLETED.value, message=kwargs["message"]),
+    )
+
+    with caplog.at_level("WARNING", logger=service_module.__name__):
+        await service.execute_provider_markdown(
+            ProviderMarkdownExecutionRequest(
+                bearer_kind=ProviderBearerKind.CURATOR,
+                document_id="doc-prov-missing",
+                job_id="job-prov-missing",
+                user_id="user-1",
+                owner_user_id=42,
+                filename="paper.pdf",
+                file_path=Path("/tmp/paper.pdf"),
+                converted_artifact_id="markdown-1",
+                curator_token="curator-token",
+                source_provenance={"provider": "abc_literature", "access_scope": "global"},
+                page_provenance_artifact_id="prov-missing",
+            )
+        )
+
+    assert len(ingestion_calls) == 1
+    assert ingestion_calls[0]["request"].page_provenance_raw is None
+    assert tracker.calls[-1]["stage"] == ProcessingStage.COMPLETED
+    assert any("continuing without page numbers" in rec.getMessage() for rec in caplog.records)
+    assert "curator-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_execute_provider_conversion_forwards_discovered_page_provenance(monkeypatch):
+    source_pdf = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="source-pdf-1",
+        role=SourceArtifactRole.SOURCE_PDF,
+        artifact_format=SourceArtifactFormat.PDF,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "main", "file_extension": "pdf"},
+    )
+    converted_md = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="markdown-88",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        parent_artifact_id="source-pdf-1",
+        display_name="paper_merged",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "converted_merged_main", "file_extension": "md"},
+    )
+    prov_artifact = SourceArtifact(
+        provider="abc_literature",
+        artifact_id="prov-99",
+        role=SourceArtifactRole.PAGE_PROVENANCE,
+        artifact_format=SourceArtifactFormat.JSON,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="AGRKB:101",
+        parent_artifact_id="source-pdf-1",
+        display_name="paper_merged_page_provenance",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.GLOBAL),
+        metadata={"file_class": "converted_page_provenance_main", "file_extension": "json"},
+    )
+    prov_payload = b'{"schema":"pdfx-merged-page-provenance"}'
+
+    provider = _Provider()
+    provider.payloads = {"markdown-88": b"# Title\n\nBody.\n", "prov-99": prov_payload}
+    provider.artifacts = [source_pdf, converted_md, prov_artifact]
+    provider.conversion_results = [
+        SourceConversionResult(
+            provider="abc_literature",
+            status=SourceConversionStatus.CONVERTED,
+            converted_classes=("converted_merged_main",),
+        )
+    ]
+    provider.page_provenance_artifact_for_converted_text = (  # type: ignore[attr-defined]
+        lambda **_kwargs: prov_artifact
+    )
+
+    ingested = []
+
+    async def _ingest(request, *, weaviate_client):
+        ingested.append(request)
+
+    completed = []
+    _quiet_jobs(monkeypatch, completed, [])
+    monkeypatch.setattr(service_module, "get_connection", lambda: "weaviate-client")
+    service = UploadExecutionService(
+        pipeline_tracker=_Tracker(),
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service, "_sync_provider_conversion_sql_selection", AsyncMock())
+
+    await service.execute_provider_conversion(_wait_request())
+
+    assert len(ingested) == 1
+    assert ingested[0].page_provenance_raw == prov_payload

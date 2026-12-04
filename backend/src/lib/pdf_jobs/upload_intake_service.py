@@ -202,6 +202,7 @@ class ProviderChecksumImportPlan:
     bearer_kind: ProviderBearerKind
     wait_for_conversion: bool = False
     figure_metadata_artifact_ids: tuple[str, ...] = ()
+    page_provenance_artifact_id: str | None = None
     # The provider's answer when the checksum decision sent its on-demand request,
     # and when it was sent.
     conversion_answer: SourceConversionResult | None = None
@@ -572,6 +573,7 @@ class UploadIntakeService:
                 bearer_kind=provider_import_plan.bearer_kind,
                 source_provenance=provider_import_plan.source_provenance,
                 figure_metadata_artifact_ids=provider_import_plan.figure_metadata_artifact_ids,
+                page_provenance_artifact_id=provider_import_plan.page_provenance_artifact_id,
                 file_path=saved_path,
             )
             await self.upload_execution_service.dispatch_provider_markdown_execution(
@@ -824,6 +826,11 @@ class UploadIntakeService:
             figure_metadata_artifact_ids=tuple(
                 artifact.artifact_id
                 for artifact in decision.selected.provider_metadata_artifacts
+            ),
+            page_provenance_artifact_id=(
+                decision.selected.page_provenance_artifact.artifact_id
+                if decision.selected.page_provenance_artifact is not None
+                else None
             ),
             conversion_answer=decision.conversion_answer,
             conversion_requested_at=decision.conversion_requested_at,

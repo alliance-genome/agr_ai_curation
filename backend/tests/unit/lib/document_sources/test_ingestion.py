@@ -1178,3 +1178,206 @@ def test_hierarchy_stored_for_a_new_paper_has_no_abstract_section_key(monkeypatc
     assert "abstract_section_title" not in file_row.hierarchy_metadata
     assert "abstract_section_title" not in file_row.hierarchy_metadata["llm_raw_response"]
     session.commit.assert_called_once()
+
+
+def _make_page_provenance_json(
+    markdown: bytes,
+    ranges: list[tuple[int, int, int, str]],
+    *,
+    page_count: int = 5,
+) -> bytes:
+    def _digest(value: bytes) -> str:
+        return hashlib.sha256(value).hexdigest()
+
+    range_items = []
+    method_counts: dict[str, int] = {}
+    method_bytes: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+    source_bytes: dict[str, int] = {}
+    for start, end, page, method in ranges:
+        size = end - start
+        method_counts[method] = method_counts.get(method, 0) + 1
+        method_bytes[method] = method_bytes.get(method, 0) + size
+        source_counts["grobid"] = source_counts.get("grobid", 0) + 1
+        source_bytes["grobid"] = source_bytes.get("grobid", 0) + size
+        range_items.append(
+            {
+                "byte_start": start,
+                "byte_end": end,
+                "page_number": page,
+                "candidate_pages": [page],
+                "method": method,
+                "source": "grobid",
+                "operation": None,
+                "evidence_digest": _digest(f"ev:{start}:{end}".encode()),
+                "range_id": _digest(f"rg:{start}:{end}".encode()),
+            }
+        )
+    payload: dict[str, object] = {
+        "schema": "pdfx-merged-page-provenance",
+        "contract_version": "merged-page-provenance-v1",
+        "pdf_sha256": _digest(b"pdf-bytes"),
+        "merged_markdown_sha256": _digest(markdown),
+        "merged_markdown_size_bytes": len(markdown),
+        "audit_sha256": _digest(b"audit-bytes"),
+        "merge_contract_id": "pdfx-native-skeleton-primary-page-v1",
+        "source_map_sha256": {"grobid": _digest(b"source-map")},
+        "expected_page_count": page_count,
+        "ranges": range_items,
+        "summary": {
+            "range_counts_by_method": dict(sorted(method_counts.items())),
+            "byte_counts_by_method": dict(sorted(method_bytes.items())),
+            "range_counts_by_source": dict(sorted(source_counts.items())),
+            "byte_counts_by_source": dict(sorted(source_bytes.items())),
+        },
+        "llm_receipts": [],
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    payload["record_sha256"] = _digest(canonical)
+    return json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_provider_markdown_with_page_provenance_handles_images_and_figure_appendix() -> None:
+    markdown = (
+        "# Results\n\n"
+        "See ![Figure 1 wing](fig1_url.png) in detail.\n\n"
+        "## Discussion\n\n"
+        "Second paragraph on page three.\n\n"
+        "## Appendix Notes\n\n"
+        "Unplaced model-selected note.\n"
+    )
+    encoded = markdown.encode("utf-8")
+    img_line_start = encoded.index(b"See ![Figure 1")
+    discussion_start = encoded.index(b"## Discussion")
+    unplaced_start = encoded.index(b"## Appendix Notes")
+    provenance_raw = _make_page_provenance_json(
+        encoded,
+        [
+            (0, img_line_start, 1, "direct"),
+            (img_line_start, discussion_start, 2, "native_start_page"),
+            (discussion_start, unplaced_start, 3, "deterministic_owner"),
+            (unplaced_start, len(encoded), 4, "llm_selected"),
+        ],
+    )
+    figure_entry = normalize_provider_figure_metadata_sidecar(
+        b'{"figure_label":"Figure 1","caption_text":"Wing disc phenotype.","page_index":4}',
+        metadata_artifact_id="fig-meta-1",
+    )
+
+    elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
+        markdown,
+        (figure_entry,),
+        page_provenance=provenance_raw,
+        context_id="doc-prov-1",
+    )
+
+    by_prefix = {
+        el["text"][:20]: el["metadata"]["page_number"]
+        for el in elements
+    }
+    assert by_prefix["Results"] == 1
+    assert by_prefix["See Figure 1 wing in"] == 2
+    assert by_prefix["Discussion"] == 3
+    assert by_prefix["Second paragraph on "] == 3
+    assert by_prefix["Appendix Notes"] is None
+    assert by_prefix["Unplaced model-selec"] is None
+    figure_legend = next(
+        el for el in elements if "Wing disc phenotype." in el["text"]
+    )
+    assert figure_legend["metadata"]["page_number"] == 5
+
+    chunks = await chunk_parsed_document(
+        elements, ChunkingStrategy.get_research_strategy(), "doc-prov-1"
+    )
+    results_chunk = next(
+        chunk for chunk in chunks if "See Figure 1 wing" in chunk.content
+    )
+    assert results_chunk.page_number == 1
+    discussion_chunk = next(
+        chunk for chunk in chunks if "Second paragraph on page three." in chunk.content
+    )
+    assert discussion_chunk.page_number == 3
+    unplaced_chunk = next(
+        chunk for chunk in chunks if "Unplaced model-selected note." in chunk.content
+    )
+    assert unplaced_chunk.page_number is None
+    figure_chunk = next(
+        chunk for chunk in chunks if "Wing disc phenotype." in chunk.content
+    )
+    assert figure_chunk.page_number == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_provenance", "expected_warning"),
+    [
+        (b"{not-valid-json", "page provenance JSON is invalid"),
+        (
+            _make_page_provenance_json(
+                b"# Different markdown\n", [(0, len(b"# Different markdown\n"), 1, "direct")]
+            ),
+            "page provenance merged Markdown binding is invalid",
+        ),
+    ],
+)
+async def test_ingest_provider_markdown_falls_back_to_pageless_on_invalid_or_mismatched_provenance(
+    monkeypatch,
+    caplog,
+    bad_provenance: bytes,
+    expected_warning: str,
+) -> None:
+    markdown = "# Results\n\nSignal from cells.\n"
+    monkeypatch.setattr(ingestion, "_save_source_markdown", AsyncMock(return_value="s.md"))
+    monkeypatch.setattr(ingestion, "_save_processed_json", AsyncMock(return_value="p.json"))
+    monkeypatch.setattr(ingestion, "_persist_ingestion_metadata", AsyncMock())
+    monkeypatch.setattr(ingestion, "_store_hierarchy_metadata", AsyncMock())
+    monkeypatch.setattr(ingestion, "_sync_sql_document_status", AsyncMock())
+    monkeypatch.setattr(ingestion, "_require_owned_document", AsyncMock())
+    _patch_file_steps(monkeypatch)
+    monkeypatch.setattr(ingestion, "finalize_new_paper", AsyncMock())
+
+    captured_elements: list[dict] = []
+
+    async def fake_resolve(elements):
+        captured_elements.extend(elements)
+        return elements, None
+
+    monkeypatch.setattr(
+        "src.lib.pipeline.hierarchy_resolution.resolve_document_hierarchy",
+        fake_resolve,
+    )
+    monkeypatch.setattr(
+        "src.lib.pipeline.figure_locator_resolution.resolve_figure_locators",
+        AsyncMock(side_effect=lambda chunks, **_kwargs: chunks),
+    )
+    stored_chunks = []
+
+    async def fake_store(chunks, *_args, **_kwargs):
+        stored_chunks.extend(chunks)
+
+    monkeypatch.setattr("src.lib.pipeline.store.store_to_weaviate", fake_store)
+
+    with caplog.at_level("WARNING", logger=ingestion.__name__):
+        result = await ingest_provider_markdown_document(
+            ProviderMarkdownIngestionRequest(
+                document_id="doc-bad-prov",
+                user_id="user-1",
+                document_owner_user_id=42,
+                markdown=markdown,
+                source_provenance=_source_provenance(markdown=markdown),
+                page_provenance_raw=bad_provenance,
+            ),
+            weaviate_client=object(),
+        )
+
+    assert result.processing_result.success is True
+    assert captured_elements
+    assert all(el["metadata"]["page_number"] is None for el in captured_elements)
+    assert stored_chunks
+    assert all(chunk.page_number is None for chunk in stored_chunks)
+    assert any(expected_warning in rec.getMessage() for rec in caplog.records)

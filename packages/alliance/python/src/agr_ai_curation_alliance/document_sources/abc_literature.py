@@ -86,6 +86,13 @@ _FIGURE_METADATA_FILE_CLASSES = {
     "converted_supplement_figure_metadata",
 }
 
+_PAGE_PROVENANCE_MAIN_FILE_CLASS = "converted_page_provenance_main"
+_PAGE_PROVENANCE_SUPPLEMENT_FILE_CLASS = "converted_page_provenance_supplement"
+_PAGE_PROVENANCE_FILE_CLASSES = frozenset({
+    _PAGE_PROVENANCE_MAIN_FILE_CLASS,
+    _PAGE_PROVENANCE_SUPPLEMENT_FILE_CLASS,
+})
+
 # Download answers meaning ABC or its storage could not be reached: 502 from
 # ABC's storage (PR 1392) or the client's transport failure, 503 when the
 # service in front of ABC reports it unavailable, 504 from the client's
@@ -524,6 +531,167 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             )
         )
 
+    def page_provenance_artifact_for_converted_text(
+        self,
+        *,
+        source_artifact: SourceArtifact,
+        converted_artifact: SourceArtifact,
+        artifacts: Sequence[SourceArtifact] = (),
+        conversion_result: SourceConversionResult | None = None,
+    ) -> SourceArtifact | None:
+        """Return the ABC page-provenance JSON sidecar for a PDF-converted Markdown artifact.
+
+        Prefers the explicit ``page_provenance_referencefile_id`` from
+        ``conversion_request`` when present (respecting explicit ``null`` so
+        PMC XML and pre-SCRUM-6977 conversions remain page-less), and otherwise
+        matches ``converted_page_provenance_main`` /
+        ``converted_page_provenance_supplement`` rows from ``show_all`` by
+        source PDF and display name. Exact Markdown SHA-256 verification still
+        runs at ingestion time.
+        """
+        if _artifact_is_tei_derived(converted_artifact) or _display_name_is_nxml_derived(
+            converted_artifact.display_name
+        ):
+            return None
+
+        converted_class = _artifact_file_class(converted_artifact)
+        if converted_class == "converted_merged_main":
+            expected_class = _PAGE_PROVENANCE_MAIN_FILE_CLASS
+            is_supplement = False
+        elif converted_class == "converted_merged_supplement":
+            expected_class = _PAGE_PROVENANCE_SUPPLEMENT_FILE_CLASS
+            is_supplement = True
+        else:
+            return None
+
+        if conversion_result is not None:
+            found_entry, explicit_id = _conversion_page_provenance_id(
+                conversion_result,
+                converted_artifact_id=converted_artifact.artifact_id,
+            )
+            if found_entry:
+                if explicit_id is None:
+                    return None
+                listed = next(
+                    (
+                        artifact
+                        for artifact in artifacts
+                        if artifact.artifact_id == explicit_id
+                    ),
+                    None,
+                )
+                if listed is not None:
+                    return listed
+                return SourceArtifact(
+                    provider=self.provider_id,
+                    artifact_id=explicit_id,
+                    role=SourceArtifactRole.PAGE_PROVENANCE,
+                    artifact_format=SourceArtifactFormat.JSON,
+                    status=SourceArtifactStatus.AVAILABLE,
+                    reference_id=converted_artifact.reference_id,
+                    reference_curie=converted_artifact.reference_curie,
+                    metadata={
+                        "file_class": expected_class,
+                        "file_extension": "json",
+                    },
+                )
+
+        candidates = [
+            artifact
+            for artifact in artifacts
+            if artifact.role is SourceArtifactRole.PAGE_PROVENANCE
+            and artifact.artifact_format is SourceArtifactFormat.JSON
+            and artifact.status in {
+                SourceArtifactStatus.AVAILABLE,
+                SourceArtifactStatus.UNKNOWN,
+            }
+            and _artifact_file_class(artifact) == expected_class
+            and _same_reference(converted_artifact, artifact)
+        ]
+        if not candidates:
+            return None
+
+        if is_supplement:
+            bound = [
+                artifact
+                for artifact in candidates
+                if _provenance_source_id(artifact) == source_artifact.artifact_id
+            ]
+            if bound:
+                candidates = bound
+            elif all(_provenance_source_id(artifact) is None for artifact in candidates):
+                matched_by_name = [
+                    artifact
+                    for artifact in candidates
+                    if _page_provenance_display_name_matches(
+                        artifact,
+                        converted_artifact=converted_artifact,
+                        source_artifact=source_artifact,
+                    )
+                ]
+                if not matched_by_name:
+                    return None
+                candidates = matched_by_name
+            else:
+                return None
+
+            name_matched = [
+                artifact
+                for artifact in candidates
+                if _page_provenance_display_name_matches(
+                    artifact,
+                    converted_artifact=converted_artifact,
+                    source_artifact=source_artifact,
+                )
+            ]
+            return max(name_matched or candidates, key=_artifact_id_sort_key)
+
+        converted_source_id = _provenance_source_id(converted_artifact)
+        if converted_source_id is not None:
+            by_converted_source = [
+                artifact
+                for artifact in candidates
+                if _provenance_source_id(artifact) == converted_source_id
+            ]
+            if by_converted_source:
+                name_matched = [
+                    artifact
+                    for artifact in by_converted_source
+                    if _page_provenance_display_name_matches(
+                        artifact,
+                        converted_artifact=converted_artifact,
+                        source_artifact=source_artifact,
+                    )
+                ]
+                return max(
+                    name_matched or by_converted_source,
+                    key=_artifact_id_sort_key,
+                )
+
+        by_name = [
+            artifact
+            for artifact in candidates
+            if _page_provenance_display_name_matches(
+                artifact,
+                converted_artifact=converted_artifact,
+                source_artifact=source_artifact,
+            )
+        ]
+        if by_name:
+            return max(by_name, key=_artifact_id_sort_key)
+
+        by_source = [
+            artifact
+            for artifact in candidates
+            if _provenance_source_id(artifact) == source_artifact.artifact_id
+        ]
+        if by_source:
+            return max(by_source, key=_artifact_id_sort_key)
+
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
     async def list_artifacts(
         self,
         reference: SourceReference | str,
@@ -547,9 +715,13 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         mapped: dict[int, SourceArtifact] = {}
         artifacts_by_id: dict[str, SourceArtifact] = {}
         linked_rows: list[tuple[int, Mapping[str, Any]]] = []
+        page_provenance_rows: list[tuple[int, Mapping[str, Any]]] = []
         for index, file_payload in enumerate(files):
             if _is_source_linked_converted_payload(file_payload):
                 linked_rows.append((index, file_payload))
+                continue
+            if _is_page_provenance_payload(file_payload):
+                page_provenance_rows.append((index, file_payload))
                 continue
             artifact = self._map_referencefile(
                 file_payload,
@@ -589,6 +761,22 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 parent_artifact_id=original.artifact_id,
                 source_reference_id=original.reference_id,
                 source_reference_curie=original.reference_curie,
+                default_available_when_status_missing=True,
+                null_mod_grants_any_group=True,
+            )
+        for index, file_payload in page_provenance_rows:
+            source_id = _source_referencefile_id(file_payload)
+            original = artifacts_by_id.get(source_id) if source_id is not None else None
+            mapped[index] = self._map_referencefile(
+                file_payload,
+                reference=reference,
+                parent_artifact_id=(
+                    original.artifact_id if original is not None else source_id
+                ),
+                source_reference_id=original.reference_id if original is not None else None,
+                source_reference_curie=(
+                    original.reference_curie if original is not None else None
+                ),
                 default_available_when_status_missing=True,
                 null_mod_grants_any_group=True,
             )
@@ -818,6 +1006,9 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         )
         if mod_abbreviations:
             metadata[_MOD_ABBREVIATIONS_METADATA_KEY] = tuple(sorted(mod_abbreviations))
+        source_referencefile_id = _source_referencefile_id(payload)
+        if source_referencefile_id is not None:
+            metadata["source_referencefile_id"] = source_referencefile_id
 
         return SourceArtifact(
             provider=self.provider_id,
@@ -983,6 +1174,13 @@ def _is_source_linked_converted_payload(payload: Mapping[str, Any]) -> bool:
 
     file_class = (_first_string(payload, "file_class") or "").lower()
     return file_class in _SOURCE_LINKED_CONVERTED_FILE_CLASSES
+
+
+def _is_page_provenance_payload(payload: Mapping[str, Any]) -> bool:
+    """Whether a ``show_all`` row is an ABC page-provenance sidecar."""
+
+    file_class = (_first_string(payload, "file_class") or "").lower()
+    return file_class in _PAGE_PROVENANCE_FILE_CLASSES
 
 
 def _raise_if_login_refused(exc: ABCLiteratureClientError, message: str) -> None:
@@ -1223,6 +1421,106 @@ def _display_name_is_tei_derived(display_name: object) -> bool:
     return "_tei" in str(display_name or "").strip().lower()
 
 
+def _display_name_is_nxml_derived(display_name: object) -> bool:
+    return "_nxml" in str(display_name or "").strip().lower()
+
+
+def _artifact_id_sort_key(artifact: SourceArtifact) -> tuple[int, str]:
+    return (len(artifact.artifact_id), artifact.artifact_id)
+
+
+def _provenance_source_id(artifact: SourceArtifact) -> str | None:
+    return artifact.parent_artifact_id or _string_or_none(
+        artifact.metadata.get("source_referencefile_id")
+    )
+
+
+def _conversion_page_provenance_id(
+    result: SourceConversionResult,
+    *,
+    converted_artifact_id: str,
+) -> tuple[bool, str | None]:
+    """Read ``page_provenance_referencefile_id`` for one converted Markdown entry.
+
+    Returns ``(found_entry_with_field, artifact_id_or_none)`` so an explicit
+    ``null`` from ABC suppresses fallback guessing while an absent entry or
+    pre-SCRUM-6977 response still permits ``show_all`` matching.
+    """
+
+    saw_explicit_null = False
+    for progress in result.per_file_progress:
+        converted = progress.get("converted")
+        if not isinstance(converted, Mapping):
+            continue
+        if _first_string(converted, "referencefile_id", "id") != converted_artifact_id:
+            continue
+        if "page_provenance_referencefile_id" not in converted:
+            continue
+        raw_id = converted.get("page_provenance_referencefile_id")
+        if isinstance(raw_id, bool):
+            saw_explicit_null = True
+            continue
+        prov_id = _string_or_none(raw_id)
+        if prov_id is not None:
+            return True, prov_id
+        saw_explicit_null = True
+    return (True, None) if saw_explicit_null else (False, None)
+
+
+def _strip_known_suffix(value: str, suffixes: tuple[str, ...]) -> str:
+    lowered = value.strip().lower()
+    for suffix in suffixes:
+        if lowered.endswith(suffix):
+            return lowered[: -len(suffix)]
+    return lowered
+
+
+def _page_provenance_display_name_matches(
+    candidate: SourceArtifact,
+    *,
+    converted_artifact: SourceArtifact,
+    source_artifact: SourceArtifact,
+) -> bool:
+    cand_stem = _strip_known_suffix(
+        str(candidate.display_name or ""),
+        (".json",),
+    )
+    if not cand_stem:
+        return False
+    cand_base = cand_stem.removesuffix("_page_provenance").removesuffix("_merged")
+    conv_stem = _strip_known_suffix(
+        str(converted_artifact.display_name or ""),
+        (".markdown", ".md"),
+    )
+    if conv_stem:
+        conv_base = conv_stem.removesuffix("_merged")
+        expected = {
+            stem
+            for stem in (
+                conv_stem,
+                f"{conv_stem}_page_provenance",
+                conv_base,
+                f"{conv_base}_page_provenance",
+            )
+            if stem
+        }
+        return cand_stem in expected or (bool(conv_base) and cand_base == conv_base)
+
+    source_stem = _strip_known_suffix(
+        str(source_artifact.display_name or ""),
+        (".pdf",),
+    )
+    if not source_stem:
+        return False
+    expected = {
+        source_stem,
+        f"{source_stem}_merged",
+        f"{source_stem}_page_provenance",
+        f"{source_stem}_merged_page_provenance",
+    }
+    return cand_stem in expected or cand_base == source_stem
+
+
 def _expected_figure_metadata_file_class(
     source_artifact: SourceArtifact,
 ) -> str | None:
@@ -1310,6 +1608,10 @@ def _map_artifact_role(*, file_class: str, extension: str) -> SourceArtifactRole
         "pdf",
     }:
         return SourceArtifactRole.SOURCE_PDF
+    if normalized_class in _PAGE_PROVENANCE_FILE_CLASSES:
+        if normalized_extension in {"", "json"}:
+            return SourceArtifactRole.PAGE_PROVENANCE
+        return SourceArtifactRole.UNKNOWN
     if (
         normalized_class in _FIGURE_METADATA_FILE_CLASSES
         and normalized_extension == "json"

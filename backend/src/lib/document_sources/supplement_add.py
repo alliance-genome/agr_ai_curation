@@ -42,7 +42,7 @@ import tempfile
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, TypeVar
 from uuid import UUID
@@ -61,6 +61,7 @@ from src.lib.document_sources.file_listing import (
     ListedFile,
     ListedFileStatus,
     ProviderFileDownloadFailure,
+    _download_limiter,
     converted_text_access_allowed,
     current_file_check_limits,
     download_provider_file,
@@ -384,6 +385,19 @@ def _validate_and_filter_prebuilt_listing(
                 continue
         elif not source_artifact_is_authorized(item.source_artifact, authorized_group_ids=authorized_group_ids):
             continue
+        if item.page_provenance_artifact is not None:
+            if not _artifact_bound(item.page_provenance_artifact):
+                raise SupplementAddError("listing_invalid")
+            if (
+                item.page_provenance_artifact.parent_artifact_id is not None
+                and item.page_provenance_artifact.parent_artifact_id != item.provider_file_id
+            ):
+                raise SupplementAddError("listing_invalid")
+            if not source_artifact_is_authorized(
+                item.page_provenance_artifact,
+                authorized_group_ids=authorized_group_ids,
+            ):
+                item = replace(item, page_provenance_artifact=None)
         authorized.append(item)
     return tuple(authorized)
 
@@ -589,8 +603,24 @@ async def _check_and_write(
             outcomes[file_id] = left_out(checked.reason_code, checked.measured_value, checked.limit_value)
             continue
         markdown, sha256 = checked
+        page_provenance_raw = (
+            await _download_page_provenance(
+                provider,
+                listed.page_provenance_artifact,
+                token=token,
+                context_id=listed.provider_file_id,
+            )
+            if listed.page_provenance_artifact is not None
+            else None
+        )
 
-        prepared = await _prepare(listed, markdown, document_id=document_id, display_name=storage_name)
+        prepared = await _prepare(
+            listed,
+            markdown,
+            document_id=document_id,
+            display_name=storage_name,
+            page_provenance=page_provenance_raw,
+        )
         if prepared is None:
             outcomes[file_id] = left_out(FileReason.MARKDOWN_INVALID)
             continue
@@ -792,7 +822,40 @@ async def _download_and_check(
     return content.decode("utf-8"), sha256
 
 
-async def _prepare(listed: ListedFile, markdown: str, *, document_id: UUID, display_name: str):
+async def _download_page_provenance(
+    provider: DocumentSourceProvider,
+    provenance_artifact: SourceArtifact,
+    *,
+    token: str,
+    context_id: str,
+) -> bytes | None:
+    """Download optional supplement page provenance, falling back to None on any error."""
+
+    async with _download_limiter():
+        try:
+            return await provider.download_artifact(
+                provenance_artifact.artifact_id,
+                request_bearer_token=token,
+            )
+        except DocumentSourceError as exc:
+            logger.warning(
+                "Provider page provenance download failed for supplement %s (%s); "
+                "continuing without page numbers",
+                context_id,
+                type(exc).__name__,
+                extra={"sentry_skip_event": True},
+            )
+            return None
+
+
+async def _prepare(
+    listed: ListedFile,
+    markdown: str,
+    *,
+    document_id: UUID,
+    display_name: str,
+    page_provenance: bytes | str | None = None,
+):
     """Clean up, section by structure and chunk one file. ``None`` when its text cannot be read."""
 
     from src.lib.document_sources.ingestion import (
@@ -805,9 +868,22 @@ async def _prepare(listed: ListedFile, markdown: str, *, document_id: UUID, disp
     from src.models.strategy import ChunkingStrategy
 
     try:
-        elements, _warnings = await run_text_cleanup(
-            provider_markdown_to_pipeline_elements, markdown, (), log_id=listed.provider_file_id,
-        )
+        if page_provenance is not None:
+            elements, _warnings = await run_text_cleanup(
+                provider_markdown_to_pipeline_elements,
+                markdown,
+                (),
+                page_provenance=page_provenance,
+                context_id=listed.provider_file_id,
+                log_id=listed.provider_file_id,
+            )
+        else:
+            elements, _warnings = await run_text_cleanup(
+                provider_markdown_to_pipeline_elements,
+                markdown,
+                (),
+                log_id=listed.provider_file_id,
+            )
     except DocumentSourceMarkdownValidationError:
         return None
     return await prepare_file_pieces(

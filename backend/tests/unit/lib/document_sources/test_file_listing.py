@@ -1251,3 +1251,45 @@ async def test_non_401_provider_error_reports_drained_sibling_store_failure_once
             artifacts=artifacts,
         )
     assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_page_provenance_files_are_excluded_from_user_listing_and_attached_internally():
+    main_pdf = _abc_show_all_main_pdf(10, "WB", display_name="Paper_Main")
+    main_prov = _abc_show_all_row(
+        12,
+        "WB",
+        file_class="converted_page_provenance_main",
+        file_extension="json",
+        display_name="Paper_Main_merged_page_provenance",
+        source=_abc_source(main_pdf),
+    )
+    office_orig, office_conv = _pair(20, "WB", extension="xlsx", content=GOOD_TABLE)
+    pdf_orig, pdf_conv = _pair(50, "WB", extension="pdf", content=GOOD_TABLE)
+    pdf_conv["display_name"] = "Made_up_S50_merged"
+    supp_prov = _abc_show_all_row(
+        52,
+        "WB",
+        file_class="converted_page_provenance_supplement",
+        file_extension="json",
+        display_name="Made_up_S50_merged_page_provenance",
+        source=_abc_source(pdf_orig),
+    )
+    rows = [main_pdf, main_prov, office_orig, office_conv, pdf_orig, pdf_conv, supp_prov]
+
+    listing, _ = await _listing(rows, payloads={"21": GOOD_TABLE, "51": GOOD_TABLE})
+    files = _by_id(listing)
+
+    assert set(files) == {"10", "20", "50"}
+    assert "12" not in files
+    assert "52" not in files
+    assert listing.not_shown_count == 0
+    assert listing.duplicate_copies_count == 0
+
+    assert files["20"].page_provenance_artifact is None
+    assert files["50"].page_provenance_artifact is not None
+    assert files["50"].page_provenance_artifact.artifact_id == "52"
+
+    payload = listing_to_payload(listing)
+    assert [item["provider_file_id"] for item in payload["files"]] == ["10", "20", "50"]
+    assert all("page_provenance_artifact" not in item for item in payload["files"])

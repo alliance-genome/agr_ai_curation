@@ -52,6 +52,7 @@ from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
     artifact_is_bound_to_source,
     log_provider_conversion_details,
+    page_provenance_artifact_for_converted_text,
     provider_metadata_artifacts_for_source,
     source_artifact_is_authorized,
 )
@@ -256,6 +257,7 @@ class ReferenceImportCandidate:
     source_artifact: SourceArtifact
     converted_artifact: SourceArtifact | None = None
     provider_metadata_artifacts: tuple[SourceArtifact, ...] = ()
+    page_provenance_artifact: SourceArtifact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,11 +585,19 @@ async def decide_reference_import(
         )
 
     if selected_artifact is not None:
+        page_provenance_artifact = page_provenance_artifact_for_converted_text(
+            provider=provider,
+            source_artifact=source_artifact,
+            converted_artifact=selected_artifact,
+            artifacts=artifacts,
+            bearer_kind=bearer_kind,
+        )
         candidate = ReferenceImportCandidate(
             reference=reference,
             source_artifact=source_artifact,
             converted_artifact=selected_artifact,
             provider_metadata_artifacts=provider_metadata_artifacts,
+            page_provenance_artifact=page_provenance_artifact,
         )
         return _reference_decision(
             provider=provider.provider_id,
@@ -693,11 +703,20 @@ async def decide_reference_import(
                     metadata={**conversion_metadata, "match_count": ambiguous_count},
                 )
             if converted_artifact is not None:
+                page_provenance_artifact = page_provenance_artifact_for_converted_text(
+                    provider=provider,
+                    source_artifact=source_artifact,
+                    converted_artifact=converted_artifact,
+                    artifacts=refreshed_artifacts,
+                    conversion_result=conversion_result,
+                    bearer_kind=bearer_kind,
+                )
                 candidate = ReferenceImportCandidate(
                     reference=reference,
                     source_artifact=source_artifact,
                     converted_artifact=converted_artifact,
                     provider_metadata_artifacts=refreshed_metadata_artifacts,
+                    page_provenance_artifact=page_provenance_artifact,
                 )
                 return _reference_decision(
                     conversion_answer=conversion_result,
@@ -1533,6 +1552,11 @@ class IdentifierImportService:
                         figure_metadata_artifact_ids=tuple(
                             artifact.artifact_id
                             for artifact in decision.selected.provider_metadata_artifacts
+                        ),
+                        page_provenance_artifact_id=(
+                            decision.selected.page_provenance_artifact.artifact_id
+                            if decision.selected.page_provenance_artifact is not None
+                            else None
                         ),
                         file_path=saved_path,
                         supplements=supplements,
