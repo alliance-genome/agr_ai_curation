@@ -8,6 +8,7 @@ Use **Agent Studio → Agents** to inspect the agents available to you, includin
 |-------|------------|
 | **General PDF Extraction Agent** | Custom information from a paper, using a custom output structure |
 | **Gene Expression Extractor** | Expression observations in the supported packaged expression format |
+| **Gene Expression Topic Tag Agent** | One paper-level topic tag for "gene expression in wild type" (`ATP:0000041`) — positive or negated — for curator sign-off |
 | **Gene Extraction Agent** | Gene mentions and paper evidence |
 | **Allele/Variant Extraction Agent** | Allele or variant observations and paper evidence |
 | **Disease Extraction Agent** | Disease observations in the supported packaged format |
@@ -18,6 +19,14 @@ Extractors read the paper and preserve evidence. Supported attached validators r
 New extraction drafts use **Sol with medium reasoning** by default; Astra remains available if you select it. When a newer version of Sol or Astra replaces the current one, your saved agents and flows run on it automatically with the same reasoning level; you do not need to re-save anything, and the model picker shows the current version. Studio AI Chat uses Astra with medium reasoning, while validation agents use Sol.
 
 RGD curators also have group-restricted [GO and disease paper-review recipes](RGD_GO_DISEASE_PAPER_REVIEW.md). Use the recipe guide for those tasks.
+
+## Gene Expression Topic Tag Agent
+
+The **Gene Expression Topic Tag Agent** reads a paper and proposes a single paper-level topic tag for **"gene expression in wild type"** (`ATP:0000041`) for curator sign-off. It decides whether the paper contains qualifying expression data; it does not extract individual expression annotations (use the **Gene Expression Extractor** for detailed annotations).
+
+- **What it proposes:** One tag per paper — either positive (the paper reports its own low-throughput results on where or when a gene or protein is expressed in wild-type organisms, including subcellular localization) or **negated** (the paper has no qualifying data, so the negative decision is recorded as well). When evidence is borderline, the agent proposes a positive tag and explains the uncertainty in its rationale. High-throughput surveys (RNA-seq, microarray, SAGE), whole-organism level changes alone, mutant-only or disease-model results, tool-only markers or splicing reporters, and previously known patterns shown only as controls do not qualify on their own. For WormBase curators, proposals cover *C. elegans* genes in *C. elegans*.
+- **How to review and accept:** Open the proposal in the curation review workspace to check the agent's rationale and quoted passages against the paper text, then accept, edit, or reject it. Each proposal is assigned to your active Alliance MOD group.
+- **Where accepted tags go:** In `v0.13.0`, accepted topic tags can be downloaded from the review workspace as plain **JSON** or **TSV** files. **Nothing is written to ABC directly** (direct ABC submission is planned for `v0.14.0`). If a paper was uploaded directly rather than imported from ABC, link it to its ABC reference in the Documents tab or review screen so the JSON export includes its reference identifier (and the paper is ready once direct ABC submission ships).
 
 ## Lookup and validation agents
 
