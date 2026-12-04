@@ -452,6 +452,46 @@ async def test_reading_changed_notice_persists_without_entering_llm_context(read
         assert notice_rows[0]["model_live"] is False
         assert notice_rows[0]["replay_content_chars"] == 0
 
+        # Agent Studio search_chat_history must NOT match tokens appearing only in reading_changed dividers.
+        from src.lib.agent_studio.chat_session import get_chat_session_page_payload
+
+        divider_only_token = f"DividerOnlyFilename_{uuid4().hex[:8]}"
+        repo = ChatHistoryRepository(db)
+        repo.append_message(
+            session_id=session_id,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            role="assistant",
+            message_type=READING_CHANGED_MESSAGE_TYPE,
+            content=f"Now reading: {divider_only_token}.xlsx",
+            payload_json={"reading_customized": True, "reading_file_ids": [str(main_a)]},
+            created_at=t0 + timedelta(seconds=3),
+        )
+        db.flush()
+
+        hidden_search = get_chat_session_page_payload(
+            repository=repo,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            cursor=None,
+            limit=20,
+            query=divider_only_token,
+        )
+        assert hidden_search["sessions"] == []
+        assert hidden_search["total_sessions"] == 0
+
+        visible_search = get_chat_session_page_payload(
+            repository=repo,
+            user_auth_sub=owner_sub,
+            chat_kind=ASSISTANT_CHAT_KIND,
+            cursor=None,
+            limit=20,
+            query="First question",
+        )
+        assert [s["session_id"] for s in visible_search["sessions"]] == [session_id]
+        assert visible_search["total_sessions"] == 1
+        db.rollback()
+
 
 def test_reset_reading_selection_writes_sql_null_and_reloads_uncustomized(reading_fixture):
     """Regression: JSONB(none_as_null=True) writes SQL NULL (not JSON 'null') on reset."""

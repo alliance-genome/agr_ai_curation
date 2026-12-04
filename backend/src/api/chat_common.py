@@ -716,27 +716,6 @@ def _build_durable_conversation_stats(
     }
 
 
-def _active_document_uuid_from_state(user_id: str) -> UUID | None:
-    """Return the currently loaded document UUID for the authenticated user."""
-
-    active_document = document_state.get_document(user_id)
-    if not isinstance(active_document, dict):
-        return None
-
-    raw_document_id = str(active_document.get("id") or "").strip()
-    if not raw_document_id:
-        return None
-
-    try:
-        return UUID(raw_document_id)
-    except ValueError:
-        logger.warning(
-            "Ignoring invalid active document id while creating durable chat session",
-            extra={"user_id": user_id, "document_id": raw_document_id},
-        )
-        return None
-
-
 def _parse_document_filter(document_id: Optional[str]) -> UUID | None:
     """Parse an optional document filter into a UUID or raise 400."""
 

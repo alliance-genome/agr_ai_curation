@@ -3083,16 +3083,19 @@ async def run_agent_streamed(
             extra={"user_id": user_id, "session_id": session_id},
         )
 
+    # Compute selected reading file IDs once so all execution paths (Langfuse,
+    # span-init fallback, and Langfuse-disabled) record consistent SDK trace metadata.
+    selected_file_ids = _selected_file_ids_for_trace(
+        document_id=document_id,
+        doc_context=doc_context,
+    )
+
     traced_runtime_exception: Optional[Exception] = None
     if langfuse:
         # Use start_as_current_observation() to SET THE ACTIVE CONTEXT
         # All OpenAI calls inside will automatically be nested under this span
         try:
             # Build trace metadata with optional hierarchy and selected reading files
-            selected_file_ids = _selected_file_ids_for_trace(
-                document_id=document_id,
-                doc_context=doc_context,
-            )
             resolved_trace_metadata = {
                 "supervisor_agent": agent.name,
                 "supervisor_model": agent.model,
@@ -3545,6 +3548,7 @@ async def run_agent_streamed(
                     sentry_span_data=sentry_span_data,
                     defer_terminal_failure_capture=propagate_runtime_exceptions,
                     direct_chat_context=direct_chat_context,
+                    selected_file_ids=selected_file_ids,
                 )
                 try:
                     with (
@@ -3609,6 +3613,7 @@ async def run_agent_streamed(
                 sentry_span_data=sentry_span_data,
                 defer_terminal_failure_capture=propagate_runtime_exceptions,
                 direct_chat_context=direct_chat_context,
+                selected_file_ids=selected_file_ids,
             )
             try:
                 with (

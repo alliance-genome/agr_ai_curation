@@ -210,6 +210,7 @@ def get_chat_session_page_payload(
             query=query,
             limit=limit,
             cursor=session_cursor,
+            excluded_message_types=set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES),
         )
         tool_name = "search_chat_history"
 
@@ -219,6 +220,7 @@ def get_chat_session_page_payload(
     }
     if query is not None:
         count_arguments["query"] = query
+        count_arguments["excluded_message_types"] = set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES)
     total_sessions = repository.count_sessions(
         **count_arguments,
     )

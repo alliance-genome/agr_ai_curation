@@ -413,6 +413,11 @@ async def rename_session(
         if session is None:
             db.rollback()
             raise HTTPException(status_code=404, detail="Chat session not found")
+        reading_override = reconcile_session_reading_summary(
+            db,
+            session=session,
+            user_auth_sub=user_id,
+        )
         db.commit()
     except HTTPException:
         raise
@@ -439,11 +444,6 @@ async def rename_session(
             exc=exc,
         )
 
-    reading_override = reconcile_session_reading_summary(
-        db,
-        session=session,
-        user_auth_sub=user_id,
-    )
     return RenameSessionResponse(
         session=_serialize_session(session, reading_override=reading_override)
     )

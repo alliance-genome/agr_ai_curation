@@ -1254,6 +1254,23 @@ async def test_rename_session_reconciles_reading_file_ids(monkeypatch):
     assert response.session.reading_customized is True
     assert response.session.reading_file_ids == [main_id]
 
+    # A failure while reconciling reading files during rename rolls back without committing.
+    def _explode_reconcile(*_a, **_kw):
+        raise RuntimeError("reading lookup failed")
+
+    _patch_chat(monkeypatch, "reconcile_session_reading_summary", _explode_reconcile)
+    failing_db = _db_stub()
+    with pytest.raises(HTTPException) as err:
+        await chat_sessions.rename_session(
+            "sess-rename",
+            RenameSessionRequest(title="Should rollback"),
+            db=failing_db,
+            user={"sub": "user-1"},
+        )
+    assert err.value.status_code == 500
+    assert failing_db.commits == []
+    assert failing_db.rollbacks == ["rollback"]
+
 
 @pytest.mark.asyncio
 async def test_reading_changed_divider_excluded_from_model_recall_and_agent_studio_inventory(monkeypatch):
@@ -1365,4 +1382,48 @@ def test_build_agents_run_config_wires_selected_file_ids_consistently():
     )
     assert run_config.trace_metadata["reading_scope"] == "all_ready_files"
     assert run_config.trace_metadata["selected_file_ids"] == [file_a, file_b]
+
+
+@pytest.mark.asyncio
+async def test_runner_forwards_selected_file_ids_when_langfuse_disabled(monkeypatch):
+    doc_id = str(uuid4())
+    file_a = str(uuid4())
+    file_b = str(uuid4())
+    captured_selected: list[list[str] | None] = []
+
+    monkeypatch.setattr(runner, "get_langfuse", lambda: None)
+    monkeypatch.setattr(runner, "_log_used_prompts_to_db", lambda **_kw: 0)
+    monkeypatch.setattr(runner, "start_extraction_trace_run", lambda **_kw: None)
+    monkeypatch.setattr(runner, "clear_extraction_trace_run", lambda: None)
+    monkeypatch.setattr(runner, "write_stream_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "provider_context_preflight", lambda **_kw: None)
+
+    async def _fake_review_stream(**kwargs):
+        captured_selected.append(kwargs.get("selected_file_ids"))
+        yield {"type": "RUN_FINISHED", "data": {"response": "done", "response_length": 4}}
+
+    monkeypatch.setattr(runner, "_run_agent_with_chat_review", _fake_review_stream)
+
+    doc_ctx = DocumentContext(
+        document_id=doc_id,
+        user_id="user-1",
+        document_name="paper.pdf",
+        hierarchy={"sections": [], "top_level_sections": []},
+        sections=[],
+        readable_file_ids=(file_a, file_b),
+    )
+    events = [
+        event
+        async for event in runner.run_agent_streamed(
+            context_messages=[{"role": "user", "content": "Inspect whole paper"}],
+            user_id="user-1",
+            session_id="sess-no-langfuse",
+            document_id=doc_id,
+            document_name="paper.pdf",
+            agent=SimpleNamespace(name="Test Supervisor", model="gpt-5"),
+            doc_context=doc_ctx,
+        )
+    ]
+    assert any(event.get("type") == "RUN_FINISHED" for event in events)
+    assert captured_selected == [[file_a, file_b]]
 

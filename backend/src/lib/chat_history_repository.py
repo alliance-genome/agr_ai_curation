@@ -575,6 +575,7 @@ class ChatHistoryRepository:
         limit: int = 20,
         cursor: ChatSessionCursor | None = None,
         active_document_id: UUID | None = None,
+        excluded_message_types: set[str] | None = None,
     ) -> ChatSessionPage:
         """Search active sessions ordered by full-text relevance, then recent activity."""
 
@@ -605,6 +606,14 @@ class ChatHistoryRepository:
             ChatSessionModel.deleted_at.is_(None),
             ChatSessionModel.search_vector.op("@@")(search_query),
         )
+
+        if excluded_message_types:
+            stmt = stmt.where(
+                self._session_matches_visible_search(
+                    search_query=search_query,
+                    excluded_message_types=excluded_message_types,
+                )
+            )
 
         if active_document_id is not None:
             stmt = stmt.where(
@@ -664,6 +673,7 @@ class ChatHistoryRepository:
         query: str | None = None,
         active_document_id: UUID | None = None,
         require_messages: bool = False,
+        excluded_message_types: set[str] | None = None,
     ) -> int:
         """Count visible sessions for the authenticated user and optional filters."""
 
@@ -683,11 +693,17 @@ class ChatHistoryRepository:
 
         if query is not None:
             normalized_query = _normalize_required_text(query, field_name="query")
+            search_query = func.websearch_to_tsquery("english", normalized_query)
             stmt = stmt.where(
-                ChatSessionModel.search_vector.op("@@")(
-                    func.websearch_to_tsquery("english", normalized_query)
-                )
+                ChatSessionModel.search_vector.op("@@")(search_query)
             )
+            if excluded_message_types:
+                stmt = stmt.where(
+                    self._session_matches_visible_search(
+                        search_query=search_query,
+                        excluded_message_types=excluded_message_types,
+                    )
+                )
 
         if active_document_id is not None:
             stmt = stmt.where(
@@ -1447,6 +1463,29 @@ class ChatHistoryRepository:
             ChatMessageModel.session_id == ChatSessionModel.session_id,
             ChatMessageModel.chat_kind == ChatSessionModel.chat_kind,
         ).exists()
+
+    @staticmethod
+    def _session_matches_visible_search(*, search_query, excluded_message_types: set[str]):
+        """Match a session's title or at least one non-hidden message for search."""
+        title_vector = func.to_tsvector(
+            "english",
+            func.coalesce(
+                ChatSessionModel.title,
+                ChatSessionModel.generated_title,
+                "",
+            ),
+        )
+        visible_message_match = (
+            select(ChatMessageModel.message_id)
+            .where(
+                ChatMessageModel.session_id == ChatSessionModel.session_id,
+                ChatMessageModel.chat_kind == ChatSessionModel.chat_kind,
+                ChatMessageModel.message_type.notin_(excluded_message_types),
+                ChatMessageModel.search_vector.op("@@")(search_query),
+            )
+            .exists()
+        )
+        return or_(title_vector.op("@@")(search_query), visible_message_match)
 
     def _list_sessions(
         self,

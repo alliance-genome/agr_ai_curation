@@ -14,6 +14,7 @@ import pytest
 
 import src.api.agent_studio as api_module
 import src.lib.agent_studio.flow_tools as flow_tools
+from src.lib.agent_studio.chat_session import AGENT_STUDIO_HIDDEN_MESSAGE_TYPES
 from src.lib.chat_history_repository import (
     AGENT_STUDIO_CHAT_KIND,
     ChatMessagePage,
@@ -698,12 +699,12 @@ def test_exact_results_and_authorized_history_recall_agree(
                 "turn_id": "opus-turn-early-abc123",
                 "limit": 10,
                 "cursor": None,
-                "excluded_message_types": {"context_compaction", "agent_studio_application_event"},
+                "excluded_message_types": set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES),
             }
             return ChatMessagePage(items=durable_turn_messages, next_cursor=None)
 
         def count_messages(self, **kwargs):
-            assert kwargs["excluded_message_types"] == {"context_compaction", "agent_studio_application_event"}
+            assert kwargs["excluded_message_types"] == set(AGENT_STUDIO_HIDDEN_MESSAGE_TYPES)
             return 2
 
         def get_message_by_id(self, **kwargs):
