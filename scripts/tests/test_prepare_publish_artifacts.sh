@@ -262,6 +262,7 @@ test_publish_workflow_rejects_bare_negation() {
 }
 
 test_publish_workflow_rejects_bare_negation
+python3 -m unittest discover -s "${script_dir}" -p "test_publish_images_workflow.py" -v
 test_release_lane_outputs_reproducible_assets
 test_main_lane_outputs_sha_pinned_assets
 test_rejects_missing_required_flags

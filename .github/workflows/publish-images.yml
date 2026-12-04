@@ -88,18 +88,18 @@ jobs:
           echo "Pull requests are explicit no-op lanes for public publishing." >> "${GITHUB_STEP_SUMMARY}"
           echo "No runtime images, bundled core artifacts, or release manifests were pushed." >> "${GITHUB_STEP_SUMMARY}"
 
-  publish-images:
-    name: Publish ${{ matrix.display_name }} image
+  build-images:
+    name: Build ${{ matrix.image.display_name }} image (${{ matrix.target.arch }})
     needs: prepare
     if: needs.prepare.outputs.should_publish == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.target.runner }}
     permissions:
       contents: read
       id-token: write
     strategy:
       fail-fast: false
       matrix:
-        include:
+        image:
           - artifact_id: backend
             build_args: ""
             context: .
@@ -125,6 +125,13 @@ jobs:
             dockerfile: trace_review/backend/Dockerfile.prod
             manifest_key: trace_review_backend
             repository: public.ecr.aws/v4p5b7m9/agr-ai-curation-trace-review-backend
+        target:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     env:
       AWS_PUBLISH_ROLE_ARN: ${{ vars.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN != '' && vars.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN || secrets.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN }}
       AWS_REGION: us-east-1
@@ -144,7 +151,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: publish-images-${{ github.run_id }}-${{ matrix.artifact_id }}
+          role-session-name: publish-images-${{ github.run_id }}-${{ matrix.image.artifact_id }}-${{ matrix.target.arch }}
           role-to-assume: ${{ env.AWS_PUBLISH_ROLE_ARN }}
 
       - name: Login to Amazon ECR Public
@@ -155,57 +162,50 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Resolve image tags
-        id: tags
-        shell: bash
-        env:
-          PUBLISH_LANE: ${{ needs.prepare.outputs.publish_lane }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          REPOSITORY: ${{ matrix.repository }}
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
-        run: |
-          if [[ "${PUBLISH_LANE}" == "release" ]]; then
-            image_tags=("${REPOSITORY}:${RELEASE_TAG}")
-            tag_names=("${RELEASE_TAG}")
-          else
-            image_tags=("${REPOSITORY}:latest" "${REPOSITORY}:sha-${SHORT_SHA}")
-            tag_names=("latest" "sha-${SHORT_SHA}")
-          fi
-
-          {
-            echo "tags<<EOF"
-            printf '%s\n' "${image_tags[@]}"
-            echo "EOF"
-            echo "tag_names<<EOF"
-            printf '%s\n' "${tag_names[@]}"
-            echo "EOF"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Build and push image
+      - name: Build and push platform image by digest
         id: build
         uses: docker/build-push-action@v6
         with:
-          build-args: ${{ matrix.build_args }}
-          cache-from: type=gha,scope=${{ matrix.artifact_id }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.artifact_id }}
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
+          build-args: ${{ matrix.image.build_args }}
+          cache-from: type=gha,scope=${{ matrix.image.artifact_id }}-${{ matrix.target.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.artifact_id }}-${{ matrix.target.arch }}
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.dockerfile }}
+          outputs: type=image,name=${{ matrix.image.repository }},push-by-digest=true,name-canonical=true,push=true
+          platforms: ${{ matrix.target.platform }}
           # Public ECR does not support OCI attestation manifests yet.
           provenance: false
-          push: true
           sbom: false
-          tags: ${{ steps.tags.outputs.tags }}
 
-      - name: Verify backend prebuilt package environments offline
-        if: matrix.artifact_id == 'backend'
+      - name: Verify platform image digest and architecture
         shell: bash
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          REPOSITORY: ${{ matrix.repository }}
+          REPOSITORY: ${{ matrix.image.repository }}
+          TARGET_PLATFORM: ${{ matrix.target.platform }}
         run: |
+          if [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            :
+          else
+            echo "Expected a valid sha256 image digest, got '${DIGEST}'." >&2
+            exit 1
+          fi
           image_ref="${REPOSITORY}@${DIGEST}"
           docker pull "${image_ref}"
+          actual_platform="$(docker inspect --format '{{ .Os }}/{{ .Architecture }}' "${image_ref}")"
+          if [[ "${actual_platform}" != "${TARGET_PLATFORM}" ]]; then
+            echo "Expected built image platform '${TARGET_PLATFORM}', got '${actual_platform}'." >&2
+            exit 1
+          fi
+
+      - name: Verify backend prebuilt package environments offline
+        if: matrix.image.artifact_id == 'backend'
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REPOSITORY: ${{ matrix.image.repository }}
+        run: |
+          image_ref="${REPOSITORY}@${DIGEST}"
           docker run --rm -i --network=none \
             -v "${PWD}/packages:/runtime/packages:ro" \
             --entrypoint /usr/local/bin/python3 "${image_ref}" -I -S - <<'PY'
@@ -358,26 +358,25 @@ jobs:
           PY
 
       - name: Verify frontend compiled mode artifact
-        if: matrix.artifact_id == 'frontend'
+        if: matrix.image.artifact_id == 'frontend'
         shell: bash
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          REPOSITORY: ${{ matrix.repository }}
+          REPOSITORY: ${{ matrix.image.repository }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
         run: |
           image_ref="${REPOSITORY}@${DIGEST}"
-          docker pull "${image_ref}"
           docker run --rm --network=none --entrypoint cat "${image_ref}" \
             /usr/share/nginx/html/build-metadata.json \
             | jq -e --arg sha "${SHORT_SHA}" \
               '.schema_version == 1 and .vite_dev_mode == false and .git_sha == $sha'
 
       - name: Verify frontend runtime configuration boundary
-        if: matrix.artifact_id == 'frontend'
+        if: matrix.image.artifact_id == 'frontend'
         shell: bash
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          REPOSITORY: ${{ matrix.repository }}
+          REPOSITORY: ${{ matrix.image.repository }}
         run: |
           image_ref="${REPOSITORY}@${DIGEST}"
           runtime_config="$(docker run --rm --network=none \
@@ -411,26 +410,260 @@ jobs:
           grep -Fq '<script src="/runtime-config.js"></script>' <<<"${index_html}"
 
       - name: Verify TraceReview image identity
-        if: matrix.artifact_id == 'trace-review-backend'
+        if: matrix.image.artifact_id == 'trace-review-backend'
         shell: bash
         env:
           ARTIFACT_LABEL: ${{ needs.prepare.outputs.artifact_label }}
           DIGEST: ${{ steps.build.outputs.digest }}
           GIT_SHA: ${{ github.sha }}
-          REPOSITORY: ${{ matrix.repository }}
+          REPOSITORY: ${{ matrix.image.repository }}
         run: |
           image_ref="${REPOSITORY}@${DIGEST}"
-          docker pull "${image_ref}"
           actual_version="$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "${image_ref}")"
           actual_revision="$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${image_ref}")"
           [[ "${actual_version}" == "${ARTIFACT_LABEL}" ]]
           [[ "${actual_revision}" == "${GIT_SHA}" ]]
 
+      - name: Write platform digest metadata
+        shell: bash
+        env:
+          ARCH: ${{ matrix.target.arch }}
+          ARTIFACT_ID: ${{ matrix.image.artifact_id }}
+          BUILD_CONTEXT: ${{ matrix.image.context }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          DISPLAY_NAME: ${{ matrix.image.display_name }}
+          DOCKERFILE: ${{ matrix.image.dockerfile }}
+          IMAGE_ID: ${{ matrix.image.manifest_key }}
+          PLATFORM: ${{ matrix.target.platform }}
+          REPOSITORY: ${{ matrix.image.repository }}
+        run: |
+          mkdir -p image-digests
+          jq -n \
+            --arg arch "${ARCH}" \
+            --arg artifact_id "${ARTIFACT_ID}" \
+            --arg build_context "${BUILD_CONTEXT}" \
+            --arg digest "${DIGEST}" \
+            --arg digest_ref "${REPOSITORY}@${DIGEST}" \
+            --arg display_name "${DISPLAY_NAME}" \
+            --arg dockerfile "${DOCKERFILE}" \
+            --arg image_id "${IMAGE_ID}" \
+            --arg platform "${PLATFORM}" \
+            --arg repository "${REPOSITORY}" \
+            '{
+              arch: $arch,
+              artifact_id: $artifact_id,
+              build_context: $build_context,
+              digest: $digest,
+              digest_ref: $digest_ref,
+              display_name: $display_name,
+              dockerfile: $dockerfile,
+              image_id: $image_id,
+              platform: $platform,
+              repository: $repository
+            }' > "image-digests/${ARCH}.json"
+
+      - name: Upload platform digest metadata
+        uses: actions/upload-artifact@v4
+        with:
+          if-no-files-found: error
+          name: published-image-digest-${{ matrix.image.artifact_id }}-${{ matrix.target.arch }}
+          path: image-digests/${{ matrix.target.arch }}.json
+          retention-days: 1
+
+  publish-images:
+    name: Publish ${{ matrix.display_name }} multi-arch manifest
+    needs:
+      - prepare
+      - build-images
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_id: backend
+            context: .
+            display_name: backend
+            dockerfile: backend/Dockerfile.prod
+            manifest_key: backend
+            repository: public.ecr.aws/v4p5b7m9/agr-ai-curation-backend
+          - artifact_id: frontend
+            context: frontend
+            display_name: frontend
+            dockerfile: frontend/Dockerfile
+            manifest_key: frontend
+            repository: public.ecr.aws/v4p5b7m9/agr-ai-curation-frontend
+          - artifact_id: trace-review-backend
+            context: .
+            display_name: trace-review-backend
+            dockerfile: trace_review/backend/Dockerfile.prod
+            manifest_key: trace_review_backend
+            repository: public.ecr.aws/v4p5b7m9/agr-ai-curation-trace-review-backend
+    env:
+      AWS_PUBLISH_ROLE_ARN: ${{ vars.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN != '' && vars.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN || secrets.AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN }}
+      AWS_REGION: us-east-1
+    steps:
+      - name: Validate publish role configuration
+        shell: bash
+        run: |
+          if [[ -z "${AWS_PUBLISH_ROLE_ARN}" ]]; then
+            echo "Set repository variable or secret AWS_PUBLIC_ECR_PUBLISH_ROLE_ARN before enabling publish-images.yml." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: publish-manifest-${{ github.run_id }}-${{ matrix.artifact_id }}
+          role-to-assume: ${{ env.AWS_PUBLISH_ROLE_ARN }}
+
+      - name: Login to Amazon ECR Public
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Download platform digest metadata
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: image-digests
+          pattern: published-image-digest-${{ matrix.artifact_id }}-*
+
+      - name: Resolve image tags
+        id: tags
+        shell: bash
+        env:
+          PUBLISH_LANE: ${{ needs.prepare.outputs.publish_lane }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          REPOSITORY: ${{ matrix.repository }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+        run: |
+          if [[ "${PUBLISH_LANE}" == "release" ]]; then
+            image_tags=("${REPOSITORY}:${RELEASE_TAG}")
+            tag_names=("${RELEASE_TAG}")
+            primary_ref="${REPOSITORY}:${RELEASE_TAG}"
+          else
+            image_tags=("${REPOSITORY}:latest" "${REPOSITORY}:sha-${SHORT_SHA}")
+            tag_names=("latest" "sha-${SHORT_SHA}")
+            primary_ref="${REPOSITORY}:sha-${SHORT_SHA}"
+          fi
+
+          {
+            echo "primary_ref=${primary_ref}"
+            echo "tags<<EOF"
+            printf '%s\n' "${image_tags[@]}"
+            echo "EOF"
+            echo "tag_names<<EOF"
+            printf '%s\n' "${tag_names[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Create, push, and verify multi-arch manifest
+        id: manifest
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+          PRIMARY_REF: ${{ steps.tags.outputs.primary_ref }}
+          REPOSITORY: ${{ matrix.repository }}
+        run: |
+          for arch in amd64 arm64; do
+            meta_file="image-digests/${arch}.json"
+            if [[ -f "${meta_file}" ]]; then
+              :
+            else
+              echo "Missing platform digest metadata file: ${meta_file}" >&2
+              exit 1
+            fi
+          done
+
+          amd64_repo="$(jq -r '.repository' image-digests/amd64.json)"
+          arm64_repo="$(jq -r '.repository' image-digests/arm64.json)"
+          amd64_platform="$(jq -r '.platform' image-digests/amd64.json)"
+          arm64_platform="$(jq -r '.platform' image-digests/arm64.json)"
+          amd64_digest="$(jq -r '.digest' image-digests/amd64.json)"
+          arm64_digest="$(jq -r '.digest' image-digests/arm64.json)"
+
+          if [[ "${amd64_repo}" != "${REPOSITORY}" || "${arm64_repo}" != "${REPOSITORY}" ]]; then
+            echo "Digest metadata repository mismatch: amd64='${amd64_repo}', arm64='${arm64_repo}', expected='${REPOSITORY}'." >&2
+            exit 1
+          fi
+          if [[ "${amd64_platform}" != "linux/amd64" || "${arm64_platform}" != "linux/arm64" ]]; then
+            echo "Digest metadata platform mismatch: amd64='${amd64_platform}', arm64='${arm64_platform}'." >&2
+            exit 1
+          fi
+          if [[ "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ && "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            :
+          else
+            echo "Invalid platform digests: amd64='${amd64_digest}', arm64='${arm64_digest}'." >&2
+            exit 1
+          fi
+
+          tag_args=()
+          published_tags=()
+          while IFS= read -r image_tag; do
+            if [[ -n "${image_tag}" ]]; then
+              tag_args+=(-t "${image_tag}")
+              published_tags+=("${image_tag}")
+            fi
+          done <<< "${IMAGE_TAGS}"
+
+          if [[ "${#tag_args[@]}" -eq 0 ]]; then
+            echo "Expected at least one target image tag." >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
+            "${REPOSITORY}@${amd64_digest}" \
+            "${REPOSITORY}@${arm64_digest}"
+
+          index_digest=""
+          raw_manifest="$(mktemp)"
+          trap 'rm -f "${raw_manifest}"' EXIT
+
+          for image_tag in "${published_tags[@]}"; do
+            docker buildx imagetools inspect --raw "${image_tag}" > "${raw_manifest}"
+            jq -e \
+              --arg amd64_digest "${amd64_digest}" \
+              --arg arm64_digest "${arm64_digest}" \
+              '
+                (.mediaType == "application/vnd.oci.image.index.v1+json"
+                  or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
+                and (.manifests | length) == 2
+                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64_digest)
+                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64_digest)
+              ' "${raw_manifest}" >/dev/null
+            tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
+            if [[ -z "${index_digest}" ]]; then
+              index_digest="${tag_digest}"
+            elif [[ "${tag_digest}" != "${index_digest}" ]]; then
+              echo "Tag ${image_tag} resolved to ${tag_digest}, expected ${index_digest}." >&2
+              exit 1
+            fi
+          done
+
+          docker buildx imagetools inspect "${PRIMARY_REF}"
+
+          {
+            echo "amd64_digest=${amd64_digest}"
+            echo "arm64_digest=${arm64_digest}"
+            echo "digest=${index_digest}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Write image metadata
         shell: bash
         env:
+          AMD64_DIGEST: ${{ steps.manifest.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.manifest.outputs.arm64_digest }}
           BUILD_CONTEXT: ${{ matrix.context }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           DOCKERFILE: ${{ matrix.dockerfile }}
           IMAGE_ID: ${{ matrix.manifest_key }}
@@ -443,6 +676,8 @@ jobs:
           published_refs_json="$(printf '%s\n' "${TAG_NAMES}" | sed '/^$/d' | sed "s#^#${REPOSITORY}:#" | jq -R . | jq -s .)"
 
           jq -n \
+            --arg amd64_digest "${AMD64_DIGEST}" \
+            --arg arm64_digest "${ARM64_DIGEST}" \
             --arg build_context "${BUILD_CONTEXT}" \
             --arg digest "${DIGEST}" \
             --arg digest_ref "${REPOSITORY}@${DIGEST}" \
@@ -460,6 +695,11 @@ jobs:
               display_name: $display_name,
               dockerfile: $dockerfile,
               image_id: $image_id,
+              platform_digests: {
+                "linux/amd64": $amd64_digest,
+                "linux/arm64": $arm64_digest
+              },
+              platforms: ["linux/amd64", "linux/arm64"],
               published_refs: $published_refs,
               repository: $repository,
               short_sha: $short_sha,
@@ -469,6 +709,7 @@ jobs:
       - name: Upload image metadata
         uses: actions/upload-artifact@v4
         with:
+          if-no-files-found: error
           name: published-image-metadata-${{ matrix.artifact_id }}
           path: image-metadata/${{ matrix.manifest_key }}.json
 
@@ -552,6 +793,8 @@ jobs:
                 digest_ref: .digest_ref,
                 display_name: .display_name,
                 dockerfile: .dockerfile,
+                platform_digests: .platform_digests,
+                platforms: .platforms,
                 published_refs: .published_refs,
                 repository: .repository,
                 tags: .tags
@@ -652,7 +895,8 @@ jobs:
           while IFS= read -r metadata_file; do
             display_name="$(jq -r '.display_name' "${metadata_file}")"
             digest_ref="$(jq -r '.digest_ref' "${metadata_file}")"
+            platforms_label="$(jq -r '.platforms | join(", ")' "${metadata_file}")"
             while IFS= read -r published_ref; do
-              echo "- \`${display_name}\`: \`${published_ref}\` and \`${digest_ref}\`" >> "${GITHUB_STEP_SUMMARY}"
+              echo "- \`${display_name}\` (\`${platforms_label}\`): \`${published_ref}\` and \`${digest_ref}\`" >> "${GITHUB_STEP_SUMMARY}"
             done < <(jq -r '.published_refs[]' "${metadata_file}")
           done < <(find dist/image-metadata -type f -name '*.json' | sort)

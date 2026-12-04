@@ -19,7 +19,7 @@ The standalone stack now expects `backend`, `frontend`, and `trace_review_backen
 - Canonical backend image repository: `public.ecr.aws/v4p5b7m9/agr-ai-curation-backend`
 - Canonical frontend image repository: `public.ecr.aws/v4p5b7m9/agr-ai-curation-frontend`
 - Canonical trace review image repository: `public.ecr.aws/v4p5b7m9/agr-ai-curation-trace-review-backend`
-- `publish-images.yml` publishes backend/frontend/trace-review runtime images from `main` as `latest` plus `sha-<shortsha>` for dev and local-server validation
+- `publish-images.yml` publishes multi-arch (`linux/amd64` and `linux/arm64`) backend/frontend/trace-review runtime images from `main` as `latest` plus `sha-<shortsha>` for dev and local-server validation
 - Pushed `vX.Y.Z` tags publish versioned backend/frontend/trace-review runtime images tagged `vX.Y.Z`
 - Tagged releases also attach `core-vX.Y.Z.tar.gz`, `alliance-vX.Y.Z.tar.gz`,
   `env.standalone-vX.Y.Z`, and `release-manifest-vX.Y.Z.json` so
