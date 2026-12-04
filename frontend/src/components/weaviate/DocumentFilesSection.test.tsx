@@ -5361,6 +5361,162 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
     expect(await screen.findByText('Added Local_Outage.pdf')).toBeInTheDocument()
     expect(screen.getByText(`Could not check ${PROVIDER} for this paper's files.`)).toBeInTheDocument()
   })
+
+  it('re-adopts a warm cached active supplement_add job on dialog reopen and gates Upload file', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    const cachedActiveJob = makeJob({
+      job_id: 'job-cached-reopen-1',
+      filename: 'Cached_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Extracting Cached_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'cached-1',
+            display_name: 'Cached_Supp.pdf',
+            state: 'adding',
+          },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: [cachedActiveJob],
+      onFetchJob: () => jsonResponse(cachedActiveJob),
+    })
+
+    const sharedClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    })
+    const view = renderSection({ providerLabel: null, pollIntervalMs: 500 }, sharedClient)
+
+    expect(await screen.findByText('Extracting Cached_Supp.pdf...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+
+    // Close and reopen over the warm React Query cache; parent reset must not clobber child mount adoption.
+    view.rerender(
+      <QueryClientProvider client={sharedClient}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={false}
+          pollIntervalMs={500}
+        />
+      </QueryClientProvider>,
+    )
+    view.rerender(
+      <QueryClientProvider client={sharedClient}>
+        <DocumentFilesSection
+          documentId={DOCUMENT_ID}
+          providerLabel={null}
+          processingStatus="completed"
+          open={true}
+          pollIntervalMs={500}
+        />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Extracting Cached_Supp.pdf...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+  })
+
+  it('adopts and polls a second server-active supplement_add job (job-B) after job-A completes in the same open dialog', async () => {
+    const mainPdfFile = singleMainPdfFile()
+    let jobACompleted = false
+    let jobBCompleted = false
+    let jobBPollCount = 0
+
+    const jobARunning = makeJob({
+      job_id: 'job-seq-A',
+      filename: 'First_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding First_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-a', display_name: 'First_Supp.pdf', state: 'adding' },
+        ],
+      },
+    })
+    const jobADone = makeJob({
+      ...jobARunning,
+      status: 'completed',
+      message: 'Added First_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-a', display_name: 'First_Supp.pdf', state: 'added' },
+        ],
+      },
+    })
+    const jobBRunning = makeJob({
+      job_id: 'job-seq-B',
+      filename: 'Second_Supp.pdf',
+      status: 'running',
+      current_stage: 'adding_supplements',
+      message: 'Adding Second_Supp.pdf...',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-b', display_name: 'Second_Supp.pdf', state: 'adding' },
+        ],
+      },
+    })
+    const jobBDone = makeJob({
+      ...jobBRunning,
+      status: 'completed',
+      message: 'Added Second_Supp.pdf',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          { provider_file_id: 'seq-b', display_name: 'Second_Supp.pdf', state: 'added' },
+        ],
+      },
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () => {
+        if (!jobACompleted) {
+          return jsonResponse({ jobs: [jobARunning], total: 1, limit: 50, offset: 0 })
+        }
+        if (!jobBCompleted) {
+          return jsonResponse({ jobs: [jobBRunning], total: 1, limit: 50, offset: 0 })
+        }
+        return jsonResponse({ jobs: [], total: 0, limit: 50, offset: 0 })
+      },
+      onFetchJob: (jobId) => {
+        if (jobId === 'job-seq-A') {
+          jobACompleted = true
+          return jsonResponse(jobADone)
+        }
+        if (jobId === 'job-seq-B') {
+          jobBPollCount += 1
+          if (jobBPollCount === 1) {
+            return jsonResponse(jobBRunning)
+          }
+          jobBCompleted = true
+          return jsonResponse(jobBDone)
+        }
+        throw new Error(`Unexpected jobId: ${jobId}`)
+      },
+    })
+
+    renderSection({ providerLabel: null, pollIntervalMs: 15 })
+
+    expect(await screen.findByText('Adding First_Supp.pdf...')).toBeInTheDocument()
+    // Once job-A completes, activeJobsQuery returns job-B; tracker must adopt and poll job-B to completion!
+    expect(await screen.findByText('Added Second_Supp.pdf')).toBeInTheDocument()
+    expect(jobBPollCount).toBeGreaterThanOrEqual(2)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
+    })
+  })
 })
 
 describe('listedProviderLabel', () => {

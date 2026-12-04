@@ -1881,6 +1881,96 @@ describe('weaviate service', () => {
       await expect(
         uploadDocumentSupplement('doc-123', { file, saveToProvider: false }),
       ).rejects.toThrow('Processing supplement upload response is missing its required job payload.');
+
+      // status: 'ready' with HTTP 200 instead of 201
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'ready',
+            conversion_source: 'local_markdown',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            file: {
+              file_id: 'f1',
+              role: 'supplement',
+              display_name: 'Table_S1.csv',
+              display_mode: 'text',
+              status: 'ready',
+              tab_order: 1,
+              page_count: null,
+              content_url: null,
+              download_url: '/api/weaviate/documents/doc-123/files/f1/download',
+              text_url: '/api/pdf-viewer/documents/doc-123/files/f1/text',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await expect(
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: false }),
+      ).rejects.toThrow('Ready supplement upload response must return HTTP 201 (got 200).');
+
+      // status: 'processing' with HTTP 201 instead of 202
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: 'job-wrong-status',
+            job: {
+              job_id: 'job-wrong-status',
+              document_id: 'doc-123',
+              user_id: 7,
+              filename: 'Supp.pdf',
+              status: 'pending',
+              progress_percentage: 0,
+              cancel_requested: false,
+              created_at: '2026-12-04T18:00:00Z',
+              updated_at: '2026-12-04T18:00:00Z',
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await expect(
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: false }),
+      ).rejects.toThrow('Processing supplement upload response must return HTTP 202 (got 201).');
+
+      // status: 'processing' with job.document_id belonging to another document
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: 'job-other-doc',
+            job: {
+              job_id: 'job-other-doc',
+              document_id: 'doc-other',
+              user_id: 7,
+              filename: 'Supp.pdf',
+              status: 'pending',
+              progress_percentage: 0,
+              cancel_requested: false,
+              created_at: '2026-12-04T18:00:00Z',
+              updated_at: '2026-12-04T18:00:00Z',
+            },
+          }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await expect(
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: false }),
+      ).rejects.toThrow('Processing supplement upload response job belongs to a different document.');
     });
 
     it('throws UploadDocumentSupplementError preserving can_retry_local_only on ABC 422 and does not redirect on structured 401', async () => {

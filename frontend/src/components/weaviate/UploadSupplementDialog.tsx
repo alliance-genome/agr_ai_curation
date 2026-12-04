@@ -343,19 +343,21 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
   useEffect(() => {
     if (
       selectedGroup
-      && effectiveEligibleGroups.length > 0
-      && !effectiveEligibleGroups.includes(selectedGroup)
+      && (effectiveEligibleGroups.length === 0 || !effectiveEligibleGroups.includes(selectedGroup))
     ) {
       setSelectedGroup('');
     }
   }, [effectiveEligibleGroups, selectedGroup]);
 
+  const providerGroupsUnavailable =
+    Boolean(providerUpload?.supported && providerUpload.available)
+    && effectiveEligibleGroups.length === 0;
   const requiresGroupChoice =
     Boolean(providerUpload?.supported && providerUpload.available)
     && saveToProvider
     && effectiveEligibleGroups.length > 1;
   const singleGroupLabel =
-    providerUpload?.supported && providerUpload.available && effectiveEligibleGroups.length <= 1
+    providerUpload?.supported && providerUpload.available && effectiveEligibleGroups.length === 1
       ? (
           serverEligibleGroups !== null
             ? (effectiveEligibleGroups[0] || null)
@@ -481,12 +483,21 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       const effectiveSaveToProvider =
         saveToProviderOverride !== undefined
           ? saveToProviderOverride
-          : Boolean(providerUpload?.supported && providerUpload.available && saveToProvider);
+          : Boolean(
+              providerUpload?.supported
+              && providerUpload.available
+              && !providerGroupsUnavailable
+              && saveToProvider,
+            );
+
+      if (effectiveSaveToProvider && effectiveEligibleGroups.length === 0) {
+        return;
+      }
 
       const resolvedGroupId = effectiveSaveToProvider
         ? (
             selectedGroup.trim()
-            || (effectiveEligibleGroups.length <= 1
+            || (effectiveEligibleGroups.length === 1
               ? (
                   serverEligibleGroups !== null
                     ? (effectiveEligibleGroups[0] ?? '')
@@ -543,13 +554,16 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
             error.httpStatus === 401
             || error.code === 'login_expired'
             || error.code === 'document_source_curator_token_unavailable';
-          if (error.eligibleGroups.length > 0) {
+          if (error.hasEligibleGroups || error.code === 'unauthorized_group') {
             setServerEligibleGroups([...error.eligibleGroups]);
+            if (error.eligibleGroups.length === 0) {
+              setSaveToProvider(false);
+            }
           }
           if (
             error.code === 'multiple_active_groups'
             || error.code === 'unauthorized_group'
-            || (error.eligibleGroups.length > 0 && !error.eligibleGroups.includes(selectedGroup))
+            || (error.hasEligibleGroups && !error.eligibleGroups.includes(selectedGroup))
           ) {
             setSelectedGroup('');
           }
@@ -598,6 +612,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
       effectiveEligibleGroups,
       onUploaded,
       options?.can_upload,
+      providerGroupsUnavailable,
       providerShortLabel,
       providerUpload?.available,
       providerUpload?.default_group,
@@ -864,8 +879,8 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
                       control={(
                         <Checkbox
                           size="small"
-                          checked={saveToProvider}
-                          disabled={inputsDisabled}
+                          checked={saveToProvider && !providerGroupsUnavailable}
+                          disabled={inputsDisabled || providerGroupsUnavailable}
                           onChange={(event) => {
                             setSaveToProvider(event.target.checked);
                             setUploadError(null);
@@ -879,7 +894,9 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
                       }
                     />
                     <Typography variant="caption" color="text.secondary" sx={{ pl: 3.5, mt: -0.5 }}>
-                      {`Uploads the supplement to ${providerShortLabel} for your group and triggers conversion; uncheck to store only in AI Curation.`}
+                      {providerGroupsUnavailable
+                        ? `No eligible upload group is available for ${providerShortLabel}; this file will be stored locally in AI Curation.`
+                        : `Uploads the supplement to ${providerShortLabel} for your group and triggers conversion; uncheck to store only in AI Curation.`}
                     </Typography>
                     {requiresGroupChoice ? (
                       <FormControl size="small" fullWidth disabled={inputsDisabled} sx={{ mt: 0.5 }}>
@@ -934,7 +951,7 @@ const UploadSupplementDialog: React.FC<UploadSupplementDialogProps> = ({
                         size="small"
                         variant="outlined"
                         color="inherit"
-                        disabled={uploading}
+                        disabled={uploading || providerGroupsUnavailable}
                         onClick={() => void submitUpload(true)}
                       >
                         {`Retry with ${providerShortLabel}`}

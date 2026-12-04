@@ -822,4 +822,81 @@ describe('UploadSupplementDialog', () => {
       screen.queryByText("This paper's import is still running. You can add or remove files when it has finished."),
     ).not.toBeInTheDocument();
   });
+
+  it('preserves empty eligible_groups from unauthorized_group, disables provider save/retry, and allows local-only upload', async () => {
+    const submissions: Array<{ saveToProvider: string | null; groupId: string | null }> = [];
+    let attempt = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === UPLOAD_OPTIONS_URL) {
+          return jsonResponse(makeUploadOptions());
+        }
+        if (url === UPLOAD_URL && init?.method === 'POST') {
+          attempt += 1;
+          const formData = init.body as FormData;
+          submissions.push({
+            saveToProvider: (formData.get('save_to_provider') as string | null) ?? null,
+            groupId: (formData.get('group_id') as string | null) ?? null,
+          });
+          if (attempt === 1) {
+            return jsonResponse(
+              {
+                detail: {
+                  error: 'unauthorized_group',
+                  code: 'unauthorized_group',
+                  message: 'No eligible ABC upload group is available for your account.',
+                  can_retry_local_only: true,
+                  eligible_groups: [],
+                },
+              },
+              403,
+            );
+          }
+          return jsonResponse(
+            {
+              status: 'ready',
+              conversion_source: 'local_markdown',
+              saved_to_provider: false,
+              provider: null,
+              provider_file_id: null,
+              warnings: [],
+              file: makeReadyViewerFile('Table_S4.csv'),
+            },
+            201,
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    renderDialog();
+    await screen.findByRole('checkbox', { name: 'Also save to ABC (WB)' });
+    chooseFile(new File(['a,b\n1,2\n'], 'Table_S4.csv', { type: 'text/csv' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Upload' }));
+
+    expect(
+      await screen.findByText('No eligible ABC upload group is available for your account.'),
+    ).toBeInTheDocument();
+    // Checkbox is unchecked and disabled (no fallback to stale WB), and Retry with ABC is disabled.
+    const checkbox = screen.getByRole('checkbox', { name: 'Also save to ABC' });
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Retry with ABC' })).toBeDisabled();
+    expect(
+      screen.getByText(
+        'No eligible upload group is available for ABC; this file will be stored locally in AI Curation.',
+      ),
+    ).toBeInTheDocument();
+
+    // Local-only fallback remains available and submits save_to_provider='false' with no group_id.
+    await userEvent.click(screen.getByRole('button', { name: 'Upload locally only' }));
+    expect(await screen.findByText('"Table_S4.csv" was added to this paper.')).toBeInTheDocument();
+    expect(submissions).toEqual([
+      { saveToProvider: 'true', groupId: 'WB' },
+      { saveToProvider: 'false', groupId: null },
+    ]);
+  });
 });

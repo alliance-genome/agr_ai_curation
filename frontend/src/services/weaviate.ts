@@ -496,6 +496,7 @@ export class UploadDocumentSupplementError extends Error {
   readonly provider: string | null;
   readonly providerStatusCode: number | null;
   readonly eligibleGroups: readonly string[];
+  readonly hasEligibleGroups: boolean;
 
   constructor(
     message: string,
@@ -507,6 +508,7 @@ export class UploadDocumentSupplementError extends Error {
       provider?: string | null;
       providerStatusCode?: number | null;
       eligibleGroups?: readonly string[];
+      hasEligibleGroups?: boolean;
     },
   ) {
     super(message);
@@ -518,6 +520,7 @@ export class UploadDocumentSupplementError extends Error {
     this.provider = options.provider ?? null;
     this.providerStatusCode = options.providerStatusCode ?? null;
     this.eligibleGroups = options.eligibleGroups ? [...options.eligibleGroups] : [];
+    this.hasEligibleGroups = options.hasEligibleGroups === true;
   }
 }
 
@@ -1535,6 +1538,7 @@ export const uploadDocumentSupplement = async (
       && Number.isInteger(detailRecord.provider_status_code)
         ? detailRecord.provider_status_code
         : null;
+    const hasEligibleGroups = Array.isArray(detailRecord?.eligible_groups);
     const eligibleGroups = toNonEmptyStringList(detailRecord?.eligible_groups);
 
     logger.error('Supplement upload request failed', new Error(detailMessage), {
@@ -1557,6 +1561,7 @@ export const uploadDocumentSupplement = async (
       provider: toStringOrNull(detailRecord?.provider),
       providerStatusCode,
       eligibleGroups,
+      hasEligibleGroups,
     });
   }
 
@@ -1566,6 +1571,13 @@ export const uploadDocumentSupplement = async (
     || typeof payloadRecord.saved_to_provider !== 'boolean'
   ) {
     throw new Error('Supplement upload response is missing required fields.');
+  }
+
+  if (payloadRecord.status === 'ready' && response.status !== 201) {
+    throw new Error(`Ready supplement upload response must return HTTP 201 (got ${response.status}).`);
+  }
+  if (payloadRecord.status === 'processing' && response.status !== 202) {
+    throw new Error(`Processing supplement upload response must return HTTP 202 (got ${response.status}).`);
   }
 
   const rawConversionSource = toStringOrNull(payloadRecord.conversion_source);
@@ -1600,6 +1612,9 @@ export const uploadDocumentSupplement = async (
       || jobRecord.status.trim().length === 0
     ) {
       throw new Error('Processing supplement upload response is missing its required job payload.');
+    }
+    if (jobRecord.document_id !== documentId) {
+      throw new Error('Processing supplement upload response job belongs to a different document.');
     }
     if (resolvedJobId !== null && resolvedJobId !== jobRecord.job_id) {
       throw new Error('Processing supplement upload response has mismatched job_id and job.job_id.');
