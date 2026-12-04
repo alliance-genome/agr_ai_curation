@@ -1,10 +1,17 @@
 import type { CSSProperties } from 'react'
+import type {
+  ChatReadingSummary,
+  SessionReadingPreference,
+} from '@/components/documents/FileReadingMenu'
 import type { ChatDocumentContext } from '@/features/documents/chatDocumentIntent'
 
 import type { CurationWorkspaceLaunchTarget } from '@/features/curation/navigation/openCurationWorkspace'
 import type { EvidenceRecord } from '@/features/curation/types'
 import type { SendChatMessageOptions, SSEEvent } from '@/hooks/useChatStream'
-import type { RestorableChatMessage } from '@/services/chatHistoryApi'
+import type {
+  ReadingChangedNotice,
+  RestorableChatMessage,
+} from '@/services/chatHistoryApi'
 import type { FlowStepEvidenceDetails } from '@/types/AuditEvent'
 
 import type { FileInfo } from './FileDownloadCard'
@@ -63,8 +70,9 @@ export interface Message {
   validationReview?: { pending_count: number; results: { result_ref: string; ready: boolean; episode_id: string }[] }
   terminalMessage?: string | null
   rescueState?: RescueState
-  type?: 'text' | 'file_download'
+  type?: 'text' | 'file_download' | 'reading_changed'
   fileData?: FileInfo
+  readingNotice?: ReadingChangedNotice
   flowStepEvidence?: FlowStepEvidenceDetails
   reviewAndCurateTarget?: CurationWorkspaceLaunchTarget | null
   evidenceRecords?: EvidenceRecord[]
@@ -130,6 +138,16 @@ export interface ChatProps {
    * Chat renders it for the matching session instead of the browser cache.
    */
   restoredTranscript?: RestoredChatTranscript | null
+
+  /**
+   * Durable per-session Reading preference restored by HomePage from session detail.
+   */
+  restoredSessionReading?: SessionReadingPreference | null
+
+  /**
+   * Publishes the live resolved Reading state to HomePage / RightPanel / CurationFlows.
+   */
+  onReadingSummaryChange?: (summary: ChatReadingSummary | null) => void
 
   /**
    * Shared SSE events from useChatStream hook (lifted to HomePage).

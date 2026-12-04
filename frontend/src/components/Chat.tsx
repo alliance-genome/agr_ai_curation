@@ -35,6 +35,7 @@ function Chat(props: ChatProps) {
     >
       <ChatHeader
         activeDocument={controller.activeDocument}
+        reading={controller.headerReadingControl}
         conversationStatus={controller.conversationStatus}
         normalizedSessionId={controller.normalizedSessionId}
         sessionIdCopied={controller.sessionIdCopied}
@@ -69,6 +70,8 @@ function Chat(props: ChatProps) {
         messagesContainerRef={controller.messagesContainerRef}
         chatCssVariables={chatCssVariables}
         sessionId={controller.propSessionId}
+        activeDocumentId={controller.activeDocument?.id ?? null}
+        readyFiles={controller.readyFiles}
         onCopyMessage={controller.handleCopyMessage}
         onFeedbackClick={controller.handleFeedbackClick}
         onOpenCurationWorkspace={controller.handleOpenCurationWorkspace}
@@ -82,6 +85,7 @@ function Chat(props: ChatProps) {
         textareaRef={controller.textareaRef}
         inputMessage={controller.inputMessage}
         isLoading={controller.isLoading}
+        isReadingSelectionEmpty={controller.isReadingSelectionEmpty}
         onInputChange={controller.handleInputChange}
         onKeyPress={controller.handleKeyPress}
         onSendMessage={controller.handleSendMessage}

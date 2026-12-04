@@ -8,6 +8,10 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 
 import Chat from '@/components/Chat'
 import type { RestoredChatTranscript } from '@/components/Chat/types'
+import type {
+  ChatReadingSummary,
+  SessionReadingPreference,
+} from '@/components/documents/FileReadingMenu'
 import RightPanel from '@/components/RightPanel'
 import { INITIAL_TABS } from '@/types/ComponentProps'
 import { useAuth } from '@/contexts/AuthContext'
@@ -117,6 +121,9 @@ interface DurableChatSessionResponse {
   title?: string | null
   active_document_id?: string | null
   active_document?: ChatHistoryActiveDocument | null
+  reading_customized?: boolean
+  reading_document_id?: string | null
+  reading_file_ids?: string[] | null
 }
 
 interface LoadForChatRouteDocument {
@@ -166,12 +173,19 @@ function HomePage() {
   const [sessionBootstrapError, setSessionBootstrapError] = useState<string | null>(null)
   const [isStartingNewChat, setIsStartingNewChat] = useState(false)
   const [restoredTranscript, setRestoredTranscript] = useState<RestoredChatTranscript | null>(null)
+  const [restoredSessionReading, setRestoredSessionReading] = useState<SessionReadingPreference | null>(null)
+  const [chatReadingSummary, setChatReadingSummary] = useState<ChatReadingSummary | null>(null)
 
   const documentContextRef = useRef<ChatDocumentContext | null>(null)
+  const chatReadingSummaryRef = useRef<ChatReadingSummary | null>(null)
   const currentUserIdRef = useRef(user?.uid)
   currentUserIdRef.current = user?.uid
   const handleDocumentContextChange = useCallback((context: ChatDocumentContext | null) => {
     documentContextRef.current = context
+  }, [])
+  const handleReadingSummaryChange = useCallback((summary: ChatReadingSummary | null) => {
+    chatReadingSummaryRef.current = summary
+    setChatReadingSummary(summary)
   }, [])
 
   // Document loading overlay state
@@ -488,6 +502,9 @@ function HomePage() {
       if (!isCurrent()) throw new Error(
         'Document selection is not ready. Wait for the paper to finish loading, or load it again from Documents.',
       )
+      if (chatReadingSummaryRef.current?.isEmptySelection) throw new Error(
+        'Select at least one file in Reading to run a flow.',
+      )
     }
     requireCurrent()
     const currentSessionId = await ensureSession()
@@ -509,6 +526,7 @@ function HomePage() {
       setMissingSessionId(null)
       setSessionBootstrapError(null)
       setRestoredTranscript(null)
+      setRestoredSessionReading(null)
 
       try {
         const storedSession = !requestedSessionId && chatStorageKeys
@@ -540,6 +558,12 @@ function HomePage() {
           const restoredMessages = buildRestorableChatMessages(detail.messages)
           persistSessionId(activeSessionId)
           setRestoredTranscript({ sessionId: activeSessionId, messages: restoredMessages })
+          setRestoredSessionReading({
+            sessionId: activeSessionId,
+            customized: Boolean(detail.session.reading_customized),
+            documentId: detail.session.reading_document_id ?? null,
+            fileIds: detail.session.reading_file_ids ?? null,
+          })
           persistSessionMessages(activeSessionId, restoredMessages)
           // A stored session keeps its current document context; only an
           // explicit resume switches the chat to the session's document.
@@ -559,6 +583,12 @@ function HomePage() {
         }
 
         const createdSession = latestCreatedSessionRef.current
+        setRestoredSessionReading({
+          sessionId: activeSessionId,
+          customized: Boolean(createdSession?.reading_customized),
+          documentId: createdSession?.reading_document_id ?? null,
+          fileIds: createdSession?.reading_file_ids ?? null,
+        })
         await rehydrateDocumentContext(
           createdSession?.session_id === activeSessionId
             ? createdSession.active_document
@@ -796,6 +826,7 @@ function HomePage() {
     setSessionBootstrapError(null)
     setLoadingError(null)
     setRestoredTranscript(null)
+    setRestoredSessionReading(null)
 
     try {
       const createdSession = await createSession()
@@ -805,6 +836,12 @@ function HomePage() {
       persistSessionId(createdSession.session_id)
       clearPersistedMessages()
       latestCreatedSessionRef.current = createdSession
+      setRestoredSessionReading({
+        sessionId: createdSession.session_id,
+        customized: Boolean(createdSession.reading_customized),
+        documentId: createdSession.reading_document_id ?? null,
+        fileIds: createdSession.reading_file_ids ?? null,
+      })
       await rehydrateDocumentContext(createdSession.active_document, documentOperation)
 
       if (!operation.ownsLatest()) {
@@ -836,6 +873,12 @@ function HomePage() {
   const handleSessionChange = useCallback((newSessionId: string) => {
     debug.log('🔄 [HomePage] Session ID changed:', newSessionId)
     persistSessionId(newSessionId)
+    setRestoredSessionReading({
+      sessionId: newSessionId,
+      customized: false,
+      documentId: null,
+      fileIds: null,
+    })
     if (chatStorageKeys) {
       safeRemoveItem(() => window.localStorage, chatStorageKeys.messages, {
         owner: 'chat',
@@ -918,6 +961,8 @@ function HomePage() {
               onSessionChange={handleSessionChange}
               onDocumentContextChange={handleDocumentContextChange}
               restoredTranscript={restoredTranscript}
+              restoredSessionReading={restoredSessionReading}
+              onReadingSummaryChange={handleReadingSummaryChange}
               events={events}
               eventStreamVersion={eventStreamVersion}
               processedEventCount={processedEventCount}
@@ -945,6 +990,7 @@ function HomePage() {
               onStop={() => sessionId && stopStream(sessionId)}
               isStreaming={isLoading}
               onExecuteFlow={handleExecuteFlow}
+              readingSummary={chatReadingSummary}
               activeTabIndex={rightPanelTab}
               onTabChange={handleRightPanelTabChange}
             />

@@ -2,6 +2,7 @@ import type { RefObject } from 'react'
 
 import { useTheme } from '@mui/material/styles'
 
+import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
 import ReviewAndCurateButton from '@/features/curation/components/ReviewAndCurateButton'
 import type { CurationWorkspaceLaunchTarget } from '@/features/curation/navigation/openCurationWorkspace'
 
@@ -12,7 +13,10 @@ import FlowRunProgressBar from './FlowRunProgressBar'
 import FlowStepEvidenceCard from './FlowStepEvidenceCard'
 import MessageActions from './MessageActions'
 import { buildAssistantNoticeStyle } from './chatStyles'
-import { getAssistantStatusNotice } from './chatMessageUtils'
+import {
+  formatReadingChangedNoticeDisplay,
+  getAssistantStatusNotice,
+} from './chatMessageUtils'
 import type { FlowRunProgress } from './flowRunProgress'
 import type { ChatCssVariables, Message } from './types'
 
@@ -24,6 +28,8 @@ interface ChatMessageListProps {
   messagesContainerRef: RefObject<HTMLDivElement>
   chatCssVariables: ChatCssVariables
   sessionId: string | null
+  activeDocumentId?: string | null
+  readyFiles?: readonly ViewerFile[]
   onCopyMessage: (text: string) => void
   onFeedbackClick: (messageContent: string, messageTraceIds?: string[]) => void
   onOpenCurationWorkspace: (
@@ -42,6 +48,8 @@ function ChatMessageList({
   messagesContainerRef,
   chatCssVariables,
   sessionId,
+  activeDocumentId = null,
+  readyFiles,
   onCopyMessage,
   onFeedbackClick,
   onOpenCurationWorkspace,
@@ -84,6 +92,27 @@ function ChatMessageList({
             : message.evidenceCurationSupported === false
               ? onUnsupportedEvidenceReview
               : null
+
+          if (message.type === 'reading_changed') {
+            const noticeDisplay = formatReadingChangedNoticeDisplay(
+              message,
+              activeDocumentId,
+              readyFiles,
+            )
+            return (
+              <div
+                key={message.id || index}
+                className="chat-reading-divider"
+                role="status"
+                data-testid="reading-changed-divider"
+                title={noticeDisplay.tooltip}
+              >
+                <span className="chat-reading-divider__line" aria-hidden="true" />
+                <span className="chat-reading-divider__label">{noticeDisplay.label}</span>
+                <span className="chat-reading-divider__line" aria-hidden="true" />
+              </div>
+            )
+          }
 
           if (message.role === 'flow' && message.flowStepEvidence) {
             return (

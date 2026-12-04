@@ -1,8 +1,9 @@
 import { MAIN_FILE_ID, singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
-import type { ComponentProps } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { ThemeProvider } from '@mui/material/styles'
 import { getChatLocalStorageKeys, getChatRenderCacheKeys } from '@/lib/chatCacheKeys'
@@ -206,6 +207,25 @@ function createDeferredResponse() {
   }
 }
 
+function createTestQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+      },
+    },
+  })
+}
+
+function renderWithQueryClient(ui: ReactNode, queryClient = createTestQueryClient()) {
+  const Wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>
+      {children}
+    </QueryClientProvider>
+  )
+  return render(ui, { wrapper: Wrapper })
+}
+
 function renderChat(
   props?: Partial<ComponentProps<typeof Chat>>,
   options?: { themeMode?: ThemeMode },
@@ -234,7 +254,7 @@ function renderChat(
   ) : chat
 
   return {
-    ...render(renderedChat),
+    ...renderWithQueryClient(renderedChat),
     sendMessage,
   }
 }
@@ -443,7 +463,7 @@ describe('Chat persistence', () => {
       </MemoryRouter>
     )
 
-    const view = render(chat(0))
+    const view = renderWithQueryClient(chat(0))
     expect(await screen.findByText('Current session response.')).toBeInTheDocument()
     expect(screen.queryByText('Stale session response.')).not.toBeInTheDocument()
     expect(markEventsProcessed).toHaveBeenCalledWith(9, 2)
@@ -452,7 +472,7 @@ describe('Chat persistence', () => {
     expect(screen.getAllByText('Current session response.')).toHaveLength(1)
 
     view.unmount()
-    render(chat(2))
+    renderWithQueryClient(chat(2))
     expect(await screen.findAllByText('Current session response.')).toHaveLength(1)
     expect(screen.queryByText('Stale session response.')).not.toBeInTheDocument()
   })
@@ -693,7 +713,7 @@ describe('Chat persistence', () => {
 
     const sendMessage = vi.fn().mockResolvedValue(undefined)
     const onSessionChange = vi.fn()
-    const view = render(
+    const view = renderWithQueryClient(
       <MemoryRouter>
         <Chat
           sessionId="session-1"

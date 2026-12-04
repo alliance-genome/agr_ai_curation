@@ -3,11 +3,27 @@ import { useId } from 'react'
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import { useTheme } from '@mui/material/styles'
 
+import FileReadingMenu from '@/components/documents/FileReadingMenu'
+import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
+
 import { buildSolidButtonStyle } from './chatStyles'
 import type { ActiveDocument, ConversationStatus } from './types'
 
+export interface ChatHeaderReadingControl {
+  readyFiles: readonly ViewerFile[]
+  selectedFileIds: readonly string[]
+  isLoadingFiles: boolean
+  filesError: string | null
+  saveError: string | null
+  disabled: boolean
+  disabledReason?: string
+  onChange: (nextSelectedFileIds: string[]) => void
+  onRetryLoadFiles: () => void
+}
+
 interface ChatHeaderProps {
   activeDocument: ActiveDocument | null
+  reading?: ChatHeaderReadingControl | null
   conversationStatus: ConversationStatus | null
   normalizedSessionId: string | null
   sessionIdCopied: boolean
@@ -31,6 +47,7 @@ function formatSessionPreview(sessionId: string) {
 
 function ChatHeader({
   activeDocument,
+  reading = null,
   conversationStatus,
   normalizedSessionId,
   sessionIdCopied,
@@ -69,12 +86,50 @@ function ChatHeader({
         <div className="chat-header__summary">
           <h2>AI Assistant Chat</h2>
           <div className="chat-status" aria-label="Chat context">
-            <span
-              className="chat-header__document"
-              title={activeDocumentLabel}
-            >
-              {activeDocumentLabel}
-            </span>
+            <div className="chat-header__paper-row">
+              <span
+                className="chat-header__document"
+                title={activeDocumentLabel}
+              >
+                {activeDocumentLabel}
+              </span>
+
+              {activeDocument && reading && (
+                <span className="chat-header__reading">
+                  <span className="chat-header__reading-label">Reading:</span>
+                  {reading.isLoadingFiles ? (
+                    <span className="chat-header__reading-status">Loading files…</span>
+                  ) : reading.filesError ? (
+                    <span className="chat-header__reading-error" role="alert">
+                      <span>{reading.filesError}</span>
+                      <button
+                        type="button"
+                        onClick={reading.onRetryLoadFiles}
+                        className="chat-header__reading-retry"
+                        style={{ color: theme.palette.primary.main }}
+                      >
+                        Retry
+                      </button>
+                    </span>
+                  ) : (
+                    <FileReadingMenu
+                      files={reading.readyFiles}
+                      selectedFileIds={reading.selectedFileIds}
+                      onChange={reading.onChange}
+                      disabled={reading.disabled}
+                      disabledReason={reading.disabledReason}
+                      ariaLabel="Reading"
+                    />
+                  )}
+                </span>
+              )}
+            </div>
+
+            {activeDocument && reading?.saveError && (
+              <div className="chat-header__reading-error" role="alert">
+                {reading.saveError}
+              </div>
+            )}
 
             {(conversationStatus || normalizedSessionId) && (
               <span className="chat-header__meta" aria-label="Conversation metadata">

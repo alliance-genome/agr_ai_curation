@@ -42,7 +42,19 @@ import {
   getChatLocalStorageKeys,
   pruneChatMessageCacheMessages,
 } from '@/lib/chatCacheKeys'
-import { extractEvidenceCurationSupport } from '@/services/chatHistoryApi'
+import {
+  formatReadingLabel,
+  formatReadingTooltip,
+  type ChatReadingSummary,
+  type SessionReadingPreference,
+} from '@/components/documents/FileReadingMenu'
+import { usePaperFiles } from '@/features/documents/usePaperFiles'
+import {
+  buildRestorableChatMessages,
+  extractEvidenceCurationSupport,
+  updateChatSessionReadingFiles,
+} from '@/services/chatHistoryApi'
+import type { ChatHeaderReadingControl } from './ChatHeader'
 
 import {
   MIXED_CURATION_PREP_WARNING_MESSAGE,
@@ -103,6 +115,8 @@ export function useChatController({
   onSessionChange,
   onDocumentContextChange,
   restoredTranscript = null,
+  restoredSessionReading = null,
+  onReadingSummaryChange,
   events,
   eventStreamVersion,
   processedEventCount,
@@ -138,6 +152,20 @@ export function useChatController({
     [events, propSessionId],
   )
   const [activeDocument, setActiveDocument] = useState<ActiveDocument | null>(null)
+  const initialReadingPreference: SessionReadingPreference = (
+    restoredSessionReading && restoredSessionReading.sessionId === propSessionId
+  )
+    ? restoredSessionReading
+    : {
+        sessionId: propSessionId,
+        customized: false,
+        documentId: null,
+        fileIds: null,
+      }
+  const [readingPreference, setReadingPreference] = useState<SessionReadingPreference>(
+    initialReadingPreference,
+  )
+  const [readingSaveError, setReadingSaveError] = useState<string | null>(null)
   const [weaviateConnected, setWeaviateConnected] = useState(true)
   const [showCurationDbWarning, setShowCurationDbWarning] = useState(false)
   const [conversationStatus, setConversationStatus] = useState<ConversationStatus | null>(null)
@@ -173,6 +201,15 @@ export function useChatController({
   const persistTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const restoredSessionRef = useRef<string | null>(initialRestoredTranscript ? propSessionId : null)
   const consumedRestoredTranscriptRef = useRef<RestoredChatTranscript | null>(initialRestoredTranscript)
+  const consumedRestoredSessionReadingRef = useRef<SessionReadingPreference | null>(
+    restoredSessionReading && restoredSessionReading.sessionId === propSessionId
+      ? restoredSessionReading
+      : null,
+  )
+  const lastConfirmedReadingRef = useRef<SessionReadingPreference>(initialReadingPreference)
+  const readingUpdateSeqRef = useRef(0)
+  const readingSaveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true))
+  const isReadingSelectionEmptyRef = useRef(false)
   const messageStorageUserIdRef = useRef<string | null>(storageUserId)
   const storageUserIdRef = useRef<string | null>(storageUserId)
   const previousSessionIdRef = useRef<string | null>(propSessionId)
@@ -200,6 +237,67 @@ export function useChatController({
   }, [onDocumentContextChange, storageUserId])
   const normalizedSessionId = normalizeOptionalText(propSessionId)
   const [sessionIdCopied, setSessionIdCopied] = useState(false)
+  const paperFiles = usePaperFiles(activeDocument?.id ?? null)
+
+  const activeDocumentId = activeDocument?.id ?? null
+  const isReadingCustomizedForDocument = Boolean(
+    activeDocumentId
+    && readingPreference.customized
+    && readingPreference.documentId === activeDocumentId,
+  )
+  const selectedReadingFileIds = useMemo(() => {
+    if (!activeDocumentId) {
+      return []
+    }
+    if (!isReadingCustomizedForDocument) {
+      return paperFiles.readyFiles.map((file) => file.file_id)
+    }
+    const allowed = new Set(readingPreference.fileIds ?? [])
+    return paperFiles.readyFiles
+      .filter((file) => allowed.has(file.file_id))
+      .map((file) => file.file_id)
+  }, [
+    activeDocumentId,
+    isReadingCustomizedForDocument,
+    paperFiles.readyFiles,
+    readingPreference.fileIds,
+  ])
+
+  const isReadingSelectionEmpty = Boolean(
+    activeDocumentId
+    && !paperFiles.isLoading
+    && !paperFiles.isError
+    && isReadingCustomizedForDocument
+    && selectedReadingFileIds.length === 0,
+  )
+  isReadingSelectionEmptyRef.current = isReadingSelectionEmpty
+
+  const readingSummary = useMemo<ChatReadingSummary | null>(() => {
+    if (!activeDocumentId) {
+      return null
+    }
+    return {
+      documentId: activeDocumentId,
+      readyFiles: paperFiles.readyFiles,
+      selectedFileIds: selectedReadingFileIds,
+      customized: isReadingCustomizedForDocument,
+      label: formatReadingLabel(paperFiles.readyFiles, selectedReadingFileIds),
+      tooltip: formatReadingTooltip(paperFiles.readyFiles, selectedReadingFileIds),
+      isEmptySelection: isReadingSelectionEmpty,
+      isLoadingFiles: paperFiles.isLoading,
+    }
+  }, [
+    activeDocumentId,
+    isReadingCustomizedForDocument,
+    isReadingSelectionEmpty,
+    paperFiles.isLoading,
+    paperFiles.readyFiles,
+    selectedReadingFileIds,
+  ])
+
+  useEffect(() => {
+    onReadingSummaryChange?.(readingSummary)
+  }, [onReadingSummaryChange, readingSummary])
 
   // Track ALL trace IDs from this session for feedback
   const sessionTraceIds = useRef<string[]>([])
@@ -432,6 +530,18 @@ export function useChatController({
     sessionTraceIds.current = []
     latestMessagesRef.current = []
     invalidateTurnRuntimeState()
+    readingUpdateSeqRef.current += 1
+    readingSaveQueueRef.current = Promise.resolve(true)
+    const emptyReading: SessionReadingPreference = {
+      sessionId: null,
+      customized: false,
+      documentId: null,
+      fileIds: null,
+    }
+    consumedRestoredSessionReadingRef.current = null
+    lastConfirmedReadingRef.current = emptyReading
+    setReadingPreference(emptyReading)
+    setReadingSaveError(null)
     setMessages([])
     setActiveDocument(null)
     setProgressMessage('')
@@ -473,6 +583,23 @@ export function useChatController({
   }, [chatStorageKeys, propSessionId, messages.length, storageUserId])
 
   useEffect(() => {
+    if (
+      !restoredSessionReading
+      || restoredSessionReading === consumedRestoredSessionReadingRef.current
+      || restoredSessionReading.sessionId !== propSessionId
+    ) {
+      return
+    }
+
+    consumedRestoredSessionReadingRef.current = restoredSessionReading
+    readingUpdateSeqRef.current += 1
+    readingSaveQueueRef.current = Promise.resolve(true)
+    lastConfirmedReadingRef.current = restoredSessionReading
+    setReadingPreference(restoredSessionReading)
+    setReadingSaveError(null)
+  }, [propSessionId, restoredSessionReading])
+
+  useEffect(() => {
     if (previousSessionIdRef.current === propSessionId) {
       return
     }
@@ -480,7 +607,25 @@ export function useChatController({
     previousSessionIdRef.current = propSessionId
     invalidateTurnRuntimeState()
     clearProgressState()
-  }, [clearProgressState, invalidateTurnRuntimeState, propSessionId])
+    const nextReading: SessionReadingPreference = (
+      restoredSessionReading && restoredSessionReading.sessionId === propSessionId
+    )
+      ? restoredSessionReading
+      : {
+          sessionId: propSessionId,
+          customized: false,
+          documentId: null,
+          fileIds: null,
+        }
+    if (restoredSessionReading && restoredSessionReading.sessionId === propSessionId) {
+      consumedRestoredSessionReadingRef.current = restoredSessionReading
+    }
+    readingUpdateSeqRef.current += 1
+    readingSaveQueueRef.current = Promise.resolve(true)
+    lastConfirmedReadingRef.current = nextReading
+    setReadingPreference(nextReading)
+    setReadingSaveError(null)
+  }, [clearProgressState, invalidateTurnRuntimeState, propSessionId, restoredSessionReading])
 
   // Persist messages to localStorage whenever they change (debounced to avoid rapid writes during streaming)
   useEffect(() => {
@@ -846,7 +991,7 @@ export function useChatController({
 
         setMessages((prev) => {
           const lastMsg = prev[prev.length - 1]
-          if (lastMsg && lastMsg.role === 'assistant') {
+          if (lastMsg && lastMsg.role === 'assistant' && lastMsg.type !== 'reading_changed') {
             return [
               ...prev.slice(0, -1),
               { ...lastMsg, content: `${lastMsg.content}${messageContent}` },
@@ -1055,7 +1200,8 @@ export function useChatController({
 
     // Only update if we have messages and the last message is from assistant
     // (indicating a response was just completed)
-    if (messages.length > 0 && messages[messages.length - 1].role === 'assistant') {
+    const lastMessage = messages[messages.length - 1]
+    if (lastMessage && lastMessage.role === 'assistant' && lastMessage.type !== 'reading_changed') {
       updateConversationStatus()
     }
   }, [messages.length])
@@ -1661,10 +1807,139 @@ export function useChatController({
     }
   }
 
+  const handleReadingSelectionChange = useCallback((nextSelectedFileIds: string[]) => {
+    const targetSessionId = latestSessionIdRef.current
+    const targetDocumentId = activeDocument?.id ?? null
+    if (!targetSessionId || !targetDocumentId || isLoading) {
+      return
+    }
+
+    const seq = ++readingUpdateSeqRef.current
+    const optimisticPreference: SessionReadingPreference = {
+      sessionId: targetSessionId,
+      customized: true,
+      documentId: targetDocumentId,
+      fileIds: nextSelectedFileIds,
+    }
+    setReadingPreference(optimisticPreference)
+    setReadingSaveError(null)
+
+    const hasPriorConversationMessages = latestMessagesRef.current.some(
+      (message) => message.type !== 'reading_changed',
+    )
+    const recordNotice = hasPriorConversationMessages && nextSelectedFileIds.length > 0
+
+    const queuedUpdate = readingSaveQueueRef.current.then(async (): Promise<boolean> => {
+      if (latestSessionIdRef.current !== targetSessionId) {
+        return false
+      }
+      try {
+        const response = await updateChatSessionReadingFiles({
+          sessionId: targetSessionId,
+          readingCustomized: true,
+          readingFileIds: nextSelectedFileIds,
+          documentId: targetDocumentId,
+          recordNotice,
+        })
+
+        if (latestSessionIdRef.current !== targetSessionId) {
+          return false
+        }
+
+        const confirmedPreference: SessionReadingPreference = {
+          sessionId: targetSessionId,
+          customized: Boolean(response.session.reading_customized),
+          documentId: response.session.reading_document_id ?? null,
+          fileIds: response.session.reading_file_ids ?? null,
+        }
+        lastConfirmedReadingRef.current = confirmedPreference
+
+        if (readingUpdateSeqRef.current === seq) {
+          setReadingPreference(confirmedPreference)
+          setReadingSaveError(null)
+        }
+
+        if (response.notice_message) {
+          const restoredNotices = buildRestorableChatMessages([response.notice_message])
+            .map(sanitizeStoredMessage)
+          if (restoredNotices.length > 0) {
+            setMessages((prev) => {
+              const next = [...prev]
+              for (const notice of restoredNotices) {
+                if (notice.id && next.some((existing) => existing.id === notice.id)) {
+                  continue
+                }
+                next.push(notice)
+              }
+              return next
+            })
+          }
+        }
+        return true
+      } catch (error) {
+        if (latestSessionIdRef.current !== targetSessionId) {
+          return false
+        }
+        const errorMessage = error instanceof Error
+          ? error.message
+          : 'Failed to update Reading file selection.'
+        if (readingUpdateSeqRef.current === seq) {
+          setReadingPreference(lastConfirmedReadingRef.current)
+          setReadingSaveError(errorMessage)
+        }
+        emitGlobalToast({
+          message: errorMessage,
+          severity: 'error',
+        })
+        return false
+      }
+    })
+
+    readingSaveQueueRef.current = queuedUpdate
+  }, [activeDocument?.id, isLoading])
+
+  const headerReadingControl = useMemo<ChatHeaderReadingControl | null>(() => {
+    if (!activeDocument) {
+      return null
+    }
+    return {
+      readyFiles: paperFiles.readyFiles,
+      selectedFileIds: selectedReadingFileIds,
+      isLoadingFiles: paperFiles.isLoading,
+      filesError: paperFiles.isError
+        ? (paperFiles.error?.message || 'Unable to load paper files.')
+        : null,
+      saveError: readingSaveError,
+      disabled: isLoading,
+      disabledReason: isLoading
+        ? 'Reading cannot be changed while a response is streaming.'
+        : undefined,
+      onChange: handleReadingSelectionChange,
+      onRetryLoadFiles: paperFiles.refetch,
+    }
+  }, [
+    activeDocument,
+    handleReadingSelectionChange,
+    isLoading,
+    paperFiles.error?.message,
+    paperFiles.isError,
+    paperFiles.isLoading,
+    paperFiles.readyFiles,
+    paperFiles.refetch,
+    readingSaveError,
+    selectedReadingFileIds,
+  ])
+
   const handleSendMessage = async () => {
     if (!inputMessage.trim()) return
+    if (isLoading || isReadingSelectionEmptyRef.current) return
     if (!propSessionId) {
       console.error('No session ID available')
+      return
+    }
+
+    await readingSaveQueueRef.current
+    if (isReadingSelectionEmptyRef.current || latestSessionIdRef.current !== propSessionId) {
       return
     }
 
@@ -1715,8 +1990,14 @@ export function useChatController({
 
   const handleSendQuickMessage = async (text: string) => {
     if (!text.trim()) return
+    if (isLoading || isReadingSelectionEmptyRef.current) return
     if (!propSessionId) {
       console.error('No session ID available')
+      return
+    }
+
+    await readingSaveQueueRef.current
+    if (isReadingSelectionEmptyRef.current || latestSessionIdRef.current !== propSessionId) {
       return
     }
 
@@ -1824,7 +2105,11 @@ export function useChatController({
   const prepButtonDisabled = isLoadingPrepPreview || isPreparingCuration || !propSessionId
 
   const visibleConversationMessageCount = messages.length > 0
-    ? messages.filter((message) => message.role === 'user' || message.role === 'assistant').length
+    ? messages.filter(
+        (message) =>
+          (message.role === 'user' || message.role === 'assistant')
+          && message.type !== 'reading_changed',
+      ).length
     : null
 
   const handleReviewAndCurateOpened = useCallback((messageId: string, sessionId: string) => {
@@ -1850,10 +2135,12 @@ export function useChatController({
     feedbackMessageData,
     feedbackSessionId,
     flowProgress,
+    headerReadingControl,
     inputMessage,
     isLoading,
     isLoadingPrepPreview,
     isPreparingCuration,
+    isReadingSelectionEmpty,
     isResetting,
     isUnloadingPDF,
     limitNotices,
@@ -1868,6 +2155,7 @@ export function useChatController({
     prepSupplementalNotice,
     progressMessage,
     propSessionId,
+    readyFiles: paperFiles.readyFiles,
     refinePrompt,
     refineText,
     sessionIdCopied,

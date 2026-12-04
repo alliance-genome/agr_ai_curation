@@ -10,6 +10,7 @@ import { Box, Stack } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 import ChatDefault from './ChatDefault'
 import CurationFlows from './CurationFlows'
+import type { ChatReadingSummary } from '@/components/documents/FileReadingMenu'
 import type { SSEEvent } from '@/hooks/useChatStream'
 
 /**
@@ -26,6 +27,8 @@ export interface ToolsPanelProps {
   onStopFlow?: () => void | Promise<void>
   /** Whether a flow is currently executing */
   isExecuting?: boolean
+  /** Live Reading selection mirrored from Home Chat */
+  readingSummary?: ChatReadingSummary | null
 }
 
 /**
@@ -41,6 +44,7 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
   onExecuteFlow,
   onStopFlow,
   isExecuting = false,
+  readingSummary = null,
 }) => {
   const theme = useTheme()
 
@@ -88,6 +92,7 @@ const ToolsPanel: React.FC<ToolsPanelProps> = ({
             onExecuteFlow={onExecuteFlow}
             onStopFlow={onStopFlow}
             isExecuting={isExecuting}
+            readingSummary={readingSummary}
           />
         </Stack>
       </Box>

@@ -12,6 +12,7 @@ import { useTheme } from '@mui/material/styles'
 import type { RightPanelProps } from '../types/ComponentProps'
 import { INITIAL_TABS } from '../types/ComponentProps'
 import AuditPanel from './AuditPanel'
+import type { ChatReadingSummary } from './documents/FileReadingMenu'
 import { ToolsPanel } from './RightPanel/Tools'
 import type { SSEEvent } from '../hooks/useChatStream'
 
@@ -69,6 +70,8 @@ interface ExtendedRightPanelProps extends RightPanelProps {
   durableReconciliationVersion: number
   /** Callback to execute a curation flow */
   onExecuteFlow?: (flowId: string) => Promise<void>
+  /** Live Reading selection mirrored from Home Chat */
+  readingSummary?: ChatReadingSummary | null
   /** Current document ID loaded in PDF viewer */
   /** Controlled active tab index (for persistence) */
   activeTabIndex?: number
@@ -85,6 +88,7 @@ const RightPanel: React.FC<ExtendedRightPanelProps> = ({
   onStop,
   isStreaming,
   onExecuteFlow,
+  readingSummary = null,
   activeTabIndex: controlledTabIndex,
   onTabChange,
 }) => {
@@ -197,6 +201,7 @@ const RightPanel: React.FC<ExtendedRightPanelProps> = ({
               onExecuteFlow={onExecuteFlow || (async () => {})}
               onStopFlow={onStop}
               isExecuting={isStreaming}
+              readingSummary={readingSummary}
             />
           )}
         </Box>

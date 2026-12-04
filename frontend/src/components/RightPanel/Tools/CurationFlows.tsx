@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Alert, Box, Button, CircularProgress, Collapse, IconButton, Stack, Typography } from '@mui/material'
+import { Alert, Box, Button, CircularProgress, Collapse, IconButton, Stack, Tooltip, Typography } from '@mui/material'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import ExpandLessIcon from '@mui/icons-material/ExpandLess'
+import type { ChatReadingSummary } from '@/components/documents/FileReadingMenu'
 import type { SSEEvent } from '@/hooks/useChatStream'
 import { getStreamEventSessionId } from '@/lib/streamEventSession'
 import FlowRunCompletionCard, { type FlowRunCompletionSummary } from './FlowRunCompletionCard'
@@ -24,6 +25,8 @@ export interface CurationFlowsProps {
   onStopFlow?: () => void | Promise<void>
   /** Whether a flow is currently executing */
   isExecuting?: boolean
+  /** Live Reading selection mirrored from Home Chat */
+  readingSummary?: ChatReadingSummary | null
 }
 
 export function mapFlowFinishedEvent(
@@ -91,7 +94,14 @@ export function mapFlowFinishedEvent(
 }
 
 
-export default function CurationFlows({ sessionId, sseEvents, onExecuteFlow, onStopFlow, isExecuting = false }: CurationFlowsProps) {
+export default function CurationFlows({
+  sessionId,
+  sseEvents,
+  onExecuteFlow,
+  onStopFlow,
+  isExecuting = false,
+  readingSummary = null,
+}: CurationFlowsProps) {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const requestedFlowId = searchParams.get('flow')
@@ -161,8 +171,9 @@ export default function CurationFlows({ sessionId, sseEvents, onExecuteFlow, onS
     catch (err) { setSaveError(err instanceof Error ? err.message : 'Your list could not be saved.'); return false }
     finally { busy.current = false; setSaving(false) }
   }
+  const isReadingSelectionEmpty = Boolean(readingSummary?.documentId && readingSummary.isEmptySelection)
   const run = async (flow: FlowSummaryResponse) => {
-    if (!sessionId || isExecuting) return
+    if (!sessionId || isExecuting || isReadingSelectionEmpty) return
     setRunError(null)
     setRunningId(flow.id)
     try { await onExecuteFlow(flow.id) }
@@ -178,12 +189,44 @@ export default function CurationFlows({ sessionId, sseEvents, onExecuteFlow, onS
       <IconButton aria-expanded={!collapsed} aria-label={collapsed ? 'Expand curation flows' : 'Collapse curation flows'} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <ExpandMoreIcon /> : <ExpandLessIcon />}</IconButton>
     </Stack>
     <Collapse in={!collapsed}><Stack spacing={1.5} sx={{ p: 2, pt: 0 }}>
+      {readingSummary?.documentId && (
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25 }}>
+          <Typography variant="body2" color="text.primary">
+            Runs on:{' '}
+            {readingSummary.isLoadingFiles ? (
+              <Box component="span" sx={{ color: 'text.secondary', fontStyle: 'italic' }}>
+                Loading files…
+              </Box>
+            ) : (
+              <Tooltip title={readingSummary.tooltip} arrow>
+                <Box
+                  component="span"
+                  sx={{
+                    fontWeight: 600,
+                    color: isReadingSelectionEmpty ? 'warning.main' : 'text.primary',
+                  }}
+                >
+                  {readingSummary.label}
+                </Box>
+              </Tooltip>
+            )}
+          </Typography>
+          <Typography variant="caption" color="text.secondary">
+            Follows the chat&apos;s Reading choice.
+          </Typography>
+        </Box>
+      )}
+      {isReadingSelectionEmpty && (
+        <Alert severity="warning">
+          Select at least one file in Reading to run a flow.
+        </Alert>
+      )}
       {latestCompletedRun && <FlowRunCompletionCard run={latestCompletedRun} />}
       {runError && <Alert severity="error" onClose={() => setRunError(null)}>{runError}</Alert>}
       {loading && <Box sx={{ textAlign: 'center', p: 2 }}><CircularProgress size={24} aria-label="Loading flows" /></Box>}
       {error && <Alert severity="error" action={<Button onClick={() => void fetchFlows()}>Try again</Button>}>{error}</Alert>}
       {saveError && <Alert severity="error" action={<Button disabled={saving} onClick={() => void fetchFlows()}>Refresh</Button>}>{saveError}</Alert>}
-      {!loading && !error && <FlowShortcutCards flows={flows} selectedIds={selectedIds} saving={saving} onChange={change} onRun={flow => void run(flow)} onStop={onStopFlow ? () => { void onStopFlow() } : undefined} runningId={runningId} canRun={Boolean(sessionId) && !isExecuting} onOpenWorkspace={() => navigate('/agent-studio?tab=flows')} onOpenFlow={flow => navigate(`/agent-studio?tab=flows&flow=${encodeURIComponent(flow.id)}`)} />}
+      {!loading && !error && <FlowShortcutCards flows={flows} selectedIds={selectedIds} saving={saving} onChange={change} onRun={flow => void run(flow)} onStop={onStopFlow ? () => { void onStopFlow() } : undefined} runningId={runningId} canRun={Boolean(sessionId) && !isExecuting && !isReadingSelectionEmpty} onOpenWorkspace={() => navigate('/agent-studio?tab=flows')} onOpenFlow={flow => navigate(`/agent-studio?tab=flows&flow=${encodeURIComponent(flow.id)}`)} />}
     </Stack></Collapse>
   </Box>
 }

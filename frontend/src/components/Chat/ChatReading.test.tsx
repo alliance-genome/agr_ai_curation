@@ -1,0 +1,468 @@
+import type { ComponentProps } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+
+import type { ChatReadingSummary } from '@/components/documents/FileReadingMenu'
+import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
+import type { ViewerFile, ViewerFilesPayload } from '@/components/pdfViewer/viewerFiles'
+import { paperFilesQueryKey } from '@/components/weaviate/DocumentFilesSection'
+import { buildRestorableChatMessages } from '@/services/chatHistoryApi'
+
+import Chat from '../Chat'
+
+const emitGlobalToastMock = vi.fn()
+const mockAuthState = {
+  user: { uid: 'user-1', email: 'curator@example.org' },
+}
+
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => mockAuthState,
+}))
+
+vi.mock('@/lib/globalNotifications', () => ({
+  emitGlobalToast: (detail: unknown) => emitGlobalToastMock(detail),
+}))
+
+const DOC_ID = 'doc-reading-1'
+const SESSION_ID = 'session-reading-1'
+
+const MAIN_FILE: ViewerFile = {
+  file_id: '11111111-0000-0000-0000-000000000001',
+  role: 'main',
+  display_name: 'smith_2026_main.pdf',
+  display_mode: 'local_pdf',
+  status: 'ready',
+  tab_order: 0,
+  page_count: 10,
+  content_url: `/api/pdf-viewer/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000001/content`,
+  download_url: `/api/weaviate/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000001/download`,
+  text_url: null,
+}
+
+const SUPP_1: ViewerFile = {
+  file_id: '11111111-0000-0000-0000-000000000002',
+  role: 'supplement',
+  display_name: 'Table_S1.csv',
+  display_mode: 'text',
+  status: 'ready',
+  tab_order: 1,
+  page_count: null,
+  content_url: null,
+  download_url: `/api/weaviate/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000002/download`,
+  text_url: `/api/pdf-viewer/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000002/text`,
+}
+
+const SUPP_2: ViewerFile = {
+  file_id: '11111111-0000-0000-0000-000000000003',
+  role: 'supplement',
+  display_name: 'Table_S2_Newly_Added.tsv',
+  display_mode: 'text',
+  status: 'ready',
+  tab_order: 2,
+  page_count: null,
+  content_url: null,
+  download_url: `/api/weaviate/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000003/download`,
+  text_url: `/api/pdf-viewer/documents/${DOC_ID}/files/11111111-0000-0000-0000-000000000003/text`,
+}
+
+interface PatchRequestCapture {
+  url: string
+  body: Record<string, unknown>
+}
+
+function setupFetchMocks(options?: {
+  files?: ViewerFile[]
+  failPatchWith?: string
+}) {
+  let currentFiles = options?.files ?? [MAIN_FILE, SUPP_1]
+  const patchCalls: PatchRequestCapture[] = []
+  let noticeSeq = 0
+
+  vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+
+    if (url === '/health/deep') {
+      return new Response(
+        JSON.stringify({ services: { weaviate: 'connected', curation_db: 'connected' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === '/api/chat/conversation') {
+      return new Response(
+        JSON.stringify({ is_active: true, conversation_id: SESSION_ID, memory_stats: null, message: 'ok' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === '/api/chat/document') {
+      return new Response(
+        JSON.stringify({
+          active: true,
+          document: { id: DOC_ID, filename: MAIN_FILE.display_name },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === `/api/pdf-viewer/documents/${DOC_ID}`) {
+      return new Response(
+        JSON.stringify({ filename: MAIN_FILE.display_name, page_count: 10 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    if (url === `/api/pdf-viewer/documents/${DOC_ID}/files`) {
+      const payload: ViewerFilesPayload = {
+        document_id: DOC_ID,
+        files: currentFiles,
+      }
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    if (url === `/api/chat/session/${SESSION_ID}/reading-files` && init?.method === 'PATCH') {
+      const parsedBody = JSON.parse(String(init.body)) as Record<string, unknown>
+      patchCalls.push({ url, body: parsedBody })
+
+      if (options?.failPatchWith) {
+        return new Response(JSON.stringify({ detail: options.failPatchWith }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
+      const fileIds = Array.isArray(parsedBody.reading_file_ids)
+        ? (parsedBody.reading_file_ids as string[])
+        : []
+      const selectedFiles = currentFiles.filter((file) => fileIds.includes(file.file_id))
+      const noticeMessage = parsedBody.record_notice
+        ? {
+            message_id: `notice-${++noticeSeq}`,
+            session_id: SESSION_ID,
+            chat_kind: 'assistant_chat',
+            role: 'assistant',
+            message_type: 'reading_changed',
+            content: selectedFiles.length
+              ? `Now reading: ${selectedFiles.map((file) => file.display_name).join(', ')}`
+              : 'Now reading: Nothing selected',
+            payload_json: {
+              document_id: DOC_ID,
+              reading_customized: true,
+              reading_file_ids: fileIds,
+              files: selectedFiles.map((file) => ({
+                file_id: file.file_id,
+                display_name: file.display_name,
+                role: file.role,
+              })),
+            },
+            created_at: '2026-12-04T12:05:00Z',
+          }
+        : null
+
+      return new Response(
+        JSON.stringify({
+          session: {
+            session_id: SESSION_ID,
+            chat_kind: 'assistant_chat',
+            active_document_id: DOC_ID,
+            reading_customized: Boolean(parsedBody.reading_customized),
+            reading_document_id: parsedBody.reading_customized ? DOC_ID : null,
+            reading_file_ids: parsedBody.reading_customized ? fileIds : null,
+            created_at: '2026-12-04T12:00:00Z',
+            updated_at: '2026-12-04T12:05:00Z',
+            recent_activity_at: '2026-12-04T12:05:00Z',
+          },
+          notice_message: noticeMessage,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  })
+
+  return {
+    patchCalls,
+    setFiles: (nextFiles: ViewerFile[]) => {
+      currentFiles = nextFiles
+    },
+  }
+}
+
+function renderReadingChat(props?: Partial<ComponentProps<typeof Chat>>) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+      },
+    },
+  })
+  const sendMessage = props?.sendMessage ?? vi.fn().mockResolvedValue(undefined)
+  const onReadingSummaryChange = props?.onReadingSummaryChange ?? vi.fn()
+  const mergedProps: ComponentProps<typeof Chat> = {
+    sessionId: SESSION_ID,
+    events: [],
+    eventStreamVersion: 0,
+    processedEventCount: 0,
+    isLoading: false,
+    sendMessage,
+    markEventsProcessed: vi.fn(),
+    onSessionChange: vi.fn(),
+    onReadingSummaryChange,
+    ...props,
+  }
+
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <Chat {...mergedProps} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+
+  return {
+    ...view,
+    queryClient,
+    sendMessage,
+    onReadingSummaryChange,
+    rerenderChat: (nextProps?: Partial<ComponentProps<typeof Chat>>) => {
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <Chat {...mergedProps} {...nextProps} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    },
+  }
+}
+
+describe('Chat Reading menu integration', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    emitGlobalToastMock.mockReset()
+    Element.prototype.scrollIntoView = vi.fn()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('unticking all files to 0 shows Nothing selected warning, disables Send, and notifies Home/Flows summary', async () => {
+    const user = userEvent.setup()
+    const { patchCalls } = setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const summaries: Array<ChatReadingSummary | null> = []
+    const { sendMessage } = renderReadingChat({
+      onReadingSummaryChange: (summary) => summaries.push(summary),
+    })
+
+    const readingButton = await screen.findByRole('button', { name: /Reading: Both files/i })
+    expect(screen.getByText(`Active paper: ${MAIN_FILE.display_name}`)).toBeInTheDocument()
+
+    // Open Reading menu and untick both files all the way to 0.
+    await user.click(readingButton)
+    const menu = screen.getByRole('menu', { name: 'Reading files' })
+    await user.click(within(menu).getByText(MAIN_FILE.display_name))
+    await user.click(within(menu).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    expect(screen.getByRole('button', { name: /Reading: Nothing selected/i })).toHaveAttribute(
+      'data-reading-empty',
+      'true',
+    )
+    expect(screen.getByText('Select at least one file in Reading to continue.')).toBeInTheDocument()
+
+    const textarea = screen.getByPlaceholderText('Type your message...')
+    await user.type(textarea, 'Should not send while nothing is selected')
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled()
+
+    await user.keyboard('{Enter}')
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(2)
+    })
+    expect(patchCalls[1]?.body).toEqual({
+      reading_customized: true,
+      reading_file_ids: [],
+      document_id: DOC_ID,
+      record_notice: false,
+    })
+
+    const latestSummary = summaries[summaries.length - 1]
+    expect(latestSummary).toMatchObject({
+      documentId: DOC_ID,
+      label: 'Nothing selected',
+      isEmptySelection: true,
+      selectedFileIds: [],
+    })
+  })
+
+  it('locks the Reading menu while a chat turn or flow is streaming', async () => {
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const { rerenderChat } = renderReadingChat({ isLoading: false })
+
+    const readingButton = await screen.findByRole('button', { name: /Reading: Both files/i })
+    expect(readingButton).toBeEnabled()
+
+    rerenderChat({ isLoading: true })
+    expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeDisabled()
+
+    rerenderChat({ isLoading: false })
+    expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeEnabled()
+  })
+
+  it('records and displays centered Now reading dividers for mid-chat changes and restored notices', async () => {
+    const user = userEvent.setup()
+    const { patchCalls } = setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const restoredMessages = buildRestorableChatMessages([
+      {
+        message_id: 'msg-user-1',
+        session_id: SESSION_ID,
+        chat_kind: 'assistant_chat',
+        role: 'user',
+        message_type: 'text',
+        content: 'What genes are mentioned?',
+        created_at: '2026-12-04T12:00:00Z',
+      },
+      {
+        message_id: 'msg-notice-persisted',
+        session_id: SESSION_ID,
+        chat_kind: 'assistant_chat',
+        role: 'assistant',
+        message_type: 'reading_changed',
+        content: `Now reading: ${SUPP_1.display_name}`,
+        payload_json: {
+          document_id: DOC_ID,
+          reading_customized: true,
+          reading_file_ids: [SUPP_1.file_id],
+          files: [
+            {
+              file_id: SUPP_1.file_id,
+              display_name: SUPP_1.display_name,
+              role: 'supplement',
+            },
+          ],
+        },
+        created_at: '2026-12-04T12:01:00Z',
+      },
+    ])
+
+    renderReadingChat({
+      restoredTranscript: {
+        sessionId: SESSION_ID,
+        messages: restoredMessages,
+      },
+      restoredSessionReading: {
+        sessionId: SESSION_ID,
+        customized: true,
+        documentId: DOC_ID,
+        fileIds: [SUPP_1.file_id],
+      },
+    })
+
+    // Persisted divider renders immediately alongside restored Reading selection.
+    expect(await screen.findByRole('button', { name: /Reading: Table_S1\.csv/i })).toBeInTheDocument()
+    const initialDividers = screen.getAllByTestId('reading-changed-divider')
+    expect(initialDividers).toHaveLength(1)
+    expect(initialDividers[0]).toHaveTextContent('Now reading: Table_S1.csv')
+
+    // Change Reading mid-chat to include main paper as well -> backend persists and returns notice.
+    await user.click(screen.getByRole('button', { name: /Reading: Table_S1\.csv/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(MAIN_FILE.display_name))
+
+    await waitFor(() => {
+      expect(patchCalls).toHaveLength(1)
+      expect(screen.getAllByTestId('reading-changed-divider')).toHaveLength(2)
+    })
+    expect(patchCalls[0]?.body).toEqual({
+      reading_customized: true,
+      reading_file_ids: [MAIN_FILE.file_id, SUPP_1.file_id],
+      document_id: DOC_ID,
+      record_notice: true,
+    })
+    expect(screen.getAllByTestId('reading-changed-divider')[1]).toHaveTextContent('Now reading: Both files')
+  })
+
+  it('keeps newly added Library supplements unticked after customization, and ticked before customization', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({ files: [MAIN_FILE, SUPP_1] })
+    const { queryClient } = renderReadingChat()
+
+    expect(await screen.findByRole('button', { name: /Reading: Both files/i })).toBeInTheDocument()
+
+    // Before customization: adding a supplement via shared paperFilesQueryKey automatically ticks it.
+    act(() => {
+      queryClient.setQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOC_ID), {
+        document_id: DOC_ID,
+        files: [MAIN_FILE, SUPP_1, SUPP_2],
+      })
+    })
+    expect(await screen.findByRole('button', { name: /Reading: All 3 files/i })).toBeInTheDocument()
+
+    // Customize Reading to only Main paper.
+    await user.click(screen.getByRole('button', { name: /Reading: All 3 files/i }))
+    const menu = screen.getByRole('menu', { name: 'Reading files' })
+    await user.click(within(menu).getByText(SUPP_1.display_name))
+    await user.click(within(menu).getByText(SUPP_2.display_name))
+    await user.keyboard('{Escape}')
+
+    expect(await screen.findByRole('button', { name: /Reading: Main paper/i })).toBeInTheDocument()
+
+    // Now a brand new supplement arrives from Library via viewer refresh event -> stays UNTICKED!
+    const SUPP_3: ViewerFile = {
+      ...SUPP_2,
+      file_id: '11111111-0000-0000-0000-000000000004',
+      display_name: 'Table_S3_Brand_New.csv',
+      tab_order: 3,
+    }
+    act(() => {
+      showPaperFilesInViewer(DOC_ID, [MAIN_FILE, SUPP_1, SUPP_2, SUPP_3], {
+        refreshOnlyIfOpen: true,
+        broadcast: false,
+      })
+    })
+
+    // Button still reads Main paper (the new supplement was NOT auto-ticked).
+    expect(screen.getByRole('button', { name: /Reading: Main paper/i })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /Reading: Main paper/i }))
+    const updatedMenu = screen.getByRole('menu', { name: 'Reading files' })
+    expect(within(updatedMenu).getByRole('checkbox', { name: MAIN_FILE.display_name })).toBeChecked()
+    expect(within(updatedMenu).getByRole('checkbox', { name: SUPP_3.display_name })).not.toBeChecked()
+  })
+
+  it('rolls back optimistic Reading changes and surfaces errors when PATCH fails', async () => {
+    const user = userEvent.setup()
+    setupFetchMocks({
+      files: [MAIN_FILE, SUPP_1],
+      failPatchWith: 'Database write failed',
+    })
+    renderReadingChat()
+
+    await user.click(await screen.findByRole('button', { name: /Reading: Both files/i }))
+    await user.click(within(screen.getByRole('menu', { name: 'Reading files' })).getByText(SUPP_1.display_name))
+    await user.keyboard('{Escape}')
+
+    // Error is surfaced clearly and selection rolls back to Both files.
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Database write failed')
+    })
+    expect(screen.getByRole('button', { name: /Reading: Both files/i })).toBeInTheDocument()
+    expect(emitGlobalToastMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'Database write failed',
+        severity: 'error',
+      }),
+    )
+  })
+})

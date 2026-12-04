@@ -48,4 +48,46 @@ describe('chat review readiness', () => {
     expect(onCopyMessage).toHaveBeenCalledWith(content)
   })
 
+  it('renders reading_changed notices as subtle centered dividers instead of assistant bubbles', () => {
+    render(<MemoryRouter><ChatMessageList
+      messages={[
+        {
+          id: 'msg-1',
+          role: 'user',
+          content: 'Summarize the paper',
+          timestamp: new Date('2026-12-04T12:00:00Z'),
+        },
+        {
+          id: 'notice-1',
+          role: 'assistant',
+          type: 'reading_changed',
+          content: 'Now reading: main.pdf',
+          timestamp: new Date('2026-12-04T12:01:00Z'),
+          readingNotice: {
+            documentId: 'doc-1',
+            readingCustomized: true,
+            readingFileIds: ['file-main'],
+            files: [{ fileId: 'file-main', displayName: 'main.pdf', role: 'main' }],
+          },
+        },
+      ]}
+      isLoading={false}
+      progressMessage=""
+      flowProgress={null}
+      messagesContainerRef={createRef<HTMLDivElement>()}
+      chatCssVariables={{} as ChatCssVariables}
+      sessionId="session"
+      onCopyMessage={vi.fn()}
+      onFeedbackClick={vi.fn()}
+      onOpenCurationWorkspace={vi.fn()}
+      onReviewAndCurateOpened={vi.fn()}
+      onUnsupportedEvidenceReview={vi.fn()}
+    /></MemoryRouter>)
+
+    const divider = screen.getByTestId('reading-changed-divider')
+    expect(divider).toHaveTextContent('Now reading: Main paper')
+    expect(divider).toHaveAttribute('title', 'Now reading: main.pdf (main paper)')
+    expect(screen.queryByText('AI Assistant')).not.toBeInTheDocument()
+  })
+
 })

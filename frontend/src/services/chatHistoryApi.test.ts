@@ -11,6 +11,7 @@ import {
   fetchChatHistoryDetail,
   fetchChatHistoryList,
   renameChatSession,
+  updateChatSessionReadingFiles,
 } from './chatHistoryApi'
 
 const mockFetch = vi.fn()
@@ -225,6 +226,79 @@ describe('chatHistoryApi', () => {
 
     expect(message.flowStepEvidence).toBeUndefined()
     expect(message.type).toBe('text')
+  })
+
+  it('patches session reading files and restores reading_changed transcript notices', async () => {
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          session: {
+            session_id: 'session alpha',
+            chat_kind: 'assistant_chat',
+            active_document_id: 'doc-1',
+            reading_customized: true,
+            reading_document_id: 'doc-1',
+            reading_file_ids: ['file-main'],
+            created_at: '2026-12-04T00:00:00Z',
+            updated_at: '2026-12-04T00:01:00Z',
+            recent_activity_at: '2026-12-04T00:01:00Z',
+          },
+          notice_message: {
+            message_id: 'notice-1',
+            session_id: 'session alpha',
+            chat_kind: 'assistant_chat',
+            role: 'assistant',
+            message_type: 'reading_changed',
+            content: 'Now reading: main.pdf',
+            payload_json: {
+              document_id: 'doc-1',
+              reading_customized: true,
+              reading_file_ids: ['file-main'],
+              files: [{ file_id: 'file-main', display_name: 'main.pdf', role: 'main' }],
+            },
+            created_at: '2026-12-04T00:01:00Z',
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    )
+
+    const result = await updateChatSessionReadingFiles({
+      sessionId: 'session alpha',
+      readingCustomized: true,
+      readingFileIds: ['file-main'],
+      documentId: 'doc-1',
+      recordNotice: true,
+    })
+
+    const [url, init] = mockFetch.mock.calls[0]
+    expect(String(url)).toBe('/api/chat/session/session%20alpha/reading-files')
+    expect(init?.method).toBe('PATCH')
+    expect(init?.credentials).toBe('include')
+    expect(JSON.parse(String(init?.body))).toEqual({
+      reading_customized: true,
+      reading_file_ids: ['file-main'],
+      document_id: 'doc-1',
+      record_notice: true,
+    })
+
+    const restored = buildRestorableChatMessages([result.notice_message!])
+    expect(restored).toHaveLength(1)
+    expect(restored[0]).toMatchObject({
+      id: 'notice-1',
+      role: 'assistant',
+      type: 'reading_changed',
+      content: 'Now reading: main.pdf',
+      readingNotice: {
+        documentId: 'doc-1',
+        readingCustomized: true,
+        readingFileIds: ['file-main'],
+        files: [{ fileId: 'file-main', displayName: 'main.pdf', role: 'main' }],
+      },
+    })
   })
 })
 

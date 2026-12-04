@@ -122,6 +122,13 @@ function renderHomePageWithOptions(
   initialEntry: HomeInitialEntry = '/',
   options: { strictMode?: boolean } = {},
 ): ReturnType<typeof render> {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+      },
+    },
+  })
   const content = (
     <ThemeProvider theme={theme}>
       <MemoryRouter initialEntries={[initialEntry]}>
@@ -140,7 +147,13 @@ function renderHomePageWithOptions(
     </ThemeProvider>
   )
 
-  return render(options.strictMode ? <StrictMode>{content}</StrictMode> : content)
+  return render(options.strictMode ? <StrictMode>{content}</StrictMode> : content, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>
+        {children}
+      </QueryClientProvider>
+    ),
+  })
 }
 
 describe('HomePage durable session bootstrap', () => {
