@@ -37,6 +37,7 @@ def test_chat_session_uses_auth_sub_ownership_and_expected_indexes():
         "ix_chat_sessions_user_auth_sub",
         "ix_chat_sessions_recent_activity",
         "ix_chat_sessions_active_document_id",
+        "ix_chat_sessions_reading_document_id",
         "ix_chat_sessions_search_vector_assistant_chat",
         "ix_chat_sessions_search_vector_agent_studio",
     }
