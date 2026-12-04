@@ -10,15 +10,18 @@ import {
   AuthenticationError,
   DocumentFileRemovalContractError,
   DocumentFileRemovalError,
+  UploadDocumentSupplementError,
   addDocumentSourceFiles,
   checkDocumentFileRemoval,
   fetchActivePdfJobsForDocument,
   broadcastDocumentReferenceChanged,
   fetchDocumentList,
+  fetchSupplementUploadOptions,
   findLibraryDocumentReference,
   linkLibraryDocumentReference,
   subscribeDocumentReferenceChanged,
   unlinkLibraryDocumentReference,
+  uploadDocumentSupplement,
   fetchDocumentSourceFiles,
   fetchDocumentSourceProviderConfiguration,
   fetchPdfJob,
@@ -1647,6 +1650,179 @@ describe('weaviate service', () => {
           body: JSON.stringify(strategy),
         })
       );
+    });
+  });
+
+  describe('manual supplement upload endpoints', () => {
+    it('fetches and validates upload-options payload', async () => {
+      const payload = {
+        document_id: 'doc-123',
+        can_upload: true,
+        upload_disabled_reason: null,
+        allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+        rejected_legacy_extensions: ['.xls', '.doc'],
+        max_files_per_paper: 20,
+        current_file_count: 2,
+        remaining_file_slots: 18,
+        max_pdf_bytes: 52_428_800,
+        max_upload_bytes: 20_971_520,
+        provider_upload: {
+          supported: true,
+          available: true,
+          provider: 'abc_literature',
+          provider_short_label: 'ABC',
+          provider_display_label: 'Alliance Bibliography Central',
+          reference_curie: 'AGRKB:101',
+          reference_source: 'imported',
+          eligible_groups: ['WB'],
+          default_group: 'WB',
+          default_checked: true,
+          unavailable_reason: null,
+        },
+      };
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => payload,
+      });
+
+      const result = await fetchSupplementUploadOptions('doc-123');
+      expect(result).toEqual(payload);
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/weaviate/documents/doc-123/files/upload-options',
+        expect.objectContaining({ credentials: 'include' }),
+      );
+    });
+
+    it('rejects malformed upload-options payloads', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ document_id: 'doc-123' }),
+      });
+
+      await expect(fetchSupplementUploadOptions('doc-123')).rejects.toThrow(
+        'Supplement upload options response is missing required fields.',
+      );
+    });
+
+    it('submits multipart FormData with save_to_provider and optional group_id and returns 201 ready response', async () => {
+      const responsePayload = {
+        status: 'ready',
+        conversion_source: 'local_markdown',
+        saved_to_provider: true,
+        provider: 'abc_literature',
+        provider_file_id: 'abc-9',
+        warnings: ['few_characters'],
+        file: null,
+        job_id: null,
+        job: null,
+      };
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify(responsePayload), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      const file = new File(['a,b\n1,2\n'], 'Table_S1.csv', { type: 'text/csv' });
+      const result = await uploadDocumentSupplement('doc-123', {
+        file,
+        saveToProvider: true,
+        groupId: 'WB',
+      });
+
+      expect(result).toEqual(responsePayload);
+      const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe('/api/weaviate/documents/doc-123/files/upload');
+      expect(init.method).toBe('POST');
+      expect(init.credentials).toBe('include');
+      const formData = init.body as FormData;
+      expect((formData.get('file') as File).name).toBe('Table_S1.csv');
+      expect(formData.get('save_to_provider')).toBe('true');
+      expect(formData.get('group_id')).toBe('WB');
+    });
+
+    it('omits group_id when saveToProvider is false', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: 'processing',
+            conversion_source: 'local_pdfx',
+            saved_to_provider: false,
+            provider: null,
+            provider_file_id: null,
+            warnings: [],
+            job_id: 'job-99',
+          }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      const file = new File(['%PDF-1.4'], 'Supp.pdf', { type: 'application/pdf' });
+      const result = await uploadDocumentSupplement('doc-123', {
+        file,
+        saveToProvider: false,
+        groupId: 'WB',
+      });
+
+      expect(result.status).toBe('processing');
+      expect(result.job_id).toBe('job-99');
+      const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+      const formData = init.body as FormData;
+      expect(formData.get('save_to_provider')).toBe('false');
+      expect(formData.get('group_id')).toBeNull();
+    });
+
+    it('throws UploadDocumentSupplementError preserving can_retry_local_only on ABC 422 and does not redirect on structured 401', async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: {
+              error: 'provider_upload_rejected',
+              code: 'provider_upload_rejected',
+              message: 'Paper is not in MOD corpus.',
+              can_retry_local_only: true,
+              provider: 'abc_literature',
+              provider_status_code: 422,
+            },
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      const file = new File(['a,b'], 'Table_S1.csv', { type: 'text/csv' });
+      await expect(
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'WB' }),
+      ).rejects.toMatchObject({
+        name: 'UploadDocumentSupplementError',
+        httpStatus: 422,
+        code: 'provider_upload_rejected',
+        message: 'Paper is not in MOD corpus.',
+        canRetryLocalOnly: true,
+        provider: 'abc_literature',
+        providerStatusCode: 422,
+      });
+
+      // Structured 401 (expired provider token) surfaces UploadDocumentSupplementError cleanly
+      // instead of redirecting away from the dialog.
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: {
+              error: 'login_expired',
+              code: 'login_expired',
+              message: 'Sign in again for ABC.',
+              can_retry_local_only: true,
+            },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+      await expect(
+        uploadDocumentSupplement('doc-123', { file, saveToProvider: true, groupId: 'WB' }),
+      ).rejects.toBeInstanceOf(UploadDocumentSupplementError);
     });
   });
 

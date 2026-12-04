@@ -50,6 +50,7 @@ import DocumentFilesSection, {
   paperActiveJobsQueryKey,
   paperFilesQueryKey,
   paperSourceFilesQueryKey,
+  paperUploadOptionsQueryKey,
 } from './DocumentFilesSection';
 import { resolveSupplementProviderShortLabel } from './paperFileReasonText';
 
@@ -214,6 +215,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     void queryClient.invalidateQueries({ queryKey: paperFilesQueryKey(documentId) });
     void queryClient.invalidateQueries({ queryKey: paperSourceFilesQueryKey(documentId) });
     void queryClient.invalidateQueries({ queryKey: paperActiveJobsQueryKey(documentId) });
+    void queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(documentId) });
   }, [documentId, queryClient, refetch]);
 
   const onRefreshRequestedRef = React.useRef(onRefreshRequested);
@@ -333,6 +335,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+      queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(documentId) }),
     ]);
 
     const results = await Promise.allSettled([
@@ -549,6 +552,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                   >
                     <DocumentFilesSection
                       documentId={documentId}
+                      documentTitle={details.document.title || details.document.filename}
                       providerLabel={listedProviderLabel(sourceProvenance)}
                       providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
                       processingStatus={processingStatusCurrent}

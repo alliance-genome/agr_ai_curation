@@ -16,7 +16,10 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { Download as DownloadIcon } from '@mui/icons-material'
+import {
+  Download as DownloadIcon,
+  UploadFile as UploadFileIcon,
+} from '@mui/icons-material'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
@@ -59,9 +62,11 @@ import {
   removeDocumentFile,
   type DocumentSourceProvenance,
   type PdfProcessingJob,
+  type SupplementUploadResponse,
 } from '@/services/weaviate'
 
 import SupplementFilesList from './SupplementFilesList'
+import UploadSupplementDialog, { paperUploadOptionsQueryKey } from './UploadSupplementDialog'
 import {
   LIBRARY_ADD_TEXT,
   LIBRARY_DOWNLOAD_TEXT,
@@ -106,6 +111,7 @@ export const paperSourceFilesQueryKey = (documentId: string) => ['paper-source-f
 export const paperActiveJobsQueryKey = (documentId: string) => ['paper-active-jobs', documentId] as const
 export const documentSourceProviderConfigQueryKey = () =>
   ['document-source-provider-configuration'] as const
+export { paperUploadOptionsQueryKey }
 
 /**
  * Reopening the same paper within this time shows the stored listing without asking the
@@ -371,6 +377,8 @@ function isAddTrackedJobState(state: TrackedJobState | null): boolean {
 
 export interface DocumentFilesSectionProps {
   documentId: string
+  /** Optional display title/filename for dialog context when uploading supplemental files. */
+  documentTitle?: string | null
   /** The provider's display label when the paper was imported from one; null for an upload. */
   providerLabel: string | null
   /** The provider's short label when configured (e.g. `providerMetadata.shortLabel`); falls back to `providerLabel`. */
@@ -836,6 +844,297 @@ function UploadedPaperFilesNotice({
   )
 }
 
+function UploadedSupplementJobTracker({
+  documentId,
+  open,
+  acceptedUploadJob,
+  providerShortLabel,
+  pollIntervalMs,
+  onBusyChange,
+  refreshPaperSurfaces,
+  onFilesChanged,
+  removalResetSeq,
+}: {
+  documentId: string
+  open: boolean
+  acceptedUploadJob: PdfProcessingJob | null
+  providerShortLabel?: string | null
+  pollIntervalMs: number
+  onBusyChange: (busy: boolean) => void
+  refreshPaperSurfaces: (
+    targetDocumentId: string,
+    options?: { invalidateFilesOnFailure?: boolean },
+  ) => Promise<void>
+  onFilesChanged?: () => void
+  removalResetSeq: number
+}) {
+  const queryClient = useQueryClient()
+  const [trackedJob, setTrackedJob] = useState<PdfProcessingJob | null>(acceptedUploadJob)
+  const [pollError, setPollError] = useState<string | null>(null)
+  const [pollRetryCount, setPollRetryCount] = useState(0)
+  const [reconcilingRetainedJob, setReconcilingRetainedJob] = useState(
+    () => open && acceptedUploadJob === null && getRetainedAddJobId(documentId) !== null,
+  )
+  const [refreshingAfterFinish, setRefreshingAfterFinish] = useState(false)
+
+  const mountedRef = useRef(true)
+  const activeDocumentIdRef = useRef(documentId)
+  activeDocumentIdRef.current = documentId
+  const onFilesChangedRef = useRef(onFilesChanged)
+  onFilesChangedRef.current = onFilesChanged
+  const lastRemovalResetSeqRef = useRef(removalResetSeq)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (lastRemovalResetSeqRef.current === removalResetSeq) {
+      return
+    }
+    lastRemovalResetSeqRef.current = removalResetSeq
+    setTrackedJob((current) => (current && current.status === 'completed' ? null : current))
+  }, [removalResetSeq])
+
+  const finishJob = useCallback(async (targetDocumentId: string) => {
+    if (mountedRef.current && activeDocumentIdRef.current === targetDocumentId) {
+      setRefreshingAfterFinish(true)
+    }
+    try {
+      await refreshPaperSurfaces(targetDocumentId, { invalidateFilesOnFailure: true })
+      await queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] })
+    } finally {
+      if (mountedRef.current && activeDocumentIdRef.current === targetDocumentId) {
+        setRefreshingAfterFinish(false)
+        setReconcilingRetainedJob(false)
+        setPollError(null)
+        dispatchDocumentsListInvalidated(onFilesChangedRef.current)
+      } else {
+        dispatchDocumentsListInvalidated()
+      }
+    }
+  }, [queryClient, refreshPaperSurfaces])
+
+  const finishJobRef = useRef(finishJob)
+  finishJobRef.current = finishJob
+
+  useEffect(() => {
+    if (!open || !acceptedUploadJob || acceptedUploadJob.document_id !== documentId) {
+      return
+    }
+    setPollError(null)
+    setReconcilingRetainedJob(false)
+    setTrackedJob(acceptedUploadJob)
+    if (!isActivePdfJobStatus(acceptedUploadJob.status)) {
+      deleteRetainedAddJobIdIfMatches(documentId, acceptedUploadJob.job_id)
+      void finishJobRef.current(documentId)
+    }
+  }, [acceptedUploadJob, documentId, open])
+
+  // Reconcile a retained manual-upload job if the dialog was closed mid-job and reopened.
+  useEffect(() => {
+    if (!open || acceptedUploadJob !== null) {
+      setReconcilingRetainedJob(false)
+      return
+    }
+    const retainedJobId = getRetainedAddJobId(documentId)
+    if (!retainedJobId) {
+      setReconcilingRetainedJob(false)
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    const targetDocumentId = documentId
+    setReconcilingRetainedJob(true)
+
+    void (async () => {
+      try {
+        const latest = await fetchPdfJob(retainedJobId, { signal: controller.signal })
+        if (
+          cancelled
+          || controller.signal.aborted
+          || !hasRetainedAddJobId(targetDocumentId, retainedJobId)
+        ) {
+          return
+        }
+        if (latest.document_id !== targetDocumentId) {
+          deleteRetainedAddJobIdIfMatches(targetDocumentId, retainedJobId)
+          return
+        }
+        setPollError(null)
+        setTrackedJob(latest)
+        if (!isActivePdfJobStatus(latest.status)) {
+          deleteRetainedAddJobIdIfMatches(targetDocumentId, retainedJobId)
+          await finishJobRef.current(targetDocumentId)
+        }
+      } catch (error) {
+        if (
+          cancelled
+          || controller.signal.aborted
+          || isAbortError(error)
+          || !hasRetainedAddJobId(targetDocumentId, retainedJobId)
+        ) {
+          return
+        }
+        if (error instanceof ApiHttpError && error.httpStatus === 404) {
+          deleteRetainedAddJobIdIfMatches(targetDocumentId, retainedJobId)
+          await finishJobRef.current(targetDocumentId)
+        } else {
+          setPollError('Could not check progress for adding files.')
+        }
+      } finally {
+        if (!cancelled && !controller.signal.aborted) {
+          setReconcilingRetainedJob(false)
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [acceptedUploadJob, documentId, open, pollRetryCount])
+
+  const trackedJobId = trackedJob?.job_id ?? null
+  const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
+
+  useEffect(() => {
+    if (!open || !trackedJobId || !isTrackedJobActive) {
+      return
+    }
+    let cancelled = false
+    let timerId: number | null = null
+    const controller = new AbortController()
+    const polledDocumentId = documentId
+
+    const pollOnce = async () => {
+      try {
+        const latest = await fetchPdfJob(trackedJobId, { signal: controller.signal })
+        if (cancelled || controller.signal.aborted) {
+          return
+        }
+        if (latest.document_id !== polledDocumentId) {
+          deleteRetainedAddJobIdIfMatches(polledDocumentId, trackedJobId)
+          return
+        }
+        setTrackedJob(latest)
+        setPollError(null)
+        if (!isActivePdfJobStatus(latest.status)) {
+          deleteRetainedAddJobIdIfMatches(polledDocumentId, trackedJobId)
+          await finishJobRef.current(polledDocumentId)
+          return
+        }
+      } catch (error) {
+        if (cancelled || controller.signal.aborted || isAbortError(error)) {
+          return
+        }
+        if (error instanceof ApiHttpError && error.httpStatus === 404) {
+          deleteRetainedAddJobIdIfMatches(polledDocumentId, trackedJobId)
+          setTrackedJob(null)
+          setPollError(null)
+          await finishJobRef.current(polledDocumentId)
+          return
+        }
+        setPollError('Could not check progress for adding files.')
+        return
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(() => {
+          void pollOnce()
+        }, pollIntervalMs)
+      }
+    }
+
+    timerId = window.setTimeout(() => {
+      void pollOnce()
+    }, pollIntervalMs)
+
+    return () => {
+      cancelled = true
+      controller.abort()
+      if (timerId !== null) {
+        window.clearTimeout(timerId)
+      }
+    }
+  }, [documentId, isTrackedJobActive, open, pollIntervalMs, pollRetryCount, trackedJobId])
+
+  const busy = isTrackedJobActive || reconcilingRetainedJob || refreshingAfterFinish
+  useEffect(() => {
+    onBusyChange(busy)
+  }, [busy, onBusyChange])
+
+  useEffect(() => () => {
+    onBusyChange(false)
+  }, [onBusyChange])
+
+  if (!trackedJob && !pollError) {
+    return null
+  }
+
+  const trackedProgress = trackedJob
+    ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
+    : null
+  const terminalAlertText =
+    trackedJob && !isTrackedJobActive && (trackedJob.status === 'failed' || trackedJob.status === 'cancelled')
+      ? trackedJob.error_message || trackedJob.message || (trackedJob.status === 'cancelled' ? 'Cancelled' : 'Adding files failed.')
+      : null
+
+  return (
+    <Stack spacing={1} aria-live="polite">
+      {trackedJob ? (
+        <>
+          <Typography variant="subtitle2">
+            {LIBRARY_ADD_TEXT.addingFilesHeading}
+          </Typography>
+          {isTrackedJobActive ? (
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <CircularProgress size={14} />
+              <Typography variant="body2" color="text.secondary">
+                {trackedJob.message || 'Adding files...'}
+              </Typography>
+            </Stack>
+          ) : terminalAlertText ? (
+            <Alert severity={trackedJob.status === 'failed' ? 'warning' : 'info'}>
+              {terminalAlertText}
+            </Alert>
+          ) : trackedJob.message ? (
+            <Typography variant="body2" color="text.secondary">
+              {trackedJob.message}
+            </Typography>
+          ) : null}
+          <SupplementFilesList
+            progress={trackedProgress}
+            currentStage={trackedJob.current_stage}
+            providerShortLabel={providerShortLabel}
+          />
+        </>
+      ) : null}
+      {pollError ? (
+        <Alert
+          severity="warning"
+          action={(
+            <Button
+              size="small"
+              color="inherit"
+              onClick={() => {
+                setPollError(null)
+                setPollRetryCount((count) => count + 1)
+              }}
+            >
+              {TRY_AGAIN_BUTTON_TEXT}
+            </Button>
+          )}
+        >
+          {pollError}
+        </Alert>
+      ) : null}
+    </Stack>
+  )
+}
+
 function ProviderFilesPart({
   documentId,
   provider,
@@ -846,6 +1145,8 @@ function ProviderFilesPart({
   pollIntervalMs,
   isRemovalBusy,
   onAddBusyChange,
+  onUploadBlockedChange,
+  acceptedUploadJob,
   refreshPaperSurfaces,
   removalResetSeq,
 }: {
@@ -858,6 +1159,8 @@ function ProviderFilesPart({
   pollIntervalMs: number
   isRemovalBusy: boolean
   onAddBusyChange: (busy: boolean) => void
+  onUploadBlockedChange: (blocked: boolean) => void
+  acceptedUploadJob: PdfProcessingJob | null
   refreshPaperSurfaces: (
     targetDocumentId: string,
     options?: { invalidateFilesOnFailure?: boolean },
@@ -1085,6 +1388,21 @@ function ProviderFilesPart({
     })
   }, [open, serverActiveJob])
 
+  // Adopt a 202 Accepted manual supplement upload job so progress & completion share the same pipeline.
+  useEffect(() => {
+    if (!open || !acceptedUploadJob || acceptedUploadJob.document_id !== documentId) {
+      return
+    }
+    setRetainedReconcileFailed(false)
+    setPollError(null)
+    setAddRefusal((prev) => (prev?.code === 'import_in_progress' ? null : prev))
+    setTrackedJobState({ job: acceptedUploadJob, origin: 'user_add' })
+    if (!isActivePdfJobStatus(acceptedUploadJob.status)) {
+      deleteRetainedAddJobIdIfMatches(documentId, acceptedUploadJob.job_id)
+      void handleTrackedJobFinishedRef.current(documentId)
+    }
+  }, [acceptedUploadJob, documentId, open])
+
   const trackedJob = trackedJobState?.job ?? null
   const trackedJobId = trackedJob?.job_id ?? null
   const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
@@ -1226,13 +1544,20 @@ function ProviderFilesPart({
     || pending404Refresh
     || refreshingAfterAdd
 
+  const providerUploadBlocked = hasActiveJobForPaper || submitting || refreshingAfterAdd
+
   useEffect(() => {
     onAddBusyChange(paperBusyForRemoval)
   }, [paperBusyForRemoval, onAddBusyChange])
 
+  useEffect(() => {
+    onUploadBlockedChange(providerUploadBlocked)
+  }, [providerUploadBlocked, onUploadBlockedChange])
+
   useEffect(() => () => {
     onAddBusyChange(true)
-  }, [onAddBusyChange])
+    onUploadBlockedChange(false)
+  }, [onAddBusyChange, onUploadBlockedChange])
 
   const showTickboxes =
     isPaperCompleted
@@ -1667,6 +1992,7 @@ function ProviderFilesPart({
 
 export default function DocumentFilesSection({
   documentId,
+  documentTitle,
   providerLabel,
   providerShortLabel,
   configuredProviderShortLabel,
@@ -1681,7 +2007,11 @@ export default function DocumentFilesSection({
   const isPaperCompleted = processingStatus?.toLowerCase() === 'completed'
 
   const [providerPaperBusy, setProviderPaperBusy] = useState(true)
+  const [providerUploadBlocked, setProviderUploadBlocked] = useState(false)
   const [nonProviderPaperBusy, setNonProviderPaperBusy] = useState(true)
+  const [manualUploadJobBusy, setManualUploadJobBusy] = useState(false)
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
+  const [acceptedUploadJob, setAcceptedUploadJob] = useState<PdfProcessingJob | null>(null)
   const [removalDialog, setRemovalDialog] = useState<RemovalDialogState>(null)
   const [refreshingAfterRemoval, setRefreshingAfterRemoval] = useState(false)
   const [removalResetSeq, setRemovalResetSeq] = useState(0)
@@ -1719,6 +2049,9 @@ export default function DocumentFilesSection({
     precheckAbortControllerRef.current?.abort()
     precheckAbortControllerRef.current = null
     abortAllDownloads()
+    setUploadDialogOpen(false)
+    setAcceptedUploadJob(null)
+    setManualUploadJobBusy(false)
     setRemovalDialog(null)
     setRefreshingAfterRemoval(false)
     setDownloadingFileIds(new Set())
@@ -1864,11 +2197,69 @@ export default function DocumentFilesSection({
         viewerRefreshPromise,
         sourceFilesRefreshPromise,
         queryClient.invalidateQueries({ queryKey: paperActiveJobsQueryKey(targetDocumentId) }),
+        queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
         queryClient.invalidateQueries({ queryKey: ['documents'] }),
         queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
       ])
     },
     [queryClient],
+  )
+
+  const handleSupplementUploaded = useCallback(
+    (response: SupplementUploadResponse, fileName: string) => {
+      const targetDocumentId = documentId
+      const notifyFilesChanged = onFilesChangedRef.current
+
+      if (response.status === 'ready') {
+        void (async () => {
+          await refreshPaperSurfaces(targetDocumentId, { invalidateFilesOnFailure: true })
+          await queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] })
+          dispatchDocumentsListInvalidated(notifyFilesChanged)
+        })()
+        return
+      }
+
+      const acceptedJob: PdfProcessingJob | null = response.job
+        ? response.job
+        : response.job_id
+          ? {
+              job_id: response.job_id,
+              document_id: targetDocumentId,
+              user_id: 0,
+              filename: fileName,
+              status: 'pending',
+              current_stage: null,
+              progress_percentage: 0,
+              message: `Processing ${fileName}...`,
+              cancel_requested: false,
+              error_message: null,
+              metadata: { job_kind: 'supplement_add' },
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              completed_at: null,
+            }
+          : null
+
+      if (acceptedJob) {
+        if (isActivePdfJobStatus(acceptedJob.status)) {
+          setRetainedAddJobId(targetDocumentId, acceptedJob.job_id)
+        }
+        setAcceptedUploadJob(acceptedJob)
+      }
+
+      void Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] }),
+        queryClient.invalidateQueries({ queryKey: paperActiveJobsQueryKey(targetDocumentId) }),
+        queryClient.invalidateQueries({ queryKey: paperFilesQueryKey(targetDocumentId) }),
+        queryClient.invalidateQueries({ queryKey: paperSourceFilesQueryKey(targetDocumentId) }),
+        queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
+        queryClient.invalidateQueries({ queryKey: ['documents'] }),
+        queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
+      ]).then(() => {
+        dispatchDocumentsListInvalidated(notifyFilesChanged)
+      })
+    },
+    [documentId, queryClient, refreshPaperSurfaces],
   )
 
   const runPostRemovalRefresh = useCallback(
@@ -1892,7 +2283,12 @@ export default function DocumentFilesSection({
   const isRemovalBusy = removalDialog !== null || refreshingAfterRemoval
   const activeJobsOrAddBusy = providerLabel
     ? providerPaperBusy
-    : (needsNonProviderActiveJobs && nonProviderPaperBusy)
+    : ((needsNonProviderActiveJobs && nonProviderPaperBusy) || manualUploadJobBusy)
+  const uploadDisabled =
+    isRemovalBusy
+    || (providerLabel ? providerUploadBlocked : manualUploadJobBusy)
+  const showNonProviderUploadJobTracker =
+    !providerLabel && (acceptedUploadJob !== null || getRetainedAddJobId(documentId) !== null)
   const baseRemovalBlocked =
     !isPaperCompleted
     || activeJobsOrAddBusy
@@ -2239,9 +2635,31 @@ export default function DocumentFilesSection({
 
   return (
     <Paper variant="outlined" sx={{ p: 2 }}>
-      <Typography variant="subtitle2" gutterBottom>
-        Files
-      </Typography>
+      <Box
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1,
+          mb: 1,
+        }}
+      >
+        <Typography variant="subtitle2">
+          Files
+        </Typography>
+        {isPaperCompleted ? (
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<UploadFileIcon fontSize="small" />}
+            disabled={uploadDisabled}
+            onClick={() => setUploadDialogOpen(true)}
+            sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
+            Upload file
+          </Button>
+        ) : null}
+      </Box>
       <Divider sx={{ mb: 2 }} />
       <Stack spacing={2}>
         {filesQuery.isPending ? (
@@ -2289,6 +2707,20 @@ export default function DocumentFilesSection({
             onBusyChange={setNonProviderPaperBusy}
           />
         ) : null}
+        {showNonProviderUploadJobTracker ? (
+          <UploadedSupplementJobTracker
+            key={`upload-job-${documentId}`}
+            documentId={documentId}
+            open={open}
+            acceptedUploadJob={acceptedUploadJob}
+            providerShortLabel={providerShortLabel ?? configuredProviderShortLabel}
+            pollIntervalMs={effectivePollIntervalMs}
+            onBusyChange={setManualUploadJobBusy}
+            refreshPaperSurfaces={refreshPaperSurfaces}
+            onFilesChanged={onFilesChanged}
+            removalResetSeq={removalResetSeq}
+          />
+        ) : null}
         {providerLabel ? (
           <ProviderFilesPart
             key={documentId}
@@ -2301,6 +2733,8 @@ export default function DocumentFilesSection({
             pollIntervalMs={effectivePollIntervalMs}
             isRemovalBusy={isRemovalBusy}
             onAddBusyChange={setProviderPaperBusy}
+            onUploadBlockedChange={setProviderUploadBlocked}
+            acceptedUploadJob={acceptedUploadJob}
             refreshPaperSurfaces={refreshPaperSurfaces}
             removalResetSeq={removalResetSeq}
           />
@@ -2311,6 +2745,13 @@ export default function DocumentFilesSection({
           />
         )}
       </Stack>
+      <UploadSupplementDialog
+        open={uploadDialogOpen}
+        documentId={documentId}
+        documentTitle={documentTitle}
+        onClose={() => setUploadDialogOpen(false)}
+        onUploaded={handleSupplementUploaded}
+      />
       <FileRemovalDialog
         state={removalDialog}
         actionDisabled={baseRemovalBlocked}

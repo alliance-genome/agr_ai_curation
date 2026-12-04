@@ -1697,5 +1697,102 @@ describe('DocumentDetailsDialog', () => {
         invalidateSpy.mockRestore();
       }
     });
+
+    it('opens the Upload supplemental file dialog from Files with the paper title', async () => {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/pdf-viewer/documents/doc-provider/files') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-provider',
+              files: [
+                {
+                  file_id: 'main-1',
+                  role: 'main',
+                  display_name: 'provider.pdf',
+                  display_mode: 'local_pdf',
+                  status: 'ready',
+                  tab_order: 0,
+                  page_count: 2,
+                  content_url: '/api/pdf-viewer/documents/doc-provider/files/main-1/content',
+                  download_url: '/api/weaviate/documents/doc-provider/files/main-1/download',
+                  text_url: null,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/weaviate/documents/doc-provider/source-files') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-provider',
+              reference_curie: 'ARCHIVE:101',
+              files: [],
+              not_shown_count: 0,
+              duplicate_copies_count: 0,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.startsWith('/api/weaviate/pdf-jobs?')) {
+          return new Response(
+            JSON.stringify({ jobs: [], total: 0, limit: 50, offset: 0 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/weaviate/documents/doc-provider/files/upload-options') {
+          return new Response(
+            JSON.stringify({
+              document_id: 'doc-provider',
+              can_upload: true,
+              upload_disabled_reason: null,
+              allowed_extensions: ['.pdf', '.xlsx', '.docx', '.csv', '.tsv', '.txt', '.md'],
+              rejected_legacy_extensions: ['.xls', '.doc'],
+              max_files_per_paper: 20,
+              current_file_count: 1,
+              remaining_file_slots: 19,
+              max_pdf_bytes: 52_428_800,
+              max_upload_bytes: 20_971_520,
+              provider_upload: {
+                supported: true,
+                available: true,
+                provider: 'archive_gateway',
+                provider_short_label: 'GA',
+                provider_display_label: 'Genome Archive',
+                reference_curie: 'ARCHIVE:101',
+                reference_source: 'imported',
+                eligible_groups: ['WB'],
+                default_group: 'WB',
+                default_checked: true,
+                unavailable_reason: null,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      useDocumentMock.mockReturnValue({
+        data: providerDocument,
+        isLoading: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      });
+
+      render(<DocumentDetailsDialog open documentId="doc-provider" onClose={vi.fn()} />);
+
+      const filesSection = screen.getByTestId('document-details-files-section');
+      const uploadButton = await within(filesSection).findByRole('button', { name: 'Upload file' });
+      await userEvent.click(uploadButton);
+
+      const uploadDialog = await screen.findByRole('dialog', { name: 'Upload supplemental file' });
+      expect(within(uploadDialog).getByText('provider.pdf')).toBeInTheDocument();
+      expect(
+        await within(uploadDialog).findByRole('checkbox', { name: 'Also save to GA (WB)' }),
+      ).toBeChecked();
+    });
   });
 });
