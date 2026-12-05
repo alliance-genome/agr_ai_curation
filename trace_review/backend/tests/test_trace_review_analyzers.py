@@ -251,6 +251,102 @@ class TraceReviewAnalyzerTests(unittest.TestCase):
         self.assertIsNone(by_type["allele_specialist"]["developer_context"])
         self.assertEqual(by_type["allele_specialist"]["developer_context_length"], 0)
 
+    def test_agent_context_surfaces_layout_u_developer_context_from_json_string_inputs(self):
+        trace = self._make_trace({})
+        observations = [
+            {
+                "id": "gen-sup-json",
+                "type": "GENERATION",
+                "startTime": "2026-12-05T00:00:01Z",
+                "model": "gpt-6.2-sol",
+                "metadata": {
+                    "instructions": "You are the supervisor routing flow steps.",
+                    "tools": [{"name": "ask_gene_specialist"}],
+                },
+                "input": json.dumps(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "Run flow."},
+                            {"role": "developer", "content": 'Loaded document name: "PaperB.pdf"'},
+                        ]
+                    }
+                ),
+            },
+            {
+                "id": "gen-spec-json-input-key",
+                "type": "GENERATION",
+                "startTime": "2026-12-05T00:00:02Z",
+                "model": "gpt-6.2-sol",
+                "metadata": {
+                    "instructions": "Static PDF document extractor instructions.",
+                    "tools": [{"name": "search_document"}],
+                },
+                "input": json.dumps(
+                    {
+                        "input": [
+                            {"role": "user", "content": "Extract genes."},
+                            {
+                                "role": "developer",
+                                "content": [
+                                    {
+                                        "type": "input_text",
+                                        "text": 'You are helping the user with the document: "PaperB.pdf"',
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                ),
+            },
+            {
+                "id": "gen-spec-json-list",
+                "type": "GENERATION",
+                "startTime": "2026-12-05T00:00:03Z",
+                "model": "gpt-6.2-sol",
+                "metadata": {
+                    "instructions": "Disease specialist instructions.",
+                    "tools": [{"name": "agr_curation_query"}],
+                },
+                "input": json.dumps(
+                    [
+                        {"role": "user", "content": "Check disease."},
+                        {"role": "developer", "content": "Disease ontology scope: DOID"},
+                    ]
+                ),
+            },
+            {
+                "id": "gen-malformed-json",
+                "type": "GENERATION",
+                "startTime": "2026-12-05T00:00:04Z",
+                "model": "gpt-6.1-sol",
+                "metadata": {
+                    "instructions": "Legacy allele validator instructions.",
+                    "tools": [{"name": "agr_curation_query"}],
+                },
+                "input": "not-valid-json{",
+            },
+        ]
+
+        result = AgentContextAnalyzer.analyze(trace, observations)
+
+        self.assertEqual(
+            result["supervisor"]["developer_context"],
+            'Loaded document name: "PaperB.pdf"',
+        )
+        self.assertGreater(result["supervisor"]["developer_context_length"], 0)
+
+        by_type = {spec["agent_type"]: spec for spec in result["specialists"]}
+        self.assertEqual(
+            by_type["pdf_specialist"]["developer_context"],
+            'You are helping the user with the document: "PaperB.pdf"',
+        )
+        self.assertEqual(
+            by_type["disease_specialist"]["developer_context"],
+            "Disease ontology scope: DOID",
+        )
+        self.assertIsNone(by_type["allele_specialist"]["developer_context"])
+        self.assertEqual(by_type["allele_specialist"]["developer_context_length"], 0)
+
     def _make_trace(self, output):
         return {
             "id": "trace-1234",

@@ -5,6 +5,7 @@ Extracts document section hierarchy from PDF specialist agent instructions.
 This analyzer parses the injected hierarchy information from PDF agent prompts
 to show how the document was structured for search/retrieval.
 """
+import json
 import re
 import logging
 from typing import Dict, List, Optional
@@ -15,6 +16,11 @@ logger = logging.getLogger(__name__)
 def extract_developer_texts(obs: Dict) -> List[str]:
     """Extract text from developer-role input messages (Layout U, v0.13.0+)."""
     obs_input = obs.get("input")
+    if isinstance(obs_input, str):
+        try:
+            obs_input = json.loads(obs_input)
+        except (json.JSONDecodeError, ValueError):
+            return []
     if isinstance(obs_input, dict):
         obs_input = obs_input.get("input") or obs_input.get("messages")
     if not isinstance(obs_input, list):

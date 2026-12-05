@@ -1,8 +1,9 @@
 """The paper outline in agent instructions, listed file by file (0.12.0)."""
 
+import json
 import unittest
 
-from src.analyzers.document_hierarchy import DocumentHierarchyAnalyzer
+from src.analyzers.document_hierarchy import DocumentHierarchyAnalyzer, extract_developer_texts
 
 OUTLINE = """You are helping the user with the document: "paper.pdf"
 
@@ -213,6 +214,79 @@ File 1 of 1: {name} (main paper, PDF, 1 chunks, chunks 0 to 0)
         self.assertEqual(result["document_name"], "paper.pdf")
         self.assertEqual(result["structure_type"], "hierarchy")
         self.assertEqual(result["top_level_sections"], ["Materials and Methods", "Results", "Sheet1"])
+
+    def test_extract_developer_texts_parses_json_string_inputs(self):
+        messages = [
+            {"role": "user", "content": "Extract genes."},
+            {"role": "developer", "content": "Primary developer context."},
+            {
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "Block developer context."}],
+            },
+        ]
+        expected = ["Primary developer context.", "Block developer context."]
+
+        for label, raw_input in (
+            ("json_dict_messages", json.dumps({"messages": messages})),
+            ("json_dict_input", json.dumps({"input": messages})),
+            ("json_list", json.dumps(messages)),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(extract_developer_texts({"input": raw_input}), expected)
+
+    def test_extract_developer_texts_returns_empty_for_malformed_or_non_collection_json_string(self):
+        for raw_input in ("not json at all", "{truncated", "", "null", "123", '"plain string"'):
+            with self.subTest(raw_input=raw_input):
+                self.assertEqual(extract_developer_texts({"input": raw_input}), [])
+
+    def test_layout_u_json_string_input_is_parsed_by_document_hierarchy_analyzer(self):
+        messages = [
+            {"role": "user", "content": "Extract genes from this paper."},
+            {"role": "developer", "content": OUTLINE},
+        ]
+        for label, raw_input in (
+            ("json_dict_messages", json.dumps({"messages": messages})),
+            ("json_dict_input", json.dumps({"input": messages})),
+            ("json_list", json.dumps(messages)),
+        ):
+            with self.subTest(case=label):
+                observations = [
+                    {
+                        "type": "GENERATION",
+                        "metadata": {
+                            "instructions": "Static PDF extractor instructions only.",
+                            "tools": [{"name": "read_section"}, {"name": "search_document"}],
+                        },
+                        "input": raw_input,
+                    }
+                ]
+                result = DocumentHierarchyAnalyzer.analyze({}, observations)
+
+                self.assertTrue(result["found"])
+                self.assertEqual(result["document_name"], "paper.pdf")
+                self.assertEqual(result["structure_type"], "hierarchy")
+                self.assertEqual(
+                    result["top_level_sections"],
+                    ["Materials and Methods", "Results", "Sheet1"],
+                )
+                self.assertEqual(result["chunk_count_total"], 3 + 2 + 19)
+                self.assertEqual(len(result["files"]), 2)
+
+    def test_malformed_json_string_input_does_not_fail_document_hierarchy_analyzer(self):
+        observations = [
+            {
+                "type": "GENERATION",
+                "metadata": {
+                    "instructions": "Static PDF extractor instructions only.",
+                    "tools": [{"name": "read_section"}],
+                },
+                "input": "{not-valid-json",
+            }
+        ]
+        result = DocumentHierarchyAnalyzer.analyze({}, observations)
+
+        self.assertFalse(result["found"])
+        self.assertEqual(result["files"], [])
 
 
 if __name__ == "__main__":
