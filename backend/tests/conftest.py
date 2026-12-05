@@ -135,6 +135,57 @@ def _reset_agent_loader_cache():
     agent_loader.reset_cache()
 
 
+def _reset_sentry_sdk_state() -> None:
+    """Restore Sentry SDK scopes to an inactive client if sentry_sdk was imported."""
+    sentry_sdk = sys.modules.get("sentry_sdk")
+    if sentry_sdk is not None:
+        closed_clients: set[int] = set()
+        for getter_name in ("get_current_scope", "get_isolation_scope", "get_global_scope"):
+            getter = getattr(sentry_sdk, getter_name, None)
+            if not callable(getter):
+                continue
+            scope = getter()
+            if scope is None:
+                continue
+            client = getattr(scope, "client", None)
+            if client is not None and id(client) not in closed_clients:
+                closed_clients.add(id(client))
+                is_active = getattr(client, "is_active", None)
+                close_client = getattr(client, "close", None)
+                if callable(is_active) and is_active() and callable(close_client):
+                    close_client(timeout=0)
+            set_client = getattr(scope, "set_client", None)
+            if callable(set_client):
+                set_client(None)
+            clear_scope = getattr(scope, "clear", None)
+            if callable(clear_scope):
+                clear_scope()
+            for attr in ("_event_processors", "_error_processors"):
+                processors = getattr(scope, attr, None)
+                if isinstance(processors, list):
+                    processors.clear()
+
+    sentry_mod = sys.modules.get("src.lib.observability.sentry")
+    if sentry_mod is not None:
+        reset_fn = getattr(sentry_mod, "_reset_sentry_for_tests", None)
+        if callable(reset_fn):
+            reset_fn()
+
+
+@pytest.fixture(autouse=True)
+def _reset_sentry_state():
+    """Prevent process-global Sentry SDK state from leaking between tests.
+
+    Tests that call ``sentry_sdk.init(...)`` (or tear down with a bare
+    ``sentry_sdk.init()``) leave an active process-global client with default
+    integrations such as ``FastApiIntegration`` attached, which leaks into
+    unrelated tests running later in the same xdist worker.
+    """
+    _reset_sentry_sdk_state()
+    yield
+    _reset_sentry_sdk_state()
+
+
 def _is_tcp_reachable(host: str, port: int, timeout: float = 0.4) -> bool:
     """Return True when a TCP endpoint is reachable within a short timeout."""
     try:

@@ -2101,6 +2101,9 @@ def initialize_sentry_if_configured() -> bool:
             "before_send": before_send,
             "before_send_transaction": before_send_transaction,
             "include_local_variables": False,
+            # Never read or buffer HTTP request bodies (e.g. multipart uploads)
+            # inside Starlette/FastAPI wrappers before endpoint checks run.
+            "max_request_body_size": "never",
             "send_default_pii": settings.send_default_pii,
             "integrations": [
                 # Explicit runtime helpers report sanitized 5xx HTTP failures; avoid
