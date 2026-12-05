@@ -1761,6 +1761,7 @@ def test_initialize_sentry_calls_sdk_with_safe_options(monkeypatch, caplog):
     assert init["before_send"] is sentry.before_send
     assert init["before_send_transaction"] is sentry.before_send_transaction
     assert init["include_local_variables"] is False
+    assert init["max_request_body_size"] == "never"
     assert init["send_default_pii"] is False
     assert len(init["integrations"]) == 3
     assert "stream_gen_ai_spans" not in init
@@ -2278,6 +2279,117 @@ def test_real_sentry_request_url_preserves_trace_id_path_parameter_without_query
             raise AssertionError("raw trace id was removed from Sentry event")
         if "token=secret" in repr(events[0]):
             raise AssertionError("query secret survived in Sentry event")
+        """
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
+def test_real_sentry_fastapi_integration_does_not_parse_multipart_upload_before_preflight():
+    """Real initialize_sentry_if_configured() must not invoke request.form() on upload rejections."""
+
+    pytest.importorskip("sentry_sdk")
+    script = textwrap.dedent(
+        """
+        import os
+        from types import SimpleNamespace
+        from uuid import uuid4
+
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+        import sentry_sdk
+        from sentry_sdk.integrations.fastapi import FastApiIntegration
+        from sentry_sdk.integrations.starlette import StarletteIntegration
+
+        from src.api import documents as documents_api
+        from src.lib.document_files import supplement_upload as upload_mod
+        from src.lib.observability import sentry
+
+        events = []
+        real_init = sentry_sdk.init
+
+        def _init_with_memory_transport(**kwargs):
+            return real_init(**kwargs, transport=events.append)
+
+        sentry_sdk.init = _init_with_memory_transport
+        os.environ["SENTRY_DSN"] = "http://public@example.invalid/1"
+        os.environ["SENTRY_ALLOW_INSECURE_DSN"] = "true"
+
+        assert sentry.initialize_sentry_if_configured() is True
+        client_obj = sentry_sdk.get_client()
+        assert client_obj.get_integration(FastApiIntegration) is not None
+        assert client_obj.get_integration(StarletteIntegration) is not None
+        assert client_obj.options["max_request_body_size"] == "never"
+
+        app = FastAPI()
+        app.include_router(documents_api.router, prefix="/api")
+
+        async def _provision(_principal):
+            return SimpleNamespace(id=7, auth_sub="user-sub-7")
+
+        documents_api.provision_user_async = _provision
+        app.dependency_overrides[documents_api.get_auth_dependency().dependency] = lambda: {
+            "sub": "user-sub-7",
+            "email": "curator@example.org",
+        }
+
+        form_calls = []
+        body_calls = []
+
+        async def _fail_if_form_parsed(self, **_kwargs):
+            form_calls.append(True)
+            raise AssertionError("request.form() must not be called by Sentry or preflight")
+
+        async def _fail_if_body_read(self):
+            body_calls.append(True)
+            raise AssertionError("request.body() must not be called by Sentry or preflight")
+
+        documents_api.Request.form = _fail_if_form_parsed
+        documents_api.Request.body = _fail_if_body_read
+
+        client = TestClient(app)
+        doc_id = uuid4()
+        payload = {"file": ("Table_S1.csv", b"col_a,col_b\\n1,2\\n", "text/csv")}
+
+        def _not_found(*_args, **_kwargs):
+            raise HTTPException(status_code=404, detail="Document not found")
+
+        upload_mod._load_paper_upload_snapshot = _not_found
+        resp_404 = client.post(
+            f"/api/weaviate/documents/{doc_id}/files/upload",
+            files=payload,
+        )
+        assert resp_404.status_code == 404, resp_404.text
+        assert form_calls == []
+        assert body_calls == []
+
+        upload_mod._load_paper_upload_snapshot = lambda *_a, **_kw: upload_mod._PaperUploadSnapshot(
+            status="processing",
+            filename="paper.pdf",
+            live_file_count=1,
+            ready_text_bytes=100,
+            reference_curie=None,
+            reference_source=None,
+            reference_provider=None,
+            live_provider_file_ids=frozenset(),
+            removed_provider_file_ids=frozenset(),
+            has_active_job=False,
+        )
+        resp_409 = client.post(
+            f"/api/weaviate/documents/{doc_id}/files/upload",
+            files=payload,
+        )
+        assert resp_409.status_code == 409, resp_409.text
+        assert resp_409.json()["detail"]["code"] == "paper_not_completed"
+        assert form_calls == []
+        assert body_calls == []
         """
     )
 
