@@ -43,6 +43,7 @@ from agr_ai_curation_alliance.domain_packs.phenotype import (
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
     TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
+    TopicTagAbcSubmissionAdapter,
 )
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag.export import TopicTagExportAdapter
 from src.lib.curation_adapters.reference import (
@@ -84,6 +85,7 @@ _DOMAIN_SUBMISSION_TRANSPORTS = {
     "disease": DiseaseAnnotationSubmissionBlockerAdapter,
     "gene_expression": GeneExpressionSubmissionAdapter,
     "phenotype": PhenotypeAnnotationSubmissionBlockerAdapter,
+    TOPIC_ENTITY_TAG_ADAPTER_KEY: TopicTagAbcSubmissionAdapter,
 }
 _DOMAIN_ENVELOPE_VALIDATORS = {
     "disease": validate_disease_envelope,

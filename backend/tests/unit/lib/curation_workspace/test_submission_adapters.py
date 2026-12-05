@@ -10,10 +10,13 @@ from src.lib.curation_workspace.submission_adapters import (
     READ_ONLY_HANDOFF_WARNING,
     ReadOnlyHandoffSubmissionAdapter,
     SubmissionAdapterRegistry,
+    SubmissionAuthContext,
+    SubmissionReadinessResult,
     SubmissionTransportError,
     SubmissionTransportResult,
     build_default_submission_adapter_registry,
     coerce_submission_transport_result,
+    normalize_submission_readiness_result,
     normalize_submission_transport_result,
 )
 from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
@@ -46,7 +49,9 @@ class _ExampleReadOnlyHandoffAdapter(ReadOnlyHandoffSubmissionAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        _ = auth_context
         return self.build_read_only_handoff_result(
             payload=payload,
             idempotency_key=idempotency_key,
@@ -186,3 +191,36 @@ def test_submission_adapter_rejects_unsupported_target_key():
         )
 
     assert "does not support target" in str(exc.value)
+
+
+def test_submission_auth_context_never_exposes_bearer_token_in_repr_or_str():
+    secret = "eyJhbGciOiJSUzI1NiJ9.super-secret-token-value.sig"
+    ctx = SubmissionAuthContext(bearer_token=f"  {secret}  ")
+
+    assert ctx.has_bearer_token is True
+    assert ctx.bearer_token == secret
+    assert secret not in repr(ctx)
+    assert secret not in str(ctx)
+    assert repr(ctx) == "SubmissionAuthContext(bearer_token='[REDACTED]')"
+
+    empty = SubmissionAuthContext(bearer_token="   ")
+    assert empty.has_bearer_token is False
+    assert empty.bearer_token is None
+    assert repr(empty) == "SubmissionAuthContext(bearer_token=None)"
+
+
+def test_submission_adapter_default_check_readiness_and_normalization():
+    adapter = NoOpSubmissionAdapter(target_key="submit.target")
+    readiness = adapter.check_readiness(payload=_payload(target_key="submit.target"))
+
+    assert readiness == SubmissionReadinessResult(ready=True)
+
+    normalized = normalize_submission_readiness_result(
+        validation_errors=[" first ", "first", "second"],
+        warnings=[" warn ", "warn"],
+        response_message="  Blocked.  ",
+    )
+    assert normalized.ready is False
+    assert normalized.validation_errors == ("first", "second")
+    assert normalized.warnings == ("warn",)
+    assert normalized.response_message == "Blocked."

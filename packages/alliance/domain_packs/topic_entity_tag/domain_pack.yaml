@@ -2,7 +2,7 @@ pack_id: agr.alliance.topic_entity_tag
 display_name: Topic Entity Tag Proposal Domain Pack
 version: 0.1.0
 metadata_api_version: 1.0.0
-description: Review-only paper-level topic tag proposals that use ABC's own topic-entity-tag fields.
+description: Paper-level topic tag proposals that use ABC's own topic-entity-tag fields for curator review and guarded ABC submission.
 status: in_development
 enum_definitions:
   - enum_id: TopicEntityTagTopic
@@ -49,7 +49,7 @@ object_definitions:
     model_ref: TopicEntityTagPayload
     definition_state: in_development
     definition_notes:
-      - Review-only proposal for a curator to sign off. Nothing here writes to ABC.
+      - Proposal for a curator to review and sign off before guarded submission to ABC.
     metadata:
       object_role: curatable_unit
       # The absence of data for a topic cannot be quoted from a paper.

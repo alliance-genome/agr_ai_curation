@@ -58,6 +58,15 @@ from agr_ai_curation_alliance.domain_packs.phenotype import (  # noqa: E402
     PhenotypeAnnotationSubmissionBlockerAdapter,
     build_phenotype_annotation_export_payload,
 )
+from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (  # noqa: E402
+    TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
+    TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+    TOPIC_ENTITY_TAG_ADAPTER_KEY,
+    TopicTagAbcSubmissionAdapter,
+)
+from agr_ai_curation_alliance.domain_packs.topic_entity_tag.export import (  # noqa: E402
+    TopicTagExportAdapter,
+)
 
 
 FIXTURE_PATH = (
@@ -159,6 +168,10 @@ def test_alliance_default_registries_expose_domain_export_and_submission_adapter
         GeneExpressionExportAdapter,
     )
     assert isinstance(
+        export_registry.require(TOPIC_ENTITY_TAG_ADAPTER_KEY),
+        TopicTagExportAdapter,
+    )
+    assert isinstance(
         submission_registry.require(ALLELE_ASSOCIATION_SUBMISSION_TARGET_KEY),
         AllelePaperEvidenceSubmissionAdapter,
     )
@@ -173,6 +186,10 @@ def test_alliance_default_registries_expose_domain_export_and_submission_adapter
     assert isinstance(
         submission_registry.require(GENE_EXPRESSION_TARGET_KEY),
         GeneExpressionSubmissionAdapter,
+    )
+    assert isinstance(
+        submission_registry.require(TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY),
+        TopicTagAbcSubmissionAdapter,
     )
 
 
@@ -807,3 +824,62 @@ def test_topic_tag_exports_resolve_evidence_within_each_accepted_envelope():
     envelopes[1]["metadata"]["evidence_records"].clear()
     with pytest.raises(ValueError, match="missing"):
         export()
+
+
+def test_topic_tag_direct_submit_payload_strips_non_abc_fields_and_blank_notes():
+    adapter = build_default_export_adapter_registry().require(TOPIC_ENTITY_TAG_ADAPTER_KEY)
+    context = {
+        "session_id": "session-1",
+        "document": {
+            "document_id": "doc-1",
+            "title": "Expression study",
+            "reference_curie": "AGRKB:101000000055784",
+        },
+        "candidate_count": 1,
+        "candidate_ids": ["tag-1"],
+        "domain_envelopes": [],
+        "domain_envelope_candidates": [
+            {
+                "candidate_id": "tag-1",
+                "envelope_id": "env-1",
+                "payload": {
+                    "topic": "ATP:0000041",
+                    "topic_name": "gene expression in wild type",
+                    "mod_abbreviation": "WB",
+                    "negated": False,
+                    "note": "   ",
+                    "rationale": "Internal agent rationale",
+                    "data_context": "should-not-pass",
+                    "created_by": "should-not-pass",
+                    "updated_by": "should-not-pass",
+                    "confidence_level": "high",
+                    "confidence_score": 0.99,
+                },
+                "object": {},
+            }
+        ],
+    }
+
+    payload = adapter.build_submission_payload(
+        mode=SubmissionMode.DIRECT_SUBMIT,
+        target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        payload_context=context,
+    )
+
+    assert payload.mode == SubmissionMode.DIRECT_SUBMIT
+    assert payload.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
+    assert payload.payload_json == {
+        "schema_version": 1,
+        "bundle_type": TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
+        "adapter_key": TOPIC_ENTITY_TAG_ADAPTER_KEY,
+        "target_key": TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        "session_id": "session-1",
+        "reference_curie": "AGRKB:101000000055784",
+        "tags": [
+            {
+                "topic": "ATP:0000041",
+                "mod_abbreviation": "WB",
+                "negated": False,
+            }
+        ],
+    }

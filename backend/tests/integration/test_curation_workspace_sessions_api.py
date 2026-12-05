@@ -1689,11 +1689,11 @@ def test_reused_submission_key_rejects_changed_draft_intent(
         def __init__(self) -> None:
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             return {"status": "accepted", "external_reference": "target:one"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("A terminal accepted submission is not reconciled")
 
     adapter = CountingAdapter()
@@ -1764,13 +1764,13 @@ def test_concurrent_duplicate_submission_requests_invoke_mutation_once(
             self._lock = Lock()
             self._reconcile_started = Event()
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             with self._lock:
                 self.submit_calls += 1
             self._reconcile_started.wait(timeout=5)
             return {"status": "accepted", "external_reference": "target:one"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             with self._lock:
                 self.reconcile_calls += 1
             self._reconcile_started.set()

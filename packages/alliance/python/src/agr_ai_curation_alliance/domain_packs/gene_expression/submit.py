@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from src.lib.curation_workspace.submission_adapters.base import (
+    SubmissionAuthContext,
     SubmissionTransportResult,
     normalize_submission_transport_result,
 )
@@ -38,7 +39,9 @@ class GeneExpressionSubmissionAdapter(ReadOnlyHandoffSubmissionAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        _ = auth_context
         payload_json = _payload_mapping(payload.payload_json)
         annotations = _annotation_payloads(payload_json)
         validation_errors = _payload_validation_errors(payload, payload_json, annotations)

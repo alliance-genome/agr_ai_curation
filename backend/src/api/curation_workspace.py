@@ -63,6 +63,8 @@ from src.lib.curation_workspace.saved_view_service import (
     delete_saved_view as delete_saved_view_record,
     list_saved_views as list_saved_view_records,
 )
+from src.lib.curation_workspace.submission_adapters import SubmissionAuthContext
+from src.lib.document_sources.access import extract_curator_token
 from src.lib.http_errors import raise_sanitized_http_exception
 from src.lib.pdf_jobs.upload_intake_service import external_document_source_import_enabled
 from src.lib.group_rules import get_groups_from_provider_groups
@@ -1304,6 +1306,15 @@ async def post_bulk_accept(
     )
 
 
+def _submission_auth_context(
+    http_request: Request | None,
+    user: dict[str, Any],
+) -> SubmissionAuthContext:
+    return SubmissionAuthContext(
+        bearer_token=extract_curator_token(http_request, user),
+    )
+
+
 @router.post(
     "/sessions/{session_id}/submission-preview",
     dependencies=[Depends(owned_session_in_path)],
@@ -1312,13 +1323,22 @@ async def post_bulk_accept(
 async def post_submission_preview(
     session_id: UUID,
     request: CurationSubmissionPreviewRequest,
+    http_request: Request,
     user: dict = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> CurationSubmissionPreviewResponse:
     await provision_user_async(principal_from_claims(user))
-    return _run_curation_mutation(
+    auth_context = _submission_auth_context(http_request, user)
+    return await run_in_threadpool(
+        _run_curation_mutation,
         db,
-        lambda: submission_preview(db, session_id, request, actor_claims=user),
+        lambda: submission_preview(
+            db,
+            session_id,
+            request,
+            actor_claims=user,
+            auth_context=auth_context,
+        ),
     )
 
 
@@ -1330,18 +1350,22 @@ async def post_submission_preview(
 async def post_submission_execute(
     session_id: UUID,
     request: CurationSubmissionExecuteRequest,
+    http_request: Request,
     user: dict = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> CurationSubmissionExecuteResponse:
     await provision_user_async(principal_from_claims(user))
     _require_current_user_id(user)
-    return _run_curation_mutation(
+    auth_context = _submission_auth_context(http_request, user)
+    return await run_in_threadpool(
+        _run_curation_mutation,
         db,
         lambda: execute_submission(
             db,
             session_id,
             request,
             actor_claims=user,
+            auth_context=auth_context,
         ),
     )
 
@@ -1355,12 +1379,15 @@ async def post_submission_retry(
     session_id: UUID,
     submission_id: UUID,
     request: CurationSubmissionRetryRequest,
+    http_request: Request,
     user: dict = get_auth_dependency(),
     db: Session = Depends(get_db),
 ) -> CurationSubmissionRetryResponse:
     await provision_user_async(principal_from_claims(user))
     _require_current_user_id(user)
-    return _run_curation_mutation(
+    auth_context = _submission_auth_context(http_request, user)
+    return await run_in_threadpool(
+        _run_curation_mutation,
         db,
         lambda: retry_submission(
             db,
@@ -1368,6 +1395,7 @@ async def post_submission_retry(
             submission_id,
             request,
             actor_claims=user,
+            auth_context=auth_context,
         ),
     )
 

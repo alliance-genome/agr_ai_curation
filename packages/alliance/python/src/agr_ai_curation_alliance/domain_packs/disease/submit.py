@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from src.lib.curation_workspace.submission_adapters.base import (
+    SubmissionAuthContext,
     SubmissionTransportAdapter,
     SubmissionTransportResult,
 )
@@ -41,7 +42,9 @@ class DiseaseAnnotationSubmissionBlockerAdapter(SubmissionTransportAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        _ = idempotency_key, auth_context
         return blocked_submission_result(
             payload=payload,
             domain_label="Disease annotation",

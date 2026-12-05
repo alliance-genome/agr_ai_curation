@@ -6,6 +6,7 @@ from typing import Sequence
 
 from src.lib.curation_workspace.export_adapters import DEFAULT_JSON_BUNDLE_TARGET_KEY
 from src.lib.curation_workspace.submission_adapters.base import (
+    SubmissionAuthContext,
     SubmissionTransportAdapter,
     SubmissionTransportResult,
     normalize_submission_transport_result,
@@ -44,7 +45,9 @@ class NoOpSubmissionAdapter(SubmissionTransportAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        _ = auth_context
         if self._error is not None:
             raise self._error
 
@@ -78,10 +81,15 @@ class NoOpSubmissionAdapter(SubmissionTransportAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
         """The deterministic no-op target can always recover its prior result."""
 
-        return self._submit(payload=payload, idempotency_key=idempotency_key)
+        return self._submit(
+            payload=payload,
+            idempotency_key=idempotency_key,
+            auth_context=auth_context,
+        )
 
 
 def _default_response_message(

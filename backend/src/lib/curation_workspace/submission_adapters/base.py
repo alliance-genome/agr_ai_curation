@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
@@ -12,6 +12,7 @@ from src.schemas.curation_workspace import (
     SubmissionPayloadContract,
     SubmissionTargetKey,
 )
+from src.schemas.domain_envelope import DefinitionState
 
 
 DIRECT_SUBMISSION_RESULT_STATUSES = frozenset(
@@ -24,6 +25,46 @@ DIRECT_SUBMISSION_RESULT_STATUSES = frozenset(
         CurationSubmissionStatus.FAILED,
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SubmissionAuthContext:
+    """Ephemeral, request-scoped credentials for downstream submission transports.
+
+    The raw bearer token exists only in memory for the current request and must
+    never be persisted, serialized, logged, or returned in HTTP responses.
+    """
+
+    bearer_token: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        normalized = (self.bearer_token or "").strip() or None
+        object.__setattr__(self, "bearer_token", normalized)
+
+    @property
+    def has_bearer_token(self) -> bool:
+        """Return whether a non-empty bearer token is attached to this context."""
+
+        return self.bearer_token is not None
+
+    def __repr__(self) -> str:
+        if self.has_bearer_token:
+            return "SubmissionAuthContext(bearer_token='[REDACTED]')"
+        return "SubmissionAuthContext(bearer_token=None)"
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+@dataclass(frozen=True)
+class SubmissionReadinessResult:
+    """Normalized pre-flight readiness check returned by a submission transport."""
+
+    ready: bool = True
+    validation_errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    response_message: str | None = None
+    submission_state: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -85,6 +126,7 @@ class SubmissionTransportAdapter(ABC):
 
     transport_key: str
     supported_target_keys: Sequence[SubmissionTargetKey]
+    supported_object_states: Sequence[DefinitionState] = (DefinitionState.STABLE,)
 
     def __init__(
         self,
@@ -95,17 +137,40 @@ class SubmissionTransportAdapter(ABC):
         self.transport_key = transport_key
         self.supported_target_keys = tuple(supported_target_keys)
 
+    def check_readiness(
+        self,
+        *,
+        payload: SubmissionPayloadContract,
+        auth_context: SubmissionAuthContext | None = None,
+    ) -> SubmissionReadinessResult:
+        """Run adapter-specific pre-flight checks without mutating downstream state."""
+
+        self._validate_target_key(payload.target_key)
+        result = self._check_readiness(payload=payload, auth_context=auth_context)
+        return normalize_submission_readiness_result(
+            ready=result.ready,
+            validation_errors=result.validation_errors,
+            warnings=result.warnings,
+            response_message=result.response_message,
+            submission_state=result.submission_state,
+        )
+
     def submit(
         self,
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
         """Deliver one mutation using the caller's stable request identity."""
 
         self._validate_target_key(payload.target_key)
         return coerce_submission_transport_result(
-            self._submit(payload=payload, idempotency_key=idempotency_key)
+            self._submit(
+                payload=payload,
+                idempotency_key=idempotency_key,
+                auth_context=auth_context,
+            )
         )
 
     def reconcile(
@@ -113,6 +178,7 @@ class SubmissionTransportAdapter(ABC):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult | None:
         """Read a prior mutation outcome without issuing another mutation.
 
@@ -121,7 +187,11 @@ class SubmissionTransportAdapter(ABC):
         """
 
         self._validate_target_key(payload.target_key)
-        result = self._reconcile(payload=payload, idempotency_key=idempotency_key)
+        result = self._reconcile(
+            payload=payload,
+            idempotency_key=idempotency_key,
+            auth_context=auth_context,
+        )
         return None if result is None else coerce_submission_transport_result(result)
 
     def _validate_target_key(self, target_key: SubmissionTargetKey) -> None:
@@ -132,12 +202,24 @@ class SubmissionTransportAdapter(ABC):
                 f"'{target_key}'. Supported targets: {supported_targets}"
             )
 
+    def _check_readiness(
+        self,
+        *,
+        payload: SubmissionPayloadContract,
+        auth_context: SubmissionAuthContext | None = None,
+    ) -> SubmissionReadinessResult:
+        """Return pre-flight readiness errors/warnings for this transport target."""
+
+        _ = payload, auth_context
+        return SubmissionReadinessResult(ready=True)
+
     @abstractmethod
     def _submit(
         self,
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult | Mapping[str, Any]:
         """Deliver one submission payload to an external system."""
 
@@ -146,10 +228,38 @@ class SubmissionTransportAdapter(ABC):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult | Mapping[str, Any] | None:
         """Read a prior result by stable key when the target supports it."""
 
+        _ = payload, idempotency_key, auth_context
         return None
+
+
+def normalize_submission_readiness_result(
+    *,
+    ready: bool | None = None,
+    validation_errors: Sequence[str] = (),
+    warnings: Sequence[str] = (),
+    response_message: str | None = None,
+    submission_state: Mapping[str, Any] | None = None,
+) -> SubmissionReadinessResult:
+    """Normalize one adapter readiness outcome into the shared contract."""
+
+    normalized_errors = tuple(_dedupe_preserve_order(validation_errors))
+    normalized_warnings = tuple(_dedupe_preserve_order(warnings))
+    effective_ready = (
+        not normalized_errors
+        if ready is None
+        else bool(ready) and not normalized_errors
+    )
+    return SubmissionReadinessResult(
+        ready=effective_ready,
+        validation_errors=normalized_errors,
+        warnings=normalized_warnings,
+        response_message=_normalize_optional_string(response_message),
+        submission_state=_normalize_mapping(submission_state, field_name="submission_state"),
+    )
 
 
 def coerce_submission_transport_result(

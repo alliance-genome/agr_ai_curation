@@ -85,10 +85,12 @@ def _coerce_group_values(value: object) -> tuple[str, ...]:
     return ()
 
 
-def _extract_curator_token(
+def extract_curator_token(
     request: Request | None,
     user_claims: Mapping[str, Any],
 ) -> str | None:
+    """Return the validated browser curator token for the current request, if any."""
+
     if request is None:
         return None
     if _claims_allow_cookie_token(user_claims):
@@ -100,6 +102,9 @@ def _extract_curator_token(
         if token:
             return token
     return None
+
+
+_extract_curator_token = extract_curator_token
 
 
 def _claims_allow_cookie_token(user_claims: Mapping[str, Any]) -> bool:

@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from src.lib.curation_workspace.submission_adapters.base import (
+    SubmissionAuthContext,
     SubmissionTransportResult,
     normalize_submission_transport_result,
 )
@@ -85,7 +86,9 @@ class AllelePaperEvidenceSubmissionAdapter(ReadOnlyHandoffSubmissionAdapter):
         *,
         payload: SubmissionPayloadContract,
         idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        _ = auth_context
         payload_json = (
             payload.payload_json if isinstance(payload.payload_json, Mapping) else {}
         )

@@ -15,6 +15,10 @@ TOPIC_ENTITY_TAG_OBJECT_ROLE = "curatable_unit"
 TOPIC_ENTITY_TAG_MATERIALIZER_ID = "topic_entity_tag.builder_materializer.v1"
 TOPIC_ENTITY_TAG_PENDING_REF_ID = "topic-entity-tag-1"
 
+TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY = "abc_topic_entity_tag_validate"
+TOPIC_ENTITY_TAG_ABC_TRANSPORT_KEY = "alliance_topic_entity_tag_abc_submission"
+TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE = "alliance_topic_entity_tag_abc_validate"
+
 TOPIC_ENTITY_TAG_TOPIC = "ATP:0000041"
 TOPIC_ENTITY_TAG_TOPIC_NAME = "gene expression in wild type"
 
@@ -32,12 +36,15 @@ TOPIC_ENTITY_TAG_SCHEMA_URI = (
 )
 
 TOPIC_ENTITY_TAG_DEFINITION_NOTES = (
-    "Review-only proposal for a curator to sign off. Nothing here writes to ABC.",
+    "Proposal for a curator to review and sign off before guarded submission to ABC.",
 )
 
 __all__ = [
     "ABC_LITERATURE_SERVICE_COMMIT",
     "ATP_ONTOLOGY_COMMIT",
+    "TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE",
+    "TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY",
+    "TOPIC_ENTITY_TAG_ABC_TRANSPORT_KEY",
     "TOPIC_ENTITY_TAG_ADAPTER_KEY",
     "TOPIC_ENTITY_TAG_DEFINITION_NOTES",
     "TOPIC_ENTITY_TAG_DOMAIN_PACK_ID",
