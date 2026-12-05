@@ -241,7 +241,11 @@ def validate_config(
         errors, weaviate_env, "weaviate", "AUTHENTICATION_APIKEY_ENABLED", True
     )
 
-    for key in ("AUTHENTICATION_APIKEY_ALLOWED_KEYS", "AUTHORIZATION_ADMINLIST_USERS"):
+    for key in (
+        "AUTHENTICATION_APIKEY_ALLOWED_KEYS",
+        "AUTHENTICATION_APIKEY_USERS",
+        "AUTHORIZATION_ADMINLIST_USERS",
+    ):
         value = str(weaviate_env.get(key, "")).strip()
         if not value or "change_me" in value.lower():
             errors.append(f"weaviate.{key} must be configured with a non-placeholder value")

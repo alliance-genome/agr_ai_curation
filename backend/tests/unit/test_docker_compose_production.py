@@ -966,6 +966,7 @@ def _safe_rendered_config(*, include_local_s3: bool = False) -> dict:
         "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED": "false",
         "AUTHENTICATION_APIKEY_ENABLED": "true",
         "AUTHENTICATION_APIKEY_ALLOWED_KEYS": "test-production-key",
+        "AUTHENTICATION_APIKEY_USERS": "curation-backend",
         "AUTHORIZATION_ADMINLIST_USERS": "curation-backend",
     }
     if include_local_s3:
@@ -1140,6 +1141,18 @@ def test_runtime_preflight_allows_explicit_sentry_operational_overrides():
             "weaviate.AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED",
         ),
         (
+            "weaviate",
+            "AUTHENTICATION_APIKEY_USERS",
+            "",
+            "weaviate.AUTHENTICATION_APIKEY_USERS",
+        ),
+        (
+            "weaviate",
+            "AUTHENTICATION_APIKEY_USERS",
+            "change_me",
+            "weaviate.AUTHENTICATION_APIKEY_USERS",
+        ),
+        (
             "backend",
             "SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS",
             "20000",
@@ -1163,6 +1176,31 @@ def test_effective_production_contract_rejects_unsafe_environment_values(
         for error in production_preflight.validate_config(
             config, enforce_operational_defaults=True
         )
+    )
+
+
+def test_production_weaviate_apikey_users_matches_user_setting_and_preflight():
+    weaviate_env = _load_compose()["services"]["weaviate"]["environment"]
+
+    assert weaviate_env["AUTHENTICATION_APIKEY_ENABLED"] == "true"
+    assert weaviate_env["AUTHENTICATION_APIKEY_USERS"] == "${WEAVIATE_API_KEY_USER:-curation-backend}"
+    assert weaviate_env["AUTHORIZATION_ADMINLIST_USERS"] == "${WEAVIATE_API_KEY_USER:-curation-backend}"
+    assert _load_env_assignments(ENV_TEMPLATE_PATH)["WEAVIATE_API_KEY_USER"] == "curation-backend"
+
+    override_config = _safe_rendered_config()
+    override_config["services"]["weaviate"]["environment"]["AUTHENTICATION_APIKEY_USERS"] = (
+        "custom-weaviate-user"
+    )
+    override_config["services"]["weaviate"]["environment"]["AUTHORIZATION_ADMINLIST_USERS"] = (
+        "custom-weaviate-user"
+    )
+    assert production_preflight.validate_config(override_config) == []
+
+    missing_users_config = _safe_rendered_config()
+    missing_users_config["services"]["weaviate"]["environment"].pop("AUTHENTICATION_APIKEY_USERS")
+    assert (
+        "weaviate.AUTHENTICATION_APIKEY_USERS must be configured with a non-placeholder value"
+        in production_preflight.validate_config(missing_users_config)
     )
 
 

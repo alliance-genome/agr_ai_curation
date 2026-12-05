@@ -500,7 +500,7 @@ PY
 
 docker compose --env-file "${env_file}" -f "${compose_file}" config --format json >"${rendered_file}"
 prod_host_override_file="${temp_dir}/rendered-host-overrides.json"
-env "${host_overrides[@]}" ADMIN_EMAILS=prod-override@example.org docker compose --env-file "${env_file}" -f "${compose_file}" \
+env "${host_overrides[@]}" ADMIN_EMAILS=prod-override@example.org WEAVIATE_API_KEY_USER=custom-weaviate-user docker compose --env-file "${env_file}" -f "${compose_file}" \
   config --format json >"${prod_host_override_file}"
 # Exercise the same validator with deterministic image metadata while the
 # installer tests cover its real image-inspection invocation.
@@ -587,7 +587,11 @@ assert str(frontend_env["VITE_PDF_PROGRESS_CONNECT_TIMEOUT_MS"]) == "8000"
 assert str(frontend_env["VITE_PDF_PROGRESS_TIMEOUT_MS"]) == "7200000"
 assert str(frontend_env["VITE_PDF_PROGRESS_POLL_INTERVAL_MS"]) == "2000"
 assert frontend_env["VITE_BENCHMARK_PORTAL_URL"] == "https://benchmark.example.org"
+assert weaviate_env["AUTHENTICATION_APIKEY_USERS"] == "curation-backend"
 assert weaviate_env["AUTHORIZATION_ADMINLIST_USERS"] == "curation-backend"
+override_weaviate_env = override_services["weaviate"]["environment"]
+assert override_weaviate_env["AUTHENTICATION_APIKEY_USERS"] == "custom-weaviate-user"
+assert override_weaviate_env["AUTHORIZATION_ADMINLIST_USERS"] == "custom-weaviate-user"
 assert "backup-filesystem" in str(weaviate_env["ENABLE_MODULES"]).split(",")
 assert weaviate_env["BACKUP_FILESYSTEM_PATH"] == "/var/lib/weaviate-backups"
 backup_mounts = [
@@ -817,6 +821,7 @@ assert_rejected_with "${unsafe_environment}" "${frontend_build_metadata_file}" \
   'weaviate.AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED' \
   'weaviate.AUTHENTICATION_APIKEY_ENABLED' \
   'weaviate.AUTHENTICATION_APIKEY_ALLOWED_KEYS' \
+  'weaviate.AUTHENTICATION_APIKEY_USERS' \
   'weaviate.AUTHORIZATION_ADMINLIST_USERS'
 
 unsafe_images="${temp_dir}/unsafe-images-and-ports.json"
