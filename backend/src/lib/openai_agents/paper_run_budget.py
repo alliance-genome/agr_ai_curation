@@ -18,10 +18,7 @@ import threading
 import time
 from typing import Any, Literal, ParamSpec, TypeVar
 
-from agr_cost_pricing import matching_definition
-
 from src.lib.cost_ledger.facts import TokenUsage
-from src.lib.cost_ledger.pricing import load_snapshot, value_usage
 from src.lib.observability.runtime import report_runtime_exception
 
 logger = logging.getLogger(__name__)
@@ -32,6 +29,27 @@ _UNSET = object()
 _PRICING_SNAPSHOT_CACHE_LOCK = threading.Lock()
 _PRICING_SNAPSHOT_CACHE: dict[str, dict[str, Any]] = {}
 _SENTRY_FALLBACK_LOCK = threading.Lock()
+
+
+def matching_definition(*args: Any, **kwargs: Any) -> Any:
+    """Lazily import ``agr_cost_pricing.matching_definition`` on first pricing use."""
+    from agr_cost_pricing import matching_definition as _matching_definition
+
+    return _matching_definition(*args, **kwargs)
+
+
+def load_snapshot(*args: Any, **kwargs: Any) -> Any:
+    """Lazily import ``src.lib.cost_ledger.pricing.load_snapshot`` on first pricing use."""
+    from src.lib.cost_ledger.pricing import load_snapshot as _load_snapshot
+
+    return _load_snapshot(*args, **kwargs)
+
+
+def value_usage(*args: Any, **kwargs: Any) -> Any:
+    """Lazily import ``src.lib.cost_ledger.pricing.value_usage`` on first pricing use."""
+    from src.lib.cost_ledger.pricing import value_usage as _value_usage
+
+    return _value_usage(*args, **kwargs)
 
 
 def clear_pricing_snapshot_cache() -> None:

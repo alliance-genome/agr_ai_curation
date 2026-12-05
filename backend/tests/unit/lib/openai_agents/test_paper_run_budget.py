@@ -6,6 +6,8 @@ import asyncio
 from datetime import datetime, timezone
 from decimal import Decimal
 import logging
+import os
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
@@ -1601,3 +1603,87 @@ async def test_sdk_producer_terminates_without_hang_when_budget_already_tripped(
 
 async def _collect_async_gen(gen):
     return [item async for item in gen]
+
+
+def test_pricing_imports_are_lazy_for_isolated_package_venvs():
+    """Isolated package venvs without agr_cost_pricing must import cleanly."""
+    script = """
+import importlib
+import importlib.abc
+import sys
+
+
+class _BlockAgrCostPricing(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "agr_cost_pricing" or fullname.startswith("agr_cost_pricing."):
+            raise ModuleNotFoundError(
+                f"No module named '{fullname}'",
+                name=fullname,
+            )
+        return None
+
+
+sys.meta_path.insert(0, _BlockAgrCostPricing())
+
+for module_name in (
+    "src.lib.openai_agents.paper_run_budget",
+    "src.lib.domain_packs.validator_dispatch",
+    "agr_ai_curation_alliance.tools.agr_curation",
+):
+    importlib.import_module(module_name)
+
+assert "agr_cost_pricing" not in sys.modules
+assert "src.lib.cost_ledger.pricing" not in sys.modules
+"""
+    from pathlib import Path
+
+    alliance_src = str(
+        Path(__file__).resolve().parents[5] / "packages" / "alliance" / "python" / "src"
+    )
+    pythonpath_entries = [entry for entry in sys.path if entry]
+    if alliance_src not in pythonpath_entries:
+        pythonpath_entries.append(alliance_src)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Expected clean import without agr_cost_pricing.\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+
+    # When agr_cost_pricing is installed (backend runtime), lazy pricing wrappers
+    # resolve and operate identically to the underlying functions.
+    snapshot = _synthetic_pricing_snapshot(
+        input_price_per_token="0.001",
+        output_price_per_token="0.002",
+    )
+    matched = budget_module.matching_definition(
+        snapshot["providers"]["openai"],
+        "gpt-test",
+        "2026-01-01T00:00:00Z",
+    )
+    assert matched is not None
+    assert matched["id"] == "openai:gpt-test"
+
+    valuation = budget_module.value_usage(
+        TokenUsage(
+            input_tokens=1000,
+            output_tokens=500,
+            total_tokens=1500,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            reasoning_tokens=0,
+        ),
+        provider="openai",
+        model="gpt-test",
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        snapshot=snapshot,
+    )
+    assert Decimal(str(valuation["cost"])) == Decimal("2.000")
+    assert budget_module.load_snapshot(None, None) is None
