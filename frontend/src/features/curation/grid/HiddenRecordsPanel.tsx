@@ -19,7 +19,13 @@ function hiddenReasonText(record: CurationHiddenRecord): string {
   return 'Hidden by flow layout'
 }
 
-export default function HiddenRecordsPanel({ records }: { records: CurationHiddenRecord[] }) {
+export default function HiddenRecordsPanel({
+  records,
+  defaultExpanded = false,
+}: {
+  records: CurationHiddenRecord[]
+  defaultExpanded?: boolean
+}) {
   if (!records.length) {
     return null
   }
@@ -28,8 +34,8 @@ export default function HiddenRecordsPanel({ records }: { records: CurationHidde
     <Accordion
       component="section"
       aria-label="Hidden records"
-      defaultExpanded={false}
-      sx={{ flexShrink: 0, maxHeight: '50%', overflowY: 'auto' }}
+      defaultExpanded={defaultExpanded}
+      sx={{ flexShrink: 0, maxHeight: defaultExpanded ? 'none' : '50%', overflowY: 'auto' }}
     >
       <AccordionSummary expandIcon={<ExpandMoreIcon />}>
         Hidden by this flow&apos;s layout ({records.length})

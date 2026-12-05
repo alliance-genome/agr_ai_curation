@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import MoreVertIcon from '@mui/icons-material/MoreVert'
-import { IconButton, Menu, MenuItem, Stack } from '@mui/material'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+import CheckRoundedIcon from '@mui/icons-material/CheckRounded'
+import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
+import MoreHorizRoundedIcon from '@mui/icons-material/MoreHorizRounded'
+import { Divider, IconButton, Menu, MenuItem, Stack, Tooltip } from '@mui/material'
+import { alpha } from '@mui/material/styles'
 
 import { getCurationAdapterEditorPack } from '@/features/curation/adapters'
 import {
   buildNavigationCommandFromEnvelopeEvidenceProjection,
   dispatchEvidenceNavigationCommand,
 } from '@/features/curation/evidence'
-import type { FieldStateKind } from '@/features/curation/editor/fieldState'
+import RejectReasonDialog from '@/features/curation/editor/RejectReasonDialog'
 import type {
   CurationCandidate,
   CurationDraftField,
@@ -35,24 +39,19 @@ import {
 } from './HorizontalGridCells'
 import HorizontalGridEvidencePopover, {
   type HorizontalGridEvidencePopoverTarget,
+  type InspectorTabKey,
 } from './HorizontalGridEvidencePopover'
 import HorizontalGridFieldEditorDialog from './HorizontalGridFieldEditorDialog'
 import HorizontalGridOverrideEditorDialog from './HorizontalGridOverrideEditorDialog'
-import HorizontalGridValidationPreviewRowActions from './HorizontalGridValidationPreviewRowActions'
 import RemoveRecordDialog from './RemoveRecordDialog'
 import { HORIZONTAL_GRID_UNRESOLVED_TEXT } from './horizontalGridFormatting'
-import type { HorizontalGridModel } from './horizontalGridModel'
+import type { HorizontalGridRow } from './horizontalGridModel'
 import {
   horizontalGridOverridePatch,
   horizontalGridRemoveElementPatch,
   horizontalGridRemoveOverridePatch,
   type HorizontalGridOverridePatch,
 } from './horizontalGridOverride'
-import {
-  applyHorizontalGridValidationPreview,
-  horizontalGridValidationPreviewKey,
-  toggledHorizontalGridValidationPreviewState,
-} from './horizontalGridValidationPreview'
 
 interface EditingTarget {
   candidateId: string
@@ -70,18 +69,29 @@ interface OverrideTarget {
   openedAt: number
 }
 
-interface ValidationPreviewState {
-  model: HorizontalGridModel
-  notice: string
-  overrides: ReadonlyMap<string, FieldStateKind>
+interface InspectorState {
+  candidateId: string
+  mode: 'field' | 'context'
+  fieldPath: string | null
+  contextProjection?: DomainEnvelopeEvidenceAnchorProjection
+  anchorEl?: HTMLElement | null
+  initialTab?: InspectorTabKey
+  tabRequestId: number
 }
-
-const EMPTY_VALIDATION_PREVIEW_OVERRIDES = new Map<string, FieldStateKind>()
 
 export type InteractiveHorizontalCurationGridProps = Omit<
   HorizontalCurationGridProps,
-  'renderCellActions' | 'renderContextCell' | 'renderFieldCell' | 'renderRowActions'
-> & { onReviewChanged?: () => void | Promise<void> }
+  'renderCellActions' | 'renderContextCell' | 'renderFieldCell' | 'renderRowActions' | 'onSelectCandidate'
+> & {
+  onReviewChanged?: () => void | Promise<void>
+  canAcceptCandidate?: (candidateId: string) => boolean
+  decisionPending?: boolean
+  onAcceptCandidate?: (candidateId: string) => boolean | void | Promise<boolean | void>
+  onRejectCandidate?: (candidateId: string, reason?: string | null) => boolean | void | Promise<boolean | void>
+  onEnsurePdfVisible?: () => void
+  toggleInspectorSignal?: number
+  rejectRequest?: { candidateId: string; nonce: number } | null
+}
 
 function candidateForRow(
   candidates: readonly CurationCandidate[],
@@ -126,8 +136,8 @@ function canonicalFieldForCell(
 
 interface RowMenuTarget {
   anchorEl: HTMLElement
-  label: string
-  record: RetirableRecord
+  row: HorizontalGridRow
+  retirableRecord: RetirableRecord | null
 }
 
 interface RemoveRecordTarget {
@@ -139,9 +149,34 @@ function retirableRecordKey(envelopeId: string, objectId: string): string {
   return JSON.stringify([envelopeId, objectId])
 }
 
+function firstNavigableProjectionForRow(
+  row: HorizontalGridRow,
+): { projection: DomainEnvelopeEvidenceAnchorProjection; fieldPath: string | null } | null {
+  for (const cell of row.cells) {
+    for (const projection of cell.evidence) {
+      if (buildNavigationCommandFromEnvelopeEvidenceProjection(projection)) {
+        return { projection, fieldPath: cell.fieldPath }
+      }
+    }
+  }
+  for (const projection of row.contextCell.evidence) {
+    if (buildNavigationCommandFromEnvelopeEvidenceProjection(projection)) {
+      return { projection, fieldPath: contextEvidenceFieldPath(projection) }
+    }
+  }
+  return null
+}
+
 export default function InteractiveHorizontalCurationGrid({
   model,
   onReviewChanged,
+  canAcceptCandidate,
+  decisionPending = false,
+  onAcceptCandidate,
+  onRejectCandidate,
+  onEnsurePdfVisible,
+  toggleInspectorSignal = 0,
+  rejectRequest = null,
   ...gridProps
 }: InteractiveHorizontalCurationGridProps) {
   const {
@@ -156,9 +191,24 @@ export default function InteractiveHorizontalCurationGrid({
   const [overrideTarget, setOverrideTarget] = useState<OverrideTarget | null>(null)
   const [overrideError, setOverrideError] = useState<string | null>(null)
   const [overrideSaving, setOverrideSaving] = useState(false)
-  const [evidenceTarget, setEvidenceTarget] = useState<HorizontalGridEvidencePopoverTarget | null>(null)
+  const [inspectorState, setInspectorState] = useState<InspectorState | null>(null)
   const [rowMenuTarget, setRowMenuTarget] = useState<RowMenuTarget | null>(null)
   const [removeTarget, setRemoveTarget] = useState<RemoveRecordTarget | null>(null)
+  const [rejectTargetCandidateId, setRejectTargetCandidateId] = useState<string | null>(null)
+  const [rejectReason, setRejectReason] = useState('')
+  const [rejectError, setRejectError] = useState<string | null>(null)
+  const [rejectSubmitting, setRejectSubmitting] = useState(false)
+
+  const lastToggleSignalRef = useRef(toggleInspectorSignal)
+  const lastRejectNonceRef = useRef<number | null>(rejectRequest?.nonce ?? null)
+  const prevActiveCandidateIdRef = useRef<string | null>(activeCandidateId)
+  const tabRequestSeqRef = useRef(0)
+
+  const nextTabRequestId = useCallback(() => {
+    tabRequestSeqRef.current += 1
+    return tabRequestSeqRef.current
+  }, [])
+
   const retirableByKey = useMemo(() => {
     const index = new Map<string, RetirableRecord>()
     for (const record of workspace.retirable_records ?? []) {
@@ -166,6 +216,7 @@ export default function InteractiveHorizontalCurationGrid({
     }
     return index
   }, [workspace.retirable_records])
+
   const activeRemoveRecord = removeTarget
     ? retirableByKey.get(
         retirableRecordKey(
@@ -180,21 +231,105 @@ export default function InteractiveHorizontalCurationGrid({
       setRemoveTarget(null)
     }
   }, [activeRemoveRecord, removeTarget])
-  const [validationPreview, setValidationPreview] = useState<ValidationPreviewState>(() => ({
-    model,
-    notice: '',
-    overrides: EMPTY_VALIDATION_PREVIEW_OVERRIDES,
-  }))
-  const activeValidationPreviewOverrides = validationPreview.model === model
-    ? validationPreview.overrides
-    : EMPTY_VALIDATION_PREVIEW_OVERRIDES
-  const validationPreviewNotice = validationPreview.model === model
-    ? validationPreview.notice
-    : ''
-  const displayedModel = useMemo(
-    () => applyHorizontalGridValidationPreview(model, activeValidationPreviewOverrides),
-    [activeValidationPreviewOverrides, model],
-  )
+
+  // Respond to parent `e` keyboard shortcut to toggle the Slide-Over Inspector Drawer.
+  useEffect(() => {
+    if (toggleInspectorSignal === lastToggleSignalRef.current) {
+      return
+    }
+    lastToggleSignalRef.current = toggleInspectorSignal
+    if (inspectorState) {
+      setInspectorState(null)
+      return
+    }
+    const row = model.rows.find((item) => item.candidateId === activeCandidateId) ?? model.rows[0]
+    if (!row) {
+      return
+    }
+    if (row.candidateId !== activeCandidateId) {
+      setActiveCandidate(row.candidateId)
+    }
+    const preferredCell =
+      row.cells.find((cell) => cell.hasField && (cell.state === 'needs-review' || cell.state === 'ai-unconfirmed'))
+      ?? row.cells.find((cell) => cell.hasField)
+      ?? null
+    setInspectorState({
+      candidateId: row.candidateId,
+      mode: 'field',
+      fieldPath: preferredCell?.fieldPath ?? null,
+      initialTab: 'evidence',
+      tabRequestId: nextTabRequestId(),
+    })
+  }, [activeCandidateId, inspectorState, model.rows, nextTabRequestId, setActiveCandidate, toggleInspectorSignal])
+
+  // Respond to parent `r` keyboard shortcut to open RejectReasonDialog for active candidate.
+  useEffect(() => {
+    if (!rejectRequest || rejectRequest.nonce === lastRejectNonceRef.current) {
+      return
+    }
+    lastRejectNonceRef.current = rejectRequest.nonce
+    setRejectReason('')
+    setRejectError(null)
+    setRejectTargetCandidateId(rejectRequest.candidateId)
+  }, [rejectRequest])
+
+  // Close RejectReasonDialog if the targeted candidate disappears from workspace candidates.
+  useEffect(() => {
+    if (
+      rejectTargetCandidateId !== null
+      && !candidates.some((candidate) => candidate.candidate_id === rejectTargetCandidateId)
+    ) {
+      setRejectTargetCandidateId(null)
+      setRejectReason('')
+      setRejectError(null)
+    }
+  }, [candidates, rejectTargetCandidateId])
+
+  // Clear stale inspectorState whenever its row disappears from the visible model (filtered out or retired).
+  useEffect(() => {
+    if (
+      inspectorState
+      && !model.rows.some((item) => item.candidateId === inspectorState.candidateId)
+    ) {
+      setInspectorState(null)
+    }
+  }, [inspectorState, model.rows])
+
+  // Only sync an already-open Inspector Drawer when activeCandidateId genuinely changes,
+  // avoiding clobbering a cross-row Inspect click before React Router commits the navigation.
+  useEffect(() => {
+    const previousActiveId = prevActiveCandidateIdRef.current
+    prevActiveCandidateIdRef.current = activeCandidateId
+    if (previousActiveId === activeCandidateId) {
+      return
+    }
+    if (!inspectorState) {
+      return
+    }
+    if (!activeCandidateId) {
+      setInspectorState(null)
+      return
+    }
+    if (inspectorState.candidateId === activeCandidateId) {
+      return
+    }
+    const nextRow = model.rows.find((item) => item.candidateId === activeCandidateId)
+    if (!nextRow) {
+      setInspectorState(null)
+      return
+    }
+    const matchingCell = inspectorState.fieldPath
+      ? nextRow.cells.find((cell) => cell.hasField && cell.fieldPath === inspectorState.fieldPath)
+      : null
+    const fallbackCell = nextRow.cells.find((cell) => cell.hasField) ?? null
+    setInspectorState((current) => current ? {
+      ...current,
+      candidateId: nextRow.candidateId,
+      mode: 'field',
+      fieldPath: (matchingCell ?? fallbackCell)?.fieldPath ?? null,
+      contextProjection: undefined,
+    } : null)
+  }, [activeCandidateId, inspectorState, model.rows])
 
   const selectCandidate = useCallback((candidateId: string) => {
     if (activeCandidateId !== candidateId) {
@@ -238,6 +373,28 @@ export default function InteractiveHorizontalCurationGrid({
     }
   }, [autosave])
 
+  const openFieldEditor = useCallback((
+    candidateId: string,
+    cell: HorizontalGridRow['cells'][number],
+    editableField: CurationDraftField,
+  ) => {
+    if (cell.overrideTargets.length > 0) {
+      setOverrideError(null)
+      setOverrideTarget({
+        candidateId,
+        fieldPath: cell.fieldPath,
+        fieldLabel: editableField.label,
+        openedAt: Date.now(),
+      })
+      return
+    }
+    setEditingTarget({
+      candidateId,
+      fieldKey: editableField.field_key,
+      fieldPath: cell.fieldPath,
+    })
+  }, [])
+
   const selectedEditor = useMemo(() => {
     if (!editingTarget) {
       return null
@@ -268,6 +425,286 @@ export default function InteractiveHorizontalCurationGrid({
     }
   }, [candidates, editingTarget])
 
+  const openFieldInspector = useCallback((
+    row: HorizontalGridRow,
+    fieldPath: string | null,
+    options?: {
+      anchorEl?: HTMLElement | null
+      initialTab?: InspectorTabKey
+      focusEvidence?: boolean
+    },
+  ) => {
+    const targetCell = (fieldPath
+      ? row.cells.find((item) => item.fieldPath === fieldPath)
+      : row.cells.find((item) => item.hasField)) ?? null
+
+    setInspectorState({
+      candidateId: row.candidateId,
+      mode: 'field',
+      fieldPath: targetCell?.fieldPath ?? null,
+      anchorEl: options?.anchorEl ?? null,
+      initialTab: options?.initialTab ?? 'evidence',
+      tabRequestId: nextTabRequestId(),
+    })
+
+    if (options?.focusEvidence && targetCell) {
+      const projection = targetCell.evidence.find(
+        (item) => buildNavigationCommandFromEnvelopeEvidenceProjection(item) !== null,
+      )
+      if (projection) {
+        const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
+        if (command) {
+          onEnsurePdfVisible?.()
+          dispatchEvidenceNavigationCommand(command, {
+            source: 'horizontal-curation-grid',
+            candidateId: row.candidateId,
+            objectId: projection.object_id,
+            fieldKey: targetCell.fieldKey,
+            fieldPath: targetCell.fieldPath,
+          })
+        }
+      }
+    }
+  }, [nextTabRequestId, onEnsurePdfVisible])
+
+  const openRejectDialog = useCallback((candidateId: string) => {
+    selectCandidate(candidateId)
+    setRejectReason('')
+    setRejectError(null)
+    setRejectTargetCandidateId(candidateId)
+  }, [selectCandidate])
+
+  const handleConfirmReject = useCallback(async () => {
+    if (!rejectTargetCandidateId || !onRejectCandidate) {
+      setRejectTargetCandidateId(null)
+      return
+    }
+    setRejectSubmitting(true)
+    setRejectError(null)
+    try {
+      const outcome = await onRejectCandidate(
+        rejectTargetCandidateId,
+        rejectReason.trim() || null,
+      )
+      if (outcome !== false) {
+        setRejectTargetCandidateId(null)
+        setRejectReason('')
+        setRejectError(null)
+      } else {
+        setRejectError('Unable to reject this record. Check the error notice and try again.')
+      }
+    } catch (error) {
+      setRejectError(error instanceof Error ? error.message : 'Unable to reject this record.')
+    } finally {
+      setRejectSubmitting(false)
+    }
+  }, [onRejectCandidate, rejectReason, rejectTargetCandidateId])
+
+  const inspectorTarget = useMemo<HorizontalGridEvidencePopoverTarget | null>(() => {
+    if (!inspectorState) {
+      return null
+    }
+
+    const row = model.rows.find((item) => item.candidateId === inspectorState.candidateId)
+    if (!row) {
+      return null
+    }
+
+    const candidate = candidates.find((item) => item.candidate_id === row.candidateId) ?? null
+    const candidateStatus = row.contextCell.value.candidateStatus
+    const canAccept = canAcceptCandidate ? canAcceptCandidate(row.candidateId) : false
+
+    const fieldColumnsByKey = new Map(
+      model.columns.filter((col) => col.kind === 'field').map((col) => [col.key, col]),
+    )
+    const fieldOptions = row.cells
+      .filter((cell) => cell.hasField)
+      .map((cell) => {
+        const col = fieldColumnsByKey.get(cell.columnKey)
+        const draftField = candidate?.draft.fields.find((item) => item.field_key === cell.fieldKey) ?? null
+        return {
+          key: cell.fieldPath,
+          label: draftField?.label ?? col?.label ?? cell.fieldPath,
+          state: cell.state,
+          active: inspectorState.mode === 'field' && inspectorState.fieldPath === cell.fieldPath,
+          onSelect: () => {
+            setInspectorState((current) => current ? {
+              ...current,
+              mode: 'field',
+              fieldPath: cell.fieldPath,
+              contextProjection: undefined,
+            } : null)
+          },
+        }
+      })
+
+    const sharedHeaderProps = {
+      sessionId: candidate?.session_id,
+      candidateId: row.candidateId,
+      anchorEl: inspectorState.anchorEl ?? null,
+      recordTitle: row.contextCell.value.identityLabel,
+      recordSubtitle: row.contextCell.value.secondaryLabel,
+      recordRationale: row.contextCell.value.rationale?.value ?? null,
+      candidateStatus,
+      canAccept,
+      decisionPending,
+      onAccept: onAcceptCandidate
+        ? () => {
+            void onAcceptCandidate(row.candidateId)
+          }
+        : undefined,
+      onReject: onRejectCandidate
+        ? () => openRejectDialog(row.candidateId)
+        : undefined,
+      initialTab: inspectorState.initialTab,
+      tabRequestId: inspectorState.tabRequestId,
+      fields: fieldOptions,
+      isSaving: autosave.isSaving,
+    }
+
+    if (inspectorState.mode === 'context' && inspectorState.contextProjection) {
+      const projection = inspectorState.contextProjection
+      return {
+        ...sharedHeaderProps,
+        canonicalFieldValue: null,
+        extractorComparison: null,
+        fieldLabel: contextEvidenceLabel(projection),
+        fieldValue: row.contextCell.value.identityLabel,
+        onEvidence: (selectedProjection) => {
+          const selectedCommand = buildNavigationCommandFromEnvelopeEvidenceProjection(selectedProjection)
+          if (!selectedCommand) {
+            return
+          }
+          onEnsurePdfVisible?.()
+          dispatchEvidenceNavigationCommand(selectedCommand, {
+            source: 'horizontal-curation-grid-context',
+            candidateId: row.candidateId,
+            objectId: selectedProjection.object_id,
+            fieldPath: contextEvidenceFieldPath(selectedProjection),
+          })
+        },
+        projections: [projection],
+        resolutionValues: [],
+        sourceMention: null,
+        state: null,
+        validatorResolved: false,
+        validationMessages: [],
+      }
+    }
+
+    const activeCell =
+      (inspectorState.fieldPath
+        ? row.cells.find((item) => item.fieldPath === inspectorState.fieldPath)
+        : null)
+      ?? row.cells.find((item) => item.hasField)
+      ?? null
+
+    if (!activeCell) {
+      return {
+        ...sharedHeaderProps,
+        canonicalFieldValue: null,
+        extractorComparison: null,
+        fieldLabel: 'Record',
+        fieldValue: row.contextCell.value.identityLabel,
+        onEvidence: (selectedProjection) => {
+          const selectedCommand = buildNavigationCommandFromEnvelopeEvidenceProjection(selectedProjection)
+          if (!selectedCommand) {
+            return
+          }
+          onEnsurePdfVisible?.()
+          dispatchEvidenceNavigationCommand(selectedCommand, {
+            source: 'horizontal-curation-grid-context',
+            candidateId: row.candidateId,
+            objectId: selectedProjection.object_id,
+            fieldPath: contextEvidenceFieldPath(selectedProjection),
+          })
+        },
+        projections: row.contextCell.evidence,
+        resolutionValues: [],
+        sourceMention: row.contextCell.value.identityLabel,
+        state: null,
+        validatorResolved: false,
+        validationMessages: [],
+      }
+    }
+
+    const column = fieldColumnsByKey.get(activeCell.columnKey)
+    const field = candidate?.draft.fields.find((item) => item.field_key === activeCell.fieldKey) ?? null
+    const readOnly = activeCell.readOnly ?? true
+    const [onlyTarget] = activeCell.overrideTargets
+    const removableOverride = activeCell.overrideTargets.length === 1 && onlyTarget?.curator_override
+      ? onlyTarget
+      : null
+
+    return {
+      ...sharedHeaderProps,
+      canonicalFieldValue: field
+        && activeCell.extractorComparison?.outcome !== 'unresolved'
+        && activeCell.displayText !== HORIZONTAL_GRID_UNRESOLVED_TEXT
+        ? activeCell.displayText
+        : null,
+      extractorComparison: activeCell.extractorComparison,
+      fieldLabel: field?.label ?? column?.label ?? activeCell.fieldPath,
+      fieldValue: activeCell.displayText ?? '—',
+      onEvidence: (projection) => {
+        const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
+        if (!command) {
+          return
+        }
+        onEnsurePdfVisible?.()
+        dispatchEvidenceNavigationCommand(command, {
+          source: 'horizontal-curation-grid',
+          candidateId: row.candidateId,
+          objectId: projection.object_id,
+          fieldKey: field?.field_key ?? null,
+          fieldPath: activeCell.fieldPath,
+        })
+      },
+      projections: activeCell.evidence,
+      resolutionValues: activeCell.resolution?.values ?? [],
+      sourceMention: row.contextCell.value.identityLabel,
+      state: activeCell.state,
+      validatorResolved: !activeCell.staleValidation
+        && activeCell.validation.statuses.some((status) => status === 'resolved')
+        && activeCell.validation.statuses.every((status) => (
+          status === 'resolved' || status === 'waived'
+        )),
+      validationMessages: activeCell.validation.summaries.flatMap((summary) => summary.messages),
+      canEdit: Boolean(field && !readOnly),
+      onEdit: field && !readOnly
+        ? () => openFieldEditor(row.candidateId, activeCell, field)
+        : undefined,
+      canRemoveOverride: Boolean(removableOverride),
+      onRemoveOverride: removableOverride
+        ? () => {
+            void submitOverride(
+              {
+                candidateId: row.candidateId,
+                fieldPath: activeCell.fieldPath,
+                fieldLabel: field?.label ?? column?.label ?? activeCell.fieldPath,
+                openedAt: Date.now(),
+              },
+              horizontalGridRemoveOverridePatch(removableOverride),
+            )
+          }
+        : undefined,
+    }
+  }, [
+    autosave.isSaving,
+    canAcceptCandidate,
+    candidates,
+    decisionPending,
+    inspectorState,
+    model.columns,
+    model.rows,
+    onAcceptCandidate,
+    onEnsurePdfVisible,
+    onRejectCandidate,
+    openFieldEditor,
+    openRejectDialog,
+    submitOverride,
+  ])
+
   const renderFieldCell = useCallback((args: HorizontalGridFieldRenderArgs) => {
     const { field } = canonicalFieldForCell(candidates, args)
     return (
@@ -291,72 +728,15 @@ export default function InteractiveHorizontalCurationGrid({
         isSaving={autosave.isSaving}
         recordLabel={args.row.contextCell.value.identityLabel}
         onEdit={(editableField) => {
-          setEvidenceTarget(null)
-          if (args.cell.overrideTargets.length > 0) {
-            setOverrideError(null)
-            setOverrideTarget({
-              candidateId: candidate.candidate_id,
-              fieldPath: args.cell.fieldPath,
-              fieldLabel: editableField.label,
-              openedAt: Date.now(),
-            })
-            return
-          }
-          setEditingTarget({
-            candidateId: candidate.candidate_id,
-            fieldKey: editableField.field_key,
-            fieldPath: args.cell.fieldPath,
-          })
+          setInspectorState(null)
+          openFieldEditor(candidate.candidate_id, args.cell, editableField)
         }}
         onDetails={(anchorEl) => {
-          const navigateEvidence = (
-            projection: DomainEnvelopeEvidenceAnchorProjection,
-          ) => {
-            const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
-            if (!command) {
-              return
-            }
-            dispatchEvidenceNavigationCommand(
-              command,
-              {
-                source: 'horizontal-curation-grid',
-                candidateId: candidate.candidate_id,
-                objectId: projection.object_id,
-                fieldKey: field?.field_key ?? null,
-                fieldPath: args.cell.fieldPath,
-              },
-            )
-          }
-          setEvidenceTarget({
-            candidateId: candidate.candidate_id,
-            sessionId: candidate.session_id,
+          openFieldInspector(args.row, args.cell.fieldPath, {
             anchorEl,
-            canonicalFieldValue: field
-              && args.cell.extractorComparison?.outcome !== 'unresolved'
-              && args.cell.displayText !== HORIZONTAL_GRID_UNRESOLVED_TEXT
-              ? args.cell.displayText
-              : null,
-            extractorComparison: args.cell.extractorComparison,
-            fieldLabel: field?.label ?? args.column.label,
-            fieldValue: args.cell.displayText ?? '—',
-            onEvidence: navigateEvidence,
-            projections: args.cell.evidence,
-            resolutionValues: args.cell.resolution?.values ?? [],
-            sourceMention: args.row.contextCell.value.identityLabel,
-            state: args.cell.state,
-            validatorResolved: !args.cell.staleValidation
-              && args.cell.validation.statuses.some((status) => status === 'resolved')
-              && args.cell.validation.statuses.every((status) => (
-                status === 'resolved' || status === 'waived'
-              )),
-            validationMessages: args.cell.validation.summaries.flatMap((summary) => summary.messages),
+            initialTab: 'evidence',
+            focusEvidence: true,
           })
-          const projection = args.cell.evidence.find(
-            (item) => buildNavigationCommandFromEnvelopeEvidenceProjection(item) !== null,
-          )
-          if (projection) {
-            navigateEvidence(projection)
-          }
         }}
         onRemoveOverride={(value) => {
           // Clearing every identity key withdraws the override; the backend
@@ -372,170 +752,228 @@ export default function InteractiveHorizontalCurationGrid({
           )
         }}
         onSelect={() => selectCandidate(candidate.candidate_id)}
-        onToggleValidationPreview={(previewField) => {
-          const currentState = args.cell.state
-          if (currentState === null) {
-            return
-          }
-
-          const nextState = toggledHorizontalGridValidationPreviewState(currentState)
-          setValidationPreview((current) => {
-            const overrides = new Map(
-              current.model === model
-                ? current.overrides
-                : EMPTY_VALIDATION_PREVIEW_OVERRIDES,
-            )
-            overrides.set(
-              horizontalGridValidationPreviewKey(candidate.candidate_id, args.cell.fieldPath),
-              nextState,
-            )
-            return {
-              model,
-              notice: `${previewField.label} marked ${
-                nextState === 'resolved' ? 'curator validated' : 'as needing review'
-              } for this preview only. No validation was run or saved.`,
-              overrides,
-            }
-          })
-        }}
-        previewState={args.cell.state}
       />
     )
-  }, [autosave, candidates, model, selectCandidate, submitOverride])
+  }, [autosave.isSaving, candidates, openFieldEditor, openFieldInspector, selectCandidate, submitOverride])
 
   const renderContextCell = useCallback(({ cell, row }: HorizontalGridContextRenderArgs) => (
     <HorizontalGridContextCellContent
       active={activeCandidateId === row.candidateId}
       cell={cell}
       onEvidence={(projection, command, anchorEl) => {
-        const navigateEvidence = (
-          selectedProjection: DomainEnvelopeEvidenceAnchorProjection,
-        ) => {
-          const selectedCommand = selectedProjection.anchor_id === projection.anchor_id
-            ? command
-            : buildNavigationCommandFromEnvelopeEvidenceProjection(selectedProjection)
-          if (!selectedCommand) {
-            return
-          }
-          dispatchEvidenceNavigationCommand(
-            selectedCommand,
-            {
-              source: 'horizontal-curation-grid-context',
-              candidateId: row.candidateId,
-              objectId: selectedProjection.object_id,
-              fieldPath: contextEvidenceFieldPath(selectedProjection),
-            },
-          )
-        }
-        setEvidenceTarget({
+        setInspectorState({
+          candidateId: row.candidateId,
+          mode: 'context',
+          fieldPath: null,
+          contextProjection: projection,
           anchorEl,
-          canonicalFieldValue: null,
-          extractorComparison: null,
-          fieldLabel: contextEvidenceLabel(projection),
-          fieldValue: cell.value.identityLabel,
-          onEvidence: navigateEvidence,
-          projections: [projection],
-          resolutionValues: [],
-          sourceMention: null,
-          state: null,
-          validatorResolved: false,
-          validationMessages: [],
+          initialTab: 'evidence',
+          tabRequestId: nextTabRequestId(),
         })
         if (command) {
-          navigateEvidence(projection)
+          onEnsurePdfVisible?.()
+          dispatchEvidenceNavigationCommand(command, {
+            source: 'horizontal-curation-grid-context',
+            candidateId: row.candidateId,
+            objectId: projection.object_id,
+            fieldPath: contextEvidenceFieldPath(projection),
+          })
         }
       }}
       onSelect={() => selectCandidate(row.candidateId)}
     />
-  ), [activeCandidateId, selectCandidate])
+  ), [activeCandidateId, nextTabRequestId, onEnsurePdfVisible, selectCandidate])
 
-  const renderRowActions = useCallback((row: HorizontalGridModel['rows'][number]) => {
-    const { envelopeId, identityLabel, objectId } = row.contextCell.value
+  const renderRowActions = useCallback((row: HorizontalGridRow) => {
+    const { candidateStatus, envelopeId, identityLabel, objectId } = row.contextCell.value
     const retirableRecord = envelopeId && objectId
       ? retirableByKey.get(retirableRecordKey(envelopeId, objectId)) ?? null
       : null
+    const isAccepted = candidateStatus === 'accepted'
+    const isRejected = candidateStatus === 'rejected'
+    const canAccept = Boolean(onAcceptCandidate && canAcceptCandidate?.(row.candidateId))
+    const canReject = Boolean(onRejectCandidate && !isRejected)
+    const menuOpenForRow = rowMenuTarget?.row.candidateId === row.candidateId
 
     return (
       <Stack
         direction="row"
-        spacing={1}
-        sx={{ alignItems: 'center', justifyContent: 'center' }}
+        spacing={0.5}
+        sx={{ alignItems: 'center', justifyContent: 'flex-end' }}
       >
-        <HorizontalGridValidationPreviewRowActions
-          onValidate={() => {
-            selectCandidate(row.candidateId)
-            setValidationPreview((current) => {
-              const overrides = new Map(
-                current.model === model
-                  ? current.overrides
-                  : EMPTY_VALIDATION_PREVIEW_OVERRIDES,
-              )
-              for (const cell of row.cells) {
-                if (cell.hasField && cell.state !== null) {
-                  overrides.set(
-                    horizontalGridValidationPreviewKey(row.candidateId, cell.fieldPath),
-                    'resolved',
-                  )
-                }
-              }
-              return {
-                model,
-                notice: `${identityLabel} marked curator validated for this preview only. No validation was run or saved.`,
-                overrides,
-              }
-            })
-          }}
-          row={row}
-        />
-        {retirableRecord ? (
+        <Tooltip
+          title={
+            isAccepted
+              ? 'Accepted'
+              : canAccept
+                ? `Accept ${identityLabel}`
+                : 'Resolve blocking validation issues before accepting'
+          }
+        >
+          <span>
+            <IconButton
+              aria-label="Accept record"
+              aria-pressed={isAccepted}
+              data-status={candidateStatus}
+              disabled={decisionPending || !canAccept}
+              onClick={(event) => {
+                event.stopPropagation()
+                selectCandidate(row.candidateId)
+                void onAcceptCandidate?.(row.candidateId)
+              }}
+              size="small"
+              sx={(theme) => ({
+                width: 26,
+                height: 26,
+                p: 0,
+                borderRadius: '5px',
+                border: '1px solid',
+                borderColor: isAccepted ? theme.palette.success.main : theme.palette.divider,
+                backgroundColor: isAccepted
+                  ? theme.palette.success.main
+                  : theme.palette.mode === 'dark'
+                    ? alpha(theme.palette.common.white, 0.05)
+                    : theme.palette.background.paper,
+                color: isAccepted ? theme.palette.common.white : theme.palette.text.secondary,
+                '&.Mui-disabled': isAccepted
+                  ? {
+                      backgroundColor: theme.palette.success.main,
+                      borderColor: theme.palette.success.main,
+                      color: theme.palette.common.white,
+                      opacity: 0.9,
+                    }
+                  : {
+                      opacity: 0.38,
+                    },
+                '&:hover:not(.Mui-disabled)': {
+                  backgroundColor: alpha(theme.palette.success.main, 0.14),
+                  borderColor: theme.palette.success.main,
+                  color: theme.palette.success.main,
+                },
+              })}
+            >
+              <CheckRoundedIcon sx={{ fontSize: 15 }} />
+            </IconButton>
+          </span>
+        </Tooltip>
+
+        <Tooltip title={isRejected ? 'Rejected' : `Reject ${identityLabel}`}>
+          <span>
+            <IconButton
+              aria-label="Reject record"
+              aria-pressed={isRejected}
+              data-status={candidateStatus}
+              disabled={decisionPending || !canReject}
+              onClick={(event) => {
+                event.stopPropagation()
+                openRejectDialog(row.candidateId)
+              }}
+              size="small"
+              sx={(theme) => ({
+                width: 26,
+                height: 26,
+                p: 0,
+                borderRadius: '5px',
+                border: '1px solid',
+                borderColor: isRejected ? theme.palette.error.main : theme.palette.divider,
+                backgroundColor: isRejected
+                  ? theme.palette.error.main
+                  : theme.palette.mode === 'dark'
+                    ? alpha(theme.palette.common.white, 0.05)
+                    : theme.palette.background.paper,
+                color: isRejected ? theme.palette.common.white : theme.palette.text.secondary,
+                '&.Mui-disabled': isRejected
+                  ? {
+                      backgroundColor: theme.palette.error.main,
+                      borderColor: theme.palette.error.main,
+                      color: theme.palette.common.white,
+                      opacity: 0.9,
+                    }
+                  : {
+                      opacity: 0.38,
+                    },
+                '&:hover:not(.Mui-disabled)': {
+                  backgroundColor: alpha(theme.palette.error.main, 0.14),
+                  borderColor: theme.palette.error.main,
+                  color: theme.palette.error.main,
+                },
+              })}
+            >
+              <CloseRoundedIcon sx={{ fontSize: 15 }} />
+            </IconButton>
+          </span>
+        </Tooltip>
+
+        <Tooltip title={`Row actions for ${identityLabel}`}>
           <IconButton
-            aria-expanded={
-              rowMenuTarget?.record.envelope_id === retirableRecord.envelope_id
-              && rowMenuTarget?.record.target_id === retirableRecord.target_id
-                ? 'true'
-                : undefined
-            }
+            aria-expanded={menuOpenForRow ? 'true' : undefined}
             aria-haspopup="menu"
-            aria-label={`More actions for ${identityLabel}`}
+            aria-label="Row actions"
             onClick={(event) => {
               event.stopPropagation()
               selectCandidate(row.candidateId)
               setRowMenuTarget({
                 anchorEl: event.currentTarget,
-                label: identityLabel,
-                record: retirableRecord,
+                row,
+                retirableRecord,
               })
             }}
             size="small"
-            sx={{ color: 'text.secondary', p: 0.25, position: 'relative', zIndex: 1 }}
-            title="More actions"
+            sx={(theme) => ({
+              width: 26,
+              height: 26,
+              p: 0,
+              borderRadius: '5px',
+              color: theme.palette.text.secondary,
+              '&:hover': {
+                backgroundColor: theme.palette.action.hover,
+                color: theme.palette.text.primary,
+              },
+            })}
           >
-            <MoreVertIcon fontSize="small" />
+            <MoreHorizRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>
-        ) : null}
+        </Tooltip>
       </Stack>
     )
-  }, [model, retirableByKey, rowMenuTarget, selectCandidate])
+  }, [
+    canAcceptCandidate,
+    decisionPending,
+    onAcceptCandidate,
+    onRejectCandidate,
+    openRejectDialog,
+    retirableByKey,
+    rowMenuTarget,
+    selectCandidate,
+  ])
+
+  const rowMenuNavigable = rowMenuTarget
+    ? firstNavigableProjectionForRow(rowMenuTarget.row)
+    : null
 
   return (
     <>
       <HorizontalCurationGrid
         {...gridProps}
-        model={displayedModel}
+        model={model}
+        onSelectCandidate={selectCandidate}
         selectedCandidateId={activeCandidateId}
         renderCellActions={renderCellActions}
         renderContextCell={renderContextCell}
         renderFieldCell={renderFieldCell}
         renderRowActions={renderRowActions}
-        rowActionsLabel="Validate"
-        validationPreviewNotice={validationPreviewNotice}
+        rowActionsLabel="Decision"
       />
       <HorizontalGridEvidencePopover
         documentFiles={session.document.files}
         onReviewChanged={onReviewChanged}
-        beforeReviewChange={async () => { if (!await autosave.flush()) throw new Error("Save your current edits before requesting validation.") }}
-        onClose={() => setEvidenceTarget(null)}
-        target={evidenceTarget}
+        beforeReviewChange={async () => {
+          if (!await autosave.flush()) {
+            throw new Error('Save your current edits before requesting validation.')
+          }
+        }}
+        onClose={() => setInspectorState(null)}
+        target={inspectorTarget}
       />
       <HorizontalGridFieldEditorDialog
         autosaveWarning={autosave.warning}
@@ -548,7 +986,11 @@ export default function InteractiveHorizontalCurationGrid({
             throw new Error('Horizontal grid editor change requires an editable field')
           }
           const { field } = selectedEditor
-          autosave.queueFieldChange({ field_key: field.field_key, value, ...(confirmUnresolved ? { confirm_unresolved: true } : {}) })
+          autosave.queueFieldChange({
+            field_key: field.field_key,
+            value,
+            ...(confirmUnresolved ? { confirm_unresolved: true } : {}),
+          })
           const saved = await autosave.flush()
           if (saved) {
             setEditingTarget(null)
@@ -609,15 +1051,84 @@ export default function InteractiveHorizontalCurationGrid({
         <MenuItem
           onClick={() => {
             if (!rowMenuTarget) return
-            const target = rowMenuTarget
+            const { row, anchorEl } = rowMenuTarget
             setRowMenuTarget(null)
-            setRemoveTarget({ label: target.label, record: target.record })
+            openFieldInspector(row, null, { anchorEl, initialTab: 'evidence' })
           }}
-          sx={{ color: 'error.main' }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
         >
-          Remove record...
+          Inspect record
         </MenuItem>
+        <MenuItem
+          disabled={!rowMenuNavigable}
+          onClick={() => {
+            if (!rowMenuTarget || !rowMenuNavigable) return
+            const { row } = rowMenuTarget
+            const { projection, fieldPath } = rowMenuNavigable
+            setRowMenuTarget(null)
+            const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
+            if (command) {
+              onEnsurePdfVisible?.()
+              dispatchEvidenceNavigationCommand(command, {
+                source: 'horizontal-curation-grid',
+                candidateId: row.candidateId,
+                objectId: projection.object_id,
+                fieldPath,
+              })
+            }
+          }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
+        >
+          Focus in paper
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            if (!rowMenuTarget) return
+            const { row, anchorEl } = rowMenuTarget
+            setRowMenuTarget(null)
+            openFieldInspector(row, null, { anchorEl, initialTab: 'validation' })
+          }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
+        >
+          Revalidate record
+        </MenuItem>
+        {rowMenuTarget?.retirableRecord ? (
+          <Divider sx={{ my: 0.5 }} />
+        ) : null}
+        {rowMenuTarget?.retirableRecord ? (
+          <MenuItem
+            onClick={() => {
+              if (!rowMenuTarget?.retirableRecord) return
+              const target = rowMenuTarget
+              setRowMenuTarget(null)
+              setRemoveTarget({
+                label: target.row.contextCell.value.identityLabel,
+                record: target.retirableRecord!,
+              })
+            }}
+            sx={{ color: 'error.main', fontSize: '0.75rem', minHeight: 32 }}
+          >
+            Remove record...
+          </MenuItem>
+        ) : null}
       </Menu>
+      <RejectReasonDialog
+        error={rejectError}
+        onClose={() => {
+          setRejectTargetCandidateId(null)
+          setRejectError(null)
+        }}
+        onConfirm={() => {
+          void handleConfirmReject()
+        }}
+        onReasonChange={(nextReason) => {
+          setRejectReason(nextReason)
+          if (rejectError) setRejectError(null)
+        }}
+        open={rejectTargetCandidateId !== null}
+        reason={rejectReason}
+        submitting={rejectSubmitting || decisionPending}
+      />
       {removeTarget && activeRemoveRecord ? (
         <RemoveRecordDialog
           beforeChange={async () => {

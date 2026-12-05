@@ -1,9 +1,10 @@
 import type { ComponentProps } from 'react'
 
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { ThemeProvider } from '@mui/material/styles'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import type { CurationReviewSession } from '@/features/curation/types'
 import theme, { createAppTheme, type ThemeMode } from '@/theme'
@@ -60,22 +61,27 @@ function renderHeader(
 }
 
 describe('WorkspaceHeader', () => {
-  it('renders the title, metadata, badges, and navigation slot content', () => {
+  it('renders the paper title, borderless metadata line, review progress readout, and navigation slot content', () => {
     renderHeader({
       navigationSlot: <div>Queue navigation slot</div>,
+      referenceSlot: <span>REF:10100001</span>,
     })
 
     expect(
       screen.getByRole('link', { name: /back to inventory/i }),
     ).toHaveAttribute('href', '/curation')
-    expect(screen.getByRole('heading', { name: 'Gene review' })).toBeInTheDocument()
-    expect(screen.getByText('5 records')).toBeInTheDocument()
-    expect(screen.getByText(/Annotation-ready paper · PMID 123456/)).toHaveTextContent(
-      'Annotation-ready paper · PMID 123456 • DOI 10.1000/example',
-    )
-    expect(screen.getAllByText('Gene')).toHaveLength(1)
-    expect(screen.getByText('3/5')).toBeInTheDocument()
-    expect(screen.getByText('In Progress')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Annotation-ready paper' })).toBeInTheDocument()
+
+    const metaLine = screen.getByTestId('workspace-metadata-line')
+    expect(metaLine).toHaveTextContent('PMID:123456')
+    expect(metaLine).toHaveTextContent('Gene')
+    expect(metaLine).toHaveTextContent('In Progress')
+    expect(metaLine).toHaveTextContent('REF:10100001')
+
+    const progress = screen.getByTestId('workspace-review-progress')
+    expect(progress).toHaveTextContent('3 / 5 reviewed')
+    expect(screen.getByRole('progressbar', { name: /3 of 5 reviewed/i })).toBeInTheDocument()
+
     expect(screen.getByTestId('workspace-header-navigation-slot')).toBeInTheDocument()
     expect(screen.getByText('Queue navigation slot')).toBeInTheDocument()
   })
@@ -86,46 +92,78 @@ describe('WorkspaceHeader', () => {
     expect(screen.queryByTestId('workspace-header-navigation-slot')).not.toBeInTheDocument()
   })
 
-  it('uses the pane itself as the responsive boundary and allows metadata to wrap', () => {
+  it('opens a paper details popover with full metadata and Session ID when clicking the paper title', async () => {
+    const user = userEvent.setup()
     renderHeader()
 
-    const header = screen.getByTestId('workspace-header')
-    expect(header).toHaveStyle({ containerType: 'inline-size' })
-    expect(header.firstElementChild).toHaveStyle({ flexWrap: 'wrap', gap: '10px' })
+    await user.click(screen.getByTestId('workspace-paper-title-button'))
+
+    const dialog = screen.getByRole('dialog', { name: 'Paper details' })
+    expect(within(dialog).getByText('Annotation-ready paper')).toBeInTheDocument()
+    expect(within(dialog).getByText('123456')).toBeInTheDocument()
+    expect(within(dialog).getByText('10.1000/example')).toBeInTheDocument()
+    expect(within(dialog).getByText('session-1')).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: /copy session id/i })).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog', { name: 'Paper details' })).not.toBeInTheDocument()
   })
 
-  it.each(['light', 'dark'] as const)('keeps header navigation legible in %s mode', (mode) => {
-    renderHeader(undefined, mode)
-
-    const modeTheme = createAppTheme(mode)
-    expect(screen.getByRole('link', { name: /back to inventory/i })).toHaveStyle({
-      color: mode === 'dark' ? modeTheme.palette.primary.light : modeTheme.palette.primary.main,
-    })
-  })
-
-  it('shows hidden count next to progress only when hidden_candidates is above 0', () => {
-    const { rerender } = renderHeader()
-    expect(screen.queryByText(/hidden/i)).not.toBeInTheDocument()
-
-    const sessionWithHidden = buildSession()
-    sessionWithHidden.progress = {
-      ...sessionWithHidden.progress,
-      total_candidates: 8,
-      reviewed_candidates: 0,
-      pending_candidates: 8,
-      hidden_candidates: 3,
-    }
+  it('renders a Show PDF restore button only when the PDF pane is collapsed', async () => {
+    const user = userEvent.setup()
+    const onShowPdf = vi.fn()
+    const { rerender } = renderHeader({ isPdfVisible: true, onShowPdf })
+    expect(screen.queryByRole('button', { name: 'Show PDF' })).not.toBeInTheDocument()
 
     rerender(
       <ThemeProvider theme={theme}>
         <MemoryRouter>
-          <WorkspaceHeader session={sessionWithHidden} />
+          <WorkspaceHeader isPdfVisible={false} onShowPdf={onShowPdf} session={buildSession()} />
         </MemoryRouter>
       </ThemeProvider>,
     )
 
-    expect(screen.getByText('8 records')).toBeInTheDocument()
-    expect(screen.getByText('0/8')).toBeInTheDocument()
-    expect(screen.getByText('3 hidden')).toBeInTheDocument()
+    const restoreBtn = screen.getByRole('button', { name: 'Show PDF' })
+    await user.click(restoreBtn)
+    expect(onShowPdf).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['light', 'dark'] as const)('keeps header legible and wrappable in %s mode', (mode) => {
+    renderHeader(undefined, mode)
+
+    const modeTheme = createAppTheme(mode)
+    expect(screen.getByTestId('workspace-header')).toHaveStyle({
+      flexWrap: 'wrap',
+      backgroundColor: modeTheme.palette.background.paper,
+    })
+    expect(screen.getByRole('link', { name: /back to inventory/i })).toHaveStyle({
+      color: modeTheme.palette.text.primary,
+    })
+  })
+
+  it('reports truthful Copy Session ID feedback for clipboard success and failure', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Denied')).mockResolvedValueOnce(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    renderHeader()
+    await user.click(screen.getByTestId('workspace-paper-title-button'))
+    const dialog = screen.getByRole('dialog', { name: 'Paper details' })
+
+    await user.click(within(dialog).getByRole('button', { name: 'Copy Session ID' }))
+    expect(await within(dialog).findByRole('button', { name: 'Copy failed' })).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Copy failed' }))
+    expect(await within(dialog).findByRole('button', { name: 'Copied' })).toBeInTheDocument()
+    expect(writeText).toHaveBeenCalledWith('session-1')
+  })
+
+  it('omits trailing middot when no referenceSlot is rendered', () => {
+    renderHeader()
+    const metaLine = screen.getByTestId('workspace-metadata-line')
+    expect(metaLine.textContent?.trim().endsWith('·')).toBe(false)
   })
 })

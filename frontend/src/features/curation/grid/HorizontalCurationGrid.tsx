@@ -1,17 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
-import ClearAllRoundedIcon from '@mui/icons-material/ClearAllRounded'
-import CheckOutlinedIcon from '@mui/icons-material/CheckOutlined'
-import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
-import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
-import FindInPageOutlinedIcon from '@mui/icons-material/FindInPageOutlined'
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined'
 import PushPinRoundedIcon from '@mui/icons-material/PushPinRounded'
 import {
   Box,
-  Button,
   IconButton,
-  Portal,
   Stack,
   Table,
   TableBody,
@@ -38,11 +31,10 @@ import {
   HorizontalGridRationaleLine,
   HorizontalGridResolutionLines,
 } from './HorizontalGridCells'
-import { horizontalGridValidationPreviewCounts } from './horizontalGridValidationPreview'
 
-const CONTEXT_COLUMN_WIDTH = 220
-const FIELD_COLUMN_WIDTH = 184
-const ACTION_COLUMN_WIDTH = 104
+const CONTEXT_COLUMN_WIDTH = 212
+const FIELD_COLUMN_WIDTH = 176
+const ACTION_COLUMN_WIDTH = 112
 
 // Screen-reader-only text (MUI visuallyHidden equivalent, kept local to avoid a transitive @mui/utils import).
 const VISUALLY_HIDDEN_SX = {
@@ -75,47 +67,49 @@ export interface HorizontalCurationGridProps {
   caption?: string
   accessibleLabel?: string
   rowActionsLabel?: string
+  density?: HorizontalGridDensity
+  pinnedColumnKeys?: string[]
+  onPinnedColumnKeysChange?: (nextKeys: string[]) => void
+  onSelectCandidate?: (candidateId: string) => void
   renderContextCell?: (args: HorizontalGridContextRenderArgs) => ReactNode
   renderFieldCell?: (args: HorizontalGridFieldRenderArgs) => ReactNode
   renderCellActions?: (args: HorizontalGridFieldRenderArgs) => ReactNode
   renderRowActions?: (row: HorizontalGridRow) => ReactNode
   selectedCandidateId?: string | null
-  validationPreviewNotice?: string
+  footerSlot?: ReactNode
+  hideFooter?: boolean
+  emptyState?: ReactNode
 }
 
 function DefaultContextCell({ cell }: HorizontalGridContextRenderArgs) {
   return (
-    <Stack spacing={0.25} sx={{
-      minWidth: 0
-    }}>
-      <Typography noWrap variant="body2" sx={{
-        fontWeight: 750
-      }}>
+    <Stack spacing={0.25} sx={{ minWidth: 0, px: '10px', py: '8px' }}>
+      <Typography noWrap sx={{ fontSize: '0.8125rem', fontWeight: 600, lineHeight: 1.3 }}>
         {cell.value.identityLabel}
       </Typography>
       {cell.value.secondaryLabel ? (
-        <Typography noWrap variant="caption" sx={{
-          color: "text.secondary"
-        }}>
+        <Typography noWrap sx={{ fontSize: '0.6875rem', color: 'text.secondary', lineHeight: 1.3 }}>
           {cell.value.secondaryLabel}
         </Typography>
       ) : null}
       <HorizontalGridRationaleLine rationale={cell.value.rationale} />
     </Stack>
-  );
+  )
 }
 
 function DefaultFieldCell({ cell }: HorizontalGridFieldRenderArgs) {
   if (!cell.hasField) {
     return (
       <Typography
-        variant="body2"
         sx={{
-          color: "text.disabled",
-          fontStyle: "italic"
-        }}>Not available
-              </Typography>
-    );
+          color: 'text.disabled',
+          fontSize: '0.75rem',
+          fontStyle: 'italic',
+        }}
+      >
+        Not available
+      </Typography>
+    )
   }
 
   const value = cell.displayText
@@ -123,10 +117,15 @@ function DefaultFieldCell({ cell }: HorizontalGridFieldRenderArgs) {
     <Stack sx={{ minWidth: 0 }} spacing={0.25}>
       <Typography
         aria-label={value === null ? 'Empty value' : undefined}
-        color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : undefined}
+        color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary'}
         data-slot="field-value"
-        sx={{ overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}
-        variant="body2"
+        sx={{
+          fontSize: '0.8125rem',
+          fontWeight: 500,
+          lineHeight: 1.3,
+          overflowWrap: 'anywhere',
+          whiteSpace: 'pre-wrap',
+        }}
       >
         {value ?? '—'}
       </Typography>
@@ -155,24 +154,38 @@ export default function HorizontalCurationGrid({
   model,
   caption = 'Curation records arranged by field',
   accessibleLabel = 'Horizontally scrollable curation grid',
-  rowActionsLabel = 'Row actions',
+  rowActionsLabel = 'Decision',
+  density = 'comfortable',
+  pinnedColumnKeys: controlledPinnedKeys,
+  onPinnedColumnKeysChange,
+  onSelectCandidate,
   renderContextCell = (args) => <DefaultContextCell {...args} />,
   renderFieldCell = (args) => <DefaultFieldCell {...args} />,
   renderCellActions,
   renderRowActions,
   selectedCandidateId = null,
-  validationPreviewNotice = '',
+  footerSlot,
+  hideFooter = false,
+  emptyState,
 }: HorizontalCurationGridProps) {
   const theme = useTheme()
   const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const descriptionId = useId()
   const scrollRegionRef = useRef<HTMLDivElement>(null)
-  const [density, setDensity] = useState<HorizontalGridDensity>('compact')
-  const [pinnedColumnKeys, setPinnedColumnKeys] = useState<string[]>([])
+  const [internalPinnedColumnKeys, setInternalPinnedColumnKeys] = useState<string[]>([])
   const [announcement, setAnnouncement] = useState('')
-  const [validationSummaryOpen, setValidationSummaryOpen] = useState(false)
-  const validationSummaryTriggerRef = useRef<HTMLButtonElement>(null)
-  const validationSummaryCloseRef = useRef<HTMLButtonElement>(null)
+
+  const pinnedColumnKeys = controlledPinnedKeys ?? internalPinnedColumnKeys
+
+  const setPinnedColumnKeys = (updater: string[] | ((current: string[]) => string[])) => {
+    const next = typeof updater === 'function' ? updater(pinnedColumnKeys) : updater
+    if (onPinnedColumnKeysChange) {
+      onPinnedColumnKeysChange(next)
+    } else {
+      setInternalPinnedColumnKeys(next)
+    }
+  }
+
   const contextColumn = model.columns.find(
     (column) => column.key === HORIZONTAL_GRID_CONTEXT_COLUMN_KEY && column.kind === 'context',
   )
@@ -188,10 +201,6 @@ export default function HorizontalCurationGrid({
   const displayColumns = useMemo(
     () => orderedFieldColumns(model.columns, activePinnedColumnKeys),
     [activePinnedColumnKeys, model.columns],
-  )
-  const validationPreviewCounts = useMemo(
-    () => horizontalGridValidationPreviewCounts(model),
-    [model],
   )
 
   useEffect(() => {
@@ -213,69 +222,26 @@ export default function HorizontalCurationGrid({
     return () => scrollRegion.removeEventListener('wheel', handleWheel)
   }, [])
 
-  useEffect(() => {
-    if (!validationSummaryOpen) {
-      return
-    }
-
-    validationSummaryCloseRef.current?.focus()
-    const handleEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') {
-        return
-      }
-
-      event.preventDefault()
-      setValidationSummaryOpen(false)
-      validationSummaryTriggerRef.current?.focus()
-    }
-    document.addEventListener('keydown', handleEscape)
-    return () => document.removeEventListener('keydown', handleEscape)
-  }, [validationSummaryOpen])
-
-  useEffect(() => {
-    if (validationPreviewNotice) {
-      setAnnouncement(validationPreviewNotice)
-    }
-  }, [validationPreviewNotice])
-
   if (!contextColumn) {
     throw new Error('Horizontal grid model requires its canonical context column')
   }
 
   const tableMinWidth =
     CONTEXT_COLUMN_WIDTH + displayColumns.length * FIELD_COLUMN_WIDTH + ACTION_COLUMN_WIDTH
-  const rowHeight = density === 'compact' ? 68 : 104
   const surfaceColor = theme.palette.background.paper
   // Sticky cells must be opaque or scrolled text remains visible beneath them.
   const headerColor = theme.palette.mode === 'dark'
-    ? theme.palette.grey[900]
-    : '#fafaf8'
-  const pinnedColor = theme.palette.mode === 'dark'
+    ? lighten(surfaceColor, 0.03)
+    : '#f8fafd'
+  const pinnedHeaderColor = theme.palette.mode === 'dark'
     ? lighten(surfaceColor, 0.06)
-    : '#f3f8f6'
-  const alternateSurfaceColor = theme.palette.mode === 'dark'
-    ? lighten(surfaceColor, 0.025)
-    : '#fdfdfc'
-  const hoverSurfaceColor = theme.palette.mode === 'dark'
-    ? lighten(surfaceColor, 0.08)
-    : '#eff8f6'
-  const rightSurfaceColor = theme.palette.mode === 'dark'
-    ? lighten(surfaceColor, 0.045)
-    : '#f7f9f8'
-  const fieldSurfaceColors = {
-    resolved: {
-      base: 'transparent',
-      hover: hoverSurfaceColor,
-    },
-    'needs-review': {
-      base: theme.palette.mode === 'dark' ? alpha(theme.palette.warning.main, 0.13) : '#fffaf0',
-      hover: theme.palette.mode === 'dark' ? alpha(theme.palette.warning.main, 0.2) : '#fff1d6',
-    },
-    'ai-unconfirmed': {
-      base: theme.palette.mode === 'dark' ? alpha(theme.palette.error.main, 0.14) : '#fbe5e0',
-      hover: theme.palette.mode === 'dark' ? alpha(theme.palette.error.main, 0.22) : '#f8d9d2',
-    },
-  } as const
+    : '#f1f5fa'
+  const selectedRowBg = theme.palette.mode === 'dark'
+    ? lighten(surfaceColor, 0.07)
+    : '#eef5fc'
+  const hoverRowBg = theme.palette.mode === 'dark'
+    ? lighten(surfaceColor, 0.04)
+    : '#f6f9fd'
   const selectedRow = model.rows.find((row) => row.candidateId === selectedCandidateId) ?? null
 
   const togglePin = (column: HorizontalGridColumn) => {
@@ -313,16 +279,14 @@ export default function HorizontalCurationGrid({
   ) => ({
     [side]: offset,
     position: 'sticky' as const,
-    zIndex: isHeader ? 6 : 4,
+    zIndex: isHeader ? 8 : 5,
     backgroundColor: isHeader
-      ? (side === 'left' ? pinnedColor : headerColor)
-      : side === 'right'
-        ? rightSurfaceColor
-        : bodyColor,
+      ? (side === 'left' ? pinnedHeaderColor : headerColor)
+      : bodyColor,
     boxShadow: isLastPinned
-      ? `5px 0 9px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.28 : 0.1)}`
+      ? `2px 0 6px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.24 : 0.08)}`
       : side === 'right'
-        ? `-5px 0 10px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.28 : 0.09)}`
+        ? `-2px 0 6px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.2 : 0.06)}`
         : undefined,
   })
 
@@ -340,47 +304,13 @@ export default function HorizontalCurationGrid({
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
-        border: `1px solid ${theme.palette.divider}`,
-        borderRadius: 1,
         backgroundColor: surfaceColor,
-        '& [data-slot="field-state-marker"]': {
-          position: 'absolute',
-          right: 5,
-          top: 5,
-          alignItems: 'center',
-          backgroundColor: theme.palette.mode === 'dark' ? theme.palette.error.dark : '#d25b48',
-          borderRadius: '50%',
-          color: theme.palette.common.white,
-          display: 'inline-flex',
-          fontSize: 10,
-          fontWeight: 850,
-          height: 16,
-          justifyContent: 'center',
-          lineHeight: 1,
-          width: 16,
+        '&[data-density="compact"] [data-slot="field-resolution"]': {
+          display: 'none',
         },
-        '& [data-slot="field-state-marker"][data-severity="warning"]': {
-          backgroundColor: theme.palette.mode === 'dark' ? theme.palette.warning.dark : '#c8872d',
+        '&[data-density="compact"] [data-slot="field-value"]': {
+          WebkitLineClamp: 1,
         },
-        '& [data-slot="field-state-marker-text"]': { display: 'none' },
-        '&[data-density="comfortable"] [data-slot="field-state-marker"]': {
-          position: 'static',
-          width: 'auto',
-          height: 'auto',
-          borderRadius: 0,
-          backgroundColor: 'transparent',
-          color: theme.palette.mode === 'dark' ? theme.palette.error.light : '#ad3f31',
-          display: 'block',
-          fontSize: 9,
-          fontWeight: 720,
-          lineHeight: 1.2,
-        },
-        '&[data-density="comfortable"] [data-slot="field-state-marker"][data-severity="warning"]': {
-          color: theme.palette.mode === 'dark' ? theme.palette.warning.light : '#8a5b0d',
-        },
-        '&[data-density="comfortable"] [data-slot="field-state-marker-icon"]': { display: 'none' },
-        '&[data-density="comfortable"] [data-slot="field-state-marker-text"]': { display: 'block' },
-        '&[data-density="comfortable"] [data-slot="field-value"]': { WebkitLineClamp: 2 },
         '@media (prefers-reduced-motion: reduce)': {
           '&, & *': {
             scrollBehavior: 'auto !important',
@@ -390,188 +320,9 @@ export default function HorizontalCurationGrid({
         },
       }}
     >
-      <Stack
-        direction="row"
-        sx={{
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 2,
-          justifyContent: "space-between",
-          minHeight: 66,
-          px: '18px',
-          py: '10px',
-          borderBottom: `1px solid ${theme.palette.divider}`,
-          backgroundColor: theme.palette.mode === 'dark' ? headerColor : '#fcfcfb'
-        }}>
-        <Stack
-          aria-label="Validation legend"
-          direction="row"
-          role="group"
-          useFlexGap
-          sx={{
-            flexWrap: "wrap",
-            gap: "18px"
-          }}>
-          {([
-            ['✓', 'Curator validated', theme.palette.mode === 'dark' ? theme.palette.success.dark : '#0b7d72'],
-            ['!', 'Needs review', theme.palette.mode === 'dark' ? theme.palette.warning.dark : '#c8882d'],
-            ['×', 'Not validated', theme.palette.mode === 'dark' ? theme.palette.error.dark : '#d25b48'],
-          ] as const).map(([symbol, label, color]) => (
-            <Stack
-              direction="row"
-              key={label}
-              sx={{
-                alignItems: "center",
-                gap: "6px"
-              }}>
-              <Box
-                aria-hidden="true"
-                component="span"
-                sx={{
-                  alignItems: 'center',
-                  backgroundColor: color,
-                  borderRadius: '50%',
-                  color: theme.palette.common.white,
-                  display: 'inline-flex',
-                  fontSize: 10,
-                  fontWeight: 900,
-                  height: 17,
-                  justifyContent: 'center',
-                  width: 17,
-                }}
-              >
-                {symbol}
-              </Box>
-              <Typography sx={{ fontSize: 11 }}>{label}</Typography>
-            </Stack>
-          ))}
-        </Stack>
-
-        <Stack
-          direction="row"
-          useFlexGap
-          sx={{
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: "8px"
-          }}>
-          <Button
-            aria-label={
-              activePinnedColumnKeys.length === 0
-                ? 'No optional pinned columns to clear'
-                : `Clear ${activePinnedColumnKeys.length} optional pinned ${
-                    activePinnedColumnKeys.length === 1 ? 'column' : 'columns'
-                  }`
-            }
-            disabled={activePinnedColumnKeys.length === 0}
-            onClick={() => {
-              const clearedCount = activePinnedColumnKeys.length
-              setPinnedColumnKeys([])
-              setAnnouncement(
-                `${clearedCount} optional pinned ${
-                  clearedCount === 1 ? 'column' : 'columns'
-                } cleared; ${contextColumn.label} remains pinned`,
-              )
-            }}
-            size="small"
-            startIcon={<ClearAllRoundedIcon sx={{ fontSize: 14 }} />}
-            sx={{ borderRadius: '5px', fontSize: 10, fontWeight: 700, height: 34, textTransform: 'none' }}
-            variant="outlined"
-          >
-            Clear pins
-          </Button>
-
-        <Stack
-          aria-label="Row density"
-          direction="row"
-          role="group"
-          spacing={0.25}
-          sx={{
-            alignItems: "center",
-            border: `1px solid ${theme.palette.divider}`,
-            borderRadius: '5px',
-            height: 34,
-            p: '2px'
-          }}>
-          <Typography
-            sx={{
-              color: "text.secondary",
-              fontSize: 9,
-              fontWeight: 760,
-              letterSpacing: '0.07em',
-              px: '7px',
-              textTransform: 'uppercase'
-            }}>
-            Rows
-          </Typography>
-          {(['compact', 'comfortable'] as const).map((option) => (
-            <Button
-              aria-pressed={density === option}
-              key={option}
-              onClick={() => {
-                setDensity(option)
-                setAnnouncement(`${option === 'compact' ? 'Compact' : 'Comfortable'} row density enabled`)
-              }}
-              size="small"
-              sx={{
-                borderRadius: '3px',
-                backgroundColor: density === option
-                  ? (theme.palette.mode === 'dark' ? '#17486f' : '#0b2f55')
-                  : 'transparent',
-                color: density === option ? theme.palette.common.white : 'text.secondary',
-                fontSize: 10,
-                fontWeight: 700,
-                height: 28,
-                minWidth: 0,
-                px: '8px',
-                textTransform: 'none',
-                '&:hover': {
-                  backgroundColor: density === option
-                    ? (theme.palette.mode === 'dark' ? '#17486f' : '#0b2f55')
-                    : (theme.palette.mode === 'dark' ? theme.palette.action.hover : '#edf3f2'),
-                  color: density === option ? theme.palette.common.white : 'text.primary',
-                },
-              }}
-              variant="text"
-            >
-              {option === 'compact' ? 'Compact' : 'Comfortable'}
-            </Button>
-          ))}
-        </Stack>
-
-          <Button
-            aria-controls="horizontal-grid-validation-summary"
-            aria-expanded={validationSummaryOpen}
-            onClick={() => setValidationSummaryOpen(true)}
-            ref={validationSummaryTriggerRef}
-            size="small"
-            sx={{
-              borderRadius: '5px',
-              color: 'text.primary',
-              fontSize: 11,
-              fontWeight: 650,
-              minWidth: 0,
-              px: '9px',
-              py: '8px',
-              textTransform: 'none',
-              '&:hover': {
-                backgroundColor: theme.palette.mode === 'dark'
-                  ? theme.palette.action.hover
-                  : '#edf1f1',
-              },
-            }}
-            variant="text"
-          >
-            Validation summary&nbsp;<span aria-hidden="true">⌄</span>
-          </Button>
-
-          <Typography
-            id={descriptionId}
-            sx={VISUALLY_HIDDEN_SX}>
-            Use Left and Right arrows, or Shift + wheel, to move across fields.
-          </Typography>
-        </Stack>
-      </Stack>
+      <Typography id={descriptionId} sx={VISUALLY_HIDDEN_SX}>
+        Use Left and Right arrows, or Shift + wheel, to move across fields.
+      </Typography>
 
       <TableContainer
         aria-describedby={descriptionId}
@@ -587,10 +338,11 @@ export default function HorizontalCurationGrid({
           flex: 1,
           overflow: 'auto',
           overscrollBehavior: 'contain',
+          scrollbarWidth: 'thin',
           scrollBehavior: reducedMotion ? 'auto' : 'smooth',
           '&:focus-visible': {
-            outline: `3px solid ${theme.palette.primary.main}`,
-            outlineOffset: -3,
+            outline: `2px solid ${theme.palette.primary.main}`,
+            outlineOffset: -2,
           },
         }}
       >
@@ -598,16 +350,11 @@ export default function HorizontalCurationGrid({
           data-testid="horizontal-grid-table"
           size="small"
           sx={{
-            width: tableMinWidth,
+            width: '100%',
             minWidth: tableMinWidth,
             tableLayout: 'fixed',
             borderCollapse: 'separate',
             borderSpacing: 0,
-            transition: reducedMotion
-              ? 'none'
-              : theme.transitions.create('background-color', {
-                  duration: theme.transitions.duration.shortest,
-                }),
           }}
         >
           <caption
@@ -628,7 +375,7 @@ export default function HorizontalCurationGrid({
           <colgroup>
             <col style={{ width: CONTEXT_COLUMN_WIDTH }} />
             {displayColumns.map((column) => (
-              <col key={column.key} style={{ width: FIELD_COLUMN_WIDTH }} />
+              <col key={column.key} style={{ minWidth: FIELD_COLUMN_WIDTH }} />
             ))}
             <col style={{ width: ACTION_COLUMN_WIDTH }} />
           </colgroup>
@@ -641,38 +388,26 @@ export default function HorizontalCurationGrid({
                 sx={{
                   ...stickyCellSx('left', 0, true, activePinnedColumnKeys.length === 0),
                   top: 0,
-                  height: 44,
+                  height: 36,
                   minWidth: CONTEXT_COLUMN_WIDTH,
-                  px: '9px',
-                  py: '8px',
+                  px: '10px',
+                  py: '7px',
                   borderRight: `1px solid ${theme.palette.divider}`,
                   borderBottom: `1px solid ${theme.palette.divider}`,
                 }}
               >
-                <Stack
-                  direction="row"
-                  spacing={1}
-                  sx={{
-                    alignItems: "center",
-                    justifyContent: "space-between"
-                  }}>
-                  <Box sx={{
-                    minWidth: 0
-                  }}>
-                    <Typography noWrap variant="caption" sx={{
-                      fontWeight: 800
-                    }}>
-                      {contextColumn.label}
-                    </Typography>
-                    <Typography
-                      variant="caption"
-                      sx={{
-                        color: "text.secondary",
-                        display: "block"
-                      }}>
-                      Identity / context
-                    </Typography>
-                  </Box>
+                <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                  <Typography
+                    noWrap
+                    sx={{
+                      fontSize: '0.6875rem',
+                      fontWeight: 600,
+                      color: 'text.secondary',
+                      letterSpacing: '0.02em',
+                    }}
+                  >
+                    {contextColumn.label}
+                  </Typography>
                   <IconButton
                     aria-label={`${contextColumn.label} is always pinned`}
                     aria-pressed="true"
@@ -682,17 +417,13 @@ export default function HorizontalCurationGrid({
                     size="small"
                     title={`${contextColumn.label} stays pinned so source context remains visible`}
                     sx={{
-                      border: `1px solid ${theme.palette.mode === 'dark' ? theme.palette.divider : '#b4d5d0'}`,
                       borderRadius: '4px',
-                      backgroundColor: theme.palette.mode === 'dark'
-                        ? alpha(theme.palette.success.main, 0.16)
-                        : '#e3f2ef',
-                      color: theme.palette.mode === 'dark' ? theme.palette.success.light : '#176c66',
-                      cursor: 'help',
+                      color: 'primary.main',
+                      backgroundColor: alpha(theme.palette.primary.main, 0.1),
                       height: 20,
-                      p: 0,
                       width: 20,
-                      '& svg': { fontSize: 13 },
+                      p: 0,
+                      '& svg': { fontSize: 12 },
                     }}
                   >
                     <PushPinRoundedIcon />
@@ -723,59 +454,51 @@ export default function HorizontalCurationGrid({
                         : {
                             position: 'sticky' as const,
                             backgroundColor: headerColor,
-                            zIndex: 3,
+                            zIndex: 6,
                           }),
                       top: 0,
-                      height: 44,
+                      height: 36,
                       minWidth: FIELD_COLUMN_WIDTH,
-                      px: '9px',
-                      py: '8px',
+                      px: '10px',
+                      py: '7px',
                       borderTop: column.needsAttention
                         ? `2px solid ${theme.palette.warning.main}`
                         : undefined,
                       borderRight: `1px solid ${theme.palette.divider}`,
                       borderBottom: `1px solid ${theme.palette.divider}`,
+                      '&:hover .grid-col-pin-btn, &:focus-within .grid-col-pin-btn': {
+                        opacity: 1,
+                      },
                     }}
                   >
-                    <Stack
-                      direction="row"
-                      spacing={0.5}
-                      sx={{
-                        alignItems: "center",
-                        justifyContent: "space-between"
-                      }}>
-                      <Box sx={{
-                        minWidth: 0
-                      }}>
-                        <Typography noWrap variant="caption" sx={{
-                          fontWeight: 800
-                        }}>
+                    <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Box sx={{ minWidth: 0 }}>
+                        <Typography
+                          noWrap
+                          sx={{
+                            fontSize: '0.6875rem',
+                            fontWeight: 600,
+                            color: 'text.secondary',
+                            letterSpacing: '0.02em',
+                          }}
+                        >
                           {column.label}
                         </Typography>
-                        {column.groupLabel ? (
-                          <Typography
-                            noWrap
-                            variant="caption"
-                            sx={{
-                              color: "text.secondary",
-                              display: "block"
-                            }}>
-                            {column.groupLabel}
-                          </Typography>
-                        ) : null}
                         {column.needsAttention ? (
                           <Typography
                             data-slot="column-needs-attention"
                             noWrap
                             title="Shown because a visible record has a validation issue on this field"
-                            variant="caption"
                             sx={{
                               color: theme.palette.mode === 'dark'
                                 ? theme.palette.warning.light
                                 : '#8a5b0d',
-                              display: "block",
-                              fontWeight: 700,
-                            }}>
+                              display: 'block',
+                              fontSize: '0.6875rem',
+                              fontWeight: 500,
+                              lineHeight: 1.2,
+                            }}
+                          >
                             Needs attention
                           </Typography>
                         ) : null}
@@ -783,34 +506,26 @@ export default function HorizontalCurationGrid({
                       <IconButton
                         aria-label={`${isPinned ? 'Unpin' : 'Pin'} ${column.label} column`}
                         aria-pressed={isPinned}
+                        className="grid-col-pin-btn"
                         onClick={() => togglePin(column)}
                         size="small"
                         sx={{
-                          border: `1px solid ${isPinned && theme.palette.mode === 'light' ? '#b4d5d0' : 'transparent'}`,
                           borderRadius: '4px',
                           backgroundColor: isPinned
-                            ? (theme.palette.mode === 'dark'
-                                ? alpha(theme.palette.success.main, 0.16)
-                                : '#e3f2ef')
+                            ? alpha(theme.palette.primary.main, 0.14)
                             : 'transparent',
-                          color: isPinned
-                            ? (theme.palette.mode === 'dark' ? theme.palette.success.light : '#176c66')
-                            : (theme.palette.mode === 'dark' ? theme.palette.text.secondary : '#809094'),
+                          color: isPinned ? 'primary.main' : 'text.secondary',
+                          opacity: isPinned ? 1 : 0.35,
                           flexShrink: 0,
                           height: 20,
-                          p: 0,
                           width: 20,
-                          '& svg': { fontSize: 13 },
+                          p: 0,
+                          transition: 'opacity 140ms ease, background-color 140ms ease',
+                          '& svg': { fontSize: 12 },
                           '&:hover': {
-                            borderColor: theme.palette.mode === 'dark' ? theme.palette.divider : '#bad1ce',
-                            backgroundColor: theme.palette.mode === 'dark'
-                              ? theme.palette.action.hover
-                              : '#f1f7f5',
-                            color: theme.palette.mode === 'dark' ? theme.palette.success.light : '#076b65',
-                          },
-                          '&:focus-visible': {
-                            outline: `2px solid ${theme.palette.mode === 'dark' ? theme.palette.primary.light : '#17486f'}`,
-                            outlineOffset: 1,
+                            opacity: 1,
+                            backgroundColor: alpha(theme.palette.primary.main, 0.12),
+                            color: 'primary.main',
                           },
                         }}
                       >
@@ -822,26 +537,31 @@ export default function HorizontalCurationGrid({
                       </IconButton>
                     </Stack>
                   </TableCell>
-                );
+                )
               })}
 
               <TableCell
-                align="center"
+                align="right"
                 data-sticky="right"
                 scope="col"
                 sx={{
                   ...stickyCellSx('right', 0, true),
                   top: 0,
-                  height: 44,
+                  height: 36,
                   minWidth: ACTION_COLUMN_WIDTH,
-                  px: '9px',
-                  py: '8px',
+                  px: '10px',
+                  py: '7px',
                   borderBottom: `1px solid ${theme.palette.divider}`,
                 }}
               >
-                <Typography variant="caption" sx={{
-                  fontWeight: 800
-                }}>
+                <Typography
+                  sx={{
+                    fontSize: '0.6875rem',
+                    fontWeight: 600,
+                    color: 'text.secondary',
+                    letterSpacing: '0.02em',
+                  }}
+                >
                   {rowActionsLabel}
                 </Typography>
               </TableCell>
@@ -854,24 +574,44 @@ export default function HorizontalCurationGrid({
                 <TableCell
                   align="center"
                   colSpan={displayColumns.length + 2}
-                  sx={{ height: rowHeight, color: 'text.secondary' }}
+                  sx={{ py: 5, color: 'text.secondary', borderBottom: 0 }}
                 >
-                  No curation rows
+                  {emptyState ?? 'No curation rows'}
                 </TableCell>
               </TableRow>
             ) : (
-              model.rows.map((row, rowIndex) => {
+              model.rows.map((row) => {
                 const cellsByColumnKey = new Map(row.cells.map((cell) => [cell.columnKey, cell]))
-                const rowSurfaceColor = rowIndex % 2 === 0 ? surfaceColor : alternateSurfaceColor
+                const isSelected = row.candidateId === selectedCandidateId
+                const status = row.contextCell.value.candidateStatus
+                const isRejected = status === 'rejected'
+                const rowBg = isSelected ? selectedRowBg : surfaceColor
+                const rowHoverBg = isSelected ? selectedRowBg : hoverRowBg
+                const statusAccentColor = status === 'accepted'
+                  ? theme.palette.success.main
+                  : isRejected
+                    ? theme.palette.error.main
+                    : null
 
                 return (
-                    <TableRow
-                      aria-selected={row.candidateId === selectedCandidateId}
-                      data-candidate-id={row.candidateId}
-                      data-selected={row.candidateId === selectedCandidateId ? 'true' : 'false'}
-                      key={row.candidateId}
-                      sx={{ height: rowHeight }}
-                    >
+                  <TableRow
+                    aria-selected={isSelected}
+                    data-candidate-id={row.candidateId}
+                    data-candidate-status={status}
+                    data-selected={isSelected ? 'true' : 'false'}
+                    key={row.candidateId}
+                    onClick={() => onSelectCandidate?.(row.candidateId)}
+                    sx={{
+                      backgroundColor: rowBg,
+                      cursor: onSelectCandidate ? 'pointer' : undefined,
+                      transition: reducedMotion
+                        ? 'none'
+                        : 'background-color 140ms ease',
+                      '&:hover, &:hover > th, &:hover > td': {
+                        backgroundColor: rowHoverBg,
+                      },
+                    }}
+                  >
                     <TableCell
                       component="th"
                       data-column-key={contextColumn.key}
@@ -883,16 +623,23 @@ export default function HorizontalCurationGrid({
                           0,
                           false,
                           activePinnedColumnKeys.length === 0,
-                          rowSurfaceColor,
+                          rowBg,
                         ),
+                        boxShadow: statusAccentColor
+                          ? `inset 3px 0 0 ${statusAccentColor}${activePinnedColumnKeys.length === 0 ? `, 2px 0 6px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.24 : 0.08)}` : ''}`
+                          : activePinnedColumnKeys.length === 0
+                            ? `2px 0 6px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.24 : 0.08)}`
+                            : undefined,
                         minWidth: CONTEXT_COLUMN_WIDTH,
                         p: 0,
                         borderRight: `1px solid ${theme.palette.divider}`,
                         borderBottom: `1px solid ${theme.palette.divider}`,
-                        verticalAlign: 'top',
+                        verticalAlign: 'middle',
                       }}
                     >
-                      {renderContextCell({ cell: row.contextCell, row })}
+                      <Box sx={{ opacity: isRejected ? 0.65 : 1 }}>
+                        {renderContextCell({ cell: row.contextCell, row })}
+                      </Box>
                     </TableCell>
 
                     {displayColumns.map((column) => {
@@ -906,16 +653,6 @@ export default function HorizontalCurationGrid({
                       const isLastPinned =
                         isPinned && pinnedIndex === activePinnedColumnKeys.length - 1
                       const renderArgs = { cell, column, row }
-                      const fieldColors = cell.state
-                        ? fieldSurfaceColors[cell.state]
-                        : {
-                            base: theme.palette.mode === 'dark'
-                              ? lighten(surfaceColor, 0.035)
-                              : '#f7f8f6',
-                            hover: theme.palette.mode === 'dark'
-                              ? lighten(surfaceColor, 0.075)
-                              : '#eef2f0',
-                          }
 
                       return (
                         <TableCell
@@ -930,48 +667,47 @@ export default function HorizontalCurationGrid({
                                   CONTEXT_COLUMN_WIDTH + pinnedIndex * FIELD_COLUMN_WIDTH,
                                   false,
                                   isLastPinned,
-                                  rowSurfaceColor,
+                                  rowBg,
                                 )
-                              : { backgroundColor: rowSurfaceColor }),
+                              : {}),
                             minWidth: FIELD_COLUMN_WIDTH,
                             p: 0,
                             borderRight: `1px solid ${theme.palette.divider}`,
                             borderBottom: `1px solid ${theme.palette.divider}`,
-                            verticalAlign: 'top',
-                            transition: reducedMotion
-                              ? 'none'
-                              : theme.transitions.create('background-color', {
-                                  duration: theme.transitions.duration.shortest,
-                                }),
+                            verticalAlign: 'middle',
                             '&:focus-within': {
                               outline: `2px solid ${theme.palette.primary.main}`,
                               outlineOffset: -2,
+                            },
+                            '&:hover [data-slot="cell-actions"], &:focus-within [data-slot="cell-actions"]': {
+                              opacity: 1,
                             },
                           }}
                         >
                           <Box
                             data-field-state={cell.state ?? 'neutral'}
                             sx={{
-                              backgroundColor: fieldColors.base,
                               color: cell.state === null ? 'text.secondary' : 'text.primary',
-                              height: '100%',
-                              minHeight: rowHeight,
-                              p: '6px 8px 30px 9px',
+                              px: '10px',
+                              py: density === 'compact' ? '6px' : '9px',
                               position: 'relative',
                               textAlign: 'left',
-                              transition: reducedMotion
-                                ? 'none'
-                                : theme.transitions.create('background-color', {
-                                    duration: theme.transitions.duration.shortest,
-                                  }),
-                              '&:hover': { backgroundColor: fieldColors.hover },
                             }}
                           >
-                            {renderFieldCell(renderArgs)}
+                            <Box sx={{ opacity: isRejected ? 0.65 : 1 }}>
+                              {renderFieldCell(renderArgs)}
+                            </Box>
                             {renderCellActions ? (
                               <Box
                                 data-slot="cell-actions"
-                                sx={{ bottom: 4, left: 7, position: 'absolute', zIndex: 2 }}
+                                sx={{
+                                  top: 4,
+                                  right: 4,
+                                  position: 'absolute',
+                                  zIndex: 3,
+                                  opacity: 0,
+                                  transition: reducedMotion ? 'none' : 'opacity 140ms ease',
+                                }}
                               >
                                 {renderCellActions(renderArgs)}
                               </Box>
@@ -982,16 +718,18 @@ export default function HorizontalCurationGrid({
                     })}
 
                     <TableCell
-                      align="center"
+                      align="right"
                       data-slot="row-actions"
                       data-sticky="right"
+                      onClick={(event) => event.stopPropagation()}
                       sx={{
-                        ...stickyCellSx('right', 0, false),
+                        ...stickyCellSx('right', 0, false, false, rowBg),
                         minWidth: ACTION_COLUMN_WIDTH,
-                        px: '3px',
-                        py: '2px',
+                        px: '10px',
+                        py: '4px',
                         borderBottom: `1px solid ${theme.palette.divider}`,
                         verticalAlign: 'middle',
+                        whiteSpace: 'nowrap',
                       }}
                     >
                       {renderRowActions ? renderRowActions(row) : null}
@@ -1004,202 +742,57 @@ export default function HorizontalCurationGrid({
         </Table>
       </TableContainer>
 
-      <Stack
-        direction={{ xs: 'column', sm: 'row' }}
-        spacing={0.75}
-        sx={{
-          alignItems: { xs: 'flex-start', sm: 'center' },
-          justifyContent: "space-between",
-          borderTop: `1px solid ${theme.palette.divider}`,
-          backgroundColor: headerColor,
-          minHeight: 38,
-          px: 1.25,
-          py: 0.65
-        }}>
-        <Typography data-testid="horizontal-grid-selected-record" variant="caption" sx={{
-          color: "text.secondary"
-        }}>
+      {/* Slim Footer Bar (~30px) */}
+      {hideFooter ? (
+        <Box data-testid="horizontal-grid-selected-record" sx={VISUALLY_HIDDEN_SX}>
           {selectedRow ? (
-            <><strong>{selectedRow.contextCell.value.identityLabel}</strong> selected</>
+            <>{selectedRow.contextCell.value.identityLabel} selected</>
           ) : 'Select a record to inspect its evidence'}
-        </Typography>
-        <Stack
-          direction="row"
-          spacing={1.25}
-          useFlexGap
-          sx={{
-            alignItems: "center",
-            flexWrap: "wrap"
-          }}>
-          <Stack direction="row" spacing={0.4} sx={{
-            alignItems: "center"
-          }}>
-            <PushPinOutlinedIcon color="action" sx={{ fontSize: 15 }} />
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>Pin headers</Typography>
-          </Stack>
-          <Stack direction="row" spacing={0.4} sx={{
-            alignItems: "center"
-          }}>
-            <FindInPageOutlinedIcon color="action" sx={{ fontSize: 15 }} />
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>Evidence</Typography>
-          </Stack>
-          <Stack direction="row" spacing={0.4} sx={{
-            alignItems: "center"
-          }}>
-            <CheckOutlinedIcon color="action" sx={{ fontSize: 15 }} />
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>Validate</Typography>
-          </Stack>
-          <Stack direction="row" spacing={0.4} sx={{
-            alignItems: "center"
-          }}>
-            <EditOutlinedIcon color="action" sx={{ fontSize: 15 }} />
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>Edit</Typography>
-          </Stack>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            <Box component="kbd" sx={{ border: `1px solid ${theme.palette.divider}`, borderRadius: 0.5, px: 0.5, py: 0.15 }}>Shift</Box>
-            {' + scroll across fields'}
-          </Typography>
-        </Stack>
-      </Stack>
-
-      <Portal>
-      <Box
-        aria-hidden={!validationSummaryOpen}
-        aria-labelledby="horizontal-grid-validation-summary-title"
-        aria-modal="false"
-        data-testid="horizontal-grid-validation-summary"
-        id="horizontal-grid-validation-summary"
-        role="dialog"
-        sx={{
-          position: 'fixed',
-          zIndex: theme.zIndex.modal,
-          top: '64px',
-          right: 0,
-          width: 'min(360px, 92vw)',
-          height: 'calc(100dvh - 64px)',
-          p: '22px',
-          borderLeft: `1px solid ${theme.palette.divider}`,
-          backgroundColor: theme.palette.background.paper,
-          boxShadow: theme.palette.mode === 'dark'
-            ? `-14px 0 34px ${alpha(theme.palette.common.black, 0.42)}`
-            : '-14px 0 34px rgba(22, 45, 54, 0.18)',
-          pointerEvents: validationSummaryOpen ? 'auto' : 'none',
-          transform: validationSummaryOpen ? 'translateX(0)' : 'translateX(105%)',
-          transitionDuration: reducedMotion ? '0ms' : '220ms, 0ms',
-          transitionDelay: validationSummaryOpen || reducedMotion ? '0ms' : '0ms, 220ms',
-          transitionProperty: 'transform, visibility',
-          transitionTimingFunction: 'ease, linear',
-          visibility: validationSummaryOpen ? 'visible' : 'hidden',
-        }}
-      >
-        <Box>
-          <Typography
-            sx={{
-              color: "text.secondary",
-              display: 'block',
-              mb: '3px',
-              fontSize: 9,
-              fontWeight: 770,
-              letterSpacing: '0.08em',
-              textTransform: 'uppercase'
-            }}>
-            Validation summary
-          </Typography>
-          <Typography
-            component="h2"
-            id="horizontal-grid-validation-summary-title"
-            sx={{ fontSize: 15, fontWeight: 750, lineHeight: 1.25, m: 0, pr: 4 }}
-          >
-            {model.rows.length} {model.rows.length === 1 ? 'record' : 'records'} ·{' '}
-            {validationPreviewCounts.total} curated fields
-          </Typography>
         </Box>
-        <IconButton
-          aria-label="Close validation summary"
-          onClick={() => {
-            setValidationSummaryOpen(false)
-            validationSummaryTriggerRef.current?.focus()
+      ) : (
+        <Box
+          component="footer"
+          sx={{
+            minHeight: 30,
+            px: 1.75,
+            py: 0.5,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 1.25,
+            borderTop: `1px solid ${theme.palette.divider}`,
+            backgroundColor: headerColor,
+            fontSize: '0.6875rem',
+            color: 'text.secondary',
+            flexShrink: 0,
           }}
-          ref={validationSummaryCloseRef}
-          size="small"
-          sx={{ position: 'absolute', right: 14, top: 16, height: 34, width: 34 }}
         >
-          <CloseRoundedIcon fontSize="small" />
-        </IconButton>
-        <Box component="dl" sx={{ mt: '24px', mb: '24px', borderTop: `1px solid ${theme.palette.divider}` }}>
-          {([
-            ['✓', 'Curator validated', validationPreviewCounts.resolved, theme.palette.mode === 'dark' ? theme.palette.success.dark : '#0b7d72'],
-            ['!', 'Needs review', validationPreviewCounts.needsReview, theme.palette.mode === 'dark' ? theme.palette.warning.dark : '#c8882d'],
-            ['×', 'Not validated', validationPreviewCounts.notValidated, theme.palette.mode === 'dark' ? theme.palette.error.dark : '#d25b48'],
-          ] as const).map(([symbol, label, count, color]) => (
-            <Box
-              component="div"
-              key={label}
-              sx={{
-                alignItems: 'center',
-                borderBottom: `1px solid ${theme.palette.divider}`,
-                display: 'flex',
-                justifyContent: 'space-between',
-                py: '13px',
-              }}
-            >
-              <Box component="dt" sx={{ alignItems: 'center', display: 'flex', gap: '8px', fontSize: 12 }}>
-                <Box
-                  aria-hidden="true"
-                  component="span"
-                  sx={{
-                    alignItems: 'center',
-                    backgroundColor: color,
-                    borderRadius: '50%',
-                    color: theme.palette.common.white,
-                    display: 'inline-flex',
-                    fontSize: 10,
-                    fontWeight: 900,
-                    height: 17,
-                    justifyContent: 'center',
-                    width: 17,
-                  }}
-                >
-                  {symbol}
-                </Box>
-                {label}
+          {footerSlot ? (
+            <>
+              {footerSlot}
+              <Box data-testid="horizontal-grid-selected-record" sx={VISUALLY_HIDDEN_SX}>
+                {selectedRow ? (
+                  <>{selectedRow.contextCell.value.identityLabel} selected</>
+                ) : 'Select a record to inspect its evidence'}
               </Box>
-              <Box component="dd" sx={{ fontSize: 17, fontWeight: 750, m: 0 }}>
-                {count}
-              </Box>
-            </Box>
-          ))}
+            </>
+          ) : (
+            <>
+              <Typography
+                data-testid="horizontal-grid-selected-record"
+                sx={{ fontSize: '0.6875rem', color: 'text.secondary' }}
+              >
+                {selectedRow ? (
+                  <><strong>{selectedRow.contextCell.value.identityLabel}</strong> selected</>
+                ) : 'Select a record to inspect its evidence'}
+              </Typography>
+              <Typography sx={{ fontSize: '0.6875rem', color: 'text.secondary' }}>
+                Shift + scroll across fields
+              </Typography>
+            </>
+          )}
         </Box>
-        <Typography
-          sx={{
-            color: "text.secondary",
-            fontSize: 12,
-            lineHeight: 1.5
-          }}>
-          Resolve blocking curated fields before final submission. Identity/context and unavailable
-          fields do not participate in this summary.
-        </Typography>
-        <Typography
-          sx={{
-            color: "text.secondary",
-            fontSize: 12,
-            lineHeight: 1.5,
-            mt: 1.5
-          }}>
-          Preview only: checkmarks update this view but do not run or save validation.
-        </Typography>
-      </Box>
-      </Portal>
+      )}
 
       <Box
         aria-atomic="true"
@@ -1210,5 +803,5 @@ export default function HorizontalCurationGrid({
         {announcement}
       </Box>
     </Box>
-  );
+  )
 }

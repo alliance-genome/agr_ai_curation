@@ -22,11 +22,12 @@ const PanelSurface = styled(Box)(({ theme }) => ({
   display: 'flex',
   flexDirection: 'column',
   overflow: 'hidden',
+  position: 'relative',
   borderRadius: `0 0 ${theme.shape.borderRadius}px ${theme.shape.borderRadius}px`,
   border: `1px solid ${theme.palette.divider}`,
   borderTop: 0,
   backgroundColor: theme.palette.background.paper,
-  boxShadow: `0 8px 24px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.24 : 0.08)}`,
+  boxShadow: `0 4px 16px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.2 : 0.06)}`,
 }))
 
 const SlotFrame = styled(Box)(() => ({
@@ -35,6 +36,7 @@ const SlotFrame = styled(Box)(() => ({
   display: 'flex',
   flexDirection: 'column',
   overflow: 'hidden',
+  position: 'relative',
 }))
 
 const WorkPaneStack = styled(Stack)(() => ({
@@ -82,6 +84,7 @@ export default function WorkspaceShell({
                 minHeight: 0,
                 minWidth: 0,
                 overflow: 'hidden',
+                position: 'relative',
               }}
               data-testid="workspace-shell-work-pane-content"
             >

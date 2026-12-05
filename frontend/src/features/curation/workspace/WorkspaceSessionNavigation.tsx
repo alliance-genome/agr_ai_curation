@@ -2,7 +2,8 @@ import { useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import NavigateBeforeRoundedIcon from '@mui/icons-material/NavigateBeforeRounded'
 import NavigateNextRoundedIcon from '@mui/icons-material/NavigateNextRounded'
-import { Button, CircularProgress, Stack, Typography } from '@mui/material'
+import { Box, CircularProgress, IconButton, Tooltip } from '@mui/material'
+import { alpha } from '@mui/material/styles'
 
 import type {
   CurationNextSessionResponse,
@@ -62,15 +63,10 @@ function deriveQueuePositionSummary(
 }
 
 function resolveQueueStatusMessage(
-  queueRequest: CurationQueueNavigationRequest | null | undefined,
   isLoading: boolean,
   errorMessage: string | null,
   queuePositionSummary: QueuePositionSummary,
 ): string {
-  if (!queueRequest) {
-    return 'Queue navigation is available when you open a session from the inventory queue.'
-  }
-
   if (errorMessage) {
     return errorMessage
   }
@@ -86,7 +82,7 @@ function resolveQueueStatusMessage(
     return `Queue ${queuePositionSummary.position} of ${queuePositionSummary.totalSessions}`
   }
 
-  return 'Use these controls to move through the current filtered queue.'
+  return 'Move through the current filtered queue'
 }
 
 export default function WorkspaceSessionNavigation({
@@ -126,8 +122,12 @@ export default function WorkspaceSessionNavigation({
     () => deriveQueuePositionSummary(queueContext, previousQuery.data, nextQuery.data),
     [nextQuery.data, previousQuery.data, queueContext],
   )
+
+  if (!queueRequest) {
+    return null
+  }
+
   const statusMessage = resolveQueueStatusMessage(
-    queueRequest,
     isLoading,
     errorMessage,
     queuePositionSummary,
@@ -143,71 +143,69 @@ export default function WorkspaceSessionNavigation({
     })
   }
 
-  const previousButtonDisabled = !queueRequest || isLoading || !previousQuery.data?.session
-  const nextButtonDisabled = !queueRequest || isLoading || !nextQuery.data?.session
+  const previousButtonDisabled = isLoading || !previousQuery.data?.session
+  const nextButtonDisabled = isLoading || !nextQuery.data?.session
+  const compactLabel =
+    typeof queuePositionSummary.position === 'number' &&
+    typeof queuePositionSummary.totalSessions === 'number'
+      ? `${queuePositionSummary.position} / ${queuePositionSummary.totalSessions}`
+      : errorMessage
+        ? '!'
+        : 'Queue'
 
   return (
-    <Stack direction="row" spacing={0.75} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
-      <Button
-        aria-label="Previous session"
-        disabled={previousButtonDisabled}
-        onClick={() => handleQueueNavigation(previousQuery.data)}
-        size="small"
-        startIcon={<NavigateBeforeRoundedIcon sx={{ fontSize: '1rem' }} />}
-        variant="outlined"
+    <Tooltip title={statusMessage}>
+      <Box
+        aria-label={statusMessage}
+        data-testid="workspace-queue-stepper"
+        role="group"
         sx={(theme) => ({
-          borderColor: 'divider',
-          borderRadius: 1,
-          color: 'text.primary',
-          fontSize: '0.75rem',
-          fontWeight: 500,
-          letterSpacing: 0,
-          minHeight: 32,
-          py: 0.5,
-          textTransform: 'none',
-          '&:hover': {
-            borderColor: theme.palette.primary.main,
-            backgroundColor: 'action.hover',
-          },
+          display: 'inline-flex',
+          alignItems: 'center',
+          height: 30,
+          borderRadius: '6px',
+          border: `1px solid ${theme.palette.divider}`,
+          backgroundColor: theme.palette.mode === 'dark'
+            ? alpha(theme.palette.common.white, 0.05)
+            : theme.palette.background.paper,
+          overflow: 'hidden',
+          flexShrink: 0,
         })}
       >
-        Prev
-      </Button>
-      <Button
-        aria-label="Next session"
-        disabled={nextButtonDisabled}
-        endIcon={<NavigateNextRoundedIcon sx={{ fontSize: '1rem' }} />}
-        onClick={() => handleQueueNavigation(nextQuery.data)}
-        size="small"
-        variant="outlined"
-        sx={(theme) => ({
-          borderColor: 'divider',
-          borderRadius: 1,
-          color: 'text.primary',
-          fontSize: '0.75rem',
-          fontWeight: 500,
-          letterSpacing: 0,
-          minHeight: 32,
-          py: 0.5,
-          textTransform: 'none',
-          '&:hover': {
-            borderColor: theme.palette.primary.main,
-            backgroundColor: 'action.hover',
-          },
-        })}
-      >
-        Next
-      </Button>
-      {isLoading ? <CircularProgress size={12} /> : null}
-      {!isLoading ? (
-        <Typography
-          color={errorMessage ? 'error.main' : 'text.secondary'}
-          variant="caption"
-          sx={{ fontSize: '0.7rem' }}
+        <IconButton
+          aria-label="Previous session"
+          disabled={previousButtonDisabled}
+          onClick={() => handleQueueNavigation(previousQuery.data)}
+          size="small"
+          sx={{ borderRadius: 0, width: 26, height: 28, p: 0 }}
         >
-          {statusMessage}
-        </Typography>
-      ) : null}
-    </Stack>
+          <NavigateBeforeRoundedIcon sx={{ fontSize: 16 }} />
+        </IconButton>
+        <Box
+          component="span"
+          sx={(theme) => ({
+            px: 1,
+            fontSize: '0.6875rem',
+            fontWeight: 500,
+            color: errorMessage ? theme.palette.error.main : theme.palette.text.secondary,
+            borderLeft: `1px solid ${theme.palette.divider}`,
+            borderRight: `1px solid ${theme.palette.divider}`,
+            lineHeight: '28px',
+            whiteSpace: 'nowrap',
+          })}
+        >
+          {isLoading ? <CircularProgress size={11} /> : compactLabel}
+        </Box>
+        <IconButton
+          aria-label="Next session"
+          disabled={nextButtonDisabled}
+          onClick={() => handleQueueNavigation(nextQuery.data)}
+          size="small"
+          sx={{ borderRadius: 0, width: 26, height: 28, p: 0 }}
+        >
+          <NavigateNextRoundedIcon sx={{ fontSize: 16 }} />
+        </IconButton>
+      </Box>
+    </Tooltip>
   )
 }

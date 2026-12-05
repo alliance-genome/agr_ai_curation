@@ -448,14 +448,22 @@ function createAutosave(overrides: Partial<UseAutosaveReturn> = {}): UseAutosave
 
 function renderGrid({
   autosave = createAutosave(),
+  canAcceptCandidate,
+  decisionPending = false,
   model = buildModel(),
   mode,
+  onAcceptCandidate,
+  onRejectCandidate,
   onReviewChanged,
   workspace: initialWorkspace = buildWorkspace(),
 }: {
   autosave?: UseAutosaveReturn
+  canAcceptCandidate?: (candidateId: string) => boolean
+  decisionPending?: boolean
   model?: HorizontalGridModel | ((workspace: CurationWorkspace) => HorizontalGridModel)
   mode?: ThemeMode
+  onAcceptCandidate?: (candidateId: string) => void | Promise<void>
+  onRejectCandidate?: (candidateId: string, reason?: string | null) => void | Promise<void>
   onReviewChanged?: () => void | Promise<void>
   workspace?: CurationWorkspace
 } = {}) {
@@ -488,7 +496,11 @@ function renderGrid({
     return (
       <CurationWorkspaceProvider value={contextValue}>
         <InteractiveHorizontalCurationGrid
+          canAcceptCandidate={canAcceptCandidate}
+          decisionPending={decisionPending}
           model={renderedModel}
+          onAcceptCandidate={onAcceptCandidate}
+          onRejectCandidate={onRejectCandidate}
           onReviewChanged={onReviewChanged}
         />
       </CurationWorkspaceProvider>
@@ -572,7 +584,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     unsubscribe()
   })
 
-  it('opens prototype-fidelity read-only evidence details while focusing the PDF', async () => {
+  it('opens the slide-over inspector drawer with Evidence and Validation & Edit tabs while focusing the PDF', async () => {
     const user = userEvent.setup()
     const navigateEvidence = vi.fn()
     const unsubscribe = onPDFViewerNavigateEvidence(navigateEvidence)
@@ -585,23 +597,21 @@ describe('InteractiveHorizontalCurationGrid', () => {
     const details = screen.getByRole('dialog', { name: /Authors:/ })
     expect(details).toHaveStyle({
       display: 'flex',
-      maxHeight: 'calc(100dvh - 24px)',
       overflow: 'hidden',
     })
     expect(within(details).getByTestId('horizontal-grid-evidence-scroll-region')).toHaveStyle({
       minHeight: '0',
       overflowY: 'auto',
       overscrollBehavior: 'contain',
-      scrollbarGutter: 'stable',
     })
-    expect(within(details).getByText('Evidence & validation details')).toBeInTheDocument()
     expect(within(details).getByText('Highlighted passage from the paper')).toBeInTheDocument()
     expect(within(details).getByText('Evidence for citation.authors')).toBeInTheDocument()
-    expect(within(details).getByLabelText('Current status: Not validated')).toBeInTheDocument()
-    expect(within(details).queryByText(/^Authors resolved to /)).not.toBeInTheDocument()
-    expect(within(details).queryByRole('button', { name: /Validate/ })).not.toBeInTheDocument()
     expect(navigateEvidence).toHaveBeenCalledTimes(1)
     expect(within(details).getByRole('button', { name: 'Close evidence details' })).toHaveFocus()
+
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(details).getByLabelText('Current status: Not validated')).toBeInTheDocument()
+    expect(within(details).queryByText(/^Authors resolved to /)).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', {
       name: 'Show object evidence 1 for Reference one',
@@ -827,7 +837,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(autosave.flush).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps preview validation available for read-only fields but not unavailable cells', () => {
+  it('keeps details available for read-only fields, hides actions on unavailable cells, and renders no preview-only checkmarks', () => {
     renderGrid()
 
     expect(screen.getByRole('button', {
@@ -836,86 +846,58 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(screen.getByRole('button', {
       name: /^Show evidence and validation details for Locked identifier:/,
     })).toBeEnabled()
-    expect(screen.getByRole('button', { name: /^Validate Locked identifier:/ })).toBeEnabled()
     expect(screen.getByText('Not available')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Edit Missing field:/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^Validate Missing field:/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Validate / })).not.toBeInTheDocument()
+    expect(document.querySelector('[data-validation-preview]')).toBeNull()
   })
 
-  it('toggles preview validation locally while execution stays unmounted', async () => {
+  it('wires real row-level Accept, Reject with reason dialog, and Row actions menu in the Decision column', async () => {
     const user = userEvent.setup()
-    const autosave = createAutosave({ isSaving: true })
-    renderGrid({ autosave })
-
-    expect(screen.getByRole('button', { name: /^Edit Authors:/ })).toBeDisabled()
-    expect(screen.getByRole('button', {
-      name: /^Show evidence and validation details for Authors:/,
-    })).toBeEnabled()
-    const validateAuthors = screen.getByRole('button', { name: /^Validate Authors:/ })
-    expect(validateAuthors).toHaveAttribute('aria-pressed', 'false')
-
-    await user.click(validateAuthors)
-
-    expect(screen.getByRole('button', { name: /^Mark as not validated Authors:/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'Authors marked curator validated for this preview only. No validation was run or saved.',
-    )
-    expect(autosave.queueFieldChange).not.toHaveBeenCalled()
-    expect(autosave.flush).not.toHaveBeenCalled()
-
-    await user.click(screen.getByRole('button', { name: 'Comfortable' }))
-    expect(screen.getByRole('status')).toHaveTextContent('Comfortable row density enabled')
-  })
-
-  it('mirrors the prototype row Validate control and keeps its progress local', async () => {
-    const user = userEvent.setup()
-    const autosave = createAutosave()
-    renderGrid({ autosave, mode: 'light' })
-
-    const validateRow = screen.getByRole('button', {
-      name: 'Validate all fields for Reference one',
+    const onAcceptCandidate = vi.fn().mockResolvedValue(undefined)
+    const onRejectCandidate = vi.fn().mockResolvedValue(undefined)
+    renderGrid({
+      canAcceptCandidate: () => true,
+      onAcceptCandidate,
+      onRejectCandidate,
     })
-    expect(screen.getByRole('columnheader', { name: 'Validate' })).toHaveAttribute(
+
+    expect(screen.getByRole('columnheader', { name: 'Decision' })).toHaveAttribute(
       'data-sticky',
       'right',
     )
-    expect(validateRow).toBeEnabled()
-    expect(validateRow).toHaveStyle({
-      borderRadius: '4px',
-      color: '#076b65',
-      fontSize: '9px',
-      height: '22px',
-      width: '58px',
+
+    const acceptBtn = screen.getByRole('button', { name: 'Accept record' })
+    expect(acceptBtn).toBeEnabled()
+    await user.click(acceptBtn)
+    expect(onAcceptCandidate).toHaveBeenCalledWith('candidate-1')
+
+    const rejectBtn = screen.getByRole('button', { name: 'Reject record' })
+    await user.click(rejectBtn)
+    const rejectDialog = screen.getByRole('dialog', { name: 'Reject candidate?' })
+    await user.type(within(rejectDialog).getByLabelText(/Reason \(optional\)/i), 'Out of scope for study')
+    await user.click(within(rejectDialog).getByRole('button', { name: 'Reject' }))
+    expect(onRejectCandidate).toHaveBeenCalledWith('candidate-1', 'Out of scope for study')
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Reject candidate?' })).not.toBeInTheDocument()
     })
-    expect(screen.getByLabelText(
-      '0 of 2 fields curator validated for Reference one',
-    )).toHaveTextContent('0/2')
 
-    await user.click(validateRow)
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
+    expect(screen.getByRole('menuitem', { name: 'Inspect record' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Focus in paper' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Revalidate record' })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Remove record...' })).not.toBeInTheDocument()
+  })
 
-    expect(screen.getByRole('button', {
-      name: 'All fields validated for Reference one',
-    })).toBeDisabled()
-    expect(screen.getByLabelText(
-      '2 of 2 fields curator validated for Reference one',
-    )).toHaveTextContent('2/2')
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'Reference one marked curator validated for this preview only. No validation was run or saved.',
-    )
+  it('disables row Accept when validation blocks acceptance while keeping Reject enabled', () => {
+    renderGrid({
+      canAcceptCandidate: () => false,
+      onAcceptCandidate: vi.fn(),
+      onRejectCandidate: vi.fn(),
+    })
 
-    await user.click(screen.getByRole('button', { name: /^Mark as not validated Authors:/ }))
-
-    expect(screen.getByRole('button', {
-      name: 'Validate all fields for Reference one',
-    })).toBeEnabled()
-    expect(screen.getByLabelText(
-      '1 of 2 fields curator validated for Reference one',
-    )).toHaveTextContent('1/2')
-    expect(autosave.queueFieldChange).not.toHaveBeenCalled()
-    expect(autosave.flush).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Accept record' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reject record' })).toBeEnabled()
   })
 
   it('keeps resolved messages in details without showing a false error marker', async () => {
@@ -934,14 +916,11 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(screen.queryByRole('img', {
       name: /Authors were validated by the server/,
     })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /^Mark as not validated Authors:/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
     await user.click(screen.getByRole('button', {
       name: /^Show evidence and validation details for Authors:/,
     }))
     const details = screen.getByRole('dialog', { name: /Authors:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(details).toHaveTextContent('Authors were validated by the server.')
     expect(details).toHaveTextContent('A second authoritative validation detail.')
     expect(within(details).getByText('Resolution')).toBeInTheDocument()
@@ -991,6 +970,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
 
     const details = screen.getByRole('dialog', { name: /Taxon:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(within(details).getByText(
       'Taxon resolved to NCBITaxon:7227.',
     )).toBeInTheDocument()
@@ -1039,6 +1019,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
 
     const details = screen.getByRole('dialog', { name: /Symbol:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     const comparison = within(details).getByTestId('horizontal-grid-extractor-comparison')
     expect(within(comparison).getByText(
       'Extractor and validator differ — curator review needed',
@@ -1084,7 +1065,9 @@ describe('InteractiveHorizontalCurationGrid', () => {
       name: /^Show evidence and validation details for Symbol:/,
     }))
 
-    const comparison = screen.getByTestId('horizontal-grid-extractor-comparison')
+    const details = screen.getByRole('dialog', { name: /Symbol:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
+    const comparison = within(details).getByTestId('horizontal-grid-extractor-comparison')
     expect(within(comparison).getByText('Not resolved')).toBeInTheDocument()
     expect(within(comparison).queryByText('draft-seed')).not.toBeInTheDocument()
   })
@@ -1145,6 +1128,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
     const details = screen.getByRole('dialog', { name: /Symbol:/ })
     expect(within(details).getByText('Symbol: UNRESOLVED')).toBeInTheDocument()
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     const resolution = within(details).getByTestId('horizontal-grid-resolution-details')
     expect([...resolution.querySelectorAll('p')].map((line) => line.textContent)).toEqual([
       'Value: UNRESOLVED',
@@ -1415,6 +1399,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
       name: /^Show evidence and validation details for Subject ID: GENE:2/,
     }))
     const details = screen.getByRole('dialog', { name: /Subject ID:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(within(details).getByTestId('horizontal-grid-resolution-details')).toHaveTextContent(
       'Curator override by Pat Curator on 2026-09-23 20:00 UTC',
     )
@@ -1554,6 +1539,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
 
     const details = screen.getByRole('dialog', { name: /Symbol:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     const comparison = within(details).getByTestId('horizontal-grid-extractor-comparison')
     expect(within(comparison).getAllByText('Curator override')).toHaveLength(2)
     expect(within(comparison).getByText('extracted-symbol')).toBeInTheDocument()
@@ -1603,6 +1589,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }))
 
     const details = screen.getByRole('dialog', { name: /Symbol:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(within(details).getByLabelText('Canonical value not resolved')).toBeInTheDocument()
     expect(within(details).queryByText('Symbol resolved to edited-symbol.')).not.toBeInTheDocument()
     expect(within(details).getByText('Not resolved')).toBeInTheDocument()
@@ -1625,13 +1612,14 @@ describe('InteractiveHorizontalCurationGrid', () => {
     expect(within(details).getByText(
       'No field-specific evidence was recorded for this field.',
     )).toBeInTheDocument()
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(within(details).getByLabelText('Current status: Needs review')).toBeInTheDocument()
     expect(within(details).getByTestId('horizontal-grid-current-status')).toHaveStyle({
       color: '#8a5b0d',
     })
   })
 
-  it('summarizes displayed preview states and restores focus when the drawer closes', async () => {
+  it('opens the Inspector Drawer on Validation & Edit when Revalidate record is clicked from Row actions', async () => {
     const user = userEvent.setup()
     renderGrid({
       model: buildModel({
@@ -1639,23 +1627,20 @@ describe('InteractiveHorizontalCurationGrid', () => {
       }),
     })
 
-    const summaryTrigger = screen.getByRole('button', { name: /Validation summary/ })
-    await user.click(summaryTrigger)
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Revalidate record' }))
 
-    const summary = screen.getByRole('dialog', { name: /1 record · 2 curated fields/ })
-    expect(within(summary).getByText('Curator validated').nextSibling).toHaveTextContent('1')
-    expect(within(summary).getByText('Needs review').nextSibling).toHaveTextContent('0')
-    expect(within(summary).getByText('Not validated').nextSibling).toHaveTextContent('1')
-    expect(within(summary).getByText(/Preview only/)).toBeInTheDocument()
-    expect(within(summary).getByRole('button', { name: 'Close validation summary' })).toHaveFocus()
-
-    await user.click(screen.getByRole('button', { name: /^Validate Locked identifier:/ }))
-    expect(within(summary).getByText('Curator validated').nextSibling).toHaveTextContent('2')
-    expect(within(summary).getByText('Not validated').nextSibling).toHaveTextContent('0')
+    const details = screen.getByRole('dialog', { name: /Authors:/ })
+    expect(within(details).getByRole('tab', { name: 'Validation & Edit' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    expect(within(details).getByTestId('horizontal-grid-current-status')).toHaveTextContent(
+      'Curator validated',
+    )
 
     await user.keyboard('{Escape}')
-    expect(summary).toHaveAttribute('aria-hidden', 'true')
-    expect(summaryTrigger).toHaveFocus()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('opens the row overflow menu and removes a retirable record with a required reason', async () => {
@@ -1676,7 +1661,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
     }
     renderGrid({ autosave, onReviewChanged, workspace })
 
-    await user.click(screen.getByRole('button', { name: 'More actions for Reference one' }))
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
     await user.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
 
     const dialog = screen.getByRole('dialog', { name: 'Remove record' })
@@ -1701,9 +1686,11 @@ describe('InteractiveHorizontalCurationGrid', () => {
     )
   })
 
-  it('omits the row overflow menu when a record has no retirable history entry', () => {
+  it('omits Remove record from the row menu when a record has no retirable history entry', async () => {
+    const user = userEvent.setup()
     renderGrid({ workspace: buildWorkspace() })
-    expect(screen.queryByRole('button', { name: /More actions for/ })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
+    expect(screen.queryByRole('menuitem', { name: 'Remove record...' })).not.toBeInTheDocument()
   })
 
   it('disambiguates retirable records whose envelope_id and object_id collide when joined with colons', async () => {
@@ -1767,7 +1754,8 @@ describe('InteractiveHorizontalCurationGrid', () => {
 
     renderGrid({ autosave, model: twoRowModel, onReviewChanged, workspace })
 
-    const betaMenuButton = screen.getByRole('button', { name: 'More actions for Record Beta' })
+    const betaRow = screen.getByRole('row', { name: /Record Beta/i })
+    const betaMenuButton = within(betaRow).getByRole('button', { name: 'Row actions' })
     expect(betaMenuButton).not.toHaveAttribute('aria-expanded', 'true')
     await user.click(betaMenuButton)
     expect(betaMenuButton).toHaveAttribute('aria-expanded', 'true')
@@ -1838,7 +1826,7 @@ describe('InteractiveHorizontalCurationGrid', () => {
 
     render(<Harness />)
 
-    await user.click(screen.getByRole('button', { name: 'More actions for Reference one' }))
+    await user.click(screen.getByRole('button', { name: 'Row actions' }))
     await user.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
 
     const dialog = screen.getByRole('dialog', { name: 'Remove record' })
@@ -1952,6 +1940,29 @@ describe('InteractiveHorizontalCurationGrid', () => {
     await user.click(
       screen.getByRole('button', { name: /^Show evidence and validation details for Authors:/ }),
     )
-    expect(screen.getByRole('dialog')).toHaveTextContent('Author entry 1 could not be verified')
+    const details = screen.getByRole('dialog', { name: /Authors:/ })
+    await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(details).toHaveTextContent('Author entry 1 could not be verified')
+  })
+
+  it('keeps RejectReasonDialog open with typed reason intact when rejection fails', async () => {
+    const user = userEvent.setup()
+    const onRejectCandidate = vi.fn().mockResolvedValue(false)
+    renderGrid({
+      canAcceptCandidate: () => true,
+      onAcceptCandidate: vi.fn(),
+      onRejectCandidate,
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Reject record' }))
+    const dialog = screen.getByRole('dialog', { name: 'Reject candidate?' })
+    const reasonField = within(dialog).getByLabelText(/Reason \(optional\)/i)
+    await user.type(reasonField, 'Important curator audit reason')
+    await user.click(within(dialog).getByRole('button', { name: 'Reject' }))
+
+    expect(onRejectCandidate).toHaveBeenCalledWith('candidate-1', 'Important curator audit reason')
+    expect(screen.getByRole('dialog', { name: 'Reject candidate?' })).toBeInTheDocument()
+    expect(within(dialog).getByLabelText(/Reason \(optional\)/i)).toHaveValue('Important curator audit reason')
+    expect(within(dialog).getByRole('alert')).toBeInTheDocument()
   })
 })

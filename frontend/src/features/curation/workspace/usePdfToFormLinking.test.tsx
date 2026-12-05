@@ -87,17 +87,28 @@ function LinkingHarness({
   candidates,
   evidence,
   initialActiveCandidateId,
+  initialHiddenCandidateId,
+  onEnsureCandidateVisible,
   onSetActiveCandidate,
 }: {
   candidates: CurationCandidate[]
   evidence: CurationEvidenceRecord[]
   initialActiveCandidateId: string
+  initialHiddenCandidateId?: string | null
+  onEnsureCandidateVisible?: (candidateId: string) => void
   onSetActiveCandidate?: (candidateId: string | null) => void
 }) {
   const [activeCandidateId, setActiveCandidateId] = useState(initialActiveCandidateId)
+  const [hiddenCandidateId, setHiddenCandidateId] = useState<string | null>(
+    initialHiddenCandidateId ?? null,
+  )
   const activeCandidate = candidates.find(
     (candidate) => candidate.candidate_id === activeCandidateId,
   ) ?? null
+  const handleEnsureCandidateVisible = useCallback((candidateId: string) => {
+    onEnsureCandidateVisible?.(candidateId)
+    setHiddenCandidateId((current) => (current === candidateId ? null : current))
+  }, [onEnsureCandidateVisible])
   const handleSetActiveCandidate = useCallback((candidateId: string | null) => {
     onSetActiveCandidate?.(candidateId)
     setActiveCandidateId(candidateId ?? '')
@@ -108,13 +119,19 @@ function LinkingHarness({
     candidates,
     documentId: 'document-1',
     evidenceByAnchorId: buildEvidenceIndex(evidence),
+    onEnsureCandidateVisible: handleEnsureCandidateVisible,
     ownerToken: 'curation:session-1',
     setActiveCandidate: handleSetActiveCandidate,
   })
 
+  const visibleCandidate =
+    activeCandidate && activeCandidate.candidate_id !== hiddenCandidateId
+      ? activeCandidate
+      : null
+
   return (
-    <div data-candidate-id={activeCandidate?.candidate_id}>
-      {activeCandidate?.draft.fields.map((field) => (
+    <div data-candidate-id={visibleCandidate?.candidate_id}>
+      {visibleCandidate?.draft.fields.map((field) => (
         <div
           data-field-key={field.field_key}
           key={field.field_key}
@@ -219,6 +236,42 @@ describe('usePdfToFormLinking', () => {
     expect(
       document.querySelector(`[${FIELD_ROW_DATA_ATTRIBUTE}="field_a"]`),
     ).not.toBeInTheDocument()
+    expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('reveals an already-active filtered-out candidate via onEnsureCandidateVisible before scrolling the linked field row', async () => {
+    const onEnsureCandidateVisible = vi.fn()
+    const setActiveCandidate = vi.fn()
+    const candidate = buildCandidate('candidate-1', ['field_a'])
+    const evidence = createEvidenceRecord('anchor-1', {
+      candidate_id: 'candidate-1',
+      field_keys: ['field_a'],
+    })
+
+    render(
+      <LinkingHarness
+        candidates={[candidate]}
+        evidence={[evidence]}
+        initialActiveCandidateId="candidate-1"
+        initialHiddenCandidateId="candidate-1"
+        onEnsureCandidateVisible={onEnsureCandidateVisible}
+        onSetActiveCandidate={setActiveCandidate}
+      />,
+    )
+
+    expect(document.querySelector(`[${FIELD_ROW_DATA_ATTRIBUTE}="field_a"]`)).toBeNull()
+
+    act(() => {
+      dispatchPDFViewerEvidenceAnchorSelected(
+        'anchor-1',
+        'document-1',
+        'curation:session-1',
+      )
+    })
+
+    expect(onEnsureCandidateVisible).toHaveBeenCalledWith('candidate-1')
+    expect(setActiveCandidate).not.toHaveBeenCalled()
+    expect(getFieldRow('field_a')).toHaveClass(PDF_TO_FORM_HIGHLIGHT_CLASSNAME)
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
   })
 })

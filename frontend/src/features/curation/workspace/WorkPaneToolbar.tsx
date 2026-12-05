@@ -1,220 +1,442 @@
+import { useState, type RefObject } from 'react'
+
 import AddRoundedIcon from '@mui/icons-material/AddRounded'
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded'
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
-import DoneAllRoundedIcon from '@mui/icons-material/DoneAllRounded'
-import PictureInPictureAltRoundedIcon from '@mui/icons-material/PictureInPictureAltRounded'
-import ViewStreamRoundedIcon from '@mui/icons-material/ViewStreamRounded'
-import { Box, Button, Chip, Stack, Typography } from '@mui/material'
-import { useTheme } from '@mui/material/styles'
+import KeyboardArrowDownRoundedIcon from '@mui/icons-material/KeyboardArrowDownRounded'
+import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
+import {
+  Box,
+  Button,
+  ButtonBase,
+  Divider,
+  IconButton,
+  InputBase,
+  Menu,
+  MenuItem,
+  Stack,
+  Tooltip,
+  Typography,
+} from '@mui/material'
+import { alpha, useTheme } from '@mui/material/styles'
 
-import type { CurationCandidateStatus } from '@/features/curation/types'
+import type { HorizontalGridDensity } from '@/features/curation/grid/HorizontalCurationGrid'
 
-export interface SelectedCandidateDecisionControl {
-  label: string
-  status: CurationCandidateStatus
-  canAccept: boolean
-  onAccept: () => void
-  onReject: () => void
+export type WorkPaneStatusFilter =
+  | 'all'
+  | 'pending'
+  | 'needs_attention'
+  | 'accepted'
+  | 'rejected'
+
+export interface WorkPaneStatusCounts {
+  all: number
+  pending: number
+  needsAttention: number
+  accepted: number
+  rejected: number
 }
 
 export interface WorkPaneToolbarProps {
-  totalCount: number
-  pendingCount: number
+  statusFilter: WorkPaneStatusFilter
+  onStatusFilterChange: (nextFilter: WorkPaneStatusFilter) => void
+  statusCounts: WorkPaneStatusCounts
+  searchQuery: string
+  onSearchQueryChange: (nextQuery: string) => void
+  searchInputRef?: RefObject<HTMLInputElement | null>
   validatedPendingCount: number
-  validationCounts: {
-    blocking: number
-    openFindings: number
-    stale: number
-    validated: number
-  }
   decisionPending: boolean
   isPdfVisible: boolean
-  selectedDecision: SelectedCandidateDecisionControl | null
+  density: HorizontalGridDensity
+  onDensityChange: (nextDensity: HorizontalGridDensity) => void
+  pinnedColumnCount: number
+  onClearPins: () => void
   onAcceptAllValidated: () => void
   onAddObject: () => void
   onTogglePdf: () => void
 }
 
+const FILTER_TABS: ReadonlyArray<{
+  key: WorkPaneStatusFilter
+  label: string
+  countKey: keyof WorkPaneStatusCounts
+  showWarnDot?: boolean
+}> = [
+  { key: 'all', label: 'All', countKey: 'all' },
+  { key: 'pending', label: 'Pending', countKey: 'pending' },
+  { key: 'needs_attention', label: 'Needs attention', countKey: 'needsAttention', showWarnDot: true },
+  { key: 'accepted', label: 'Accepted', countKey: 'accepted' },
+  { key: 'rejected', label: 'Rejected', countKey: 'rejected' },
+]
+
 export default function WorkPaneToolbar({
-  totalCount,
-  pendingCount,
+  statusFilter,
+  onStatusFilterChange,
+  statusCounts,
+  searchQuery,
+  onSearchQueryChange,
+  searchInputRef,
   validatedPendingCount,
-  validationCounts,
   decisionPending,
   isPdfVisible,
-  selectedDecision,
+  density,
+  onDensityChange,
+  pinnedColumnCount,
+  onClearPins,
   onAcceptAllValidated,
   onAddObject,
   onTogglePdf,
 }: WorkPaneToolbarProps) {
   const theme = useTheme()
+  const [viewAnchorEl, setViewAnchorEl] = useState<HTMLElement | null>(null)
+  const viewMenuOpen = Boolean(viewAnchorEl)
+
+  const tactileButtonSx = {
+    height: 30,
+    px: 1.25,
+    borderRadius: '6px',
+    borderColor: theme.palette.divider,
+    backgroundColor: theme.palette.mode === 'dark'
+      ? alpha(theme.palette.common.white, 0.05)
+      : theme.palette.background.paper,
+    color: theme.palette.text.primary,
+    boxShadow: theme.palette.mode === 'dark'
+      ? '0 1px 2px rgba(0, 0, 0, 0.35)'
+      : '0 1px 2px rgba(15, 23, 42, 0.08)',
+    fontSize: '0.75rem',
+    fontWeight: 500,
+    letterSpacing: 0,
+    minWidth: 0,
+    textTransform: 'none' as const,
+    whiteSpace: 'nowrap' as const,
+    '&:hover': {
+      backgroundColor: theme.palette.action.hover,
+      borderColor: alpha(theme.palette.primary.main, 0.45),
+    },
+  }
 
   return (
     <Box
       data-testid="work-pane-toolbar"
       data-theme-mode={theme.palette.mode}
       sx={{
-        alignItems: 'center',
-        backgroundColor: 'transparent',
+        minHeight: 44,
+        px: 1.75,
         display: 'flex',
         flexWrap: 'wrap',
-        gap: 1,
+        alignItems: 'center',
         justifyContent: 'space-between',
-        minHeight: 0,
-        py: 0.25,
-        width: '100%',
+        gap: 1.25,
+        borderBottom: `1px solid ${theme.palette.divider}`,
+        backgroundColor: theme.palette.mode === 'dark'
+          ? alpha(theme.palette.common.white, 0.025)
+          : '#f8fafd',
+        flexShrink: 0,
       }}
     >
-      <Stack spacing={0.5} sx={{
-        minWidth: 0
-      }}>
-        <Stack
-          direction="row"
-          spacing={1}
-          sx={{
-            alignItems: "center",
-            minWidth: 0
-          }}>
-          <Typography
-            sx={{
-              color: theme.palette.text.primary,
-              fontWeight: 700,
-            }}
-            variant="subtitle2"
-          >
-            Review objects
-          </Typography>
-          <Chip
-            label={`${totalCount} objects · ${pendingCount} pending`}
-            size="small"
-            sx={{
-              borderRadius: 1,
-              fontSize: '0.68rem',
-              fontWeight: 700,
-              height: 22,
-            }}
-            variant="outlined"
-          />
-        </Stack>
-        <Stack
-          aria-label="Authoritative validation summary"
-          direction="row"
-          spacing={1.25}
-          useFlexGap
-          sx={{
-            flexWrap: "wrap"
-          }}
-        >
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            <Box aria-hidden component="span" sx={{
-              color: "success.main"
-            }}>●</Box> {validationCounts.validated} validated
-          </Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            <Box aria-hidden component="span" sx={{
-              color: "warning.main"
-            }}>●</Box> {validationCounts.blocking} need review
-          </Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            <Box aria-hidden component="span" sx={{
-              color: "error.main"
-            }}>●</Box> {validationCounts.stale} stale
-          </Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>{validationCounts.openFindings} open findings</Typography>
-        </Stack>
-      </Stack>
+      {/* Role 3: Classic bottom-border underline filter tabs (NOT pills) */}
+      <Box
+        aria-label="Filter records by status"
+        component="nav"
+        role="tablist"
+        sx={{
+          display: 'flex',
+          alignItems: 'stretch',
+          alignSelf: 'stretch',
+          gap: 1.75,
+          minHeight: 44,
+          flexWrap: 'wrap',
+        }}
+      >
+        {FILTER_TABS.map((tab) => {
+          const count = statusCounts[tab.countKey]
+          const active = statusFilter === tab.key
+          return (
+            <ButtonBase
+              aria-selected={active}
+              key={tab.key}
+              onClick={() => onStatusFilterChange(tab.key)}
+              role="tab"
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 0.625,
+                fontSize: '0.75rem',
+                fontWeight: 500,
+                color: active ? 'primary.main' : 'text.secondary',
+                borderBottom: '2px solid',
+                borderBottomColor: active ? 'primary.main' : 'transparent',
+                px: 0.25,
+                py: 0.75,
+                whiteSpace: 'nowrap',
+                transition: 'color 150ms ease, border-color 150ms ease',
+                '&:hover': {
+                  color: active ? 'primary.main' : 'text.primary',
+                },
+                '&:focus-visible': {
+                  outline: `2px solid ${theme.palette.primary.main}`,
+                  outlineOffset: -2,
+                },
+              }}
+            >
+              {tab.showWarnDot && count > 0 ? (
+                <Box
+                  aria-hidden
+                  component="span"
+                  sx={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    backgroundColor: 'warning.main',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : null}
+              <span>{tab.label}</span>
+              {' '}
+              <Box
+                component="span"
+                sx={{
+                  fontSize: '0.6875rem',
+                  fontWeight: 400,
+                  color: active ? 'primary.main' : 'text.secondary',
+                  opacity: active ? 0.9 : 0.75,
+                }}
+              >
+                {count}
+              </Box>
+            </ButtonBase>
+          )
+        })}
+      </Box>
+
+      {/* Role 4: Inline search + ONE primary blue CTA + tactile controls */}
       <Stack
         direction="row"
-        spacing={0.75}
+        spacing={0.875}
         useFlexGap
         sx={{
-          alignItems: "center",
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          py: 0.75,
           flexShrink: 0,
-          flexWrap: "wrap"
-        }}>
-        {selectedDecision?.status === 'pending' ? (
-          <Stack
-            aria-label={`Decision for ${selectedDecision.label}`}
-            direction="row"
-            spacing={0.5}
-          >
-            <Button
-              aria-label={`Accept ${selectedDecision.label}`}
-              color="success"
-              disabled={decisionPending || !selectedDecision.canAccept}
-              onClick={selectedDecision.onAccept}
-              size="small"
-              startIcon={<CheckRoundedIcon fontSize="small" />}
-              sx={{ borderRadius: 1, fontSize: '0.72rem', textTransform: 'none' }}
-              variant="outlined"
-            >
-              Accept
-            </Button>
-            <Button
-              aria-label={`Reject ${selectedDecision.label}`}
-              color="error"
-              disabled={decisionPending}
-              onClick={selectedDecision.onReject}
-              size="small"
-              startIcon={<CloseRoundedIcon fontSize="small" />}
-              sx={{ borderRadius: 1, fontSize: '0.72rem', textTransform: 'none' }}
-              variant="text"
-            >
-              Reject
-            </Button>
-          </Stack>
-        ) : selectedDecision ? (
-          <Chip
-            aria-label={`${selectedDecision.label} is ${selectedDecision.status}`}
-            color={selectedDecision.status === 'accepted' ? 'success' : 'default'}
-            label={selectedDecision.status}
-            size="small"
-            sx={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'capitalize' }}
-            variant="outlined"
+        }}
+      >
+        <Box
+          sx={{
+            position: 'relative',
+            display: 'inline-flex',
+            alignItems: 'center',
+            width: 164,
+            height: 28,
+            borderRadius: '6px',
+            border: `1px solid ${theme.palette.divider}`,
+            backgroundColor: theme.palette.background.paper,
+            px: 0.75,
+            gap: 0.5,
+            '&:focus-within': {
+              borderColor: theme.palette.primary.main,
+            },
+          }}
+        >
+          <SearchRoundedIcon sx={{ fontSize: 14, color: 'text.secondary', flexShrink: 0 }} />
+          <InputBase
+            inputProps={{
+              'aria-label': 'Filter records',
+            }}
+            inputRef={searchInputRef}
+            onChange={(event) => onSearchQueryChange(event.target.value)}
+            placeholder="Filter records…"
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: '0.75rem',
+              '& input': {
+                p: 0,
+              },
+            }}
+            value={searchQuery}
           />
-        ) : null}
-        <Button
-          onClick={onTogglePdf}
-          size="small"
-          startIcon={isPdfVisible
-            ? <ViewStreamRoundedIcon fontSize="small" />
-            : <PictureInPictureAltRoundedIcon fontSize="small" />}
-          sx={{ borderRadius: 1, fontSize: '0.72rem', textTransform: 'none' }}
-          variant="outlined"
+          {searchQuery ? (
+            <IconButton
+              aria-label="Clear filter"
+              onClick={() => onSearchQueryChange('')}
+              size="small"
+              sx={{ p: 0.125, color: 'text.secondary' }}
+            >
+              <CloseRoundedIcon sx={{ fontSize: 13 }} />
+            </IconButton>
+          ) : (
+            <Typography
+              aria-hidden
+              component="span"
+              sx={{
+                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: '0.6875rem',
+                color: 'text.secondary',
+                opacity: 0.7,
+                userSelect: 'none',
+              }}
+            >
+              /
+            </Typography>
+          )}
+        </Box>
+
+        <Tooltip
+          title={validatedPendingCount > 0
+            ? `Accept all ${validatedPendingCount} validated ${validatedPendingCount === 1 ? 'record' : 'records'} in this session`
+            : 'No validated pending records in this session'}
         >
-          {isPdfVisible ? 'Focus grid' : 'Show PDF'}
-        </Button>
-        {/* Validation results remain visible, but execution controls are deliberately
-            not mounted during this curator UI preview. */}
+          <span>
+            <Button
+              color="primary"
+              disabled={validatedPendingCount === 0 || decisionPending}
+              onClick={onAcceptAllValidated}
+              size="small"
+              variant="contained"
+              sx={{
+                height: 30,
+                px: 1.375,
+                borderRadius: '6px',
+                fontSize: '0.75rem',
+                fontWeight: 500,
+                letterSpacing: 0,
+                textTransform: 'none',
+                whiteSpace: 'nowrap',
+                boxShadow: theme.palette.mode === 'dark'
+                  ? '0 1px 3px rgba(37, 99, 235, 0.4)'
+                  : '0 1px 2px rgba(21, 101, 192, 0.25)',
+              }}
+            >
+              {validatedPendingCount > 0
+                ? `Accept all validated (${validatedPendingCount})`
+                : 'Accept all validated'}
+            </Button>
+          </span>
+        </Tooltip>
+
         <Button
-          color="success"
-          disabled={validatedPendingCount === 0 || decisionPending}
-          onClick={onAcceptAllValidated}
-          size="small"
-          startIcon={<DoneAllRoundedIcon fontSize="small" />}
-          sx={{ borderRadius: 1, fontSize: '0.72rem', textTransform: 'none' }}
-          variant="outlined"
-        >
-          Accept all validated
-        </Button>
-        <Button
+          aria-label="Add object"
           onClick={onAddObject}
           size="small"
-          startIcon={<AddRoundedIcon fontSize="small" />}
-          sx={{ borderRadius: 1, fontSize: '0.72rem', textTransform: 'none' }}
+          startIcon={<AddRoundedIcon sx={{ fontSize: 15 }} />}
+          sx={tactileButtonSx}
           variant="outlined"
         >
-          Add object
+          Add
         </Button>
+
+        <Button
+          aria-controls={viewMenuOpen ? 'work-pane-view-menu' : undefined}
+          aria-expanded={viewMenuOpen ? 'true' : undefined}
+          aria-haspopup="menu"
+          aria-label="View options"
+          endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />}
+          onClick={(event) => setViewAnchorEl(event.currentTarget)}
+          size="small"
+          sx={tactileButtonSx}
+          variant="outlined"
+        >
+          View
+        </Button>
+
+        <Menu
+          anchorEl={viewAnchorEl}
+          anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
+          id="work-pane-view-menu"
+          onClose={() => setViewAnchorEl(null)}
+          open={viewMenuOpen}
+          slotProps={{
+            paper: {
+              sx: {
+                mt: 0.5,
+                minWidth: 215,
+                borderRadius: '8px',
+                border: `1px solid ${theme.palette.divider}`,
+              },
+            },
+          }}
+          transformOrigin={{ horizontal: 'right', vertical: 'top' }}
+        >
+          <Typography
+            sx={{
+              px: 1.5,
+              py: 0.5,
+              fontSize: '0.6875rem',
+              fontWeight: 600,
+              color: 'text.secondary',
+            }}
+          >
+            Row density
+          </Typography>
+          <MenuItem
+            onClick={() => {
+              onDensityChange('comfortable')
+              setViewAnchorEl(null)
+            }}
+            selected={density === 'comfortable'}
+            sx={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', minHeight: 32 }}
+          >
+            <span>Comfortable</span>
+            {density === 'comfortable' ? <CheckRoundedIcon sx={{ fontSize: 15 }} /> : null}
+          </MenuItem>
+          <MenuItem
+            onClick={() => {
+              onDensityChange('compact')
+              setViewAnchorEl(null)
+            }}
+            selected={density === 'compact'}
+            sx={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', minHeight: 32 }}
+          >
+            <span>Compact</span>
+            {density === 'compact' ? <CheckRoundedIcon sx={{ fontSize: 15 }} /> : null}
+          </MenuItem>
+          <Divider sx={{ my: 0.5 }} />
+          <MenuItem
+            disabled={pinnedColumnCount === 0}
+            onClick={() => {
+              onClearPins()
+              setViewAnchorEl(null)
+            }}
+            sx={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', minHeight: 32 }}
+          >
+            <span>Clear pinned columns</span>
+            <Box
+              component="span"
+              sx={{
+                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: '0.6875rem',
+                color: 'text.secondary',
+              }}
+            >
+              {pinnedColumnCount}
+            </Box>
+          </MenuItem>
+          <MenuItem
+            onClick={() => {
+              onTogglePdf()
+              setViewAnchorEl(null)
+            }}
+            sx={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', minHeight: 32 }}
+          >
+            <span>{isPdfVisible ? 'Hide PDF viewer' : 'Show PDF viewer'}</span>
+            <Box
+              component="kbd"
+              sx={{
+                px: 0.5,
+                borderRadius: '3px',
+                border: `1px solid ${theme.palette.divider}`,
+                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: '0.6875rem',
+                color: 'text.secondary',
+              }}
+            >
+              [
+            </Box>
+          </MenuItem>
+        </Menu>
       </Stack>
     </Box>
-  );
+  )
 }

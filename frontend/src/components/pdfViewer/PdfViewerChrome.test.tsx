@@ -1,6 +1,8 @@
 import { createRef } from 'react'
+import { ThemeProvider } from '@mui/material/styles'
 import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '../../test/test-utils'
+import { createAppTheme } from '@/theme'
 
 import { PdfViewerChrome } from './PdfViewerChrome'
 import type { PdfViewerNavigationResult } from './pdfEvidenceNavigation'
@@ -206,5 +208,70 @@ describe('PdfViewerChrome', () => {
     expect(computed.height).toBe('1px')
     expect(computed.width).not.toBe('100%')
     expect(computed.height).not.toBe('100%')
+  })
+
+  it('uses theme-matched light surfaces for the curation variant in light mode', () => {
+    const lightTheme = createAppTheme('light')
+    const { container } = render(
+      <ThemeProvider theme={lightTheme}>
+        <PdfViewerChrome
+          activeDocument={paperDocument}
+          activeFile={paperDocument.files[0]!}
+          fileAnnouncement=""
+          idleNotice={null}
+          onSelectFile={vi.fn()}
+          textNavigation={null}
+          onTextNavigationResult={vi.fn()}
+          onDismissNavigationResult={vi.fn()}
+          status="ready"
+          error={null}
+          retryKey={0}
+          viewerSrc="/pdfjs/web/viewer.html?file=/documents/doc-1/viewer"
+          iframeRef={createRef<HTMLIFrameElement>()}
+          navigationResult={null}
+          navigationBannerMessage={null}
+          dragActive={false}
+          uploadInFlight={false}
+          dropError={null}
+          uploadDialog={defaultUploadDialog}
+          currentPage={1}
+          zoomLevel={100}
+          searchQuery=""
+          searchCurrent={null}
+          searchTotal={null}
+          searchNotFound={false}
+          variant="curation"
+          onDragEnter={vi.fn()}
+          onDragOver={vi.fn()}
+          onDragLeave={vi.fn()}
+          onDrop={vi.fn()}
+          onRetry={vi.fn()}
+          onCloseUploadDialog={vi.fn()}
+          onPreviousPage={vi.fn()}
+          onNextPage={vi.fn()}
+          onZoomOut={vi.fn()}
+          onZoomIn={vi.fn()}
+          onZoomAuto={vi.fn()}
+          onSearchQueryChange={vi.fn()}
+          onSearchNext={vi.fn()}
+          onSearchPrevious={vi.fn()}
+        />
+      </ThemeProvider>,
+    )
+
+    const rootPaper = container.firstElementChild as HTMLElement
+    const rootStyle = window.getComputedStyle(rootPaper)
+    expect(rootStyle.backgroundColor).not.toBe('rgb(7, 21, 36)')
+    expect(rootStyle.backgroundColor).toBe('rgb(255, 255, 255)')
+
+    const heading = screen.getByText('Document viewer')
+    const headingStyle = window.getComputedStyle(heading)
+    expect(headingStyle.fontWeight).toBe('600')
+    expect(headingStyle.color).not.toBe('rgba(255, 255, 255, 0.92)')
+
+    const iframe = screen.getByTitle('PDF Viewer')
+    const iframeStyle = window.getComputedStyle(iframe)
+    expect(iframeStyle.backgroundColor).not.toBe('rgb(3, 10, 19)')
+    expect(iframeStyle.backgroundColor).toBe('rgb(238, 243, 248)')
   })
 })

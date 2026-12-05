@@ -1,4 +1,5 @@
 import {
+  Alert,
   Button,
   Dialog,
   DialogActions,
@@ -12,6 +13,7 @@ interface RejectReasonDialogProps {
   open: boolean
   reason: string
   submitting: boolean
+  error?: string | null
   onClose: () => void
   onConfirm: () => Promise<void> | void
   onReasonChange: (nextReason: string) => void
@@ -21,6 +23,7 @@ function RejectReasonDialog({
   open,
   reason,
   submitting,
+  error = null,
   onClose,
   onConfirm,
   onReasonChange,
@@ -37,11 +40,16 @@ function RejectReasonDialog({
         <Typography
           variant="body2"
           sx={{
-            color: "text.secondary",
-            mb: 2
+            color: 'text.secondary',
+            mb: 2,
           }}>
           Add an optional reason for the audit log before moving to the next candidate.
         </Typography>
+        {error ? (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {error}
+          </Alert>
+        ) : null}
         <TextField
           autoFocus
           fullWidth
