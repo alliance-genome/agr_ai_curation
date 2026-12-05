@@ -20,7 +20,7 @@ Tool names match the allele extractor prompt/agent: ``stage_allele_observation``
 
 from __future__ import annotations
 
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -60,6 +60,8 @@ from .agr_curation import (
     _builder_candidate_list,
     _search_builder_candidates,
     _ok,
+    get_builder_patch_max_updates,
+    validate_builder_patch_updates,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import (
@@ -96,10 +98,9 @@ class AlleleStageInput(_StrictToolModel):
     )
     pending_ref_id: StrictStr
     mention: StrictStr
-    evidence_record_ids: List[StrictStr] = Field(min_length=1, max_length=20)
+    evidence_record_ids: List[StrictStr] = Field(min_length=1)
     source_mentions: List[StrictStr] = Field(
         min_length=1,
-        max_length=20,
         description=(
             "Exact short paper phrases that name or anchor this finding; "
             "validators use them for lookup and disambiguation context, while "
@@ -138,7 +139,7 @@ class AlleleStageInput(_StrictToolModel):
 class AllelePatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
     string_value: Optional[StrictStr] = None
-    string_list_value: Optional[List[StrictStr]] = Field(default=None, max_length=20)
+    string_list_value: Optional[List[StrictStr]] = Field(default=None)
 
     @field_validator("field_path")
     @classmethod
@@ -152,7 +153,14 @@ class AllelePatchUpdateInput(_StrictToolModel):
 class AllelePatchInput(_StrictToolModel):
     candidate_id: StrictStr
     pending_ref_id: StrictStr
-    updates: List[AllelePatchUpdateInput] = Field(min_length=1, max_length=25)
+    updates: List[AllelePatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[AllelePatchUpdateInput]
+    ) -> List[AllelePatchUpdateInput]:
+        return list(validate_builder_patch_updates(value))
 
 
 class AlleleDiscardInput(_StrictToolModel):
@@ -361,7 +369,10 @@ def _set_allele_patch_value(payload: dict[str, Any], field_path: str, value: Opt
 def _patch_allele_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged allele mention candidate.
 

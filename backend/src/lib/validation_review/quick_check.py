@@ -182,9 +182,25 @@ def packet_pinned(context, page):
             return
         scope.checked.add(packet_id)
         from src.lib.batch.cancellation import run_document_child
-        task = asyncio.get_running_loop().create_task(run_document_child(_observe, context, packet_id, scope))
+        from src.lib.openai_agents.paper_run_budget import (
+            PaperRunBudgetExceededError,
+            run_paper_budget_child,
+        )
+
+        task = asyncio.get_running_loop().create_task(
+            run_document_child(run_paper_budget_child, _observe, context, packet_id, scope)
+        )
         _RUNNING.add(task)
-        task.add_done_callback(_RUNNING.discard)
+
+        def _cleanup_task(done_task: asyncio.Task) -> None:
+            _RUNNING.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if isinstance(exc, PaperRunBudgetExceededError):
+                _log_cancelled(packet_id)
+
+        task.add_done_callback(_cleanup_task)
     except Exception as error:
         _report_failure(type(error).__name__)
 
@@ -517,18 +533,40 @@ def prepare_check(body, *, request, definition=DEFINITION):
 
 async def _ask_order(client, call, cache_key):
     """One order's call: every question about every record, chunked over one shared input."""
+    from src.lib.openai_agents.paper_run_budget import (
+        admit_paper_run_budget,
+        guarded_paper_budget_await,
+        record_paper_run_quick_check_usage,
+    )
+
     started = perf_counter()
     payloads, requests = [], []
     for part in chunks([question for question, *_ in call.asked]):
+        admit_paper_run_budget()
         sent = perf_counter()
-        payload = await client.post(DECISIONS_PATH, cast_to=object, body={
-            "model": MODEL, "input": call.input, "questions": part,
-            "prompt_cache_key": f"{cache_key}:{call.order}"})
+        request_body = {
+            "model": MODEL,
+            "input": call.input,
+            "questions": part,
+            "prompt_cache_key": f"{cache_key}:{call.order}",
+        }
+        payload = await guarded_paper_budget_await(
+            lambda body=request_body: client.post(
+                DECISIONS_PATH, cast_to=object, body=body
+            )
+        )
         if not isinstance(payload, dict) or not isinstance(payload.get("answers"), list):
             raise QuickCheckResponseError("Decisions response has no answers list")
+        part_usage = _usage([payload])
+        record_paper_run_quick_check_usage(
+            provider="openai",
+            model=MODEL,
+            usage_totals=part_usage,
+            request_id=payload.get("id") if isinstance(payload.get("id"), str) else None,
+        )
         payloads.append(payload)
         requests.append({"questions": len(part), "latency_ms": round((perf_counter() - sent) * 1000),
-                         "usage": _usage([payload])})
+                         "usage": part_usage})
     return {"order": call.order, "questions": len(call.asked), "requests": requests,
             "latency_ms": round((perf_counter() - started) * 1000), "usage": _usage(payloads)}, payloads
 
@@ -749,6 +787,8 @@ def _log_cancelled(packet_id):
 
 async def _observe(context, packet_id, scope):
     """Run one check to completion; a review that ends first does not stop it."""
+    from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
+
     started = perf_counter()
     payload = {"packet_id": packet_id, "wording_id": DEFINITION.wording_id, "model": MODEL, "mode": "shadow"}
     try:
@@ -767,12 +807,17 @@ async def _observe(context, packet_id, scope):
                 async with client:
                     outcomes = await run_check(prepared, client, cache_key=packet_id)
                 payload.update(await asyncio.to_thread(summarize, prepared, outcomes))
+        except PaperRunBudgetExceededError:
+            _log_cancelled(packet_id)
+            return
         except Exception as error:
             payload.update(status="failed", error=_error_summary(error))
         if payload["status"] == "failed":
             _report_failure(payload["error"]["type"])
         payload["latency_ms"] = round((perf_counter() - started) * 1000)
         await asyncio.to_thread(_emit, payload)
+    except PaperRunBudgetExceededError:
+        _log_cancelled(packet_id)
     except asyncio.CancelledError:
         _log_cancelled(packet_id)
         raise

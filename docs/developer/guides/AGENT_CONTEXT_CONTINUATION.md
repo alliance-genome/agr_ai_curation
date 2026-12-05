@@ -92,7 +92,7 @@ Responses compaction; they have no claimed equivalent capacity recovery.
 | Model capabilities | Model catalog plus `AGENT_MODEL_CAPACITY_OVERRIDES_JSON`; verified provider limits, not policy guesses |
 | Capacity headroom | `AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=20000`; every fit check (sending, standalone compaction input, pending-context pages) uses capacity minus this headroom, because the provider refused a request counted at exactly the limit; 0 restores exact-limit filling |
 | Main/Studio turns | 256; suggestion submission 64; stop at its submission tool |
-| Specialist calls/deadline | 256 total, 64 per specialist, 3600 seconds; bulk optimization cannot lower base turns |
+| Specialist calls / per-paper safety budget | 256 total, 64 per specialist; unified per-paper safety budget (`PAPER_RUN_MAX_WALL_SECONDS=3600`, `PAPER_RUN_MAX_COST_USD=15.0`) replaces the retired per-specialist deadline; bulk optimization cannot lower base turns |
 | Validator calls / synthesis retry | 64; specialized allele bindings also 64 |
 | Query/list pagination, concurrency, retries, timeouts | Remain environment-configurable operational controls; a selected record's text is complete |
 | Explicit inventory/index previews | Remain labeled previews with full exact-detail access; no complete-content claim |

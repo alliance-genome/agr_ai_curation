@@ -132,6 +132,11 @@ def has_provider_invocation_observer() -> bool:
     return _provider_invocation_observer.get() is not None
 
 
+def is_provider_usage_capture_active() -> bool:
+    """Whether a benchmark-scoped provider usage capture owns this context."""
+    return _provider_usage_records.get() is not None
+
+
 @contextmanager
 def observe_provider_invocations(
     observer: ProviderInvocationObserver,
@@ -186,6 +191,8 @@ def emit_provider_usage(record: ProviderUsageRecord) -> None:
 
     from src.lib.cost_ledger.runtime_writes import record_runtime_provider_usage
     record_runtime_provider_usage(record)
+    from src.lib.openai_agents.paper_run_budget import record_paper_run_provider_usage
+    record_paper_run_provider_usage(record)
     capture = _provider_usage_records.get()
     if capture is not None:
         with capture.lock:

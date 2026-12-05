@@ -166,6 +166,75 @@ class TraceSummaryAnalyzer:
                     "status_message": gen.get("statusMessage")
                 })
 
+        # Detect paper-run safety budget stops recorded on root span or trace output
+        # (even when the final model generation itself completed before crossing the USD limit).
+        budget_error_recorded = False
+        candidate_nodes: list[tuple[Optional[str], Dict[str, Any], Any, Optional[str]]] = []
+        for obs in observations:
+            if not isinstance(obs, dict):
+                continue
+            obs_meta = obs.get("metadata") if isinstance(obs.get("metadata"), dict) else {}
+            obs_out = obs.get("output")
+            if (
+                obs_meta.get("paper_run_budget_exceeded") is True
+                or obs_meta.get("failure_category") == "paper_run_budget_exceeded"
+                or (
+                    isinstance(obs_out, dict)
+                    and obs_out.get("error_type") == "PaperRunBudgetExceededError"
+                )
+            ):
+                candidate_nodes.append(
+                    (obs.get("id"), obs_meta, obs_out, obs.get("statusMessage"))
+                )
+        trace_output = raw_trace.get("output")
+        if (
+            not candidate_nodes
+            and (
+                trace_metadata.get("paper_run_budget_exceeded") is True
+                or trace_metadata.get("failure_category") == "paper_run_budget_exceeded"
+                or (
+                    isinstance(trace_output, dict)
+                    and trace_output.get("error_type") == "PaperRunBudgetExceededError"
+                )
+            )
+        ):
+            candidate_nodes.append((None, trace_metadata, trace_output, None))
+
+        for obs_id, node_meta, node_out, status_message in candidate_nodes:
+            if budget_error_recorded:
+                break
+            out_dict = node_out if isinstance(node_out, dict) else {}
+            limit_type = (
+                out_dict.get("limit_type")
+                or node_meta.get("budget_limit_type")
+            )
+            limit_val = out_dict.get("limit")
+            if limit_val is None:
+                limit_val = node_meta.get("budget_limit")
+            observed_val = out_dict.get("observed")
+            if observed_val is None:
+                observed_val = node_meta.get("budget_observed")
+            message = (
+                out_dict.get("error")
+                or status_message
+                or f"Paper run safety budget exceeded ({limit_type or 'unknown'})"
+            )
+            error_entry: Dict[str, Any] = {
+                "type": "paper_run_budget_exceeded",
+                "error_type": "PaperRunBudgetExceededError",
+                "message": message,
+            }
+            if limit_type is not None:
+                error_entry["limit_type"] = limit_type
+            if limit_val is not None:
+                error_entry["limit"] = limit_val
+            if observed_val is not None:
+                error_entry["observed"] = observed_val
+            if obs_id is not None:
+                error_entry["observation_id"] = obs_id
+            errors.append(error_entry)
+            budget_error_recorded = True
+
         # Useful links
         html_path = raw_trace.get("htmlPath", "")
         langfuse_host = "http://localhost:3000"  # Default, could be configurable

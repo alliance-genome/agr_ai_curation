@@ -12,8 +12,8 @@ def request(context, *, operation_id, selection_id, target_ids, instructions, re
         ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
         bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
         bounded_text(instructions, ep.policy["instruction_chars"], "Assessment instructions")
-        if not target_ids or len(target_ids) != len(set(target_ids)) or len(target_ids) > ep.policy["decision_entries"]:
-            raise ValueError("Assessment requires distinct bounded target coverage")
+        if not target_ids or len(target_ids) != len(set(target_ids)):
+            raise ValueError("Assessment requires distinct target coverage")
         identity = {"selection_id": selection_id, "target_ids": target_ids, "instructions": instructions,
                     "actor": {"type": context.actor_type, "id": context.actor_id}, "receipt": receipt}
         prior = scheduling._existing(db, ep, operation_id, identity)

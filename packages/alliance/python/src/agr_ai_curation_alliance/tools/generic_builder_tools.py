@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, Dict, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -50,6 +50,7 @@ from .agr_curation import (
     _builder_summary,
     _ok,
     _search_builder_candidates,
+    get_builder_patch_max_updates,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -296,6 +297,15 @@ class GenericPatchUpdateInput(_StrictToolModel):
 class GenericPatchInput(_StrictToolModel):
     candidate_id: StrictStr
     updates: List[GenericPatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GenericPatchUpdateInput]
+    ) -> List[GenericPatchUpdateInput]:
+        from .agr_curation import validate_builder_patch_updates
+
+        return list(validate_builder_patch_updates(value))
 
 
 class GenericDiscardInput(_StrictToolModel):
@@ -689,7 +699,10 @@ def _set_nested_patch_value(payload: dict[str, Any], field_path: str, value: Any
 
 def _patch_generic_object_impl(
     candidate_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch allowed fields on one staged generic candidate.
 

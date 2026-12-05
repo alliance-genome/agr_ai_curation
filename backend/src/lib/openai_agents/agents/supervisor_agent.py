@@ -93,7 +93,6 @@ _SUPERVISOR_BUILTIN_TOOL_NAMES = frozenset(
         _RECALL_CHAT_HISTORY_TOOL_NAME,
     }
 )
-_SPECIALIST_DEADLINE_CLEANUP_TASKS: set["asyncio.Task[str]"] = set()
 _FORMATTER_OUTPUT_FORMAT_BY_AGENT_KEY = {
     "csv_formatter": "csv",
     "tsv_formatter": "tsv",
@@ -357,11 +356,6 @@ _LEDGER_BUDGET_EXCEEDED_MESSAGE = (
     "You have made enough specialist lookups for this turn. Stop and summarize what "
     "you have for the user, including anything that could not be resolved."
 )
-_SPECIALIST_DEADLINE_MESSAGE = (
-    "The specialist reached its wall-clock deadline. Treat this request as "
-    "unresolved; do not retry this specialist or substitute a general PDF "
-    "extractor. Continue only separately requested domain work."
-)
 _SPECIALIST_INPUT_REJECTION_MESSAGE = (
     "The specialist request contains a blank, malformed, or unsupported CURIE. "
     "Correct the identifier before retrying; do not search the document or use a "
@@ -623,11 +617,7 @@ async def _run_streaming_specialist_tool(
     if input_rejection is not None:
         return input_rejection
 
-    async def _runner_coro_factory(
-        validated_handoff_callback: Optional[
-            Callable[[SupervisorExtractionHandoff], None]
-        ] = None,
-    ) -> str:
+    async def _runner_coro_factory() -> str:
         validated_handoff: SupervisorExtractionHandoff | None = None
 
         def _record_validated_handoff(handoff: SupervisorExtractionHandoff) -> None:
@@ -635,8 +625,6 @@ async def _run_streaming_specialist_tool(
             validated_handoff = handoff
             if ledger is not None:
                 ledger.record_extraction_handoff(tool_name, query, handoff)
-            if validated_handoff_callback is not None:
-                validated_handoff_callback(handoff)
 
         try:
             specialist_input = _build_specialist_input(
@@ -664,6 +652,8 @@ async def _run_streaming_specialist_tool(
             exc.tool_name = tool_name
             raise
 
+    from src.lib.openai_agents.paper_run_budget import run_paper_budget_child
+
     # In standard chat the supervisor is built fresh per turn with a ledger
     # closed over here (NOT a tool argument, so the model-visible schema stays
     # (query)). It collapses identical concurrent calls, short-circuits
@@ -671,134 +661,27 @@ async def _run_streaming_specialist_tool(
     # no-progress brake that flows get from strict step order. Flow supervisors
     # bypass create_supervisor_agent and so have no ledger here.
     if ledger is not None:
-        from src.lib.observability.runtime import report_runtime_exception
-
-        from ..config import get_supervisor_specialist_deadline_seconds
-
-        async def _run_with_deadline() -> str:
-            deadline_seconds = get_supervisor_specialist_deadline_seconds()
-            validated_handoff: SupervisorExtractionHandoff | None = None
-
-            def _capture_validated_handoff(
-                handoff: SupervisorExtractionHandoff,
-            ) -> None:
-                nonlocal validated_handoff
-                validated_handoff = handoff
-
-            specialist_task = asyncio.create_task(
-                _runner_coro_factory(_capture_validated_handoff)
-            )
-            def _consume_terminal_task(task: "asyncio.Task[str]") -> None:
-                _SPECIALIST_DEADLINE_CLEANUP_TASKS.discard(task)
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    return
-                except Exception as cleanup_exc:
-                    report_runtime_exception(
-                        cleanup_exc,
-                        component="supervisor_agent",
-                        operation="specialist_deadline_cleanup_failed",
-                        context={"tool_name": tool_name},
-                    )
-                    logger.exception(
-                        "Automatic chat specialist failed during deadline cleanup",
-                        extra={
-                            "operation": "specialist_deadline_cleanup_failed",
-                            "tool_name": tool_name,
-                        },
-                    )
-
-            try:
-                done, _pending = await asyncio.wait(
-                    {specialist_task}, timeout=deadline_seconds
-                )
-            except asyncio.CancelledError:
-                specialist_task.cancel()
-                _SPECIALIST_DEADLINE_CLEANUP_TASKS.add(specialist_task)
-                specialist_task.add_done_callback(_consume_terminal_task)
-                raise
-            if done:
-                return specialist_task.result()
-
-            specialist_task.cancel()
-            # Give cancellation one event-loop turn to enter the specialist's
-            # existing finally/close lifecycle. Do not await that lifecycle: its
-            # cleanup may itself block or suppress cancellation.
-            await asyncio.sleep(0)
-
-            # Cancellation starts the merged specialist/provider finally lifecycle,
-            # but the user-facing wall-clock bound must not wait for a cleanup path
-            # that blocks or suppresses cancellation. Retain and observe the task so
-            # its eventual terminal exception is consumed.
-            _SPECIALIST_DEADLINE_CLEANUP_TASKS.add(specialist_task)
-            specialist_task.add_done_callback(_consume_terminal_task)
-            exc = TimeoutError(
-                f"Automatic specialist exceeded {deadline_seconds} seconds"
-            )
-            handoff = validated_handoff
-            report_runtime_exception(
-                exc,
-                component="supervisor_agent",
-                operation="specialist_deadline_exceeded",
-                context={
-                    "tool_name": tool_name,
-                    "deadline_seconds": deadline_seconds,
-                    "validated_result_available": handoff is not None,
-                },
-            )
-            logger.warning(
-                "Automatic chat specialist deadline exceeded",
-                extra={
-                    "operation": "specialist_deadline_exceeded",
-                    "tool_name": tool_name,
-                    "deadline_seconds": deadline_seconds,
-                    "validated_result_available": handoff is not None,
-                },
-            )
-            payload: Dict[str, Any] = {
-                "status": "partial" if handoff is not None else "unresolved",
-                "reason": "specialist_deadline_exceeded",
-                "message": _SPECIALIST_DEADLINE_MESSAGE,
-            }
-            if handoff is not None:
-                payload.update(
-                    {
-                        "result_ref": handoff.result_ref,
-                        "result_status": handoff.result_status,
-                        "validated_object_count": handoff.object_count,
-                        "message": (
-                            f"{_SPECIALIST_DEADLINE_MESSAGE} Only the already "
-                            f"validated structured result at {handoff.result_ref} "
-                            "may be reported; ignore incomplete model prose."
-                        ),
-                    }
-                )
-            return json.dumps(payload, ensure_ascii=True)
-
         async def durable_run():
             from src.lib.validation_review.chat import ACTIVE_CHAT_REVIEW
             from src.lib.validation_review import chat_dispatch
             from src.lib.openai_agents.streaming_tools import is_builder_materializer_agent
             review = ACTIVE_CHAT_REVIEW.get()
             if review is None or not (getattr(agent, "generic_profile", None) is not None or is_builder_materializer_agent(agent)):
-                return await _run_with_deadline()
+                return await run_paper_budget_child(_runner_coro_factory)
             dispatch = await asyncio.to_thread(chat_dispatch.claim, review, tool_name, query)
             if not dispatch["claimed"]:
                 if dispatch["state"] == "completed":
                     return dispatch["result"]["output"] + "\nAuthoritative validation review: " + json.dumps(await asyncio.to_thread(review.supervisor_handoff))
                 return json.dumps({"state": "pending", "reason": "previous_dispatch_not_completed",
                     "message": "Inspect saved results and review history. Do not repeat extraction; a prior submission may still be running."})
-            output = await _run_with_deadline()
+            output = await run_paper_budget_child(_runner_coro_factory)
             await asyncio.to_thread(chat_dispatch.complete, review, dispatch["id"], {"output": output})
-            # The extraction deadline has ended; review uses its own frozen
-            # episode budget and the same supervisor identity.
             await review.resume()
             return output + "\nAuthoritative validation review: " + json.dumps(await asyncio.to_thread(review.supervisor_handoff))
 
         return await ledger.run_or_replay(tool_name, query, durable_run)
 
-    return await _runner_coro_factory()
+    return await run_paper_budget_child(_runner_coro_factory)
 
 
 def _build_specialist_input(
@@ -910,6 +793,10 @@ def _create_streaming_tool(
 
     def specialist_error_result(ctx: RunContextWrapper[Any], error: Exception) -> str:
         from agr_ai_curation_runtime.document_errors import raise_if_document_read_failed
+        from src.lib.openai_agents.paper_run_budget import paper_run_budget_error
+        budget_exc = paper_run_budget_error(error)
+        if budget_exc is not None:
+            raise budget_exc
         raise_if_document_read_failed(error)
         if provider_policy_error(error) is not None:
             report_chat_policy_failure(

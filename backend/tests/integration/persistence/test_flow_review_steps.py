@@ -130,7 +130,7 @@ async def test_flow_capture_has_one_validator_pipeline_then_real_review_gate(pla
         credited = admission._allowances(db, parent)
         assert "initial_tokens" not in credited
         assert "tokens_per_target" not in parent.contract["policy"]
-        assert credited["extra_attempts"] == 64
+        assert credited["extra_attempts"] is None
     ref = flow.reference(flow.record)
     assert flow.record.source_kind.value == "flow"
     envelope = DomainEnvelope.model_validate(flow.record.payload_json)
@@ -174,8 +174,8 @@ def test_discovered_batch_credits_are_shared_and_never_refill(planned):
     with store.SessionLocal() as db:
         parent_row = db.get(ValidationReviewScope, parent)
         child_row = db.get(ValidationReviewScope, child)
-        assert admission._allowances(db, parent_row)["extra_attempts"] == 64
-        assert admission._allowances(db, child_row)["extra_attempts"] == 16
+        assert admission._allowances(db, parent_row)["extra_attempts"] is None
+        assert admission._allowances(db, child_row)["extra_attempts"] is None
         assert "initial_tokens" not in admission._allowances(db, parent_row)
 
 

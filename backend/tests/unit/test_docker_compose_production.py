@@ -15,6 +15,7 @@ from src.lib.openai_agents.config import (
     get_batch_cancel_poll_interval_seconds,
     get_batch_max_parallel_papers,
     get_batch_zip_metadata_chunk_size,
+    get_builder_patch_max_updates,
     get_connections_health_snapshot_ttl_seconds,
     get_document_table_header_max_rows,
     get_document_table_header_min_filled_fraction,
@@ -25,6 +26,8 @@ from src.lib.openai_agents.config import (
     get_package_runner_response_max_bytes,
     get_package_runner_timeout_seconds,
     get_package_runner_worker_count,
+    get_paper_run_max_cost_usd,
+    get_paper_run_max_wall_seconds,
     get_pdf_max_file_size_bytes,
     get_pdf_upload_max_page_count,
     get_stable_prompts_layout_u_enabled,
@@ -521,6 +524,75 @@ def test_removed_abstract_lookup_settings_are_declared_nowhere():
     assert COMPOSE_PATH in declaration_files and DEV_COMPOSE_PATH in declaration_files
     for path in declaration_files:
         assert "ABSTRACT_EXTRACTION_" not in path.read_text(encoding="utf-8"), path
+
+
+@pytest.mark.parametrize(
+    ("name", "default", "override", "expected_default", "expected_override", "getter"),
+    [
+        ("PAPER_RUN_MAX_WALL_SECONDS", "3600", "1800", 3600.0, 1800.0, get_paper_run_max_wall_seconds),
+        ("PAPER_RUN_MAX_COST_USD", "15.0", "7.5", 15.0, 7.5, get_paper_run_max_cost_usd),
+    ],
+)
+def test_compose_forwards_paper_run_safety_limits_preserving_empty_string(
+    monkeypatch, name, default, override, expected_default, expected_override, getter
+):
+    dev_env = _list_environment(_load_dev_compose()["services"]["backend"]["environment"])
+    production_env = _load_compose()["services"]["backend"]["environment"]
+    documented_default = _load_env_assignments(ENV_EXAMPLE_PATH)[name]
+
+    assert documented_default == default
+    # Omit ':' so unset defaults apply while explicit empty string disables the limit.
+    expected = f"${{{name}-{default}}}"
+    assert dev_env[name] == expected
+    assert production_env[name] == expected
+
+    monkeypatch.delenv(name, raising=False)
+    assert getter() == expected_default
+    monkeypatch.setenv(name, override)
+    assert getter() == expected_override
+    monkeypatch.setenv(name, "")
+    assert getter() is None
+    monkeypatch.setenv(name, "0")
+    assert getter() is None
+
+
+def test_compose_forwards_builder_patch_max_updates_preserving_empty_string(monkeypatch):
+    production = _load_compose()["services"]
+    development = _load_dev_compose()["services"]
+    expected_ref = "${BUILDER_PATCH_MAX_UPDATES-50}"
+    for service in ("backend", "benchmark_worker"):
+        assert production[service]["environment"]["BUILDER_PATCH_MAX_UPDATES"] == expected_ref
+        dev_env = development[service]["environment"]
+        if isinstance(dev_env, list):
+            dev_env = _list_environment(dev_env)
+        assert dev_env["BUILDER_PATCH_MAX_UPDATES"] == expected_ref
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)["BUILDER_PATCH_MAX_UPDATES"] == "50"
+    monkeypatch.delenv("BUILDER_PATCH_MAX_UPDATES", raising=False)
+    assert get_builder_patch_max_updates() == 50
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "75")
+    assert get_builder_patch_max_updates() == 75
+    monkeypatch.setenv("BUILDER_PATCH_MAX_UPDATES", "")
+    with pytest.raises(ValueError, match="BUILDER_PATCH_MAX_UPDATES"):
+        get_builder_patch_max_updates()
+
+
+def test_retired_specialist_deadline_and_whole_review_ceilings_are_declared_nowhere():
+    retired = (
+        "SUPERVISOR_SPECIALIST_DEADLINE_SECONDS",
+        "VALIDATION_REVIEW_EXTRA_PER_RUN",
+        "VALIDATION_REVIEW_EXTRA_PER_BATCH",
+        "VALIDATION_REVIEW_DECISION_ENTRIES",
+        "VALIDATION_REVIEW_EVIDENCE_REFS",
+    )
+    declaration_files = [
+        *sorted(WORKSPACE_ROOT.glob("docker-compose*.yml")),
+        ENV_EXAMPLE_PATH,
+        ENV_TEMPLATE_PATH,
+    ]
+    for path in declaration_files:
+        text = path.read_text(encoding="utf-8")
+        for key in retired:
+            assert key not in text, (path, key)
 
 
 def test_compose_forwards_main_paper_converted_text_cap_preserving_empty_string():

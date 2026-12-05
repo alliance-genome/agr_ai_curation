@@ -19,6 +19,7 @@ _ALLOWED_TAG_KEYS = {
     "ai_curation.trace.id_hash",
     "ai_curation.chat.session_id_hash",
     "ai_curation.flow.id_hash",
+    "budget_limit_type",
     "flow_failure_type",
     "failure_category",
     "phase",

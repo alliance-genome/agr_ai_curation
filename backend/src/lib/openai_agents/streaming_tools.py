@@ -14,6 +14,12 @@ immediately, allowing real-time visibility into specialist agent activity.
 """
 
 
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudgetExceededError,
+    paper_run_budget_error,
+    raise_if_paper_run_budget_exceeded,
+    run_paper_budget_child,
+)
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import copy
 import asyncio
@@ -3953,10 +3959,11 @@ async def _dispatch_domain_envelope_validators_for_chat(
             CurationExtractionResultRecord,
             CurationExtractionSourceKind,
         )
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         logger.warning(
             "Domain-envelope chat validation unavailable for %s: %s",
             specialist_name,
@@ -4310,11 +4317,12 @@ async def _dispatch_domain_envelope_validators_for_chat(
             output_type_name=getattr(expected_output_type, "__name__", "response"),
             message=str(exc),
         ) from exc
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         raise_if_document_read_failed(exc)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         logger.warning(
             "Domain-envelope chat validation failed for %s: %s",
             specialist_name,
@@ -4790,7 +4798,8 @@ async def run_specialist_with_events(
         The specialist's final output as a string
     """
     async with AsyncExitStack() as resources:
-        return await _stream_specialist(
+        return await run_paper_budget_child(
+            _stream_specialist,
             agent=agent,
             input_text=input_text,
             specialist_name=specialist_name,
@@ -5891,6 +5900,7 @@ async def _stream_specialist(
             extra={"sentry_skip_event": (
                 terminal_failure_capture_owned() or provider_policy_error(e) is not None
                 or reported_group_refusal(e) is not None
+                or paper_run_budget_error(e) is not None
             )},
         )
         if type(e).__name__ == "MaxTurnsExceeded" and structured_finalization_state.incomplete_payload:
@@ -6454,12 +6464,13 @@ async def _stream_specialist(
                             message=error_message
                         )
 
-                except BenchmarkInvocationBudgetExceeded:
+                except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
                     raise
                 except SpecialistOutputError:
                     # Re-raise our custom error
                     raise
                 except Exception as e:
+                    raise_if_paper_run_budget_exceeded()
                     # Retry mechanism itself failed
                     logger.error(
                         "%s retry mechanism error: %s",

@@ -26,7 +26,7 @@ accept a record because its neighbors were acceptable. When a question arises ab
 one record, check whether it applies to the others and treat them consistently.
 
 Decide every D handle, then save them in one record_validation_review call with the
-packet_id and packet_decisions; split only when they exceed decision_entries. Give a
+packet_id and packet_decisions. Give a
 reason specific to each record that says what establishes or questions it, never a
 generic reason. Curators read every reason and unresolved_fields explanation, so write
 them for a biologist in plain words: what in the paper supports or questions the
@@ -103,7 +103,7 @@ or empty decision_units list means whole-target review, not missing identifiers.
 With components, use the binding parent as target_id and the covered child as
 decision_unit_id; do not substitute the parent for a component. For extraction-only
 review use the authorized baseline reference and its manifest unit/target. One call
-holds at most decision_entries and is atomic. A conflict naming no record concerns the
+is atomic. A conflict naming no record concerns the
 combined result: keep a composite record's decision units together, deciding them in
 the same way and the same call. For extraction-only acceptance, put uncertain plain
 fields in unresolved_fields, each explanation naming the doubt and what the curator

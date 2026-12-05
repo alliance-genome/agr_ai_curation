@@ -45,6 +45,60 @@ class TraceReviewAnalyzerTests(unittest.TestCase):
                     "group_count": len(expected_groups),
                 })
 
+    def test_summary_marks_has_errors_for_paper_run_cost_budget_stop_after_completed_generation(self):
+        trace = self._make_trace({})
+        observations = [
+            {
+                "id": "root-span-1",
+                "type": "SPAN",
+                "name": "supervisor_turn",
+                "level": "ERROR",
+                "statusMessage": (
+                    "This paper run stopped because it reached the $15.00 USD safety cost limit "
+                    "(estimated $15.40 USD spent). Any results already saved earlier in the run were preserved."
+                ),
+                "output": {
+                    "status": "error",
+                    "error": (
+                        "This paper run stopped because it reached the $15.00 USD safety cost limit "
+                        "(estimated $15.40 USD spent). Any results already saved earlier in the run were preserved."
+                    ),
+                    "error_type": "PaperRunBudgetExceededError",
+                    "limit_type": "cost_usd",
+                    "limit": 15.0,
+                    "observed": 15.4,
+                },
+                "metadata": {
+                    "paper_run_budget_exceeded": True,
+                    "failure_category": "paper_run_budget_exceeded",
+                    "budget_limit_type": "cost_usd",
+                    "budget_limit": 15.0,
+                    "budget_observed": 15.4,
+                },
+            },
+            {
+                "id": "gen-final-ok",
+                "type": "GENERATION",
+                "model": "gpt-test",
+                "promptTokens": 5000,
+                "completionTokens": 400,
+                "metadata": {"status": "completed"},
+            },
+        ]
+
+        result = TraceSummaryAnalyzer.analyze(trace, observations)
+
+        self.assertTrue(result["has_errors"])
+        budget_errors = [
+            err for err in result["errors"] if err.get("type") == "paper_run_budget_exceeded"
+        ]
+        self.assertEqual(len(budget_errors), 1)
+        self.assertEqual(budget_errors[0]["error_type"], "PaperRunBudgetExceededError")
+        self.assertEqual(budget_errors[0]["limit_type"], "cost_usd")
+        self.assertEqual(budget_errors[0]["limit"], 15.0)
+        self.assertEqual(budget_errors[0]["observed"], 15.4)
+        self.assertIn("$15.00 USD", budget_errors[0]["message"])
+
     def test_agent_context_surfaces_explicit_chat_route_metadata(self):
         trace = self._make_trace({})
         trace["metadata"] = {

@@ -1662,22 +1662,61 @@ def get_supervisor_max_calls_per_specialist() -> int:
     return max(1, limit)
 
 
-def get_supervisor_specialist_deadline_seconds() -> float:
-    """Wall-clock deadline for one Automatic-mode supervisor specialist run.
+def _get_optional_positive_float_or_disable(
+    key: str,
+    default: str,
+) -> Optional[float]:
+    """Read a positive float limit, returning None when explicitly empty or 0."""
+    raw = os.getenv(key)
+    if raw is None:
+        raw = default
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        value = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be empty, 0 (disabled), or a positive number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{key} must be empty, 0 (disabled), or a positive number")
+    if value == 0:
+        return None
+    return value
 
-    The deadline bounds the complete user-facing nested specialist invocation. At
-    expiry it starts the specialist/provider cancellation and close lifecycle but
-    does not wait beyond the same absolute bound for blocked cleanup. Preferred
-    Agent/Flow runs do not use the chat supervisor ledger and are outside this bound.
+
+def get_paper_run_max_wall_seconds() -> Optional[float]:
+    """Per-paper wall-clock safety limit in seconds across Chat, Flows, and Batch.
+
+    Controlled by PAPER_RUN_MAX_WALL_SECONDS (default 3600 = 60 minutes).
+    Set empty or 0 to disable explicitly.
     """
+    return _get_optional_positive_float_or_disable("PAPER_RUN_MAX_WALL_SECONDS", "3600")
 
-    return max(
-        0.1,
-        _get_env_float_with_fallback(
-            "SUPERVISOR_SPECIALIST_DEADLINE_SECONDS",
-            3600.0,
-        ),
-    )
+
+def get_paper_run_max_cost_usd() -> Optional[float]:
+    """Per-paper estimated USD safety limit across Chat, Flows, and Batch.
+
+    Controlled by PAPER_RUN_MAX_COST_USD (default 15.0 USD).
+    Set empty or 0 to disable explicitly.
+    """
+    return _get_optional_positive_float_or_disable("PAPER_RUN_MAX_COST_USD", "15.0")
+
+
+def get_builder_patch_max_updates() -> int:
+    """Maximum field updates accepted in a single builder patch_* tool call.
+
+    Controlled by BUILDER_PATCH_MAX_UPDATES (positive integer, default 50).
+    Isolated package builder tools read the same environment variable directly.
+    """
+    name = "BUILDER_PATCH_MAX_UPDATES"
+    raw = _get_env(name, "50").strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 def get_flow_supervisor_parallel_tool_calls_enabled() -> bool:
@@ -4670,7 +4709,7 @@ def get_evidence_list_max_limit() -> int:
 def get_builder_list_max_limit() -> int:
     """Largest page the builder list_staged_*/find_staged_* tools serve (BUILDER_LIST_MAX_LIMIT).
 
-    Read directly by the isolated alliance package builder tools. Larger
+    Read directly by isolated package builder tools. Larger
     requested limits are clamped with requested/effective counts and next
     offset. Default 100 (twice the
     BUILDER_LIST_DEFAULT_LIMIT default page of 50).
@@ -5110,9 +5149,8 @@ def get_validation_review_limits() -> dict[str, int | None]:
     """Frozen scientific policy and optional, explicit operator review caps."""
     defaults = {
         "attempts_per_target": 2, "extraction_attempts_per_entry": 2,
-        "extra_per_run": 16, "extra_per_batch": 64,
         "warning_percent": 75, "critical_percent": 90,
-        "instruction_chars": 8000, "decision_entries": 100, "evidence_refs": 100,
+        "instruction_chars": 8000,
         "packet_bytes": 65536, "lease_seconds": 60,
     }
     limits = {key: _get_env_int_with_fallback("VALIDATION_REVIEW_" + key.upper(), value)

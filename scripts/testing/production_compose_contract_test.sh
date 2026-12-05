@@ -58,6 +58,9 @@ write_test_env() {
       'PACKAGE_RUNNER_RESPONSE_MAX_BYTES=131072' \
       'BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.5' \
       'BATCH_MAX_PARALLEL_PAPERS=2' \
+      'PAPER_RUN_MAX_WALL_SECONDS=1800' \
+      'PAPER_RUN_MAX_COST_USD=9.5' \
+      'BUILDER_PATCH_MAX_UPDATES=75' \
       'MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS=0.5' \
       'MAIN_LOOP_LAG_WARN_MS=200.0' \
       'BATCH_STREAM_POLL_INTERVAL_SECONDS=2.5' \
@@ -183,7 +186,7 @@ assert_rejected_with() {
 write_test_env
 unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES
 # The defaults render must omit these settings from both interpolation sources.
-operational_settings='^(PRODUCTION_BACKEND_PIDS_LIMIT|PACKAGE_RUNNER_(WORKER_COUNT|TIMEOUT_SECONDS|RESPONSE_MAX_BYTES)|DOCUMENT_SOURCE_IMPORT_CONCURRENCY|FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|BATCH_MAX_PARALLEL_PAPERS|MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS|MAIN_LOOP_LAG_WARN_MS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|STABLE_PROMPTS_LAYOUT_U_ENABLED|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|WEAVIATE_IMPORT_VERIFY_(TIMEOUT|INTERVAL)_SECONDS|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT|VITE_QUERY_STALE_TIME_MS)='
+operational_settings='^(PRODUCTION_BACKEND_PIDS_LIMIT|PACKAGE_RUNNER_(WORKER_COUNT|TIMEOUT_SECONDS|RESPONSE_MAX_BYTES)|DOCUMENT_SOURCE_IMPORT_CONCURRENCY|FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|BATCH_MAX_PARALLEL_PAPERS|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES|MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS|MAIN_LOOP_LAG_WARN_MS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|STABLE_PROMPTS_LAYOUT_U_ENABLED|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|WEAVIATE_IMPORT_VERIFY_(TIMEOUT|INTERVAL)_SECONDS|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT|VITE_QUERY_STALE_TIME_MS)='
 host_overrides=(
   SENTRY_ALLOW_INSECURE_DSN=true
   DOCUMENT_SOURCE_IMPORT_CONCURRENCY=4
@@ -194,6 +197,9 @@ host_overrides=(
   PACKAGE_RUNNER_RESPONSE_MAX_BYTES=65536
   BATCH_CANCEL_POLL_INTERVAL_SECONDS=0.25
   BATCH_MAX_PARALLEL_PAPERS=3
+  PAPER_RUN_MAX_WALL_SECONDS=2400
+  PAPER_RUN_MAX_COST_USD=20.0
+  BUILDER_PATCH_MAX_UPDATES=60
   MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS=0.25
   MAIN_LOOP_LAG_WARN_MS=150.0
   AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS=12000
@@ -234,8 +240,17 @@ import sys
 
 config = json.load(open(sys.argv[1], encoding="utf-8"))
 # The abstract lookup was removed; no service may still receive its settings.
+retired_keys = {
+    "SUPERVISOR_SPECIALIST_DEADLINE_SECONDS",
+    "VALIDATION_REVIEW_EXTRA_PER_RUN",
+    "VALIDATION_REVIEW_EXTRA_PER_BATCH",
+    "VALIDATION_REVIEW_DECISION_ENTRIES",
+    "VALIDATION_REVIEW_EVIDENCE_REFS",
+}
 for service_name, service in config["services"].items():
-    assert not [key for key in (service.get("environment") or {}) if key.startswith("ABSTRACT_EXTRACTION_")], service_name
+    env_keys = set(service.get("environment") or {})
+    assert not [key for key in env_keys if key.startswith("ABSTRACT_EXTRACTION_")], service_name
+    assert retired_keys.isdisjoint(env_keys), (service_name, retired_keys & env_keys)
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
 assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES"]) == "1000000"
@@ -455,7 +470,7 @@ PY
 empty_limits_env="${temp_dir}/empty-limits.env"
 empty_limits_prod="${temp_dir}/empty-limits-prod.json"
 empty_limits_dev="${temp_dir}/empty-limits-dev.json"
-sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+)=[0-9]+$/\1=/' \
+sed -E 's/^(DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT|EXTRACTION_FANOUT_[A-Z_]+|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES)=[0-9.]+$/\1=/' \
   "${env_file}" >"${empty_limits_env}"
 docker compose --env-file "${empty_limits_env}" -f "${compose_file}" config --format json >"${empty_limits_prod}"
 AGR_DEV_ENV_FILE="${empty_limits_env}" docker compose --env-file "${empty_limits_env}" \
@@ -471,6 +486,10 @@ for path in sys.argv[2:]:
     services = json.loads(Path(path).read_text())["services"]
     assert services["backend"]["environment"]["DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES"] == "", path
     assert services["backend"]["environment"]["DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"] == "", path
+    assert services["backend"]["environment"]["PAPER_RUN_MAX_WALL_SECONDS"] == "", path
+    assert services["backend"]["environment"]["PAPER_RUN_MAX_COST_USD"] == "", path
+    for service in ("backend", "benchmark_worker"):
+        assert services[service]["environment"]["BUILDER_PATCH_MAX_UPDATES"] == "", (path, service)
     for key, default, _ in settings:
         if default.isdigit():
             for service in ("backend", "benchmark_worker"):
@@ -608,6 +627,9 @@ settings = (
     ("PACKAGE_RUNNER_RESPONSE_MAX_BYTES", ("backend", "benchmark_worker"), "8388608", "131072", "65536"),
     ("BATCH_CANCEL_POLL_INTERVAL_SECONDS", ("backend",), "1", "0.5", "0.25"),
     ("BATCH_MAX_PARALLEL_PAPERS", ("backend",), "1", "2", "3"),
+    ("PAPER_RUN_MAX_WALL_SECONDS", ("backend",), "3600", "1800", "2400"),
+    ("PAPER_RUN_MAX_COST_USD", ("backend",), "15.0", "9.5", "20.0"),
+    ("BUILDER_PATCH_MAX_UPDATES", ("backend", "benchmark_worker"), "50", "75", "60"),
     ("MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS", ("backend",), "1.0", "0.5", "0.25"),
     ("MAIN_LOOP_LAG_WARN_MS", ("backend",), "100.0", "200.0", "150.0"),
     ("AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS", ("backend", "benchmark_worker"), "20000", "11000", "12000"),
@@ -651,7 +673,7 @@ import sys
 
 settings = [line.split("|") for line in Path(sys.argv[1]).read_text().splitlines()
             if line and not line.startswith("#")]
-assert len(settings) == 15
+assert len(settings) == 11
 # Empty defaults are deliberately uncapped; explicit positive overrides must
 # reach both consumers in the actual rendered development/production config.
 for index, path in enumerate(sys.argv[2:]):

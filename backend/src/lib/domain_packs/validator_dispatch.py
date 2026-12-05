@@ -7,6 +7,12 @@ shared selector and envelope finding contracts.
 
 from __future__ import annotations
 
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudgetExceededError,
+    current_paper_run_budget,
+    paper_run_budget_error,
+    raise_if_paper_run_budget_exceeded,
+)
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 
 import asyncio
@@ -1215,16 +1221,21 @@ def _run_validator_jobs(
             future.add_done_callback(_on_future_done)
             return True
 
+        active_budget = current_paper_run_budget()
         with _EXTRACTION_VALIDATOR_POOL_LOCK:
             _ACTIVE_DISPATCH_WAKEUPS.add(wakeup)
         try:
+            if active_budget is not None and not active_budget.register_sync_cancel_callback(wakeup.set):
+                raise_if_paper_run_budget_exceeded()
             for _ in range(worker_count):
+                raise_if_paper_run_budget_exceeded()
                 if not _submit_next():
                     break
             while in_flight:
                 wakeup.clear()
                 completed = [future for future in list(in_flight) if future.done()]
                 if not completed:
+                    raise_if_paper_run_budget_exceeded()
                     if _EXTRACTION_VALIDATOR_POOL_SHUTTING_DOWN:
                         raise RuntimeError("Extraction validator pool is shutting down")
                     wakeup.wait()
@@ -1242,6 +1253,9 @@ def _run_validator_jobs(
                     except BaseException as exc:
                         first_error = exc
                 if first_error is not None:
+                    budget_exc = paper_run_budget_error(first_error)
+                    if budget_exc is not None:
+                        raise budget_exc from None
                     raise first_error
 
                 for result in completed_results:
@@ -1249,10 +1263,13 @@ def _run_validator_jobs(
                     validator_agent_run_count += result.validator_agent_run_count
                     batch_validator_run_count += result.batch_validator_run_count
                     validator_batch_groups.extend(result.batch_summaries)
+                raise_if_paper_run_budget_exceeded()
                 for _ in completed_results:
                     if len(in_flight) >= worker_count or not _submit_next():
                         break
         finally:
+            if active_budget is not None:
+                active_budget.unregister_sync_cancel_callback(wakeup.set)
             with _EXTRACTION_VALIDATOR_POOL_LOCK:
                 _ACTIVE_DISPATCH_WAKEUPS.discard(wakeup)
             if in_flight:
@@ -1406,6 +1423,7 @@ def _execute_validator_run_group_uncaptured(
     event_emitter: ValidatorDispatchEventEmitter | None,
 ) -> _ValidatorRunGroupResult:
     raise_if_provider_budget_exhausted()
+    raise_if_paper_run_budget_exceeded()
     if run_group.batch_key is None:
         group_index = run_group.dedupe_group_indexes[0]
         return _ValidatorRunGroupResult(
@@ -1569,8 +1587,10 @@ def _execute_validator_job_batch(
     runner_started_at = time.monotonic()
     try:
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         raw_output = batch_runner(jobs, binding=binding)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         runner_duration_seconds = time.monotonic() - runner_started_at
         validation_started_at = time.monotonic()
         validator_results = _validated_results_from_agent_batch_output(
@@ -1613,7 +1633,7 @@ def _execute_validator_job_batch(
                    "resolved_count": 0, "unresolved_count": len(results)}
         _emit_validator_batch_event(event_emitter, phase="complete", summary=summary)
         return results, summary
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         from src.lib.validation_review.provider import ACTIVE_BUDGET
@@ -1629,6 +1649,7 @@ def _execute_validator_job_batch(
         raise_if_document_read_failed(exc)
         record_handled_stage_failure(exc)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         if runner_duration_seconds == 0.0:
             runner_duration_seconds = time.monotonic() - runner_started_at
         LOGGER.warning(
@@ -1694,8 +1715,10 @@ def _execute_single_validator_job(
     try:
         runner_started_at = time.monotonic()
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         raw_output = agent_runner(request, binding=job.match.binding)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         runner_duration_seconds = time.monotonic() - runner_started_at
         validation_started_at = time.monotonic()
         if isinstance(raw_output, _ValidatorAgentRunOutput):
@@ -1722,7 +1745,7 @@ def _execute_single_validator_job(
             ),
         )
         validator_result._execution_failure = "validator_tool_policy"
-    except BenchmarkInvocationBudgetExceeded:
+    except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
         raise
     except Exception as exc:
         from src.lib.validation_review.provider import ACTIVE_BUDGET
@@ -1738,6 +1761,7 @@ def _execute_single_validator_job(
         raise_if_document_read_failed(exc)
         record_handled_stage_failure(exc)
         raise_if_provider_budget_exhausted()
+        raise_if_paper_run_budget_exceeded()
         LOGGER.warning(
             "Package-scoped validator agent failed for binding %s request %s",
             request.validator_binding_id,

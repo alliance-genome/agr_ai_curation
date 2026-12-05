@@ -183,8 +183,7 @@ async def test_four_corrected_records_revalidate_only_changed_bindings_within_bu
     assert len(calls) == RECORDS * len(FIELDS)
     # Unclaimed (statement-tagged) evidence still reaches every binding on its record.
     assert all(len(ids) == 2 and all(identity.startswith("original-") for identity in ids) for _, ids in calls)
-    budget = _extra_attempts_left(item)
-    assert budget == 16
+    assert _extra_attempts_left(item) is None
     # The saved plan is in main's v0.11.11 format: nothing new is saved. Each
     # match's checked field paths are derived from the plan's own registry.
     body = store.read_fact(item.scope, item.aid, item.adapter.plan_ref)["content"]
@@ -216,15 +215,14 @@ async def test_four_corrected_records_revalidate_only_changed_bindings_within_bu
             context, operation_id=f"assess-{index}", selection_id=result["selection_id"],
             target_ids=sorted(affected), instructions="Assess the corrected values")
         assert outcome["state"] == "completed"
-        budget -= len(CORRECTED)
-        assert _extra_attempts_left(item) == budget
+        assert _extra_attempts_left(item) is None
         # Each re-validated binding received the original record evidence plus only its own new quote.
         revalidated = dict(calls[-len(CORRECTED):])
         for name in CORRECTED:
             assert revalidated[f"fixture.{name}_lookup"] == [f"original-{index}-a", f"original-{index}-b",
                                                               f"new-{index}-{name}"]
 
-    assert _extra_attempts_left(item) == 16 - RECORDS * len(CORRECTED)
+    assert _extra_attempts_left(item) is None
     # The review did not stop: every correction fit inside the paper's re-check limit.
     assert admission.status(item.scope, item.ep)["state"] in {"complete", "pending"}
     final = checkpoint().envelope

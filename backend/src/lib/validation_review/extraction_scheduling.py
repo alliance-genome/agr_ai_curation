@@ -106,8 +106,6 @@ def request(context, *, operation_id, parent_decision_id, entry_ids, instruction
             if source_state_digest(db, ep.artifact_id) != expected_source_sha:
                 raise store.HistoryConflict("Source changed before targeted extraction admission")
         specialist_context.entry_coverage(db, ep.artifact_id, entry_ids)
-        if len(entry_ids) > ep.policy["decision_entries"]:
-            raise ValueError("Follow-up exceeds configured entry coverage")
         parent = store._fact(db, ep.artifact_id, parent_decision_id, kind="decision")
         disposition = db.scalar(select(ValidationFact).where(
             ValidationFact.artifact_id == ep.artifact_id,

@@ -23,7 +23,7 @@ Tool names match the disease extractor prompt/agent: ``stage_disease_observation
 
 from __future__ import annotations
 
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -65,6 +65,8 @@ from .agr_curation import (
     _builder_candidate_list,
     _search_builder_candidates,
     _ok,
+    get_builder_patch_max_updates,
+    validate_builder_patch_updates,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -172,7 +174,7 @@ class ConditionRelationInput(_StrictToolModel):
     """One ConditionRelation: a relation type plus its experimental conditions."""
 
     condition_relation_type: StrictStr
-    conditions: List[ExperimentalConditionInput] = Field(min_length=1, max_length=20)
+    conditions: List[ExperimentalConditionInput] = Field(min_length=1)
 
     @field_validator("condition_relation_type")
     @classmethod
@@ -273,10 +275,9 @@ class DiseaseStageInput(_StrictToolModel):
         ),
     )
     rationale: StrictStr
-    evidence_record_ids: List[StrictStr] = Field(min_length=1, max_length=20)
+    evidence_record_ids: List[StrictStr] = Field(min_length=1)
     source_mentions: List[StrictStr] = Field(
         min_length=1,
-        max_length=20,
         description=(
             "Exact short paper phrases that name or anchor this finding; "
             "validators use them for lookup and disambiguation context, while "
@@ -305,7 +306,6 @@ class DiseaseStageInput(_StrictToolModel):
     )
     evidence_code_curies: List[EvidenceCodeInput] = Field(
         default_factory=list,
-        max_length=20,
         description=(
             "The evidence for this annotation, one entry per evidence code; each is checked "
             "separately by the evidence code validator."
@@ -314,10 +314,9 @@ class DiseaseStageInput(_StrictToolModel):
     # R4 optional slots. genetic_sex_name is a single Genetic Sex CV term; disease_qualifier_names
     # and with_gene_identifiers are multivalued (validated/snapshotted at [0], full list carried).
     genetic_sex_name: Optional[StrictStr] = None
-    disease_qualifier_names: List[StrictStr] = Field(default_factory=list, max_length=20)
+    disease_qualifier_names: List[StrictStr] = Field(default_factory=list)
     with_gene_identifiers: List[WithGeneInput] = Field(
         default_factory=list,
-        max_length=20,
         description="Additional with/from genes the paper names as supporting the assertion.",
     )
     # Nested experimental conditions. Each ConditionRelation carries a relation type plus
@@ -325,7 +324,7 @@ class DiseaseStageInput(_StrictToolModel):
     # composite validator decides each one. Optional + sparse — staged only when the paper
     # explicitly states experimental conditions.
     condition_relations: List[ConditionRelationInput] = Field(
-        default_factory=list, max_length=20
+        default_factory=list
     )
     negated: Optional[StrictBool] = None
 
@@ -395,15 +394,15 @@ class DiseasePatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
     string_value: Optional[StrictStr] = None
     bool_value: Optional[StrictBool] = None
-    string_list_value: Optional[List[StrictStr]] = Field(default=None, max_length=20)
+    string_list_value: Optional[List[StrictStr]] = Field(default=None)
     # Nested ConditionRelation patch payload (only used when field_path == condition_relations).
     condition_relations_value: Optional[List[ConditionRelationInput]] = Field(
-        default=None, max_length=20
+        default=None
     )
     # Structured list payloads (only used when field_path is evidence_code_curies or
     # with_gene_identifiers).
-    evidence_codes_value: Optional[List[EvidenceCodeInput]] = Field(default=None, max_length=20)
-    with_genes_value: Optional[List[WithGeneInput]] = Field(default=None, max_length=20)
+    evidence_codes_value: Optional[List[EvidenceCodeInput]] = Field(default=None)
+    with_genes_value: Optional[List[WithGeneInput]] = Field(default=None)
 
     @field_validator("evidence_codes_value", "with_genes_value", mode="before")
     @classmethod
@@ -439,7 +438,14 @@ class DiseasePatchUpdateInput(_StrictToolModel):
 class DiseasePatchInput(_StrictToolModel):
     candidate_id: StrictStr
     pending_ref_id: StrictStr
-    updates: List[DiseasePatchUpdateInput] = Field(min_length=1, max_length=25)
+    updates: List[DiseasePatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[DiseasePatchUpdateInput]
+    ) -> List[DiseasePatchUpdateInput]:
+        return list(validate_builder_patch_updates(value))
 
 
 class DiseaseDiscardInput(_StrictToolModel):
@@ -748,7 +754,10 @@ def _set_disease_patch_value(
 def _patch_disease_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Patch enumerated fields on one staged disease candidate.
 

@@ -11,6 +11,17 @@ Langfuse Integration:
 """
 
 
+from src.lib.openai_agents.paper_run_budget import (
+    PaperRunBudget,
+    PaperRunBudgetExceededError,
+    current_paper_run_budget,
+    is_benchmark_provider_budget_active,
+    paper_run_budget_error,
+    paper_run_budget_scope,
+    raise_if_paper_run_budget_exceeded,
+    report_paper_run_budget_exceeded,
+    run_paper_budget_child,
+)
 from src.lib.openai_agents.provider_usage import BenchmarkInvocationBudgetExceeded, raise_if_provider_budget_exhausted
 import asyncio
 import json
@@ -59,7 +70,7 @@ from .langfuse_client import (
 )
 from .agents.supervisor_agent import create_supervisor_agent
 from .chat_compaction_session import build_standard_chat_session
-from .sdk_stream import log_websocket_close_during_stop
+from .sdk_stream import log_websocket_close_during_stop, owned_sdk_events
 from .curator_errors import classify_failure
 from .audit_labels import (
     BUILTIN_SPECIALIST_DISPLAY_NAMES,
@@ -737,14 +748,16 @@ async def run_agent_with_owned_openai_resources(
         try:
             if _uses_openai_http_model(agent_model):
                 async with _owned_compatible_agent(agent) as owned_agent:
-                    return await Runner.run(
+                    return await run_paper_budget_child(
+                        Runner.run,
                         owned_agent,
                         input_value,
                         max_turns=max_turns,
                         **run_kwargs,
                     )
             # Other concrete model implementations retain their own lifecycle.
-            return await Runner.run(
+            return await run_paper_budget_child(
+                Runner.run,
                 agent,
                 input_value,
                 max_turns=max_turns,
@@ -756,7 +769,8 @@ async def run_agent_with_owned_openai_resources(
     parent_run_config = run_kwargs.pop("run_config", None)
     try:
         async with owned_openai_run_config(parent_run_config) as run_config:
-            return await Runner.run(
+            return await run_paper_budget_child(
+                Runner.run,
                 agent,
                 input_value,
                 run_config=run_config,
@@ -784,6 +798,7 @@ def run_agent_sync_with_owned_openai_resources(
     agent_model = getattr(agent, "model", None)
     if (
         current_document.get() is None
+        and current_paper_run_budget() is None
         and agent_model is not None
         and not isinstance(agent_model, str)
         and not _uses_openai_http_model(agent_model)
@@ -802,7 +817,7 @@ def run_agent_sync_with_owned_openai_resources(
         )
 
     # A batch validator runs on a separate thread. Register this loop's root
-    # task so the document can interrupt an in-flight SDK model or tool call.
+    # task so the document or paper budget can interrupt an in-flight call.
     return asyncio.run(
         run_document_child(
             run_agent_with_owned_openai_resources,
@@ -1839,8 +1854,21 @@ async def _run_agent_with_owned_resources(
             """Background task that consumes SDK events and puts them on the queue."""
             nonlocal sdk_error
             try:
-                async for event in result.stream_events():
-                    await sdk_queue.put(("sdk", event))
+                budget = current_paper_run_budget()
+                with (
+                    budget.track_current_task()
+                    if budget is not None and not is_benchmark_provider_budget_active()
+                    else nullcontext()
+                ):
+                    async for event in owned_sdk_events(result):
+                        await sdk_queue.put(("sdk", event))
+            except asyncio.CancelledError as cancel_exc:
+                budget_exc = paper_run_budget_error(cancel_exc)
+                if budget_exc is not None:
+                    sdk_error = budget_exc
+                    await sdk_queue.put(("error", budget_exc))
+                    return
+                raise
             except Exception as e:
                 if sdk_stop_requested and isinstance(e, ConnectionClosedError):
                     log_websocket_close_during_stop(result)
@@ -1858,6 +1886,7 @@ async def _run_agent_with_owned_resources(
                             defer_terminal_failure_capture
                             or provider_policy_error(e) is not None
                             or reported_group_refusal(e) is not None
+                            or paper_run_budget_error(e) is not None
                         ),
                     },
                     exc_info=True,
@@ -1866,7 +1895,8 @@ async def _run_agent_with_owned_resources(
             finally:
                 await sdk_queue.put(None)  # Sentinel to signal completion
 
-        # Start SDK producer as background task
+        # Start SDK producer as background task (registers inside its outer
+        # try/finally so the completion sentinel is always enqueued).
         sdk_task = asyncio.create_task(sdk_producer())
         logger.info(
             "Started SDK producer task for concurrent streaming",
@@ -1894,6 +1924,15 @@ async def _run_agent_with_owned_resources(
                 try:
                     item = await asyncio.wait_for(sdk_queue.get(), timeout=0.05)
                 except asyncio.TimeoutError:
+                    if sdk_task.done() and sdk_queue.empty():
+                        if sdk_error is not None:
+                            raise sdk_error
+                        if not sdk_task.cancelled():
+                            task_exc = sdk_task.exception()
+                            if task_exc is not None:
+                                raise task_exc
+                        raise_if_paper_run_budget_exceeded()
+                        break
                     # No SDK event yet, loop continues to check live_events
                     continue
 
@@ -2472,6 +2511,7 @@ async def _run_agent_with_owned_resources(
         return
 
     raise_if_provider_budget_exhausted()
+    raise_if_paper_run_budget_exceeded()
 
     # Save the typed validator original before builder/evidence normalization.
     # Directly selected validators have the same durable inspection path as tools.
@@ -2863,8 +2903,126 @@ async def _run_agent_with_owned_resources(
     yield run_finished_event
 
 
+def _paper_budget_error_events(
+    budget_exc: PaperRunBudgetExceededError,
+    active_trace_id: str,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    fields = {
+        "failure_category": "paper_run_budget_exceeded",
+        "message": budget_exc.curator_message,
+        "retryable": False,
+        "provider": None,
+        "error_type": "PaperRunBudgetExceededError",
+        "limit_type": budget_exc.limit_type,
+        "limit": budget_exc.limit,
+        "observed": round(budget_exc.observed, 6),
+    }
+    supervisor_err = {
+        "type": "SUPERVISOR_ERROR",
+        "timestamp": _now_iso(),
+        "details": {
+            "error": budget_exc.curator_message,
+            **fields,
+            "context": "PaperRunBudgetExceededError",
+        },
+    }
+    run_err = {
+        "type": "RUN_ERROR",
+        "data": {
+            **fields,
+            "trace_id": active_trace_id,
+        },
+    }
+    return supervisor_err, run_err
+
+
 @costed_stream
 async def run_agent_streamed(
+    context_messages: List[Dict[str, Any]],
+    user_id: str,
+    session_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    document_id: Optional[str] = None,
+    document_name: Optional[str] = None,
+    active_groups: Optional[List[str]] = None,
+    supervisor_model: Optional[str] = None,
+    specialist_model: Optional[str] = None,
+    supervisor_temperature: Optional[float] = None,
+    specialist_temperature: Optional[float] = None,
+    supervisor_reasoning: Optional[str] = None,
+    specialist_reasoning: Optional[str] = None,
+    agent: Optional[Agent] = None,
+    doc_context: Optional["DocumentContext"] = None,
+    trace_context: Optional[Dict[str, str]] = None,
+    sentry_workflow: Optional[str] = None,
+    sentry_span_data: Optional[Dict[str, Any]] = None,
+    chat_route_mode: Literal["automatic", "agent", "flow"] | None = None,
+    chat_route_target_id: str | None = None,
+    propagate_runtime_exceptions: bool = False,
+    inline_chat_persistence: bool = False,
+) -> AsyncGenerator[Dict[str, Any], None]:
+    existing_budget = current_paper_run_budget()
+    created_paper_budget = False
+    if existing_budget is not None:
+        active_paper_budget: PaperRunBudget | None = existing_budget
+    elif is_benchmark_provider_budget_active():
+        active_paper_budget = None
+    else:
+        active_paper_budget = await PaperRunBudget.from_env_async(run_kind="chat")
+        active_paper_budget.start_wall_timer()
+        created_paper_budget = True
+    inner = _run_agent_streamed_impl(
+        context_messages=context_messages,
+        user_id=user_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        document_id=document_id,
+        document_name=document_name,
+        active_groups=active_groups,
+        supervisor_model=supervisor_model,
+        specialist_model=specialist_model,
+        supervisor_temperature=supervisor_temperature,
+        specialist_temperature=specialist_temperature,
+        supervisor_reasoning=supervisor_reasoning,
+        specialist_reasoning=specialist_reasoning,
+        agent=agent,
+        doc_context=doc_context,
+        trace_context=trace_context,
+        sentry_workflow=sentry_workflow,
+        sentry_span_data=sentry_span_data,
+        chat_route_mode=chat_route_mode,
+        chat_route_target_id=chat_route_target_id,
+        propagate_runtime_exceptions=propagate_runtime_exceptions,
+        inline_chat_persistence=inline_chat_persistence,
+    )
+    try:
+        while True:
+            # Bind and reset around each anext so yielded events never leak this
+            # run's paper budget into interleaved streams in the same task.
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                try:
+                    event = await anext(inner)
+                except StopAsyncIteration:
+                    return
+            yield event
+    finally:
+        try:
+            with (
+                paper_run_budget_scope(active_paper_budget)
+                if active_paper_budget is not None
+                else nullcontext()
+            ):
+                await inner.aclose()
+        finally:
+            if created_paper_budget and active_paper_budget is not None:
+                active_paper_budget.close()
+
+
+async def _run_agent_streamed_impl(
     context_messages: List[Dict[str, Any]],
     user_id: str,
     session_id: Optional[str] = None,
@@ -3265,6 +3423,7 @@ async def run_agent_streamed(
                             async for event in agent_stream:
                                 # Capture completion data to update span
                                 if event.get("type") == "RUN_FINISHED":
+                                    raise_if_paper_run_budget_exceeded()
                                     data = event.get("data", {})
                                     trace_final_output = {"response": data.get("response", "")}
                                     root_span.update(
@@ -3297,6 +3456,44 @@ async def run_agent_streamed(
                         await agent_stream.aclose()
 
                 except SpecialistOutputError as e:
+                    budget_exc = paper_run_budget_error(e)
+                    if budget_exc is not None:
+                        report_paper_run_budget_exceeded(budget_exc, budget=current_paper_run_budget())
+                        root_span.update(
+                            output={
+                                "status": "error",
+                                "error": budget_exc.curator_message,
+                                "error_type": "PaperRunBudgetExceededError",
+                                "limit_type": budget_exc.limit_type,
+                                "limit": budget_exc.limit,
+                                "observed": round(budget_exc.observed, 6),
+                            },
+                            level="ERROR",
+                            status_message=budget_exc.curator_message,
+                            metadata={
+                                "paper_run_budget_exceeded": True,
+                                "failure_category": "paper_run_budget_exceeded",
+                                "budget_limit_type": budget_exc.limit_type,
+                                "budget_limit": budget_exc.limit,
+                                "budget_observed": round(budget_exc.observed, 6),
+                            },
+                        )
+                        trace_final_output = {
+                            "status": "error",
+                            "error": budget_exc.curator_message,
+                            "error_type": "PaperRunBudgetExceededError",
+                            "limit_type": budget_exc.limit_type,
+                        }
+                        _set_langfuse_trace_io(langfuse, root_span, output=trace_final_output)
+                        if propagate_runtime_exceptions:
+                            traced_runtime_exception = budget_exc
+                            raise budget_exc from None
+                        supervisor_error_event, run_error_event = _paper_budget_error_events(budget_exc, trace_id)
+                        write_stream_event(supervisor_error_event, trace_id=trace_id)
+                        yield supervisor_error_event
+                        write_stream_event(run_error_event, trace_id=trace_id)
+                        yield run_error_event
+                        return
                     # Specialist failed to produce structured output after retry
                     # This is a specific error that provides clear context to the user
                     logger.error(
@@ -3370,7 +3567,47 @@ async def run_agent_streamed(
                     write_stream_event(run_error_event, trace_id=trace_id)
                     yield run_error_event
 
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
+                    budget_exc = paper_run_budget_error(e)
+                    if isinstance(e, asyncio.CancelledError) and budget_exc is None:
+                        raise
+                    if budget_exc is not None:
+                        report_paper_run_budget_exceeded(budget_exc, budget=current_paper_run_budget())
+                        root_span.update(
+                            output={
+                                "status": "error",
+                                "error": budget_exc.curator_message,
+                                "error_type": "PaperRunBudgetExceededError",
+                                "limit_type": budget_exc.limit_type,
+                                "limit": budget_exc.limit,
+                                "observed": round(budget_exc.observed, 6),
+                            },
+                            level="ERROR",
+                            status_message=budget_exc.curator_message,
+                            metadata={
+                                "paper_run_budget_exceeded": True,
+                                "failure_category": "paper_run_budget_exceeded",
+                                "budget_limit_type": budget_exc.limit_type,
+                                "budget_limit": budget_exc.limit,
+                                "budget_observed": round(budget_exc.observed, 6),
+                            },
+                        )
+                        trace_final_output = {
+                            "status": "error",
+                            "error": budget_exc.curator_message,
+                            "error_type": "PaperRunBudgetExceededError",
+                            "limit_type": budget_exc.limit_type,
+                        }
+                        _set_langfuse_trace_io(langfuse, root_span, output=trace_final_output)
+                        if propagate_runtime_exceptions:
+                            traced_runtime_exception = budget_exc
+                            raise budget_exc from None
+                        supervisor_error_event, run_error_event = _paper_budget_error_events(budget_exc, trace_id)
+                        write_stream_event(supervisor_error_event, trace_id=trace_id)
+                        yield supervisor_error_event
+                        write_stream_event(run_error_event, trace_id=trace_id)
+                        yield run_error_event
+                        return
                     if propagate_runtime_exceptions:
                         traced_runtime_exception = e
                         root_span.update(
@@ -3501,12 +3738,14 @@ async def run_agent_streamed(
                     extra={"trace_id": trace_id, "session_id": session_id, "user_id": user_id},
                 )
 
-        except BenchmarkInvocationBudgetExceeded:
+        except (BenchmarkInvocationBudgetExceeded, PaperRunBudgetExceededError):
             raise
         except Exception as e:
-            raise_if_provider_budget_exhausted()
             if e is traced_runtime_exception:
                 raise
+            raise_if_provider_budget_exhausted()
+            if paper_run_budget_error(e) is not None:
+                raise paper_run_budget_error(e) from None
             logger.error(
                 "Failed to create span context: %s",
                 e,
@@ -3566,7 +3805,24 @@ async def run_agent_streamed(
                         else nullcontext()
                     ):
                         async for event in agent_stream:
+                            if event.get("type") == "RUN_FINISHED":
+                                raise_if_paper_run_budget_exceeded()
                             yield event
+                except (Exception, asyncio.CancelledError) as fallback_exc:
+                    budget_exc = paper_run_budget_error(fallback_exc)
+                    if isinstance(fallback_exc, asyncio.CancelledError) and budget_exc is None:
+                        raise
+                    if budget_exc is not None:
+                        report_paper_run_budget_exceeded(budget_exc, budget=current_paper_run_budget())
+                        if propagate_runtime_exceptions:
+                            raise budget_exc from None
+                        supervisor_error_event, run_error_event = _paper_budget_error_events(budget_exc, fallback_trace_id)
+                        write_stream_event(supervisor_error_event, trace_id=fallback_trace_id)
+                        yield supervisor_error_event
+                        write_stream_event(run_error_event, trace_id=fallback_trace_id)
+                        yield run_error_event
+                        return
+                    raise
                 finally:
                     await agent_stream.aclose()
             finally:
@@ -3631,7 +3887,24 @@ async def run_agent_streamed(
                     else nullcontext()
                 ):
                     async for event in agent_stream:
+                        if event.get("type") == "RUN_FINISHED":
+                            raise_if_paper_run_budget_exceeded()
                         yield event
+            except (Exception, asyncio.CancelledError) as untraced_exc:
+                budget_exc = paper_run_budget_error(untraced_exc)
+                if isinstance(untraced_exc, asyncio.CancelledError) and budget_exc is None:
+                    raise
+                if budget_exc is not None:
+                    report_paper_run_budget_exceeded(budget_exc, budget=current_paper_run_budget())
+                    if propagate_runtime_exceptions:
+                        raise budget_exc from None
+                    supervisor_error_event, run_error_event = _paper_budget_error_events(budget_exc, fallback_trace_id)
+                    write_stream_event(supervisor_error_event, trace_id=fallback_trace_id)
+                    yield supervisor_error_event
+                    write_stream_event(run_error_event, trace_id=fallback_trace_id)
+                    yield run_error_event
+                    return
+                raise
             finally:
                 await agent_stream.aclose()
         finally:

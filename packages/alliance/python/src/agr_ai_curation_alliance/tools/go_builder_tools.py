@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Annotated, Any, List, Mapping, Optional, Sequence
 
 from agr_ai_curation_runtime.function_tools import function_tool
 from pydantic import (
@@ -59,6 +59,7 @@ from .agr_curation import (
     _builder_summary,
     _ok,
     _search_builder_candidates,
+    get_builder_patch_max_updates,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -307,6 +308,15 @@ class GOPatchUpdateInput(_StrictToolModel):
 class GOPatchInput(_StrictToolModel):
     candidate_id: StrictStr
     updates: List[GOPatchUpdateInput] = Field(min_length=1)
+
+    @field_validator("updates")
+    @classmethod
+    def _bounded_updates(
+        cls, value: List[GOPatchUpdateInput]
+    ) -> List[GOPatchUpdateInput]:
+        from .agr_curation import validate_builder_patch_updates
+
+        return list(validate_builder_patch_updates(value))
 
 
 class GODiscardInput(_StrictToolModel):
@@ -643,7 +653,10 @@ _RESOLVABLE_PATCH_FIELDS = frozenset(
 
 def _patch_go_recommendation_impl(
     candidate_id: str,
-    updates: List[Mapping[str, Any]],
+    updates: Annotated[
+        List[Mapping[str, Any]],
+        Field(min_length=1, max_length=get_builder_patch_max_updates()),
+    ],
 ) -> AgrQueryResult:
     """Correct allowed fields on one staged GO recommendation.
 

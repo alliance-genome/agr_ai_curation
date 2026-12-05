@@ -438,10 +438,8 @@ def record_decisions_in_transaction(db, context, *, checkpoint_request, operatio
     else:
         lock_episode(db, context.history_scope, context.episode_id)
     limits = ReviewLimits(**episode.policy)
-    if not entries or len(entries) > limits.decision_entries:
-        raise ValueError(
-            f"Review entries exceed configured bounds: send 1 to {limits.decision_entries} per call"
-        )
+    if not entries:
+        raise ValueError("Review entries must be non-empty")
     bounded_text(operation_id, limits.instruction_chars, "Operation ID")
 
     def resolve_entry(entry):

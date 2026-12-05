@@ -34,9 +34,24 @@ _DEFAULT = object()
 _ERROR_PREFIX = "An error occurred while running the tool. Please try again. Error: "
 
 
+def _paper_run_budget_exception(error: BaseException) -> BaseException | None:
+    """Return a paper-run budget exception from an exception chain without backend imports."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "_ai_curation_paper_run_budget_exceeded", False):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def model_visible_tool_error(ctx: Any, error: Exception) -> str:
     """The message returned to the model for a failed tool call."""
 
+    budget_error = _paper_run_budget_exception(error)
+    if budget_error is not None:
+        raise budget_error
     refusal = reported_group_refusal(error)
     if refusal is not None:
         raise refusal

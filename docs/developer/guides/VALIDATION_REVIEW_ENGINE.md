@@ -134,19 +134,24 @@ as evidence and no longer interpreted as quotas.
 ## Limits and exact reads
 
 Structural settings remain documented in `.env.example` and forwarded to backend,
-benchmark worker and tests: 2 attempts/target, 2 extraction attempts per entry,
-16 extra attempts/document operation and 64/batch. Reviewer model calls, tools and
-whole-review deadlines are uncapped by default: leave `VALIDATION_REVIEW_REVIEWER_TURNS`,
-`VALIDATION_REVIEW_REVIEWER_TOOLS` and `VALIDATION_REVIEW_DEADLINE_SECONDS` blank.
+benchmark worker and tests: 2 attempts/target and 2 extraction attempts per entry.
+The former shared extra-attempt ceilings (`VALIDATION_REVIEW_EXTRA_PER_RUN` and
+`VALIDATION_REVIEW_EXTRA_PER_BATCH`) are retired in favor of the unified per-paper
+safety budget (`PAPER_RUN_MAX_WALL_SECONDS`, `PAPER_RUN_MAX_COST_USD`). Reviewer
+model calls, tools and whole-review deadlines are uncapped by default: leave
+`VALIDATION_REVIEW_REVIEWER_TURNS`, `VALIDATION_REVIEW_REVIEWER_TOOLS` and
+`VALIDATION_REVIEW_DEADLINE_SECONDS` blank.
 Positive values opt into operator caps. Existing frozen integer policies retain
 those caps and their consumed allowance; changing defaults does not refill them. Structural quota warnings remain at 75%/90%. The former
 reviewer/initial/reconsideration token ceiling settings are retired. Explicit
 curator renewal preserves previous history. Extractor/formatter limits are unchanged.
 
-Protocol transport defaults are 8000 reason/instruction characters, 100 decision
-entries, 100 evidence references and 64KiB serialized history pages. Oversized
-inputs are rejected, not truncated. Grouped review and escaped/non-ASCII multi-page
-fixtures exercise these contracts. The delivery lease defaults to 60 seconds.
+Protocol transport defaults are 8000 reason/instruction characters and 64KiB
+serialized history pages; per-call decision-entry and evidence-reference counts
+are uncapped (retired alongside the shared extra-attempt ceilings in favor of
+the per-paper wall-clock and USD safety budget). Oversized inputs are rejected,
+not truncated. Grouped review and escaped/non-ASCII multi-page fixtures exercise
+these contracts. The delivery lease defaults to 60 seconds.
 
 Packets pin original extraction, complete fact references, decisions, prerequisites
 and budget snapshots. `read_validation_history` returns canonical ASCII JSON byte
@@ -271,8 +276,7 @@ reason, and the curator decides. A save can retire records from one packet only 
 since a retirement changes the packet's source digest.
 
 Protocol v6 asks the supervisor to read the packet once, decide every handle with a
-reason specific to each record, save in one call (more only when the decisions exceed
-`VALIDATION_REVIEW_DECISION_ENTRIES`), and send one targeted follow-up covering all
+reason specific to each record, save in one call, and send one targeted follow-up covering all
 deferred records. It states the outcomes (each record ends accepted, retired or left
 pending), that a record must be shown in the paper to answer the question, that
 reject does not remove a record, that each record gets one targeted follow-up per
@@ -530,8 +534,7 @@ ownership checks are structural.
 
 One durable document operation may discover several extraction artifacts. Its
 `discovered_document_run` scope registers append-only coverage once per new
-artifact, adding only the existing per-target/episode allowances. The shared
-16-extra-attempt default is not multiplied by the number of extractors. Policy,
+artifact, adding only the existing per-target/episode allowances. Policy,
 existing episode deadlines and consumed budgets survive resume. All limits remain
 configured through the existing `VALIDATION_REVIEW_*` environment settings.
 
@@ -692,7 +695,7 @@ produce the same instructions. The rebuilt extractor must match the full saved
 contract to run. The scope rule (a record must be shown in the paper to answer
 the question) lives in the review protocol instead.
 Validation remains two total scientific attempts per target/binding lineage,
-subject to the same shared 16 document/64 batch extra-attempt pools.
+bounded at the paper level by the unified per-paper safety budget.
 
 The actual specialist input includes original values/evidence, current selected
 values, exact prior requests and answers, caveats, supervisor decisions/reasons,
