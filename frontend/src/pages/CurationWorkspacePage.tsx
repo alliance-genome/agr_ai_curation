@@ -1547,7 +1547,28 @@ function CurationWorkspacePageContent({
         <MenuItem
           onClick={() => {
             setMoreMenuAnchorEl(null)
-            void navigator.clipboard?.writeText(workspace.session.session_id).catch(() => {})
+            const sessionIdToCopy = workspace.session.session_id
+            const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+            if (!clipboard || typeof clipboard.writeText !== 'function') {
+              setTableError(
+                `Could not copy Session ID (${sessionIdToCopy}). Clipboard access is unavailable; open the paper details popover to copy it manually.`
+              )
+              return
+            }
+            void clipboard.writeText(sessionIdToCopy).then(
+              () => {
+                if (mountedRef.current) {
+                  setTableError(null)
+                }
+              },
+              () => {
+                if (mountedRef.current) {
+                  setTableError(
+                    `Could not copy Session ID (${sessionIdToCopy}). Open the paper details popover to copy it manually.`
+                  )
+                }
+              }
+            )
           }}
           sx={{ display: 'flex', justifyContent: 'space-between', gap: 1.5, fontSize: '0.75rem', minHeight: 32 }}
         >

@@ -2799,4 +2799,49 @@ describe('CurationWorkspacePage', () => {
       expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/candidate-accepted')
     })
   })
+
+  it('surfaces an explicit error when overflow-menu Copy Session ID fails or clipboard is unavailable', async () => {
+    const workspace = buildWorkspace()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...workspace.session, current_candidate_id: 'candidate-pending' },
+      action_log_entry: null,
+    })
+    const originalClipboard = navigator.clipboard
+    const writeText = vi.fn().mockRejectedValue(new Error('Clipboard permission denied'))
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    try {
+      renderPage('/curation/session-1/candidate-pending')
+      expect(await screen.findByTestId('horizontal-grid-context-candidate-pending')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Copy Session ID/i }))
+
+      expect(writeText).toHaveBeenCalledWith('session-1')
+      expect(
+        await screen.findByText(/Could not copy Session ID \(session-1\)/i),
+      ).toBeInTheDocument()
+
+      // Verify missing clipboard API also reports an explicit error
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Session actions' }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Copy Session ID/i }))
+
+      expect(
+        await screen.findByText(/Clipboard access is unavailable/i),
+      ).toBeInTheDocument()
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      })
+    }
+  })
 })
