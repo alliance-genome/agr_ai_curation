@@ -895,12 +895,22 @@ async def test_authorization_propagates_active_analysis_failure_without_duplicat
     )
     await analysis_started.wait()
 
+    waiter_entered = asyncio.Event()
+    original_wait = gate.wait_for_active_analysis
+
+    async def _tracked_wait(*args, **kwargs):
+        waiter_entered.set()
+        return await original_wait(*args, **kwargs)
+
+    gate.wait_for_active_analysis = _tracked_wait
+
     with patch("src.api.claude.TraceExtractor") as extractor_cls:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             waiter_task = asyncio.create_task(
                 client.get("/api/claude/traces/trace-fail-wait/summary", params={"source": "remote"})
             )
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(waiter_entered.wait(), timeout=5.0)
+            await asyncio.sleep(0)
             release_failure.set()
             waiter_resp = await waiter_task
 
