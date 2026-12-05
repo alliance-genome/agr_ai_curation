@@ -2,16 +2,17 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 
 import CheckRoundedIcon from '@mui/icons-material/CheckRounded'
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
 import ErrorOutlineRoundedIcon from '@mui/icons-material/ErrorOutlineRounded'
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import PriorityHighRoundedIcon from '@mui/icons-material/PriorityHighRounded'
+import UndoOutlinedIcon from '@mui/icons-material/UndoOutlined'
 import {
   Box,
   Button,
-  ClickAwayListener,
+  ButtonBase,
   IconButton,
   Paper,
-  Popper,
   Stack,
   Tooltip,
   Typography,
@@ -22,6 +23,7 @@ import { fileDisplayLabel, type ViewerFile } from '@/components/pdfViewer/viewer
 import { buildNavigationCommandFromEnvelopeEvidenceProjection } from '@/features/curation/evidence'
 import type { FieldStateKind } from '@/features/curation/editor/fieldState'
 import type {
+  CurationCandidateStatus,
   DomainEnvelopeEvidenceAnchorProjection,
   DomainEnvelopeReviewResolvedValue,
 } from '@/features/curation/types'
@@ -30,24 +32,49 @@ import {
   horizontalGridValidationDetails,
 } from './horizontalGridFormatting'
 import type { HorizontalGridExtractorComparison } from './horizontalGridModel'
+import RevalidationControls from './RevalidationControls'
 import ValidationHistoryPanel from './ValidationHistoryPanel'
+
+export type InspectorTabKey = 'evidence' | 'validation' | 'history'
+
+export interface InspectorFieldOption {
+  key: string
+  label: string
+  state: FieldStateKind | null
+  active: boolean
+  onSelect: () => void
+}
 
 export interface HorizontalGridEvidencePopoverTarget {
   sessionId?: string
   candidateId?: string
-  anchorEl: HTMLElement
+  anchorEl?: HTMLElement | null
   canonicalFieldValue: string | null
   extractorComparison: HorizontalGridExtractorComparison | null
   fieldLabel: string
   fieldValue: string
   onEvidence: (projection: DomainEnvelopeEvidenceAnchorProjection) => void
   projections: readonly DomainEnvelopeEvidenceAnchorProjection[]
-  // Each validated value behind the field, in full (ALL-1283).
   resolutionValues: readonly DomainEnvelopeReviewResolvedValue[]
   sourceMention: string | null
   state: FieldStateKind | null
   validatorResolved: boolean
   validationMessages: readonly string[]
+  recordTitle?: string
+  recordSubtitle?: string | null
+  recordRationale?: string | null
+  candidateStatus?: CurationCandidateStatus
+  canAccept?: boolean
+  decisionPending?: boolean
+  onAccept?: () => void
+  onReject?: () => void
+  initialTab?: InspectorTabKey
+  fields?: readonly InspectorFieldOption[]
+  canEdit?: boolean
+  onEdit?: () => void
+  canRemoveOverride?: boolean
+  onRemoveOverride?: () => void
+  isSaving?: boolean
 }
 
 function comparisonPresentation(
@@ -88,12 +115,6 @@ export interface HorizontalGridEvidencePopoverProps {
   beforeReviewChange?: () => Promise<void>
   target: HorizontalGridEvidencePopoverTarget | null
 }
-
-const POPPER_MODIFIERS = [
-  { name: 'offset', options: { offset: [0, 9] } },
-  { name: 'flip', options: { fallbackPlacements: ['top', 'bottom-start', 'top-start'] } },
-  { name: 'preventOverflow', options: { altAxis: true, padding: 12, tether: false } },
-]
 
 const MAIN_PAPER_LOCATION_LABEL = 'Main paper'
 // Distinct from pre-0.12.0 records (absent file_id) and matched files with an empty name (UNNAMED_FILE_LABEL).
@@ -187,9 +208,9 @@ function EvidenceLocationFooter({
           color: 'text.secondary',
           display: 'flex',
           fontFamily: 'inherit',
-          fontSize: 9,
+          fontSize: '0.6875rem',
           minWidth: 0,
-          mt: '5px',
+          mt: 0.75,
         }}
       >
         <Tooltip title={location.fileLabel}>
@@ -246,8 +267,8 @@ function EvidenceLocationFooter({
       sx={{
         color: 'text.secondary',
         fontFamily: 'inherit',
-        fontSize: 9,
-        mt: '5px',
+        fontSize: '0.6875rem',
+        mt: 0.75,
       }}
     >
       {text}
@@ -268,9 +289,32 @@ function statePresentation(state: FieldStateKind | null) {
   return { color: 'text.secondary', icon: <InfoOutlinedIcon />, label: 'Context evidence' }
 }
 
+function candidateDecisionLabel(status: CurationCandidateStatus | undefined): {
+  label: string
+  color: string
+} | null {
+  if (!status) {
+    return null
+  }
+  if (status === 'accepted') {
+    return { label: 'Accepted', color: 'success.main' }
+  }
+  if (status === 'rejected') {
+    return { label: 'Rejected', color: 'error.main' }
+  }
+  return { label: 'Pending review', color: 'text.secondary' }
+}
+
+const INSPECTOR_TABS: ReadonlyArray<{ key: InspectorTabKey; label: string }> = [
+  { key: 'evidence', label: 'Evidence' },
+  { key: 'validation', label: 'Validation & Edit' },
+  { key: 'history', label: 'History' },
+]
+
 export default function HorizontalGridEvidencePopover({
   documentFiles,
-  onReviewChanged, beforeReviewChange,
+  onReviewChanged,
+  beforeReviewChange,
   onClose,
   target,
 }: HorizontalGridEvidencePopoverProps) {
@@ -279,14 +323,25 @@ export default function HorizontalGridEvidencePopover({
     () => new Map(documentFiles.map((file) => [file.file_id, file])),
     [documentFiles],
   )
-  const [showHistory, setShowHistory] = useState(false)
-  useEffect(() => setShowHistory(false), [target])
-  const [arrowElement, setArrowElement] = useState<HTMLSpanElement | null>(null)
+  const [activeTab, setActiveTab] = useState<InspectorTabKey>(target?.initialTab ?? 'evidence')
+  const prevTargetIdRef = useRef<string | null>(null)
+  const wasOpenRef = useRef(false)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
-  const popperModifiers = useMemo(() => [
-    ...POPPER_MODIFIERS,
-    { name: 'arrow', options: { element: arrowElement, padding: 18 } },
-  ], [arrowElement])
+
+  useEffect(() => {
+    if (!target) {
+      prevTargetIdRef.current = null
+      return
+    }
+    const targetIdentity = `${target.candidateId ?? ''}::${target.fieldLabel}::${target.initialTab ?? ''}`
+    if (target.initialTab) {
+      setActiveTab(target.initialTab)
+    } else if (prevTargetIdRef.current === null) {
+      setActiveTab('evidence')
+    }
+    prevTargetIdRef.current = targetIdentity
+  }, [target])
+
   const handleClose = useCallback(() => {
     const trigger = target?.anchorEl ?? null
     onClose()
@@ -300,6 +355,7 @@ export default function HorizontalGridEvidencePopover({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.stopPropagation()
         handleClose()
       }
     }
@@ -308,367 +364,497 @@ export default function HorizontalGridEvidencePopover({
   }, [handleClose, target])
 
   useEffect(() => {
-    if (!target) {
-      return undefined
+    const isOpen = target !== null
+    if (isOpen && !wasOpenRef.current) {
+      closeButtonRef.current?.focus()
     }
-
-    const frame = window.requestAnimationFrame(() => closeButtonRef.current?.focus())
-    return () => window.cancelAnimationFrame(frame)
+    wasOpenRef.current = isOpen
   }, [target])
 
-  const presentation = statePresentation(target?.state ?? null)
+  if (!target) {
+    return null
+  }
+
+  const presentation = statePresentation(target.state ?? null)
+  const decisionMeta = candidateDecisionLabel(target.candidateStatus)
+  const showHistoryTab = Boolean(target.candidateId)
 
   return (
-    <Popper
-      anchorEl={target?.anchorEl ?? null}
-      modifiers={popperModifiers}
-      open={target !== null}
-      placement="bottom"
-      popperOptions={{ strategy: 'fixed' }}
-      sx={(theme) => ({ zIndex: theme.zIndex.modal })}
+    <Paper
+      aria-labelledby={titleId}
+      aria-modal="false"
+      component="aside"
+      data-testid="horizontal-grid-evidence-popover"
+      elevation={0}
+      role="dialog"
+      sx={(theme) => ({
+        position: 'absolute',
+        top: 0,
+        right: 0,
+        bottom: 0,
+        width: 420,
+        maxWidth: '92%',
+        zIndex: theme.zIndex.modal,
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        borderLeft: `1px solid ${theme.palette.divider}`,
+        borderRadius: 0,
+        backgroundColor: theme.palette.background.paper,
+        boxShadow: theme.palette.mode === 'dark'
+          ? '-12px 0 36px rgba(0, 0, 0, 0.55)'
+          : '-10px 0 30px rgba(15, 23, 42, 0.14)',
+      })}
     >
-      {({ placement }) => target ? (
-        <ClickAwayListener mouseEvent="onMouseDown" onClickAway={handleClose}>
-          <Paper
-            aria-labelledby={titleId}
-            aria-modal="false"
-            data-testid="horizontal-grid-evidence-popover"
-            role="dialog"
-            sx={(theme) => {
-              const opensBelow = placement.startsWith('bottom')
-              const borderColor = theme.palette.mode === 'light'
-                ? theme.palette.grey[400]
-                : alpha(theme.palette.common.white, 0.28)
-
-              return {
-                position: 'relative',
-                width: 'min(390px, calc(100vw - 24px))',
-                maxHeight: 'calc(100dvh - 24px)',
-                display: 'flex',
-                flexDirection: 'column',
-                overflow: 'hidden',
-                border: `1px solid ${borderColor}`,
-                borderRadius: '7px',
-                backgroundColor: 'background.paper',
-                boxShadow: theme.palette.mode === 'light'
-                  ? '0 12px 34px rgba(24, 42, 50, 0.22)'
-                  : '0 12px 34px rgba(0, 0, 0, 0.48)',
-                '& .evidence-popover-arrow': {
-                  position: 'absolute',
-                  width: 12,
-                  height: 12,
-                  ...(opensBelow
-                    ? { top: -6 }
-                    : { bottom: -6 }),
-                  '&::before': {
-                    position: 'absolute',
-                    inset: 0,
-                    borderColor,
-                    backgroundColor: 'background.paper',
-                    content: '""',
-                    transform: 'rotate(45deg)',
-                    ...(opensBelow
-                      ? { borderLeft: '1px solid', borderTop: '1px solid' }
-                      : { borderBottom: '1px solid', borderRight: '1px solid' }),
-                  },
-                },
-              }
-            }}
-          >
-            <Box aria-hidden="true" className="evidence-popover-arrow" ref={setArrowElement} />
-            <IconButton
-              aria-label="Close evidence details"
-              onClick={handleClose}
-              ref={closeButtonRef}
-              size="small"
-              sx={{
-                backgroundColor: 'background.paper',
-                position: 'absolute',
-                right: 8,
-                top: 8,
-                width: 28,
-                height: 28,
-                zIndex: 1,
-              }}
-            >
-              <CloseRoundedIcon sx={{ fontSize: 19 }} />
-            </IconButton>
-
-            <Box
-              data-testid="horizontal-grid-evidence-scroll-region"
-              sx={{
-                minHeight: 0,
-                overflowY: 'auto',
-                overscrollBehavior: 'contain',
-                p: '17px',
-                scrollbarGutter: 'stable',
-              }}
-            >
-              <Stack
-                direction="row"
-                spacing="10px"
+      {/* Inspector Header */}
+      <Stack
+        spacing={1}
+        sx={(theme) => ({
+          px: 1.75,
+          pt: 1.5,
+          pb: 1.25,
+          borderBottom: `1px solid ${theme.palette.divider}`,
+          flexShrink: 0,
+        })}
+      >
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'flex-start', justifyContent: 'space-between' }}>
+          <Stack spacing={0.25} sx={{ minWidth: 0, flex: 1 }}>
+            {target.recordTitle ? (
+              <Typography
+                noWrap
+                title={target.recordTitle}
                 sx={{
-                  alignItems: "flex-start",
-                  pr: '20px'
-                }}>
-              <Box
-                aria-hidden="true"
-                sx={{
-                  alignItems: 'center',
-                  color: (theme) => target.state === 'needs-review'
-                    ? (theme.palette.mode === 'dark' ? theme.palette.warning.light : '#8a5b0d')
-                    : presentation.color,
-                  display: 'flex',
-                  height: 18,
-                  justifyContent: 'center',
-                  mt: '2px',
-                  width: 18,
-                  '& svg': { fontSize: 18 },
+                  fontSize: '0.6875rem',
+                  fontWeight: 500,
+                  color: 'text.secondary',
                 }}
               >
-                {presentation.icon}
-              </Box>
-              <Box sx={{
-                minWidth: 0
-              }}>
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    display: "block",
-                    fontSize: 9,
-                    fontWeight: 770,
-                    letterSpacing: '0.08em',
-                    mb: '3px',
-                    textTransform: 'uppercase'
-                  }}>
-                  Evidence &amp; validation details
-                </Typography>
-                <Typography id={titleId} sx={{ fontSize: 15, fontWeight: 700, lineHeight: 1.25 }}>
-                  {target.fieldLabel}: {target.fieldValue}
-                </Typography>
-              </Box>
-              </Stack>
-
-              <Typography
-                sx={{
-                  color: "text.secondary",
-                  display: "block",
-                  fontSize: 9,
-                  fontWeight: 760,
-                  letterSpacing: '0.06em',
-                  mt: '14px',
-                  textTransform: 'uppercase'
-                }}>
-              {target.projections.length > 0
-                ? 'Highlighted passage from the paper'
-                : 'Field-specific evidence'}
+                {target.recordTitle}
+                {target.recordSubtitle ? ` · ${target.recordSubtitle}` : ''}
               </Typography>
-              {target.projections.length > 0 ? (
-              <Stack spacing="7px" sx={{ m: '6px 0 12px' }}>
-                {target.projections.map((projection, index) => (
-                  <Box
-                    component="blockquote"
-                    key={projection.anchor_id}
-                    sx={(theme) => ({
-                      m: 0,
-                      minWidth: 0,
-                      p: '11px 12px',
-                      borderLeft: `3px solid ${theme.palette.warning.main}`,
-                      backgroundColor: theme.palette.mode === 'light'
-                        ? '#fff7d9'
-                        : alpha(theme.palette.warning.main, 0.13),
-                      color: 'text.primary',
-                      fontFamily: 'Georgia, "Times New Roman", serif',
-                      fontSize: 12,
-                      lineHeight: 1.52,
-                    })}
-                  >
-                    {evidenceQuote(projection)}
-                    <EvidenceLocationFooter filesById={filesById} projection={projection} />
-                    {buildNavigationCommandFromEnvelopeEvidenceProjection(projection) ? (
-                      <Button
-                        aria-label={`Focus evidence ${index + 1} for ${target.fieldLabel} in paper`}
-                        onClick={() => target.onEvidence(projection)}
-                        size="small"
-                        sx={{ fontSize: 9, minHeight: 22, mt: '5px', px: '7px' }}
-                        variant="text"
-                      >
-                        Focus in paper
-                      </Button>
-                    ) : null}
-                  </Box>
-                ))}
-              </Stack>
-              ) : (
-              <Box
+            ) : null}
+            <Typography
+              id={titleId}
+              sx={{
+                fontSize: '0.9375rem',
+                fontWeight: 600,
+                lineHeight: 1.3,
+                color: 'text.primary',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {target.fieldLabel}: {target.fieldValue}
+            </Typography>
+          </Stack>
+
+          <IconButton
+            aria-label="Close evidence details"
+            onClick={handleClose}
+            ref={closeButtonRef}
+            size="small"
+            sx={{
+              width: 28,
+              height: 28,
+              flexShrink: 0,
+              color: 'text.secondary',
+            }}
+          >
+            <CloseRoundedIcon sx={{ fontSize: 18 }} />
+          </IconButton>
+        </Stack>
+
+        {/* Field Selector Chips */}
+        {target.fields && target.fields.length > 0 ? (
+          <Stack
+            aria-label="Inspect record fields"
+            direction="row"
+            spacing={0.625}
+            useFlexGap
+            sx={{ flexWrap: 'wrap' }}
+          >
+            {target.fields.map((fieldOption) => (
+              <ButtonBase
+                aria-pressed={fieldOption.active}
+                key={fieldOption.key}
+                onClick={fieldOption.onSelect}
                 sx={(theme) => ({
-                  m: '6px 0 12px',
-                  p: '11px 12px',
-                  border: `1px solid ${theme.palette.divider}`,
-                  borderRadius: '4px',
-                  backgroundColor: theme.palette.mode === 'light'
-                    ? '#f7f9f8'
-                    : alpha(theme.palette.common.white, 0.04),
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 0.5,
+                  height: 24,
+                  px: 1,
+                  borderRadius: '5px',
+                  border: `1px solid ${fieldOption.active ? theme.palette.primary.main : theme.palette.divider}`,
+                  backgroundColor: fieldOption.active
+                    ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.18 : 0.1)
+                    : 'transparent',
+                  color: fieldOption.active ? theme.palette.primary.main : theme.palette.text.secondary,
+                  fontSize: '0.6875rem',
+                  fontWeight: 500,
+                  '&:hover': {
+                    color: fieldOption.active ? theme.palette.primary.main : theme.palette.text.primary,
+                    borderColor: fieldOption.active ? theme.palette.primary.main : alpha(theme.palette.text.primary, 0.3),
+                  },
                 })}
               >
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    fontSize: 12
-                  }}>
-                  No field-specific evidence was recorded for this field.
-                </Typography>
-              </Box>
-              )}
-
-              {target.candidateId && <Box sx={{ my: 1 }}>
-                <Button onClick={() => setShowHistory(value => !value)}>{showHistory ? 'Hide validation history' : 'View validation history'}</Button>
-                {showHistory && <ValidationHistoryPanel key={target.candidateId} candidateId={target.candidateId} sessionId={target.sessionId} onChanged={onReviewChanged} beforeChange={beforeReviewChange} />}
-              </Box>}
-              {target.extractorComparison ? (() => {
-                const comparison = comparisonPresentation(target.extractorComparison.outcome)
-                const extractorValue = formatHorizontalGridValue(target.extractorComparison.value) ?? 'Not available'
-                const validatorValue = target.canonicalFieldValue ?? 'Not resolved'
-
-                // The envelope intentionally preserves both stages for auditability.
-                // Keep the canonical value primary, show the extractor result here,
-                // and use warning emphasis only when the two stages disagree.
-                return (
+                {fieldOption.state === 'needs-review' || fieldOption.state === 'ai-unconfirmed' ? (
                   <Box
-                    aria-label={comparison.heading}
-                    data-testid="horizontal-grid-extractor-comparison"
-                    sx={(theme) => {
-                      const warning = comparison.tone === 'warning'
-                      const error = comparison.tone === 'error'
-                      const color = warning
-                        ? theme.palette.warning.main
-                        : error
-                          ? theme.palette.error.main
-                          : comparison.tone === 'override'
-                            ? theme.palette.info.main
-                            : theme.palette.success.main
-
-                      return {
-                        m: '0 0 12px',
-                        p: '11px 12px',
-                        border: `1px solid ${alpha(color, theme.palette.mode === 'light' ? 0.5 : 0.68)}`,
-                        borderRadius: '5px',
-                        backgroundColor: warning
-                          ? (theme.palette.mode === 'light' ? '#fff6df' : alpha(theme.palette.warning.main, 0.14))
-                          : error
-                            ? alpha(theme.palette.error.main, theme.palette.mode === 'light' ? 0.07 : 0.14)
-                            : comparison.tone === 'override'
-                              ? alpha(theme.palette.info.main, theme.palette.mode === 'light' ? 0.06 : 0.12)
-                              : alpha(theme.palette.success.main, theme.palette.mode === 'light' ? 0.06 : 0.12),
-                      }
+                    aria-hidden
+                    component="span"
+                    sx={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      backgroundColor: fieldOption.state === 'needs-review' ? 'warning.main' : 'error.main',
                     }}
-                  >
-                    <Stack direction="row" spacing="7px" sx={{
-                      alignItems: "flex-start"
-                    }}>
-                      {comparison.tone === 'warning' ? (
-                        <PriorityHighRoundedIcon
-                          sx={(theme) => ({
-                            color: theme.palette.mode === 'dark' ? theme.palette.warning.light : '#8a5b0d',
-                            fontSize: 17,
-                            mt: '1px',
-                          })}
-                        />
-                      ) : comparison.tone === 'error' ? (
-                        <ErrorOutlineRoundedIcon color="error" sx={{ fontSize: 17, mt: '1px' }} />
-                      ) : comparison.tone === 'override' ? (
-                        <InfoOutlinedIcon color="info" sx={{ fontSize: 17, mt: '1px' }} />
-                      ) : (
-                        <CheckRoundedIcon color="success" sx={{ fontSize: 17, mt: '1px' }} />
-                      )}
-                      <Typography sx={{ fontSize: 12, fontWeight: 750, lineHeight: 1.4 }}>
-                        {comparison.heading}
-                      </Typography>
-                    </Stack>
-                    <Stack spacing="5px" sx={{ mt: '9px' }}>
-                      {target.sourceMention ? (
-                        <Box>
-                          <Typography
-                            sx={{
-                              color: "text.secondary",
-                              fontSize: 9.5,
-                              fontWeight: 700
-                            }}>
-                            Source context
-                          </Typography>
-                          <Typography sx={{ fontSize: 12 }}>{target.sourceMention}</Typography>
-                        </Box>
-                      ) : null}
-                      <Box>
-                        <Typography
-                          sx={{
-                            color: "text.secondary",
-                            fontSize: 9.5,
-                            fontWeight: 700
-                          }}>
-                          Extractor result
-                        </Typography>
-                        <Typography sx={{ fontSize: 12 }}>{extractorValue}</Typography>
-                      </Box>
-                      <Box>
-                        <Typography
-                          sx={{
-                            color: "text.secondary",
-                            fontSize: 9.5,
-                            fontWeight: 700
-                          }}>
-                          {target.extractorComparison.outcome === 'overridden'
-                            ? 'Curator override'
-                            : 'Validator result'}
-                        </Typography>
-                        <Typography sx={{ fontSize: 12, fontWeight: 700 }}>{validatorValue}</Typography>
-                      </Box>
-                      <Box>
-                        <Typography
-                          sx={{
-                            color: "text.secondary",
-                            fontSize: 9.5,
-                            fontWeight: 700
-                          }}>
-                          Outcome
-                        </Typography>
-                        <Typography sx={{ fontSize: 12, lineHeight: 1.45 }}>{comparison.outcome}</Typography>
-                      </Box>
-                    </Stack>
-                  </Box>
-                );
-              })() : null}
+                  />
+                ) : null}
+                <span>{fieldOption.label}</span>
+              </ButtonBase>
+            ))}
+          </Stack>
+        ) : null}
 
-              <Box
+        {/* Authoritative decision status & Accept / Reject controls */}
+        {decisionMeta || target.onAccept || target.onReject ? (
+          <Stack
+            direction="row"
+            spacing={1}
+            sx={{ alignItems: 'center', justifyContent: 'space-between', pt: 0.25 }}
+          >
+            {decisionMeta ? (
+              <Typography
+                data-testid="inspector-decision-status"
+                sx={{
+                  fontSize: '0.75rem',
+                  fontWeight: 500,
+                  color: decisionMeta.color,
+                }}
+              >
+                {decisionMeta.label}
+              </Typography>
+            ) : <Box />}
+
+            <Stack direction="row" spacing={0.75}>
+              {target.onAccept ? (
+                <Button
+                  color="success"
+                  disabled={target.decisionPending || !target.canAccept}
+                  onClick={target.onAccept}
+                  size="small"
+                  startIcon={<CheckRoundedIcon sx={{ fontSize: 14 }} />}
+                  variant={target.candidateStatus === 'accepted' ? 'contained' : 'outlined'}
+                  sx={{
+                    height: 26,
+                    px: 1,
+                    borderRadius: '5px',
+                    fontSize: '0.6875rem',
+                    fontWeight: 500,
+                    textTransform: 'none',
+                  }}
+                >
+                  Accept
+                </Button>
+              ) : null}
+              {target.onReject ? (
+                <Button
+                  color="error"
+                  disabled={target.decisionPending || target.candidateStatus === 'rejected'}
+                  onClick={target.onReject}
+                  size="small"
+                  startIcon={<CloseRoundedIcon sx={{ fontSize: 14 }} />}
+                  variant={target.candidateStatus === 'rejected' ? 'contained' : 'outlined'}
+                  sx={{
+                    height: 26,
+                    px: 1,
+                    borderRadius: '5px',
+                    fontSize: '0.6875rem',
+                    fontWeight: 500,
+                    textTransform: 'none',
+                  }}
+                >
+                  Reject
+                </Button>
+              ) : null}
+            </Stack>
+          </Stack>
+        ) : null}
+      </Stack>
+
+      {/* 3 Clean Underline Tabs */}
+      <Stack
+        aria-label="Inspector sections"
+        direction="row"
+        role="tablist"
+        spacing={2}
+        sx={(theme) => ({
+          px: 1.75,
+          borderBottom: `1px solid ${theme.palette.divider}`,
+          backgroundColor: theme.palette.mode === 'dark'
+            ? alpha(theme.palette.common.white, 0.025)
+            : '#f8fafd',
+          flexShrink: 0,
+        })}
+      >
+        {INSPECTOR_TABS.filter((tab) => tab.key !== 'history' || showHistoryTab).map((tab) => {
+          const isSelected = activeTab === tab.key
+          return (
+            <ButtonBase
+              aria-selected={isSelected}
+              key={tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              role="tab"
               sx={(theme) => ({
-                border: `1px solid ${theme.palette.divider}`,
-                borderRadius: '5px',
-                backgroundColor: theme.palette.mode === 'light'
-                  ? '#f7f9f8'
-                  : alpha(theme.palette.common.white, 0.04),
-                p: '11px 12px',
+                py: 1,
+                fontSize: '0.75rem',
+                fontWeight: 500,
+                color: isSelected ? theme.palette.primary.main : theme.palette.text.secondary,
+                borderBottom: '2px solid',
+                borderBottomColor: isSelected ? theme.palette.primary.main : 'transparent',
+                mb: '-1px',
+                '&:hover': {
+                  color: isSelected ? theme.palette.primary.main : theme.palette.text.primary,
+                },
               })}
             >
+              {tab.label}
+            </ButtonBase>
+          )
+        })}
+      </Stack>
+
+      {/* Scrollable Inspector Body */}
+      <Box
+        data-testid="horizontal-grid-evidence-scroll-region"
+        sx={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: 'auto',
+          overscrollBehavior: 'contain',
+          p: 1.75,
+          scrollbarWidth: 'thin',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 1.5,
+        }}
+      >
+        {/* TAB 1: EVIDENCE */}
+        {activeTab === 'evidence' ? (
+          <>
+            <Stack spacing={1}>
               <Typography
                 sx={{
-                  color: "text.secondary",
-                  fontSize: 9,
-                  fontWeight: 760,
-                  letterSpacing: '0.06em',
-                  textTransform: 'uppercase'
-                }}>
+                  fontSize: '0.6875rem',
+                  fontWeight: 600,
+                  color: 'text.secondary',
+                }}
+              >
+                {target.projections.length > 0
+                  ? 'Highlighted passage from the paper'
+                  : 'Field-specific evidence'}
+              </Typography>
+              {target.projections.length > 0 ? (
+                <Stack spacing={1}>
+                  {target.projections.map((projection, index) => (
+                    <Box
+                      component="blockquote"
+                      key={projection.anchor_id}
+                      sx={(theme) => ({
+                        m: 0,
+                        minWidth: 0,
+                        p: 1.25,
+                        borderLeft: `3px solid ${theme.palette.warning.main}`,
+                        borderRadius: '0 6px 6px 0',
+                        backgroundColor: theme.palette.mode === 'light'
+                          ? '#fff8e1'
+                          : alpha(theme.palette.warning.main, 0.12),
+                        color: 'text.primary',
+                        fontSize: '0.8125rem',
+                        lineHeight: 1.5,
+                      })}
+                    >
+                      {evidenceQuote(projection)}
+                      <EvidenceLocationFooter filesById={filesById} projection={projection} />
+                      {buildNavigationCommandFromEnvelopeEvidenceProjection(projection) ? (
+                        <Button
+                          aria-label={`Focus evidence ${index + 1} for ${target.fieldLabel} in paper`}
+                          onClick={() => target.onEvidence(projection)}
+                          size="small"
+                          sx={{
+                            fontSize: '0.6875rem',
+                            fontWeight: 500,
+                            minHeight: 24,
+                            mt: 0.75,
+                            px: 1,
+                            textTransform: 'none',
+                          }}
+                          variant="outlined"
+                        >
+                          Focus in paper
+                        </Button>
+                      ) : null}
+                    </Box>
+                  ))}
+                </Stack>
+              ) : (
+                <Box
+                  sx={(theme) => ({
+                    p: 1.25,
+                    border: `1px solid ${theme.palette.divider}`,
+                    borderRadius: '6px',
+                    backgroundColor: theme.palette.mode === 'light'
+                      ? '#f8fafd'
+                      : alpha(theme.palette.common.white, 0.03),
+                  })}
+                >
+                  <Typography sx={{ color: 'text.secondary', fontSize: '0.75rem' }}>
+                    No field-specific evidence was recorded for this field.
+                  </Typography>
+                </Box>
+              )}
+            </Stack>
+
+            {target.recordRationale ? (
+              <Box
+                sx={(theme) => ({
+                  p: 1.25,
+                  border: `1px solid ${theme.palette.divider}`,
+                  borderRadius: '6px',
+                  backgroundColor: theme.palette.mode === 'light'
+                    ? '#f8fafd'
+                    : alpha(theme.palette.common.white, 0.03),
+                })}
+              >
+                <Typography sx={{ fontSize: '0.6875rem', fontWeight: 600, color: 'text.secondary', mb: 0.5 }}>
+                  Extractor rationale
+                </Typography>
+                <Typography sx={{ fontSize: '0.8125rem', lineHeight: 1.5, color: 'text.primary' }}>
+                  {target.recordRationale}
+                </Typography>
+              </Box>
+            ) : null}
+          </>
+        ) : null}
+
+        {/* TAB 2: VALIDATION & EDIT */}
+        {activeTab === 'validation' ? (
+          <>
+            {target.extractorComparison ? (() => {
+              const comparison = comparisonPresentation(target.extractorComparison.outcome)
+              const extractorValue = formatHorizontalGridValue(target.extractorComparison.value) ?? 'Not available'
+              const validatorValue = target.canonicalFieldValue ?? 'Not resolved'
+
+              return (
+                <Box
+                  aria-label={comparison.heading}
+                  data-testid="horizontal-grid-extractor-comparison"
+                  sx={(theme) => {
+                    const color = comparison.tone === 'warning'
+                      ? theme.palette.warning.main
+                      : comparison.tone === 'error'
+                        ? theme.palette.error.main
+                        : comparison.tone === 'override'
+                          ? theme.palette.info.main
+                          : theme.palette.success.main
+
+                    return {
+                      p: 1.25,
+                      border: `1px solid ${alpha(color, 0.45)}`,
+                      borderRadius: '6px',
+                      backgroundColor: alpha(color, theme.palette.mode === 'dark' ? 0.12 : 0.07),
+                    }
+                  }}
+                >
+                  <Stack direction="row" spacing={0.75} sx={{ alignItems: 'flex-start', mb: 1 }}>
+                    {comparison.tone === 'warning' ? (
+                      <PriorityHighRoundedIcon color="warning" sx={{ fontSize: 16, mt: '1px' }} />
+                    ) : comparison.tone === 'error' ? (
+                      <ErrorOutlineRoundedIcon color="error" sx={{ fontSize: 16, mt: '1px' }} />
+                    ) : comparison.tone === 'override' ? (
+                      <InfoOutlinedIcon color="info" sx={{ fontSize: 16, mt: '1px' }} />
+                    ) : (
+                      <CheckRoundedIcon color="success" sx={{ fontSize: 16, mt: '1px' }} />
+                    )}
+                    <Typography sx={{ fontSize: '0.75rem', fontWeight: 600, lineHeight: 1.4 }}>
+                      {comparison.heading}
+                    </Typography>
+                  </Stack>
+
+                  {/* Side-by-side comparison grid */}
+                  <Box
+                    sx={{
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: 1,
+                      mb: 1,
+                    }}
+                  >
+                    <Box
+                      sx={(theme) => ({
+                        p: 1,
+                        borderRadius: '6px',
+                        border: `1px solid ${theme.palette.divider}`,
+                        backgroundColor: theme.palette.background.paper,
+                      })}
+                    >
+                      <Typography sx={{ fontSize: '0.6875rem', color: 'text.secondary', mb: 0.25 }}>
+                        Extractor result
+                      </Typography>
+                      <Typography sx={{ fontSize: '0.8125rem', fontWeight: 500, overflowWrap: 'anywhere' }}>
+                        {extractorValue}
+                      </Typography>
+                    </Box>
+                    <Box
+                      sx={(theme) => ({
+                        p: 1,
+                        borderRadius: '6px',
+                        border: `1px solid ${theme.palette.divider}`,
+                        backgroundColor: theme.palette.background.paper,
+                      })}
+                    >
+                      <Typography sx={{ fontSize: '0.6875rem', color: 'text.secondary', mb: 0.25 }}>
+                        {target.extractorComparison.outcome === 'overridden'
+                          ? 'Curator override'
+                          : 'Validator result'}
+                      </Typography>
+                      <Typography sx={{ fontSize: '0.8125rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
+                        {validatorValue}
+                      </Typography>
+                    </Box>
+                  </Box>
+
+                  {target.sourceMention ? (
+                    <Typography sx={{ fontSize: '0.6875rem', color: 'text.secondary', mb: 0.5 }}>
+                      Source context: <Box component="span" sx={{ color: 'text.primary' }}>{target.sourceMention}</Box>
+                    </Typography>
+                  ) : null}
+                  <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary', lineHeight: 1.45 }}>
+                    {comparison.outcome}
+                  </Typography>
+                </Box>
+              )
+            })() : null}
+
+            {/* Resolution Details & Current Status */}
+            <Box
+              sx={(theme) => ({
+                border: `1px solid ${theme.palette.divider}`,
+                borderRadius: '6px',
+                backgroundColor: theme.palette.mode === 'light'
+                  ? '#f8fafd'
+                  : alpha(theme.palette.common.white, 0.03),
+                p: 1.25,
+              })}
+            >
+              <Typography sx={{ color: 'text.secondary', fontSize: '0.6875rem', fontWeight: 600, mb: 0.75 }}>
                 Resolution
               </Typography>
               {target.resolutionValues.length > 0 ? (
-                <Stack
-                  data-testid="horizontal-grid-resolution-details"
-                  spacing="6px"
-                  sx={{ mt: '4px' }}
-                >
+                <Stack data-testid="horizontal-grid-resolution-details" spacing={0.75} sx={{ mb: 1 }}>
                   {horizontalGridValidationDetails(target.resolutionValues).map((lines, valueIndex) => (
                     <Box key={`${valueIndex}:${target.resolutionValues[valueIndex]!.value_path}`}>
                       {lines.map((line, lineIndex) => (
-                        <Typography key={lineIndex} sx={{ fontSize: 12, lineHeight: 1.45 }}>
+                        <Typography key={lineIndex} sx={{ fontSize: '0.75rem', lineHeight: 1.45 }}>
                           {line}
                         </Typography>
                       ))}
@@ -677,29 +863,18 @@ export default function HorizontalGridEvidencePopover({
                 </Stack>
               ) : null}
               {target.canonicalFieldValue && target.validatorResolved ? (
-                <Typography sx={{ fontSize: 12.5, fontWeight: 700, lineHeight: 1.45, mt: '4px' }}>
+                <Typography sx={{ fontSize: '0.8125rem', fontWeight: 600, lineHeight: 1.45, mb: 1 }}>
                   {target.fieldLabel} resolved to {target.canonicalFieldValue}.
                 </Typography>
               ) : null}
-
               {target.validationMessages.length > 0 ? (
-                <Box sx={{ mt: target.canonicalFieldValue ? '9px' : '4px' }}>
-                  <Typography
-                    sx={{
-                      color: "text.secondary",
-                      fontSize: 10,
-                      fontWeight: 700,
-                      mb: '3px'
-                    }}>
+                <Box sx={{ mb: 1 }}>
+                  <Typography sx={{ color: 'text.secondary', fontSize: '0.6875rem', fontWeight: 600, mb: 0.5 }}>
                     Validator context
                   </Typography>
-                  <Stack component="ul" spacing="4px" sx={{ m: 0, pl: '17px' }}>
+                  <Stack component="ul" spacing={0.5} sx={{ m: 0, pl: 2 }}>
                     {target.validationMessages.map((message, index) => (
-                      <Typography
-                        component="li"
-                        key={`${index}:${message}`}
-                        sx={{ fontSize: 12, lineHeight: 1.48, pl: '1px' }}
-                      >
+                      <Typography component="li" key={`${index}:${message}`} sx={{ fontSize: '0.75rem', lineHeight: 1.45 }}>
                         {message}
                       </Typography>
                     ))}
@@ -707,25 +882,18 @@ export default function HorizontalGridEvidencePopover({
                 </Box>
               ) : null}
 
-              <Box
+              <Stack
                 aria-label={`Current status: ${presentation.label}`}
+                direction="row"
+                spacing={0.75}
                 sx={{
                   alignItems: 'baseline',
                   borderTop: 1,
                   borderColor: 'divider',
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  gap: '3px 6px',
-                  mt: target.validationMessages.length > 0 || target.canonicalFieldValue ? '10px' : 0,
-                  pt: target.validationMessages.length > 0 || target.canonicalFieldValue ? '8px' : 0,
+                  pt: 1,
                 }}
               >
-                <Typography
-                  sx={{
-                    color: "text.secondary",
-                    fontSize: 10,
-                    fontWeight: 650
-                  }}>
+                <Typography sx={{ color: 'text.secondary', fontSize: '0.6875rem', fontWeight: 500 }}>
                   Current status
                 </Typography>
                 <Typography
@@ -734,18 +902,87 @@ export default function HorizontalGridEvidencePopover({
                     color: target.state === 'needs-review'
                       ? (theme.palette.mode === 'dark' ? theme.palette.warning.light : '#8a5b0d')
                       : presentation.color,
-                    fontSize: 12,
-                    fontWeight: 750,
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
                   })}
                 >
                   {presentation.label}
                 </Typography>
-              </Box>
-              </Box>
+              </Stack>
             </Box>
-          </Paper>
-        </ClickAwayListener>
-      ) : null}
-    </Popper>
-  );
+
+            {/* Edit / Override Actions */}
+            {target.canEdit || target.canRemoveOverride ? (
+              <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
+                {target.canEdit && target.onEdit ? (
+                  <Button
+                    disabled={target.isSaving}
+                    onClick={target.onEdit}
+                    size="small"
+                    startIcon={<EditOutlinedIcon sx={{ fontSize: 15 }} />}
+                    variant="outlined"
+                    sx={{
+                      height: 30,
+                      fontSize: '0.75rem',
+                      fontWeight: 500,
+                      textTransform: 'none',
+                    }}
+                  >
+                    Edit / override field
+                  </Button>
+                ) : null}
+                {target.canRemoveOverride && target.onRemoveOverride ? (
+                  <Button
+                    color="warning"
+                    disabled={target.isSaving}
+                    onClick={target.onRemoveOverride}
+                    size="small"
+                    startIcon={<UndoOutlinedIcon sx={{ fontSize: 15 }} />}
+                    variant="outlined"
+                    sx={{
+                      height: 30,
+                      fontSize: '0.75rem',
+                      fontWeight: 500,
+                      textTransform: 'none',
+                    }}
+                  >
+                    Undo override
+                  </Button>
+                ) : null}
+              </Stack>
+            ) : null}
+
+            {/* Single-record revalidation controls */}
+            {target.sessionId && target.candidateId ? (
+              <Box
+                sx={(theme) => ({
+                  border: `1px solid ${theme.palette.divider}`,
+                  borderRadius: '6px',
+                  p: 1.25,
+                })}
+              >
+                <RevalidationControls
+                  beforeChange={beforeReviewChange}
+                  candidateId={target.candidateId}
+                  onChanged={onReviewChanged ?? (() => {})}
+                  sessionId={target.sessionId}
+                />
+              </Box>
+            ) : null}
+          </>
+        ) : null}
+
+        {/* TAB 3: HISTORY */}
+        {activeTab === 'history' && target.candidateId ? (
+          <ValidationHistoryPanel
+            beforeChange={beforeReviewChange}
+            candidateId={target.candidateId}
+            key={target.candidateId}
+            onChanged={onReviewChanged}
+            sessionId={target.sessionId}
+          />
+        ) : null}
+      </Box>
+    </Paper>
+  )
 }

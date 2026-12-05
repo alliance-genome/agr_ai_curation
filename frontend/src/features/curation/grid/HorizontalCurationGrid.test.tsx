@@ -272,7 +272,7 @@ describe('HorizontalCurationGrid', () => {
     expect(document.querySelector('[data-slot="field-override-disagreement"]')).toHaveTextContent(message)
   })
 
-  it('ports the prototype compact state surfaces and anchored action layout in light mode', () => {
+  it('renders clean cell padding without reserving permanent bottom action space and supports light mode', () => {
     const lightModel = model([
       {
         ...row(),
@@ -302,49 +302,31 @@ describe('HorizontalCurationGrid', () => {
     )
 
     expect(document.querySelector('[data-field-state="needs-review"]')).toHaveStyle({
-      backgroundColor: '#fffaf0',
-      minHeight: '68px',
-      padding: '6px 8px 30px 9px',
+      padding: '9px 10px',
     })
-    expect(document.querySelector('[data-field-state="ai-unconfirmed"]')).toHaveStyle({
-      backgroundColor: '#fbe5e0',
-    })
-    const resolvedCells = document.querySelectorAll('[data-field-state="resolved"]')
-    expect(getComputedStyle(resolvedCells[0]!).backgroundColor).toBe('rgba(0, 0, 0, 0)')
-    expect(resolvedCells[0]?.closest('td')).toHaveStyle({ backgroundColor: '#ffffff' })
-    expect(resolvedCells[1]?.closest('td')).toHaveStyle({ backgroundColor: '#fdfdfc' })
     expect(document.querySelector('[data-slot="cell-actions"]')).toHaveStyle({
-      bottom: '4px',
-      left: '7px',
+      top: '4px',
+      right: '4px',
       position: 'absolute',
-    })
-    expect(screen.getByRole('button', { name: 'Compact' })).toHaveStyle({
-      backgroundColor: '#0b2f55',
-      color: '#ffffff',
     })
     expect(screen.getByRole('button', { name: 'Object is always pinned' })).toHaveAttribute(
       'aria-pressed',
       'true',
     )
+    expect(screen.queryByRole('button', { name: /Validation summary/i })).not.toBeInTheDocument()
   })
 
-  it('preserves alternating row depth beneath resolved cells in dark mode', () => {
-    const resolvedModel = model([
-      { ...row(), cells: row().cells.map((cell) => ({ ...cell, state: 'resolved' })) },
-      {
-        ...row('candidate-2'),
-        cells: row('candidate-2').cells.map((cell) => ({
-          ...cell,
-          state: cell.hasField ? 'resolved' : null,
-        })),
-      },
-    ])
+  it('marks accepted and rejected rows with semantic status attributes', () => {
+    const acceptedRow = row('candidate-accepted')
+    acceptedRow.contextCell.value.candidateStatus = 'accepted'
+    const rejectedRow = row('candidate-rejected')
+    rejectedRow.contextCell.value.candidateStatus = 'rejected'
 
-    renderGrid(resolvedModel)
-    const resolvedCells = document.querySelectorAll('[data-field-state="resolved"]')
-    const firstRowSurface = getComputedStyle(resolvedCells[0]!.closest('td')!).backgroundColor
-    const secondRowSurface = getComputedStyle(resolvedCells[3]!.closest('td')!).backgroundColor
-    expect(firstRowSurface).not.toBe(secondRowSurface)
+    renderGrid(model([acceptedRow, rejectedRow]))
+
+    const rows = screen.getAllByRole('row')
+    expect(rows[1]).toHaveAttribute('data-candidate-status', 'accepted')
+    expect(rows[2]).toHaveAttribute('data-candidate-status', 'rejected')
   })
 
   it('renders native table semantics, sticky edge columns, overflow access, and action slots', () => {
@@ -357,7 +339,7 @@ describe('HorizontalCurationGrid', () => {
     expect(screen.getByRole('table', { name: 'Curation records arranged by field' })).toBeInTheDocument()
     expect(screen.getAllByRole('columnheader')).toHaveLength(5)
     expect(screen.getByRole('columnheader', { name: /Object/ })).toHaveAttribute('data-sticky', 'left')
-    expect(screen.getByRole('columnheader', { name: 'Row actions' })).toHaveAttribute(
+    expect(screen.getByRole('columnheader', { name: 'Decision' })).toHaveAttribute(
       'data-sticky',
       'right',
     )
@@ -375,18 +357,9 @@ describe('HorizontalCurationGrid', () => {
       minHeight: '0',
       overflow: 'auto',
     })
-    expect(screen.getByTestId('horizontal-grid-table')).toHaveStyle({
-      width: '876px',
-      minWidth: '876px',
-    })
     expect(screen.getByRole('button', { name: 'Inspect Alpha' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Review candidate-1' })).toBeInTheDocument()
     expect(screen.getByTestId('horizontal-grid-selected-record')).toHaveTextContent('Object one selected')
-    expect(screen.getByText('Pin headers')).toBeInTheDocument()
-    expect(screen.getByText('Evidence')).toBeInTheDocument()
-    expect(screen.getByText('Validate')).toBeInTheDocument()
-    expect(screen.getByText('Edit')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Validation summary/ })).toBeInTheDocument()
 
     const dataRowElement = screen.getAllByRole('row')[1]
     const dataRow = within(dataRowElement)
@@ -447,17 +420,33 @@ describe('HorizontalCurationGrid', () => {
       'field:alpha',
       'actions',
     ])
-    expect(screen.getByRole('columnheader', { name: /Gamma/ })).toHaveStyle({ left: '220px' })
-    expect(screen.getByRole('button', { name: 'Clear 1 optional pinned column' })).toBeEnabled()
+    expect(screen.getByRole('columnheader', { name: /Gamma/ })).toHaveStyle({ left: '212px' })
   })
 
-  it('clears only optional pins and keeps the identity column locked', async () => {
+  it('supports controlled pinned column keys and clearing pins while keeping identity locked', async () => {
     const user = userEvent.setup()
-    renderGrid()
+    const onPinnedColumnKeysChange = vi.fn()
+    const { rerender } = renderGrid(model(), {
+      pinnedColumnKeys: ['field:alpha', 'field:beta'],
+      onPinnedColumnKeysChange,
+    })
 
-    await user.click(screen.getByRole('button', { name: 'Pin Alpha column' }))
-    await user.click(screen.getByRole('button', { name: 'Pin Beta column' }))
-    await user.click(screen.getByRole('button', { name: 'Clear 2 optional pinned columns' }))
+    expect(displayedColumnKeys()).toEqual([
+      HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
+      'field:alpha',
+      'field:beta',
+      'field:gamma',
+      'actions',
+    ])
+
+    await user.click(screen.getByRole('button', { name: 'Unpin Alpha column' }))
+    expect(onPinnedColumnKeysChange).toHaveBeenCalledWith(['field:beta'])
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalCurationGrid model={model()} pinnedColumnKeys={[]} />
+      </ThemeProvider>,
+    )
 
     expect(displayedColumnKeys()).toEqual([
       HORIZONTAL_GRID_CONTEXT_COLUMN_KEY,
@@ -467,30 +456,20 @@ describe('HorizontalCurationGrid', () => {
       'actions',
     ])
     expect(screen.getByLabelText('Object is always pinned')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'No optional pinned columns to clear' })).toBeDisabled()
-    expect(screen.getByRole('status')).toHaveTextContent(
-      '2 optional pinned columns cleared; Object remains pinned',
-    )
   })
 
-  it('switches between compact and comfortable feature-local density', async () => {
-    const user = userEvent.setup()
-    renderGrid()
+  it('supports controlled comfortable and compact density modes', () => {
+    const { rerender } = renderGrid(model(), { density: 'comfortable' })
 
     const root = screen.getByTestId('horizontal-curation-grid')
-    const compact = screen.getByRole('button', { name: 'Compact' })
-    const comfortable = screen.getByRole('button', { name: 'Comfortable' })
-
-    expect(root).toHaveAttribute('data-density', 'compact')
-    expect(compact).toHaveAttribute('aria-pressed', 'true')
-    expect(comfortable).toHaveAttribute('aria-pressed', 'false')
-
-    await user.click(comfortable)
-
     expect(root).toHaveAttribute('data-density', 'comfortable')
-    expect(compact).toHaveAttribute('aria-pressed', 'false')
-    expect(comfortable).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('status')).toHaveTextContent('Comfortable row density enabled')
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalCurationGrid density="compact" model={model()} />
+      </ThemeProvider>,
+    )
+    expect(root).toHaveAttribute('data-density', 'compact')
   })
 
   it('supports arrow-key and Shift-plus-wheel horizontal navigation', () => {
@@ -498,7 +477,7 @@ describe('HorizontalCurationGrid', () => {
     const scrollRegion = screen.getByTestId('horizontal-grid-scroll-region')
 
     fireEvent.keyDown(scrollRegion, { key: 'ArrowRight' })
-    expect(scrollRegion.scrollLeft).toBe(184)
+    expect(scrollRegion.scrollLeft).toBe(176)
 
     const wheelEvent = new WheelEvent('wheel', {
       cancelable: true,
@@ -508,7 +487,7 @@ describe('HorizontalCurationGrid', () => {
     })
     expect(scrollRegion.dispatchEvent(wheelEvent)).toBe(false)
     expect(wheelEvent.defaultPrevented).toBe(true)
-    expect(scrollRegion.scrollLeft).toBe(244)
+    expect(scrollRegion.scrollLeft).toBe(236)
 
     fireEvent.keyDown(scrollRegion, { key: 'ArrowLeft' })
     expect(scrollRegion.scrollLeft).toBe(60)

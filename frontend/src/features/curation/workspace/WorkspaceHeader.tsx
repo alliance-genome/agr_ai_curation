@@ -1,21 +1,23 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 
 import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded'
-import DescriptionOutlinedIcon from '@mui/icons-material/DescriptionOutlined'
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
+import PictureInPictureAltRoundedIcon from '@mui/icons-material/PictureInPictureAltRounded'
 import {
   Box,
   Button,
-  Chip,
+  ButtonBase,
+  IconButton,
+  Popover,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import { alpha } from '@mui/material/styles'
 import { Link as RouterLink } from 'react-router-dom'
 
 import {
-  getAdapterChipColor,
   getAdapterLabel,
-  getStatusChipColor,
   getStatusLabel,
 } from '@/features/curation/inventory/inventoryPresentation'
 import type { CurationReviewSession } from '@/features/curation/types'
@@ -25,31 +27,28 @@ export interface WorkspaceHeaderProps {
   backHref?: string
   navigationSlot?: ReactNode
   referenceSlot?: ReactNode
+  isPdfVisible?: boolean
+  onShowPdf?: () => void
 }
 
-function getDocumentMetaLabel(session: CurationReviewSession): string {
-  const parts: string[] = []
-
+function getPrimaryDocumentId(session: CurationReviewSession): string {
   if (session.document.pmid) {
-    parts.push(`PMID ${session.document.pmid}`)
+    return `PMID:${session.document.pmid}`
   }
   if (session.document.doi) {
-    parts.push(`DOI ${session.document.doi}`)
+    return `DOI:${session.document.doi}`
   }
-
-  if (parts.length > 0) {
-    return parts.join(' • ')
-  }
-
   return session.document.citation_label ?? session.document.document_id
 }
 
-function compactSessionId(sessionId: string): string {
-  if (sessionId.length <= 18) {
-    return sessionId
+function statusDotColor(status: CurationReviewSession['status']): string {
+  if (status === 'submitted' || status === 'ready_for_submission') {
+    return 'success.main'
   }
-
-  return `${sessionId.slice(0, 8)}-${sessionId.slice(-8)}`
+  if (status === 'paused' || status === 'rejected') {
+    return 'warning.main'
+  }
+  return 'primary.main'
 }
 
 export default function WorkspaceHeader({
@@ -57,179 +56,414 @@ export default function WorkspaceHeader({
   backHref = '/curation',
   navigationSlot,
   referenceSlot,
+  isPdfVisible = true,
+  onShowPdf,
 }: WorkspaceHeaderProps) {
-  const adapterChipColor = getAdapterChipColor(session.adapter)
-  const statusChipColor = getStatusChipColor(session.status)
-  const hiddenCandidates = session.progress.hidden_candidates ?? 0
+  const [popoverAnchorEl, setPopoverAnchorEl] = useState<HTMLElement | null>(null)
+  const [copiedSessionId, setCopiedSessionId] = useState(false)
+
+  const reviewedCount = session.progress.reviewed_candidates
+  const totalCount = session.progress.total_candidates
+  const progressPercent = totalCount > 0
+    ? Math.min(100, Math.round((reviewedCount / totalCount) * 100))
+    : 0
+  const adapterLabel = getAdapterLabel(session.adapter)
+  const statusLabel = getStatusLabel(session.status)
+  const primaryDocId = getPrimaryDocumentId(session)
+  const popoverOpen = Boolean(popoverAnchorEl)
+
+  const handleCopySessionId = () => {
+    void navigator.clipboard?.writeText(session.session_id).catch(() => {})
+    setCopiedSessionId(true)
+    window.setTimeout(() => setCopiedSessionId(false), 1800)
+  }
 
   return (
     <Box
+      component="header"
       data-testid="workspace-header"
       sx={(theme) => ({
         display: 'flex',
         containerType: 'inline-size',
-        // The workspace lives beside the PDF pane, so viewport breakpoints do
-        // not describe its available width. Keep navigation on a second row to
-        // prevent the title and status metadata from colliding in split view.
-        flexDirection: 'column',
-        alignItems: 'stretch',
-        gap: 1,
-        px: { xs: 1.5, md: 2 },
-        py: { xs: 1.25, md: 1.5 },
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 1.5,
+        minHeight: 54,
+        px: 1.75,
+        py: 1,
         borderRadius: `${theme.shape.borderRadius}px ${theme.shape.borderRadius}px 0 0`,
         border: `1px solid ${theme.palette.divider}`,
         backgroundColor: theme.palette.background.paper,
-        boxShadow: `0 1px 2px ${alpha(theme.palette.common.black, theme.palette.mode === 'dark' ? 0.26 : 0.08)}`,
       })}
     >
+      {/* Left: Back button + optional Show PDF + Title & borderless metadata */}
       <Stack
         direction="row"
         spacing={1.25}
-        useFlexGap
         sx={{
-          alignItems: "center",
-          flexWrap: "wrap",
+          alignItems: 'flex-start',
+          minWidth: 0,
           flex: '1 1 auto',
-          minWidth: 0
-        }}>
-        <Button
-          aria-label="Back to inventory"
-          component={RouterLink}
-          size="small"
-          startIcon={<ArrowBackRoundedIcon sx={{ fontSize: '1rem' }} />}
-          sx={(theme) => ({
-            color: theme.palette.mode === 'dark'
-              ? theme.palette.primary.light
-              : theme.palette.primary.main,
-            flexShrink: 0,
-            fontSize: '0.78rem',
-            fontWeight: 500,
-            letterSpacing: 0,
-            minWidth: 'auto',
-            px: 0.5,
-            textTransform: 'none',
-            '&:hover': {
-              backgroundColor: alpha(theme.palette.primary.main, 0.12),
-            },
-          })}
-          to={backHref}
-        >
-          Back
-        </Button>
+        }}
+      >
+        <Tooltip title="Back to inventory">
+          <IconButton
+            aria-label="Back to inventory"
+            component={RouterLink}
+            size="small"
+            to={backHref}
+            sx={(theme) => ({
+              width: 30,
+              height: 30,
+              flexShrink: 0,
+              borderRadius: '6px',
+              border: `1px solid ${theme.palette.divider}`,
+              backgroundColor: theme.palette.mode === 'dark'
+                ? alpha(theme.palette.common.white, 0.05)
+                : theme.palette.background.paper,
+              color: theme.palette.text.primary,
+              boxShadow: theme.palette.mode === 'dark'
+                ? '0 1px 2px rgba(0, 0, 0, 0.35)'
+                : '0 1px 2px rgba(15, 23, 42, 0.08)',
+              '&:hover': {
+                backgroundColor: theme.palette.action.hover,
+                borderColor: alpha(theme.palette.primary.main, 0.45),
+              },
+            })}
+          >
+            <ArrowBackRoundedIcon sx={{ fontSize: 16 }} />
+          </IconButton>
+        </Tooltip>
 
-        <DescriptionOutlinedIcon
-          sx={{ color: 'text.secondary', display: { xs: 'none', sm: 'block' }, fontSize: 24 }}
-        />
+        {!isPdfVisible && onShowPdf ? (
+          <Button
+            onClick={onShowPdf}
+            size="small"
+            startIcon={<PictureInPictureAltRoundedIcon sx={{ fontSize: 14 }} />}
+            variant="outlined"
+            sx={(theme) => ({
+              height: 30,
+              px: 1,
+              flexShrink: 0,
+              borderRadius: '6px',
+              borderColor: theme.palette.divider,
+              color: theme.palette.text.primary,
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              textTransform: 'none',
+              whiteSpace: 'nowrap',
+            })}
+          >
+            Show PDF
+          </Button>
+        ) : null}
 
-        <Stack
-          spacing={0.25}
-          sx={{
-            minWidth: 0,
-            flex: '1 1 18rem'
-          }}>
-          <Typography
-            sx={{
-              color: "text.secondary",
-              fontSize: '0.66rem',
-              fontWeight: 750,
-              letterSpacing: '0.09em',
-              textTransform: 'uppercase'
-            }}>
-            Curation workspace / {getAdapterLabel(session.adapter)}
-          </Typography>
-          <Stack direction="row" spacing={1} sx={{
-            alignItems: "center"
-          }}>
+        <Stack spacing={0.25} sx={{ minWidth: 0, flex: '1 1 auto' }}>
+          <ButtonBase
+            aria-expanded={popoverOpen}
+            aria-haspopup="dialog"
+            data-testid="workspace-paper-title-button"
+            onClick={(event) => setPopoverAnchorEl(event.currentTarget)}
+            title="Click for full paper details & Session ID"
+            sx={(theme) => ({
+              display: 'inline-flex',
+              alignItems: 'center',
+              maxWidth: '100%',
+              justifyContent: 'flex-start',
+              textAlign: 'left',
+              borderRadius: '4px',
+              color: theme.palette.text.primary,
+              '&:hover': {
+                color: theme.palette.primary.main,
+                textDecoration: 'underline',
+                textUnderlineOffset: '3px',
+              },
+              '&:focus-visible': {
+                outline: `2px solid ${theme.palette.primary.main}`,
+                outlineOffset: 2,
+              },
+            })}
+          >
             <Typography
               component="h1"
-              sx={{ fontSize: { xs: '1rem', md: '1.25rem' }, fontWeight: 700, letterSpacing: '-0.02em' }}
-              variant="h6"
+              noWrap
+              sx={{
+                fontSize: '0.9375rem',
+                fontWeight: 600,
+                lineHeight: 1.3,
+                letterSpacing: '-0.01em',
+                color: 'inherit',
+              }}
             >
-              {getAdapterLabel(session.adapter)} review
+              {session.document.title}
             </Typography>
-            <Chip
-              label={`${session.progress.total_candidates} ${session.progress.total_candidates === 1 ? 'record' : 'records'}`}
-              size="small"
-              sx={{ borderRadius: 1, height: 22, '& .MuiChip-label': { px: 0.8, fontSize: '0.66rem', fontWeight: 700 } }}
-            />
-          </Stack>
-          <Typography noWrap title={session.document.title} variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            {session.document.title} · {getDocumentMetaLabel(session)}
-          </Typography>
-          {referenceSlot}
-        </Stack>
+          </ButtonBase>
 
-        <Box sx={{ flexGrow: 1 }} />
+          {/* Role 1: Plain borderless bare metadata separated by · dots */}
+          <Stack
+            data-testid="workspace-metadata-line"
+            direction="row"
+            spacing={0.75}
+            useFlexGap
+            sx={{
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              fontSize: '0.6875rem',
+              lineHeight: 1.3,
+              color: 'text.secondary',
+              minWidth: 0,
+            }}
+          >
+            <Typography
+              component="span"
+              sx={{
+                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontSize: '0.6875rem',
+                color: 'text.secondary',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {primaryDocId}
+            </Typography>
+            <Box aria-hidden component="span" sx={{ opacity: 0.45 }}>·</Box>
+            <Typography
+              component="span"
+              sx={{
+                fontSize: '0.6875rem',
+                fontWeight: 500,
+                color: 'text.secondary',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {adapterLabel}
+            </Typography>
+            <Box aria-hidden component="span" sx={{ opacity: 0.45 }}>·</Box>
+            <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', whiteSpace: 'nowrap' }}>
+              <Box
+                aria-hidden
+                component="span"
+                sx={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  backgroundColor: statusDotColor(session.status),
+                  flexShrink: 0,
+                }}
+              />
+              <Typography
+                component="span"
+                sx={{
+                  fontSize: '0.6875rem',
+                  color: 'text.secondary',
+                }}
+              >
+                {statusLabel}
+              </Typography>
+            </Stack>
+            {referenceSlot ? (
+              <>
+                <Box aria-hidden component="span" sx={{ opacity: 0.45 }}>·</Box>
+                <Box sx={{ display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
+                  {referenceSlot}
+                </Box>
+              </>
+            ) : null}
+          </Stack>
+        </Stack>
+      </Stack>
+
+      {/* Right: Quiet review progress readout + tactile session actions */}
+      <Stack
+        direction="row"
+        spacing={1.25}
+        sx={{
+          alignItems: 'center',
+          flexShrink: 0,
+        }}
+      >
+        {/* Role 2: Quiet flat stat/progress readout (non-clickable) */}
+        <Box
+          data-testid="workspace-review-progress"
+          title="Records accepted or rejected"
+          sx={{
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-end',
+            gap: 0.5,
+            pr: 0.5,
+            flexShrink: 0,
+          }}
+        >
+          <Typography
+            component="span"
+            sx={{
+              fontSize: '0.6875rem',
+              lineHeight: 1.2,
+              color: 'text.secondary',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <Box component="strong" sx={{ color: 'text.primary', fontWeight: 600 }}>
+              {reviewedCount}
+            </Box>
+            {' / '}
+            {totalCount}
+            {' reviewed'}
+          </Typography>
+          <Box
+            aria-label={`Review progress: ${reviewedCount} of ${totalCount} reviewed`}
+            aria-valuemax={totalCount}
+            aria-valuemin={0}
+            aria-valuenow={reviewedCount}
+            role="progressbar"
+            sx={(theme) => ({
+              width: 72,
+              height: 4,
+              borderRadius: 99,
+              backgroundColor: theme.palette.divider,
+              overflow: 'hidden',
+            })}
+          >
+            <Box
+              sx={(theme) => ({
+                height: '100%',
+                width: `${progressPercent}%`,
+                backgroundColor: theme.palette.success.main,
+                borderRadius: 99,
+                transition: 'width 200ms ease',
+              })}
+            />
+          </Box>
+        </Box>
+
+        {navigationSlot ? (
+          <Stack
+            direction="row"
+            spacing={0.75}
+            data-testid="workspace-header-navigation-slot"
+            sx={{ alignItems: 'center', flexShrink: 0 }}
+          >
+            {navigationSlot}
+          </Stack>
+        ) : null}
+      </Stack>
+
+      {/* Paper Metadata & Session ID Popover */}
+      <Popover
+        anchorEl={popoverAnchorEl}
+        anchorOrigin={{ horizontal: 'left', vertical: 'bottom' }}
+        onClose={() => setPopoverAnchorEl(null)}
+        open={popoverOpen}
+        slotProps={{
+          paper: {
+            role: 'dialog',
+            'aria-label': 'Paper details',
+            sx: (theme) => ({
+              mt: 0.75,
+              width: 390,
+              maxWidth: '92vw',
+              p: 1.75,
+              borderRadius: '10px',
+              border: `1px solid ${theme.palette.divider}`,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 1.25,
+            }),
+          },
+        }}
+        transformOrigin={{ horizontal: 'left', vertical: 'top' }}
+      >
+        <Typography sx={{ fontSize: '0.875rem', fontWeight: 600, lineHeight: 1.4 }}>
+          {session.document.title}
+        </Typography>
+
+        <Box
+          sx={{
+            display: 'grid',
+            gridTemplateColumns: '76px 1fr',
+            gap: 0.75,
+            fontSize: '0.75rem',
+            alignItems: 'baseline',
+          }}
+        >
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>PMID</Typography>
+          <Typography
+            sx={{
+              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.75rem',
+            }}
+          >
+            {session.document.pmid ?? '—'}
+          </Typography>
+
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>DOI</Typography>
+          <Typography
+            sx={{
+              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.75rem',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {session.document.doi ?? '—'}
+          </Typography>
+
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Adapter</Typography>
+          <Typography sx={{ fontSize: '0.75rem' }}>{adapterLabel}</Typography>
+
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Status</Typography>
+          <Typography sx={{ fontSize: '0.75rem' }}>{statusLabel}</Typography>
+
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Session</Typography>
+          <Typography
+            sx={{
+              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.75rem',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {session.session_id}
+          </Typography>
+        </Box>
 
         <Stack
           direction="row"
           spacing={0.75}
-          useFlexGap
           sx={{
-            flexShrink: 0,
-            flexWrap: "wrap",
-
-            '@container (max-width: 700px)': {
-              flexBasis: '100%',
-              pl: '44px',
-            }
-          }}>
-          <Chip
-            color={adapterChipColor}
-            label={getAdapterLabel(session.adapter)}
+            justifyContent: 'flex-end',
+            borderTop: 1,
+            borderColor: 'divider',
+            pt: 1,
+          }}
+        >
+          <Button
+            onClick={handleCopySessionId}
+            size="small"
+            startIcon={<ContentCopyRoundedIcon sx={{ fontSize: 13 }} />}
+            variant="outlined"
+            sx={{
+              height: 26,
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              textTransform: 'none',
+            }}
+          >
+            {copiedSessionId ? 'Copied' : 'Copy Session ID'}
+          </Button>
+          <Button
+            onClick={() => setPopoverAnchorEl(null)}
             size="small"
             variant="outlined"
-            sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
-          />
-          <Chip
-            color="success"
-            label={`${session.progress.reviewed_candidates}/${session.progress.total_candidates}`}
-            size="small"
-            variant="outlined"
-            sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
-          />
-          {hiddenCandidates > 0 ? (
-            <Chip
-              label={`${hiddenCandidates} hidden`}
-              size="small"
-              variant="outlined"
-              sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
-            />
-          ) : null}
-          <Chip
-            color={statusChipColor}
-            label={getStatusLabel(session.status)}
-            size="small"
-            variant={statusChipColor === 'default' ? 'outlined' : 'filled'}
-            sx={{ borderRadius: 1, height: 26, '& .MuiChip-label': { px: 0.9, fontSize: '0.72rem', fontWeight: 600 } }}
-          />
+            sx={{
+              height: 26,
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              textTransform: 'none',
+            }}
+          >
+            Close
+          </Button>
         </Stack>
-        <Typography
-          title={session.session_id}
-          variant="caption"
-          sx={{
-            color: "text.secondary",
-            display: 'block',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-            '@container (max-width: 900px)': { display: 'none' }
-          }}>
-          {compactSessionId(session.session_id)}
-        </Typography>
-      </Stack>
-
-      {navigationSlot ? (
-        <Stack
-          direction="row"
-          data-testid="workspace-header-navigation-slot"
-          sx={{
-            justifyContent: "flex-end",
-            flex: '0 0 auto'
-          }}>
-          {navigationSlot}
-        </Stack>
-      ) : null}
+      </Popover>
     </Box>
-  );
+  )
 }

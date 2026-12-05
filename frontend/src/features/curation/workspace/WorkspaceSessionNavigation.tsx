@@ -2,7 +2,8 @@ import { useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import NavigateBeforeRoundedIcon from '@mui/icons-material/NavigateBeforeRounded'
 import NavigateNextRoundedIcon from '@mui/icons-material/NavigateNextRounded'
-import { Button, CircularProgress, Stack, Typography } from '@mui/material'
+import { Box, Button, CircularProgress, IconButton, Stack, Tooltip, Typography } from '@mui/material'
+import { alpha } from '@mui/material/styles'
 
 import type {
   CurationNextSessionResponse,
@@ -18,6 +19,7 @@ interface WorkspaceSessionNavigationProps {
   currentSessionId: string
   queueRequest?: CurationQueueNavigationRequest | null
   queueContext?: CurationQueueContext | null
+  compact?: boolean
 }
 
 interface QueuePositionSummary {
@@ -93,6 +95,7 @@ export default function WorkspaceSessionNavigation({
   currentSessionId,
   queueRequest,
   queueContext,
+  compact = false,
 }: WorkspaceSessionNavigationProps) {
   const navigate = useNavigate()
   const previousQuery = useCurationNextSessionQuery(
@@ -145,6 +148,77 @@ export default function WorkspaceSessionNavigation({
 
   const previousButtonDisabled = !queueRequest || isLoading || !previousQuery.data?.session
   const nextButtonDisabled = !queueRequest || isLoading || !nextQuery.data?.session
+
+  if (compact) {
+    if (!queueRequest) {
+      return null
+    }
+
+    const compactLabel =
+      typeof queuePositionSummary.position === 'number' &&
+      typeof queuePositionSummary.totalSessions === 'number'
+        ? `${queuePositionSummary.position} / ${queuePositionSummary.totalSessions}`
+        : isLoading
+          ? '…'
+          : errorMessage
+            ? '!'
+            : 'Queue'
+
+    return (
+      <Tooltip title={statusMessage}>
+        <Box
+          aria-label={statusMessage}
+          data-testid="workspace-queue-stepper"
+          sx={(theme) => ({
+            display: 'inline-flex',
+            alignItems: 'center',
+            height: 30,
+            borderRadius: '6px',
+            border: `1px solid ${theme.palette.divider}`,
+            backgroundColor: theme.palette.mode === 'dark'
+              ? alpha(theme.palette.common.white, 0.05)
+              : theme.palette.background.paper,
+            overflow: 'hidden',
+            flexShrink: 0,
+          })}
+        >
+          <IconButton
+            aria-label="Previous session"
+            disabled={previousButtonDisabled}
+            onClick={() => handleQueueNavigation(previousQuery.data)}
+            size="small"
+            sx={{ borderRadius: 0, width: 26, height: 28, p: 0 }}
+          >
+            <NavigateBeforeRoundedIcon sx={{ fontSize: 16 }} />
+          </IconButton>
+          <Box
+            component="span"
+            sx={(theme) => ({
+              px: 1,
+              fontSize: '0.6875rem',
+              fontWeight: 500,
+              color: errorMessage ? theme.palette.error.main : theme.palette.text.secondary,
+              borderLeft: `1px solid ${theme.palette.divider}`,
+              borderRight: `1px solid ${theme.palette.divider}`,
+              lineHeight: '28px',
+              whiteSpace: 'nowrap',
+            })}
+          >
+            {isLoading ? <CircularProgress size={11} /> : compactLabel}
+          </Box>
+          <IconButton
+            aria-label="Next session"
+            disabled={nextButtonDisabled}
+            onClick={() => handleQueueNavigation(nextQuery.data)}
+            size="small"
+            sx={{ borderRadius: 0, width: 26, height: 28, p: 0 }}
+          >
+            <NavigateNextRoundedIcon sx={{ fontSize: 16 }} />
+          </IconButton>
+        </Box>
+      </Tooltip>
+    )
+  }
 
   return (
     <Stack direction="row" spacing={0.75} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap' }}>

@@ -669,21 +669,20 @@ describe('CurationWorkspacePage', () => {
       overflow: 'hidden',
     })
     expect(within(screen.getByTestId('workspace-shell-header'))
-      .getByTestId('work-pane-toolbar')).toBeInTheDocument()
-    expect(within(screen.getByTestId('workspace-shell-work-pane-content'))
       .queryByTestId('work-pane-toolbar')).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('curation-grid-work-pane'))
+      .getByTestId('work-pane-toolbar')).toBeInTheDocument()
     expect(screen.queryByTestId('object-selector-strip')).not.toBeInTheDocument()
     expect(screen.queryByTestId('candidate-field-editor')).not.toBeInTheDocument()
-    expect(screen.getByText('Review objects')).toBeInTheDocument()
+    expect(screen.getByRole('tablist', { name: 'Filter records by status' })).toBeInTheDocument()
     expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('1 validated')
-    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('1 need review')
-    expect(screen.getByRole('button', { name: /Validation summary/ })).toBeInTheDocument()
-    expect(screen.getAllByRole('button', {
-      name: /^(Validate|Mark as not validated) /,
-    }).length).toBeGreaterThan(0)
+    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('1 need attention')
+    expect(screen.queryByRole('button', { name: /Validation summary/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^(Validate|Mark as not validated) / })).not.toBeInTheDocument()
 
     expect(screen.getAllByText('Accepted candidate').length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole('button', { name: 'Focus grid' }))
+    fireEvent.click(screen.getByRole('button', { name: 'View options' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Hide PDF viewer/i }))
     expect(serviceMocks.focusGrid).toHaveBeenCalledTimes(1)
   })
 
@@ -753,7 +752,7 @@ describe('CurationWorkspacePage', () => {
       )
     })
 
-    expect(screen.getByRole('button', { name: 'Accept Legacy candidate label' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Accept record' })).toBeDisabled()
     expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
 
     expect(screen.getByText('Validation details are read-only in this preview.')).toBeInTheDocument()
@@ -776,8 +775,6 @@ describe('CurationWorkspacePage', () => {
 
     const { queryClient } = renderPage('/curation/session-1/candidate-pending')
     const row = await screen.findByRole('row', { name: /Pending candidate/i })
-    const tsv = screen.getByRole('button', { name: 'Download TSV' })
-    const json = screen.getByRole('button', { name: 'Download JSON' })
     fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
     fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
@@ -785,8 +782,10 @@ describe('CurationWorkspacePage', () => {
     if (status === 'failed') {
       await screen.findAllByText(/Your draft changes remain local/)
     }
-    expect(tsv).toBeDisabled()
-    expect(json).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Export', hidden: true }))
+    expect(screen.getByRole('menuitem', { name: /Download TSV/i })).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('menuitem', { name: /Download JSON/i })).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
 
     const key = ['curation-workspace', 'session-1']
     const draftValue = () => queryClient.getQueryData<CurationWorkspace>(key)?.candidates[1].draft.fields[0].value
@@ -816,7 +815,7 @@ describe('CurationWorkspacePage', () => {
     serviceMocks.fetchCurationWorkspace.mockReturnValue(read.promise)
 
     renderPage('/curation/session-1', client)
-    const reject = await screen.findByRole('button', { name: 'Reject Legacy candidate label' })
+    const reject = await screen.findByRole('button', { name: 'Reject record' })
     expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
     expect(serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows).not.toHaveBeenCalled()
     const saved = { ...workspace.candidates[0], status: 'rejected' }
@@ -824,6 +823,8 @@ describe('CurationWorkspacePage', () => {
     const action = { action_id: 'rejected-on-reopen', action_type: 'candidate_rejected' }
     serviceMocks.submitCurationCandidateDecision.mockResolvedValue({ candidate: saved, session, action_log_entry: action })
     fireEvent.click(reject)
+    const rejectDialog = await screen.findByRole('dialog', { name: 'Reject candidate?' })
+    fireEvent.click(within(rejectDialog).getByRole('button', { name: 'Reject' }))
     const cachedStatus = () => client.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])?.candidates[0].status
     await waitFor(() => expect(cachedStatus()).toBe('rejected'))
     await act(async () => read.resolve(workspace))
@@ -845,13 +846,15 @@ describe('CurationWorkspacePage', () => {
       serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows.mockResolvedValue(workspace.review_rows)
       serviceMocks.submitCurationCandidateDecision.mockReturnValue(decision.promise)
       const { queryClient } = renderPage('/curation/session-1')
-      const button = await screen.findByRole('button', { name: 'Reject Legacy candidate label' })
+      const button = await screen.findByRole('button', { name: 'Reject record' })
       let refreshed: Promise<void>
       await act(async () => {
         refreshed = reviewCompletion.mock.lastCall![1]()
       })
       expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(2)
       fireEvent.click(button)
+      const rejectDialog = await screen.findByRole('dialog', { name: 'Reject candidate?' })
+      fireEvent.click(within(rejectDialog).getByRole('button', { name: 'Reject' }))
       await waitFor(() => expect(serviceMocks.submitCurationCandidateDecision).toHaveBeenCalledTimes(1))
 
       const cached = () => queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
@@ -1095,7 +1098,7 @@ describe('CurationWorkspacePage', () => {
     renderPage('/curation/session-1')
 
     expect(await screen.findByTestId('horizontal-grid-context-candidate-tmem67')).toBeInTheDocument()
-    expect(screen.getByText('3 open findings')).toBeInTheDocument()
+    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('3 open findings')
   })
 
   it('reports missing live rows in a successful response without rendering decision fields', async () => {
@@ -1103,7 +1106,7 @@ describe('CurationWorkspacePage', () => {
     renderPage('/curation/session-1')
 
     expect(await screen.findByText('Review fields are unavailable for one or more objects.')).toBeInTheDocument()
-    expect(screen.getByText('1 open findings')).toBeInTheDocument()
+    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('1 open findings')
     expect(screen.queryByTestId('horizontal-grid-context-candidate-tmem67')).not.toBeInTheDocument()
   })
 
@@ -1123,9 +1126,13 @@ describe('CurationWorkspacePage', () => {
     serviceMocks.submitCurationCandidateDecision.mockReturnValue(pending.promise)
     const { queryClient } = renderPage('/curation/session-1')
     const button = await screen.findByRole('button', {
-      name: `${action === 'accept' ? 'Accept' : 'Reject'} ${candidate.display_label}`,
+      name: action === 'accept' ? 'Accept record' : 'Reject record',
     })
     fireEvent.click(button)
+    if (action === 'reject') {
+      const rejectDialog = await screen.findByRole('dialog', { name: 'Reject candidate?' })
+      fireEvent.click(within(rejectDialog).getByRole('button', { name: 'Reject' }))
+    }
     await waitFor(() => expect(serviceMocks.submitCurationCandidateDecision).toHaveBeenCalledTimes(1))
     const cached = () => queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
     expect(button).toBeDisabled()
@@ -1149,8 +1156,10 @@ describe('CurationWorkspacePage', () => {
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
     serviceMocks.submitCurationCandidateDecision.mockRejectedValue(new Error('Decision failed'))
     renderPage('/curation/session-1')
-    const button = await screen.findByRole('button', { name: 'Reject Legacy candidate label' })
+    const button = await screen.findByRole('button', { name: 'Reject record' })
     fireEvent.click(button)
+    const rejectDialog = await screen.findByRole('dialog', { name: 'Reject candidate?' })
+    fireEvent.click(within(rejectDialog).getByRole('button', { name: 'Reject' }))
     expect(await screen.findByText('Decision failed')).toBeInTheDocument()
     expect(button).toBeEnabled()
     expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
@@ -1163,10 +1172,12 @@ describe('CurationWorkspacePage', () => {
     renderPage('/curation/session-1')
 
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'Entity review' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'Workspace Document' })).toBeInTheDocument()
     })
 
-    expect(screen.getByText(/Workspace Document · PMID 123456/)).toBeInTheDocument()
+    const metaLine = screen.getByTestId('workspace-metadata-line')
+    expect(metaLine).toHaveTextContent('PMID:123456')
+    expect(metaLine).toHaveTextContent('Entity')
     expect(
       screen.getByRole('link', { name: /back to inventory/i }),
     ).toHaveAttribute('href', '/curation')
@@ -1177,8 +1188,9 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1')
 
-    const action = await screen.findByRole('button', { name: 'Send snapshot to Benchmark' })
-    await userEvent.click(action)
+    const exportBtn = await screen.findByRole('button', { name: 'Export' })
+    await userEvent.click(exportBtn)
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Send snapshot to Benchmark' }))
 
     expect(await screen.findByRole('dialog', { name: 'Send snapshot to Benchmark' })).toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: 'Persisted envelope' })).toHaveTextContent(
@@ -1216,9 +1228,11 @@ describe('CurationWorkspacePage', () => {
         submission: { readiness: [{ ready: false, blocking_reasons: ['The selection changed.'] }], payload: null },
       })
       renderPage('/curation/session-1')
-      const tsvButton = await screen.findByRole('button', { name: 'Download TSV' })
-      expect(tsvButton).toBeEnabled()
-      await userEvent.click(tsvButton)
+      const exportBtn = await screen.findByRole('button', { name: 'Export' })
+      await userEvent.click(exportBtn)
+      const tsvItem = screen.getByRole('menuitem', { name: /Download TSV/i })
+      expect(tsvItem).not.toHaveAttribute('aria-disabled', 'true')
+      await userEvent.click(tsvItem)
       expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledWith({
         session_id: 'session-1', mode: 'export', target_key: 'table', include_payload: true,
         expected_envelope_revisions: {},
@@ -1227,7 +1241,8 @@ describe('CurationWorkspacePage', () => {
       expect(downloads).toEqual(['accepted.tsv'])
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:accepted-tags')
 
-      await userEvent.click(screen.getByRole('button', { name: 'Download JSON' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Export' }))
+      await userEvent.click(screen.getByRole('menuitem', { name: /Download JSON/i }))
       expect(serviceMocks.fetchSubmissionPreview).toHaveBeenLastCalledWith(expect.objectContaining({ target_key: 'bundle' }))
       expect(await screen.findByText('The selection changed.')).toBeInTheDocument()
       expect(click).toHaveBeenCalledTimes(1)
@@ -1243,11 +1258,9 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1')
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Preview submission' })).toBeInTheDocument()
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: 'Preview submission' }))
+    const moreBtn = await screen.findByRole('button', { name: 'Session actions' })
+    fireEvent.click(moreBtn)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Preview submission' }))
 
     expect(screen.getByRole('dialog', { name: 'Submission preview is in progress' })).toBeInTheDocument()
     expect(screen.getByText(/Submission preview and submission actions are a work in progress/)).toBeInTheDocument()
@@ -1624,7 +1637,8 @@ describe('CurationWorkspacePage', () => {
 
     expect(await screen.findByText('Not linked to Fixture Source')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Link to Fixture Source' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeEnabled()
+    const pendingRow = screen.getByRole('row', { name: /Pending candidate/i })
+    expect(within(pendingRow).getByRole('button', { name: 'Accept record' })).toBeEnabled()
   })
 
   it('links a document reference from the Curation Review header via the shared control and refreshes workspace', async () => {
@@ -1762,7 +1776,8 @@ describe('CurationWorkspacePage', () => {
       expect(
         screen.queryByText('Server Overwrite Label That Must Not Replace Local Candidates'),
       ).not.toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeInTheDocument()
+      const pendingRow = screen.getByRole('row', { name: /Pending candidate/i })
+      expect(within(pendingRow).getByRole('button', { name: 'Accept record' })).toBeInTheDocument()
     } finally {
       vi.unstubAllGlobals()
     }
@@ -1894,12 +1909,13 @@ describe('CurationWorkspacePage', () => {
     renderPage('/curation/session-1/candidate-pending')
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeEnabled()
+      const pendingRow = screen.getByRole('row', { name: /Pending candidate/i })
+      expect(within(pendingRow).getByRole('button', { name: 'Accept record' })).toBeEnabled()
     })
     expect(screen.getByRole('button', { name: /Accept all validated/ })).toBeDisabled()
   })
 
-  it('submits the selected-candidate toolbar Accept action through the workspace decision service', async () => {
+  it('submits the row-level Accept action through the workspace decision service', async () => {
     const workspace = buildWorkspace()
     workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
     workspace.candidates[1] = {
@@ -1974,7 +1990,8 @@ describe('CurationWorkspacePage', () => {
     const { queryClient } = renderPage('/curation/session-1/candidate-pending')
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Accept Pending candidate' })).toBeEnabled()
+      const pendingRow = screen.getByRole('row', { name: /Pending candidate/i })
+      expect(within(pendingRow).getByRole('button', { name: 'Accept record' })).toBeEnabled()
     })
 
     const pendingRow = screen.getByRole('row', { name: /Pending candidate/i })
@@ -1986,9 +2003,11 @@ describe('CurationWorkspacePage', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /Edit/ })).not.toBeInTheDocument()
     })
-    const download = screen.getByRole('button', { name: 'Download JSON' })
-    expect(download).toBeEnabled()
-    fireEvent.click(screen.getByRole('button', { name: 'Accept Pending candidate' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    expect(screen.getByRole('menuitem', { name: /Download JSON/i })).not.toHaveAttribute('aria-disabled', 'true')
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+
+    fireEvent.click(within(pendingRow).getByRole('button', { name: 'Accept record' }))
 
     await waitFor(() => {
       expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalled()
@@ -2002,9 +2021,13 @@ describe('CurationWorkspacePage', () => {
         '/curation/session-1/candidate-pending',
       )
     })
-    expect(download).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    expect(screen.getByRole('menuitem', { name: /Download JSON/i })).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
+
     await act(async () => pendingDecision.resolve(decision))
-    expect(download).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    expect(screen.getByRole('menuitem', { name: /Download JSON/i })).not.toHaveAttribute('aria-disabled', 'true')
     expect(queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])?.action_log)
       .toEqual([saveLog, decision.action_log_entry])
     expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(1)
@@ -2013,7 +2036,7 @@ describe('CurationWorkspacePage', () => {
     )
   })
 
-  it('keeps validation informational and never calls execution services', async () => {
+  it('keeps validation authoritative and retires preview-only validation checkmarks', async () => {
     const workspace = buildWorkspace()
     serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
     serviceMocks.updateCurationSession.mockResolvedValue({
@@ -2023,21 +2046,12 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1/candidate-pending')
 
-    const acceptButton = await screen.findByRole('button', { name: 'Accept Pending candidate' })
+    const pendingRow = await screen.findByRole('row', { name: /Pending candidate/i })
+    const acceptButton = within(pendingRow).getByRole('button', { name: 'Accept record' })
     expect(acceptButton).toBeDisabled()
     expect(screen.getByLabelText('Authoritative validation summary')).toBeInTheDocument()
-    const previewValidation = screen.getAllByRole('button', { name: /^Validate / })[0]
-    expect(previewValidation).toBeDefined()
-    fireEvent.click(previewValidation!)
-    expect(screen.getAllByRole('button', { name: /^Mark as not validated / }).length)
-      .toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole('button', {
-      name: 'Validate all fields for Pending candidate',
-    }))
-    expect(acceptButton).toBeDisabled()
-    expect(screen.getByLabelText(
-      /fields curator validated for Pending candidate/,
-    )).toHaveTextContent(/\d+\/\d+/)
+    expect(screen.queryByRole('button', { name: /^Validate / })).not.toBeInTheDocument()
+    expect(document.querySelector('[data-validation-preview]')).toBeNull()
     expect(screen.queryByRole('button', { name: /Validating/ })).not.toBeInTheDocument()
   })
 
@@ -2069,7 +2083,7 @@ describe('CurationWorkspacePage', () => {
         action_log: [saved, sibling].map((item) => ({ action_id: `accepted-${item.candidate_id}` })),
       })
       const { queryClient } = renderPage('/curation/session-1/candidate-pending')
-      const bulkButton = await screen.findByRole('button', { name: 'Accept all validated' })
+      const bulkButton = await screen.findByRole('button', { name: /Accept all validated/i })
       const row = screen.getByRole('row', { name: /Pending candidate/i })
       fireEvent.click(within(row).getByRole('button', { name: /^Edit Gene symbol:/ }))
       fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'APOE2' } })
@@ -2142,7 +2156,7 @@ describe('CurationWorkspacePage', () => {
     serviceMocks.bulkAcceptCurationCandidates.mockReturnValue(pending.promise)
 
     const { queryClient } = renderPage('/curation/session-1')
-    const button = await screen.findByRole('button', { name: 'Accept all validated' })
+    const button = await screen.findByRole('button', { name: /Accept all validated/i })
     fireEvent.click(button)
     await waitFor(() => expect(serviceMocks.bulkAcceptCurationCandidates).toHaveBeenCalledTimes(1))
     expect(serviceMocks.bulkAcceptCurationCandidates).toHaveBeenCalledWith('session-1', Object.fromEntries(
@@ -2304,7 +2318,8 @@ describe('CurationWorkspacePage', () => {
 
     const { queryClient } = renderPage('/curation/session-1/candidate-pending')
 
-    const moreButton = await screen.findByRole('button', { name: 'More actions for Pending candidate' })
+    const pendingRow = await screen.findByRole('row', { name: /Pending candidate/i })
+    const moreButton = within(pendingRow).getByRole('button', { name: 'Row actions' })
     fireEvent.click(moreButton)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Remove record...' }))
 
@@ -2319,7 +2334,10 @@ describe('CurationWorkspacePage', () => {
     })
     const cached = queryClient.getQueryData<CurationWorkspace>(['curation-workspace', 'session-1'])
     expect(cached?.active_candidate_id).toBe('candidate-accepted')
-    expect(screen.getByText('Retired records (1)')).toBeInTheDocument()
+    const retiredLink = screen.getByRole('button', { name: /1 retired/i })
+    expect(retiredLink).toBeInTheDocument()
+    fireEvent.click(retiredLink)
+    expect(screen.getByRole('dialog', { name: 'Retired records (1)' })).toBeInTheDocument()
   })
 
   it('applies workspace_layout column order, surfaces returning Needs attention columns, renders HiddenRecordsPanel, and shows visible-only progress', async () => {
@@ -2448,9 +2466,7 @@ describe('CurationWorkspacePage', () => {
     renderPage('/curation/session-1')
 
     const header = await screen.findByTestId('workspace-header')
-    expect(within(header).getByText('1 record')).toBeInTheDocument()
-    expect(within(header).getByText('0/1')).toBeInTheDocument()
-    expect(within(header).getByText('2 hidden')).toBeInTheDocument()
+    expect(within(header).getByTestId('workspace-review-progress')).toHaveTextContent('0 / 1 reviewed')
 
     // Grid column order follows workspace_layout, with returning column placed after chosen columns.
     const table = screen.getByTestId('horizontal-grid-table')
@@ -2465,23 +2481,23 @@ describe('CurationWorkspacePage', () => {
     expect(fieldHeaders[2]).toHaveAttribute('data-needs-attention', 'true')
     expect(within(fieldHeaders[2]!).getByText('Needs attention')).toBeInTheDocument()
 
-    // HiddenRecordsPanel lives below the grid inside the work pane, starts collapsed, and displays read-only rows on expand.
+    // Hidden records are surfaced as a clean slim-footer link opening a dialog containing HiddenRecordsPanel.
     const workPane = screen.getByTestId('curation-grid-work-pane')
-    const gridElement = within(workPane).getByTestId('horizontal-curation-grid')
-    const hiddenRegion = within(workPane).getByRole('region', { name: 'Hidden records' })
-    expect(gridElement.compareDocumentPosition(hiddenRegion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const hiddenButton = within(hiddenRegion).getByRole('button', {
-      name: "Hidden by this flow's layout (2)",
+    const hiddenLink = within(workPane).getByRole('button', { name: /2 hidden/i })
+    fireEvent.click(hiddenLink)
+    const hiddenDialog = screen.getByRole('dialog', { name: 'Hidden records (2)' })
+    expect(within(hiddenDialog).getByText('Widget Archive 1')).toBeInTheDocument()
+    expect(within(hiddenDialog).getByText('Widget type: Archived prototype')).toBeInTheDocument()
+    expect(within(hiddenDialog).getByText('Widget Archive 2')).toBeInTheDocument()
+    expect(within(hiddenDialog).getByText('Widget type: Placeholder kit')).toBeInTheDocument()
+    fireEvent.click(within(hiddenDialog).getByRole('button', { name: 'Close' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Hidden records (2)' })).not.toBeInTheDocument()
     })
-    expect(hiddenButton).toHaveAttribute('aria-expanded', 'false')
-    fireEvent.click(hiddenButton)
-    expect(screen.getByText('Widget Archive 1')).toBeInTheDocument()
-    expect(screen.getByText('Widget type: Archived prototype')).toBeInTheDocument()
-    expect(screen.getByText('Widget Archive 2')).toBeInTheDocument()
-    expect(screen.getByText('Widget type: Placeholder kit')).toBeInTheDocument()
 
     // Benchmark snapshot dialog still offers envelopes that only have hidden records.
-    fireEvent.click(screen.getByRole('button', { name: 'Send snapshot to Benchmark' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Send snapshot to Benchmark' }))
     const benchmarkDialog = await screen.findByRole('dialog', { name: 'Send snapshot to Benchmark' })
     expect(within(benchmarkDialog).getByText(/env-hidden-only/i)).toBeInTheDocument()
   })
@@ -2563,7 +2579,7 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1')
 
-    const acceptAllButton = await screen.findByRole('button', { name: 'Accept all validated' })
+    const acceptAllButton = await screen.findByRole('button', { name: /Accept all validated \(1\)/i })
     expect(acceptAllButton).toBeEnabled()
     fireEvent.click(acceptAllButton)
 
@@ -2574,7 +2590,65 @@ describe('CurationWorkspacePage', () => {
       'session-1',
       { 'candidate-visible-validated': workspace.candidates[0]!.updated_at },
     )
-    expect(screen.getByText('1/1')).toBeInTheDocument()
-    expect(screen.getByText('3 hidden')).toBeInTheDocument()
+    expect(screen.getByTestId('workspace-review-progress')).toHaveTextContent('1 / 1 reviewed')
+    expect(screen.getByRole('button', { name: /3 hidden/i })).toBeInTheDocument()
+  })
+
+  it('filters records by status tab and search query with Clear filters recovery', async () => {
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(buildWorkspace())
+
+    renderPage('/curation/session-1')
+    expect(await screen.findByText('Accepted candidate')).toBeInTheDocument()
+    expect(screen.getByText('Pending candidate')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: /Pending 1/i }))
+    expect(screen.queryByText('Accepted candidate')).not.toBeInTheDocument()
+    expect(screen.getByText('Pending candidate')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter records' }), {
+      target: { value: 'no-match-xyz' },
+    })
+    expect(screen.getByText('No records match the current filter.')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(screen.getByText('Accepted candidate')).toBeInTheDocument()
+    expect(screen.getByText('Pending candidate')).toBeInTheDocument()
+  })
+
+  it('supports keyboard triage shortcuts for row navigation, PDF toggle, inspector, search focus, and shortcuts help', async () => {
+    const workspace = buildWorkspace()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: workspace.session,
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-accepted')
+    expect(await screen.findByTestId('horizontal-grid-context-candidate-accepted')).toBeInTheDocument()
+
+    fireEvent.keyDown(document, { key: 'j' })
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/candidate-pending')
+    })
+
+    fireEvent.keyDown(document, { key: 'k' })
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/candidate-accepted')
+    })
+
+    fireEvent.keyDown(document, { key: '[' })
+    expect(serviceMocks.focusGrid).toHaveBeenCalledTimes(1)
+
+    fireEvent.keyDown(document, { key: 'e' })
+    expect(screen.getByTestId('horizontal-grid-evidence-popover')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('horizontal-grid-evidence-popover')).not.toBeInTheDocument()
+
+    fireEvent.keyDown(document, { key: '/' })
+    expect(screen.getByRole('textbox', { name: 'Filter records' })).toHaveFocus()
+    ;(document.activeElement as HTMLElement)?.blur()
+
+    fireEvent.keyDown(document, { key: '?' })
+    expect(screen.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument()
   })
 })

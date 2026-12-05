@@ -11,18 +11,24 @@ function renderToolbar(
   mode?: ThemeMode,
 ) {
   const resolvedProps: React.ComponentProps<typeof WorkPaneToolbar> = {
-    pendingCount: 2,
-    totalCount: 5,
-    validatedPendingCount: 1,
-    validationCounts: {
-      blocking: 2,
-      openFindings: 3,
-      stale: 1,
-      validated: 7,
+    statusFilter: 'all',
+    onStatusFilterChange: vi.fn(),
+    statusCounts: {
+      all: 5,
+      pending: 2,
+      needsAttention: 1,
+      accepted: 2,
+      rejected: 1,
     },
+    searchQuery: '',
+    onSearchQueryChange: vi.fn(),
+    validatedPendingCount: 1,
     decisionPending: false,
     isPdfVisible: true,
-    selectedDecision: null,
+    density: 'comfortable',
+    onDensityChange: vi.fn(),
+    pinnedColumnCount: 0,
+    onClearPins: vi.fn(),
     onAcceptAllValidated: vi.fn(),
     onAddObject: vi.fn(),
     onTogglePdf: vi.fn(),
@@ -39,111 +45,91 @@ function renderToolbar(
 }
 
 describe('WorkPaneToolbar', () => {
-  it('shows total and pending counts', () => {
-    renderToolbar({ totalCount: 5, pendingCount: 2 })
+  it('renders underline status filter tabs with live counts and invokes filter changes', async () => {
+    const user = userEvent.setup()
+    const onStatusFilterChange = vi.fn()
+    renderToolbar({ onStatusFilterChange })
 
-    expect(screen.getByText(/5 objects/)).toBeInTheDocument()
-    expect(screen.getByText(/2 pending/)).toBeInTheDocument()
-    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent(
-      '7 validated',
-    )
-    expect(screen.getByLabelText('Authoritative validation summary')).toHaveTextContent('2 need review')
+    const allTab = screen.getByRole('tab', { name: /All 5/i })
+    const pendingTab = screen.getByRole('tab', { name: /Pending 2/i })
+    const needsAttentionTab = screen.getByRole('tab', { name: /Needs attention 1/i })
+    const acceptedTab = screen.getByRole('tab', { name: /Accepted 2/i })
+    const rejectedTab = screen.getByRole('tab', { name: /Rejected 1/i })
+
+    expect(allTab).toHaveAttribute('aria-selected', 'true')
+    expect(pendingTab).toHaveAttribute('aria-selected', 'false')
+    expect(needsAttentionTab).toBeInTheDocument()
+    expect(acceptedTab).toBeInTheDocument()
+    expect(rejectedTab).toBeInTheDocument()
+
+    await user.click(needsAttentionTab)
+    expect(onStatusFilterChange).toHaveBeenCalledWith('needs_attention')
   })
 
-  it('enables Accept all validated only when there are validated pending candidates', () => {
-    renderToolbar({ validatedPendingCount: 2 })
+  it('enables Accept all validated with count only when there are validated pending candidates', () => {
+    renderToolbar({ validatedPendingCount: 3 })
 
-    expect(screen.getByRole('button', { name: /accept all validated/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Accept all validated (3)' })).toBeEnabled()
   })
 
   it('disables Accept all validated when none are validated-pending', () => {
     renderToolbar({ validatedPendingCount: 0 })
 
-    expect(screen.getByRole('button', { name: /accept all validated/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Accept all validated' })).toBeDisabled()
   })
 
-  it('calls toolbar actions', async () => {
+  it('wires search input, primary CTA, Add button, and View menu actions', async () => {
     const user = userEvent.setup()
     const onAcceptAllValidated = vi.fn()
     const onAddObject = vi.fn()
     const onTogglePdf = vi.fn()
-    renderToolbar({ onAcceptAllValidated, onAddObject, onTogglePdf })
+    const onDensityChange = vi.fn()
+    const onClearPins = vi.fn()
+    const onSearchQueryChange = vi.fn()
+
+    renderToolbar({
+      pinnedColumnCount: 2,
+      onAcceptAllValidated,
+      onAddObject,
+      onTogglePdf,
+      onDensityChange,
+      onClearPins,
+      onSearchQueryChange,
+    })
+
+    await user.type(screen.getByRole('textbox', { name: 'Filter records' }), 'alpha')
+    expect(onSearchQueryChange).toHaveBeenCalled()
 
     await user.click(screen.getByRole('button', { name: /accept all validated/i }))
-    await user.click(screen.getByRole('button', { name: /add object/i }))
-    await user.click(screen.getByRole('button', { name: /focus grid/i }))
+    await user.click(screen.getByRole('button', { name: 'Add object' }))
 
     expect(onAcceptAllValidated).toHaveBeenCalledTimes(1)
     expect(onAddObject).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: 'View options' }))
+    await user.click(screen.getByRole('menuitem', { name: /Compact/i }))
+    expect(onDensityChange).toHaveBeenCalledWith('compact')
+
+    await user.click(screen.getByRole('button', { name: 'View options' }))
+    await user.click(screen.getByRole('menuitem', { name: /Clear pinned columns/i }))
+    expect(onClearPins).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: 'View options' }))
+    await user.click(screen.getByRole('menuitem', { name: /Hide PDF viewer/i }))
     expect(onTogglePdf).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('button', { name: /validate all/i })).not.toBeInTheDocument()
   })
 
-  it('owns authoritative decisions for the selected pending candidate', async () => {
+  it('shows Show PDF viewer inside the View menu when the PDF pane is collapsed', async () => {
     const user = userEvent.setup()
-    const onAccept = vi.fn()
-    const onReject = vi.fn()
-    renderToolbar({
-      selectedDecision: {
-        label: 'Reference one',
-        status: 'pending',
-        canAccept: true,
-        onAccept,
-        onReject,
-      },
-    })
-
-    await user.click(screen.getByRole('button', { name: 'Accept Reference one' }))
-    await user.click(screen.getByRole('button', { name: 'Reject Reference one' }))
-
-    expect(onAccept).toHaveBeenCalledTimes(1)
-    expect(onReject).toHaveBeenCalledTimes(1)
-  })
-
-  it('keeps selected-candidate Accept gated by authoritative validation', () => {
-    renderToolbar({
-      selectedDecision: {
-        label: 'Reference one',
-        status: 'pending',
-        canAccept: false,
-        onAccept: vi.fn(),
-        onReject: vi.fn(),
-      },
-    })
-
-    expect(screen.getByRole('button', { name: 'Accept Reference one' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Reject Reference one' })).toBeEnabled()
-  })
-
-  it('shows the selected candidate decision without mounting controls after review', () => {
-    renderToolbar({
-      selectedDecision: {
-        label: 'Reference one',
-        status: 'accepted',
-        canAccept: false,
-        onAccept: vi.fn(),
-        onReject: vi.fn(),
-      },
-    })
-
-    expect(screen.getByLabelText('Reference one is accepted')).toHaveTextContent('accepted')
-    expect(screen.queryByRole('button', { name: 'Accept Reference one' })).not.toBeInTheDocument()
-  })
-
-  it('shows PDF restore without mounting validation execution controls', () => {
     renderToolbar({ isPdfVisible: false })
 
-    expect(screen.getByRole('button', { name: 'Show PDF' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /^Validate/i })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'View options' }))
+    expect(screen.getByRole('menuitem', { name: /Show PDF viewer/i })).toBeInTheDocument()
   })
 
   it.each(['light', 'dark'] as const)('uses semantic workspace surfaces in %s mode', (mode) => {
     renderToolbar({}, mode)
-    const modeTheme = createAppTheme(mode)
 
     expect(screen.getByTestId('work-pane-toolbar')).toHaveAttribute('data-theme-mode', mode)
-    expect(screen.getByLabelText('Authoritative validation summary')).toBeVisible()
-    expect(screen.getByText(/need review/)).toHaveStyle({ color: modeTheme.palette.text.secondary })
-    expect(screen.getByText(/stale/)).toHaveStyle({ color: modeTheme.palette.text.secondary })
   })
 })

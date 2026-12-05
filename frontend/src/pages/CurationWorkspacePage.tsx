@@ -1,22 +1,28 @@
-import HiddenRecordsPanel from '@/features/curation/grid/HiddenRecordsPanel'
-import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
-import { useWorkspaceReviewCompletion } from '@/features/curation/workspace/useWorkspaceReviewCompletion'
-import RevalidationControls from '@/features/curation/grid/RevalidationControls'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link as RouterLink, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import FileDownloadOutlinedIcon from '@mui/icons-material/FileDownloadOutlined'
+import KeyboardArrowDownRoundedIcon from '@mui/icons-material/KeyboardArrowDownRounded'
+import MoreHorizRoundedIcon from '@mui/icons-material/MoreHorizRounded'
 import {
   Alert,
   Box,
   Button,
+  ButtonBase,
   CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  Divider,
+  IconButton,
+  Menu,
+  MenuItem,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
+import { alpha, useTheme } from '@mui/material/styles'
 
 import {
   buildCurationPDFViewerOwner,
@@ -27,12 +33,18 @@ import { usePersistentPdfWorkspaceLayout } from '@/components/pdfViewer/Persiste
 import { buildManualCandidateDraft } from '@/features/curation/entityTags/workspaceEntityTags'
 import {
   buildHorizontalGridModel,
+  HiddenRecordsPanel,
   InteractiveHorizontalCurationGrid,
+  type HorizontalGridDensity,
+  type HorizontalGridRow,
 } from '@/features/curation/grid'
+import RetiredRecordsPanel from '@/features/curation/grid/RetiredRecordsPanel'
+import RevalidationControls from '@/features/curation/grid/RevalidationControls'
 import {
   readCurationQueueNavigationState,
 } from '@/features/curation/services/curationQueueNavigationService'
 import { SubmissionPreviewDialog } from '@/features/curation/submission'
+import WorkspaceDownloadButtons from '@/features/curation/submission/WorkspaceDownloadButtons'
 import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
@@ -46,7 +58,6 @@ import {
 import AddManualObjectDialog, {
   type ManualObjectDraft,
 } from '@/features/curation/workspace/AddManualObjectDialog'
-import WorkspaceDownloadButtons from '@/features/curation/submission/WorkspaceDownloadButtons'
 import BenchmarkSnapshotDialog from '@/features/curation/workspace/BenchmarkSnapshotDialog'
 import type {
   CurationCandidate,
@@ -67,6 +78,9 @@ import DocumentReferenceControl, {
   type DocumentReferenceActions,
 } from '@/features/curation/workspace/DocumentReferenceControl'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
+import WorkspaceNoticeStrip, {
+  type WorkspaceNoticeItem,
+} from '@/features/curation/workspace/WorkspaceNoticeStrip'
 import {
   broadcastDocumentReferenceChanged,
   dispatchDocumentsListInvalidated,
@@ -88,7 +102,11 @@ import {
   type PdfToFormEvidence,
   usePdfToFormLinking,
 } from '@/features/curation/workspace/usePdfToFormLinking'
-import WorkPaneToolbar from '@/features/curation/workspace/WorkPaneToolbar'
+import { useWorkspaceReviewCompletion } from '@/features/curation/workspace/useWorkspaceReviewCompletion'
+import WorkPaneToolbar, {
+  type WorkPaneStatusCounts,
+  type WorkPaneStatusFilter,
+} from '@/features/curation/workspace/WorkPaneToolbar'
 import {
   countValidatedPending,
   canAcceptPendingCandidate,
@@ -100,7 +118,6 @@ import {
   mergeSubmissionExecutionIntoWorkspace,
   updateWorkspaceActiveCandidate,
 } from '@/features/curation/workspace/workspaceState'
-
 import {
   readWorkspace,
   recordConfirmedWorkspaceUpdate,
@@ -110,6 +127,18 @@ import {
 const WORKSPACE_STALE_TIME_MS = 60_000
 // Temporary curator-facing WIP gate. Set true to restore the existing SubmissionPreviewDialog path.
 const SUBMISSION_PREVIEW_ENABLED = false
+
+const KEYBOARD_SHORTCUT_ROWS: ReadonlyArray<{ keys: string; description: string }> = [
+  { keys: 'j / ↓', description: 'Select next visible record' },
+  { keys: 'k / ↑', description: 'Select previous visible record' },
+  { keys: 'a', description: 'Accept active record (when eligible)' },
+  { keys: 'r', description: 'Reject active record' },
+  { keys: 'e', description: 'Toggle slide-over Inspector drawer' },
+  { keys: '[', description: 'Show or hide the PDF viewer' },
+  { keys: '/', description: 'Focus the record filter input' },
+  { keys: 'Esc', description: 'Close the Inspector drawer' },
+  { keys: '?', description: 'Show keyboard shortcuts' },
+]
 
 function queryErrorMessage(error: unknown): string | null {
   if (error === null || error === undefined) {
@@ -178,6 +207,80 @@ function selectEntityTemplateCandidate(
   return candidates[0] ?? null
 }
 
+function candidateHasBlockingValidation(candidate: CurationCandidate | undefined): boolean {
+  if (!candidate) {
+    return false
+  }
+  const validation = candidate.validation
+  if (validation) {
+    const blocking =
+      validation.counts.ambiguous
+      + validation.counts.not_found
+      + validation.counts.invalid_format
+      + validation.counts.conflict
+      + validation.counts.unresolved
+    if (blocking > 0 || validation.stale_field_keys.length > 0) {
+      return true
+    }
+  }
+  return (candidate.validation_summary_projections ?? []).some(
+    (summary) => summary.open_finding_count > 0,
+  )
+}
+
+function rowNeedsAttention(
+  row: HorizontalGridRow,
+  candidate: CurationCandidate | undefined,
+): boolean {
+  if (row.cells.some((cell) => (
+    cell.hasField && (
+      cell.state === 'needs-review'
+      || cell.state === 'ai-unconfirmed'
+      || cell.overrideDisagreements.length > 0
+    )
+  ))) {
+    return true
+  }
+  return candidateHasBlockingValidation(candidate)
+}
+
+function rowMatchesSearch(row: HorizontalGridRow, normalizedQuery: string): boolean {
+  if (!normalizedQuery) {
+    return true
+  }
+  const haystackParts: string[] = [
+    row.contextCell.value.identityLabel,
+    row.contextCell.value.secondaryLabel ?? '',
+    row.contextCell.value.rationale?.value ?? '',
+  ]
+  for (const cell of row.cells) {
+    if (!cell.hasField) {
+      continue
+    }
+    if (cell.displayText) {
+      haystackParts.push(cell.displayText)
+    }
+    haystackParts.push(cell.fieldPath)
+    for (const detail of cell.resolutionDetails) {
+      if (detail.mention) haystackParts.push(detail.mention)
+      if (detail.display_text) haystackParts.push(detail.display_text)
+      if (detail.lookup_result) haystackParts.push(detail.lookup_result)
+    }
+  }
+  return haystackParts.join(' ').toLowerCase().includes(normalizedQuery)
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false
+  }
+  const tagName = target.tagName
+  if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+    return true
+  }
+  return target.isContentEditable || Boolean(target.closest('[contenteditable="true"]'))
+}
+
 function CurationWorkspacePageContent({
   queueNavigationState,
   loadingWorkspace,
@@ -185,6 +288,7 @@ function CurationWorkspacePageContent({
   loadingWorkspace: boolean
   queueNavigationState: ReturnType<typeof readCurationQueueNavigationState>
 }) {
+  const theme = useTheme()
   const {
     activeCandidateId,
     candidates,
@@ -243,14 +347,34 @@ function CurationWorkspacePageContent({
     ownerToken: viewerOwnerToken,
     setActiveCandidate,
   })
+
   const [revalidationDialogOpen, setRevalidationDialogOpen] = useState(false)
   const [manualObjectDialogOpen, setManualObjectDialogOpen] = useState(false)
   const [manualObjectCreating, setManualObjectCreating] = useState(false)
   const [submissionDialogOpen, setSubmissionDialogOpen] = useState(false)
   const [submissionWipDialogOpen, setSubmissionWipDialogOpen] = useState(false)
   const [benchmarkSnapshotDialogOpen, setBenchmarkSnapshotDialogOpen] = useState(false)
+  const [hiddenDialogOpen, setHiddenDialogOpen] = useState(false)
+  const [retiredDialogOpen, setRetiredDialogOpen] = useState(false)
+  const [shortcutsDialogOpen, setShortcutsDialogOpen] = useState(false)
+  const [exportMenuAnchorEl, setExportMenuAnchorEl] = useState<HTMLElement | null>(null)
+  const [moreMenuAnchorEl, setMoreMenuAnchorEl] = useState<HTMLElement | null>(null)
   const [tableError, setTableError] = useState<string | null>(null)
+  const [exportError, setExportError] = useState<string | null>(null)
   const [decisionPending, setDecisionPending] = useState(false)
+  const [statusFilter, setStatusFilter] = useState<WorkPaneStatusFilter>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [density, setDensity] = useState<HorizontalGridDensity>('comfortable')
+  const [pinnedColumnKeys, setPinnedColumnKeys] = useState<string[]>([])
+  const [toggleInspectorSignal, setToggleInspectorSignal] = useState(0)
+  const [rejectRequest, setRejectRequest] = useState<{ candidateId: string; nonce: number } | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+
+  const candidatesById = useMemo(
+    () => new Map(candidates.map((candidate) => [candidate.candidate_id, candidate])),
+    [candidates],
+  )
+
   const envelopeRowsQueryOptions = useMemo(
     () => curationWorkspaceEnvelopeReviewRowsQueryOptions(workspace),
     [workspace],
@@ -325,10 +449,6 @@ function CurationWorkspacePageContent({
         }),
     [candidates, envelopeObjectRows, hasUnresolvedReviewRows, workspace.session.workspace_layout],
   )
-  const pendingCandidateCount = useMemo(
-    () => candidates.filter((candidate) => candidate.status === 'pending').length,
-    [candidates],
-  )
   const validatedPendingCount = useMemo(
     () => countValidatedPending(candidates),
     [candidates],
@@ -363,10 +483,70 @@ function CurationWorkspacePageContent({
       validated: 0,
     },
   ), [candidates, openFindingCount])
-  const selectedCandidate = useMemo(
-    () => findCandidate(candidates, activeCandidateId),
-    [activeCandidateId, candidates],
-  )
+
+  const statusCounts = useMemo<WorkPaneStatusCounts>(() => {
+    if (horizontalGridModel) {
+      let pending = 0
+      let needsAttention = 0
+      let accepted = 0
+      let rejected = 0
+      for (const row of horizontalGridModel.rows) {
+        const candidate = candidatesById.get(row.candidateId)
+        const status = row.contextCell.value.candidateStatus
+        if (status === 'pending') pending += 1
+        else if (status === 'accepted') accepted += 1
+        else if (status === 'rejected') rejected += 1
+        if (rowNeedsAttention(row, candidate)) {
+          needsAttention += 1
+        }
+      }
+      return {
+        all: horizontalGridModel.rows.length,
+        pending,
+        needsAttention,
+        accepted,
+        rejected,
+      }
+    }
+    return {
+      all: candidates.length,
+      pending: candidates.filter((c) => c.status === 'pending').length,
+      needsAttention: candidates.filter((c) => candidateHasBlockingValidation(c)).length,
+      accepted: candidates.filter((c) => c.status === 'accepted').length,
+      rejected: candidates.filter((c) => c.status === 'rejected').length,
+    }
+  }, [candidates, candidatesById, horizontalGridModel])
+
+  const normalizedSearch = searchQuery.trim().toLowerCase()
+  const filteredGridModel = useMemo(() => {
+    if (!horizontalGridModel) {
+      return null
+    }
+    const filteredRows = horizontalGridModel.rows.filter((row) => {
+      const candidate = candidatesById.get(row.candidateId)
+      const status = row.contextCell.value.candidateStatus
+      if (statusFilter === 'pending' && status !== 'pending') return false
+      if (statusFilter === 'accepted' && status !== 'accepted') return false
+      if (statusFilter === 'rejected' && status !== 'rejected') return false
+      if (statusFilter === 'needs_attention' && !rowNeedsAttention(row, candidate)) return false
+      return rowMatchesSearch(row, normalizedSearch)
+    })
+    return {
+      columns: horizontalGridModel.columns,
+      rows: filteredRows,
+    }
+  }, [candidatesById, horizontalGridModel, normalizedSearch, statusFilter])
+
+  const activePinnedColumnKeys = useMemo(() => {
+    if (!horizontalGridModel) {
+      return []
+    }
+    const fieldColumnKeys = new Set(
+      horizontalGridModel.columns.filter((col) => col.kind === 'field').map((col) => col.key),
+    )
+    return pinnedColumnKeys.filter((key) => fieldColumnKeys.has(key))
+  }, [horizontalGridModel, pinnedColumnKeys])
+
   const envelopeReviewRowsError = queryErrorMessage(envelopeRowsQuery.error)
 
   const handleSubmitPreview = useCallback(async (
@@ -397,9 +577,6 @@ function CurationWorkspacePageContent({
     if (!hydration.isHydrated || !workspaceDocumentId) {
       return
     }
-    // One tab per file with a URL; a text paper shows its text tab, so the shared
-    // viewer never keeps the paper chat had open before. A paper with no file to
-    // show yet clears the viewer.
     showPaperFilesInViewer(
       workspaceDocumentId,
       workspaceDocumentFiles,
@@ -549,6 +726,7 @@ function CurationWorkspacePageContent({
     workspace.session.session_id,
     workspaceDocument.document_id,
   ])
+
   const documentSourceQuery = useQuery({
     queryKey: ['document-source-provider'],
     queryFn: fetchDocumentSourceProviderConfiguration,
@@ -557,23 +735,29 @@ function CurationWorkspacePageContent({
   })
   const backgroundReviewError = useWorkspaceReviewCompletion(workspace.session.session_id, refreshAfterReview)
 
-  const applyConfirmedDecision = (response: CurationBulkAcceptResponse) => {
+  const applyConfirmedDecision = useCallback((response: CurationBulkAcceptResponse) => {
     const apply = (current: CurationWorkspace) => mergeDecisionsIntoWorkspace(current, response)
     recordConfirmedWorkspaceUpdate(response.session.session_id, apply)
     setWorkspace(apply)
-  }
+  }, [setWorkspace])
 
-  const handleDecision = async (candidateId: string, action: 'accept' | 'reject') => {
+  const handleDecision = useCallback(async (
+    candidateId: string,
+    action: 'accept' | 'reject',
+    reason?: string | null,
+  ) => {
     setTableError(null)
     setDecisionPending(true)
     try {
       if (!await autosave.flush()) {
         throw new Error('Unable to save the current draft before updating this entity.')
       }
+      const trimmedReason = typeof reason === 'string' ? reason.trim() : ''
       const response = await submitCurationCandidateDecision({
         session_id: workspace.session.session_id,
         candidate_id: candidateId,
         action,
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
         advance_queue: false,
       })
       applyConfirmedDecision({
@@ -587,7 +771,7 @@ function CurationWorkspacePageContent({
     } finally {
       setDecisionPending(false)
     }
-  }
+  }, [applyConfirmedDecision, autosave, workspace.session.session_id])
 
   const handleAcceptAllValidated = async () => {
     const selectedIds = new Set(candidates.filter(isValidatedPendingCandidate).map((item) => item.candidate_id))
@@ -595,7 +779,6 @@ function CurationWorkspacePageContent({
     setTableError(null)
     setDecisionPending(true)
     try {
-      // Advance the clicked records' conflict tokens only for our own confirmed writes.
       const confirmed = await withConfirmedWorkspaceUpdates(workspace.session.session_id, async () => {
         if (!await autosave.flush()) {
           throw new Error('Unable to save the current draft before updating these entities.')
@@ -677,6 +860,230 @@ function CurationWorkspacePageContent({
     }
   }, [handleCreateManualTag])
 
+  const canAcceptCandidateById = useCallback((candidateId: string) => {
+    const candidate = candidatesById.get(candidateId)
+    return candidate ? canAcceptPendingCandidate(candidate) : false
+  }, [candidatesById])
+
+  // Keyboard triage shortcuts (j/k, ArrowDown/ArrowUp, a, r, e, [, /, ?)
+  useEffect(() => {
+    const hasBlockingModalOpen =
+      revalidationDialogOpen
+      || manualObjectDialogOpen
+      || submissionDialogOpen
+      || submissionWipDialogOpen
+      || benchmarkSnapshotDialogOpen
+      || hiddenDialogOpen
+      || retiredDialogOpen
+      || shortcutsDialogOpen
+      || Boolean(exportMenuAnchorEl)
+      || Boolean(moreMenuAnchorEl)
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
+        return
+      }
+      if (hasBlockingModalOpen || isEditableKeyboardTarget(event.target)) {
+        return
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) {
+        return
+      }
+
+      const visibleRows = filteredGridModel?.rows ?? []
+
+      if (event.key === 'j' || event.key === 'ArrowDown') {
+        if (visibleRows.length === 0) return
+        event.preventDefault()
+        const currentIndex = visibleRows.findIndex((row) => row.candidateId === activeCandidateId)
+        const nextIndex = currentIndex < 0
+          ? 0
+          : Math.min(visibleRows.length - 1, currentIndex + 1)
+        const nextRow = visibleRows[nextIndex]
+        if (nextRow && nextRow.candidateId !== activeCandidateId) {
+          setActiveCandidate(nextRow.candidateId)
+        }
+        return
+      }
+
+      if (event.key === 'k' || event.key === 'ArrowUp') {
+        if (visibleRows.length === 0) return
+        event.preventDefault()
+        const currentIndex = visibleRows.findIndex((row) => row.candidateId === activeCandidateId)
+        const prevIndex = currentIndex <= 0 ? 0 : currentIndex - 1
+        const prevRow = visibleRows[prevIndex]
+        if (prevRow && prevRow.candidateId !== activeCandidateId) {
+          setActiveCandidate(prevRow.candidateId)
+        }
+        return
+      }
+
+      if (event.key === 'a') {
+        const targetId = activeCandidateId ?? visibleRows[0]?.candidateId ?? null
+        if (!targetId || decisionPending || !canAcceptCandidateById(targetId)) {
+          return
+        }
+        event.preventDefault()
+        void handleDecision(targetId, 'accept')
+        return
+      }
+
+      if (event.key === 'r') {
+        const targetId = activeCandidateId ?? visibleRows[0]?.candidateId ?? null
+        if (!targetId || decisionPending) {
+          return
+        }
+        const candidate = candidatesById.get(targetId)
+        if (!candidate || candidate.status === 'rejected') {
+          return
+        }
+        event.preventDefault()
+        setRejectRequest({ candidateId: targetId, nonce: Date.now() })
+        return
+      }
+
+      if (event.key === 'e') {
+        if (visibleRows.length === 0) return
+        event.preventDefault()
+        setToggleInspectorSignal((current) => current + 1)
+        return
+      }
+
+      if (event.key === '[') {
+        event.preventDefault()
+        if (isPdfVisible) {
+          focusGrid()
+        } else {
+          showPdf()
+        }
+        return
+      }
+
+      if (event.key === '/') {
+        event.preventDefault()
+        searchInputRef.current?.focus()
+        return
+      }
+
+      if (event.key === '?') {
+        event.preventDefault()
+        setShortcutsDialogOpen(true)
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [
+    activeCandidateId,
+    benchmarkSnapshotDialogOpen,
+    canAcceptCandidateById,
+    candidatesById,
+    decisionPending,
+    exportMenuAnchorEl,
+    filteredGridModel?.rows,
+    focusGrid,
+    handleDecision,
+    hiddenDialogOpen,
+    isPdfVisible,
+    manualObjectDialogOpen,
+    moreMenuAnchorEl,
+    retiredDialogOpen,
+    revalidationDialogOpen,
+    setActiveCandidate,
+    shortcutsDialogOpen,
+    showPdf,
+    submissionDialogOpen,
+    submissionWipDialogOpen,
+  ])
+
+  // Consolidate all workspace alert sources into a single compact notice strip.
+  const notices = useMemo<WorkspaceNoticeItem[]>(() => {
+    const items: WorkspaceNoticeItem[] = []
+    if (runtimeWarning) {
+      items.push({ id: 'runtime-warning', severity: 'warning', message: runtimeWarning })
+    }
+    if (referenceSyncWarning) {
+      items.push({ id: 'reference-sync-warning', severity: 'warning', message: referenceSyncWarning })
+    }
+    if (backgroundReviewError) {
+      items.push({ id: 'background-review-error', severity: 'error', message: backgroundReviewError })
+    }
+    if (tableError) {
+      items.push({ id: 'table-error', severity: 'error', message: tableError })
+    }
+    if (exportError) {
+      items.push({ id: 'export-error', severity: 'error', message: exportError })
+    }
+    if (envelopeReviewRowsError) {
+      items.push({ id: 'envelope-rows-error', severity: 'error', message: envelopeReviewRowsError })
+    }
+    for (const summary of activeEnvelopeValidationSummaries) {
+      if (summary.findings.some(envelopeFindingRequiresAttention)) {
+        items.push({
+          id: `envelope-summary-${summary.summary_id}`,
+          severity: summary.highest_severity === 'blocker' ? 'error' : 'warning',
+          label: 'Envelope-level validation',
+          message: `${summary.messages.join(' ')} All objects from this envelope are affected.`,
+          detailNote: 'Validation details are read-only in this preview.',
+        })
+      }
+    }
+    if (!horizontalGridModel && !envelopeRowsQuery.isPending && !envelopeReviewRowsError) {
+      items.push({
+        id: 'missing-review-fields',
+        severity: 'error',
+        message: 'Review fields are unavailable for one or more objects.',
+      })
+    }
+    return items
+  }, [
+    activeEnvelopeValidationSummaries,
+    backgroundReviewError,
+    envelopeReviewRowsError,
+    envelopeRowsQuery.isPending,
+    exportError,
+    horizontalGridModel,
+    referenceSyncWarning,
+    runtimeWarning,
+    tableError,
+  ])
+
+  const hiddenRecords = workspace.hidden_records ?? []
+  const hiddenCount = Math.max(
+    hiddenRecords.length,
+    workspace.session.progress.hidden_candidates ?? 0,
+  )
+  const retiredRecords = workspace.retired_records ?? []
+  const hasDownloadFormats = Boolean(
+    workspace.session.workspace_download_formats
+    && Object.keys(workspace.session.workspace_download_formats).length > 0,
+  )
+  const hasActiveFilter = statusFilter !== 'all' || normalizedSearch.length > 0
+
+  const tactileHeaderBtnSx = {
+    height: 30,
+    px: 1.25,
+    borderRadius: '6px',
+    borderColor: theme.palette.divider,
+    backgroundColor: theme.palette.mode === 'dark'
+      ? alpha(theme.palette.common.white, 0.05)
+      : theme.palette.background.paper,
+    color: theme.palette.text.primary,
+    boxShadow: theme.palette.mode === 'dark'
+      ? '0 1px 2px rgba(0, 0, 0, 0.35)'
+      : '0 1px 2px rgba(15, 23, 42, 0.08)',
+    fontSize: '0.75rem',
+    fontWeight: 500,
+    letterSpacing: 0,
+    minWidth: 0,
+    textTransform: 'none' as const,
+    whiteSpace: 'nowrap' as const,
+    '&:hover': {
+      backgroundColor: theme.palette.action.hover,
+      borderColor: alpha(theme.palette.primary.main, 0.45),
+    },
+  }
+
   return (
     <Box
       sx={{
@@ -685,46 +1092,13 @@ function CurationWorkspacePageContent({
         flexDirection: 'column',
         minHeight: 0,
         overflow: 'hidden',
-        gap: 2,
       }}
     >
-      {runtimeWarning ? (
-        <Alert severity="warning">
-          {runtimeWarning}
-        </Alert>
-      ) : null}
-
-      {referenceSyncWarning ? (
-        <Alert severity="warning">
-          {referenceSyncWarning}
-        </Alert>
-      ) : null}
-
-      <RetiredRecordsPanel records={workspace.retired_records ?? []} onChanged={refreshAfterReview}
-        beforeChange={async () => { if (!await autosave.flush()) throw new Error('Save your edits before restoring a record.') }} />
-      {backgroundReviewError && <Alert severity="error">{backgroundReviewError}</Alert>}
-      {tableError ? (
-        <Alert severity="error">
-          {tableError}
-        </Alert>
-      ) : null}
-
-      {envelopeReviewRowsError ? (
-        <Alert severity="error">
-          {envelopeReviewRowsError}
-        </Alert>
-      ) : null}
-
-      <Dialog open={revalidationDialogOpen} onClose={() => setRevalidationDialogOpen(false)}>
-        <DialogTitle>Revalidate all records</DialogTitle>
-        <DialogContent><RevalidationControls sessionId={workspace.session.session_id}
-          beforeChange={async () => { if (!await autosave.flush()) throw new Error('Save your current edits before requesting validation.') }}
-          onChanged={refreshAfterReview} /></DialogContent>
-        <DialogActions><Button onClick={() => setRevalidationDialogOpen(false)}>Close</Button></DialogActions>
-      </Dialog>
       <WorkspaceShell
         headerSlot={(
           <WorkspaceHeader
+            isPdfVisible={isPdfVisible}
+            onShowPdf={showPdf}
             referenceSlot={(
               <DocumentReferenceControl
                 key={workspace.session.session_id}
@@ -735,96 +1109,53 @@ function CurationWorkspacePageContent({
                 onRetrySource={() => void documentSourceQuery.refetch()}
                 presentation={documentSourceQuery.data?.presentation ?? null}
                 sourceCheckFailed={documentSourceQuery.isError}
+                variant="inline"
               />
             )}
             navigationSlot={(
-              <Stack spacing={1} sx={{
-                width: "100%"
-              }}>
-                <WorkPaneToolbar
-                  decisionPending={decisionPending}
-                  isPdfVisible={isPdfVisible}
-                  selectedDecision={selectedCandidate ? {
-                    label: selectedCandidate.display_label ?? selectedCandidate.candidate_id,
-                    status: selectedCandidate.status,
-                    canAccept: canAcceptPendingCandidate(selectedCandidate),
-                    onAccept: () => void handleDecision(selectedCandidate.candidate_id, 'accept'),
-                    onReject: () => void handleDecision(selectedCandidate.candidate_id, 'reject'),
-                  } : null}
-                  totalCount={candidates.length}
-                  pendingCount={pendingCandidateCount}
-                  validationCounts={validationCounts}
-                  validatedPendingCount={validatedPendingCount}
-                  onAcceptAllValidated={() => {
-                    void handleAcceptAllValidated()
-                  }}
-                  onAddObject={() => setManualObjectDialogOpen(true)}
-                  onTogglePdf={isPdfVisible ? focusGrid : showPdf}
-                />
-                <Stack
-                  direction="row"
-                  spacing={1}
-                  useFlexGap
-                  sx={{
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    justifyContent: "flex-end"
-                  }}>
-                  <Button onClick={() => setRevalidationDialogOpen(true)}>Revalidate all records</Button>
+              <>
+                {queueNavigationState?.queueRequest ? (
                   <WorkspaceSessionNavigation
+                    compact
                     currentSessionId={workspace.session.session_id}
-                    queueContext={queueNavigationState?.queueContext}
-                    queueRequest={queueNavigationState?.queueRequest}
+                    queueContext={queueNavigationState.queueContext}
+                    queueRequest={queueNavigationState.queueRequest}
                   />
-                  {workspace.session.workspace_download_formats && (
-                    <WorkspaceDownloadButtons
-                      key={workspace.session.session_id}
-                      sessionId={workspace.session.session_id}
-                      formats={workspace.session.workspace_download_formats}
-                      candidates={candidates}
-                      disabled={autosave.hasPendingEdits || decisionPending}
-                    />
-                  )}
-                  <Button
-                    onClick={() => setBenchmarkSnapshotDialogOpen(true)}
+                ) : null}
+
+                <Button
+                  aria-controls={exportMenuAnchorEl ? 'workspace-export-menu' : undefined}
+                  aria-expanded={exportMenuAnchorEl ? 'true' : undefined}
+                  aria-haspopup="menu"
+                  endIcon={<KeyboardArrowDownRoundedIcon sx={{ fontSize: 15 }} />}
+                  onClick={(event) => setExportMenuAnchorEl(event.currentTarget)}
+                  size="small"
+                  startIcon={<FileDownloadOutlinedIcon sx={{ fontSize: 15 }} />}
+                  sx={tactileHeaderBtnSx}
+                  variant="outlined"
+                >
+                  Export
+                </Button>
+
+                <Tooltip title="Session actions">
+                  <IconButton
+                    aria-controls={moreMenuAnchorEl ? 'workspace-more-menu' : undefined}
+                    aria-expanded={moreMenuAnchorEl ? 'true' : undefined}
+                    aria-haspopup="menu"
+                    aria-label="Session actions"
+                    onClick={(event) => setMoreMenuAnchorEl(event.currentTarget)}
                     size="small"
-                    variant="outlined"
                     sx={{
-                      borderRadius: 1,
-                      fontSize: '0.75rem',
-                      fontWeight: 500,
-                      letterSpacing: 0,
-                      minHeight: 32,
-                      py: 0.5,
-                      textTransform: 'none',
+                      ...tactileHeaderBtnSx,
+                      width: 30,
+                      px: 0,
+                      border: `1px solid ${theme.palette.divider}`,
                     }}
                   >
-                    Send snapshot to Benchmark
-                  </Button>
-                  <Button
-                    onClick={() => {
-                      if (SUBMISSION_PREVIEW_ENABLED) {
-                        setSubmissionDialogOpen(true)
-                        return
-                      }
-                      setSubmissionWipDialogOpen(true)
-                    }}
-                    size="small"
-                    variant="contained"
-                    sx={{
-                      borderRadius: 1,
-                      fontSize: '0.75rem',
-                      fontWeight: 500,
-                      letterSpacing: 0,
-                      minHeight: 32,
-                      py: 0.5,
-                      textTransform: 'none',
-                    }}
-                  >
-                    Preview submission
-                  </Button>
-                </Stack>
-              </Stack>
+                    <MoreHorizRoundedIcon sx={{ fontSize: 17 }} />
+                  </IconButton>
+                </Tooltip>
+              </>
             )}
             session={workspace.session}
           />
@@ -839,41 +1170,408 @@ function CurationWorkspacePageContent({
               minHeight: 0,
               minWidth: 0,
               overflow: 'hidden',
+              position: 'relative',
             }}
           >
-            {activeEnvelopeValidationSummaries
-              .filter((summary) => summary.findings.some(envelopeFindingRequiresAttention))
-              .map((summary) => (
-                <Alert
-                  key={summary.summary_id}
-                  severity={summary.highest_severity === 'blocker' ? 'error' : 'warning'}
-                  sx={{ borderRadius: 0 }}
-                >
-                  <strong>Envelope-level validation:</strong>{' '}
-                  {summary.messages.join(' ')} All objects from this envelope are affected.
-                  <Typography
-                    variant="caption"
-                    sx={{
-                      display: "block",
-                      mt: 0.75
-                    }}>
-                    Validation details are read-only in this preview.
-                  </Typography>
-                </Alert>
-              ))}
-            {horizontalGridModel ? (
-              <InteractiveHorizontalCurationGrid model={horizontalGridModel} onReviewChanged={refreshAfterReview} />
+            <WorkspaceNoticeStrip notices={notices} />
+
+            {/* Bar 2: Unified Grid Filter & Action Bar */}
+            <WorkPaneToolbar
+              decisionPending={decisionPending}
+              density={density}
+              isPdfVisible={isPdfVisible}
+              onAcceptAllValidated={() => {
+                void handleAcceptAllValidated()
+              }}
+              onAddObject={() => setManualObjectDialogOpen(true)}
+              onClearPins={() => setPinnedColumnKeys([])}
+              onDensityChange={setDensity}
+              onSearchQueryChange={setSearchQuery}
+              onStatusFilterChange={setStatusFilter}
+              onTogglePdf={isPdfVisible ? focusGrid : showPdf}
+              pinnedColumnCount={activePinnedColumnKeys.length}
+              searchInputRef={searchInputRef}
+              searchQuery={searchQuery}
+              statusCounts={statusCounts}
+              statusFilter={statusFilter}
+              validatedPendingCount={validatedPendingCount}
+            />
+
+            {filteredGridModel ? (
+              <InteractiveHorizontalCurationGrid
+                canAcceptCandidate={canAcceptCandidateById}
+                decisionPending={decisionPending}
+                density={density}
+                emptyState={hasActiveFilter ? (
+                  <Stack spacing={1.25} sx={{ alignItems: 'center', py: 2 }}>
+                    <Typography sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
+                      No records match the current filter.
+                    </Typography>
+                    <Button
+                      onClick={() => {
+                        setStatusFilter('all')
+                        setSearchQuery('')
+                      }}
+                      size="small"
+                      variant="outlined"
+                      sx={{ fontSize: '0.75rem', fontWeight: 500, textTransform: 'none' }}
+                    >
+                      Clear filters
+                    </Button>
+                  </Stack>
+                ) : undefined}
+                hideFooter
+                model={filteredGridModel}
+                onAcceptCandidate={(id) => handleDecision(id, 'accept')}
+                onPinnedColumnKeysChange={setPinnedColumnKeys}
+                onRejectCandidate={(id, reason) => handleDecision(id, 'reject', reason)}
+                onReviewChanged={refreshAfterReview}
+                pinnedColumnKeys={activePinnedColumnKeys}
+                rejectRequest={rejectRequest}
+                toggleInspectorSignal={toggleInspectorSignal}
+              />
             ) : envelopeRowsQuery.isPending ? (
-              <Typography role="status">Loading review fields…</Typography>
-            ) : !envelopeReviewRowsError ? (
-              <Alert severity="error">
-                Review fields are unavailable for one or more objects.
-              </Alert>
-            ) : null}
-            <HiddenRecordsPanel records={workspace.hidden_records ?? []} />
+              <Box sx={{ flex: 1, p: 2 }}>
+                <Typography role="status" sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
+                  Loading review fields…
+                </Typography>
+              </Box>
+            ) : (
+              <Box sx={{ flex: 1 }} />
+            )}
+
+            {/* Slim Footer Bar (~30px inside curation-grid-work-pane) */}
+            <Box
+              component="footer"
+              data-testid="workspace-slim-footer"
+              sx={{
+                minHeight: 30,
+                px: 1.75,
+                py: 0.5,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 1.25,
+                borderTop: `1px solid ${theme.palette.divider}`,
+                backgroundColor: theme.palette.mode === 'dark'
+                  ? alpha(theme.palette.common.white, 0.025)
+                  : '#f8fafd',
+                fontSize: '0.6875rem',
+                color: 'text.secondary',
+                flexShrink: 0,
+              }}
+            >
+              <Stack
+                direction="row"
+                spacing={1.5}
+                useFlexGap
+                sx={{ alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}
+              >
+                <Typography
+                  aria-label="Authoritative validation summary"
+                  component="span"
+                  sx={{ fontSize: '0.6875rem', color: 'text.secondary' }}
+                >
+                  {validationCounts.validated} validated · {validationCounts.blocking} need attention
+                  {validationCounts.stale > 0 ? ` · ${validationCounts.stale} stale` : ''}
+                  {validationCounts.openFindings > 0 ? ` · ${validationCounts.openFindings} open findings` : ''}
+                </Typography>
+
+                {hiddenCount > 0 ? (
+                  <ButtonBase
+                    disabled={hiddenRecords.length === 0}
+                    onClick={() => setHiddenDialogOpen(true)}
+                    sx={{
+                      fontSize: '0.6875rem',
+                      fontWeight: 500,
+                      color: 'primary.main',
+                      textDecoration: 'underline',
+                      textUnderlineOffset: '2px',
+                    }}
+                  >
+                    {hiddenCount} hidden ↗
+                  </ButtonBase>
+                ) : null}
+
+                {retiredRecords.length > 0 ? (
+                  <ButtonBase
+                    onClick={() => setRetiredDialogOpen(true)}
+                    sx={{
+                      fontSize: '0.6875rem',
+                      fontWeight: 500,
+                      color: 'primary.main',
+                      textDecoration: 'underline',
+                      textUnderlineOffset: '2px',
+                    }}
+                  >
+                    {retiredRecords.length} retired ↗
+                  </ButtonBase>
+                ) : null}
+              </Stack>
+
+              <Stack
+                direction="row"
+                spacing={1}
+                sx={{ alignItems: 'center', flexShrink: 0 }}
+              >
+                <Typography
+                  component="span"
+                  sx={{
+                    fontSize: '0.6875rem',
+                    color: 'text.secondary',
+                    display: { xs: 'none', md: 'inline' },
+                  }}
+                >
+                  j/k row · a accept · r reject · e inspect · [ PDF
+                </Typography>
+                <ButtonBase
+                  aria-label="Keyboard shortcuts"
+                  onClick={() => setShortcutsDialogOpen(true)}
+                  sx={{
+                    px: 0.625,
+                    py: 0.125,
+                    borderRadius: '4px',
+                    border: `1px solid ${theme.palette.divider}`,
+                    backgroundColor: theme.palette.background.paper,
+                    fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontSize: '0.6875rem',
+                    color: 'text.secondary',
+                    '&:hover': {
+                      color: 'text.primary',
+                      borderColor: alpha(theme.palette.primary.main, 0.45),
+                    },
+                  }}
+                >
+                  ?
+                </ButtonBase>
+              </Stack>
+            </Box>
           </Box>
         )}
       />
+
+      {/* Export Menu */}
+      <Menu
+        anchorEl={exportMenuAnchorEl}
+        anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
+        id="workspace-export-menu"
+        onClose={() => setExportMenuAnchorEl(null)}
+        open={Boolean(exportMenuAnchorEl)}
+        slotProps={{
+          paper: {
+            sx: {
+              mt: 0.5,
+              minWidth: 220,
+              borderRadius: '8px',
+              border: `1px solid ${theme.palette.divider}`,
+            },
+          },
+        }}
+        transformOrigin={{ horizontal: 'right', vertical: 'top' }}
+      >
+        {hasDownloadFormats ? (
+          <Typography
+            sx={{
+              px: 1.5,
+              py: 0.5,
+              fontSize: '0.6875rem',
+              fontWeight: 600,
+              color: 'text.secondary',
+            }}
+          >
+            Download workspace
+          </Typography>
+        ) : null}
+        {workspace.session.workspace_download_formats ? (
+          <WorkspaceDownloadButtons
+            key={workspace.session.session_id}
+            sessionId={workspace.session.session_id}
+            formats={workspace.session.workspace_download_formats}
+            candidates={candidates}
+            disabled={autosave.hasPendingEdits || decisionPending}
+            onDownloadStart={() => setExportMenuAnchorEl(null)}
+            onErrorChange={setExportError}
+            variant="menu-items"
+          />
+        ) : null}
+        {hasDownloadFormats ? <Divider sx={{ my: 0.5 }} /> : null}
+        <MenuItem
+          onClick={() => {
+            setExportMenuAnchorEl(null)
+            setBenchmarkSnapshotDialogOpen(true)
+          }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
+        >
+          Send snapshot to Benchmark
+        </MenuItem>
+      </Menu>
+
+      {/* Session Overflow Menu */}
+      <Menu
+        anchorEl={moreMenuAnchorEl}
+        anchorOrigin={{ horizontal: 'right', vertical: 'bottom' }}
+        id="workspace-more-menu"
+        onClose={() => setMoreMenuAnchorEl(null)}
+        open={Boolean(moreMenuAnchorEl)}
+        slotProps={{
+          paper: {
+            sx: {
+              mt: 0.5,
+              minWidth: 215,
+              borderRadius: '8px',
+              border: `1px solid ${theme.palette.divider}`,
+            },
+          },
+        }}
+        transformOrigin={{ horizontal: 'right', vertical: 'top' }}
+      >
+        <MenuItem
+          onClick={() => {
+            setMoreMenuAnchorEl(null)
+            setRevalidationDialogOpen(true)
+          }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
+        >
+          Revalidate all records
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            setMoreMenuAnchorEl(null)
+            if (SUBMISSION_PREVIEW_ENABLED) {
+              setSubmissionDialogOpen(true)
+              return
+            }
+            setSubmissionWipDialogOpen(true)
+          }}
+          sx={{ fontSize: '0.75rem', minHeight: 32 }}
+        >
+          Preview submission
+        </MenuItem>
+        <Divider sx={{ my: 0.5 }} />
+        <MenuItem
+          onClick={() => {
+            setMoreMenuAnchorEl(null)
+            void navigator.clipboard?.writeText(workspace.session.session_id).catch(() => {})
+          }}
+          sx={{ display: 'flex', justifyContent: 'space-between', gap: 1.5, fontSize: '0.75rem', minHeight: 32 }}
+        >
+          <span>Copy Session ID</span>
+          <Box
+            component="span"
+            sx={{
+              color: 'text.secondary',
+              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.6875rem',
+            }}
+          >
+            {workspace.session.session_id.slice(0, 10)}
+          </Box>
+        </MenuItem>
+      </Menu>
+
+      {/* Revalidate All Dialog */}
+      <Dialog open={revalidationDialogOpen} onClose={() => setRevalidationDialogOpen(false)}>
+        <DialogTitle>Revalidate all records</DialogTitle>
+        <DialogContent>
+          <RevalidationControls
+            sessionId={workspace.session.session_id}
+            beforeChange={async () => {
+              if (!await autosave.flush()) {
+                throw new Error('Save your current edits before requesting validation.')
+              }
+            }}
+            onChanged={refreshAfterReview}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRevalidationDialogOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Hidden Records Dialog */}
+      <Dialog
+        fullWidth
+        maxWidth="sm"
+        onClose={() => setHiddenDialogOpen(false)}
+        open={hiddenDialogOpen}
+      >
+        <DialogTitle>Hidden records ({hiddenRecords.length})</DialogTitle>
+        <DialogContent dividers>
+          <HiddenRecordsPanel defaultExpanded records={hiddenRecords} />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setHiddenDialogOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Retired Records Dialog */}
+      <Dialog
+        fullWidth
+        maxWidth="md"
+        onClose={() => setRetiredDialogOpen(false)}
+        open={retiredDialogOpen}
+      >
+        <DialogTitle>Retired records ({retiredRecords.length})</DialogTitle>
+        <DialogContent dividers>
+          <RetiredRecordsPanel
+            beforeChange={async () => {
+              if (!await autosave.flush()) {
+                throw new Error('Save your edits before restoring a record.')
+              }
+            }}
+            defaultExpanded
+            onChanged={refreshAfterReview}
+            records={retiredRecords}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRetiredDialogOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Keyboard Shortcuts Dialog */}
+      <Dialog
+        fullWidth
+        maxWidth="xs"
+        onClose={() => setShortcutsDialogOpen(false)}
+        open={shortcutsDialogOpen}
+      >
+        <DialogTitle>Keyboard shortcuts</DialogTitle>
+        <DialogContent dividers>
+          <Stack spacing={1}>
+            {KEYBOARD_SHORTCUT_ROWS.map((item) => (
+              <Stack
+                direction="row"
+                key={item.keys}
+                sx={{ alignItems: 'center', justifyContent: 'space-between', gap: 2 }}
+              >
+                <Typography sx={{ fontSize: '0.8125rem', color: 'text.primary' }}>
+                  {item.description}
+                </Typography>
+                <Box
+                  component="kbd"
+                  sx={{
+                    px: 0.75,
+                    py: 0.25,
+                    borderRadius: '4px',
+                    border: `1px solid ${theme.palette.divider}`,
+                    backgroundColor: theme.palette.background.default,
+                    fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontSize: '0.6875rem',
+                    color: 'text.secondary',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {item.keys}
+                </Box>
+              </Stack>
+            ))}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setShortcutsDialogOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
 
       {SUBMISSION_PREVIEW_ENABLED ? (
         <SubmissionPreviewDialog
@@ -903,9 +1601,7 @@ function CurationWorkspacePageContent({
       >
         <DialogTitle>Submission preview is in progress</DialogTitle>
         <DialogContent dividers>
-          <Typography variant="body2" sx={{
-            color: "text.secondary"
-          }}>
+          <Typography variant="body2" sx={{ color: 'text.secondary' }}>
             Submission preview and submission actions are a work in progress and are disabled
             at the moment. Curators can continue reviewing and editing objects here; the
             submission workflow will be re-enabled when it is ready.
@@ -927,7 +1623,7 @@ function CurationWorkspacePageContent({
         open={manualObjectDialogOpen}
       />
     </Box>
-  );
+  )
 }
 
 function CurationWorkspacePage() {
@@ -1068,18 +1764,14 @@ function CurationWorkspacePage() {
           justifyContent: 'center',
         }}
       >
-        <Stack spacing={2} sx={{
-          alignItems: "center"
-        }}>
+        <Stack spacing={2} sx={{ alignItems: 'center' }}>
           <CircularProgress />
-          <Typography sx={{
-            color: "text.secondary"
-          }}>
+          <Typography sx={{ color: 'text.secondary' }}>
             Loading curation workspace...
           </Typography>
         </Stack>
       </Box>
-    );
+    )
   }
 
   if (!workspace || contextValue === null) {
@@ -1114,7 +1806,10 @@ function CurationWorkspacePage() {
   return (
     <CurationWorkspaceProvider value={contextValue}>
       <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId ?? null}>
-        <CurationWorkspacePageContent queueNavigationState={queueNavigationState} loadingWorkspace={workspaceQuery.isFetching} />
+        <CurationWorkspacePageContent
+          queueNavigationState={queueNavigationState}
+          loadingWorkspace={workspaceQuery.isFetching}
+        />
       </CurationWorkspaceRuntimeProvider>
     </CurationWorkspaceProvider>
   )

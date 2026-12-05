@@ -141,6 +141,8 @@ export function PdfViewerChrome({
 }: PdfViewerChromeProps) {
   const theme = useTheme()
   const isCurationVariant = variant === 'curation'
+  const isDarkCuration = isCurationVariant && theme.palette.mode === 'dark'
+  const isLightCuration = isCurationVariant && theme.palette.mode === 'light'
   const showsPdf = activeFile !== null && isPdfFile(activeFile)
   const controlsDisabled = !activeDocument || status !== 'ready'
   const searchDisabled = controlsDisabled || searchQuery.trim().length === 0
@@ -176,28 +178,34 @@ export function PdfViewerChrome({
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
-        borderRadius: isCurationVariant ? 1 : undefined,
-        border: isCurationVariant
+        borderRadius: isCurationVariant ? 1.5 : undefined,
+        border: isDarkCuration
           ? `1px solid ${alpha(theme.palette.primary.light, 0.2)}`
-          : undefined,
-        backgroundColor: isCurationVariant
+          : isLightCuration
+            ? `1px solid ${theme.palette.divider}`
+            : undefined,
+        backgroundColor: isDarkCuration
           ? '#071524'
           : 'background.paper',
-        boxShadow: isCurationVariant
+        boxShadow: isDarkCuration
           ? `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.05)}, 0 18px 40px ${alpha('#000', 0.24)}`
-          : undefined,
+          : isLightCuration
+            ? 'none'
+            : undefined,
       }}
     >
       <Box
         sx={{
           px: isCurationVariant ? 1.5 : 2,
-          py: isCurationVariant ? 1.25 : 2,
+          py: isCurationVariant ? 1 : 2,
           minWidth: 0,
           borderBottom: 1,
-          borderColor: isCurationVariant ? alpha(theme.palette.primary.light, 0.16) : 'divider',
-          background: isCurationVariant
+          borderColor: isDarkCuration ? alpha(theme.palette.primary.light, 0.16) : 'divider',
+          background: isDarkCuration
             ? `linear-gradient(180deg, ${alpha(theme.palette.primary.main, 0.08)}, ${alpha('#071524', 0)})`
-            : undefined,
+            : isLightCuration
+              ? alpha(theme.palette.background.default, 0.7)
+              : undefined,
         }}
       >
         {activeDocument ? (
@@ -206,8 +214,9 @@ export function PdfViewerChrome({
               <Typography
                 variant="subtitle2"
                 sx={{
-                  color: alpha(theme.palette.common.white, 0.92),
-                  fontWeight: 800,
+                  color: isDarkCuration ? alpha(theme.palette.common.white, 0.92) : 'text.primary',
+                  fontSize: '0.8125rem',
+                  fontWeight: 600,
                   letterSpacing: 0,
                   lineHeight: 1.25,
                 }}
@@ -237,7 +246,7 @@ export function PdfViewerChrome({
                       ...(isCurationVariant && {
                         height: 24,
                         borderRadius: 999,
-                        fontWeight: 700,
+                        fontWeight: 600,
                         '& .MuiChip-label': { px: 1 },
                       }),
                     }}
@@ -250,9 +259,11 @@ export function PdfViewerChrome({
                       marginTop: 0.5,
                       ...(isCurationVariant && {
                         height: 24,
-                        borderColor: alpha(theme.palette.primary.main, 0.54),
-                        color: theme.palette.primary.light,
-                        fontWeight: 700,
+                        borderColor: isDarkCuration
+                          ? alpha(theme.palette.primary.main, 0.54)
+                          : alpha(theme.palette.primary.main, 0.4),
+                        color: isDarkCuration ? theme.palette.primary.light : theme.palette.primary.main,
+                        fontWeight: 600,
                         '& .MuiChip-label': { px: 1 },
                       }),
                     }}
@@ -266,9 +277,13 @@ export function PdfViewerChrome({
                         marginTop: 0.5,
                         ...(isCurationVariant && {
                           height: 24,
-                          borderColor: alpha(theme.palette.common.white, 0.18),
-                          color: alpha(theme.palette.common.white, 0.78),
-                          fontWeight: 700,
+                          borderColor: isDarkCuration
+                            ? alpha(theme.palette.common.white, 0.18)
+                            : theme.palette.divider,
+                          color: isDarkCuration
+                            ? alpha(theme.palette.common.white, 0.78)
+                            : theme.palette.text.secondary,
+                          fontWeight: 600,
                           '& .MuiChip-label': { px: 1 },
                         }),
                       }}
@@ -292,19 +307,31 @@ export function PdfViewerChrome({
                 alignItems: 'center',
                 gap: 1,
                 minWidth: 0,
-                '& .MuiIconButton-root': isCurationVariant
+                '& .MuiIconButton-root': isDarkCuration
                   ? {
                       border: `1px solid ${alpha(theme.palette.common.white, 0.1)}`,
                       borderRadius: 1,
                       color: alpha(theme.palette.common.white, 0.82),
-                      height: 32,
-                      width: 32,
+                      height: 30,
+                      width: 30,
                       '&:hover': {
                         backgroundColor: alpha(theme.palette.primary.main, 0.14),
                         borderColor: alpha(theme.palette.primary.main, 0.42),
                       },
                     }
-                  : undefined,
+                  : isLightCuration
+                    ? {
+                        border: `1px solid ${theme.palette.divider}`,
+                        borderRadius: 1,
+                        color: theme.palette.text.primary,
+                        height: 30,
+                        width: 30,
+                        '&:hover': {
+                          backgroundColor: theme.palette.action.hover,
+                          borderColor: alpha(theme.palette.primary.main, 0.42),
+                        },
+                      }
+                    : undefined,
               }}
             >
               <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
@@ -323,15 +350,15 @@ export function PdfViewerChrome({
                 <Typography
                   variant="body2"
                   sx={{
-                    color: "text.secondary",
+                    color: 'text.secondary',
                     minWidth: 72,
                     textAlign: 'center',
-
                     ...(isCurationVariant && {
-                      color: alpha(theme.palette.common.white, 0.82),
+                      color: isDarkCuration ? alpha(theme.palette.common.white, 0.82) : 'text.primary',
                       fontVariantNumeric: 'tabular-nums',
-                      fontWeight: 700,
-                    })
+                      fontWeight: 500,
+                      fontSize: '0.75rem',
+                    }),
                   }}>
                   {currentPage} / {activeFile?.page_count}
                 </Typography>
@@ -365,15 +392,15 @@ export function PdfViewerChrome({
                 <Typography
                   variant="body2"
                   sx={{
-                    color: "text.secondary",
+                    color: 'text.secondary',
                     minWidth: 48,
                     textAlign: 'center',
-
                     ...(isCurationVariant && {
-                      color: alpha(theme.palette.common.white, 0.82),
+                      color: isDarkCuration ? alpha(theme.palette.common.white, 0.82) : 'text.primary',
                       fontVariantNumeric: 'tabular-nums',
-                      fontWeight: 700,
-                    })
+                      fontWeight: 500,
+                      fontSize: '0.75rem',
+                    }),
                   }}>
                   {zoomLevel}%
                 </Typography>
@@ -419,7 +446,7 @@ export function PdfViewerChrome({
                   '& .MuiInputBase-input': {
                     minWidth: 0,
                   },
-                  ...(isCurationVariant && {
+                  ...(isDarkCuration && {
                     '& .MuiOutlinedInput-root': {
                       backgroundColor: alpha('#020915', 0.58),
                       borderRadius: 1,
@@ -435,7 +462,26 @@ export function PdfViewerChrome({
                       },
                     },
                     '& .MuiInputBase-input': {
-                      fontSize: '0.82rem',
+                      fontSize: '0.75rem',
+                    },
+                  }),
+                  ...(isLightCuration && {
+                    '& .MuiOutlinedInput-root': {
+                      backgroundColor: theme.palette.background.paper,
+                      borderRadius: 1,
+                      color: theme.palette.text.primary,
+                      '& fieldset': {
+                        borderColor: theme.palette.divider,
+                      },
+                      '&:hover fieldset': {
+                        borderColor: alpha(theme.palette.primary.main, 0.45),
+                      },
+                      '&.Mui-focused fieldset': {
+                        borderColor: theme.palette.primary.main,
+                      },
+                    },
+                    '& .MuiInputBase-input': {
+                      fontSize: '0.75rem',
                     },
                   }),
                 }}
@@ -509,7 +555,11 @@ export function PdfViewerChrome({
           position: 'relative',
           minHeight: 0,
           minWidth: 0,
-          backgroundColor: isCurationVariant ? '#030a13' : undefined,
+          backgroundColor: isDarkCuration
+            ? '#030a13'
+            : isLightCuration
+              ? '#eef3f8'
+              : undefined,
         }}
       >
         {activeDocument && navigationResult?.degraded && navigationBannerMessage && (
@@ -678,7 +728,11 @@ export function PdfViewerChrome({
             pointerEvents: activeDocument ? 'auto' : 'none',
             width: '100%',
             height: '100%',
-            backgroundColor: isCurationVariant ? '#030a13' : theme.palette.background.default,
+            backgroundColor: isDarkCuration
+              ? '#030a13'
+              : isLightCuration
+                ? '#eef3f8'
+                : theme.palette.background.default,
           }}
         />
       </Box>

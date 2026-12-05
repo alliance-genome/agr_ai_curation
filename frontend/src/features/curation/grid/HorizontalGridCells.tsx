@@ -1,5 +1,6 @@
 import FindInPageOutlinedIcon from '@mui/icons-material/FindInPageOutlined'
 import { Box, ButtonBase, IconButton, Stack, Tooltip, Typography } from '@mui/material'
+import { alpha } from '@mui/material/styles'
 
 import {
   buildNavigationCommandFromEnvelopeEvidenceProjection,
@@ -53,15 +54,15 @@ export function HorizontalGridRationaleLine({
       title={rationale.value ?? undefined}
       sx={{
         display: '-webkit-box',
-        fontSize: 11,
-        lineHeight: 1.25,
+        fontSize: '0.6875rem',
+        lineHeight: 1.35,
         overflow: 'hidden',
         overflowWrap: 'anywhere',
         WebkitBoxOrient: 'vertical',
         WebkitLineClamp: 2,
       }}
     >
-      <Box component="span" sx={{ fontWeight: 700 }}>Rationale: </Box>
+      <Box component="span" sx={{ fontWeight: 600 }}>Rationale: </Box>
       {rationale.value ?? (
         <Box component="span" sx={{ fontStyle: 'italic' }}>Not recorded</Box>
       )}
@@ -71,8 +72,8 @@ export function HorizontalGridRationaleLine({
 
 const RESOLUTION_LINE_SX = {
   display: '-webkit-box',
-  fontSize: 11,
-  lineHeight: 1.25,
+  fontSize: '0.6875rem',
+  lineHeight: 1.3,
   overflow: 'hidden',
   overflowWrap: 'anywhere',
   WebkitBoxOrient: 'vertical',
@@ -80,7 +81,7 @@ const RESOLUTION_LINE_SX = {
 } as const
 
 // Read by screen readers, not shown; the clamped lines keep their full text in
-// the DOM, and the Details popover shows everything in full for keyboard users.
+// the DOM, and the Inspector drawer shows everything in full for keyboard users.
 const VISUALLY_HIDDEN_SX = {
   border: 0,
   clip: 'rect(0 0 0 0)',
@@ -105,13 +106,15 @@ export function HorizontalGridOverrideBadge({ cell }: { cell: HorizontalGridFiel
       data-slot="field-override-badge"
       sx={(theme) => ({
         alignSelf: 'flex-start',
-        border: `1px solid ${theme.palette.info.main}`,
         borderRadius: '4px',
-        color: theme.palette.mode === 'light' ? theme.palette.info.dark : theme.palette.info.light,
-        fontSize: 10,
-        fontWeight: 700,
-        lineHeight: 1.3,
-        px: '4px',
+        backgroundColor: theme.palette.mode === 'dark'
+          ? 'rgba(168, 85, 247, 0.18)'
+          : 'rgba(126, 34, 206, 0.1)',
+        color: theme.palette.mode === 'dark' ? '#d8b4fe' : '#6b21a8',
+        fontSize: '0.6875rem',
+        fontWeight: 500,
+        lineHeight: 1.35,
+        px: '5px',
       })}
     >
       Curator override
@@ -120,7 +123,7 @@ export function HorizontalGridOverrideBadge({ cell }: { cell: HorizontalGridFiel
 }
 
 /**
- * The paper wording and the lookup result under a validated value (ALL-1283).
+ * The paper wording and the lookup result under a validated value.
  * Each value's lines appear once per row, on the first cell that shows it.
  * Who made a curator override, the validator's explanation and message
  * follow the lookup result for screen readers and in the line's title. An
@@ -148,7 +151,7 @@ export function HorizontalGridResolutionLines({ cell }: { cell: HorizontalGridFi
           title={paperWording}
           sx={RESOLUTION_LINE_SX}
         >
-          <Box component="span" sx={{ fontWeight: 700 }}>Paper wording: </Box>
+          <Box component="span" sx={{ fontWeight: 500 }}>Paper wording: </Box>
           {paperWording}
         </Typography>
       ) : null}
@@ -158,7 +161,7 @@ export function HorizontalGridResolutionLines({ cell }: { cell: HorizontalGridFi
         title={horizontalGridValidationDetails(values).map((lines) => lines.join('\n')).join('\n\n')}
         sx={RESOLUTION_LINE_SX}
       >
-        <Box component="span" sx={{ fontWeight: 700 }}>Lookup result: </Box>
+        <Box component="span" sx={{ fontWeight: 500 }}>Lookup result: </Box>
         {horizontalGridLookupResult(values)}
         {validatorWords.length > 0 ? (
           <Box component="span" data-slot="field-validator-words" sx={VISUALLY_HIDDEN_SX}>
@@ -171,7 +174,7 @@ export function HorizontalGridResolutionLines({ cell }: { cell: HorizontalGridFi
           color="warning.dark"
           data-slot="field-override-disagreement"
           key={index}
-          sx={{ fontSize: 11, fontWeight: 700, lineHeight: 1.25, overflowWrap: 'anywhere' }}
+          sx={{ fontSize: '0.6875rem', fontWeight: 600, lineHeight: 1.3, overflowWrap: 'anywhere' }}
         >
           {message}
         </Typography>
@@ -197,8 +200,8 @@ export function HorizontalGridContextCellContent({
 }) {
   return (
     <Stack
-      spacing={0.25}
-      sx={{ height: '100%', minWidth: 0, p: '6px 8px 30px 9px', position: 'relative' }}
+      spacing={0.5}
+      sx={{ minWidth: 0, px: '10px', py: '8px', position: 'relative' }}
     >
       <ButtonBase
         aria-label={`Select ${cell.value.identityLabel}`}
@@ -207,7 +210,7 @@ export function HorizontalGridContextCellContent({
         onClick={onSelect}
         sx={{
           alignItems: 'stretch',
-          borderRadius: 1,
+          borderRadius: '4px',
           display: 'flex',
           justifyContent: 'flex-start',
           minWidth: 0,
@@ -219,45 +222,43 @@ export function HorizontalGridContextCellContent({
           spacing={0.25}
           sx={{
             minWidth: 0,
-            width: "100%"
-          }}>
-          <Typography noWrap variant="body2" sx={{
-            fontWeight: 750
-          }}>
+            width: '100%',
+          }}
+        >
+          <Typography
+            noWrap
+            title={cell.value.identityLabel}
+            sx={{
+              fontSize: '0.8125rem',
+              fontWeight: 600,
+              lineHeight: 1.3,
+              color: 'text.primary',
+            }}
+          >
             {cell.value.identityLabel}
           </Typography>
           {cell.value.secondaryLabel ? (
-            <Typography noWrap variant="caption" sx={{
-              color: "text.secondary"
-            }}>
+            <Typography
+              noWrap
+              title={cell.value.secondaryLabel}
+              sx={{
+                fontSize: '0.6875rem',
+                lineHeight: 1.3,
+                color: 'text.secondary',
+              }}
+            >
               {cell.value.secondaryLabel}
             </Typography>
           ) : null}
           <HorizontalGridRationaleLine rationale={cell.value.rationale} />
         </Stack>
       </ButtonBase>
+
       {cell.evidence.length > 0 ? (
         <Stack
           direction="row"
-          spacing={0.25}
-          sx={(theme) => ({
-            bottom: 4,
-            left: 7,
-            position: 'absolute',
-            p: '2px',
-            border: `1px solid ${theme.palette.divider}`,
-            borderRadius: '6px',
-            backgroundColor: theme.palette.mode === 'light' ? 'rgba(247, 249, 248, 0.94)' : theme.palette.grey[800],
-            '& .MuiIconButton-root': {
-              color: theme.palette.mode === 'light' ? '#60757a' : theme.palette.text.secondary,
-              transition: 'background 140ms ease, box-shadow 140ms ease, color 140ms ease',
-            },
-            '& .MuiIconButton-root:hover, & .MuiIconButton-root:focus-visible': {
-              backgroundColor: theme.palette.background.paper,
-              boxShadow: '0 1px 3px rgba(30, 51, 59, 0.13)',
-              color: theme.palette.mode === 'light' ? '#176c66' : theme.palette.primary.light,
-            },
-          })}
+          spacing={0.375}
+          sx={{ alignItems: 'center', flexWrap: 'wrap' }}
         >
           {cell.evidence.map((projection, index) => {
             const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
@@ -286,14 +287,26 @@ export function HorizontalGridContextCellContent({
                     disabled={!canOpenDetails}
                     onClick={canOpenDetails
                       ? (event) => {
+                          event.stopPropagation()
                           onSelect()
                           onEvidence(projection, command, event.currentTarget)
                         }
                       : undefined}
                     size="small"
-                    sx={{ borderRadius: '4px', height: 23, width: 23 }}
+                    sx={(theme) => ({
+                      borderRadius: '4px',
+                      height: 22,
+                      width: 22,
+                      p: 0,
+                      border: `1px solid ${theme.palette.divider}`,
+                      color: theme.palette.text.secondary,
+                      '&:hover': {
+                        color: theme.palette.primary.main,
+                        borderColor: alpha(theme.palette.primary.main, 0.45),
+                      },
+                    })}
                   >
-                    <FindInPageOutlinedIcon sx={{ fontSize: 14 }} />
+                    <FindInPageOutlinedIcon sx={{ fontSize: 13 }} />
                   </IconButton>
                 </span>
               </Tooltip>
@@ -302,7 +315,7 @@ export function HorizontalGridContextCellContent({
         </Stack>
       ) : null}
     </Stack>
-  );
+  )
 }
 
 export function HorizontalGridFieldCellContent({
@@ -321,13 +334,15 @@ export function HorizontalGridFieldCellContent({
   if (!field || !cell.hasField) {
     return (
       <Typography
-        variant="body2"
         sx={{
-          color: "text.disabled",
-          fontStyle: "italic"
-        }}>Not available
-              </Typography>
-    );
+          color: 'text.disabled',
+          fontSize: '0.75rem',
+          fontStyle: 'italic',
+        }}
+      >
+        Not available
+      </Typography>
+    )
   }
 
   const value = cell.displayText
@@ -350,63 +365,36 @@ export function HorizontalGridFieldCellContent({
       ? 'Needs review'
       : 'Not validated'
 
-  return (
-    <Stack
-      spacing={0.35}
-      sx={{
-        minWidth: 0,
-        width: "100%"
-      }}>
-      <ButtonBase
-        aria-describedby={cell.resolutionDescribedBy.length > 0
-          ? cell.resolutionDescribedBy.join(' ')
-          : undefined}
-        aria-label={`Select ${field.label} for ${cell.fieldPath}: ${value ?? 'Empty value'}`
-          + `${cell.curatorOverride ? ', curator override' : ''}. ${stateLabel}.`}
-        aria-pressed={active}
-        data-field-key={field.field_key}
-        data-testid={`horizontal-grid-field-${field.field_key}`}
-        onClick={onSelect}
-        sx={{
-          alignItems: 'flex-start',
-          borderRadius: 1,
-          display: 'flex',
-          justifyContent: 'flex-start',
-          minWidth: 0,
-          textAlign: 'left',
-          width: '100%',
-        }}
-      >
-        <Stack
-          direction="row"
-          sx={{
-            minWidth: 0,
-            width: "100%"
-          }}>
-          <Typography
-            aria-label={value === null ? 'Empty value' : undefined}
-            color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : undefined}
-            data-slot="field-value"
-            title={value ?? undefined}
-            sx={{
-              display: '-webkit-box',
-              overflow: 'hidden',
-              overflowWrap: 'anywhere',
-              WebkitBoxOrient: 'vertical',
-              WebkitLineClamp: 1,
-              fontSize: 12,
-              fontWeight: 670,
-              lineHeight: 1.22,
-              whiteSpace: 'pre-wrap',
-            }}
-          >
-            {value ?? '—'}
-          </Typography>
-        </Stack>
-      </ButtonBase>
-      <HorizontalGridOverrideBadge cell={cell} />
-      <HorizontalGridResolutionLines cell={cell} />
-      {state === 'needs-review' || state === 'ai-unconfirmed' ? (
+  const renderValidationDot = () => {
+    if (state === 'resolved') {
+      return (
+        <Box
+          aria-hidden="true"
+          component="span"
+          data-slot="field-vdot"
+          sx={(theme) => ({
+            width: 15,
+            height: 15,
+            mt: '2px',
+            borderRadius: '50%',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: '10px',
+            fontWeight: 600,
+            flexShrink: 0,
+            backgroundColor: alpha(theme.palette.success.main, theme.palette.mode === 'dark' ? 0.16 : 0.12),
+            color: theme.palette.mode === 'dark' ? theme.palette.success.light : theme.palette.success.dark,
+          })}
+        >
+          ✓
+        </Box>
+      )
+    }
+
+    if (state === 'needs-review' || state === 'ai-unconfirmed') {
+      const isWarning = state === 'needs-review'
+      return (
         <Tooltip
           arrow
           title={(
@@ -422,21 +410,123 @@ export function HorizontalGridFieldCellContent({
           <Box
             aria-label={`${stateLabel}${stateMessages.length > 0 ? `: ${stateMessages.join(' ')}` : ''}`}
             component="span"
-            data-severity={state === 'needs-review' ? 'warning' : 'error'}
+            data-severity={isWarning ? 'warning' : 'error'}
             data-slot="field-state-marker"
             role="img"
-            sx={{ alignSelf: 'flex-start', display: 'inline-flex' }}
             tabIndex={0}
+            sx={(theme) => ({
+              width: 15,
+              height: 15,
+              mt: '2px',
+              borderRadius: '50%',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '10px',
+              fontWeight: 600,
+              flexShrink: 0,
+              backgroundColor: isWarning
+                ? alpha(theme.palette.warning.main, theme.palette.mode === 'dark' ? 0.2 : 0.14)
+                : alpha(theme.palette.error.main, theme.palette.mode === 'dark' ? 0.2 : 0.12),
+              color: isWarning
+                ? (theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark)
+                : (theme.palette.mode === 'dark' ? theme.palette.error.light : theme.palette.error.dark),
+            })}
           >
             <Box aria-hidden="true" component="span" data-slot="field-state-marker-icon">
-              {state === 'needs-review' ? '!' : '×'}
+              {isWarning ? '!' : '×'}
             </Box>
-            <Box component="span" data-slot="field-state-marker-text">
+            <Box component="span" data-slot="field-state-marker-text" sx={VISUALLY_HIDDEN_SX}>
               {stateMessages.join(' ') || stateLabel}
             </Box>
           </Box>
         </Tooltip>
-      ) : null}
+      )
+    }
+
+    return (
+      <Box
+        aria-hidden="true"
+        component="span"
+        data-slot="field-vdot"
+        sx={{
+          width: 15,
+          height: 15,
+          mt: '2px',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: '11px',
+          color: 'text.disabled',
+          flexShrink: 0,
+        }}
+      >
+        ·
+      </Box>
+    )
+  }
+
+  return (
+    <Stack
+      direction="row"
+      spacing={0.875}
+      sx={{
+        alignItems: 'flex-start',
+        minWidth: 0,
+        width: '100%',
+      }}
+    >
+      {renderValidationDot()}
+      <Stack
+        spacing={0.25}
+        sx={{
+          minWidth: 0,
+          flex: 1,
+        }}
+      >
+        <ButtonBase
+          aria-describedby={cell.resolutionDescribedBy.length > 0
+            ? cell.resolutionDescribedBy.join(' ')
+            : undefined}
+          aria-label={`Select ${field.label} for ${cell.fieldPath}: ${value ?? 'Empty value'}`
+            + `${cell.curatorOverride ? ', curator override' : ''}. ${stateLabel}.`}
+          aria-pressed={active}
+          data-field-key={field.field_key}
+          data-testid={`horizontal-grid-field-${field.field_key}`}
+          onClick={onSelect}
+          sx={{
+            alignItems: 'flex-start',
+            borderRadius: '4px',
+            display: 'flex',
+            justifyContent: 'flex-start',
+            minWidth: 0,
+            textAlign: 'left',
+            width: '100%',
+          }}
+        >
+          <Typography
+            aria-label={value === null ? 'Empty value' : undefined}
+            color={value === HORIZONTAL_GRID_UNRESOLVED_TEXT ? 'error.main' : 'text.primary'}
+            data-slot="field-value"
+            title={value ?? undefined}
+            sx={{
+              display: '-webkit-box',
+              overflow: 'hidden',
+              overflowWrap: 'anywhere',
+              WebkitBoxOrient: 'vertical',
+              WebkitLineClamp: 2,
+              fontSize: '0.8125rem',
+              fontWeight: 500,
+              lineHeight: 1.3,
+              whiteSpace: 'pre-wrap',
+            }}
+          >
+            {value ?? '—'}
+          </Typography>
+        </ButtonBase>
+        <HorizontalGridOverrideBadge cell={cell} />
+        <HorizontalGridResolutionLines cell={cell} />
+      </Stack>
     </Stack>
-  );
+  )
 }

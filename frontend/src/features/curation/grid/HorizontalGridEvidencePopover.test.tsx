@@ -335,8 +335,8 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
         : nativeMatches(selector)
     ))
     try {
-      const closeButton = within(dialog).getByRole('button', { name: 'Close evidence details' })
-      closeButton.focus()
+      const tabs = within(dialog).getAllByRole('tab')
+      tabs.at(-1)!.focus()
       await user.tab()
       expect(fileSegment).toHaveFocus()
       const focusTooltip = await screen.findByRole('tooltip', { name: longFilename })
@@ -354,6 +354,75 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     }
 
     cleanupAnchor()
+  })
+
+  it('switches between Evidence, Validation & Edit, and History tabs and supports field chips and Accept/Reject controls', async () => {
+    const user = userEvent.setup()
+    const onSelectSecondField = vi.fn()
+    const onAccept = vi.fn()
+    const onReject = vi.fn()
+    const onEdit = vi.fn()
+
+    render(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={vi.fn()}
+          target={{
+            candidateId: 'cand-1',
+            sessionId: 'session-1',
+            canonicalFieldValue: 'XS0401',
+            extractorComparison: {
+              fieldKey: 'proposed_allele',
+              fieldPath: 'allele.proposed_symbol',
+              label: 'Proposed allele',
+              value: 'XS0401',
+              outcome: 'confirmed',
+            },
+            fieldLabel: 'Allele',
+            fieldValue: 'XS0401',
+            onEvidence: vi.fn(),
+            projections: [makeProjection({ file_id: MAIN_FILE_ID, page_number: 4 })],
+            resolutionValues: [],
+            sourceMention: 'XS0401',
+            state: 'resolved',
+            validatorResolved: true,
+            validationMessages: [],
+            recordTitle: 'Record Alpha',
+            recordRationale: 'Direct experimental evidence.',
+            candidateStatus: 'pending',
+            canAccept: true,
+            onAccept,
+            onReject,
+            canEdit: true,
+            onEdit,
+            fields: [
+              { key: 'allele.symbol', label: 'Allele', state: 'resolved', active: true, onSelect: vi.fn() },
+              { key: 'phenotype.term', label: 'Phenotype', state: 'needs-review', active: false, onSelect: onSelectSecondField },
+            ],
+          }}
+        />
+      </ThemeProvider>,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'Allele: XS0401' })
+    expect(within(dialog).getByText('Record Alpha')).toBeInTheDocument()
+    expect(within(dialog).getByText('Direct experimental evidence.')).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Phenotype' }))
+    expect(onSelectSecondField).toHaveBeenCalledTimes(1)
+
+    await user.click(within(dialog).getByRole('button', { name: 'Accept' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Reject' }))
+    expect(onAccept).toHaveBeenCalledTimes(1)
+    expect(onReject).toHaveBeenCalledTimes(1)
+
+    await user.click(within(dialog).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(dialog).getByTestId('horizontal-grid-extractor-comparison')).toBeInTheDocument()
+    expect(within(dialog).getByTestId('horizontal-grid-current-status')).toHaveTextContent('Curator validated')
+
+    await user.click(within(dialog).getByRole('button', { name: /Edit \/ override field/i }))
+    expect(onEdit).toHaveBeenCalledTimes(1)
   })
 })
 
