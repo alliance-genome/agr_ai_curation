@@ -50,19 +50,29 @@ LANGFUSE_S3_SCOPES = (
         "LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT",
         "LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID",
         "LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY",
+        "LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE",
+        True,
     ),
     (
         "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT",
         "LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID",
         "LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY",
+        "LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE",
+        True,
     ),
     (
         "LANGFUSE_S3_BATCH_EXPORT_ENDPOINT",
         "LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID",
         "LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY",
+        "LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE",
+        False,
     ),
 )
-PLACEHOLDER_SUBSTRINGS = ("change_me", "your_minio_password")
+PLACEHOLDER_SUBSTRINGS = (
+    "change_me",
+    "your_minio_password",
+    "your-langfuse-s3-bucket",
+)
 
 
 def _env_str(env: dict[str, Any], key: str) -> str:
@@ -242,8 +252,12 @@ def validate_config(
     local_s3_enabled = "minio" in services
     if local_s3_enabled:
         minio_env = _environment(services["minio"])
-        if not _env_str(minio_env, "RUSTFS_ACCESS_KEY"):
-            errors.append("minio.RUSTFS_ACCESS_KEY must be configured when local-s3 is enabled")
+        minio_access = _env_str(minio_env, "RUSTFS_ACCESS_KEY")
+        if not minio_access or _is_placeholder(minio_access):
+            errors.append(
+                "minio.RUSTFS_ACCESS_KEY must be configured with a non-placeholder value "
+                "when local-s3 is enabled"
+            )
         minio_secret = _env_str(minio_env, "RUSTFS_SECRET_KEY")
         if not minio_secret or _is_placeholder(minio_secret):
             errors.append(
@@ -255,36 +269,77 @@ def validate_config(
         if service_name not in services:
             continue
         lf_env = _environment(services[service_name])
-        event_bucket = _env_str(lf_env, "LANGFUSE_S3_EVENT_UPLOAD_BUCKET")
-        if not event_bucket or _is_placeholder(event_bucket):
+        for bucket_key in (
+            "LANGFUSE_S3_EVENT_UPLOAD_BUCKET",
+            "LANGFUSE_S3_MEDIA_UPLOAD_BUCKET",
+        ):
+            bucket_val = _env_str(lf_env, bucket_key)
+            if not bucket_val or _is_placeholder(bucket_val):
+                errors.append(
+                    f"{service_name}.{bucket_key} must be configured "
+                    "with a non-placeholder bucket name"
+                )
+        batch_export_enabled = _as_bool(lf_env.get("LANGFUSE_S3_BATCH_EXPORT_ENABLED")) is True
+        batch_export_bucket = _env_str(lf_env, "LANGFUSE_S3_BATCH_EXPORT_BUCKET")
+        if batch_export_enabled and (not batch_export_bucket or _is_placeholder(batch_export_bucket)):
             errors.append(
-                f"{service_name}.LANGFUSE_S3_EVENT_UPLOAD_BUCKET must be configured "
-                "with a non-placeholder bucket name"
+                f"{service_name}.LANGFUSE_S3_BATCH_EXPORT_BUCKET must be configured "
+                "with a non-placeholder bucket name when batch exports are enabled"
             )
-        for endpoint_key, access_key, secret_key in LANGFUSE_S3_SCOPES:
+        elif batch_export_bucket and _is_placeholder(batch_export_bucket):
+            errors.append(
+                f"{service_name}.LANGFUSE_S3_BATCH_EXPORT_BUCKET must not use a placeholder value"
+            )
+        for (
+            endpoint_key,
+            access_key,
+            secret_key,
+            force_path_style_key,
+            required_for_local_s3,
+        ) in LANGFUSE_S3_SCOPES:
             endpoint = _env_str(lf_env, endpoint_key)
             access_val = _env_str(lf_env, access_key)
             secret_val = _env_str(lf_env, secret_key)
-            if _is_local_minio_endpoint(endpoint):
+            targets_minio = _is_local_minio_endpoint(endpoint)
+            if targets_minio:
                 if not local_s3_enabled:
                     errors.append(
                         f"{service_name}.{endpoint_key} points to local minio service, "
                         "but the local-s3 Compose profile is not enabled"
                     )
-                elif not access_val or not secret_val:
-                    errors.append(
-                        f"{service_name}.{access_key} and {secret_key} must both be set "
-                        "when targeting the local minio service"
-                    )
+                else:
+                    if not access_val or not secret_val:
+                        errors.append(
+                            f"{service_name}.{access_key} and {secret_key} must both be set "
+                            "when targeting the local minio service"
+                        )
+                    if _as_bool(lf_env.get(force_path_style_key)) is not True:
+                        errors.append(
+                            f"{service_name}.{force_path_style_key} must render as true "
+                            "when targeting the local minio service"
+                        )
+            elif local_s3_enabled and (
+                required_for_local_s3
+                or (endpoint_key == "LANGFUSE_S3_BATCH_EXPORT_ENDPOINT" and batch_export_enabled)
+            ):
+                errors.append(
+                    f"{service_name}.{endpoint_key} must target the local minio service "
+                    "when the local-s3 Compose profile is enabled"
+                )
             if bool(access_val) != bool(secret_val):
                 errors.append(
                     f"{service_name}.{access_key} and {secret_key} must both be set "
                     "for static credentials or both be blank for IAM role auth"
                 )
-            elif secret_val and _is_placeholder(secret_val):
-                errors.append(
-                    f"{service_name}.{secret_key} must not use a placeholder value"
-                )
+            else:
+                if access_val and _is_placeholder(access_val):
+                    errors.append(
+                        f"{service_name}.{access_key} must not use a placeholder value"
+                    )
+                if secret_val and _is_placeholder(secret_val):
+                    errors.append(
+                        f"{service_name}.{secret_key} must not use a placeholder value"
+                    )
 
     return errors
 

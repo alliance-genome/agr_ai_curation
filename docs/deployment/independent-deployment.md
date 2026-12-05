@@ -63,19 +63,32 @@ container unless you opt in to the `local-s3` Compose profile.
     access and secret keys together for static credentials).
 - **Local S3 mode (`local-s3` Compose profile):**
   - Enabled automatically by `scripts/install/lib/templates/env.standalone` via
-    `COMPOSE_PROFILES=local-s3`.
+    `COMPOSE_PROFILES=local-s3`. When also enabling the bundled local reranker,
+    combine profiles with commas (`COMPOSE_PROFILES=local-s3,local-reranker`);
+    Stage 2 of the standalone installer configures this automatically when
+    `RERANK_PROVIDER=local_transformers` targets `http://reranker-transformers:8080`.
   - Runs the pinned multi-arch RustFS S3-compatible image under the `minio`
     service name, with `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`,
     `LANGFUSE_S3_*_ENDPOINT=http://minio:9000`, and
-    `LANGFUSE_S3_*_FORCE_PATH_STYLE=true`.
-  - Preflight fails closed if `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` is empty, if any
+    `LANGFUSE_S3_*_FORCE_PATH_STYLE=true`, backed by a dedicated
+    `langfuse_rustfs_data` Docker volume.
+  - Preflight fails closed if `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` or
+    `LANGFUSE_S3_MEDIA_UPLOAD_BUCKET` is empty (or
+    `LANGFUSE_S3_BATCH_EXPORT_BUCKET` when batch exports are enabled), if any
     `LANGFUSE_S3_*_ENDPOINT` targets `http://minio:9000` without `local-s3`
-    enabled, if `MINIO_ROOT_PASSWORD` is missing or a placeholder when
-    `local-s3` is enabled, or if only one half of a static key pair is set.
-  - Note for local development upgrades: if an existing local checkout has a
-    legacy MinIO `langfuse_minio_data` Docker volume, recreate that volume when
-    switching to RustFS (`docker compose down` followed by removing the old
-    `langfuse_minio_data` volume).
+    enabled, if `local-s3` is enabled without local `minio` endpoints or
+    `FORCE_PATH_STYLE=true`, if `MINIO_ROOT_PASSWORD` is missing or a
+    placeholder when `local-s3` is enabled, or if only one half of a static key
+    pair is set.
+  - **Upgrading existing local dev checkouts or standalone `local-s3` installs
+    from legacy MinIO:** RustFS mounts the fresh `langfuse_rustfs_data` volume
+    so any pre-existing `langfuse_minio_data` volume is left untouched and never
+    overwritten. If you need to keep existing objects from legacy MinIO, copy
+    the bucket contents at the S3 API level (for example with `aws s3 sync` or
+    an S3 client) into the new RustFS bucket (or your target AWS S3 bucket) and
+    verify object counts and readability before retiring the old volume. Only
+    remove `langfuse_minio_data` once objects are verified or when the local
+    data is explicitly disposable.
 
 ## Search index (Weaviate) engine version
 

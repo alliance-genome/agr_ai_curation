@@ -93,7 +93,6 @@ service_port_label() {
     redis) printf '%s' "${REDIS_HOST_PORT:-6379}" ;;
     weaviate) printf '%s' "${WEAVIATE_HTTP_HOST_PORT:-8080}" ;;
     clickhouse) printf '%s' "${CLICKHOUSE_HTTP_HOST_PORT:-8123}" ;;
-    minio) printf '%s' "${MINIO_API_HOST_PORT:-9090}" ;;
     loki) printf '%s' "${LOKI_HOST_PORT:-3100}" ;;
     *) printf '%s' "-" ;;
   esac

@@ -346,6 +346,95 @@ EOF
   assert_contains "PREFLIGHT_RESULT exit_code=0" "$output_file"
 }
 
+test_rejects_docker_compose_below_2_20() {
+  local stub_dir
+  local output_file
+  stub_dir="$(mktemp -d)"
+  output_file="$(mktemp)"
+  trap 'rm -rf "$stub_dir" "$output_file"' RETURN
+
+  make_common_stubs "$stub_dir"
+  cat >"${stub_dir}/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "info" ]]; then
+  exit 0
+fi
+if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then
+  echo "Docker Compose version v2.19.1"
+  exit 0
+fi
+exit 2
+EOF
+  cat >"${stub_dir}/lsof" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "${stub_dir}/docker" "${stub_dir}/lsof"
+
+  local rc
+  rc="$(
+    run_and_capture "$output_file" env \
+      PATH="${stub_dir}:${PATH}" \
+      PREFLIGHT_DOCKER_CMD="docker" \
+      PREFLIGHT_GIT_CMD="git" \
+      PREFLIGHT_LSOF_CMD="lsof" \
+      PREFLIGHT_MEMORY_BYTES_OVERRIDE="$((16 * 1024 * 1024 * 1024))" \
+      PREFLIGHT_DISK_BYTES_OVERRIDE="$((20 * 1024 * 1024 * 1024))" \
+      bash "$preflight_script"
+  )"
+
+  if [[ "$rc" -ne 10 ]]; then
+    echo "Expected exit code 10 for Docker Compose < 2.20, got $rc" >&2
+    cat "$output_file" >&2
+    exit 1
+  fi
+
+  assert_contains "Docker Compose 2.20+ required" "$output_file"
+  assert_contains "PREFLIGHT_RESULT exit_code=10" "$output_file"
+}
+
+test_ignores_unpublished_local_s3_host_ports() {
+  local stub_dir
+  local output_file
+  stub_dir="$(mktemp -d)"
+  output_file="$(mktemp)"
+  trap 'rm -rf "$stub_dir" "$output_file"' RETURN
+
+  make_common_stubs "$stub_dir"
+  cat >"${stub_dir}/lsof" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"-iTCP:9090"* || "$*" == *"-iTCP:9091"* ]]; then
+  echo "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME"
+  echo "proxy 5555 codex 11u IPv4 0t0 TCP *:9090 (LISTEN)"
+  exit 0
+fi
+exit 1
+EOF
+  chmod +x "${stub_dir}/lsof"
+
+  local rc
+  rc="$(
+    run_and_capture "$output_file" env \
+      PATH="${stub_dir}:${PATH}" \
+      PREFLIGHT_DOCKER_CMD="docker" \
+      PREFLIGHT_GIT_CMD="git" \
+      PREFLIGHT_LSOF_CMD="lsof" \
+      PREFLIGHT_MEMORY_BYTES_OVERRIDE="$((16 * 1024 * 1024 * 1024))" \
+      PREFLIGHT_DISK_BYTES_OVERRIDE="$((20 * 1024 * 1024 * 1024))" \
+      bash "$preflight_script"
+  )"
+
+  if [[ "$rc" -ne 0 ]]; then
+    echo "Expected unpublished ports 9090/9091 not to block preflight, got $rc" >&2
+    cat "$output_file" >&2
+    exit 1
+  fi
+
+  assert_not_contains "MINIO_API_HOST_PORT" "$output_file"
+  assert_not_contains "MINIO_CONSOLE_HOST_PORT" "$output_file"
+  assert_contains "PREFLIGHT_RESULT exit_code=0" "$output_file"
+}
+
 test_detects_missing_docker
 test_detects_port_conflict
 test_passes_on_clean_system
@@ -353,5 +442,7 @@ test_trace_review_checks_host_port_override
 test_warnings_do_not_block_installation
 test_local_transformers_override_mentions_reranker_memory_warning
 test_existing_env_keeps_bedrock_warning_provider_neutral
+test_rejects_docker_compose_below_2_20
+test_ignores_unpublished_local_s3_host_ports
 
 echo "preflight.sh checks passed"

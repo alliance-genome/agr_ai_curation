@@ -115,22 +115,30 @@ resolve_disk_bytes() {
   df -Pk . | awk 'NR==2 { print $4 * 1024; exit }'
 }
 
-resolve_compose_major() {
+resolve_compose_version() {
   local compose_output="$1"
   local version
-  local major
 
-  version="$(printf '%s\n' "$compose_output" | grep -Eo 'v?[0-9]+(\.[0-9]+)+' | head -n1 | sed 's/^v//')"
+  version="$(printf '%s\n' "$compose_output" | grep -Eo 'v?[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 | sed 's/^v//')"
   if [[ -z "$version" ]]; then
     return 1
   fi
 
-  major="${version%%.*}"
-  if [[ -z "$major" || ! "$major" =~ ^[0-9]+$ ]]; then
+  printf '%s\n' "$version"
+}
+
+compose_version_at_least() {
+  local version="$1"
+  local min_major="$2"
+  local min_minor="$3"
+  local major minor _rest
+
+  IFS='.' read -r major minor _rest <<<"$version"
+  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ ]]; then
     return 1
   fi
 
-  printf '%s\n' "$major"
+  (( major > min_major || (major == min_major && minor >= min_minor) ))
 }
 
 find_port_owner() {
@@ -175,13 +183,13 @@ check_required_tools() {
 
   if (( docker_available == 1 )); then
     local compose_output
-    local compose_major
+    local compose_version
     compose_output="$("$DOCKER_CMD" compose version 2>&1 || true)"
-    compose_major="$(resolve_compose_major "$compose_output" || true)"
-    if [[ -z "$compose_major" ]]; then
+    compose_version="$(resolve_compose_version "$compose_output" || true)"
+    if [[ -z "$compose_version" ]]; then
       record_prereq_failure "Unable to determine Docker Compose version from: ${compose_output}"
-    elif (( compose_major < 2 )); then
-      record_prereq_failure "Docker Compose 2.x+ required. Found: ${compose_output}"
+    elif ! compose_version_at_least "$compose_version" 2 20; then
+      record_prereq_failure "Docker Compose 2.20+ required. Found: ${compose_output}"
     else
       log_success "Docker Compose check passed: ${compose_output}"
     fi
@@ -242,8 +250,6 @@ check_required_ports() {
     "LANGFUSE_HOST_PORT:3000:Langfuse"
     "CLICKHOUSE_HTTP_HOST_PORT:8123:ClickHouse HTTP"
     "CLICKHOUSE_NATIVE_HOST_PORT:9000:ClickHouse Native"
-    "MINIO_API_HOST_PORT:9090:MinIO API"
-    "MINIO_CONSOLE_HOST_PORT:9091:MinIO Console"
     "LOKI_HOST_PORT:3100:Loki"
     "TRACE_REVIEW_BACKEND_HOST_PORT:8001:TraceReview backend"
   )
@@ -311,11 +317,11 @@ print_stage_intro() {
   echo "  Verifying that this machine has everything needed to run AI Curation."
   echo "  This checks for:"
   echo
-  echo "    - Docker & Docker Compose v2+ (required to run all services)"
+  echo "    - Docker & Docker Compose v2.20+ (required to run all services)"
   echo "    - Git (required to clone the PDF extraction service, if enabled)"
   echo "    - At least 8 GiB RAM recommended"
   echo "    - At least 10 GiB free disk (Docker images are large on first pull)"
-  echo "    - 13 TCP ports are free (frontend, backend, databases, etc.)"
+  echo "    - 11 TCP ports are free (frontend, backend, databases, etc.)"
   echo
   echo "  No changes are made to your system in this stage."
   echo

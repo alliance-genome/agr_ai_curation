@@ -1887,6 +1887,12 @@ def test_local_s3_service_is_opt_in_in_production_and_pinned_in_both_compose_fil
     assert prod_minio["image"] == MINIO_IMAGE
     assert dev_minio["image"] == MINIO_IMAGE
     assert "profiles" not in dev_minio
+    assert "langfuse_rustfs_data:/data" in prod_minio["volumes"]
+    assert "langfuse_rustfs_data:/data" in dev_minio["volumes"]
+    assert "langfuse_rustfs_data" in prod_compose["volumes"]
+    assert "langfuse_rustfs_data" in dev_compose["volumes"]
+    assert "langfuse_minio_data" not in prod_compose["volumes"]
+    assert "langfuse_minio_data" not in dev_compose["volumes"]
 
     for service_name in ("langfuse", "langfuse-worker"):
         depends_on = prod_compose["services"][service_name]["depends_on"]
@@ -1894,6 +1900,29 @@ def test_local_s3_service_is_opt_in_in_production_and_pinned_in_both_compose_fil
             "condition": "service_healthy",
             "required": False,
         }
+
+    dev_worker_env = dev_compose["services"]["langfuse-worker"]["environment"]
+    dev_web_env = dev_compose["services"]["langfuse"]["environment"]
+    for prefix in (
+        "LANGFUSE_S3_EVENT_UPLOAD",
+        "LANGFUSE_S3_MEDIA_UPLOAD",
+        "LANGFUSE_S3_BATCH_EXPORT",
+    ):
+        assert dev_worker_env[f"{prefix}_ACCESS_KEY_ID"] == (
+            f"${{{prefix}_ACCESS_KEY_ID:-${{MINIO_ROOT_USER:-minio}}}}"
+        )
+        assert dev_worker_env[f"{prefix}_SECRET_ACCESS_KEY"] == (
+            f"${{{prefix}_SECRET_ACCESS_KEY:-${{MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}}}}"
+        )
+    assert dev_worker_env["LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"] == (
+        "${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://minio:9000}"
+    )
+    assert dev_web_env["LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"] == (
+        "${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:${MINIO_API_HOST_PORT:-9090}}"
+    )
+    assert dev_web_env["LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT"] == (
+        "${LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT:-http://minio:9000}"
+    )
 
 
 def test_effective_production_contract_accepts_aws_s3_iam_role_and_local_s3_modes():
@@ -1939,17 +1968,59 @@ def test_effective_production_contract_rejects_missing_or_placeholder_local_s3_s
     assert any("minio.RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD)" in error for error in errors)
 
 
-@pytest.mark.parametrize("bucket_value", ["", None, "CHANGE_ME_BUCKET"])
-def test_effective_production_contract_rejects_missing_event_upload_bucket(bucket_value):
-    config = _safe_rendered_config(include_local_s3=False)
-    config["services"]["langfuse"]["environment"]["LANGFUSE_S3_EVENT_UPLOAD_BUCKET"] = bucket_value
+@pytest.mark.parametrize("access_value", ["", None, "CHANGE_ME_ACCESS_KEY"])
+def test_effective_production_contract_rejects_missing_or_placeholder_local_s3_access_key(access_value):
+    config = _safe_rendered_config(include_local_s3=True)
+    config["services"]["minio"]["environment"]["RUSTFS_ACCESS_KEY"] = access_value
 
     errors = production_preflight.validate_config(config)
 
-    assert any("langfuse.LANGFUSE_S3_EVENT_UPLOAD_BUCKET" in error for error in errors)
+    assert any("minio.RUSTFS_ACCESS_KEY" in error for error in errors)
 
 
-def test_effective_production_contract_rejects_half_configured_s3_credentials():
+@pytest.mark.parametrize(
+    ("bucket_key", "bucket_value"),
+    [
+        ("LANGFUSE_S3_EVENT_UPLOAD_BUCKET", ""),
+        ("LANGFUSE_S3_EVENT_UPLOAD_BUCKET", None),
+        ("LANGFUSE_S3_EVENT_UPLOAD_BUCKET", "CHANGE_ME_BUCKET"),
+        ("LANGFUSE_S3_EVENT_UPLOAD_BUCKET", "your-langfuse-s3-bucket"),
+        ("LANGFUSE_S3_MEDIA_UPLOAD_BUCKET", ""),
+        ("LANGFUSE_S3_MEDIA_UPLOAD_BUCKET", None),
+        ("LANGFUSE_S3_MEDIA_UPLOAD_BUCKET", "your-langfuse-s3-bucket"),
+    ],
+)
+def test_effective_production_contract_rejects_missing_or_placeholder_upload_buckets(
+    bucket_key, bucket_value
+):
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"]["langfuse"]["environment"][bucket_key] = bucket_value
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(f"langfuse.{bucket_key}" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "bucket_value"),
+    [
+        ("true", ""),
+        ("true", None),
+        ("true", "your-langfuse-s3-bucket"),
+        ("false", "CHANGE_ME_EXPORT_BUCKET"),
+    ],
+)
+def test_effective_production_contract_validates_batch_export_bucket(enabled, bucket_value):
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"]["langfuse"]["environment"]["LANGFUSE_S3_BATCH_EXPORT_ENABLED"] = enabled
+    config["services"]["langfuse"]["environment"]["LANGFUSE_S3_BATCH_EXPORT_BUCKET"] = bucket_value
+
+    errors = production_preflight.validate_config(config)
+
+    assert any("langfuse.LANGFUSE_S3_BATCH_EXPORT_BUCKET" in error for error in errors)
+
+
+def test_effective_production_contract_rejects_half_configured_or_placeholder_s3_credentials():
     config = _safe_rendered_config(include_local_s3=False)
     config["services"]["langfuse"]["environment"]["LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID"] = "AKIAEXAMPLE"
     config["services"]["langfuse"]["environment"]["LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY"] = None
@@ -1958,6 +2029,57 @@ def test_effective_production_contract_rejects_half_configured_s3_credentials():
 
     assert any(
         "langfuse.LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID and LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY"
+        in error
+        for error in errors
+    )
+
+    placeholder_config = _safe_rendered_config(include_local_s3=False)
+    placeholder_config["services"]["langfuse"]["environment"][
+        "LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID"
+    ] = "CHANGE_ME_KEY"
+    placeholder_config["services"]["langfuse"]["environment"][
+        "LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY"
+    ] = "real-secret"
+
+    placeholder_errors = production_preflight.validate_config(placeholder_config)
+
+    assert any(
+        "langfuse.LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID must not use a placeholder value" in error
+        for error in placeholder_errors
+    )
+
+
+@pytest.mark.parametrize(
+    "endpoint_key",
+    ["LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT", "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"],
+)
+def test_effective_production_contract_rejects_local_s3_with_blank_endpoint(endpoint_key):
+    config = _safe_rendered_config(include_local_s3=True)
+    config["services"]["langfuse"]["environment"][endpoint_key] = ""
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(
+        f"langfuse.{endpoint_key} must target the local minio service" in error
+        for error in errors
+    )
+
+
+@pytest.mark.parametrize(
+    "path_style_key",
+    [
+        "LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE",
+        "LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE",
+    ],
+)
+def test_effective_production_contract_rejects_local_s3_without_force_path_style(path_style_key):
+    config = _safe_rendered_config(include_local_s3=True)
+    config["services"]["langfuse"]["environment"][path_style_key] = "false"
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(
+        f"langfuse.{path_style_key} must render as true when targeting the local minio service"
         in error
         for error in errors
     )

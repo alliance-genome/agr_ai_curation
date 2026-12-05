@@ -590,6 +590,12 @@ main() {
   upsert_env_var "$env_output_path" "BEDROCK_RERANK_MODEL_ARN" "$bedrock_rerank_model_arn"
   upsert_env_var "$env_output_path" "RERANKER_URL" "$reranker_url"
 
+  local compose_profiles="local-s3"
+  if [[ "$rerank_provider" == "local_transformers" && "${reranker_url%/}" == "http://reranker-transformers:8080" ]]; then
+    compose_profiles="local-s3,local-reranker"
+  fi
+  upsert_env_var "$env_output_path" "COMPOSE_PROFILES" "$compose_profiles"
+
   # Ensure compose interpolation keeps working if .env values are consumed directly.
   upsert_env_var "$env_output_path" "DATABASE_URL" 'postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/ai_curation'
   upsert_env_var "$env_output_path" "LANGFUSE_DATABASE_URL" 'postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres'

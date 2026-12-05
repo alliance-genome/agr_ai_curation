@@ -37,6 +37,7 @@ write_test_env() {
       'LANGFUSE_INIT_PROJECT_PUBLIC_KEY=pk-lf-test-public' \
       'LANGFUSE_INIT_PROJECT_SECRET_KEY=sk-lf-test-secret' \
       'LANGFUSE_S3_EVENT_UPLOAD_BUCKET=test-langfuse-s3-bucket' \
+      'LANGFUSE_S3_MEDIA_UPLOAD_BUCKET=test-langfuse-s3-bucket' \
       'REDIS_AUTH=test-redis-auth' \
       'WEAVIATE_API_KEY=test-weaviate-key' \
       'AUTH_PROVIDER=oidc' \
@@ -214,7 +215,7 @@ host_overrides=(
   TOOL_PAGE_DEFAULT_LIMIT=7
   TOOL_PAGE_MAX_LIMIT=25
 )
-unset "${host_overrides[@]%%=*}" AUTH_REFRESH_COOKIE_KEYS AUTH_REFRESH_COOKIE_KEY AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS AGENT_STUDIO_TRACE_TOOL_TIMEOUT_SECONDS TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS
+unset "${host_overrides[@]%%=*}" AUTH_REFRESH_COOKIE_KEYS AUTH_REFRESH_COOKIE_KEY AUTH_REFRESH_COOKIE_MAX_AGE_SECONDS AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS AGENT_STUDIO_ENDPOINT_TIMEOUT_SECONDS AGENT_STUDIO_TRACE_TOOL_TIMEOUT_SECONDS TRACE_REVIEW_TOOL_ROLLUP_FAILED_LIMIT TRACE_REVIEW_TOOL_ROLLUP_ERROR_SNIPPET_MAX_CHARS TRACE_REVIEW_TOOL_ROLLUP_GROUP_LIMIT TRACE_REVIEW_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS COMPOSE_PROFILES MINIO_ROOT_USER MINIO_ROOT_PASSWORD LANGFUSE_S3_EVENT_UPLOAD_BUCKET LANGFUSE_S3_EVENT_UPLOAD_REGION LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE LANGFUSE_S3_EVENT_UPLOAD_PREFIX LANGFUSE_S3_MEDIA_UPLOAD_BUCKET LANGFUSE_S3_MEDIA_UPLOAD_REGION LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE LANGFUSE_S3_MEDIA_UPLOAD_PREFIX LANGFUSE_S3_BATCH_EXPORT_ENABLED LANGFUSE_S3_BATCH_EXPORT_BUCKET LANGFUSE_S3_BATCH_EXPORT_PREFIX LANGFUSE_S3_BATCH_EXPORT_REGION LANGFUSE_S3_BATCH_EXPORT_ENDPOINT LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE
 grep -Ev -e "${operational_settings}" -e '^(ADMIN_EMAILS=|AGR_PREBUILT_PACKAGE_ENVS_DIR=|AUTH_REFRESH_COOKIE_|AUTH_PROACTIVE_REFRESH_WINDOW_SECONDS=|AGENT_STUDIO_(ENDPOINT|TRACE_TOOL)_TIMEOUT_SECONDS=|TRACE_REVIEW_(TOOL_ROLLUP_|SINGLE_FLIGHT_WAIT_)|MAX_PARALLEL_VALIDATORS=|OPENAI_RESPONSES_INPUT_ITEM_ID_RETRIES=|WORKSPACE_REVIEW_CONCURRENCY=|VALIDATION_REVIEW_|EXTRACTION_FANOUT_|VALIDATION_HISTORY_PAGE_SIZE=|VITE_(BATCH_STREAM_RECONNECT_|CHAT_STREAM_RECOVERY_|PDF_PROGRESS_|BENCHMARK_PORTAL_URL=)|BATCH_STREAM_POLL_INTERVAL_SECONDS=|PDF_JOB_RECOVERY_|PDF_EXTRACTION_QUEUE_TIMEOUT_SECONDS=|PDF_EXTRACTION_STATUS_REQUEST_TIMEOUT_SECONDS=|DOCUMENT_TABLE_HEADER_|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_DOWNLOAD_CONCURRENCY=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_MAX_PDF_BYTES=|DOCUMENT_SUPPLEMENT_UPLOAD_MAX_BYTES=|DOCUMENT_SUPPLEMENT_ZIP_MAX_UNCOMPRESSED_BYTES=|DOCUMENT_SUPPLEMENT_ZIP_MAX_RATIO=|DOCUMENT_SUPPLEMENT_ZIP_RATIO_MIN_UNCOMPRESSED_BYTES=|DOCUMENT_SUPPLEMENT_ZIP_MAX_ENTRIES=|DOCUMENT_SUPPLEMENT_MAX_TABLE_ROWS=|DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS=|DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=|DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS=|DOCUMENT_SOURCE_DEAD_WAIT_POLLS=|DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS=|DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS=|DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS=|DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT=|DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS=|DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS=)' "${env_file}" >"${default_env_file}"
 printf '%s\n' '{"schema_version":1,"vite_dev_mode":false,"git_sha":"abcdef1"}' \
   >"${frontend_build_metadata_file}"
@@ -905,11 +906,52 @@ import sys
 
 services = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
 assert "minio" in services, "local-s3 profile must enable the minio service"
+assert "reranker-transformers" not in services
 assert "@sha256:" in services["minio"]["image"]
 assert not services["minio"].get("ports")
 assert services["minio"]["environment"]["RUSTFS_SECRET_KEY"] == "test-local-s3-secret"
+assert any(
+    volume.get("source") == "langfuse_rustfs_data" and volume.get("target") == "/data"
+    for volume in services["minio"].get("volumes", [])
+)
 PY
 "${preflight}" --env-file "${local_s3_env}" --config-json "${local_s3_rendered}" \
+  --frontend-build-metadata-json "${frontend_build_metadata_file}"
+
+# Verify AWS S3 + local-reranker profile starts reranker-transformers without minio.
+aws_reranker_env="${temp_dir}/aws-reranker.env"
+aws_reranker_rendered="${temp_dir}/aws-reranker.json"
+cp "${default_env_file}" "${aws_reranker_env}"
+printf 'COMPOSE_PROFILES=local-reranker\n' >>"${aws_reranker_env}"
+docker compose --env-file "${aws_reranker_env}" -f "${compose_file}" \
+  config --format json >"${aws_reranker_rendered}"
+python3 - "${aws_reranker_rendered}" <<'PY'
+import json
+import sys
+
+services = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert "minio" not in services, "local-reranker alone must not enable minio"
+assert "reranker-transformers" in services, "local-reranker must enable reranker-transformers"
+PY
+"${preflight}" --env-file "${aws_reranker_env}" --config-json "${aws_reranker_rendered}" \
+  --frontend-build-metadata-json "${frontend_build_metadata_file}"
+
+# Verify combined local-s3,local-reranker profile enables both services cleanly.
+combined_profiles_env="${temp_dir}/local-s3-and-reranker.env"
+combined_profiles_rendered="${temp_dir}/local-s3-and-reranker.json"
+sed 's/^COMPOSE_PROFILES=local-s3$/COMPOSE_PROFILES=local-s3,local-reranker/' \
+  "${local_s3_env}" >"${combined_profiles_env}"
+docker compose --env-file "${combined_profiles_env}" -f "${compose_file}" \
+  config --format json >"${combined_profiles_rendered}"
+python3 - "${combined_profiles_rendered}" <<'PY'
+import json
+import sys
+
+services = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert "minio" in services, "combined profiles must enable minio"
+assert "reranker-transformers" in services, "combined profiles must enable reranker-transformers"
+PY
+"${preflight}" --env-file "${combined_profiles_env}" --config-json "${combined_profiles_rendered}" \
   --frontend-build-metadata-json "${frontend_build_metadata_file}"
 
 # Reject stale http://minio:9000 endpoint when local-s3 profile is not enabled.
@@ -927,7 +969,7 @@ assert_rejected_with "${stale_minio_rendered}" "${frontend_build_metadata_file}"
   'langfuse.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT points to local minio service' \
   'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT points to local minio service'
 
-# Reject local-s3 profile when MINIO_ROOT_PASSWORD is missing.
+# Reject local-s3 profile when MINIO_ROOT_PASSWORD is missing or endpoints/path-style are unset.
 missing_minio_pw_env="${temp_dir}/missing-minio-pw.env"
 missing_minio_pw_rendered="${temp_dir}/missing-minio-pw.json"
 cp "${default_env_file}" "${missing_minio_pw_env}"
@@ -935,16 +977,31 @@ printf 'COMPOSE_PROFILES=local-s3\n' >>"${missing_minio_pw_env}"
 docker compose --env-file "${missing_minio_pw_env}" -f "${compose_file}" \
   config --format json >"${missing_minio_pw_rendered}"
 assert_rejected_with "${missing_minio_pw_rendered}" "${frontend_build_metadata_file}" \
-  'minio.RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD)'
+  'minio.RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD)' \
+  'langfuse.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT must target the local minio service' \
+  'langfuse.LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT must target the local minio service'
 
-# Reject missing LANGFUSE_S3_EVENT_UPLOAD_BUCKET.
+# Reject local-s3 profile when FORCE_PATH_STYLE is false.
+path_style_false_env="${temp_dir}/path-style-false.env"
+path_style_false_rendered="${temp_dir}/path-style-false.json"
+sed 's/^LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE=true$/LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE=false/' \
+  "${local_s3_env}" >"${path_style_false_env}"
+docker compose --env-file "${path_style_false_env}" -f "${compose_file}" \
+  config --format json >"${path_style_false_rendered}"
+assert_rejected_with "${path_style_false_rendered}" "${frontend_build_metadata_file}" \
+  'langfuse.LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE must render as true' \
+  'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE must render as true'
+
+# Reject missing LANGFUSE_S3_EVENT_UPLOAD_BUCKET and LANGFUSE_S3_MEDIA_UPLOAD_BUCKET.
 missing_bucket_env="${temp_dir}/missing-bucket.env"
 missing_bucket_rendered="${temp_dir}/missing-bucket.json"
-grep -v '^LANGFUSE_S3_EVENT_UPLOAD_BUCKET=' "${default_env_file}" >"${missing_bucket_env}"
+grep -Ev '^LANGFUSE_S3_(EVENT|MEDIA)_UPLOAD_BUCKET=' "${default_env_file}" >"${missing_bucket_env}"
 docker compose --env-file "${missing_bucket_env}" -f "${compose_file}" \
   config --format json >"${missing_bucket_rendered}"
 assert_rejected_with "${missing_bucket_rendered}" "${frontend_build_metadata_file}" \
   'langfuse.LANGFUSE_S3_EVENT_UPLOAD_BUCKET' \
-  'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_BUCKET'
+  'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_BUCKET' \
+  'langfuse.LANGFUSE_S3_MEDIA_UPLOAD_BUCKET' \
+  'langfuse-worker.LANGFUSE_S3_MEDIA_UPLOAD_BUCKET'
 
 echo "Production Compose render-backed contract tests passed"
