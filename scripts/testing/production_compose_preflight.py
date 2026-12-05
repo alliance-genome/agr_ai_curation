@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -43,6 +44,45 @@ FRONTEND_BUILD_METADATA_PATH = "/usr/share/nginx/html/build-metadata.json"
 WEAVIATE_IMAGE_PATTERN = re.compile(r".+/weaviate:(?P<version>\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}$")
 # Services that connect to the search index and check its engine version at startup.
 WEAVIATE_VERSION_CHECKED_SERVICES = ("backend", "benchmark_worker")
+LANGFUSE_SERVICES = ("langfuse", "langfuse-worker")
+LANGFUSE_S3_SCOPES = (
+    (
+        "LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT",
+        "LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID",
+        "LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY",
+    ),
+    (
+        "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT",
+        "LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID",
+        "LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY",
+    ),
+    (
+        "LANGFUSE_S3_BATCH_EXPORT_ENDPOINT",
+        "LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID",
+        "LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY",
+    ),
+)
+PLACEHOLDER_SUBSTRINGS = ("change_me", "your_minio_password")
+
+
+def _env_str(env: dict[str, Any], key: str) -> str:
+    value = env.get(key)
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _is_placeholder(value: str) -> bool:
+    lowered = value.lower()
+    return any(token in lowered for token in PLACEHOLDER_SUBSTRINGS)
+
+
+def _is_local_minio_endpoint(endpoint: str) -> bool:
+    if not endpoint:
+        return False
+    parsed = urlparse(endpoint)
+    hostname = (parsed.hostname or "").strip().lower()
+    return hostname == "minio"
 
 
 def _as_bool(value: Any) -> bool | None:
@@ -198,6 +238,53 @@ def validate_config(
     for service_name in INTERNAL_DATA_SERVICES:
         if services.get(service_name, {}).get("ports"):
             errors.append(f"{service_name} must not publish data ports in production")
+
+    local_s3_enabled = "minio" in services
+    if local_s3_enabled:
+        minio_env = _environment(services["minio"])
+        if not _env_str(minio_env, "RUSTFS_ACCESS_KEY"):
+            errors.append("minio.RUSTFS_ACCESS_KEY must be configured when local-s3 is enabled")
+        minio_secret = _env_str(minio_env, "RUSTFS_SECRET_KEY")
+        if not minio_secret or _is_placeholder(minio_secret):
+            errors.append(
+                "minio.RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD) must be configured "
+                "with a non-placeholder value when local-s3 is enabled"
+            )
+
+    for service_name in LANGFUSE_SERVICES:
+        if service_name not in services:
+            continue
+        lf_env = _environment(services[service_name])
+        event_bucket = _env_str(lf_env, "LANGFUSE_S3_EVENT_UPLOAD_BUCKET")
+        if not event_bucket or _is_placeholder(event_bucket):
+            errors.append(
+                f"{service_name}.LANGFUSE_S3_EVENT_UPLOAD_BUCKET must be configured "
+                "with a non-placeholder bucket name"
+            )
+        for endpoint_key, access_key, secret_key in LANGFUSE_S3_SCOPES:
+            endpoint = _env_str(lf_env, endpoint_key)
+            access_val = _env_str(lf_env, access_key)
+            secret_val = _env_str(lf_env, secret_key)
+            if _is_local_minio_endpoint(endpoint):
+                if not local_s3_enabled:
+                    errors.append(
+                        f"{service_name}.{endpoint_key} points to local minio service, "
+                        "but the local-s3 Compose profile is not enabled"
+                    )
+                elif not access_val or not secret_val:
+                    errors.append(
+                        f"{service_name}.{access_key} and {secret_key} must both be set "
+                        "when targeting the local minio service"
+                    )
+            if bool(access_val) != bool(secret_val):
+                errors.append(
+                    f"{service_name}.{access_key} and {secret_key} must both be set "
+                    "for static credentials or both be blank for IAM role auth"
+                )
+            elif secret_val and _is_placeholder(secret_val):
+                errors.append(
+                    f"{service_name}.{secret_key} must not use a placeholder value"
+                )
 
     return errors
 

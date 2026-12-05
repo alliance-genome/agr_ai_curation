@@ -842,23 +842,36 @@ services:
       retries: 5
       start_period: 20s
 
-  # MinIO for Langfuse object storage
+  # S3-compatible local object storage (RustFS) for Langfuse
   minio:
-    image: docker.io/minio/minio
+    # RustFS 1.0.7 S3-compatible object store (multi-architecture manifest digest).
+    image: docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     restart: always
-    entrypoint: sh
-    # create the 'langfuse' bucket before starting the service
-    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    entrypoint: ["sh", "-c"]
+    # Bootstrap the configured Langfuse bucket before serving requests.
+    command:
+      - |
+        mkdir -p /tmp/rustfs-bootstrap &&
+        jq -n --arg bucket "$${RUSTFS_INIT_BUCKET:-langfuse}" '[$$bucket]' > /tmp/rustfs-bootstrap/buckets.json &&
+        cp /etc/rustfs/bootstrap/public-access-block.json /tmp/rustfs-bootstrap/public-access-block.json &&
+        exec /etc/rustfs/entrypoint.sh /usr/bin/rustfs /data
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}
+      RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:-minio}
+      RUSTFS_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_OBS_LOG_DIRECTORY: ""
+      RUSTFS_BOOTSTRAP_DIR: "/tmp/rustfs-bootstrap"
+      RUSTFS_BOOTSTRAP_ENDPOINT: "http://127.0.0.1:9000"
+      RUSTFS_INIT_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
     ports:
       - ${MINIO_API_HOST_PORT:-9090}:9000
       - 127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9091}:9001
     volumes:
       - langfuse_minio_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health/ready >/dev/null && [ -d \"/data/$${RUSTFS_INIT_BUCKET:-langfuse}\" ]"]
       interval: 30s
       timeout: 5s
       retries: 5

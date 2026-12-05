@@ -44,6 +44,39 @@ The standalone stack now expects `backend`, `frontend`, and `trace_review_backen
   literature health checks, authenticated Weaviate, and no host-published data
   service ports. Unsafe env overrides stop the preflight.
 
+## Langfuse object storage (AWS S3 vs `local-s3` profile)
+
+`docker-compose.production.yml` defaults to native AWS S3 for Langfuse event,
+media, and batch-export object storage and does **not** start a local S3
+container unless you opt in to the `local-s3` Compose profile.
+
+- **AWS S3 mode (default for AWS dev/prod):**
+  - Do not include `local-s3` in `COMPOSE_PROFILES`.
+  - Set `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` (required) and, when using media
+    uploads or batch exports, `LANGFUSE_S3_MEDIA_UPLOAD_BUCKET` /
+    `LANGFUSE_S3_BATCH_EXPORT_BUCKET`.
+  - Set `LANGFUSE_S3_*_REGION` (defaults to `us-east-1`) and keep
+    `LANGFUSE_S3_*_FORCE_PATH_STYLE=false`.
+  - Leave `LANGFUSE_S3_*_ENDPOINT`, `LANGFUSE_S3_*_ACCESS_KEY_ID`, and
+    `LANGFUSE_S3_*_SECRET_ACCESS_KEY` blank/unset to use EC2 IMDSv2 IAM instance
+    profile credentials and standard regional AWS S3 endpoints (or set both
+    access and secret keys together for static credentials).
+- **Local S3 mode (`local-s3` Compose profile):**
+  - Enabled automatically by `scripts/install/lib/templates/env.standalone` via
+    `COMPOSE_PROFILES=local-s3`.
+  - Runs the pinned multi-arch RustFS S3-compatible image under the `minio`
+    service name, with `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`,
+    `LANGFUSE_S3_*_ENDPOINT=http://minio:9000`, and
+    `LANGFUSE_S3_*_FORCE_PATH_STYLE=true`.
+  - Preflight fails closed if `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` is empty, if any
+    `LANGFUSE_S3_*_ENDPOINT` targets `http://minio:9000` without `local-s3`
+    enabled, if `MINIO_ROOT_PASSWORD` is missing or a placeholder when
+    `local-s3` is enabled, or if only one half of a static key pair is set.
+  - Note for local development upgrades: if an existing local checkout has a
+    legacy MinIO `langfuse_minio_data` Docker volume, recreate that volume when
+    switching to RustFS (`docker compose down` followed by removing the old
+    `langfuse_minio_data` volume).
+
 ## Search index (Weaviate) engine version
 
 The repository pins the search index engine that the Alliance production

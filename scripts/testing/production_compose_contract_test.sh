@@ -36,6 +36,7 @@ write_test_env() {
       'NEXTAUTH_SECRET=test-nextauth-secret' \
       'LANGFUSE_INIT_PROJECT_PUBLIC_KEY=pk-lf-test-public' \
       'LANGFUSE_INIT_PROJECT_SECRET_KEY=sk-lf-test-secret' \
+      'LANGFUSE_S3_EVENT_UPLOAD_BUCKET=test-langfuse-s3-bucket' \
       'REDIS_AUTH=test-redis-auth' \
       'WEAVIATE_API_KEY=test-weaviate-key' \
       'AUTH_PROVIDER=oidc' \
@@ -851,5 +852,99 @@ PY
 assert_rejected_with "${blank_mode_rendered}" "${frontend_build_metadata_file}" \
   'backend.AGR_PACKAGE_ENV_BOOTSTRAP_MODE' \
   'benchmark_worker.AGR_PACKAGE_ENV_BOOTSTRAP_MODE'
+
+# Verify AWS S3 default mode omits the local minio service and supports IMDSv2 IAM role auth.
+python3 - "${default_rendered_file}" <<'PY'
+import json
+import sys
+
+config = json.load(open(sys.argv[1], encoding="utf-8"))
+services = config["services"]
+assert "minio" not in services, "default production Compose must not start a local minio service"
+for service_name in ("langfuse", "langfuse-worker"):
+    env = services[service_name]["environment"]
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_BUCKET"] == "test-langfuse-s3-bucket", service_name
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_REGION"] == "us-east-1", service_name
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT"] == "", service_name
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID"] == "", service_name
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY"] is None, service_name
+    assert env["LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE"] == "false", service_name
+    assert env["LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"] == "", service_name
+    assert env["LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE"] == "false", service_name
+    assert env["LANGFUSE_S3_BATCH_EXPORT_ENDPOINT"] == "", service_name
+    assert env["LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT"] == "", service_name
+    assert env["LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE"] == "false", service_name
+PY
+
+# Verify opt-in local-s3 Compose profile renders the pinned RustFS service and passes preflight.
+local_s3_env="${temp_dir}/local-s3.env"
+local_s3_rendered="${temp_dir}/local-s3.json"
+cp "${default_env_file}" "${local_s3_env}"
+cat >>"${local_s3_env}" <<'ENV'
+COMPOSE_PROFILES=local-s3
+MINIO_ROOT_USER=minio
+MINIO_ROOT_PASSWORD=test-local-s3-secret
+LANGFUSE_S3_EVENT_UPLOAD_BUCKET=langfuse
+LANGFUSE_S3_EVENT_UPLOAD_REGION=auto
+LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT=http://minio:9000
+LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID=minio
+LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY=test-local-s3-secret
+LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE=true
+LANGFUSE_S3_MEDIA_UPLOAD_BUCKET=langfuse
+LANGFUSE_S3_MEDIA_UPLOAD_REGION=auto
+LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT=http://minio:9000
+LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID=minio
+LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY=test-local-s3-secret
+LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE=true
+ENV
+docker compose --env-file "${local_s3_env}" -f "${compose_file}" \
+  config --format json >"${local_s3_rendered}"
+python3 - "${local_s3_rendered}" <<'PY'
+import json
+import sys
+
+services = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert "minio" in services, "local-s3 profile must enable the minio service"
+assert "@sha256:" in services["minio"]["image"]
+assert not services["minio"].get("ports")
+assert services["minio"]["environment"]["RUSTFS_SECRET_KEY"] == "test-local-s3-secret"
+PY
+"${preflight}" --env-file "${local_s3_env}" --config-json "${local_s3_rendered}" \
+  --frontend-build-metadata-json "${frontend_build_metadata_file}"
+
+# Reject stale http://minio:9000 endpoint when local-s3 profile is not enabled.
+stale_minio_env="${temp_dir}/stale-minio.env"
+stale_minio_rendered="${temp_dir}/stale-minio.json"
+cp "${default_env_file}" "${stale_minio_env}"
+cat >>"${stale_minio_env}" <<'ENV'
+LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT=http://minio:9000
+LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID=minio
+LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY=test-local-s3-secret
+ENV
+docker compose --env-file "${stale_minio_env}" -f "${compose_file}" \
+  config --format json >"${stale_minio_rendered}"
+assert_rejected_with "${stale_minio_rendered}" "${frontend_build_metadata_file}" \
+  'langfuse.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT points to local minio service' \
+  'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT points to local minio service'
+
+# Reject local-s3 profile when MINIO_ROOT_PASSWORD is missing.
+missing_minio_pw_env="${temp_dir}/missing-minio-pw.env"
+missing_minio_pw_rendered="${temp_dir}/missing-minio-pw.json"
+cp "${default_env_file}" "${missing_minio_pw_env}"
+printf 'COMPOSE_PROFILES=local-s3\n' >>"${missing_minio_pw_env}"
+docker compose --env-file "${missing_minio_pw_env}" -f "${compose_file}" \
+  config --format json >"${missing_minio_pw_rendered}"
+assert_rejected_with "${missing_minio_pw_rendered}" "${frontend_build_metadata_file}" \
+  'minio.RUSTFS_SECRET_KEY (MINIO_ROOT_PASSWORD)'
+
+# Reject missing LANGFUSE_S3_EVENT_UPLOAD_BUCKET.
+missing_bucket_env="${temp_dir}/missing-bucket.env"
+missing_bucket_rendered="${temp_dir}/missing-bucket.json"
+grep -v '^LANGFUSE_S3_EVENT_UPLOAD_BUCKET=' "${default_env_file}" >"${missing_bucket_env}"
+docker compose --env-file "${missing_bucket_env}" -f "${compose_file}" \
+  config --format json >"${missing_bucket_rendered}"
+assert_rejected_with "${missing_bucket_rendered}" "${frontend_build_metadata_file}" \
+  'langfuse.LANGFUSE_S3_EVENT_UPLOAD_BUCKET' \
+  'langfuse-worker.LANGFUSE_S3_EVENT_UPLOAD_BUCKET'
 
 echo "Production Compose render-backed contract tests passed"
