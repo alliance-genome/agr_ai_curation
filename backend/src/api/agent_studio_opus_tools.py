@@ -193,6 +193,10 @@ INSPECT_SAVED_STUDIO_RESOURCE_TOOL = {
         "recorded codes. reason_codes null means an older record without codes: rely on its "
         "failure_reason and document_loaded and do not guess a cause. Ask for a Run ID only when no "
         "run matches; flow_run_traces with that ID returns its stored runs records even without trace_ids. "
+        "Use recent_batches to list your own saved batches newest first with status and per-status counts "
+        "(including skipped_documents), and batch with batch_id to inspect bounded per-paper rows "
+        "(including selected_file_ids, selected_file_names, persisted files_read, skip_reason, "
+        "error_message, and SKIPPED papers that have no trace). "
         "Compare records to explain changes; these reads never restore, save, retarget or execute work."
     ),
     "input_schema": SavedResourceInspection.model_json_schema(),
@@ -479,8 +483,10 @@ GET_CHAT_CONVERSATION_TOOL = {
         "Use this when the user asks to open a specific prior conversation, or when "
         "you need to rehydrate durable prior-turn context from the current session "
         "after provider context editing compacted it. Follow next_call until complete=true, "
-        "then select a turn and use get_chat_turn for exact fields. Hidden "
-        "context-compaction projection rows are not returned."
+        "then select a turn and use get_chat_turn for exact fields. Session metadata "
+        "includes active Reading selection fields (reading_customized, reading_document_id, "
+        "reading_file_ids). Hidden context-compaction projection, application-event, and "
+        "reading_changed rows are not returned."
     ),
     "input_schema": {
         "type": "object",
@@ -567,7 +573,7 @@ GET_CHAT_TURN_TOOL = {
 
 GET_TRACE_SUMMARY_TOOL = {
     "name": "get_trace_summary",
-    "description": "Get a bounded lightweight trace summary including timing, cost, errors, and a whole-trace tool_calls_rollup (counts by agent/validator and tool, plus failed or rejected calls with call IDs). ALWAYS CALL THIS FIRST when analyzing a trace. Use the rollup for whole-trace questions before paging individual tool calls.",
+    "description": "Get a bounded lightweight trace summary including timing, cost, errors, reading_scope, selected_file_ids, files_read, and a whole-trace tool_calls_rollup (counts by agent/validator and tool, plus failed or rejected calls with call IDs). ALWAYS CALL THIS FIRST when analyzing a trace. Use the rollup for whole-trace questions before paging individual tool calls.",
     "input_schema": {
         "type": "object",
         "properties": {

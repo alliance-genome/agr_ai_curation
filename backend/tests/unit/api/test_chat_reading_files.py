@@ -7,7 +7,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -1306,6 +1306,7 @@ async def test_reading_changed_divider_excluded_from_model_recall_and_agent_stud
     # 1) Agent Studio conversation inventory excludes reading_changed dividers.
     convo = get_chat_conversation_payload(
         repository=repo,
+        db=MagicMock(),
         session_id="sess-recall",
         user_auth_sub="user-1",
         cursor=None,
@@ -1318,6 +1319,7 @@ async def test_reading_changed_divider_excluded_from_model_recall_and_agent_stud
     # Direct turn/field lookup also excludes reading_changed.
     turn_payload = get_chat_turn_payload(
         repository=repo,
+        db=MagicMock(),
         session_id="sess-recall",
         turn_id="turn-1",
         user_auth_sub="user-1",

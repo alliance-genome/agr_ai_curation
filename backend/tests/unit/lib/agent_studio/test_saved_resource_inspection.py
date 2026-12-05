@@ -515,7 +515,539 @@ def test_tool_description_and_prompt_direct_assistant_to_recorded_run_reasons():
     assert "recent_flow_runs" in description
     assert "reason_codes" in description
     schema_actions = INSPECT_SAVED_STUDIO_RESOURCE_TOOL["input_schema"]["properties"]["action"]["enum"]
-    assert {"recent_flow_runs", "flow_run_traces"} <= set(schema_actions)
+    assert {"recent_flow_runs", "flow_run_traces", "recent_batches", "batch"} <= set(schema_actions)
+    assert "batch_id" in INSPECT_SAVED_STUDIO_RESOURCE_TOOL["input_schema"]["properties"]
+    assert "cursor" in INSPECT_SAVED_STUDIO_RESOURCE_TOOL["input_schema"]["properties"]
+    assert "recent_batches" in description
+    assert "skip_reason" in description
+    assert "files_read" in description
     source = Path(prompt_builder.__file__).read_text(encoding="utf-8")
     assert "recent_flow_runs" in source
     assert "Run ID" in source
+
+
+# ---------------------------------------------------------------------------
+# Owner-scoped saved batch inspection (recent_batches / batch)
+# ---------------------------------------------------------------------------
+
+def _batch_row(
+    *,
+    batch_id=None,
+    flow_id=None,
+    flow_name="Batch Extraction Flow",
+    status="completed",
+    total_documents=2,
+    completed_documents=1,
+    failed_documents=0,
+    skipped_documents=1,
+    minute=20,
+):
+    return SimpleNamespace(
+        id=batch_id or uuid4(),
+        flow_id=flow_id or uuid4(),
+        flow_name=flow_name,
+        status=status,
+        total_documents=total_documents,
+        completed_documents=completed_documents,
+        failed_documents=failed_documents,
+        skipped_documents=skipped_documents,
+        review_pending_documents=0,
+        review_exhausted_documents=0,
+        interrupted_documents=0,
+        created_at=datetime(2026, 12, 1, 10, minute, 0, tzinfo=timezone.utc),
+        started_at=datetime(2026, 12, 1, 10, minute, 5, tzinfo=timezone.utc),
+        completed_at=datetime(2026, 12, 1, 10, minute, 45, tzinfo=timezone.utc),
+    )
+
+
+def _batch_doc_row(
+    *,
+    position=0,
+    status="completed",
+    document_title="Paper A",
+    document_filename="paper_a.pdf",
+    selected_file_ids=None,
+    selected_file_names=None,
+    files_read=None,
+    skip_reason=None,
+    error_message=None,
+    output_status="complete",
+    result_files=None,
+    review_session_ids=None,
+    processing_time_ms=1200,
+):
+    return SimpleNamespace(
+        id=uuid4(),
+        position=position,
+        document_id=uuid4(),
+        document_title=document_title,
+        document_filename=document_filename,
+        status=status,
+        selected_file_ids=selected_file_ids,
+        selected_file_names=selected_file_names,
+        files_read=files_read,
+        skip_reason=skip_reason,
+        error_message=error_message,
+        output_status=output_status,
+        result_files=result_files,
+        review_session_ids=review_session_ids,
+        processing_time_ms=processing_time_ms,
+        processed_at=datetime(2026, 12, 1, 10, 20, 40, tzinfo=timezone.utc),
+    )
+
+
+def test_recent_batches_lists_owned_batches_newest_first_with_keyset_cursor(monkeypatch):
+    monkeypatch.setattr(inspection, "get_tool_page_default_limit", lambda: 2)
+    monkeypatch.setattr(inspection, "get_tool_page_max_limit", lambda: 10)
+    b1 = _batch_row(minute=30, skipped_documents=1)
+    b2 = _batch_row(minute=20, skipped_documents=0)
+    b3 = _batch_row(minute=10, skipped_documents=2)
+    db = MagicMock()
+    db.execute.return_value.all.return_value = [b1, b2, b3]
+
+    page1 = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=["GROUP_A"],
+        request=inspection.SavedResourceInspection(action="recent_batches"),
+    )
+    assert page1["saved"] is True and page1["loaded_in_editor"] is False
+    assert page1["source"] == "owned_saved_batches"
+    assert [item["batch_id"] for item in page1["batches"]] == [str(b1.id), str(b2.id)]
+    assert page1["batches"][0]["flow_name"] == "Batch Extraction Flow"
+    assert page1["batches"][0]["skipped_documents"] == 1
+    assert page1["batches"][0]["status"] == "completed"
+    assert page1["complete"] is False
+    assert page1["next_call"]["tool"] == "inspect_saved_studio_resource"
+    assert set(page1["next_call"]["arguments"]) == {"action", "cursor"}
+    assert page1["next_call"]["arguments"]["action"] == "recent_batches"
+    next_cursor = page1["next_call"]["arguments"]["cursor"]
+    assert isinstance(next_cursor, str) and next_cursor
+
+    compiled = db.execute.call_args.args[0].compile()
+    sql = str(compiled)
+    assert "batches.user_id =" in sql
+    assert "ORDER BY batches.created_at DESC, batches.id DESC" in sql
+    assert 42 in compiled.params.values()
+    assert "GROUP_A" not in compiled.params.values()
+    db.commit.assert_not_called()
+    db.add.assert_not_called()
+
+    # Follow cursor to page 2: query applies keyset tuple comparison.
+    db.execute.return_value.all.return_value = [b3]
+    page2 = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=["GROUP_A"],
+        request=inspection.SavedResourceInspection.model_validate(page1["next_call"]["arguments"]),
+    )
+    assert [item["batch_id"] for item in page2["batches"]] == [str(b3.id)]
+    assert page2["complete"] is True and page2["next_call"] is None
+    compiled_p2 = db.execute.call_args.args[0].compile()
+    assert "(batches.created_at, batches.id) <" in str(compiled_p2)
+    assert b2.created_at in compiled_p2.params.values()
+    assert b2.id in compiled_p2.params.values()
+
+    # Foreign owner cursor and malformed cursor are rejected without hitting DB.
+    db.execute.reset_mock()
+    with pytest.raises(ValueError, match="Invalid batch cursor"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=99,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="recent_batches", cursor=next_cursor),
+        )
+    with pytest.raises(ValueError, match="Invalid batch cursor"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=42,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="recent_batches", cursor="not-valid-b64!!!"),
+        )
+    with pytest.raises(ValueError, match="cursor"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=42,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="recent_batches", offset=2),
+        )
+    with pytest.raises(ValueError, match="recent_batches"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=42,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="list_flows", cursor=next_cursor),
+        )
+    db.execute.assert_not_called()
+
+
+def test_batch_actions_clamp_page_limit_to_tool_page_max_limit(monkeypatch):
+    monkeypatch.setattr(inspection, "get_tool_page_default_limit", lambda: 20)
+    monkeypatch.setattr(inspection, "get_tool_page_max_limit", lambda: 2)
+
+    batches = [_batch_row(minute=30), _batch_row(minute=20), _batch_row(minute=10)]
+    db = MagicMock()
+    db.execute.return_value.all.return_value = batches
+    recent = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=[],
+        request=inspection.SavedResourceInspection(action="recent_batches"),
+    )
+    assert len(recent["batches"]) == 2
+    assert recent["complete"] is False
+    recent_sql = str(db.execute.call_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "LIMIT 3" in recent_sql
+
+    batch_result = MagicMock()
+    batch_result.one_or_none.return_value = batches[0]
+    docs_result = MagicMock()
+    docs_result.all.return_value = [
+        _batch_doc_row(position=0),
+        _batch_doc_row(position=1),
+        _batch_doc_row(position=2),
+    ]
+    db.execute.side_effect = [batch_result, docs_result]
+    detail = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=[],
+        request=inspection.SavedResourceInspection(action="batch", batch_id=str(batches[0].id)),
+    )
+    assert len(detail["documents"]) == 2
+    assert detail["complete"] is False
+    docs_sql = str(db.execute.call_args_list[-1].args[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "LIMIT 3" in docs_sql
+
+
+def test_batch_detail_returns_owned_batch_and_document_reading_and_skip_fields(monkeypatch):
+    monkeypatch.setattr(inspection, "get_tool_page_default_limit", lambda: 2)
+    monkeypatch.setattr(inspection, "get_tool_page_max_limit", lambda: 10)
+    monkeypatch.setenv("AGENT_STUDIO_FLOW_RUN_FAILURE_REASON_MAX_CHARS", "20")
+    batch = _batch_row(total_documents=3, completed_documents=1, failed_documents=1, skipped_documents=1)
+    file_main = str(uuid4())
+    file_supp = str(uuid4())
+    completed_doc = _batch_doc_row(
+        position=0,
+        status="completed",
+        document_title="Multi-file paper",
+        document_filename="multi.pdf",
+        selected_file_ids=[file_main, file_supp],
+        selected_file_names={file_main: "Main paper", file_supp: "Table_S1.xlsx", "null-id": None},
+        files_read=[
+            {
+                "file_id": file_main,
+                "file_name": "Main paper",
+                "role": "main",
+                "converted_artifact_id": "art-1",
+                "converted_artifact_sha256": "abc123",
+                "removed": False,
+                "unexpected_internal_path": "/secret/file.txt",
+            },
+            {
+                "file_id": file_supp,
+                "file_name": "Table_S1.xlsx",
+                "role": "supplement",
+                "removed": None,
+            },
+        ],
+        result_files=[
+            {
+                "file_id": "rf-1",
+                "filename": "results.csv",
+                "format": "csv",
+                "formatter_label": "CSV Output",
+                "source_label": "Gene Extraction",
+                "source_labels": ["Gene Extraction", "Allele Extraction"],
+                "download_url": "/api/files/rf-1",
+                "host_path": "/secret/path/results.csv",
+            }
+        ],
+        review_session_ids=[str(uuid4())],
+    )
+    skipped_doc = _batch_doc_row(
+        position=1,
+        status="skipped",
+        document_title="Single-file paper",
+        document_filename="single.pdf",
+        selected_file_ids=[],
+        selected_file_names={},
+        files_read=None,
+        skip_reason="No files selected",
+        output_status=None,
+    )
+    failed_doc = _batch_doc_row(
+        position=2,
+        status="failed",
+        document_title="Failed paper",
+        document_filename="fail.pdf",
+        selected_file_ids=[file_main],
+        selected_file_names={file_main: "Main paper"},
+        error_message="E" * 40,
+        output_status="failed",
+    )
+
+    batch_result = MagicMock()
+    batch_result.one_or_none.return_value = batch
+    docs_result = MagicMock()
+    docs_result.all.return_value = [completed_doc, skipped_doc, failed_doc]
+    db = MagicMock()
+    db.execute.side_effect = [batch_result, docs_result]
+
+    result = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=["GROUP_A"],
+        request=inspection.SavedResourceInspection(action="batch", batch_id=str(batch.id)),
+    )
+    assert result["saved"] is True and result["loaded_in_editor"] is False
+    assert result["batch_id"] == str(batch.id)
+    assert result["skipped_documents"] == 1
+    assert len(result["documents"]) == 2
+    assert result["complete"] is False
+    assert result["next_call"] == {
+        "tool": "inspect_saved_studio_resource",
+        "arguments": {"action": "batch", "batch_id": str(batch.id), "offset": 2},
+    }
+
+    doc0 = result["documents"][0]
+    assert doc0["batch_document_id"] == str(completed_doc.id)
+    assert doc0["position"] == 0
+    assert doc0["status"] == "completed"
+    assert doc0["selected_file_ids"] == [file_main, file_supp]
+    assert doc0["selected_file_names"] == {file_main: "Main paper", file_supp: "Table_S1.xlsx"}
+    assert doc0["files_read"] == [
+        {
+            "file_id": file_main,
+            "file_name": "Main paper",
+            "role": "main",
+            "converted_artifact_id": "art-1",
+            "converted_artifact_sha256": "abc123",
+            "removed": False,
+        },
+        {
+            "file_id": file_supp,
+            "file_name": "Table_S1.xlsx",
+            "role": "supplement",
+            "removed": None,
+        },
+    ]
+    assert doc0["result_files"] == [
+        {
+            "file_id": "rf-1",
+            "filename": "results.csv",
+            "format": "csv",
+            "formatter_label": "CSV Output",
+            "source_label": "Gene Extraction",
+            "source_labels": ["Gene Extraction", "Allele Extraction"],
+        }
+    ]
+    assert "/secret/path" not in json.dumps(result)
+    assert "unexpected_internal_path" not in json.dumps(result)
+
+    doc1 = result["documents"][1]
+    assert doc1["status"] == "skipped"
+    assert doc1["selected_file_ids"] == []
+    assert doc1["selected_file_names"] == {}
+    assert doc1["files_read"] is None
+    assert doc1["skip_reason"] == "No files selected"
+
+    # Second page verifies error_message truncation and completion.
+    batch_result_2 = MagicMock()
+    batch_result_2.one_or_none.return_value = batch
+    docs_result_2 = MagicMock()
+    docs_result_2.all.return_value = [failed_doc]
+    db.execute.side_effect = [batch_result_2, docs_result_2]
+    page2 = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=["GROUP_A"],
+        request=inspection.SavedResourceInspection.model_validate(result["next_call"]["arguments"]),
+    )
+    assert page2["complete"] is True and page2["next_call"] is None
+    assert page2["documents"][0]["error_message"] == "E" * 20 + "... [truncated]"
+
+    # Verify owner scoping on batch query and position ordering on document query.
+    first_sql = str(db.execute.call_args_list[0].args[0].compile())
+    assert "batches.user_id =" in first_sql
+    second_sql = str(db.execute.call_args_list[1].args[0].compile())
+    assert "ORDER BY batch_documents.position ASC, batch_documents.id ASC" in second_sql
+
+
+def test_batch_detail_redacts_host_paths_in_error_message_and_rejects_malformed_result_files(monkeypatch):
+    monkeypatch.setenv("AGENT_STUDIO_FLOW_RUN_FAILURE_REASON_MAX_CHARS", "400")
+    batch = _batch_row(total_documents=6, completed_documents=0, failed_documents=6, skipped_documents=0)
+    posix_err_doc = _batch_doc_row(
+        position=0,
+        status="failed",
+        error_message="PermissionError: [Errno 13] Permission denied: '/app/data/outputs/u1/results.csv'",
+        output_status="failed",
+    )
+    win_err_doc = _batch_doc_row(
+        position=1,
+        status="failed",
+        error_message="OSError: cannot write 'C:\\Program Files\\app\\out.csv' or C:\\data\\outputs\\run1\\file.tsv",
+        output_status="failed",
+    )
+    unc_err_doc = _batch_doc_row(
+        position=2,
+        status="failed",
+        error_message="OSError: unreachable '\\\\server\\share\\my dir\\file.csv' and \\\\server\\share\\dir\\file.csv",
+        output_status="failed",
+    )
+    dotfile_err_doc = _batch_doc_row(
+        position=3,
+        status="failed",
+        error_message="Permission denied reading /.env, '/app', or \"/.secret\"",
+        output_status="failed",
+    )
+    curator_err_doc = _batch_doc_row(
+        position=4,
+        status="failed",
+        error_message=(
+            "Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed); "
+            "ATP:0000041 docs at https://example.org/api/v1/resource"
+        ),
+        output_status="failed",
+    )
+
+    batch_result = MagicMock()
+    batch_result.one_or_none.return_value = batch
+    docs_result = MagicMock()
+    docs_result.all.return_value = [
+        posix_err_doc,
+        win_err_doc,
+        unc_err_doc,
+        dotfile_err_doc,
+        curator_err_doc,
+    ]
+    db = MagicMock()
+    db.execute.side_effect = [batch_result, docs_result]
+
+    result = inspection.inspect_saved_resource(
+        db,
+        user_id=42,
+        active_group_ids=[],
+        request=inspection.SavedResourceInspection(action="batch", batch_id=str(batch.id)),
+    )
+    assert result["documents"][0]["error_message"] == (
+        "PermissionError: [Errno 13] Permission denied: '[redacted path]'"
+    )
+    assert "/app/data/outputs" not in result["documents"][0]["error_message"]
+    assert result["documents"][1]["error_message"] == (
+        "OSError: cannot write '[redacted path]' or [redacted path]"
+    )
+    assert "Program Files" not in result["documents"][1]["error_message"]
+    assert "C:\\data" not in result["documents"][1]["error_message"]
+    assert result["documents"][2]["error_message"] == (
+        "OSError: unreachable '[redacted path]' and [redacted path]"
+    )
+    assert "\\\\server" not in result["documents"][2]["error_message"]
+    assert result["documents"][3]["error_message"] == (
+        "Permission denied reading [redacted path], '[redacted path]', or \"[redacted path]\""
+    )
+    assert "/.env" not in result["documents"][3]["error_message"]
+    assert "/.secret" not in result["documents"][3]["error_message"]
+    assert result["documents"][4]["error_message"] == (
+        "Selected PDF/XML files are no longer ready: Table_S1.xlsx (removed); "
+        "ATP:0000041 docs at https://example.org/api/v1/resource"
+    )
+
+    # Malformed stored result_files manifest raises operational RuntimeError (not caller ValueError).
+    bad_doc = _batch_doc_row(position=0, status="completed", result_files="not-a-list")
+    batch_result_bad = MagicMock()
+    batch_result_bad.one_or_none.return_value = batch
+    docs_result_bad = MagicMock()
+    docs_result_bad.all.return_value = [bad_doc]
+    db.execute.side_effect = [batch_result_bad, docs_result_bad]
+    with pytest.raises(RuntimeError, match="Stored batch result manifest is malformed"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=42,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="batch", batch_id=str(batch.id)),
+        )
+
+
+def test_batch_detail_denies_unowned_or_missing_and_rejects_invalid_uuid():
+    db = MagicMock()
+    batch_result = MagicMock()
+    batch_result.one_or_none.return_value = None
+    db.execute.return_value = batch_result
+
+    with pytest.raises(ValueError, match="unavailable to you"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=99,
+            active_group_ids=["GROUP_B"],
+            request=inspection.SavedResourceInspection(action="batch", batch_id=str(uuid4())),
+        )
+    # Only the owner-scoped batch query runs; documents are never queried.
+    assert db.execute.call_count == 1
+
+    with pytest.raises(ValueError):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=99,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="batch", batch_id="not-a-uuid"),
+        )
+
+    with pytest.raises(ValueError, match="batch"):
+        inspection.inspect_saved_resource(
+            db,
+            user_id=99,
+            active_group_ids=[],
+            request=inspection.SavedResourceInspection(action="batch"),
+        )
+
+
+async def test_batch_actions_dispatch_through_tool_handler_readonly(monkeypatch):
+    batch_id = str(uuid4())
+    db = MagicMock()
+    session = MagicMock()
+    session.return_value.__enter__.return_value = db
+    monkeypatch.setattr(api, "SessionLocal", session)
+    read = MagicMock(return_value={"saved": True, "loaded_in_editor": False, "batches": []})
+    monkeypatch.setattr(inspection, "inspect_saved_resource", read)
+
+    res_recent = await api._handle_tool_call(
+        "inspect_saved_studio_resource",
+        {"action": "recent_batches"},
+        ChatContext.model_validate({"active_tab": "agents"}),
+        "curator@example.org",
+        "curator",
+        user_db_id=42,
+        active_group_ids=["GROUP_A"],
+    )
+    assert res_recent["success"] is True
+    assert read.call_args.kwargs["request"].action == "recent_batches"
+    assert str(db.execute.call_args.args[0]) == "SET TRANSACTION READ ONLY"
+
+    res_batch = await api._handle_tool_call(
+        "inspect_saved_studio_resource",
+        {"action": "batch", "batch_id": batch_id},
+        ChatContext.model_validate({"active_tab": "flows"}),
+        "curator@example.org",
+        "curator",
+        user_db_id=42,
+        active_group_ids=["GROUP_A"],
+    )
+    assert res_batch["success"] is True
+    assert read.call_args.kwargs["request"].action == "batch"
+    assert read.call_args.kwargs["request"].batch_id == batch_id
+
+    # Real validation path returns structured error on invalid UUID.
+    monkeypatch.undo()
+    monkeypatch.setattr(api, "SessionLocal", session)
+    res_invalid = await api._handle_tool_call(
+        "inspect_saved_studio_resource",
+        {"action": "batch", "batch_id": "bad-uuid"},
+        ChatContext.model_validate({"active_tab": "agents"}),
+        "curator@example.org",
+        "curator",
+        user_db_id=42,
+        active_group_ids=[],
+    )
+    assert res_invalid["success"] is False
+    assert "error" in res_invalid

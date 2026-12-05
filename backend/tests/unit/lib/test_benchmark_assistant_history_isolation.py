@@ -16,11 +16,11 @@ def test_workshop_cannot_expand_a_benchmark_conversation_or_turn():
     repository.get_session_detail.return_value = SimpleNamespace(session=session)
     repository.get_session.return_value = session
     conversation = get_chat_conversation_payload(
-        repository=repository, session_id="benchmark-session", user_auth_sub="same-owner",
+        repository=repository, db=MagicMock(), session_id="benchmark-session", user_auth_sub="same-owner",
         cursor=None, limit=10,
     )
     turn = get_chat_turn_payload(
-        repository=repository, session_id="benchmark-session", turn_id="turn-1",
+        repository=repository, db=MagicMock(), session_id="benchmark-session", turn_id="turn-1",
         user_auth_sub="same-owner", cursor=None, limit=10, message_id=None,
         field=None, start=None, max_chars=None, field_hash=None,
     )

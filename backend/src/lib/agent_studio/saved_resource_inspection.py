@@ -4,20 +4,24 @@ These reads deliberately do not load a saved record into either editor. Current
 draft inspection remains separate so saved settings cannot masquerade as edits.
 """
 
+import base64
+import binascii
 import hashlib
 import json
+import re
 
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select, tuple_
 
 from src.lib.agent_studio.execution_revision_service import (
     get_execution_revision, list_execution_revisions,
 )
 from src.lib.agent_studio.execution_revision_service import get_execution_profile_revision
+from src.lib.batch.result_files import canonical_result_files
 from src.lib.chat_transcript import FLOW_SUMMARY_MESSAGE_TYPE
 from src.lib.flows.unavailable_steps import stored_flow_step_reason_codes
 from src.lib.openai_agents.config import (
@@ -25,23 +29,29 @@ from src.lib.openai_agents.config import (
     get_agent_studio_flow_run_lookup_max_records,
     get_agent_studio_recent_flow_run_window_days,
     get_tool_page_default_limit,
+    get_tool_page_max_limit,
 )
+from src.models.sql.batch import Batch, BatchDocument
 from src.models.sql.curation_flow import CurationFlow
 from src.models.sql.chat_message import ChatMessage
 from src.models.sql.chat_session import ChatSession
+from src.models.sql.pdf_document import PDFDocument
 from src.models.sql.user import User
 
 
 class SavedResourceInspection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal[
-        "list_flows", "flow", "agent_revisions", "agent_revision", "flow_run_traces", "recent_flow_runs",
+        "list_flows", "flow", "agent_revisions", "agent_revision",
+        "flow_run_traces", "recent_flow_runs", "recent_batches", "batch",
     ]
     flow_id: str | None = None
     flow_run_id: str | None = None
+    batch_id: str | None = None
     agent_id: str | None = None
     revision_id: str | None = None
     query: str | None = None
+    cursor: str | None = None
     offset: int = Field(default=0, ge=0)
     before_revision: int | None = Field(default=None, ge=1)
     section: Literal["all", "instructions", "prompt_manifest", "tools", "group_prompts", "output_profile", "settings"] = "all"
@@ -49,6 +59,29 @@ class SavedResourceInspection(BaseModel):
     start: int = Field(default=0, ge=0)
     max_chars: int | None = Field(default=None, ge=1)
     content_hash: str | None = None
+
+
+class _RecentBatchesCursor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["recent_batches"] = "recent_batches"
+    owner: int
+    last_created_at: AwareDatetime
+    last_id: UUID
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json().encode("utf-8")).decode("ascii")
+
+
+def _decode_recent_batches_cursor(value: str, *, owner: int) -> _RecentBatchesCursor:
+    try:
+        cursor = _RecentBatchesCursor.model_validate_json(
+            base64.b64decode(value, altchars=b"-_", validate=True)
+        )
+        if cursor.owner != owner:
+            raise ValueError("Invalid batch cursor for this query")
+        return cursor
+    except (ValidationError, ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid batch cursor for this query") from exc
 
 
 def _id(value: str | None, name: str) -> UUID:
@@ -62,7 +95,179 @@ def _flow_summary(row):
             "updated_at": row.updated_at.isoformat(), "execution_count": row.execution_count}
 
 
-_LIST_ACTIONS = {"list_flows", "agent_revisions", "flow_run_traces", "recent_flow_runs"}
+_LIST_ACTIONS = {
+    "list_flows", "agent_revisions", "flow_run_traces",
+    "recent_flow_runs", "recent_batches", "batch",
+}
+
+_FILES_READ_FIELDS = (
+    "file_id",
+    "file_name",
+    "role",
+    "converted_artifact_id",
+    "converted_artifact_sha256",
+    "removed",
+)
+_QUOTED_PATH_RE = re.compile(
+    r"""(?P<quote>['"])(?:[A-Za-z]:[\\/][^'"\r\n]+|\\\\[^'"\r\n\\]+\\[^'"\r\n]+|/[A-Za-z0-9._@+-][^'"\r\n]*)(?P=quote)"""
+)
+_WINDOWS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|\\\\[A-Za-z0-9._-]+\\)[^\s'\"\)\],;]+"
+)
+_POSIX_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s'\"(\[=]))/(?:(?:\.[A-Za-z0-9._@+-]+)|(?:[A-Za-z0-9._@+-]+/)+[A-Za-z0-9._@+-]*)"
+)
+
+
+def _sanitize_error_message(message: str) -> str:
+    redacted = _QUOTED_PATH_RE.sub(
+        lambda m: f"{m.group('quote')}[redacted path]{m.group('quote')}",
+        message,
+    )
+    redacted = _WINDOWS_PATH_RE.sub("[redacted path]", redacted)
+    return _POSIX_PATH_RE.sub("[redacted path]", redacted)
+
+
+def _batch_page_limit() -> int:
+    return min(get_tool_page_default_limit(), get_tool_page_max_limit())
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _enum_value(value) -> str | None:
+    if value is None:
+        return None
+    return value.value if hasattr(value, "value") else str(value)
+
+
+def _owned_batch_summary_query(user_id: int):
+    return (
+        select(
+            Batch.id,
+            Batch.flow_id,
+            CurationFlow.name.label("flow_name"),
+            Batch.status,
+            Batch.total_documents,
+            Batch.completed_documents,
+            Batch.failed_documents,
+            Batch.skipped_documents,
+            Batch.review_pending_documents,
+            Batch.review_exhausted_documents,
+            Batch.interrupted_documents,
+            Batch.created_at,
+            Batch.started_at,
+            Batch.completed_at,
+        )
+        .outerjoin(
+            CurationFlow,
+            (CurationFlow.id == Batch.flow_id) & (CurationFlow.user_id == user_id),
+        )
+        .where(Batch.user_id == user_id)
+    )
+
+
+def _batch_summary(row) -> dict:
+    return {
+        "batch_id": str(row.id),
+        "flow_id": str(row.flow_id),
+        "flow_name": row.flow_name if isinstance(row.flow_name, str) else None,
+        "status": _enum_value(row.status),
+        "total_documents": row.total_documents,
+        "completed_documents": row.completed_documents,
+        "failed_documents": row.failed_documents,
+        "skipped_documents": row.skipped_documents,
+        "review_pending_documents": row.review_pending_documents,
+        "review_exhausted_documents": row.review_exhausted_documents,
+        "interrupted_documents": row.interrupted_documents,
+        "created_at": _iso(row.created_at),
+        "started_at": _iso(row.started_at),
+        "completed_at": _iso(row.completed_at),
+    }
+
+
+def _batch_result_file_summaries(row) -> list[dict]:
+    try:
+        manifest = canonical_result_files(row)
+    except ValueError as exc:
+        raise RuntimeError("Stored batch result manifest is malformed") from exc
+    summaries = []
+    for item in manifest:
+        summary: dict = {}
+        for key in ("file_id", "filename", "format", "formatter_label", "source_label"):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                summary[key] = value
+        raw_source_labels = item.get("source_labels")
+        if isinstance(raw_source_labels, list):
+            source_labels = [
+                label for label in raw_source_labels
+                if isinstance(label, str) and label
+            ]
+            if source_labels:
+                summary["source_labels"] = source_labels
+        if summary:
+            summaries.append(summary)
+    return summaries
+
+
+def _batch_document_record(row) -> dict:
+    error_message = row.error_message
+    max_chars = get_agent_studio_flow_run_failure_reason_max_chars()
+    if isinstance(error_message, str):
+        error_message = _sanitize_error_message(error_message)
+        if len(error_message) > max_chars:
+            error_message = error_message[:max_chars] + "... [truncated]"
+    else:
+        error_message = None
+
+    raw_selected_ids = row.selected_file_ids
+    selected_file_ids = (
+        [str(file_id) for file_id in raw_selected_ids]
+        if isinstance(raw_selected_ids, list)
+        else None
+    )
+    raw_selected_names = row.selected_file_names
+    selected_file_names = (
+        {str(k): str(v) for k, v in raw_selected_names.items() if v is not None}
+        if isinstance(raw_selected_names, dict)
+        else None
+    )
+    raw_files_read = row.files_read
+    files_read = (
+        [
+            {key: item[key] for key in _FILES_READ_FIELDS if key in item}
+            for item in raw_files_read
+            if isinstance(item, dict)
+        ]
+        if isinstance(raw_files_read, list)
+        else None
+    )
+    raw_review_session_ids = row.review_session_ids
+    review_session_ids = (
+        [str(sid) for sid in raw_review_session_ids]
+        if isinstance(raw_review_session_ids, list)
+        else None
+    )
+    return {
+        "batch_document_id": str(row.id),
+        "position": row.position,
+        "document_id": str(row.document_id),
+        "document_title": row.document_title if isinstance(row.document_title, str) else None,
+        "document_filename": row.document_filename if isinstance(row.document_filename, str) else None,
+        "status": _enum_value(row.status),
+        "selected_file_ids": selected_file_ids,
+        "selected_file_names": selected_file_names,
+        "files_read": files_read,
+        "skip_reason": row.skip_reason if isinstance(row.skip_reason, str) else None,
+        "error_message": error_message,
+        "output_status": row.output_status if isinstance(row.output_status, str) else None,
+        "result_files": _batch_result_file_summaries(row),
+        "review_session_ids": review_session_ids,
+        "processing_time_ms": row.processing_time_ms,
+        "processed_at": _iso(row.processed_at),
+    }
 
 
 def _owned_flow_run_summaries(user_id: int, *conditions):
@@ -106,7 +311,7 @@ def _flow_run_record(row) -> dict:
 
 
 def _fit_run_page(build, records: list[dict], *, has_more: bool, offset: int, next_arguments: dict):
-    """Return the complete requested newest-first page and its row continuation."""
+    """Return the complete requested ordered page and its row continuation."""
     return build(records, complete=not has_more, next_call={
         "tool": "inspect_saved_studio_resource",
         "arguments": {**next_arguments, "offset": offset + len(records)},
@@ -117,6 +322,97 @@ def _read_saved_resource(db, *, user_id: int, active_group_ids: list[str], reque
     """No writes or arbitrary SQL; all selectors are constrained to the caller."""
     if user_id is None:
         raise ValueError("Authenticated saved-work access is unavailable")
+    if request.cursor is not None and request.action != "recent_batches":
+        raise ValueError("cursor is only supported for recent_batches")
+    if request.action == "recent_batches":
+        if request.offset:
+            raise ValueError("Use cursor from next_call to paginate recent_batches")
+        limit = _batch_page_limit()
+        statement = _owned_batch_summary_query(user_id)
+        if request.cursor is not None:
+            token = _decode_recent_batches_cursor(request.cursor, owner=user_id)
+            statement = statement.where(
+                tuple_(Batch.created_at, Batch.id) < (token.last_created_at, token.last_id)
+            )
+        rows = db.execute(
+            statement
+            .order_by(Batch.created_at.desc(), Batch.id.desc())
+            .limit(limit + 1)
+        ).all()
+        page_rows = rows[:limit]
+        has_more = len(rows) > limit
+        next_call = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = _RecentBatchesCursor(
+                owner=user_id,
+                last_created_at=last.created_at,
+                last_id=last.id,
+            ).encode()
+            next_call = {
+                "tool": "inspect_saved_studio_resource",
+                "arguments": {"action": "recent_batches", "cursor": next_cursor},
+            }
+        return {
+            "saved": True,
+            "loaded_in_editor": False,
+            "source": "owned_saved_batches",
+            "batches": [_batch_summary(row) for row in page_rows],
+            "complete": not has_more,
+            "next_call": next_call,
+        }
+    if request.action == "batch":
+        batch_id = _id(request.batch_id, "batch")
+        batch_row = db.execute(
+            _owned_batch_summary_query(user_id).where(Batch.id == batch_id)
+        ).one_or_none()
+        if batch_row is None:
+            raise ValueError("This saved batch is unavailable to you")
+        limit = _batch_page_limit()
+        doc_rows = db.execute(
+            select(
+                BatchDocument.id,
+                BatchDocument.position,
+                BatchDocument.document_id,
+                PDFDocument.title.label("document_title"),
+                PDFDocument.filename.label("document_filename"),
+                BatchDocument.status,
+                BatchDocument.selected_file_ids,
+                BatchDocument.selected_file_names,
+                BatchDocument.files_read,
+                BatchDocument.skip_reason,
+                BatchDocument.error_message,
+                BatchDocument.output_status,
+                BatchDocument.result_files,
+                BatchDocument.review_session_ids,
+                BatchDocument.processing_time_ms,
+                BatchDocument.processed_at,
+            )
+            .outerjoin(
+                PDFDocument,
+                (PDFDocument.id == BatchDocument.document_id)
+                & (PDFDocument.user_id == user_id),
+            )
+            .where(BatchDocument.batch_id == batch_id)
+            .order_by(BatchDocument.position.asc(), BatchDocument.id.asc())
+            .offset(request.offset)
+            .limit(limit + 1)
+        ).all()
+        documents = [_batch_document_record(row) for row in doc_rows[:limit]]
+        return _fit_run_page(
+            lambda page, **paging: {
+                "saved": True,
+                "loaded_in_editor": False,
+                "source": "owned_saved_batches",
+                **_batch_summary(batch_row),
+                "documents": page,
+                **paging,
+            },
+            documents,
+            has_more=len(doc_rows) > limit,
+            offset=request.offset,
+            next_arguments={"action": "batch", "batch_id": str(batch_id)},
+        )
     if request.action == "recent_flow_runs":
         if not request.flow_id:
             raise ValueError("Open a saved flow or pass its flow_id to list its recent runs")

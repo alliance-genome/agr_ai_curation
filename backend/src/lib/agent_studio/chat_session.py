@@ -32,6 +32,7 @@ from src.lib.chat_history_repository import (
     encode_chat_session_cursor,
     encode_chat_message_cursor,
 )
+from src.lib.chat_reading_files import reconcile_session_reading_summary
 from src.lib.chat_transcript import READING_CHANGED_MESSAGE_TYPE
 from src.lib.openai_agents.chat_compaction_session import CHAT_CONTEXT_COMPACTION_MESSAGE_TYPE
 from src.models.sql.chat_session import ChatSession as ChatSessionModel
@@ -68,13 +69,27 @@ def json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
-def serialize_chat_history_session(record: ChatSessionRecord) -> Dict[str, Any]:
+def serialize_chat_history_session(
+    record: ChatSessionRecord,
+    *,
+    db: Session,
+) -> Dict[str, Any]:
+    reading_customized, reading_document_id, reading_file_ids = (
+        reconcile_session_reading_summary(
+            db,
+            session=record,
+            user_auth_sub=record.user_auth_sub,
+        )
+    )
     return {
         "session_id": record.session_id,
         "chat_kind": record.chat_kind,
         "title": record.title,
         "generated_title": record.generated_title,
         "active_document_id": str(record.active_document_id) if record.active_document_id else None,
+        "reading_customized": reading_customized,
+        "reading_document_id": reading_document_id,
+        "reading_file_ids": reading_file_ids,
         "created_at": record.created_at.isoformat(),
         "updated_at": record.updated_at.isoformat(),
         "last_message_at": record.last_message_at.isoformat() if record.last_message_at else None,
@@ -163,7 +178,7 @@ def resolve_chat_history_limit(tool_input: dict[str, Any], *, max_limit: int) ->
 
 
 def with_chat_history_repository(
-    callback: Callable[[ChatHistoryRepository], Dict[str, Any]],
+    callback: Callable[[ChatHistoryRepository, Session], Dict[str, Any]],
     *,
     session_factory: Callable[[], Any],
     repository_cls: type[ChatHistoryRepository],
@@ -171,7 +186,7 @@ def with_chat_history_repository(
     chat_history_db = session_factory()
     try:
         repository = repository_cls(chat_history_db)
-        return callback(repository)
+        return callback(repository, chat_history_db)
     finally:
         chat_history_db.close()
 
@@ -289,11 +304,12 @@ def get_chat_session_page_payload(
 def get_chat_conversation_payload(
     *,
     repository: ChatHistoryRepository,
+    db: Session,
     session_id: str,
     user_auth_sub: str,
     cursor: str | None,
     limit: int,
-    serialize_session: Callable[[ChatSessionRecord], Dict[str, Any]] = serialize_chat_history_session,
+    serialize_session: Callable[..., Dict[str, Any]] = serialize_chat_history_session,
 ) -> Dict[str, Any]:
     message_cursor = decode_chat_message_cursor(cursor)
     detail = repository.get_session_detail(
@@ -352,7 +368,7 @@ def get_chat_conversation_payload(
             "contract_version": "chat_conversation_recall.v1",
             "view": "message_page",
             "chat_kind": chat_kind,
-            "session": serialize_session(detail.session),
+            "session": serialize_session(detail.session, db=db),
             "total_message_count": total_messages,
             "returned_range": {
                 "start": range_start,
@@ -377,6 +393,7 @@ def get_chat_conversation_payload(
 def get_chat_turn_payload(
     *,
     repository: ChatHistoryRepository,
+    db: Session,
     session_id: str,
     turn_id: str,
     user_auth_sub: str,
@@ -387,7 +404,7 @@ def get_chat_turn_payload(
     start: int | None,
     max_chars: int | None,
     field_hash: str | None,
-    serialize_session: Callable[[ChatSessionRecord], Dict[str, Any]] = serialize_chat_history_session,
+    serialize_session: Callable[..., Dict[str, Any]] = serialize_chat_history_session,
 ) -> Dict[str, Any]:
     session = repository.get_session(
         session_id=session_id,
@@ -528,7 +545,7 @@ def get_chat_turn_payload(
         return {
             "success": False,
             "error": "Chat turn not found.",
-            "session": serialize_session(session),
+            "session": serialize_session(session, db=db),
             "turn_id": turn_id,
         }
 
@@ -585,7 +602,7 @@ def get_chat_turn_payload(
             "contract_version": "chat_turn_recall.v1",
             "view": "row_page",
             "chat_kind": session.chat_kind,
-            "session": serialize_session(session),
+            "session": serialize_session(session, db=db),
             "turn_id": turn_id,
             "total_message_count": total_messages,
             "returned_range": {
