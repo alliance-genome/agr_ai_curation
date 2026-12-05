@@ -131,14 +131,16 @@ compose_version_at_least() {
   local version="$1"
   local min_major="$2"
   local min_minor="$3"
-  local major minor _rest
+  local min_patch="${4:-0}"
+  local major minor patch _rest
 
-  IFS='.' read -r major minor _rest <<<"$version"
-  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ ]]; then
+  IFS='.' read -r major minor patch _rest <<<"$version"
+  patch="${patch:-0}"
+  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ || ! "$patch" =~ ^[0-9]+$ ]]; then
     return 1
   fi
 
-  (( major > min_major || (major == min_major && minor >= min_minor) ))
+  (( major > min_major || (major == min_major && (minor > min_minor || (minor == min_minor && patch >= min_patch))) ))
 }
 
 find_port_owner() {
@@ -188,8 +190,8 @@ check_required_tools() {
     compose_version="$(resolve_compose_version "$compose_output" || true)"
     if [[ -z "$compose_version" ]]; then
       record_prereq_failure "Unable to determine Docker Compose version from: ${compose_output}"
-    elif ! compose_version_at_least "$compose_version" 2 20; then
-      record_prereq_failure "Docker Compose 2.20+ required. Found: ${compose_output}"
+    elif ! compose_version_at_least "$compose_version" 2 20 2; then
+      record_prereq_failure "Docker Compose 2.20.2+ required. Found: ${compose_output}"
     else
       log_success "Docker Compose check passed: ${compose_output}"
     fi
@@ -317,7 +319,7 @@ print_stage_intro() {
   echo "  Verifying that this machine has everything needed to run AI Curation."
   echo "  This checks for:"
   echo
-  echo "    - Docker & Docker Compose v2.20+ (required to run all services)"
+  echo "    - Docker & Docker Compose v2.20.2+ (required to run all services)"
   echo "    - Git (required to clone the PDF extraction service, if enabled)"
   echo "    - At least 8 GiB RAM recommended"
   echo "    - At least 10 GiB free disk (Docker images are large on first pull)"

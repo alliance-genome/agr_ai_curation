@@ -52,9 +52,10 @@ container unless you opt in to the `local-s3` Compose profile.
 
 - **AWS S3 mode (default for AWS dev/prod):**
   - Do not include `local-s3` in `COMPOSE_PROFILES`.
-  - Set `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` (required) and, when using media
-    uploads or batch exports, `LANGFUSE_S3_MEDIA_UPLOAD_BUCKET` /
-    `LANGFUSE_S3_BATCH_EXPORT_BUCKET`.
+  - Set both `LANGFUSE_S3_EVENT_UPLOAD_BUCKET` and
+    `LANGFUSE_S3_MEDIA_UPLOAD_BUCKET` (both are required by production
+    preflight). Set `LANGFUSE_S3_BATCH_EXPORT_BUCKET` when
+    `LANGFUSE_S3_BATCH_EXPORT_ENABLED=true`.
   - Set `LANGFUSE_S3_*_REGION` (defaults to `us-east-1`) and keep
     `LANGFUSE_S3_*_FORCE_PATH_STYLE=false`.
   - Leave `LANGFUSE_S3_*_ENDPOINT`, `LANGFUSE_S3_*_ACCESS_KEY_ID`, and

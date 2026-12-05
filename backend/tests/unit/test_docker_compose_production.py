@@ -1894,6 +1894,14 @@ def test_local_s3_service_is_opt_in_in_production_and_pinned_in_both_compose_fil
     assert "langfuse_minio_data" not in prod_compose["volumes"]
     assert "langfuse_minio_data" not in dev_compose["volumes"]
 
+    assert prod_minio["environment"]["RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS"] == (
+        "${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}"
+    )
+    assert dev_minio["environment"]["RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS"] == (
+        "${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}"
+    )
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)["RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS"] == "60"
+
     for service_name in ("langfuse", "langfuse-worker"):
         depends_on = prod_compose["services"][service_name]["depends_on"]
         assert depends_on["minio"] == {
@@ -1920,9 +1928,7 @@ def test_local_s3_service_is_opt_in_in_production_and_pinned_in_both_compose_fil
     assert dev_web_env["LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"] == (
         "${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:${MINIO_API_HOST_PORT:-9090}}"
     )
-    assert dev_web_env["LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT"] == (
-        "${LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT:-http://minio:9000}"
-    )
+    assert "LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT" not in dev_web_env
 
 
 def test_effective_production_contract_accepts_aws_s3_iam_role_and_local_s3_modes():
@@ -2050,19 +2056,75 @@ def test_effective_production_contract_rejects_half_configured_or_placeholder_s3
 
 
 @pytest.mark.parametrize(
-    "endpoint_key",
-    ["LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT", "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"],
+    ("endpoint_key", "expected_fragment"),
+    [
+        (
+            "LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT",
+            "langfuse.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT must target http://minio:9000",
+        ),
+        (
+            "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT",
+            "langfuse.LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT must target http://minio:9000 or an explicit https:// URL",
+        ),
+    ],
 )
-def test_effective_production_contract_rejects_local_s3_with_blank_endpoint(endpoint_key):
+def test_effective_production_contract_rejects_local_s3_with_blank_endpoint(
+    endpoint_key, expected_fragment
+):
     config = _safe_rendered_config(include_local_s3=True)
     config["services"]["langfuse"]["environment"][endpoint_key] = ""
 
     errors = production_preflight.validate_config(config)
 
+    assert any(expected_fragment in error for error in errors)
+
+
+def test_effective_production_contract_accepts_https_media_proxy_and_rejects_bad_minio_port():
+    proxy_config = _safe_rendered_config(include_local_s3=True)
+    for service_name in ("langfuse", "langfuse-worker"):
+        proxy_config["services"][service_name]["environment"][
+            "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"
+        ] = "https://s3-media.example.org"
+    assert production_preflight.validate_config(proxy_config) == []
+
+    bad_port_config = _safe_rendered_config(include_local_s3=True)
+    bad_port_config["services"]["langfuse"]["environment"][
+        "LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT"
+    ] = "http://minio:9001"
+    bad_port_errors = production_preflight.validate_config(bad_port_config)
     assert any(
-        f"langfuse.{endpoint_key} must target the local minio service" in error
-        for error in errors
+        "langfuse.LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT must be http://minio:9000" in error
+        for error in bad_port_errors
     )
+
+    non_https_config = _safe_rendered_config(include_local_s3=True)
+    non_https_config["services"]["langfuse"]["environment"][
+        "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT"
+    ] = "http://external-media.example.org:9000"
+    non_https_errors = production_preflight.validate_config(non_https_config)
+    assert any(
+        "langfuse.LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT must target http://minio:9000 or an explicit https:// URL"
+        in error
+        for error in non_https_errors
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "bad_value"),
+    [
+        ("LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE", "yes"),
+        ("LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE", "1"),
+        ("LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE", "TRUE"),
+        ("LANGFUSE_S3_BATCH_EXPORT_ENABLED", "yes"),
+    ],
+)
+def test_effective_production_contract_requires_strict_langfuse_booleans(key, bad_value):
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"]["langfuse"]["environment"][key] = bad_value
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(f"langfuse.{key} must be 'true' or 'false'" in error for error in errors)
 
 
 @pytest.mark.parametrize(

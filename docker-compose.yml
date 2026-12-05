@@ -81,7 +81,6 @@ services:
     environment:
       <<: *langfuse-worker-env
       LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:${MINIO_API_HOST_PORT:-9090}}
-      LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT:-http://minio:9000}
       NEXTAUTH_SECRET: ${LANGFUSE_LOCAL_NEXTAUTH_SECRET:-${NEXTAUTH_SECRET:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}}
       LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-local-org}
       LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-Local AGR}
@@ -857,10 +856,16 @@ services:
         rm -f /tmp/rustfs-bootstrap.ready
         [ -n "$${RUSTFS_ACCESS_KEY:-}" ] || { echo "ERROR: RUSTFS_ACCESS_KEY must not be empty." >&2; exit 1; }
         [ -n "$${RUSTFS_SECRET_KEY:-}" ] || { echo "ERROR: RUSTFS_SECRET_KEY must not be empty." >&2; exit 1; }
+        timeout_secs="$${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}"
+        case "$$timeout_secs" in
+          ''|*[!0-9]*|0) echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS must be a positive integer." >&2; exit 1 ;;
+        esac
         RC_CONFIG_DIR=""
+        BUCKETS_FILE=""
         RUSTFS_PID=""
         cleanup() {
           [ -n "$$RC_CONFIG_DIR" ] && rm -rf "$$RC_CONFIG_DIR" 2>/dev/null || true
+          [ -n "$$BUCKETS_FILE" ] && rm -f "$$BUCKETS_FILE" 2>/dev/null || true
         }
         forward_signal() {
           sig="$$1"
@@ -877,20 +882,32 @@ services:
         trap 'forward_signal TERM' TERM
         /usr/bin/rustfs /data &
         RUSTFS_PID=$$!
-        attempt=0
-        while ! curl -fsS http://127.0.0.1:9000/health/ready >/dev/null 2>&1; do
+        deadline=$$(($$(date +%s) + timeout_secs))
+        while ! curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/health/ready >/dev/null 2>&1; do
           kill -0 "$$RUSTFS_PID" 2>/dev/null || { echo "ERROR: RustFS exited before becoming ready." >&2; exit 1; }
-          attempt=$$((attempt + 1))
-          [ "$$attempt" -lt 60 ] || { echo "ERROR: RustFS readiness timed out." >&2; kill -TERM "$$RUSTFS_PID" 2>/dev/null || true; wait "$$RUSTFS_PID" 2>/dev/null || true; exit 1; }
+          if [ "$$(date +%s)" -ge "$$deadline" ]; then
+            echo "ERROR: RustFS readiness timed out after $${timeout_secs}s." >&2
+            kill -TERM "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+            exit 1
+          fi
           sleep 1
         done
         RC_CONFIG_DIR=$$(mktemp -d /tmp/rustfs-rc.XXXXXX)
+        BUCKETS_FILE=$$(mktemp /tmp/rustfs-buckets.XXXXXX)
         export RC_CONFIG_DIR
         enc_access=$$(jq -rn 'env.RUSTFS_ACCESS_KEY | @uri')
         enc_secret=$$(jq -rn 'env.RUSTFS_SECRET_KEY | @uri')
         export RC_HOST_bootstrap="http://$${enc_access}:$${enc_secret}@127.0.0.1:9000"
-        buckets=$$(jq -rn '[env.RUSTFS_INIT_EVENT_BUCKET, env.RUSTFS_INIT_MEDIA_BUCKET, (if (env.RUSTFS_INIT_BATCH_EXPORT_ENABLED // "" | ascii_downcase) == "true" then env.RUSTFS_INIT_BATCH_EXPORT_BUCKET else empty end)] | map(select(. != null and . != "")) | unique | .[]')
-        for bucket in $$buckets; do
+        jq -rn '[env.RUSTFS_INIT_EVENT_BUCKET, env.RUSTFS_INIT_MEDIA_BUCKET, (if (env.RUSTFS_INIT_BATCH_EXPORT_ENABLED // "" | ascii_downcase) == "true" then env.RUSTFS_INIT_BATCH_EXPORT_BUCKET else empty end)] | map(select(. != null and . != "")) | unique | .[]' > "$$BUCKETS_FILE"
+        while IFS= read -r bucket; do
+          [ -n "$$bucket" ] || continue
+          if ! printf '%s\n' "$$bucket" | grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$$' || printf '%s' "$$bucket" | grep -Fq '..'; then
+            echo "ERROR: Invalid S3 bucket name for RustFS bootstrap: $$bucket" >&2
+            kill -TERM "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+            exit 1
+          fi
           if ! /usr/bin/rc bucket create "bootstrap/$$bucket" --ignore-existing || \
              ! /usr/bin/rc bucket public-access-block set "bootstrap/$$bucket" /etc/rustfs/bootstrap/public-access-block.json; then
             echo "ERROR: RustFS bucket bootstrap failed for $$bucket." >&2
@@ -898,10 +915,11 @@ services:
             wait "$$RUSTFS_PID" 2>/dev/null || true
             exit 1
           fi
-        done
+        done < "$$BUCKETS_FILE"
         unset RC_HOST_bootstrap
         cleanup
         RC_CONFIG_DIR=""
+        BUCKETS_FILE=""
         touch /tmp/rustfs-bootstrap.ready
         wait "$$RUSTFS_PID"
     environment:
@@ -911,6 +929,7 @@ services:
       RUSTFS_CONSOLE_ENABLE: "true"
       RUSTFS_CONSOLE_ADDRESS: ":9001"
       RUSTFS_OBS_LOG_DIRECTORY: ""
+      RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS: ${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}
       RUSTFS_INIT_EVENT_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
       RUSTFS_INIT_MEDIA_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
       RUSTFS_INIT_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
@@ -921,7 +940,7 @@ services:
     volumes:
       - langfuse_rustfs_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health/ready >/dev/null && [ -f /tmp/rustfs-bootstrap.ready ]"]
+      test: ["CMD-SHELL", "curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/health/ready >/dev/null && [ -f /tmp/rustfs-bootstrap.ready ]"]
       interval: 30s
       timeout: 5s
       retries: 5

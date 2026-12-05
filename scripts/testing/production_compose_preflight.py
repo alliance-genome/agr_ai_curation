@@ -87,12 +87,52 @@ def _is_placeholder(value: str) -> bool:
     return any(token in lowered for token in PLACEHOLDER_SUBSTRINGS)
 
 
-def _is_local_minio_endpoint(endpoint: str) -> bool:
+def _strict_langfuse_bool(
+    errors: list[str], env: dict[str, Any], service: str, key: str
+) -> bool | None:
+    raw = _env_str(env, key)
+    if not raw:
+        return None
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    errors.append(f"{service}.{key} must be 'true' or 'false' (got {raw!r})")
+    return None
+
+
+def _targets_minio_host(endpoint: str) -> bool:
     if not endpoint:
         return False
     parsed = urlparse(endpoint)
     hostname = (parsed.hostname or "").strip().lower()
     return hostname == "minio"
+
+
+def _is_exact_local_minio_endpoint(endpoint: str) -> bool:
+    if not endpoint:
+        return False
+    parsed = urlparse(endpoint)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "http"
+        and (parsed.hostname or "").strip().lower() == "minio"
+        and port == 9000
+        and parsed.path in ("", "/")
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def _is_explicit_https_endpoint(endpoint: str) -> bool:
+    if not endpoint:
+        return False
+    parsed = urlparse(endpoint)
+    hostname = (parsed.hostname or "").strip().lower()
+    return parsed.scheme == "https" and bool(hostname) and hostname != "minio"
 
 
 def _as_bool(value: Any) -> bool | None:
@@ -279,7 +319,12 @@ def validate_config(
                     f"{service_name}.{bucket_key} must be configured "
                     "with a non-placeholder bucket name"
                 )
-        batch_export_enabled = _as_bool(lf_env.get("LANGFUSE_S3_BATCH_EXPORT_ENABLED")) is True
+        batch_export_enabled = (
+            _strict_langfuse_bool(
+                errors, lf_env, service_name, "LANGFUSE_S3_BATCH_EXPORT_ENABLED"
+            )
+            is True
+        )
         batch_export_bucket = _env_str(lf_env, "LANGFUSE_S3_BATCH_EXPORT_BUCKET")
         if batch_export_enabled and (not batch_export_bucket or _is_placeholder(batch_export_bucket)):
             errors.append(
@@ -300,7 +345,10 @@ def validate_config(
             endpoint = _env_str(lf_env, endpoint_key)
             access_val = _env_str(lf_env, access_key)
             secret_val = _env_str(lf_env, secret_key)
-            targets_minio = _is_local_minio_endpoint(endpoint)
+            force_path_style = _strict_langfuse_bool(
+                errors, lf_env, service_name, force_path_style_key
+            )
+            targets_minio = _targets_minio_host(endpoint)
             if targets_minio:
                 if not local_s3_enabled:
                     errors.append(
@@ -308,24 +356,35 @@ def validate_config(
                         "but the local-s3 Compose profile is not enabled"
                     )
                 else:
+                    if not _is_exact_local_minio_endpoint(endpoint):
+                        errors.append(
+                            f"{service_name}.{endpoint_key} must be http://minio:9000 "
+                            "when targeting the local minio service"
+                        )
                     if not access_val or not secret_val:
                         errors.append(
                             f"{service_name}.{access_key} and {secret_key} must both be set "
                             "when targeting the local minio service"
                         )
-                    if _as_bool(lf_env.get(force_path_style_key)) is not True:
+                    if force_path_style is not True:
                         errors.append(
                             f"{service_name}.{force_path_style_key} must render as true "
                             "when targeting the local minio service"
                         )
-            elif local_s3_enabled and (
-                required_for_local_s3
-                or (endpoint_key == "LANGFUSE_S3_BATCH_EXPORT_ENDPOINT" and batch_export_enabled)
-            ):
-                errors.append(
-                    f"{service_name}.{endpoint_key} must target the local minio service "
-                    "when the local-s3 Compose profile is enabled"
-                )
+            elif local_s3_enabled:
+                if endpoint_key == "LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT":
+                    if not _is_explicit_https_endpoint(endpoint):
+                        errors.append(
+                            f"{service_name}.{endpoint_key} must target http://minio:9000 "
+                            "or an explicit https:// URL when the local-s3 Compose profile is enabled"
+                        )
+                elif required_for_local_s3 or (
+                    endpoint_key == "LANGFUSE_S3_BATCH_EXPORT_ENDPOINT" and batch_export_enabled
+                ):
+                    errors.append(
+                        f"{service_name}.{endpoint_key} must target http://minio:9000 "
+                        "when the local-s3 Compose profile is enabled"
+                    )
             if bool(access_val) != bool(secret_val):
                 errors.append(
                     f"{service_name}.{access_key} and {secret_key} must both be set "
