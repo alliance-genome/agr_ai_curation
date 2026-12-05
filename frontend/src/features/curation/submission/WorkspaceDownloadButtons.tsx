@@ -24,10 +24,13 @@ export function useWorkspaceDownload({
 }: UseWorkspaceDownloadOptions): UseWorkspaceDownloadResult {
   const [isDownloading, setIsDownloading] = useState(false)
   const inFlightRef = useRef(false)
-  const activeSessionIdRef = useRef(sessionId)
+  const activeSessionIdRef = useRef<string | null>(sessionId)
 
   useEffect(() => {
     activeSessionIdRef.current = sessionId
+    return () => {
+      activeSessionIdRef.current = null
+    }
   }, [sessionId])
 
   const accepted = useMemo(

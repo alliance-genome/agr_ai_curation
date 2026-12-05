@@ -26,6 +26,7 @@ export interface UsePdfToFormLinkingOptions {
   candidates: CurationCandidate[]
   documentId: string
   evidenceByAnchorId: Record<string, PdfToFormEvidence>
+  onEnsureCandidateVisible?: (candidateId: string) => void
   ownerToken: string
   setActiveCandidate: (
     candidateId: string | null,
@@ -96,6 +97,7 @@ export function usePdfToFormLinking({
   candidates,
   documentId,
   evidenceByAnchorId,
+  onEnsureCandidateVisible,
   ownerToken,
   setActiveCandidate,
 }: UsePdfToFormLinkingOptions): void {
@@ -108,6 +110,7 @@ export function usePdfToFormLinking({
     candidates,
     documentId,
     evidenceByAnchorId,
+    onEnsureCandidateVisible,
     ownerToken,
     setActiveCandidate,
   }
@@ -150,6 +153,7 @@ export function usePdfToFormLinking({
         return
       }
 
+      current.onEnsureCandidateVisible?.(nextTarget.candidateId)
       setPendingTarget({
         ...nextTarget,
         documentId: current.documentId,

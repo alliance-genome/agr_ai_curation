@@ -362,6 +362,13 @@ function CurationWorkspacePageContent({
   const [exportError, setExportError] = useState<string | null>(null)
   const [decisionPending, setDecisionPending] = useState(false)
   const decisionInFlightRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const [statusFilter, setStatusFilter] = useState<WorkPaneStatusFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [density, setDensity] = useState<HorizontalGridDensity>('comfortable')
@@ -371,24 +378,21 @@ function CurationWorkspacePageContent({
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const filteredRowIdsRef = useRef<Set<string>>(new Set())
 
-  const setActiveCandidateFromPdf = useCallback(
-    (nextCandidateId: string | null, options?: { replace?: boolean }) => {
-      if (nextCandidateId && !filteredRowIdsRef.current.has(nextCandidateId)) {
-        setStatusFilter('all')
-        setSearchQuery('')
-      }
-      setActiveCandidate(nextCandidateId, options)
-    },
-    [setActiveCandidate],
-  )
+  const ensureCandidateVisible = useCallback((targetCandidateId: string) => {
+    if (!filteredRowIdsRef.current.has(targetCandidateId)) {
+      setStatusFilter('all')
+      setSearchQuery('')
+    }
+  }, [])
 
   usePdfToFormLinking({
     activeCandidateId,
     candidates,
     documentId: workspaceDocumentId,
     evidenceByAnchorId,
+    onEnsureCandidateVisible: ensureCandidateVisible,
     ownerToken: viewerOwnerToken,
-    setActiveCandidate: setActiveCandidateFromPdf,
+    setActiveCandidate,
   })
 
   const candidatesById = useMemo(
@@ -788,12 +792,15 @@ function CurationWorkspacePageContent({
       if (!await autosave.flush()) {
         throw new Error('Unable to save the current draft before updating this entity.')
       }
+      if (!mountedRef.current) {
+        return false
+      }
       if (action === 'accept') {
         const freshWorkspace = queryClient.getQueryData<CurationWorkspace>([
           'curation-workspace',
           workspace.session.session_id,
-        ]) ?? workspace
-        const freshCandidate = freshWorkspace.candidates.find(
+        ])
+        const freshCandidate = freshWorkspace?.candidates.find(
           (item) => item.candidate_id === candidateId,
         )
         if (!freshCandidate || !canAcceptPendingCandidate(freshCandidate)) {
@@ -818,13 +825,17 @@ function CurationWorkspacePageContent({
       })
       return true
     } catch (error) {
-      setTableError(error instanceof Error ? error.message : `Unable to ${action} this entity.`)
+      if (mountedRef.current) {
+        setTableError(error instanceof Error ? error.message : `Unable to ${action} this entity.`)
+      }
       return false
     } finally {
       decisionInFlightRef.current = false
-      setDecisionPending(false)
+      if (mountedRef.current) {
+        setDecisionPending(false)
+      }
     }
-  }, [applyConfirmedDecision, autosave, queryClient, workspace])
+  }, [applyConfirmedDecision, autosave, queryClient, workspace.session.session_id])
 
   const handleAcceptAllValidated = async () => {
     if (decisionInFlightRef.current) return
@@ -1013,7 +1024,10 @@ function CurationWorkspacePageContent({
           return
         }
         event.preventDefault()
-        setRejectRequest({ candidateId: activeVisibleRow.candidateId, nonce: Date.now() })
+        setRejectRequest((current) => ({
+          candidateId: activeVisibleRow.candidateId,
+          nonce: (current?.nonce ?? 0) + 1,
+        }))
         return
       }
 

@@ -238,27 +238,29 @@ export default function InteractiveHorizontalCurationGrid({
       return
     }
     lastToggleSignalRef.current = toggleInspectorSignal
-    setInspectorState((current) => {
-      if (current) {
-        return null
-      }
-      const row = model.rows.find((item) => item.candidateId === activeCandidateId) ?? model.rows[0]
-      if (!row) {
-        return null
-      }
-      const preferredCell =
-        row.cells.find((cell) => cell.hasField && (cell.state === 'needs-review' || cell.state === 'ai-unconfirmed'))
-        ?? row.cells.find((cell) => cell.hasField)
-        ?? null
-      return {
-        candidateId: row.candidateId,
-        mode: 'field',
-        fieldPath: preferredCell?.fieldPath ?? null,
-        initialTab: 'evidence',
-        tabRequestId: nextTabRequestId(),
-      }
+    if (inspectorState) {
+      setInspectorState(null)
+      return
+    }
+    const row = model.rows.find((item) => item.candidateId === activeCandidateId) ?? model.rows[0]
+    if (!row) {
+      return
+    }
+    if (row.candidateId !== activeCandidateId) {
+      setActiveCandidate(row.candidateId)
+    }
+    const preferredCell =
+      row.cells.find((cell) => cell.hasField && (cell.state === 'needs-review' || cell.state === 'ai-unconfirmed'))
+      ?? row.cells.find((cell) => cell.hasField)
+      ?? null
+    setInspectorState({
+      candidateId: row.candidateId,
+      mode: 'field',
+      fieldPath: preferredCell?.fieldPath ?? null,
+      initialTab: 'evidence',
+      tabRequestId: nextTabRequestId(),
     })
-  }, [activeCandidateId, model.rows, nextTabRequestId, toggleInspectorSignal])
+  }, [activeCandidateId, inspectorState, model.rows, nextTabRequestId, setActiveCandidate, toggleInspectorSignal])
 
   // Respond to parent `r` keyboard shortcut to open RejectReasonDialog for active candidate.
   useEffect(() => {

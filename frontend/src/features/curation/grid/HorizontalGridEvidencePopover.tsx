@@ -372,7 +372,11 @@ export default function HorizontalGridEvidencePopover({
       if (event.key !== 'Escape' || event.defaultPrevented) {
         return
       }
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"], [role="listbox"]')) {
+      if (
+        document.querySelector(
+          '[role="dialog"]:not([data-testid="horizontal-grid-evidence-popover"]), [role="menu"], [role="listbox"]',
+        )
+      ) {
         return
       }
       event.stopPropagation()

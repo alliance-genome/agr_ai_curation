@@ -475,10 +475,9 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     )
     expect(screen.getByRole('tab', { name: 'Validation & Edit' })).toHaveAttribute('aria-selected', 'true')
 
-    // Simulate a modal dialog open above the Inspector: Escape must not close the Inspector
+    // Simulate a modal or popover dialog open above the Inspector: Escape must not close the Inspector
     const modalEl = document.createElement('div')
     modalEl.setAttribute('role', 'dialog')
-    modalEl.setAttribute('aria-modal', 'true')
     document.body.appendChild(modalEl)
     try {
       await user.keyboard('{Escape}')

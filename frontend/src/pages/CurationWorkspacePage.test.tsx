@@ -2737,4 +2737,66 @@ describe('CurationWorkspacePage', () => {
     ).toBeInTheDocument()
     expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
   })
+
+  it('clears active filters when a PDF evidence jump targets an already-active filtered-out record', async () => {
+    const workspace = buildWorkspace()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...workspace.session, current_candidate_id: 'candidate-pending' },
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+    expect(await screen.findByTestId('horizontal-grid-context-candidate-pending')).toBeInTheDocument()
+
+    // Filter out the already-active candidate-pending row
+    fireEvent.click(screen.getByRole('tab', { name: /Accepted 1/i }))
+    expect(screen.queryByTestId('horizontal-grid-context-candidate-pending')).not.toBeInTheDocument()
+
+    // Dispatch PDF evidence jump for anchor-1 belonging to the already-active candidate-pending
+    act(() => {
+      dispatchPDFViewerEvidenceAnchorSelected(
+        'anchor-1',
+        'document-1',
+        'curation:session-1',
+      )
+    })
+
+    const pendingField = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(
+        'tr[data-candidate-id="candidate-pending"] [data-field-key="gene_symbol"]',
+      )
+      expect(element).not.toBeNull()
+      return element!
+    })
+    await waitFor(() => {
+      expect(pendingField).toHaveFocus()
+      expect(pendingField).toHaveClass(PDF_TO_FORM_HIGHLIGHT_CLASSNAME)
+    })
+  })
+
+  it('syncs the active candidate to the first visible row when pressing e while the active candidate is filtered out', async () => {
+    const workspace = buildWorkspace()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: workspace.session,
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+    expect(await screen.findByTestId('horizontal-grid-context-candidate-pending')).toBeInTheDocument()
+
+    // Filter out candidate-pending so only candidate-accepted is visible
+    fireEvent.click(screen.getByRole('tab', { name: /Accepted 1/i }))
+    expect(screen.queryByTestId('horizontal-grid-context-candidate-pending')).not.toBeInTheDocument()
+    expect(screen.getByTestId('horizontal-grid-context-candidate-accepted')).toBeInTheDocument()
+
+    fireEvent.keyDown(document, { key: 'e' })
+
+    const inspector = await screen.findByTestId('horizontal-grid-evidence-popover')
+    expect(within(inspector).getByText('Accepted candidate')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByTestId('location')).toHaveTextContent('/curation/session-1/candidate-accepted')
+    })
+  })
 })
