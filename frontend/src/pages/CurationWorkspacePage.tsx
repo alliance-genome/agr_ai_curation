@@ -44,7 +44,9 @@ import {
   readCurationQueueNavigationState,
 } from '@/features/curation/services/curationQueueNavigationService'
 import { SubmissionPreviewDialog } from '@/features/curation/submission'
-import WorkspaceDownloadButtons from '@/features/curation/submission/WorkspaceDownloadButtons'
+import WorkspaceDownloadButtons, {
+  useWorkspaceDownload,
+} from '@/features/curation/submission/WorkspaceDownloadButtons'
 import {
   bulkAcceptCurationCandidates,
   createManualCurationCandidate,
@@ -235,10 +237,16 @@ function rowNeedsAttention(
   if (row.cells.some((cell) => (
     cell.hasField && (
       cell.state === 'needs-review'
-      || cell.state === 'ai-unconfirmed'
+      || cell.extractorComparison?.outcome === 'unresolved'
       || cell.overrideDisagreements.length > 0
     )
   ))) {
+    return true
+  }
+  if (
+    row.validation.openFindingCount > 0
+    || row.validation.summaries.some((summary) => summary.findings.some(envelopeFindingRequiresAttention))
+  ) {
     return true
   }
   return candidateHasBlockingValidation(candidate)
@@ -339,15 +347,6 @@ function CurationWorkspacePageContent({
     ),
     [candidates],
   )
-  usePdfToFormLinking({
-    activeCandidateId,
-    candidates,
-    documentId: workspaceDocumentId,
-    evidenceByAnchorId,
-    ownerToken: viewerOwnerToken,
-    setActiveCandidate,
-  })
-
   const [revalidationDialogOpen, setRevalidationDialogOpen] = useState(false)
   const [manualObjectDialogOpen, setManualObjectDialogOpen] = useState(false)
   const [manualObjectCreating, setManualObjectCreating] = useState(false)
@@ -362,6 +361,7 @@ function CurationWorkspacePageContent({
   const [tableError, setTableError] = useState<string | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
   const [decisionPending, setDecisionPending] = useState(false)
+  const decisionInFlightRef = useRef(false)
   const [statusFilter, setStatusFilter] = useState<WorkPaneStatusFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [density, setDensity] = useState<HorizontalGridDensity>('comfortable')
@@ -369,6 +369,27 @@ function CurationWorkspacePageContent({
   const [toggleInspectorSignal, setToggleInspectorSignal] = useState(0)
   const [rejectRequest, setRejectRequest] = useState<{ candidateId: string; nonce: number } | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const filteredRowIdsRef = useRef<Set<string>>(new Set())
+
+  const setActiveCandidateFromPdf = useCallback(
+    (nextCandidateId: string | null, options?: { replace?: boolean }) => {
+      if (nextCandidateId && !filteredRowIdsRef.current.has(nextCandidateId)) {
+        setStatusFilter('all')
+        setSearchQuery('')
+      }
+      setActiveCandidate(nextCandidateId, options)
+    },
+    [setActiveCandidate],
+  )
+
+  usePdfToFormLinking({
+    activeCandidateId,
+    candidates,
+    documentId: workspaceDocumentId,
+    evidenceByAnchorId,
+    ownerToken: viewerOwnerToken,
+    setActiveCandidate: setActiveCandidateFromPdf,
+  })
 
   const candidatesById = useMemo(
     () => new Map(candidates.map((candidate) => [candidate.candidate_id, candidate])),
@@ -536,6 +557,17 @@ function CurationWorkspacePageContent({
       rows: filteredRows,
     }
   }, [candidatesById, horizontalGridModel, normalizedSearch, statusFilter])
+
+  filteredRowIdsRef.current = useMemo(
+    () => new Set((filteredGridModel?.rows ?? []).map((row) => row.candidateId)),
+    [filteredGridModel],
+  )
+
+  const workspaceDownload = useWorkspaceDownload({
+    sessionId: workspace.session.session_id,
+    candidates,
+    onErrorChange: setExportError,
+  })
 
   const activePinnedColumnKeys = useMemo(() => {
     if (!horizontalGridModel) {
@@ -745,12 +777,30 @@ function CurationWorkspacePageContent({
     candidateId: string,
     action: 'accept' | 'reject',
     reason?: string | null,
-  ) => {
+  ): Promise<boolean> => {
+    if (decisionInFlightRef.current) {
+      return false
+    }
+    decisionInFlightRef.current = true
     setTableError(null)
     setDecisionPending(true)
     try {
       if (!await autosave.flush()) {
         throw new Error('Unable to save the current draft before updating this entity.')
+      }
+      if (action === 'accept') {
+        const freshWorkspace = queryClient.getQueryData<CurationWorkspace>([
+          'curation-workspace',
+          workspace.session.session_id,
+        ]) ?? workspace
+        const freshCandidate = freshWorkspace.candidates.find(
+          (item) => item.candidate_id === candidateId,
+        )
+        if (!freshCandidate || !canAcceptPendingCandidate(freshCandidate)) {
+          throw new Error(
+            'This record changed after saving and cannot be accepted until validation issues are resolved.',
+          )
+        }
       }
       const trimmedReason = typeof reason === 'string' ? reason.trim() : ''
       const response = await submitCurationCandidateDecision({
@@ -766,16 +816,21 @@ function CurationWorkspacePageContent({
         session: response.session,
         action_log: [response.action_log_entry],
       })
+      return true
     } catch (error) {
       setTableError(error instanceof Error ? error.message : `Unable to ${action} this entity.`)
+      return false
     } finally {
+      decisionInFlightRef.current = false
       setDecisionPending(false)
     }
-  }, [applyConfirmedDecision, autosave, workspace.session.session_id])
+  }, [applyConfirmedDecision, autosave, queryClient, workspace])
 
   const handleAcceptAllValidated = async () => {
+    if (decisionInFlightRef.current) return
     const selectedIds = new Set(candidates.filter(isValidatedPendingCandidate).map((item) => item.candidate_id))
     if (!selectedIds.size) return
+    decisionInFlightRef.current = true
     setTableError(null)
     setDecisionPending(true)
     try {
@@ -801,6 +856,7 @@ function CurationWorkspacePageContent({
     } catch (error) {
       setTableError(error instanceof Error ? error.message : 'Unable to accept all validated entities.')
     } finally {
+      decisionInFlightRef.current = false
       setDecisionPending(false)
     }
   }
@@ -879,6 +935,15 @@ function CurationWorkspacePageContent({
       || Boolean(exportMenuAnchorEl)
       || Boolean(moreMenuAnchorEl)
 
+    const scrollRowIntoView = (candidateId: string) => {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(candidateId)
+        : candidateId.replace(/["\\]/g, '\\$&')
+      document.querySelector(`tr[data-candidate-id="${escaped}"]`)?.scrollIntoView?.({
+        block: 'nearest',
+      })
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
         return
@@ -886,7 +951,11 @@ function CurationWorkspacePageContent({
       if (hasBlockingModalOpen || isEditableKeyboardTarget(event.target)) {
         return
       }
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"]')) {
+      if (
+        document.querySelector(
+          '[role="dialog"]:not([data-testid="horizontal-grid-evidence-popover"]), [role="menu"], [role="listbox"]',
+        )
+      ) {
         return
       }
 
@@ -900,8 +969,11 @@ function CurationWorkspacePageContent({
           ? 0
           : Math.min(visibleRows.length - 1, currentIndex + 1)
         const nextRow = visibleRows[nextIndex]
-        if (nextRow && nextRow.candidateId !== activeCandidateId) {
-          setActiveCandidate(nextRow.candidateId)
+        if (nextRow) {
+          if (nextRow.candidateId !== activeCandidateId) {
+            setActiveCandidate(nextRow.candidateId)
+          }
+          scrollRowIntoView(nextRow.candidateId)
         }
         return
       }
@@ -912,33 +984,36 @@ function CurationWorkspacePageContent({
         const currentIndex = visibleRows.findIndex((row) => row.candidateId === activeCandidateId)
         const prevIndex = currentIndex <= 0 ? 0 : currentIndex - 1
         const prevRow = visibleRows[prevIndex]
-        if (prevRow && prevRow.candidateId !== activeCandidateId) {
-          setActiveCandidate(prevRow.candidateId)
+        if (prevRow) {
+          if (prevRow.candidateId !== activeCandidateId) {
+            setActiveCandidate(prevRow.candidateId)
+          }
+          scrollRowIntoView(prevRow.candidateId)
         }
         return
       }
 
       if (event.key === 'a') {
-        const targetId = activeCandidateId ?? visibleRows[0]?.candidateId ?? null
-        if (!targetId || decisionPending || !canAcceptCandidateById(targetId)) {
+        const activeVisibleRow = visibleRows.find((row) => row.candidateId === activeCandidateId)
+        if (!activeVisibleRow || decisionPending || !canAcceptCandidateById(activeVisibleRow.candidateId)) {
           return
         }
         event.preventDefault()
-        void handleDecision(targetId, 'accept')
+        void handleDecision(activeVisibleRow.candidateId, 'accept')
         return
       }
 
       if (event.key === 'r') {
-        const targetId = activeCandidateId ?? visibleRows[0]?.candidateId ?? null
-        if (!targetId || decisionPending) {
+        const activeVisibleRow = visibleRows.find((row) => row.candidateId === activeCandidateId)
+        if (!activeVisibleRow || decisionPending) {
           return
         }
-        const candidate = candidatesById.get(targetId)
+        const candidate = candidatesById.get(activeVisibleRow.candidateId)
         if (!candidate || candidate.status === 'rejected') {
           return
         }
         event.preventDefault()
-        setRejectRequest({ candidateId: targetId, nonce: Date.now() })
+        setRejectRequest({ candidateId: activeVisibleRow.candidateId, nonce: Date.now() })
         return
       }
 
@@ -1059,6 +1134,11 @@ function CurationWorkspacePageContent({
     && Object.keys(workspace.session.workspace_download_formats).length > 0,
   )
   const hasActiveFilter = statusFilter !== 'all' || normalizedSearch.length > 0
+  const shouldShowReferenceControl = Boolean(
+    workspaceDocument.reference_curie
+    || (documentSourceQuery.data?.importEnabled === true && workspaceDocument.reference_source !== 'imported')
+    || documentSourceQuery.isError,
+  )
 
   const tactileHeaderBtnSx = {
     height: 30,
@@ -1099,7 +1179,7 @@ function CurationWorkspacePageContent({
           <WorkspaceHeader
             isPdfVisible={isPdfVisible}
             onShowPdf={showPdf}
-            referenceSlot={(
+            referenceSlot={shouldShowReferenceControl ? (
               <DocumentReferenceControl
                 key={workspace.session.session_id}
                 actions={documentReferenceActions}
@@ -1111,12 +1191,11 @@ function CurationWorkspacePageContent({
                 sourceCheckFailed={documentSourceQuery.isError}
                 variant="inline"
               />
-            )}
+            ) : null}
             navigationSlot={(
               <>
                 {queueNavigationState?.queueRequest ? (
                   <WorkspaceSessionNavigation
-                    compact
                     currentSessionId={workspace.session.session_id}
                     queueContext={queueNavigationState.queueContext}
                     queueRequest={queueNavigationState.queueRequest}
@@ -1223,6 +1302,11 @@ function CurationWorkspacePageContent({
                 hideFooter
                 model={filteredGridModel}
                 onAcceptCandidate={(id) => handleDecision(id, 'accept')}
+                onEnsurePdfVisible={() => {
+                  if (!isPdfVisible) {
+                    showPdf()
+                  }
+                }}
                 onPinnedColumnKeysChange={setPinnedColumnKeys}
                 onRejectCandidate={(id, reason) => handleDecision(id, 'reject', reason)}
                 onReviewChanged={refreshAfterReview}
@@ -1384,14 +1468,12 @@ function CurationWorkspacePageContent({
         ) : null}
         {workspace.session.workspace_download_formats ? (
           <WorkspaceDownloadButtons
-            key={workspace.session.session_id}
-            sessionId={workspace.session.session_id}
-            formats={workspace.session.workspace_download_formats}
-            candidates={candidates}
+            canDownload={workspaceDownload.canDownload}
             disabled={autosave.hasPendingEdits || decisionPending}
+            formats={workspace.session.workspace_download_formats}
+            isDownloading={workspaceDownload.isDownloading}
+            onDownload={workspaceDownload.download}
             onDownloadStart={() => setExportMenuAnchorEl(null)}
-            onErrorChange={setExportError}
-            variant="menu-items"
           />
         ) : null}
         {hasDownloadFormats ? <Divider sx={{ my: 0.5 }} /> : null}
@@ -1513,16 +1595,22 @@ function CurationWorkspacePageContent({
       >
         <DialogTitle>Retired records ({retiredRecords.length})</DialogTitle>
         <DialogContent dividers>
-          <RetiredRecordsPanel
-            beforeChange={async () => {
-              if (!await autosave.flush()) {
-                throw new Error('Save your edits before restoring a record.')
-              }
-            }}
-            defaultExpanded
-            onChanged={refreshAfterReview}
-            records={retiredRecords}
-          />
+          {retiredRecords.length > 0 ? (
+            <RetiredRecordsPanel
+              beforeChange={async () => {
+                if (!await autosave.flush()) {
+                  throw new Error('Save your edits before restoring a record.')
+                }
+              }}
+              defaultExpanded
+              onChanged={refreshAfterReview}
+              records={retiredRecords}
+            />
+          ) : (
+            <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+              No retired records remain in this session.
+            </Typography>
+          )}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setRetiredDialogOpen(false)}>Close</Button>
@@ -1807,6 +1895,7 @@ function CurationWorkspacePage() {
     <CurationWorkspaceProvider value={contextValue}>
       <CurationWorkspaceRuntimeProvider routeCandidateId={candidateId ?? null}>
         <CurationWorkspacePageContent
+          key={workspace.session.session_id}
           queueNavigationState={queueNavigationState}
           loadingWorkspace={workspaceQuery.isFetching}
         />

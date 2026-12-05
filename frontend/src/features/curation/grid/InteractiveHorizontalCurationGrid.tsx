@@ -76,6 +76,7 @@ interface InspectorState {
   contextProjection?: DomainEnvelopeEvidenceAnchorProjection
   anchorEl?: HTMLElement | null
   initialTab?: InspectorTabKey
+  tabRequestId: number
 }
 
 export type InteractiveHorizontalCurationGridProps = Omit<
@@ -85,8 +86,9 @@ export type InteractiveHorizontalCurationGridProps = Omit<
   onReviewChanged?: () => void | Promise<void>
   canAcceptCandidate?: (candidateId: string) => boolean
   decisionPending?: boolean
-  onAcceptCandidate?: (candidateId: string) => void | Promise<void>
-  onRejectCandidate?: (candidateId: string, reason?: string | null) => void | Promise<void>
+  onAcceptCandidate?: (candidateId: string) => boolean | void | Promise<boolean | void>
+  onRejectCandidate?: (candidateId: string, reason?: string | null) => boolean | void | Promise<boolean | void>
+  onEnsurePdfVisible?: () => void
   toggleInspectorSignal?: number
   rejectRequest?: { candidateId: string; nonce: number } | null
 }
@@ -172,6 +174,7 @@ export default function InteractiveHorizontalCurationGrid({
   decisionPending = false,
   onAcceptCandidate,
   onRejectCandidate,
+  onEnsurePdfVisible,
   toggleInspectorSignal = 0,
   rejectRequest = null,
   ...gridProps
@@ -193,10 +196,18 @@ export default function InteractiveHorizontalCurationGrid({
   const [removeTarget, setRemoveTarget] = useState<RemoveRecordTarget | null>(null)
   const [rejectTargetCandidateId, setRejectTargetCandidateId] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
+  const [rejectError, setRejectError] = useState<string | null>(null)
   const [rejectSubmitting, setRejectSubmitting] = useState(false)
 
   const lastToggleSignalRef = useRef(toggleInspectorSignal)
   const lastRejectNonceRef = useRef<number | null>(rejectRequest?.nonce ?? null)
+  const prevActiveCandidateIdRef = useRef<string | null>(activeCandidateId)
+  const tabRequestSeqRef = useRef(0)
+
+  const nextTabRequestId = useCallback(() => {
+    tabRequestSeqRef.current += 1
+    return tabRequestSeqRef.current
+  }, [])
 
   const retirableByKey = useMemo(() => {
     const index = new Map<string, RetirableRecord>()
@@ -244,9 +255,10 @@ export default function InteractiveHorizontalCurationGrid({
         mode: 'field',
         fieldPath: preferredCell?.fieldPath ?? null,
         initialTab: 'evidence',
+        tabRequestId: nextTabRequestId(),
       }
     })
-  }, [activeCandidateId, model.rows, toggleInspectorSignal])
+  }, [activeCandidateId, model.rows, nextTabRequestId, toggleInspectorSignal])
 
   // Respond to parent `r` keyboard shortcut to open RejectReasonDialog for active candidate.
   useEffect(() => {
@@ -255,12 +267,45 @@ export default function InteractiveHorizontalCurationGrid({
     }
     lastRejectNonceRef.current = rejectRequest.nonce
     setRejectReason('')
+    setRejectError(null)
     setRejectTargetCandidateId(rejectRequest.candidateId)
   }, [rejectRequest])
 
-  // When the curator navigates between rows while the Inspector is open, sync the drawer to the active row.
+  // Close RejectReasonDialog if the targeted candidate disappears from workspace candidates.
   useEffect(() => {
-    if (!inspectorState || !activeCandidateId) {
+    if (
+      rejectTargetCandidateId !== null
+      && !candidates.some((candidate) => candidate.candidate_id === rejectTargetCandidateId)
+    ) {
+      setRejectTargetCandidateId(null)
+      setRejectReason('')
+      setRejectError(null)
+    }
+  }, [candidates, rejectTargetCandidateId])
+
+  // Clear stale inspectorState whenever its row disappears from the visible model (filtered out or retired).
+  useEffect(() => {
+    if (
+      inspectorState
+      && !model.rows.some((item) => item.candidateId === inspectorState.candidateId)
+    ) {
+      setInspectorState(null)
+    }
+  }, [inspectorState, model.rows])
+
+  // Only sync an already-open Inspector Drawer when activeCandidateId genuinely changes,
+  // avoiding clobbering a cross-row Inspect click before React Router commits the navigation.
+  useEffect(() => {
+    const previousActiveId = prevActiveCandidateIdRef.current
+    prevActiveCandidateIdRef.current = activeCandidateId
+    if (previousActiveId === activeCandidateId) {
+      return
+    }
+    if (!inspectorState) {
+      return
+    }
+    if (!activeCandidateId) {
+      setInspectorState(null)
       return
     }
     if (inspectorState.candidateId === activeCandidateId) {
@@ -276,9 +321,11 @@ export default function InteractiveHorizontalCurationGrid({
       : null
     const fallbackCell = nextRow.cells.find((cell) => cell.hasField) ?? null
     setInspectorState((current) => current ? {
+      ...current,
       candidateId: nextRow.candidateId,
       mode: 'field',
       fieldPath: (matchingCell ?? fallbackCell)?.fieldPath ?? null,
+      contextProjection: undefined,
     } : null)
   }, [activeCandidateId, inspectorState, model.rows])
 
@@ -395,6 +442,7 @@ export default function InteractiveHorizontalCurationGrid({
       fieldPath: targetCell?.fieldPath ?? null,
       anchorEl: options?.anchorEl ?? null,
       initialTab: options?.initialTab ?? 'evidence',
+      tabRequestId: nextTabRequestId(),
     })
 
     if (options?.focusEvidence && targetCell) {
@@ -404,6 +452,7 @@ export default function InteractiveHorizontalCurationGrid({
       if (projection) {
         const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
         if (command) {
+          onEnsurePdfVisible?.()
           dispatchEvidenceNavigationCommand(command, {
             source: 'horizontal-curation-grid',
             candidateId: row.candidateId,
@@ -414,11 +463,12 @@ export default function InteractiveHorizontalCurationGrid({
         }
       }
     }
-  }, [])
+  }, [nextTabRequestId, onEnsurePdfVisible])
 
   const openRejectDialog = useCallback((candidateId: string) => {
     selectCandidate(candidateId)
     setRejectReason('')
+    setRejectError(null)
     setRejectTargetCandidateId(candidateId)
   }, [selectCandidate])
 
@@ -428,10 +478,21 @@ export default function InteractiveHorizontalCurationGrid({
       return
     }
     setRejectSubmitting(true)
+    setRejectError(null)
     try {
-      await onRejectCandidate(rejectTargetCandidateId, rejectReason.trim() || null)
-      setRejectTargetCandidateId(null)
-      setRejectReason('')
+      const outcome = await onRejectCandidate(
+        rejectTargetCandidateId,
+        rejectReason.trim() || null,
+      )
+      if (outcome !== false) {
+        setRejectTargetCandidateId(null)
+        setRejectReason('')
+        setRejectError(null)
+      } else {
+        setRejectError('Unable to reject this record. Check the error notice and try again.')
+      }
+    } catch (error) {
+      setRejectError(error instanceof Error ? error.message : 'Unable to reject this record.')
     } finally {
       setRejectSubmitting(false)
     }
@@ -494,6 +555,7 @@ export default function InteractiveHorizontalCurationGrid({
         ? () => openRejectDialog(row.candidateId)
         : undefined,
       initialTab: inspectorState.initialTab,
+      tabRequestId: inspectorState.tabRequestId,
       fields: fieldOptions,
       isSaving: autosave.isSaving,
     }
@@ -511,6 +573,7 @@ export default function InteractiveHorizontalCurationGrid({
           if (!selectedCommand) {
             return
           }
+          onEnsurePdfVisible?.()
           dispatchEvidenceNavigationCommand(selectedCommand, {
             source: 'horizontal-curation-grid-context',
             candidateId: row.candidateId,
@@ -541,7 +604,19 @@ export default function InteractiveHorizontalCurationGrid({
         extractorComparison: null,
         fieldLabel: 'Record',
         fieldValue: row.contextCell.value.identityLabel,
-        onEvidence: () => {},
+        onEvidence: (selectedProjection) => {
+          const selectedCommand = buildNavigationCommandFromEnvelopeEvidenceProjection(selectedProjection)
+          if (!selectedCommand) {
+            return
+          }
+          onEnsurePdfVisible?.()
+          dispatchEvidenceNavigationCommand(selectedCommand, {
+            source: 'horizontal-curation-grid-context',
+            candidateId: row.candidateId,
+            objectId: selectedProjection.object_id,
+            fieldPath: contextEvidenceFieldPath(selectedProjection),
+          })
+        },
         projections: row.contextCell.evidence,
         resolutionValues: [],
         sourceMention: row.contextCell.value.identityLabel,
@@ -574,6 +649,7 @@ export default function InteractiveHorizontalCurationGrid({
         if (!command) {
           return
         }
+        onEnsurePdfVisible?.()
         dispatchEvidenceNavigationCommand(command, {
           source: 'horizontal-curation-grid',
           candidateId: row.candidateId,
@@ -620,6 +696,7 @@ export default function InteractiveHorizontalCurationGrid({
     model.columns,
     model.rows,
     onAcceptCandidate,
+    onEnsurePdfVisible,
     onRejectCandidate,
     openFieldEditor,
     openRejectDialog,
@@ -689,8 +766,10 @@ export default function InteractiveHorizontalCurationGrid({
           contextProjection: projection,
           anchorEl,
           initialTab: 'evidence',
+          tabRequestId: nextTabRequestId(),
         })
         if (command) {
+          onEnsurePdfVisible?.()
           dispatchEvidenceNavigationCommand(command, {
             source: 'horizontal-curation-grid-context',
             candidateId: row.candidateId,
@@ -701,7 +780,7 @@ export default function InteractiveHorizontalCurationGrid({
       }}
       onSelect={() => selectCandidate(row.candidateId)}
     />
-  ), [activeCandidateId, selectCandidate])
+  ), [activeCandidateId, nextTabRequestId, onEnsurePdfVisible, selectCandidate])
 
   const renderRowActions = useCallback((row: HorizontalGridRow) => {
     const { candidateStatus, envelopeId, identityLabel, objectId } = row.contextCell.value
@@ -987,6 +1066,7 @@ export default function InteractiveHorizontalCurationGrid({
             setRowMenuTarget(null)
             const command = buildNavigationCommandFromEnvelopeEvidenceProjection(projection)
             if (command) {
+              onEnsurePdfVisible?.()
               dispatchEvidenceNavigationCommand(command, {
                 source: 'horizontal-curation-grid',
                 candidateId: row.candidateId,
@@ -1031,11 +1111,18 @@ export default function InteractiveHorizontalCurationGrid({
         ) : null}
       </Menu>
       <RejectReasonDialog
-        onClose={() => setRejectTargetCandidateId(null)}
+        error={rejectError}
+        onClose={() => {
+          setRejectTargetCandidateId(null)
+          setRejectError(null)
+        }}
         onConfirm={() => {
           void handleConfirmReject()
         }}
-        onReasonChange={setRejectReason}
+        onReasonChange={(nextReason) => {
+          setRejectReason(nextReason)
+          if (rejectError) setRejectError(null)
+        }}
         open={rejectTargetCandidateId !== null}
         reason={rejectReason}
         submitting={rejectSubmitting || decisionPending}

@@ -584,10 +584,12 @@ export default function HorizontalCurationGrid({
                 const cellsByColumnKey = new Map(row.cells.map((cell) => [cell.columnKey, cell]))
                 const isSelected = row.candidateId === selectedCandidateId
                 const status = row.contextCell.value.candidateStatus
+                const isRejected = status === 'rejected'
                 const rowBg = isSelected ? selectedRowBg : surfaceColor
+                const rowHoverBg = isSelected ? selectedRowBg : hoverRowBg
                 const statusAccentColor = status === 'accepted'
                   ? theme.palette.success.main
-                  : status === 'rejected'
+                  : isRejected
                     ? theme.palette.error.main
                     : null
 
@@ -601,13 +603,12 @@ export default function HorizontalCurationGrid({
                     onClick={() => onSelectCandidate?.(row.candidateId)}
                     sx={{
                       backgroundColor: rowBg,
-                      opacity: status === 'rejected' ? 0.7 : 1,
                       cursor: onSelectCandidate ? 'pointer' : undefined,
                       transition: reducedMotion
                         ? 'none'
                         : 'background-color 140ms ease',
-                      '&:hover': {
-                        backgroundColor: isSelected ? selectedRowBg : hoverRowBg,
+                      '&:hover, &:hover > th, &:hover > td': {
+                        backgroundColor: rowHoverBg,
                       },
                     }}
                   >
@@ -636,7 +637,9 @@ export default function HorizontalCurationGrid({
                         verticalAlign: 'middle',
                       }}
                     >
-                      {renderContextCell({ cell: row.contextCell, row })}
+                      <Box sx={{ opacity: isRejected ? 0.65 : 1 }}>
+                        {renderContextCell({ cell: row.contextCell, row })}
+                      </Box>
                     </TableCell>
 
                     {displayColumns.map((column) => {
@@ -691,7 +694,9 @@ export default function HorizontalCurationGrid({
                               textAlign: 'left',
                             }}
                           >
-                            {renderFieldCell(renderArgs)}
+                            <Box sx={{ opacity: isRejected ? 0.65 : 1 }}>
+                              {renderFieldCell(renderArgs)}
+                            </Box>
                             {renderCellActions ? (
                               <Box
                                 data-slot="cell-actions"

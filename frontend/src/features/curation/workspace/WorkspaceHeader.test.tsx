@@ -128,16 +128,42 @@ describe('WorkspaceHeader', () => {
     expect(onShowPdf).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['light', 'dark'] as const)('keeps header legible in %s mode', (mode) => {
+  it.each(['light', 'dark'] as const)('keeps header legible and wrappable in %s mode', (mode) => {
     renderHeader(undefined, mode)
 
     const modeTheme = createAppTheme(mode)
     expect(screen.getByTestId('workspace-header')).toHaveStyle({
-      containerType: 'inline-size',
+      flexWrap: 'wrap',
       backgroundColor: modeTheme.palette.background.paper,
     })
     expect(screen.getByRole('link', { name: /back to inventory/i })).toHaveStyle({
       color: modeTheme.palette.text.primary,
     })
+  })
+
+  it('reports truthful Copy Session ID feedback for clipboard success and failure', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Denied')).mockResolvedValueOnce(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    renderHeader()
+    await user.click(screen.getByTestId('workspace-paper-title-button'))
+    const dialog = screen.getByRole('dialog', { name: 'Paper details' })
+
+    await user.click(within(dialog).getByRole('button', { name: 'Copy Session ID' }))
+    expect(await within(dialog).findByRole('button', { name: 'Copy failed' })).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Copy failed' }))
+    expect(await within(dialog).findByRole('button', { name: 'Copied' })).toBeInTheDocument()
+    expect(writeText).toHaveBeenCalledWith('session-1')
+  })
+
+  it('omits trailing middot when no referenceSlot is rendered', () => {
+    renderHeader()
+    const metaLine = screen.getByTestId('workspace-metadata-line')
+    expect(metaLine.textContent?.trim().endsWith('·')).toBe(false)
   })
 })

@@ -69,6 +69,7 @@ export interface HorizontalGridEvidencePopoverTarget {
   onAccept?: () => void
   onReject?: () => void
   initialTab?: InspectorTabKey
+  tabRequestId?: number
   fields?: readonly InspectorFieldOption[]
   canEdit?: boolean
   onEdit?: () => void
@@ -324,22 +325,36 @@ export default function HorizontalGridEvidencePopover({
     [documentFiles],
   )
   const [activeTab, setActiveTab] = useState<InspectorTabKey>(target?.initialTab ?? 'evidence')
-  const prevTargetIdRef = useRef<string | null>(null)
+  const lastTabRequestIdRef = useRef<number | undefined>(target?.tabRequestId)
   const wasOpenRef = useRef(false)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
-    if (!target) {
-      prevTargetIdRef.current = null
+    const isOpen = target !== null
+    if (!isOpen) {
+      wasOpenRef.current = false
+      lastTabRequestIdRef.current = undefined
       return
     }
-    const targetIdentity = `${target.candidateId ?? ''}::${target.fieldLabel}::${target.initialTab ?? ''}`
-    if (target.initialTab) {
+
+    const justOpened = !wasOpenRef.current
+    const explicitTabRequest =
+      target.tabRequestId !== undefined
+      && target.tabRequestId !== lastTabRequestIdRef.current
+
+    if (justOpened) {
+      setActiveTab(target.initialTab ?? 'evidence')
+      closeButtonRef.current?.focus()
+    } else if (explicitTabRequest && target.initialTab) {
       setActiveTab(target.initialTab)
-    } else if (prevTargetIdRef.current === null) {
-      setActiveTab('evidence')
     }
-    prevTargetIdRef.current = targetIdentity
+
+    if (!target.candidateId) {
+      setActiveTab((current) => (current === 'history' ? 'evidence' : current))
+    }
+
+    wasOpenRef.current = true
+    lastTabRequestIdRef.current = target.tabRequestId
   }, [target])
 
   const handleClose = useCallback(() => {
@@ -354,22 +369,18 @@ export default function HorizontalGridEvidencePopover({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation()
-        handleClose()
+      if (event.key !== 'Escape' || event.defaultPrevented) {
+        return
       }
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="menu"], [role="listbox"]')) {
+        return
+      }
+      event.stopPropagation()
+      handleClose()
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [handleClose, target])
-
-  useEffect(() => {
-    const isOpen = target !== null
-    if (isOpen && !wasOpenRef.current) {
-      closeButtonRef.current?.focus()
-    }
-    wasOpenRef.current = isOpen
-  }, [target])
 
   if (!target) {
     return null
@@ -394,7 +405,7 @@ export default function HorizontalGridEvidencePopover({
         bottom: 0,
         width: 420,
         maxWidth: '92%',
-        zIndex: theme.zIndex.modal,
+        zIndex: 20,
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
@@ -435,12 +446,17 @@ export default function HorizontalGridEvidencePopover({
             ) : null}
             <Typography
               id={titleId}
+              title={`${target.fieldLabel}: ${target.fieldValue}`}
               sx={{
                 fontSize: '0.9375rem',
                 fontWeight: 600,
                 lineHeight: 1.3,
                 color: 'text.primary',
                 overflowWrap: 'anywhere',
+                display: '-webkit-box',
+                overflow: 'hidden',
+                WebkitBoxOrient: 'vertical',
+                WebkitLineClamp: 2,
               }}
             >
               {target.fieldLabel}: {target.fieldValue}
@@ -470,7 +486,12 @@ export default function HorizontalGridEvidencePopover({
             direction="row"
             spacing={0.625}
             useFlexGap
-            sx={{ flexWrap: 'wrap' }}
+            sx={{
+              flexWrap: 'wrap',
+              maxHeight: 72,
+              overflowY: 'auto',
+              scrollbarWidth: 'thin',
+            }}
           >
             {target.fields.map((fieldOption) => (
               <ButtonBase
@@ -964,6 +985,7 @@ export default function HorizontalGridEvidencePopover({
                 <RevalidationControls
                   beforeChange={beforeReviewChange}
                   candidateId={target.candidateId}
+                  key={`${target.sessionId}:${target.candidateId}`}
                   onChanged={onReviewChanged ?? (() => {})}
                   sessionId={target.sessionId}
                 />

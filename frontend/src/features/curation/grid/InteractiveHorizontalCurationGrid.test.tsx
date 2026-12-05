@@ -1944,4 +1944,25 @@ describe('InteractiveHorizontalCurationGrid', () => {
     await user.click(within(details).getByRole('tab', { name: 'Validation & Edit' }))
     expect(details).toHaveTextContent('Author entry 1 could not be verified')
   })
+
+  it('keeps RejectReasonDialog open with typed reason intact when rejection fails', async () => {
+    const user = userEvent.setup()
+    const onRejectCandidate = vi.fn().mockResolvedValue(false)
+    renderGrid({
+      canAcceptCandidate: () => true,
+      onAcceptCandidate: vi.fn(),
+      onRejectCandidate,
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Reject record' }))
+    const dialog = screen.getByRole('dialog', { name: 'Reject candidate?' })
+    const reasonField = within(dialog).getByLabelText(/Reason \(optional\)/i)
+    await user.type(reasonField, 'Important curator audit reason')
+    await user.click(within(dialog).getByRole('button', { name: 'Reject' }))
+
+    expect(onRejectCandidate).toHaveBeenCalledWith('candidate-1', 'Important curator audit reason')
+    expect(screen.getByRole('dialog', { name: 'Reject candidate?' })).toBeInTheDocument()
+    expect(within(dialog).getByLabelText(/Reason \(optional\)/i)).toHaveValue('Important curator audit reason')
+    expect(within(dialog).getByRole('alert')).toBeInTheDocument()
+  })
 })

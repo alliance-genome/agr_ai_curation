@@ -2651,4 +2651,90 @@ describe('CurationWorkspacePage', () => {
     fireEvent.keyDown(document, { key: '?' })
     expect(screen.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument()
   })
+
+  it('prevents keyboard accept/reject on filtered-out rows and behind Paper details popover', async () => {
+    const workspace = buildWorkspace()
+    workspace.candidates[1] = {
+      ...workspace.candidates[1],
+      has_active_validators: false,
+    }
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: workspace.session,
+      action_log_entry: null,
+    })
+
+    renderPage('/curation/session-1/candidate-pending')
+    expect(await screen.findByTestId('horizontal-grid-context-candidate-pending')).toBeInTheDocument()
+
+    // Filter out candidate-pending by switching to Accepted tab
+    fireEvent.click(screen.getByRole('tab', { name: /Accepted 1/i }))
+    expect(screen.queryByTestId('horizontal-grid-context-candidate-pending')).not.toBeInTheDocument()
+
+    // Pressing `a` or `r` must NOT act on the filtered-out active candidate
+    fireEvent.keyDown(document, { key: 'a' })
+    fireEvent.keyDown(document, { key: 'r' })
+    expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: 'Reject candidate?' })).not.toBeInTheDocument()
+
+    // Switch back to All, open Paper details popover, and verify shortcuts are blocked behind it
+    fireEvent.click(screen.getByRole('tab', { name: /All 2/i }))
+    fireEvent.click(screen.getByTestId('workspace-paper-title-button'))
+    expect(screen.getByRole('dialog', { name: 'Paper details' })).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'a' })
+    expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
+  })
+
+  it('blocks single-record accept when autosave flush invalidates the candidate', async () => {
+    const workspace = buildWorkspace()
+    workspace.candidates[1] = {
+      ...workspace.candidates[1],
+      validation: {
+        state: 'completed',
+        counts: {
+          validated: 1,
+          ambiguous: 0,
+          not_found: 0,
+          invalid_format: 0,
+          conflict: 0,
+          unresolved: 0,
+          skipped: 0,
+          overridden: 0,
+        },
+        stale_field_keys: [],
+        warnings: [],
+      },
+    }
+    const save = createDeferredPromise<unknown>()
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.updateCurationSession.mockResolvedValue({
+      session: { ...workspace.session, current_candidate_id: 'candidate-pending' },
+      action_log_entry: null,
+    })
+    serviceMocks.autosaveCurationCandidateDraft.mockReturnValue(save.promise)
+
+    renderPage('/curation/session-1/candidate-pending')
+    const pendingRow = await screen.findByRole('row', { name: /Pending candidate/i })
+    fireEvent.click(within(pendingRow).getByRole('button', { name: /^Edit Gene symbol:/ }))
+    fireEvent.change(await screen.findByLabelText('Gene symbol'), { target: { value: 'EDITED' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save value' }))
+    await waitFor(() => expect(serviceMocks.autosaveCurationCandidateDraft).toHaveBeenCalledTimes(1))
+
+    // Trigger Accept while draft save is still in flight; flush resolves with stale/unvalidated candidate
+    fireEvent.click(within(pendingRow).getByRole('button', { name: 'Accept record', hidden: true }))
+    const invalidatedCandidate = {
+      ...workspace.candidates[1],
+      validation: null,
+    }
+    await act(async () => save.resolve({
+      candidate: invalidatedCandidate,
+      draft: invalidatedCandidate.draft,
+      action_log_entry: { action_id: 'saved-edit' },
+    }))
+
+    expect(
+      await screen.findByText(/cannot be accepted until validation issues are resolved/i),
+    ).toBeInTheDocument()
+    expect(serviceMocks.submitCurationCandidateDecision).not.toHaveBeenCalled()
+  })
 })

@@ -15,6 +15,7 @@ import {
   Menu,
   MenuItem,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
@@ -282,30 +283,38 @@ export default function WorkPaneToolbar({
           )}
         </Box>
 
-        <Button
-          color="primary"
-          disabled={validatedPendingCount === 0 || decisionPending}
-          onClick={onAcceptAllValidated}
-          size="small"
-          variant="contained"
-          sx={{
-            height: 30,
-            px: 1.375,
-            borderRadius: '6px',
-            fontSize: '0.75rem',
-            fontWeight: 500,
-            letterSpacing: 0,
-            textTransform: 'none',
-            whiteSpace: 'nowrap',
-            boxShadow: theme.palette.mode === 'dark'
-              ? '0 1px 3px rgba(37, 99, 235, 0.4)'
-              : '0 1px 2px rgba(21, 101, 192, 0.25)',
-          }}
+        <Tooltip
+          title={validatedPendingCount > 0
+            ? `Accept all ${validatedPendingCount} validated ${validatedPendingCount === 1 ? 'record' : 'records'} in this session`
+            : 'No validated pending records in this session'}
         >
-          {validatedPendingCount > 0
-            ? `Accept all validated (${validatedPendingCount})`
-            : 'Accept all validated'}
-        </Button>
+          <span>
+            <Button
+              color="primary"
+              disabled={validatedPendingCount === 0 || decisionPending}
+              onClick={onAcceptAllValidated}
+              size="small"
+              variant="contained"
+              sx={{
+                height: 30,
+                px: 1.375,
+                borderRadius: '6px',
+                fontSize: '0.75rem',
+                fontWeight: 500,
+                letterSpacing: 0,
+                textTransform: 'none',
+                whiteSpace: 'nowrap',
+                boxShadow: theme.palette.mode === 'dark'
+                  ? '0 1px 3px rgba(37, 99, 235, 0.4)'
+                  : '0 1px 2px rgba(21, 101, 192, 0.25)',
+              }}
+            >
+              {validatedPendingCount > 0
+                ? `Accept all validated (${validatedPendingCount})`
+                : 'Accept all validated'}
+            </Button>
+          </span>
+        </Tooltip>
 
         <Button
           aria-label="Add object"

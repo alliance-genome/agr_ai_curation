@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded'
 import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
@@ -60,7 +60,14 @@ export default function WorkspaceHeader({
   onShowPdf,
 }: WorkspaceHeaderProps) {
   const [popoverAnchorEl, setPopoverAnchorEl] = useState<HTMLElement | null>(null)
-  const [copiedSessionId, setCopiedSessionId] = useState(false)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const reviewedCount = session.progress.reviewed_candidates
   const totalCount = session.progress.total_candidates
@@ -72,10 +79,24 @@ export default function WorkspaceHeader({
   const primaryDocId = getPrimaryDocumentId(session)
   const popoverOpen = Boolean(popoverAnchorEl)
 
-  const handleCopySessionId = () => {
-    void navigator.clipboard?.writeText(session.session_id).catch(() => {})
-    setCopiedSessionId(true)
-    window.setTimeout(() => setCopiedSessionId(false), 1800)
+  const handleCopySessionId = async () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable')
+      }
+      await navigator.clipboard.writeText(session.session_id)
+      setCopyState('copied')
+    } catch {
+      setCopyState('failed')
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopyState('idle')
+      copyTimerRef.current = null
+    }, 2000)
   }
 
   return (
@@ -84,10 +105,11 @@ export default function WorkspaceHeader({
       data-testid="workspace-header"
       sx={(theme) => ({
         display: 'flex',
-        containerType: 'inline-size',
+        flexWrap: 'wrap',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: 1.5,
+        columnGap: 1.5,
+        rowGap: 0.75,
         minHeight: 54,
         px: 1.75,
         py: 1,
@@ -103,7 +125,7 @@ export default function WorkspaceHeader({
         sx={{
           alignItems: 'flex-start',
           minWidth: 0,
-          flex: '1 1 auto',
+          flex: '1 1 240px',
         }}
       >
         <Tooltip title="Back to inventory">
@@ -276,8 +298,10 @@ export default function WorkspaceHeader({
       <Stack
         direction="row"
         spacing={1.25}
+        useFlexGap
         sx={{
           alignItems: 'center',
+          flexWrap: 'wrap',
           flexShrink: 0,
         }}
       >
@@ -436,7 +460,8 @@ export default function WorkspaceHeader({
           }}
         >
           <Button
-            onClick={handleCopySessionId}
+            color={copyState === 'failed' ? 'warning' : 'primary'}
+            onClick={() => void handleCopySessionId()}
             size="small"
             startIcon={<ContentCopyRoundedIcon sx={{ fontSize: 13 }} />}
             variant="outlined"
@@ -447,7 +472,11 @@ export default function WorkspaceHeader({
               textTransform: 'none',
             }}
           >
-            {copiedSessionId ? 'Copied' : 'Copy Session ID'}
+            {copyState === 'copied'
+              ? 'Copied'
+              : copyState === 'failed'
+                ? 'Copy failed'
+                : 'Copy Session ID'}
           </Button>
           <Button
             onClick={() => setPopoverAnchorEl(null)}

@@ -424,6 +424,72 @@ describe('HorizontalGridEvidencePopover file-name location line', () => {
     await user.click(within(dialog).getByRole('button', { name: /Edit \/ override field/i }))
     expect(onEdit).toHaveBeenCalledTimes(1)
   })
+
+  it('preserves the active tab across target re-renders and ignores Escape while a modal dialog is open', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const baseTarget: HorizontalGridEvidencePopoverTarget = {
+      candidateId: 'cand-1',
+      sessionId: 'session-1',
+      canonicalFieldValue: 'XS0401',
+      extractorComparison: null,
+      fieldLabel: 'Allele',
+      fieldValue: 'XS0401',
+      onEvidence: vi.fn(),
+      projections: [makeProjection({ file_id: MAIN_FILE_ID, page_number: 4 })],
+      resolutionValues: [],
+      sourceMention: 'XS0401',
+      state: 'resolved',
+      validatorResolved: true,
+      validationMessages: [],
+      initialTab: 'evidence',
+      tabRequestId: 1,
+    }
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={onClose}
+          target={baseTarget}
+        />
+      </ThemeProvider>,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'Allele: XS0401' })
+    await user.click(within(dialog).getByRole('tab', { name: 'Validation & Edit' }))
+    expect(within(dialog).getByRole('tab', { name: 'Validation & Edit' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+
+    // Re-render with a fresh target object carrying the same tabRequestId (simulating field chip or pending state update)
+    rerender(
+      <ThemeProvider theme={theme}>
+        <HorizontalGridEvidencePopover
+          documentFiles={FOUR_FILES_PAYLOAD.files}
+          onClose={onClose}
+          target={{ ...baseTarget, fieldLabel: 'Phenotype', fieldValue: 'Sensitive', decisionPending: true }}
+        />
+      </ThemeProvider>,
+    )
+    expect(screen.getByRole('tab', { name: 'Validation & Edit' })).toHaveAttribute('aria-selected', 'true')
+
+    // Simulate a modal dialog open above the Inspector: Escape must not close the Inspector
+    const modalEl = document.createElement('div')
+    modalEl.setAttribute('role', 'dialog')
+    modalEl.setAttribute('aria-modal', 'true')
+    document.body.appendChild(modalEl)
+    try {
+      await user.keyboard('{Escape}')
+      expect(onClose).not.toHaveBeenCalled()
+    } finally {
+      modalEl.remove()
+    }
+
+    await user.keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('InteractiveHorizontalCurationGrid evidence popover file wiring', () => {

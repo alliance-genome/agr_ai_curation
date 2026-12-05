@@ -207,7 +207,10 @@ export function HorizontalGridContextCellContent({
         aria-label={`Select ${cell.value.identityLabel}`}
         aria-pressed={active}
         data-testid={`horizontal-grid-context-${cell.value.candidateId}`}
-        onClick={onSelect}
+        onClick={(event) => {
+          event.stopPropagation()
+          onSelect()
+        }}
         sx={{
           alignItems: 'stretch',
           borderRadius: '4px',
@@ -493,7 +496,10 @@ export function HorizontalGridFieldCellContent({
           aria-pressed={active}
           data-field-key={field.field_key}
           data-testid={`horizontal-grid-field-${field.field_key}`}
-          onClick={onSelect}
+          onClick={(event) => {
+            event.stopPropagation()
+            onSelect()
+          }}
           sx={{
             alignItems: 'flex-start',
             borderRadius: '4px',

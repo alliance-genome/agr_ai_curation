@@ -185,11 +185,12 @@ describe('WorkspaceSessionNavigation', () => {
     vi.restoreAllMocks()
   })
 
-  it('loads adjacent sessions, shows queue position, and navigates to the next session', async () => {
+  it('loads adjacent sessions, shows compact queue position, and navigates to the next session', async () => {
     const user = userEvent.setup()
     renderNavigation()
 
-    expect(await screen.findByText('Queue 2 of 3')).toBeInTheDocument()
+    expect(await screen.findByText('2 / 3')).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Queue 2 of 3' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: /next session/i }))
 
@@ -201,16 +202,12 @@ describe('WorkspaceSessionNavigation', () => {
     expect(screen.getByTestId('location-state')).toHaveTextContent('"previous_session_id":"session-2"')
   })
 
-  it('keeps navigation disabled and explains why when no queue context is available', () => {
+  it('renders nothing and skips queue fetches when no queue context is available', () => {
     renderNavigation({ queueRequest: null })
 
-    expect(
-      screen.getByText(
-        'Queue navigation is available when you open a session from the inventory queue.',
-      ),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /previous session/i })).toBeDisabled()
-    expect(screen.getByRole('button', { name: /next session/i })).toBeDisabled()
+    expect(screen.queryByTestId('workspace-queue-stepper')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /previous session/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /next session/i })).not.toBeInTheDocument()
     expect(vi.mocked(global.fetch)).not.toHaveBeenCalled()
   })
 })
