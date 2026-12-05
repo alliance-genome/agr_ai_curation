@@ -36,16 +36,16 @@ services:
       LANGFUSE_USE_AZURE_BLOB: ${LANGFUSE_USE_AZURE_BLOB:-false}
       LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
       LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_EVENT_UPLOAD_REGION:-auto}
-      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID:-minio}
-      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY:-CHANGE_ME_MINIO_SECRET}
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-minio}}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}}
       LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT:-http://minio:9000}
       LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE:-true}
       LANGFUSE_S3_EVENT_UPLOAD_PREFIX: ${LANGFUSE_S3_EVENT_UPLOAD_PREFIX:-events/}
       LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
       LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_MEDIA_UPLOAD_REGION:-auto}
-      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID:-minio}
-      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY:-CHANGE_ME_MINIO_SECRET}
-      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:9090}
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-minio}}
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://minio:9000}
       LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE:-true}
       LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: ${LANGFUSE_S3_MEDIA_UPLOAD_PREFIX:-media/}
       LANGFUSE_S3_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
@@ -53,9 +53,9 @@ services:
       LANGFUSE_S3_BATCH_EXPORT_PREFIX: ${LANGFUSE_S3_BATCH_EXPORT_PREFIX:-exports/}
       LANGFUSE_S3_BATCH_EXPORT_REGION: ${LANGFUSE_S3_BATCH_EXPORT_REGION:-auto}
       LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_ENDPOINT:-http://minio:9000}
-      LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT:-http://localhost:9090}
-      LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID:-minio}
-      LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY:-CHANGE_ME_MINIO_SECRET}
+      LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT:-http://localhost:${MINIO_API_HOST_PORT:-9090}}
+      LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-minio}}
+      LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY:-${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}}
       LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: ${LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE:-true}
       LANGFUSE_INGESTION_QUEUE_DELAY_MS: ${LANGFUSE_INGESTION_QUEUE_DELAY_MS:-}
       LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS: ${LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS:-}
@@ -80,6 +80,7 @@ services:
       - ${LANGFUSE_HOST_PORT:-3000}:3000
     environment:
       <<: *langfuse-worker-env
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:${MINIO_API_HOST_PORT:-9090}}
       NEXTAUTH_SECRET: ${LANGFUSE_LOCAL_NEXTAUTH_SECRET:-${NEXTAUTH_SECRET:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}}
       LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-local-org}
       LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-Local AGR}
@@ -842,23 +843,104 @@ services:
       retries: 5
       start_period: 20s
 
-  # MinIO for Langfuse object storage
+  # S3-compatible local object storage (RustFS) for Langfuse
   minio:
-    image: docker.io/minio/minio
+    # RustFS 1.0.7 S3-compatible object store (multi-architecture manifest digest).
+    image: docker.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     restart: always
-    entrypoint: sh
-    # create the 'langfuse' bucket before starting the service
-    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    entrypoint: ["sh", "-c"]
+    # Bootstrap the configured Langfuse buckets before reporting healthy.
+    command:
+      - |
+        set -eu
+        rm -f /tmp/rustfs-bootstrap.ready
+        [ -n "$${RUSTFS_ACCESS_KEY:-}" ] || { echo "ERROR: RUSTFS_ACCESS_KEY must not be empty." >&2; exit 1; }
+        [ -n "$${RUSTFS_SECRET_KEY:-}" ] || { echo "ERROR: RUSTFS_SECRET_KEY must not be empty." >&2; exit 1; }
+        timeout_secs="$${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}"
+        case "$$timeout_secs" in
+          ''|*[!0-9]*|0) echo "ERROR: RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS must be a positive integer." >&2; exit 1 ;;
+        esac
+        RC_CONFIG_DIR=""
+        BUCKETS_FILE=""
+        RUSTFS_PID=""
+        cleanup() {
+          [ -n "$$RC_CONFIG_DIR" ] && rm -rf "$$RC_CONFIG_DIR" 2>/dev/null || true
+          [ -n "$$BUCKETS_FILE" ] && rm -f "$$BUCKETS_FILE" 2>/dev/null || true
+        }
+        forward_signal() {
+          sig="$$1"
+          if [ -n "$$RUSTFS_PID" ]; then
+            kill -"$$sig" "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+          fi
+          cleanup
+          exit 0
+        }
+        trap cleanup EXIT
+        trap 'forward_signal HUP' HUP
+        trap 'forward_signal INT' INT
+        trap 'forward_signal TERM' TERM
+        /usr/bin/rustfs /data &
+        RUSTFS_PID=$$!
+        deadline=$$(($$(date +%s) + timeout_secs))
+        while ! curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/health/ready >/dev/null 2>&1; do
+          kill -0 "$$RUSTFS_PID" 2>/dev/null || { echo "ERROR: RustFS exited before becoming ready." >&2; exit 1; }
+          if [ "$$(date +%s)" -ge "$$deadline" ]; then
+            echo "ERROR: RustFS readiness timed out after $${timeout_secs}s." >&2
+            kill -TERM "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+            exit 1
+          fi
+          sleep 1
+        done
+        RC_CONFIG_DIR=$$(mktemp -d /tmp/rustfs-rc.XXXXXX)
+        BUCKETS_FILE=$$(mktemp /tmp/rustfs-buckets.XXXXXX)
+        export RC_CONFIG_DIR
+        enc_access=$$(jq -rn 'env.RUSTFS_ACCESS_KEY | @uri')
+        enc_secret=$$(jq -rn 'env.RUSTFS_SECRET_KEY | @uri')
+        export RC_HOST_bootstrap="http://$${enc_access}:$${enc_secret}@127.0.0.1:9000"
+        jq -rn '[env.RUSTFS_INIT_EVENT_BUCKET, env.RUSTFS_INIT_MEDIA_BUCKET, (if (env.RUSTFS_INIT_BATCH_EXPORT_ENABLED // "" | ascii_downcase) == "true" then env.RUSTFS_INIT_BATCH_EXPORT_BUCKET else empty end)] | map(select(. != null and . != "")) | unique | .[]' > "$$BUCKETS_FILE"
+        while IFS= read -r bucket; do
+          [ -n "$$bucket" ] || continue
+          if ! printf '%s\n' "$$bucket" | grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$$' || printf '%s' "$$bucket" | grep -Fq '..'; then
+            echo "ERROR: Invalid S3 bucket name for RustFS bootstrap: $$bucket" >&2
+            kill -TERM "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+            exit 1
+          fi
+          if ! /usr/bin/rc bucket create "bootstrap/$$bucket" --ignore-existing || \
+             ! /usr/bin/rc bucket public-access-block set "bootstrap/$$bucket" /etc/rustfs/bootstrap/public-access-block.json; then
+            echo "ERROR: RustFS bucket bootstrap failed for $$bucket." >&2
+            kill -TERM "$$RUSTFS_PID" 2>/dev/null || true
+            wait "$$RUSTFS_PID" 2>/dev/null || true
+            exit 1
+          fi
+        done < "$$BUCKETS_FILE"
+        unset RC_HOST_bootstrap
+        cleanup
+        RC_CONFIG_DIR=""
+        BUCKETS_FILE=""
+        touch /tmp/rustfs-bootstrap.ready
+        wait "$$RUSTFS_PID"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}
+      RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:-minio}
+      RUSTFS_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-CHANGE_ME_MINIO_SECRET}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_OBS_LOG_DIRECTORY: ""
+      RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS: ${RUSTFS_BOOTSTRAP_TIMEOUT_SECONDS:-60}
+      RUSTFS_INIT_EVENT_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
+      RUSTFS_INIT_MEDIA_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
+      RUSTFS_INIT_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
+      RUSTFS_INIT_BATCH_EXPORT_BUCKET: ${LANGFUSE_S3_BATCH_EXPORT_BUCKET:-langfuse}
     ports:
       - ${MINIO_API_HOST_PORT:-9090}:9000
       - 127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9091}:9001
     volumes:
-      - langfuse_minio_data:/data
+      - langfuse_rustfs_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:9000/health/ready >/dev/null && [ -f /tmp/rustfs-bootstrap.ready ]"]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -924,7 +1006,7 @@ volumes:
     driver: local
   langfuse_clickhouse_logs:
     driver: local
-  langfuse_minio_data:
+  langfuse_rustfs_data:
     driver: local
   langfuse_redis_data:
     driver: local
