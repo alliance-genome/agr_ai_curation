@@ -574,10 +574,29 @@ jobs:
         shell: bash
         env:
           IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
+          # Maximum attempts per tag when polling AWS Public ECR after pushing a multi-arch manifest index (default: 12).
+          MANIFEST_VERIFY_MAX_ATTEMPTS: "12"
+          # Seconds to sleep between manifest verification retries while mutable tags converge across CDN edges (default: 5).
+          MANIFEST_VERIFY_RETRY_DELAY_SECONDS: "5"
           PRIMARY_REF: ${{ steps.tags.outputs.primary_ref }}
           REPOSITORY: ${{ matrix.repository }}
         run: |
           set -euo pipefail
+
+          max_attempts="${MANIFEST_VERIFY_MAX_ATTEMPTS:-12}"
+          retry_delay_seconds="${MANIFEST_VERIFY_RETRY_DELAY_SECONDS:-5}"
+          if [[ "${max_attempts}" =~ ^[1-9][0-9]*$ ]]; then
+            :
+          else
+            echo "Invalid MANIFEST_VERIFY_MAX_ATTEMPTS: '${max_attempts}' (expected positive integer)." >&2
+            exit 1
+          fi
+          if [[ "${retry_delay_seconds}" =~ ^[0-9]+$ ]]; then
+            :
+          else
+            echo "Invalid MANIFEST_VERIFY_RETRY_DELAY_SECONDS: '${retry_delay_seconds}' (expected non-negative integer)." >&2
+            exit 1
+          fi
 
           for arch in amd64 arm64; do
             meta_file="image-digests/${arch}.json"
@@ -630,27 +649,103 @@ jobs:
             "${REPOSITORY}@${amd64_digest}" \
             "${REPOSITORY}@${arm64_digest}"
 
+          # Verify PRIMARY_REF (immutable sha-* or release tag) first so it establishes
+          # index_digest before mutable tags such as :latest are checked for convergence.
+          verification_tags=()
+          if [[ -n "${PRIMARY_REF}" ]]; then
+            verification_tags+=("${PRIMARY_REF}")
+          fi
+          for image_tag in "${published_tags[@]}"; do
+            if [[ "${image_tag}" != "${PRIMARY_REF}" ]]; then
+              verification_tags+=("${image_tag}")
+            fi
+          done
+
           index_digest=""
           raw_manifest="$(mktemp)"
-          trap 'rm -f "${raw_manifest}"' EXIT
+          inspect_stderr="$(mktemp)"
+          trap 'rm -f "${raw_manifest}" "${inspect_stderr}"' EXIT
 
-          for image_tag in "${published_tags[@]}"; do
-            docker buildx imagetools inspect --raw "${image_tag}" > "${raw_manifest}"
-            jq -e \
-              --arg amd64_digest "${amd64_digest}" \
-              --arg arm64_digest "${arm64_digest}" \
-              '
-                (.mediaType == "application/vnd.oci.image.index.v1+json"
-                  or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
-                and (.manifests | length) == 2
-                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64_digest)
-                and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64_digest)
-              ' "${raw_manifest}" >/dev/null
-            tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
-            if [[ -z "${index_digest}" ]]; then
-              index_digest="${tag_digest}"
-            elif [[ "${tag_digest}" != "${index_digest}" ]]; then
-              echo "Tag ${image_tag} resolved to ${tag_digest}, expected ${index_digest}." >&2
+          for image_tag in "${verification_tags[@]}"; do
+            tag_verified="false"
+            last_failure="verification did not complete"
+
+            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+              inspect_rc=0
+              if docker buildx imagetools inspect --raw "${image_tag}" > "${raw_manifest}" 2> "${inspect_stderr}"; then
+                inspect_rc=0
+              else
+                inspect_rc=$?
+              fi
+
+              if [[ "${inspect_rc}" -ne 0 ]]; then
+                inspect_err_summary="$(tr '\r\n' '  ' < "${inspect_stderr}" | sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//' || true)"
+                if [[ -z "${inspect_err_summary}" ]]; then
+                  inspect_err_summary="(no stderr)"
+                fi
+                last_failure="inspect exited ${inspect_rc}: ${inspect_err_summary}"
+                echo "Attempt ${attempt}/${max_attempts} for ${image_tag}: ${last_failure}" >&2
+              else
+                jq_rc=0
+                if jq -e \
+                  --arg amd64_digest "${amd64_digest}" \
+                  --arg arm64_digest "${arm64_digest}" \
+                  '
+                    (.mediaType == "application/vnd.oci.image.index.v1+json"
+                      or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json")
+                    and (.manifests | length) == 2
+                    and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64_digest)
+                    and any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64_digest)
+                  ' "${raw_manifest}" >/dev/null 2>"${inspect_stderr}"; then
+                  jq_rc=0
+                else
+                  jq_rc=$?
+                fi
+
+                if [[ "${jq_rc}" -ne 0 ]]; then
+                  observed_summary=""
+                  if [[ -s "${raw_manifest}" ]]; then
+                    if observed_summary="$(jq -r '
+                      "mediaType=\(.mediaType // "missing") manifests=\((.manifests | if type == "array" then length else 0 end)) platforms=[" +
+                      ((.manifests | if type == "array" then . else [] end) | map("\(.platform.os // "?")/\(.platform.architecture // "?")=\(.digest // "missing")") | join(", ")) +
+                      "]"
+                    ' "${raw_manifest}" 2>/dev/null)"; then
+                      :
+                    else
+                      observed_summary="unparseable manifest JSON"
+                    fi
+                    if [[ -z "${observed_summary}" ]]; then
+                      observed_summary="unparseable manifest JSON"
+                    fi
+                  else
+                    observed_summary="empty manifest body"
+                  fi
+                  observed_tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
+                  last_failure="manifest mismatch (observed index=${observed_tag_digest} ${observed_summary}; expected linux/amd64=${amd64_digest}, linux/arm64=${arm64_digest})"
+                  echo "Attempt ${attempt}/${max_attempts} for ${image_tag}: ${last_failure}" >&2
+                else
+                  tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
+                  if [[ -z "${index_digest}" ]]; then
+                    index_digest="${tag_digest}"
+                    tag_verified="true"
+                    break
+                  elif [[ "${tag_digest}" == "${index_digest}" ]]; then
+                    tag_verified="true"
+                    break
+                  else
+                    last_failure="index digest mismatch (observed ${tag_digest}, expected ${index_digest})"
+                    echo "Attempt ${attempt}/${max_attempts} for ${image_tag}: ${last_failure}" >&2
+                  fi
+                fi
+              fi
+
+              if [[ "${attempt}" -lt "${max_attempts}" && "${retry_delay_seconds}" -gt 0 ]]; then
+                sleep "${retry_delay_seconds}"
+              fi
+            done
+
+            if [[ "${tag_verified}" != "true" ]]; then
+              echo "Failed to verify multi-arch manifest for ${image_tag} after ${max_attempts} attempts: ${last_failure}" >&2
               exit 1
             fi
           done
