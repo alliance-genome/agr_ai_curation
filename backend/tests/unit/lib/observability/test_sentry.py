@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import textwrap
@@ -2322,11 +2323,18 @@ def test_real_sentry_fastapi_integration_does_not_parse_multipart_upload_before_
         os.environ["SENTRY_DSN"] = "http://public@example.invalid/1"
         os.environ["SENTRY_ALLOW_INSECURE_DSN"] = "true"
 
-        assert sentry.initialize_sentry_if_configured() is True
+        initialized = sentry.initialize_sentry_if_configured()
+        if initialized is not True:
+            raise AssertionError(f"expected Sentry initialization, got {initialized!r}")
         client_obj = sentry_sdk.get_client()
-        assert client_obj.get_integration(FastApiIntegration) is not None
-        assert client_obj.get_integration(StarletteIntegration) is not None
-        assert client_obj.options["max_request_body_size"] == "never"
+        if client_obj.get_integration(FastApiIntegration) is None:
+            raise AssertionError("FastApiIntegration was not enabled")
+        if client_obj.get_integration(StarletteIntegration) is None:
+            raise AssertionError("StarletteIntegration was not enabled")
+        if client_obj.options["max_request_body_size"] != "never":
+            raise AssertionError(
+                f"unexpected max_request_body_size: {client_obj.options['max_request_body_size']!r}"
+            )
 
         app = FastAPI()
         app.include_router(documents_api.router, prefix="/api")
@@ -2366,9 +2374,12 @@ def test_real_sentry_fastapi_integration_does_not_parse_multipart_upload_before_
             f"/api/weaviate/documents/{doc_id}/files/upload",
             files=payload,
         )
-        assert resp_404.status_code == 404, resp_404.text
-        assert form_calls == []
-        assert body_calls == []
+        if resp_404.status_code != 404:
+            raise AssertionError(f"expected 404, got {resp_404.status_code}: {resp_404.text}")
+        if form_calls or body_calls:
+            raise AssertionError(
+                f"unexpected body parsing on 404: form={form_calls!r}, body={body_calls!r}"
+            )
 
         upload_mod._load_paper_upload_snapshot = lambda *_a, **_kw: upload_mod._PaperUploadSnapshot(
             status="processing",
@@ -2386,18 +2397,70 @@ def test_real_sentry_fastapi_integration_does_not_parse_multipart_upload_before_
             f"/api/weaviate/documents/{doc_id}/files/upload",
             files=payload,
         )
-        assert resp_409.status_code == 409, resp_409.text
-        assert resp_409.json()["detail"]["code"] == "paper_not_completed"
-        assert form_calls == []
-        assert body_calls == []
+        if resp_409.status_code != 409:
+            raise AssertionError(f"expected 409, got {resp_409.status_code}: {resp_409.text}")
+        if resp_409.json()["detail"]["code"] != "paper_not_completed":
+            raise AssertionError(f"unexpected 409 payload: {resp_409.json()!r}")
+        if form_calls or body_calls:
+            raise AssertionError(
+                f"unexpected body parsing on 409: form={form_calls!r}, body={body_calls!r}"
+            )
         """
     )
 
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONOPTIMIZE", None)
     completed = subprocess.run(
         [sys.executable, "-c", script],
         check=False,
         text=True,
         capture_output=True,
+        timeout=60,
+        env=child_env,
     )
 
     assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
+def test_reset_sentry_sdk_state_closes_active_client_and_clears_scope_processors():
+    """Shared test isolation closes active clients, restores NonRecordingClient, and strips processors."""
+
+    sentry_sdk = pytest.importorskip("sentry_sdk")
+    from sentry_sdk.client import NonRecordingClient
+    from tests.conftest import _reset_sentry_sdk_state
+
+    events: list[dict] = []
+    sentry_sdk.init(
+        dsn="http://public@example.invalid/1",
+        transport=events.append,
+        default_integrations=False,
+        include_local_variables=False,
+    )
+    active_client = sentry_sdk.get_client()
+    assert active_client.is_active() is True
+
+    close_timeouts: list[float | None] = []
+    real_close = active_client.close
+
+    def _spy_close(timeout=None, callback=None):
+        close_timeouts.append(timeout)
+        return real_close(timeout=timeout, callback=callback)
+
+    active_client.close = _spy_close  # type: ignore[method-assign]
+
+    def _marker_processor(event, _hint):
+        return event
+
+    sentry_sdk.get_global_scope().add_event_processor(_marker_processor)
+    sentry_sdk.get_isolation_scope().add_event_processor(_marker_processor)
+    sentry._INITIALIZED = True
+
+    _reset_sentry_sdk_state()
+
+    assert close_timeouts == [0]
+    reset_client = sentry_sdk.get_client()
+    assert isinstance(reset_client, NonRecordingClient)
+    assert reset_client.is_active() is False
+    assert sentry_sdk.get_global_scope()._event_processors == []
+    assert sentry_sdk.get_isolation_scope()._event_processors == []
+    assert sentry._INITIALIZED is False

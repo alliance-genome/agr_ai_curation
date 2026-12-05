@@ -142,16 +142,24 @@ def _reset_sentry_sdk_state() -> None:
         closed_clients: set[int] = set()
         for getter_name in ("get_current_scope", "get_isolation_scope", "get_global_scope"):
             getter = getattr(sentry_sdk, getter_name, None)
-            if getter is None:
+            if not callable(getter):
                 continue
             scope = getter()
+            if scope is None:
+                continue
             client = getattr(scope, "client", None)
             if client is not None and id(client) not in closed_clients:
                 closed_clients.add(id(client))
-                if getattr(client, "is_active", lambda: False)():
-                    client.close(timeout=0)
-            scope.set_client(None)
-            scope.clear()
+                is_active = getattr(client, "is_active", None)
+                close_client = getattr(client, "close", None)
+                if callable(is_active) and is_active() and callable(close_client):
+                    close_client(timeout=0)
+            set_client = getattr(scope, "set_client", None)
+            if callable(set_client):
+                set_client(None)
+            clear_scope = getattr(scope, "clear", None)
+            if callable(clear_scope):
+                clear_scope()
             for attr in ("_event_processors", "_error_processors"):
                 processors = getattr(scope, attr, None)
                 if isinstance(processors, list):
@@ -160,7 +168,7 @@ def _reset_sentry_sdk_state() -> None:
     sentry_mod = sys.modules.get("src.lib.observability.sentry")
     if sentry_mod is not None:
         reset_fn = getattr(sentry_mod, "_reset_sentry_for_tests", None)
-        if reset_fn is not None:
+        if callable(reset_fn):
             reset_fn()
 
 

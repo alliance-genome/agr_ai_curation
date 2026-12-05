@@ -93,24 +93,21 @@ async def test_cleanup_failure_reports_sanitized_sentry_event_once_with_no_sensi
     )
 
     caplog.set_level(logging.WARNING, logger=file_removal.__name__)
-    try:
-        with sentry_sdk.isolation_scope() as scope:
-            # Simulate an active HTTP DELETE request whose URL embeds raw document_id and file_id.
-            def _attach_http_request(event, _hint):
-                event.setdefault(
-                    "request",
-                    {
-                        "method": "DELETE",
-                        "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
-                    },
-                )
-                return event
+    with sentry_sdk.isolation_scope() as scope:
+        # Simulate an active HTTP DELETE request whose URL embeds raw document_id and file_id.
+        def _attach_http_request(event, _hint):
+            event.setdefault(
+                "request",
+                {
+                    "method": "DELETE",
+                    "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
+                },
+            )
+            return event
 
-            scope.add_event_processor(_attach_http_request)
-            result = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
-        sentry_sdk.flush(timeout=2.0)
-    finally:
-        sentry_sdk.init()
+        scope.add_event_processor(_attach_http_request)
+        result = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
+    sentry_sdk.flush(timeout=2.0)
 
     expected_unfinished = failing_step != "cache"
     assert result.cleanup_finished is (not expected_unfinished)
@@ -257,23 +254,20 @@ async def test_real_weaviate_reconnect_failure_emits_single_sanitized_event_with
         integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
     )
     caplog.set_level(logging.WARNING)
-    try:
-        with sentry_sdk.isolation_scope() as scope:
-            def _attach_delete_request(event, _hint):
-                event.setdefault(
-                    "request",
-                    {
-                        "method": "DELETE",
-                        "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
-                    },
-                )
-                return event
+    with sentry_sdk.isolation_scope() as scope:
+        def _attach_delete_request(event, _hint):
+            event.setdefault(
+                "request",
+                {
+                    "method": "DELETE",
+                    "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
+                },
+            )
+            return event
 
-            scope.add_event_processor(_attach_delete_request)
-            result = await remove_paper_file(document_id, 42, file_id, weaviate_client=weaviate_arg)
-        sentry_sdk.flush(timeout=2.0)
-    finally:
-        sentry_sdk.init()
+        scope.add_event_processor(_attach_delete_request)
+        result = await remove_paper_file(document_id, 42, file_id, weaviate_client=weaviate_arg)
+    sentry_sdk.flush(timeout=2.0)
 
     assert result.cleanup_finished is False
     assert result.cleanup_failures == [failing_step]
@@ -659,44 +653,41 @@ async def test_remove_paper_file_cancel_reports_discarded_worker_error_before_lo
     )
 
     caplog.set_level(logging.WARNING, logger=file_removal.__name__)
-    try:
-        with sentry_sdk.isolation_scope() as scope:
-            def _attach_request(event, _hint):
-                event.setdefault(
-                    "request",
-                    {
-                        "method": "DELETE",
-                        "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
-                    },
+    with sentry_sdk.isolation_scope() as scope:
+        def _attach_request(event, _hint):
+            event.setdefault(
+                "request",
+                {
+                    "method": "DELETE",
+                    "url": f"https://app.example.org/api/weaviate/documents/{document_id}/files/{file_id}",
+                },
+            )
+            return event
+
+        scope.add_event_processor(_attach_request)
+
+        async def _run():
+            async with paper_operation_lock(document_id) as lock_conn:
+                await remove_paper_file(
+                    document_id,
+                    42,
+                    file_id,
+                    weaviate_client=weaviate_client,
+                    lock_connection=lock_conn,
                 )
-                return event
 
-            scope.add_event_processor(_attach_request)
+        task = asyncio.create_task(_run())
+        try:
+            assert await asyncio.to_thread(worker_entered.wait, 5)
+            task.cancel("client disconnected during cleanup step")
+            await asyncio.sleep(0.05)
+            assert "lock_released" not in events
+        finally:
+            resume_worker.set()
 
-            async def _run():
-                async with paper_operation_lock(document_id) as lock_conn:
-                    await remove_paper_file(
-                        document_id,
-                        42,
-                        file_id,
-                        weaviate_client=weaviate_client,
-                        lock_connection=lock_conn,
-                    )
-
-            task = asyncio.create_task(_run())
-            try:
-                assert await asyncio.to_thread(worker_entered.wait, 5)
-                task.cancel("client disconnected during cleanup step")
-                await asyncio.sleep(0.05)
-                assert "lock_released" not in events
-            finally:
-                resume_worker.set()
-
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=5)
-        sentry_sdk.flush(timeout=2.0)
-    finally:
-        sentry_sdk.init()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+    sentry_sdk.flush(timeout=2.0)
 
     assert events == [f"{failing_step}_failed", "reported", "lock_released"]
     assert len(captured_events) == 1
@@ -884,32 +875,28 @@ async def test_incomplete_chunk_wipe_retains_removed_row_until_retry_succeeds(
         )
 
     caplog.set_level(logging.WARNING, logger=file_removal.__name__)
-    try:
-        first = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
-        assert first.cleanup_finished is False
-        assert first.cleanup_failures == ["pieces"]
-        delete_row.assert_not_called()
+    first = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
+    assert first.cleanup_finished is False
+    assert first.cleanup_failures == ["pieces"]
+    delete_row.assert_not_called()
 
-        if not reporter_raises:
-            sentry_sdk.flush(timeout=2.0)
-            assert len(captured_events) == 1
-            event = captured_events[0]
-            assert event["tags"]["operation"] == "file_removal_cleanup_failed"
-            assert event["fingerprint"] == ["file_removal_cleanup_failed", "pieces"]
-            assert event["contexts"]["runtime_exception"]["step"] == "pieces"
-            assert "request" not in event
-            serialized = json.dumps(event)
-            for sensitive in (fake_subject, str(document_id), str(file_id), "Secret_Table_S1.md"):
-                assert sensitive not in serialized
-                assert sensitive not in caplog.text
+    if not reporter_raises:
+        sentry_sdk.flush(timeout=2.0)
+        assert len(captured_events) == 1
+        event = captured_events[0]
+        assert event["tags"]["operation"] == "file_removal_cleanup_failed"
+        assert event["fingerprint"] == ["file_removal_cleanup_failed", "pieces"]
+        assert event["contexts"]["runtime_exception"]["step"] == "pieces"
+        assert "request" not in event
+        serialized = json.dumps(event)
+        for sensitive in (fake_subject, str(document_id), str(file_id), "Secret_Table_S1.md"):
+            assert sensitive not in serialized
+            assert sensitive not in caplog.text
 
-        retry = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
-        assert retry.cleanup_finished is True
-        assert retry.cleanup_failures == []
-        delete_row.assert_called_once()
-        if not reporter_raises:
-            sentry_sdk.flush(timeout=2.0)
-            assert len(captured_events) == 1
-    finally:
-        if not reporter_raises:
-            sentry_sdk.init()
+    retry = await remove_paper_file(document_id, 42, file_id, weaviate_client=SimpleNamespace())
+    assert retry.cleanup_finished is True
+    assert retry.cleanup_failures == []
+    delete_row.assert_called_once()
+    if not reporter_raises:
+        sentry_sdk.flush(timeout=2.0)
+        assert len(captured_events) == 1

@@ -442,6 +442,9 @@ The SDK setup:
 - uses `before_send` and `before_send_transaction` to redact event payloads;
 - sets `send_default_pii=False`;
 - drops local stack-frame variables with `include_local_variables=False`;
+- disables HTTP request-body capture with `max_request_body_size="never"` so
+  Starlette/FastAPI wrappers do not buffer or parse multipart uploads before
+  endpoint checks run;
 - keeps logs as breadcrumbs by default and promotes the configured
   `SENTRY_LOG_EVENT_LEVEL` threshold to redacted, safely grouped events;
 - disables Starlette/FastAPI handled-status auto-capture so explicit handled
