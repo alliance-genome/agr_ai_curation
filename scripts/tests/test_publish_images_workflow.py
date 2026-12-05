@@ -294,14 +294,22 @@ class PublishImagesWorkflowTests(unittest.TestCase):
             "Create, push, and verify multi-arch manifest",
         )
         merge_env = merge_step.get("env", {})
-        self.assertEqual(merge_env.get("MANIFEST_VERIFY_MAX_ATTEMPTS"), "12")
-        self.assertEqual(merge_env.get("MANIFEST_VERIFY_RETRY_DELAY_SECONDS"), "5")
+        self.assertEqual(
+            merge_env.get("MANIFEST_VERIFY_MAX_ATTEMPTS"),
+            "${{ vars.MANIFEST_VERIFY_MAX_ATTEMPTS || '12' }}",
+        )
+        self.assertEqual(
+            merge_env.get("MANIFEST_VERIFY_RETRY_DELAY_SECONDS"),
+            "${{ vars.MANIFEST_VERIFY_RETRY_DELAY_SECONDS || '5' }}",
+        )
         merge_run = merge_step["run"]
         self.assertIn("set -euo pipefail", merge_run)
         self.assertIn("docker buildx imagetools create", merge_run)
+        self.assertIn("--metadata-file", merge_run)
         self.assertIn('"${REPOSITORY}@${amd64_digest}"', merge_run)
         self.assertIn('"${REPOSITORY}@${arm64_digest}"', merge_run)
         self.assertIn("docker buildx imagetools inspect --raw", merge_run)
+        self.assertNotIn('docker buildx imagetools inspect "${PRIMARY_REF}"', merge_run)
         self.assertIn('.platform.os == "linux" and .platform.architecture == "amd64"', merge_run)
         self.assertIn('.platform.os == "linux" and .platform.architecture == "arm64"', merge_run)
         self.assertIn("(.manifests | length) == 2", merge_run)
@@ -310,6 +318,8 @@ class PublishImagesWorkflowTests(unittest.TestCase):
         env_example_text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
         self.assertIn("\nMANIFEST_VERIFY_MAX_ATTEMPTS=12\n", f"\n{env_example_text}\n")
         self.assertIn("\nMANIFEST_VERIFY_RETRY_DELAY_SECONDS=5\n", f"\n{env_example_text}\n")
+        self.assertIn("vars.MANIFEST_VERIFY_MAX_ATTEMPTS", env_example_text)
+        self.assertIn("vars.MANIFEST_VERIFY_RETRY_DELAY_SECONDS", env_example_text)
 
         metadata_step = _step_by_name(publish_job, "Write image metadata")
         self.assertIn('platforms: ["linux/amd64", "linux/arm64"]', metadata_step["run"])
@@ -370,6 +380,32 @@ with log_path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
 
 if args[:3] == ["buildx", "imagetools", "create"]:
+    metadata_file = None
+    idx = 3
+    while idx < len(args):
+        if args[idx] == "--metadata-file" and idx + 1 < len(args):
+            metadata_file = args[idx + 1]
+            idx += 2
+            continue
+        if args[idx].startswith("--metadata-file="):
+            metadata_file = args[idx].split("=", 1)[1]
+        idx += 1
+    if not metadata_file:
+        sys.stderr.write("missing --metadata-file on imagetools create\\n")
+        sys.exit(1)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    created_digest = state.get("created_index_digest", "")
+    Path(metadata_file).write_text(
+        json.dumps(
+            {{
+                "containerimage.descriptor": {{
+                    "mediaType": "application/vnd.oci.image.index.v1+json",
+                    "digest": created_digest,
+                }}
+            }}
+        ),
+        encoding="utf-8",
+    )
     sys.exit(0)
 
 if args[:4] == ["buildx", "imagetools", "inspect", "--raw"] and len(args) == 5:
@@ -391,12 +427,18 @@ if args[:4] == ["buildx", "imagetools", "inspect", "--raw"] and len(args) == 5:
         sys.stdout.write(item["stdout"])
     sys.exit(int(item.get("rc", 0)))
 
-if args[:3] == ["buildx", "imagetools", "inspect"] and len(args) == 4:
-    sys.stdout.write(f"Name: {{args[3]}}\\n")
-    sys.exit(0)
-
 sys.stderr.write(f"unexpected docker invocation: {{args!r}}\\n")
 sys.exit(1)
+"""
+
+FAKE_SLEEP_SCRIPT = f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+log_path = Path(os.environ["FAKE_SLEEP_LOG"])
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
 """
 
 
@@ -422,9 +464,10 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
         image_tags: list[str],
         primary_ref: str,
         inspect_raw: dict[str, list[dict[str, Any]]],
+        created_index_digest: str = "",
         max_attempts: str = "4",
-        retry_delay_seconds: str = "0",
-    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]]]:
+        retry_delay_seconds: str = "5",
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[list[str]], list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             digests_dir = tmp_path / "image-digests"
@@ -456,13 +499,24 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
             docker_bin.write_text(FAKE_DOCKER_SCRIPT, encoding="utf-8")
             docker_bin.chmod(docker_bin.stat().st_mode | stat.S_IXUSR)
 
+            sleep_bin = bin_dir / "sleep"
+            sleep_bin.write_text(FAKE_SLEEP_SCRIPT, encoding="utf-8")
+            sleep_bin.chmod(sleep_bin.stat().st_mode | stat.S_IXUSR)
+
             state_path = tmp_path / "docker_state.json"
             state_path.write_text(
-                json.dumps({"inspect_raw": inspect_raw}),
+                json.dumps(
+                    {
+                        "created_index_digest": created_index_digest,
+                        "inspect_raw": inspect_raw,
+                    }
+                ),
                 encoding="utf-8",
             )
             log_path = tmp_path / "docker_calls.jsonl"
             log_path.write_text("", encoding="utf-8")
+            sleep_log_path = tmp_path / "sleep_calls.log"
+            sleep_log_path.write_text("", encoding="utf-8")
             github_output = tmp_path / "github_output.txt"
             github_output.write_text("", encoding="utf-8")
 
@@ -472,6 +526,7 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                     "PATH": f"{bin_dir}:{env.get('PATH', '')}",
                     "FAKE_DOCKER_STATE": str(state_path),
                     "FAKE_DOCKER_LOG": str(log_path),
+                    "FAKE_SLEEP_LOG": str(sleep_log_path),
                     "GITHUB_OUTPUT": str(github_output),
                     "IMAGE_TAGS": "\n".join(image_tags) + "\n",
                     "PRIMARY_REF": primary_ref,
@@ -501,7 +556,12 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                 for line in log_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            return proc, outputs, calls
+            sleeps = [
+                line.strip()
+                for line in sleep_log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            return proc, outputs, calls, sleeps
 
     def test_retries_stale_latest_manifest_until_platform_digests_converge(self) -> None:
         fresh_raw = _manifest_index_bytes(self.AMD64_DIGEST, self.ARM64_DIGEST)
@@ -510,9 +570,10 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
 
         latest_ref = f"{self.REPOSITORY}:latest"
         sha_ref = f"{self.REPOSITORY}:sha-abc1234"
-        proc, outputs, calls = self._run_merge_step(
+        proc, outputs, calls, sleeps = self._run_merge_step(
             image_tags=[latest_ref, sha_ref],
             primary_ref=sha_ref,
+            created_index_digest=expected_digest,
             inspect_raw={
                 sha_ref: [{"rc": 0, "stdout": fresh_raw.decode("utf-8")}],
                 latest_ref: [
@@ -522,6 +583,7 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                 ],
             },
             max_attempts="4",
+            retry_delay_seconds="5",
         )
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -536,12 +598,15 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
         raw_inspect_refs = [
             call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
         ]
-        # PRIMARY_REF (:sha-*) must be verified before mutable :latest.
+        # PRIMARY_REF (:sha-*) must be verified before mutable :latest, and no extra non-raw inspect call occurs.
         self.assertEqual(raw_inspect_refs, [sha_ref, latest_ref, latest_ref, latest_ref])
+        self.assertEqual(len(calls), 1 + len(raw_inspect_refs))
+        self.assertEqual(sleeps, ["5", "5"])
         self.assertIn(f"Attempt 1/4 for {latest_ref}: manifest mismatch", proc.stderr)
         self.assertIn(f"Attempt 2/4 for {latest_ref}: manifest mismatch", proc.stderr)
         self.assertIn(self.OLD_AMD64_DIGEST, proc.stderr)
         self.assertIn(self.AMD64_DIGEST, proc.stderr)
+        self.assertIn(f"Verified multi-arch manifest index {expected_digest}", proc.stdout)
 
     def test_retries_transient_inspect_errors_before_converging(self) -> None:
         fresh_raw = _manifest_index_bytes(self.AMD64_DIGEST, self.ARM64_DIGEST)
@@ -549,9 +614,10 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
 
         latest_ref = f"{self.REPOSITORY}:latest"
         sha_ref = f"{self.REPOSITORY}:sha-abc1234"
-        proc, outputs, calls = self._run_merge_step(
+        proc, outputs, calls, sleeps = self._run_merge_step(
             image_tags=[latest_ref, sha_ref],
             primary_ref=sha_ref,
+            created_index_digest=expected_digest,
             inspect_raw={
                 sha_ref: [
                     {"rc": 1, "stderr": "ERROR: manifest unknown\n"},
@@ -563,6 +629,7 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                 ],
             },
             max_attempts="3",
+            retry_delay_seconds="5",
         )
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -571,10 +638,54 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
             call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
         ]
         self.assertEqual(raw_inspect_refs, [sha_ref, sha_ref, latest_ref, latest_ref])
+        self.assertEqual(len(calls), 1 + len(raw_inspect_refs))
+        self.assertEqual(sleeps, ["5", "5"])
         self.assertIn("inspect exited 1: ERROR: manifest unknown", proc.stderr)
         self.assertIn("inspect exited 1: ERROR: 503 Service Unavailable", proc.stderr)
 
-    def test_retries_mutable_tag_until_index_digest_matches_primary_ref(self) -> None:
+    def test_retries_stale_primary_ref_until_matching_created_index_digest(self) -> None:
+        canonical_raw = _manifest_index_bytes(self.AMD64_DIGEST, self.ARM64_DIGEST)
+        stale_primary_raw = _manifest_index_bytes(
+            self.AMD64_DIGEST,
+            self.ARM64_DIGEST,
+            extra_annotations={"org.opencontainers.image.revision": "previous-run"},
+        )
+        canonical_digest = f"sha256:{hashlib.sha256(canonical_raw).hexdigest()}"
+        stale_primary_digest = f"sha256:{hashlib.sha256(stale_primary_raw).hexdigest()}"
+        self.assertNotEqual(canonical_digest, stale_primary_digest)
+
+        latest_ref = f"{self.REPOSITORY}:latest"
+        sha_ref = f"{self.REPOSITORY}:sha-abc1234"
+        proc, outputs, calls, sleeps = self._run_merge_step(
+            image_tags=[latest_ref, sha_ref],
+            primary_ref=sha_ref,
+            created_index_digest=canonical_digest,
+            inspect_raw={
+                sha_ref: [
+                    {"rc": 0, "stdout": stale_primary_raw.decode("utf-8")},
+                    {"rc": 0, "stdout": canonical_raw.decode("utf-8")},
+                ],
+                latest_ref: [{"rc": 0, "stdout": canonical_raw.decode("utf-8")}],
+            },
+            max_attempts="3",
+            retry_delay_seconds="5",
+        )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs["digest"], canonical_digest)
+        raw_inspect_refs = [
+            call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
+        ]
+        self.assertEqual(raw_inspect_refs, [sha_ref, sha_ref, latest_ref])
+        self.assertEqual(len(calls), 1 + len(raw_inspect_refs))
+        self.assertEqual(sleeps, ["5"])
+        self.assertIn(
+            f"Attempt 1/3 for {sha_ref}: index digest mismatch "
+            f"(observed {stale_primary_digest}, expected {canonical_digest})",
+            proc.stderr,
+        )
+
+    def test_retries_mutable_tag_until_index_digest_matches_created_index(self) -> None:
         canonical_raw = _manifest_index_bytes(self.AMD64_DIGEST, self.ARM64_DIGEST)
         different_index_raw = _manifest_index_bytes(
             self.AMD64_DIGEST,
@@ -587,9 +698,10 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
 
         latest_ref = f"{self.REPOSITORY}:latest"
         sha_ref = f"{self.REPOSITORY}:sha-abc1234"
-        proc, outputs, calls = self._run_merge_step(
+        proc, outputs, calls, sleeps = self._run_merge_step(
             image_tags=[latest_ref, sha_ref],
             primary_ref=sha_ref,
+            created_index_digest=canonical_digest,
             inspect_raw={
                 sha_ref: [{"rc": 0, "stdout": canonical_raw.decode("utf-8")}],
                 latest_ref: [
@@ -598,6 +710,7 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                 ],
             },
             max_attempts="3",
+            retry_delay_seconds="5",
         )
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -606,6 +719,8 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
             call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
         ]
         self.assertEqual(raw_inspect_refs, [sha_ref, latest_ref, latest_ref])
+        self.assertEqual(len(calls), 1 + len(raw_inspect_refs))
+        self.assertEqual(sleeps, ["5"])
         self.assertIn(
             f"Attempt 1/3 for {latest_ref}: index digest mismatch "
             f"(observed {different_digest}, expected {canonical_digest})",
@@ -615,17 +730,20 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
     def test_fails_cleanly_after_exhausting_retry_attempts_on_stale_latest(self) -> None:
         fresh_raw = _manifest_index_bytes(self.AMD64_DIGEST, self.ARM64_DIGEST)
         stale_raw = _manifest_index_bytes(self.OLD_AMD64_DIGEST, self.OLD_ARM64_DIGEST)
+        expected_digest = f"sha256:{hashlib.sha256(fresh_raw).hexdigest()}"
 
         latest_ref = f"{self.REPOSITORY}:latest"
         sha_ref = f"{self.REPOSITORY}:sha-abc1234"
-        proc, outputs, calls = self._run_merge_step(
+        proc, outputs, calls, sleeps = self._run_merge_step(
             image_tags=[latest_ref, sha_ref],
             primary_ref=sha_ref,
+            created_index_digest=expected_digest,
             inspect_raw={
                 sha_ref: [{"rc": 0, "stdout": fresh_raw.decode("utf-8")}],
                 latest_ref: [{"rc": 0, "stdout": stale_raw.decode("utf-8")}],
             },
             max_attempts="3",
+            retry_delay_seconds="5",
         )
 
         self.assertNotEqual(proc.returncode, 0)
@@ -634,6 +752,8 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
             call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
         ]
         self.assertEqual(raw_inspect_refs, [sha_ref, latest_ref, latest_ref, latest_ref])
+        # Sleep only between attempts 1->2 and 2->3, never after the final failed attempt.
+        self.assertEqual(sleeps, ["5", "5"])
         self.assertIn(
             f"Failed to verify multi-arch manifest for {latest_ref} after 3 attempts: manifest mismatch",
             proc.stderr,
@@ -644,9 +764,10 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
         expected_digest = f"sha256:{hashlib.sha256(fresh_raw).hexdigest()}"
         release_ref = f"{self.REPOSITORY}:v1.2.3"
 
-        proc, outputs, calls = self._run_merge_step(
+        proc, outputs, calls, sleeps = self._run_merge_step(
             image_tags=[release_ref],
             primary_ref=release_ref,
+            created_index_digest=expected_digest,
             inspect_raw={
                 release_ref: [
                     {"rc": 1, "stderr": "temporary error\n"},
@@ -654,6 +775,7 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
                 ],
             },
             max_attempts="3",
+            retry_delay_seconds="5",
         )
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -662,20 +784,35 @@ class PublishImagesManifestRetryTests(unittest.TestCase):
             call[4] for call in calls if call[:4] == ["buildx", "imagetools", "inspect", "--raw"]
         ]
         self.assertEqual(raw_inspect_refs, [release_ref, release_ref])
+        self.assertEqual(len(calls), 1 + len(raw_inspect_refs))
+        self.assertEqual(sleeps, ["5"])
 
     def test_rejects_invalid_retry_configuration_before_pushing(self) -> None:
         release_ref = f"{self.REPOSITORY}:v1.2.3"
-        proc, outputs, calls = self._run_merge_step(
-            image_tags=[release_ref],
-            primary_ref=release_ref,
-            inspect_raw={},
-            max_attempts="0",
-        )
+        invalid_cases = [
+            ("0", "5", "Invalid MANIFEST_VERIFY_MAX_ATTEMPTS: '0'"),
+            ("08", "5", "Invalid MANIFEST_VERIFY_MAX_ATTEMPTS: '08'"),
+            ("4", "08", "Invalid MANIFEST_VERIFY_RETRY_DELAY_SECONDS: '08'"),
+            ("4", "-1", "Invalid MANIFEST_VERIFY_RETRY_DELAY_SECONDS: '-1'"),
+        ]
+        for max_attempts, retry_delay_seconds, expected_error in invalid_cases:
+            with self.subTest(
+                max_attempts=max_attempts,
+                retry_delay_seconds=retry_delay_seconds,
+            ):
+                proc, outputs, calls, sleeps = self._run_merge_step(
+                    image_tags=[release_ref],
+                    primary_ref=release_ref,
+                    inspect_raw={},
+                    max_attempts=max_attempts,
+                    retry_delay_seconds=retry_delay_seconds,
+                )
 
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(outputs, {})
-        self.assertEqual(calls, [])
-        self.assertIn("Invalid MANIFEST_VERIFY_MAX_ATTEMPTS: '0'", proc.stderr)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(outputs, {})
+                self.assertEqual(calls, [])
+                self.assertEqual(sleeps, [])
+                self.assertIn(expected_error, proc.stderr)
 
 
 if __name__ == "__main__":

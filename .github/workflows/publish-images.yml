@@ -575,9 +575,9 @@ jobs:
         env:
           IMAGE_TAGS: ${{ steps.tags.outputs.tags }}
           # Maximum attempts per tag when polling AWS Public ECR after pushing a multi-arch manifest index (default: 12).
-          MANIFEST_VERIFY_MAX_ATTEMPTS: "12"
+          MANIFEST_VERIFY_MAX_ATTEMPTS: ${{ vars.MANIFEST_VERIFY_MAX_ATTEMPTS || '12' }}
           # Seconds to sleep between manifest verification retries while mutable tags converge across CDN edges (default: 5).
-          MANIFEST_VERIFY_RETRY_DELAY_SECONDS: "5"
+          MANIFEST_VERIFY_RETRY_DELAY_SECONDS: ${{ vars.MANIFEST_VERIFY_RETRY_DELAY_SECONDS || '5' }}
           PRIMARY_REF: ${{ steps.tags.outputs.primary_ref }}
           REPOSITORY: ${{ matrix.repository }}
         run: |
@@ -591,10 +591,10 @@ jobs:
             echo "Invalid MANIFEST_VERIFY_MAX_ATTEMPTS: '${max_attempts}' (expected positive integer)." >&2
             exit 1
           fi
-          if [[ "${retry_delay_seconds}" =~ ^[0-9]+$ ]]; then
+          if [[ "${retry_delay_seconds}" =~ ^(0|[1-9][0-9]*)$ ]]; then
             :
           else
-            echo "Invalid MANIFEST_VERIFY_RETRY_DELAY_SECONDS: '${retry_delay_seconds}' (expected non-negative integer)." >&2
+            echo "Invalid MANIFEST_VERIFY_RETRY_DELAY_SECONDS: '${retry_delay_seconds}' (expected non-negative integer without leading zeros)." >&2
             exit 1
           fi
 
@@ -644,13 +644,35 @@ jobs:
             exit 1
           fi
 
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "${tmp_dir}"' EXIT
+          create_metadata="${tmp_dir}/create-metadata.json"
+          raw_manifest="${tmp_dir}/raw-manifest.json"
+          inspect_stderr="${tmp_dir}/inspect.stderr"
+
           docker buildx imagetools create \
+            --metadata-file "${create_metadata}" \
             "${tag_args[@]}" \
             "${REPOSITORY}@${amd64_digest}" \
             "${REPOSITORY}@${arm64_digest}"
 
-          # Verify PRIMARY_REF (immutable sha-* or release tag) first so it establishes
-          # index_digest before mutable tags such as :latest are checked for convergence.
+          if [[ -f "${create_metadata}" ]]; then
+            :
+          else
+            echo "Missing imagetools create metadata file: ${create_metadata}" >&2
+            exit 1
+          fi
+
+          expected_index_digest="$(jq -er '."containerimage.descriptor".digest // ."containerimage.digest" // empty' "${create_metadata}")"
+          if [[ "${expected_index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            :
+          else
+            echo "Expected a valid sha256 multi-arch index digest from imagetools create metadata, got '${expected_index_digest}'." >&2
+            exit 1
+          fi
+
+          # Verify PRIMARY_REF (immutable sha-* or release tag) first, then mutable
+          # tags such as :latest, requiring every tag to match expected_index_digest.
           verification_tags=()
           if [[ -n "${PRIMARY_REF}" ]]; then
             verification_tags+=("${PRIMARY_REF}")
@@ -660,11 +682,6 @@ jobs:
               verification_tags+=("${image_tag}")
             fi
           done
-
-          index_digest=""
-          raw_manifest="$(mktemp)"
-          inspect_stderr="$(mktemp)"
-          trap 'rm -f "${raw_manifest}" "${inspect_stderr}"' EXIT
 
           for image_tag in "${verification_tags[@]}"; do
             tag_verified="false"
@@ -721,19 +738,15 @@ jobs:
                     observed_summary="empty manifest body"
                   fi
                   observed_tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
-                  last_failure="manifest mismatch (observed index=${observed_tag_digest} ${observed_summary}; expected linux/amd64=${amd64_digest}, linux/arm64=${arm64_digest})"
+                  last_failure="manifest mismatch (observed index=${observed_tag_digest} ${observed_summary}; expected index=${expected_index_digest} linux/amd64=${amd64_digest}, linux/arm64=${arm64_digest})"
                   echo "Attempt ${attempt}/${max_attempts} for ${image_tag}: ${last_failure}" >&2
                 else
                   tag_digest="sha256:$(sha256sum "${raw_manifest}" | awk '{print $1}')"
-                  if [[ -z "${index_digest}" ]]; then
-                    index_digest="${tag_digest}"
-                    tag_verified="true"
-                    break
-                  elif [[ "${tag_digest}" == "${index_digest}" ]]; then
+                  if [[ "${tag_digest}" == "${expected_index_digest}" ]]; then
                     tag_verified="true"
                     break
                   else
-                    last_failure="index digest mismatch (observed ${tag_digest}, expected ${index_digest})"
+                    last_failure="index digest mismatch (observed ${tag_digest}, expected ${expected_index_digest})"
                     echo "Attempt ${attempt}/${max_attempts} for ${image_tag}: ${last_failure}" >&2
                   fi
                 fi
@@ -750,6 +763,7 @@ jobs:
             fi
           done
 
+          index_digest="${expected_index_digest}"
           if [[ "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             :
           else
@@ -757,7 +771,7 @@ jobs:
             exit 1
           fi
 
-          docker buildx imagetools inspect "${PRIMARY_REF}"
+          echo "Verified multi-arch manifest index ${index_digest} (primary=${PRIMARY_REF}, linux/amd64=${amd64_digest}, linux/arm64=${arm64_digest}, tags=${verification_tags[*]})"
 
           {
             echo "amd64_digest=${amd64_digest}"
