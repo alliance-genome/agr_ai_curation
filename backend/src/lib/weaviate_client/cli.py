@@ -42,10 +42,10 @@ def cli(ctx, url: str, api_key: Optional[str]):
 
     ctx.ensure_object(dict)
     try:
-        connect_to_weaviate(url, api_key)
+        connect_to_weaviate(url, api_key, caller_reports_failure=True)
         ctx.obj['connected'] = True
     except Exception as e:
-        logger.error('Failed to connect to Weaviate: %s', e)
+        logger.error('Failed to connect to Weaviate: %s', type(e).__name__)
         ctx.obj['connected'] = False
 
 

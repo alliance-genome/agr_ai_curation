@@ -244,7 +244,8 @@ def test_set_connect_and_close_connection_helpers(monkeypatch):
             self.url = url
             self.api_key = api_key
 
-        def connect(self):
+        def connect(self, *, caller_reports_failure):
+            assert caller_reports_failure is False
             return client
 
     client = SimpleNamespace(get_meta=lambda: {"version": "1.31.18"})

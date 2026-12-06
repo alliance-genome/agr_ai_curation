@@ -420,6 +420,9 @@ Optional AI integration loading remains warn-only. The standalone worker and CLI
 log a warning and continue if Sentry initialization fails. All three processes
 use the SDK's default atexit integration to flush pending Sentry events on exit.
 The worker also flushes Langfuse after claim tasks stop.
+The CLI owns the startup error log for connection and engine-version failures.
+It logs a fixed message and the exception class so log promotion produces one
+event without connection details.
 Application error and transaction events omit the SDK's `extra["sys.argv"]`
 field because command arguments can contain API keys and raw identifiers.
 

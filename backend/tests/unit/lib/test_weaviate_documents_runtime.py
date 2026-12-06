@@ -1407,13 +1407,56 @@ def test_cli_delete_cmd_index_rejection(cli_delete_storage):
     storage.delete_sql.assert_not_called()
 
 
-@pytest.mark.parametrize("reporting", ["configured", "disabled", "init_failure", "capture_failure"])
-def test_cli_delete_cmd_exits_nonzero_when_sql_owner_delete_fails(monkeypatch, tmp_path, reporting, caplog):
+@pytest.fixture
+def cli_sentry(monkeypatch):
     from functools import partial
-    from uuid import uuid4
 
     import sentry_sdk
     from sentry_sdk.transport import Transport
+
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
+    sdk_init = MagicMock(wraps=partial(sentry_sdk.init, transport=MemoryTransport))
+    monkeypatch.setattr(sentry_sdk, "init", sdk_init)
+    return SimpleNamespace(events=events, init=sdk_init)
+
+
+@pytest.mark.parametrize("failure_type", ["ConnectionError", "WeaviateEngineVersionMismatch"])
+def test_cli_startup_failure_reports_once(monkeypatch, cli_sentry, caplog, failure_type):
+    from src.lib.weaviate_client import cli as weaviate_cli, connection
+
+    private_detail = "synthetic-private-weaviate-detail"
+    monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "ERROR")
+    monkeypatch.setenv("WEAVIATE_EXPECTED_VERSION", "1.31.18")
+    monkeypatch.setattr(connection.WeaviateConnection, "_instance", None)
+    connect = MagicMock()
+    if failure_type == "ConnectionError":
+        connect.side_effect = ConnectionError(private_detail)
+    else:
+        connect.return_value.get_meta.return_value = {"version": private_detail}
+    monkeypatch.setattr(connection.weaviate, "connect_to_local", connect)
+
+    result = CliRunner().invoke(weaviate_cli.cli, ["list-documents", "--user-id", "user-1"])
+
+    connect.assert_called_once()
+    assert result.exit_code == 1
+    assert "Error: Not connected to Weaviate" in result.output
+    event, = cli_sentry.events
+    assert event["contexts"]["log_event"]["logger_name"] == weaviate_cli.__name__
+    assert f"Failed to connect to Weaviate: {failure_type}" in caplog.messages
+    assert private_detail not in json.dumps(event) + caplog.text + result.output
+
+
+@pytest.mark.parametrize("reporting", ["configured", "disabled", "init_failure", "capture_failure"])
+def test_cli_delete_cmd_exits_nonzero_when_sql_owner_delete_fails(monkeypatch, tmp_path, reporting, caplog, cli_sentry):
+    from uuid import uuid4
+
+    import sentry_sdk
     from src.lib.observability.sentry import hash_sentry_identifier
     from src.lib.weaviate_client import cli as weaviate_cli
 
@@ -1490,18 +1533,11 @@ def test_cli_delete_cmd_exits_nonzero_when_sql_owner_delete_fails(monkeypatch, t
         MagicMock(side_effect=RuntimeError(f"{private_detail} {doc_id} {user_id}")),
     )
 
-    events = []
-
-    class MemoryTransport(Transport):
-        def capture_envelope(self, envelope):
-            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
-
-    monkeypatch.setenv("SENTRY_DSN", "" if reporting == "disabled" else "https://public@example.invalid/1")
+    if reporting == "disabled":
+        monkeypatch.setenv("SENTRY_DSN", "")
     monkeypatch.setenv("SENTRY_LOG_EVENT_LEVEL", "WARNING")
-    sdk_init = MagicMock(wraps=partial(sentry_sdk.init, transport=MemoryTransport))
-    monkeypatch.setattr(sentry_sdk, "init", sdk_init)
     if reporting == "init_failure":
-        sdk_init.side_effect = RuntimeError("synthetic-private-init-detail")
+        cli_sentry.init.side_effect = RuntimeError("synthetic-private-init-detail")
     capture = MagicMock(side_effect=RuntimeError("synthetic-private-capture-detail"))
     if reporting == "capture_failure":
         monkeypatch.setattr(sentry_sdk, "capture_exception", capture)
@@ -1510,24 +1546,24 @@ def test_cli_delete_cmd_exits_nonzero_when_sql_owner_delete_fails(monkeypatch, t
     args = ["--api-key", private_key, "delete-document", doc_id, "--user-id", user_id, "--yes"]
     # A standalone process exposes these arguments to SDK integrations as well as to Click.
     monkeypatch.setattr("sys.argv", ["weaviate", *args])
-    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_: None)
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
     cli_result = CliRunner().invoke(weaviate_cli.cli, args)
     assert cli_result.exit_code == 1
     assert "Failed to delete document record from PostgreSQL" in cli_result.output
     assert held == set()
-    assert sdk_init.call_count == (0 if reporting == "disabled" else 1)
+    assert cli_sentry.init.call_count == (0 if reporting == "disabled" else 1)
     if reporting == "capture_failure":
         capture.assert_called_once()
     assert "synthetic-private" not in caplog.text + cli_result.output
     if reporting == "configured":
-        event, = events
+        event, = cli_sentry.events
         assert event["fingerprint"] == ["paper_delete_sql_cleanup_failed", "weaviate_client", "RuntimeError"]
         assert event["contexts"]["runtime_exception"]["document_id_hash"] == hash_sentry_identifier(doc_id)
         assert "sys.argv" not in event.get("extra", {})
         serialized = json.dumps(event)
         assert all(detail not in serialized for detail in (private_detail, private_key, doc_id, user_id))
     else:
-        assert events == []
+        assert cli_sentry.events == []
 
 
 @pytest.mark.asyncio
