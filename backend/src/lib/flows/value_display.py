@@ -62,6 +62,33 @@ from src.lib.domain_packs.resolvable_values import (
 
 GENERIC_ID_KEYS = ("curie", "id", "identifier")
 GENERIC_LABEL_KEYS = ("name", "label", "display_name")
+_EVIDENCE_QUOTE_KEYS = ("verified_quote", "quote", "evidence_quote", "source_quote")
+_EVIDENCE_PROVENANCE_KEYS = frozenset({
+    "evidence_record_id",
+    "source_span_ids",
+    "source_fragments",
+    "chunk_id",
+    "chunk_ids",
+    "source_chunk_id",
+    "file_id",
+    "file_name",
+    "document_id",
+    "source_document_id",
+    "pdf_document_id",
+    "spanizer_version",
+    "page",
+    "page_number",
+    "page_label",
+    "section",
+    "section_title",
+    "source_section",
+    "subsection",
+    "subsection_title",
+    "figure_reference",
+    "table_reference",
+    "anchor",
+    "anchor_id",
+})
 LIST_SEPARATOR = "; "
 RECORD_SEPARATOR = " | "
 NESTED_SEPARATOR = ", "
@@ -129,6 +156,65 @@ def _pairs_text(value: Mapping[str, Any], marked: bool) -> str:
     return LIST_SEPARATOR.join(parts)
 
 
+def _is_evidence_record(value: Mapping[str, Any]) -> bool:
+    if _first(value, ("verified_quote",)):
+        return True
+    return bool(_first(value, _EVIDENCE_QUOTE_KEYS)) and bool(
+        set(value).intersection(_EVIDENCE_PROVENANCE_KEYS)
+    )
+
+
+def _evidence_record_text(value: Mapping[str, Any]) -> str:
+    """Concise curator-facing text for one saved evidence record.
+
+    Shows only human-readable fields (entity, location, verbatim quote) and
+    never dumps internal provenance such as file/chunk/span UUIDs or char offsets.
+    """
+
+    quote = _first(value, _EVIDENCE_QUOTE_KEYS)
+    if not quote:
+        return ""
+    entity = _first(value, ("entity",))
+    page = _first(
+        value,
+        ("page_label", "page", "page_number", "anchor.page_label", "anchor.page", "anchor.page_number"),
+    )
+    section = _first(
+        value,
+        ("section", "section_title", "source_section", "anchor.section_title", "anchor.section"),
+    )
+    subsection = _first(
+        value,
+        ("subsection", "subsection_title", "anchor.subsection_title", "anchor.subsection"),
+    )
+    figure_ref = _first(value, ("figure_reference", "anchor.figure_reference"))
+    table_ref = _first(value, ("table_reference", "anchor.table_reference"))
+
+    if section and subsection and subsection != section:
+        section_text = f"{section} > {subsection}"
+    else:
+        section_text = section or subsection
+
+    location_parts: list[str] = []
+    if page:
+        location_parts.append(f"p. {page}")
+    if section_text:
+        location_parts.append(section_text)
+    if figure_ref:
+        location_parts.append(figure_ref)
+    if table_ref:
+        location_parts.append(table_ref)
+    location = ", ".join(location_parts)
+
+    if entity and location:
+        return f'{entity} ({location}): "{quote}"'
+    if location:
+        return f'{location}: "{quote}"'
+    if entity:
+        return f'{entity}: "{quote}"'
+    return f'"{quote}"'
+
+
 def _compose_text(value: Mapping[str, Any], spec: Mapping[str, Any], marked: bool) -> str:
     separator = str(spec.get("separator") or LIST_SEPARATOR)
     parts = []
@@ -174,6 +260,8 @@ def _mapping_text(value: Mapping[str, Any], spec: Mapping[str, Any] | None, mark
     # content is exactly one label and/or one identifier; anything more renders
     # every key so no undeclared content (e.g. candidate matches or a second
     # identifier) is dropped from a cell.
+    if _is_evidence_record(value):
+        return _evidence_record_text(value)
     present = {key for key, item in value.items() if not _is_empty(item)}
     if (
         present

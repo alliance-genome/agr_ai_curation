@@ -1700,8 +1700,10 @@ async def test_evidence_requirement_defaults_repairs_and_rendered_files(output_f
         for cell, quotes in zip(cells, expected_quotes):
             assert {quote for quote in all_quotes if quote in cell} == set(quotes)
         assert cells[1] == ""
-        assert "page: 2" in cells[0] and "page: 3" in cells[0]
-        assert "page: 4" in cells[2]
+        assert 'p. 2: "First gene evidence"' in cells[0]
+        assert 'p. 3: "Second supporting passage"' in cells[0]
+        assert 'p. 4: "MAPK evidence"' in cells[2]
+        assert "evidence_record_id" not in cells[0]
         return
     assert len(rows) == 3
     assert [[(record["verified_quote"], record["page"]) for record in row] for row in records] == [

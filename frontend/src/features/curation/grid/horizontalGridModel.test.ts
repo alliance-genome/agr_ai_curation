@@ -2485,5 +2485,77 @@ describe('buildHorizontalGridModel', () => {
         'Second author could not be verified',
       ])
     })
+
+    it('renders boolean grid cells using metadata.display.value_labels while preserving raw boolean values', () => {
+      const valueLabels = {
+        false: 'Has data (Positive)',
+        true: 'No data (Negative)',
+      }
+      const positiveCandidate = candidate({
+        id: 'cand-pos',
+        objectId: 'obj-pos',
+        order: 0,
+        fields: [
+          {
+            ...draftField({
+              fieldKey: 'status_flag',
+              label: 'Topic data status',
+              order: 0,
+              value: false,
+            }),
+            field_type: 'boolean',
+            metadata: {
+              source_field_path: 'status_flag',
+              field_metadata: {
+                display: { value_labels: valueLabels },
+              },
+            },
+          },
+        ],
+      })
+      const negativeCandidate = candidate({
+        id: 'cand-neg',
+        objectId: 'obj-neg',
+        order: 1,
+        fields: [
+          {
+            ...draftField({
+              fieldKey: 'status_flag',
+              label: 'Topic data status',
+              order: 0,
+              value: true,
+            }),
+            field_type: 'boolean',
+            metadata: {
+              source_field_path: 'status_flag',
+            },
+          },
+        ],
+      })
+
+      const positiveRow = reviewRowWithFields('obj-pos', [{ path: 'status_flag', resolution: null }])
+      const negativeRow = reviewRowWithFields('obj-neg', [{ path: 'status_flag', resolution: null }])
+      // Simulate an older persisted draft whose reviewRow carries the fresh pack display metadata.
+      ;(negativeRow.metadata.workspace_fields as Array<Record<string, unknown>>)[0]!.metadata = {
+        display: { value_labels: valueLabels },
+      }
+
+      const model = buildHorizontalGridModel({
+        candidates: [positiveCandidate, negativeCandidate],
+        envelopeReviewRows: [
+          workspaceRow({ candidate: positiveCandidate, row: positiveRow }),
+          workspaceRow({ candidate: negativeCandidate, row: negativeRow }),
+        ],
+      })
+
+      expect(model.rows[0]!.cells[0]).toMatchObject({
+        value: false,
+        displayText: 'Has data (Positive)',
+      })
+      expect(model.rows[1]!.cells[0]).toMatchObject({
+        value: true,
+        displayText: 'No data (Negative)',
+      })
+    })
   })
 })

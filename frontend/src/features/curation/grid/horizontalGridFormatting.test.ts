@@ -24,4 +24,12 @@ describe('horizontal grid formatting', () => {
       curator_override: { ...value.curator_override!, actor_display_name: 'Pat Curator' },
     })).toBe('Curator override by Pat Curator on 2026-09-23 20:00 UTC')
   })
+
+  it('applies declared value_labels to boolean values while keeping fallback text without them', () => {
+    const labels = { false: 'Has data (Positive)', true: 'No data (Negative)' }
+    expect(formatHorizontalGridValue(false, labels)).toBe('Has data (Positive)')
+    expect(formatHorizontalGridValue(true, labels)).toBe('No data (Negative)')
+    expect(formatHorizontalGridValue(false)).toBe('false')
+    expect(formatHorizontalGridValue(true)).toBe('true')
+  })
 })

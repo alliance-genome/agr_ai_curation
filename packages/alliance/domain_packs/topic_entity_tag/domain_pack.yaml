@@ -93,11 +93,17 @@ object_definitions:
           exported: false
       - field_path: negated
         field_type: boolean
-        display_name: Negated (no data for this topic)
+        display_name: Topic data status
         required: true
-        description: False means the paper has data for this topic. True means it does not.
+        description: >-
+          Whether the paper has data for this topic. "Has data (Positive)" maps to
+          ABC negated=false; "No data (Negative)" maps to ABC negated=true.
         metadata:
           editable: true
+          display:
+            value_labels:
+              "false": Has data (Positive)
+              "true": No data (Negative)
       - field_path: rationale
         field_type: string
         display_name: Rationale

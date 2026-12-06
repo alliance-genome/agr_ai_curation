@@ -859,7 +859,7 @@ class DomainPackValidatorBindings(DomainPackMetadataBaseModel):
 
 _DISPLAY_ROLES = ("label", "id", "state", "mention")
 _DISPLAY_KEYS = frozenset(
-    {*_DISPLAY_ROLES, "resolved_states", "compose", "separator", "validated", "benchmark_id"}
+    {*_DISPLAY_ROLES, "resolved_states", "compose", "separator", "validated", "benchmark_id", "value_labels"}
 )
 
 
@@ -867,7 +867,9 @@ def _validate_display_spec(display: Any, where: str) -> None:
     """A ``metadata.display`` declaration (see ``src.lib.flows.value_display``).
 
     Roles are single leaf paths, never fallback lists; ``compose`` joins
-    declared parts and cannot be mixed with roles. A ``mention`` role declares
+    declared parts and cannot be mixed with roles; ``value_labels`` maps
+    scalar values (such as boolean ``"false"``/``"true"`` or controlled
+    vocabulary codes) to human-readable labels. A ``mention`` role declares
     a resolvable value (``src.lib.domain_packs.resolvable_values``): its
     mention, label and id are keys of the value itself, and its state is the
     contract's ``resolution_state``, so it takes no ``state`` role. An
@@ -881,6 +883,23 @@ def _validate_display_spec(display: Any, where: str) -> None:
     unknown = sorted(set(display) - _DISPLAY_KEYS)
     if unknown:
         raise ValueError(f"{where} has unknown display key(s): {', '.join(unknown)}")
+    if "value_labels" in display:
+        extra = sorted(set(display) - {"value_labels"})
+        if extra:
+            raise ValueError(
+                f"{where}.value_labels cannot be combined with {', '.join(extra)}"
+            )
+        labels = display["value_labels"]
+        if not isinstance(labels, dict) or not labels:
+            raise ValueError(f"{where}.value_labels must be a non-empty mapping")
+        for raw_key, raw_label in labels.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise ValueError(f"{where}.value_labels keys must be non-empty strings")
+            if not isinstance(raw_label, str) or not raw_label.strip():
+                raise ValueError(
+                    f"{where}.value_labels[{raw_key!r}] must be a non-empty string"
+                )
+        return
     for role in _DISPLAY_ROLES:
         if role in display and not (isinstance(display[role], str) and display[role].strip()):
             raise ValueError(

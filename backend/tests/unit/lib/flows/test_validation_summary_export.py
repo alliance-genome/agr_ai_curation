@@ -88,8 +88,9 @@ def test_same_source_only_and_no_row_expansion():
     assert len(result.rows) == 4
     assert [row["id"] for row in result.rows] == ["MGI:3716464", "", "", ""]
     assert result.rows[0]["paper_hint"] == "RRID:MGI:5487397"
-    # One evidence record, rendered as display text for this CSV projection.
-    assert result.rows[0]["evidence"] == 'evidence_record_id: ev-1; verified_quote: quote, "text"\nline'
+    # One evidence record, rendered as concise display text for this CSV projection
+    # without internal provenance keys.
+    assert result.rows[0]["evidence"] == '"quote, "text"\nline"'
     assert result.rows[2]["source"] == "result-1"
 
 

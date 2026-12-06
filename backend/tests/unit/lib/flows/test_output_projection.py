@@ -3154,3 +3154,55 @@ def test_compound_flow_column_projects_each_evidence_record(monkeypatch):
     ]
     assert file_pages and all(page == 1 for page in file_pages)
     assert [rec["page"] for rec in records] == [1, 1, 1]
+
+
+def test_step_level_evidence_linked_via_object_evidence_record_ids_emits_no_warning():
+    step = _completed_domain_source_step(
+        step=1,
+        agent_id="gene_expression_topic_tag",
+        adapter_key="agr.alliance.topic_entity_tag",
+        object_type="topic_entity_tag",
+        object_id="topic-entity-tag-1",
+        payload={"topic": "ATP:0000041", "negated": False, "rationale": "Positive evidence."},
+    )
+    envelope = step["candidate"].payload_json
+    evidence = [
+        {"evidence_record_id": f"ev-{i}", "verified_quote": f"Quote {i}.", "page": i + 1}
+        for i in range(1, 4)
+    ]
+    envelope["extracted_objects"][0]["evidence_record_ids"] = ["ev-1", "ev-2", "ev-3"]
+    envelope["metadata"] = {"evidence_records": evidence}
+    # Runtime attaches the same step-level evidence records without a redundant object_ref key.
+    step["evidence_records"] = [dict(rec) for rec in evidence]
+
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step],
+        flow_name="Topic Tag Flow",
+        output_format="chat",
+    )
+
+    assert not any("empty object refs" in warning for warning in bundle.warnings)
+    evidence_rows = bundle.rows_for_source("evidence")
+    assert len(evidence_rows) == 3
+    assert all(row["object.object_id"] == "topic-entity-tag-1" for row in evidence_rows)
+
+
+def test_step_level_evidence_shared_across_multiple_objects_emits_no_false_warning():
+    step = _completed_domain_step()
+    for obj in step["candidate"].payload_json["extracted_objects"]:
+        obj.pop("evidence", None)
+        obj["evidence_record_ids"] = ["ev-shared"]
+    step["evidence_records"] = [
+        {"evidence_record_id": "ev-shared", "verified_quote": "Shared quote.", "page": 2},
+    ]
+
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step],
+        flow_name="Shared Evidence Flow",
+    )
+
+    assert not any("empty object refs" in warning for warning in bundle.warnings)
+    evidence_rows = bundle.rows_for_source("evidence")
+    assert len(evidence_rows) == 1
+    assert evidence_rows[0]["evidence.evidence_record_id"] == "ev-shared"
+    assert evidence_rows[0]["object.object_id"] == ""

@@ -18,7 +18,9 @@ import {
   CurieChipFieldValue,
   DivergenceFieldValue,
   EvidenceLocatorFieldValue,
+  formatValueWithLabels,
   resolveRenderAs,
+  resolveValueLabelsFromMetadata,
   SubTableFieldValue,
 } from './fieldRenderers'
 
@@ -162,6 +164,7 @@ function resolveFieldOptions(
 ): ResolvedFieldOption[] {
   if (field.field_type === 'boolean') {
     const options: ResolvedFieldOption[] = []
+    const valueLabels = resolveValueLabelsFromMetadata(field.metadata)
 
     if (!field.required || currentValue === null || currentValue === undefined) {
       options.push({
@@ -171,18 +174,23 @@ function resolveFieldOptions(
       })
     }
 
-    options.push(
-      {
-        key: 'true',
-        label: 'True',
-        value: true,
-      },
-      {
-        key: 'false',
-        label: 'False',
-        value: false,
-      },
-    )
+    const declaredOrder = valueLabels
+      ? Object.keys(valueLabels).filter((key): key is 'true' | 'false' => key === 'true' || key === 'false')
+      : []
+    const booleanOrder: Array<'true' | 'false'> = [...declaredOrder]
+    for (const key of ['true', 'false'] as const) {
+      if (!booleanOrder.includes(key)) {
+        booleanOrder.push(key)
+      }
+    }
+
+    for (const key of booleanOrder) {
+      options.push({
+        key,
+        label: valueLabels?.[key] ?? (key === 'true' ? 'True' : 'False'),
+        value: key === 'true',
+      })
+    }
 
     return options
   }
@@ -228,13 +236,17 @@ function renderDefaultInput({
 }: FieldRowInputProps): ReactNode {
   const renderAs = resolveRenderAs(field)
   const useReadOnlyPresentation = disabled
+  const valueLabels = resolveValueLabelsFromMetadata(field.metadata)
+  const readOnlyValue = useReadOnlyPresentation
+    ? (formatValueWithLabels(value, valueLabels) ?? value)
+    : value
 
   if (useReadOnlyPresentation && renderAs === 'chip') {
-    return <ChipFieldValue value={value} />
+    return <ChipFieldValue value={readOnlyValue} />
   }
 
   if (useReadOnlyPresentation && (renderAs === 'curie-chip' || renderAs === 'term-chip')) {
-    return <CurieChipFieldValue value={value} />
+    return <CurieChipFieldValue value={readOnlyValue} />
   }
 
   if (useReadOnlyPresentation && renderAs === 'sub-table') {
@@ -246,7 +258,7 @@ function renderDefaultInput({
   }
 
   if (useReadOnlyPresentation && renderAs === 'notes') {
-    return renderNotesValue(value)
+    return renderNotesValue(readOnlyValue)
   }
 
   const options = resolveFieldOptions(field, value)
@@ -373,7 +385,7 @@ function renderDefaultInput({
       placeholder={placeholder}
       size="small"
       sx={fieldInputSx}
-      value={normalizeFieldTextValue(value)}
+      value={normalizeFieldTextValue(readOnlyValue)}
       slotProps={{
         htmlInput: {
           'aria-label': ariaLabel,

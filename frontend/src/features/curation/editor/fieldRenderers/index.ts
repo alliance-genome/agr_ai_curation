@@ -31,6 +31,49 @@ export function fieldHints(field: Pick<CurationDraftField, 'metadata'>): Record<
     : {}
 }
 
+export function resolveValueLabelsFromMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): Record<string, string> | null {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return null
+  }
+  const nested = metadata.field_metadata
+  const nestedDisplay =
+    nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? (nested as Record<string, unknown>).display
+      : undefined
+  const rawDisplay = nestedDisplay ?? metadata.display
+  if (!rawDisplay || typeof rawDisplay !== 'object' || Array.isArray(rawDisplay)) {
+    return null
+  }
+  const rawLabels = (rawDisplay as Record<string, unknown>).value_labels
+  if (!rawLabels || typeof rawLabels !== 'object' || Array.isArray(rawLabels)) {
+    return null
+  }
+  const entries = Object.entries(rawLabels as Record<string, unknown>).filter(
+    (entry): entry is [string, string] =>
+      entry[0].trim().length > 0 && typeof entry[1] === 'string' && entry[1].trim().length > 0,
+  )
+  return entries.length > 0 ? Object.fromEntries(entries) : null
+}
+
+export function formatValueWithLabels(
+  value: unknown,
+  valueLabels: Record<string, string> | null | undefined,
+): string | null {
+  if (!valueLabels || value === null || value === undefined) {
+    return null
+  }
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    const key = String(value)
+    return Object.prototype.hasOwnProperty.call(valueLabels, key) ? valueLabels[key] : null
+  }
+  if (typeof value === 'string') {
+    return Object.prototype.hasOwnProperty.call(valueLabels, value) ? valueLabels[value] : null
+  }
+  return null
+}
+
 export function resolveRenderAs(field: Pick<CurationDraftField, 'metadata' | 'field_type'>): RenderAs {
   const hint = fieldHints(field).render_as
 

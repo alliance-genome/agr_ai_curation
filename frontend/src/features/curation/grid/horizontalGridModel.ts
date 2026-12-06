@@ -3,7 +3,10 @@ import {
   type CurationAdapterFieldLayoutEntry,
 } from '@/features/curation/adapters'
 import { fieldState, type FieldStateKind } from '@/features/curation/editor/fieldState'
-import { resolveRenderAs } from '@/features/curation/editor/fieldRenderers'
+import {
+  resolveRenderAs,
+  resolveValueLabelsFromMetadata,
+} from '@/features/curation/editor/fieldRenderers'
 import type {
   CurationCandidate,
   CurationCandidateSource,
@@ -705,10 +708,21 @@ function resolutionsByFieldPath(
   return resolutions
 }
 
+function reviewRowFieldsByPath(
+  reviewRow: DomainEnvelopeReviewRow | null,
+): Map<string, DomainEnvelopeReviewRowSummaryField> {
+  const fieldsByPath = new Map<string, DomainEnvelopeReviewRowSummaryField>()
+  for (const field of reviewRow ? reviewRowFields(reviewRow) : []) {
+    fieldsByPath.set(field.field_path, field)
+  }
+  return fieldsByPath
+}
+
 function cellDisplayText(
   field: CurationDraftField | null,
   resolution: DomainEnvelopeReviewFieldResolution | null,
   comparison: HorizontalGridExtractorComparison | null,
+  reviewRowField: DomainEnvelopeReviewRowSummaryField | null = null,
 ): string | null {
   if (!field) {
     return null
@@ -721,7 +735,10 @@ function cellDisplayText(
   if (comparison?.outcome === 'unresolved') {
     return HORIZONTAL_GRID_UNRESOLVED_TEXT
   }
-  return formatHorizontalGridValue(field.value)
+  const valueLabels =
+    resolveValueLabelsFromMetadata(field.metadata)
+    ?? resolveValueLabelsFromMetadata(reviewRowField?.metadata)
+  return formatHorizontalGridValue(field.value, valueLabels)
 }
 
 function overriddenValues(
@@ -800,6 +817,7 @@ function projectRow(
   const projectedFieldsByPath = new Map(
     [...fieldsByPath.entries()].filter(([, field]) => isGridCellField(row, field)),
   )
+  const reviewRowFieldsMap = reviewRowFieldsByPath(row.reviewRow)
   const evidence = [...row.evidenceAnchors].sort(compareEvidence)
   const validationSummaries = [...row.validationSummaries].sort(compareValidationSummaries)
   const columnFieldPaths = new Set(
@@ -914,7 +932,12 @@ function projectRow(
       fieldPath,
       hasField: field !== null,
       value: field?.value ?? null,
-      displayText: cellDisplayText(field, resolution, comparison),
+      displayText: cellDisplayText(
+        field,
+        resolution,
+        comparison,
+        reviewRowFieldsMap.get(fieldPath) ?? null,
+      ),
       resolution,
       resolutionDetails: [],
       resolutionLinesId: null,

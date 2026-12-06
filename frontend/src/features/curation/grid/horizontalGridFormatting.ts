@@ -1,4 +1,5 @@
 import type { DomainEnvelopeReviewResolvedValue } from '@/features/curation/types'
+import { formatValueWithLabels } from '@/features/curation/editor/fieldRenderers'
 
 // The cell text for a value no validator resolved (ALL-1283). The paper
 // wording is shown on its own labelled line, never in its place.
@@ -119,9 +120,17 @@ function formatNested(value: unknown): string | null {
 }
 
 /** Readable cell text for a stored value; objects never render as JSON. */
-export function formatHorizontalGridValue(value: unknown): string | null {
+export function formatHorizontalGridValue(
+  value: unknown,
+  valueLabels?: Record<string, string> | null,
+): string | null {
   if (value === null || value === undefined || value === '') {
     return null
+  }
+
+  const labeledValue = formatValueWithLabels(value, valueLabels)
+  if (labeledValue !== null) {
+    return labeledValue
   }
 
   if (typeof value === 'string') {
@@ -137,7 +146,9 @@ export function formatHorizontalGridValue(value: unknown): string | null {
     // record boundaries stay visible.
     const separator = value.some((item) => isRecord(item) || Array.isArray(item)) ? ' | ' : '; '
     const parts = value.flatMap((item) => {
-      const text = Array.isArray(item) ? formatNested(item) : formatHorizontalGridValue(item)
+      const text = Array.isArray(item)
+        ? formatNested(item)
+        : formatHorizontalGridValue(item, isRecord(item) ? null : valueLabels)
       return text === null ? [] : [text]
     })
     return parts.length > 0 ? parts.join(separator) : null

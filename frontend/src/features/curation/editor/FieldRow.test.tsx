@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { ThemeProvider } from '@mui/material/styles'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -257,5 +257,93 @@ describe('FieldRow', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Use adapter input' }))
 
     expect(onChange).toHaveBeenCalledWith('adapter-value')
+  })
+
+  it('renders boolean fields with display.value_labels in declared order and emits exact booleans', () => {
+    const { onChange } = renderFieldRow({
+      field: createField({
+        field_key: 'status_flag',
+        label: 'Topic data status',
+        field_type: 'boolean',
+        required: true,
+        value: false,
+        seed_value: false,
+        metadata: {
+          field_metadata: {
+            display: {
+              value_labels: {
+                false: 'Has data (Positive)',
+                true: 'No data (Negative)',
+              },
+            },
+          },
+        },
+      }),
+      value: false,
+    })
+
+    const combobox = screen.getByRole('combobox')
+    expect(combobox).toHaveTextContent('Has data (Positive)')
+
+    fireEvent.mouseDown(combobox)
+    const listbox = screen.getByRole('listbox')
+    const optionTexts = within(listbox)
+      .getAllByRole('option')
+      .map((option) => option.textContent)
+    expect(optionTexts).toEqual(['Has data (Positive)', 'No data (Negative)'])
+
+    fireEvent.click(within(listbox).getByRole('option', { name: 'No data (Negative)' }))
+    expect(onChange).toHaveBeenCalledWith(true)
+  })
+
+  it('renders read-only boolean fields using direct display.value_labels metadata', () => {
+    renderFieldRow({
+      field: createField({
+        field_key: 'status_flag',
+        label: 'Topic data status',
+        field_type: 'boolean',
+        required: true,
+        read_only: true,
+        value: true,
+        seed_value: true,
+        metadata: {
+          display: {
+            value_labels: {
+              false: 'Has data (Positive)',
+              true: 'No data (Negative)',
+            },
+          },
+        },
+      }),
+      value: true,
+    })
+
+    expect(screen.getByRole('combobox')).toHaveTextContent('No data (Negative)')
+  })
+
+  it('keeps default True/False labels for boolean fields without value_labels', () => {
+    const { onChange } = renderFieldRow({
+      field: createField({
+        field_key: 'plain_flag',
+        label: 'Plain flag',
+        field_type: 'boolean',
+        required: true,
+        value: true,
+        seed_value: true,
+      }),
+      value: true,
+    })
+
+    const combobox = screen.getByRole('combobox')
+    expect(combobox).toHaveTextContent('True')
+
+    fireEvent.mouseDown(combobox)
+    const listbox = screen.getByRole('listbox')
+    expect(
+      within(listbox).getAllByRole('option').map((option) => option.textContent),
+    ).toEqual(['True', 'False'])
+
+    fireEvent.click(within(listbox).getByRole('option', { name: 'False' }))
+    expect(onChange).toHaveBeenCalledWith(false)
   })
 })
