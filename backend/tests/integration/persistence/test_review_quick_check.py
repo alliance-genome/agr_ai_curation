@@ -754,9 +754,9 @@ async def test_earlier_clean_accept_with_empty_reason_never_emits_dangling_prefi
             {"handle": second_handle, "action": "defer", "reason": "Checking second code."},
         ],
     )
+    envelope = checkpoint().envelope
     with store.SessionLocal() as db:
         manifest = selections.manifest_in_transaction(db, item.scope, item.aid, episode_id=item.ep)
-        envelope = checkpoint().envelope
         records_map = {
             obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
             for obj in envelope.extracted_objects
@@ -783,9 +783,9 @@ async def test_earlier_clean_accept_with_empty_reason_never_emits_dangling_prefi
             }
         ],
     )
+    envelope = checkpoint().envelope
     with store.SessionLocal() as db:
         manifest = selections.manifest_in_transaction(db, item.scope, item.aid, episode_id=item.ep)
-        envelope = checkpoint().envelope
         records_map = {
             obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
             for obj in envelope.extracted_objects
@@ -878,22 +878,27 @@ def test_pin_review_packet_checks_live_admission_and_writes_no_unused_packet_fac
 
     monkeypatch.setenv("VALIDATION_REVIEW_DEADLINE_SECONDS", "10")
     _, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
-    # Mark started_at on the admitted episode via a reservation, then expire the clock.
-    with store.SessionLocal.begin() as db:
+    # On an extraction-only episode with deadline_seconds configured and started_at unset,
+    # pinning an active packet starts the episode clock and returns remaining deadline seconds.
+    pinned = reads.pin_review_packet(scope, episode, with_deadline=True)
+    assert pinned is not None
+    _, _, remaining = pinned
+    assert remaining is not None and 0 < remaining <= 10.0
+    with store.SessionLocal() as db:
         ep = db.get(ValidationReviewEpisode, episode)
-        assert ep is not None
-        ep.started_at = admission.now() - timedelta(seconds=60)
-    before = _fact_count(artifact)
+        assert ep is not None and ep.started_at is not None
 
-    # Expired episode returns None without persisting any packet fact.
-    assert reads.pin_review_packet(scope, episode) is None
+    # Expire the episode clock: returns None without persisting any new packet fact.
+    real_now = admission.now
+    monkeypatch.setattr(admission, "now", lambda: real_now() + timedelta(seconds=60))
+    before = _fact_count(artifact)
+    assert reads.pin_review_packet(scope, episode, with_deadline=True) is None
     assert _fact_count(artifact) == before
 
-    # Advance clock back inside deadline; document retirement also returns None without writing a packet fact.
+    # Restore clock inside deadline; document retirement also returns None without writing a packet fact.
     from uuid import UUID
 
-    real_now = admission.now
-    monkeypatch.setattr(admission, "now", lambda: real_now() - timedelta(seconds=55))
+    monkeypatch.setattr(admission, "now", real_now)
     with store.SessionLocal.begin() as db:
         store.retire_document_history(db, UUID(scope.document_id))
     before_retire = _fact_count(artifact)

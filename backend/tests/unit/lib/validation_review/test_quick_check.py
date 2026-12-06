@@ -1436,3 +1436,92 @@ async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilitie
     assert payload["routes"]["strict"]["skip"] == 0
     assert all(row["applied_route"] == "sol" for row in payload["records"])
     assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dup_kind", ["question_name", "choice_value"])
+async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
+    dup_kind, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    record_spy = Mock(side_effect=AssertionError("must not auto-accept with duplicate entries"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    class _DupClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, path, *, cast_to, body):
+            answers = _answers(body["questions"])
+            if dup_kind == "question_name":
+                # A refusal followed by a favorable answer for the same question name must fail.
+                target_name = next(a["name"] for a in answers if a["name"].startswith("scope_lenient__"))
+                answers.insert(0, {"type": "refusal", "name": target_name})
+            else:
+                # Duplicate "accept" probability entry within one choice answer must fail.
+                choice_answer = next(a for a in answers if a["type"] == "choice")
+                choice_answer["probabilities"].insert(0, {"value": "accept", "probability": 0.05})
+            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _DupClient)
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    record_spy.assert_not_called()
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["error"] == {"type": "QuickCheckResponseError"}
+    assert payload["routes"]["strict"]["skip"] == 0
+    assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_propagates_episode_deadline_expiry_as_review_stopped(captured, monkeypatch):
+    from src.lib.validation_review import reads
+    from src.lib.validation_review.admission import ReviewStopped
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    # 0.02s remaining episode deadline.
+    monkeypatch.setattr(
+        reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), 0.02)
+    )
+
+    class _SlowClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _SlowClient)
+
+    with pytest.raises(ReviewStopped, match="expired"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(),
+            advance_work=AsyncMock(),
+        )
+
+    assert captured.reports == []
+    assert captured.events == []

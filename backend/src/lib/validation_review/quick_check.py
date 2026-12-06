@@ -610,7 +610,10 @@ def _parse_answers(call, payloads):
         for answer in payload["answers"]:
             if not isinstance(answer, dict) or not isinstance(answer.get("name"), str):
                 raise QuickCheckResponseError("Decisions answer has no name")
-            returned[answer["name"]] = answer
+            name = answer["name"]
+            if name in returned:
+                raise QuickCheckResponseError("Decisions response has duplicate answer name")
+            returned[name] = answer
     answers, refused, missing = {}, [], []
     for question, label, key, index in call.asked:
         answer = returned.get(question["name"])
@@ -626,11 +629,14 @@ def _parse_answers(call, payloads):
             raw_probs = answer.get("probabilities")
             if not isinstance(raw_probs, list):
                 raise QuickCheckResponseError("Decisions choice answer has invalid probabilities list")
-            probabilities = {
-                item.get("value"): _valid_probability(item.get("probability"))
-                for item in raw_probs
-                if isinstance(item, dict)
-            }
+            probabilities = {}
+            for item in raw_probs:
+                if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+                    raise QuickCheckResponseError("Decisions choice entry has no value")
+                choice_value = item["value"]
+                if choice_value in probabilities:
+                    raise QuickCheckResponseError("Decisions choice answer has duplicate choice value")
+                probabilities[choice_value] = _valid_probability(item.get("probability"))
             if not all(probabilities.get(choice["value"]) is not None for choice in question["choices"]):
                 raise QuickCheckResponseError("Decisions choice answer has invalid or missing probability")
             slot[key] = {choice["value"]: probabilities[choice["value"]] for choice in question["choices"]}
@@ -910,10 +916,16 @@ async def apply_strict_skip(
             reads.pin_review_packet,
             context.history_scope,
             context.episode_id,
+            with_deadline=True,
         )
         if pinned is None:
             return None
-        packet_id, body = pinned
+        if len(pinned) == 3:
+            packet_id, body, remaining_deadline = pinned
+        else:
+            packet_id, body = pinned
+            remaining_deadline = None
+        deadline_at = None if remaining_deadline is None else (perf_counter() + remaining_deadline)
         payload["packet_id"] = packet_id
         source, prepared, client = await asyncio.to_thread(
             _prepare_strict_skip, body, curator_request, record
@@ -930,7 +942,19 @@ async def apply_strict_skip(
             await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
             return None
         async with client:
-            outcomes = await run_check(prepared, client, cache_key=packet_id)
+            if deadline_at is not None:
+                remaining = deadline_at - perf_counter()
+                if remaining <= 0:
+                    raise ReviewStopped("expired")
+                try:
+                    outcomes = await asyncio.wait_for(
+                        run_check(prepared, client, cache_key=packet_id),
+                        timeout=remaining,
+                    )
+                except TimeoutError as error:
+                    raise ReviewStopped("expired") from error
+            else:
+                outcomes = await run_check(prepared, client, cache_key=packet_id)
         summary = await asyncio.to_thread(summarize, prepared, outcomes)
         if summary["status"] == "failed":
             for row in summary["records"]:

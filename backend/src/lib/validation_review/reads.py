@@ -788,13 +788,17 @@ def _pin_packet(db, scope, ep, episode_id, check_followup):
     return _store_packet(db, ep, _build_packet(db, scope, ep, episode_id, check_followup))
 
 
-def pin_review_packet(scope, episode_id) -> tuple[str, dict] | None:
+def pin_review_packet(scope, episode_id, *, with_deadline: bool = False):
     """Pin an open, live, unready review packet without recording a reviewer read.
 
-    Returns ``(packet_id, body)``, or ``None`` (without persisting a packet fact)
+    Returns ``(packet_id, body)`` (or ``(packet_id, body, remaining_deadline)``
+    when ``with_deadline=True``), or ``None`` (without persisting a packet fact)
     when the episode is not open, is retired/superseded/expired, is already
     ready, has no decidable handles, or belongs to a curator-requested workspace
-    round (``review_target_ids is not None``).
+    round (``review_target_ids is not None``). When an active packet is pinned
+    on an episode with ``deadline_seconds`` configured and ``started_at`` unset,
+    the episode clock starts here so the quick check is bounded by the same
+    deadline as review execution.
     """
     from datetime import timedelta
     from src.lib.validation_history.episodes import latest_effective_episode
@@ -811,7 +815,8 @@ def pin_review_packet(scope, episode_id) -> tuple[str, dict] | None:
         if latest is None or latest.id != ep.id:
             return None
         deadline = ep.policy.get("deadline_seconds")
-        if deadline is not None and ep.started_at and now() >= ep.started_at + timedelta(seconds=deadline):
+        current_time = now()
+        if deadline is not None and ep.started_at and current_time >= ep.started_at + timedelta(seconds=deadline):
             return None
         episode = store._fact(db, ep.artifact_id, episode_id, kind="review_episode")
         if effective_episode(db, episode).get("review_target_ids") is not None:
@@ -819,7 +824,18 @@ def pin_review_packet(scope, episode_id) -> tuple[str, dict] | None:
         body = _build_packet(db, scope, ep, episode_id, None)
         if body["ready"] or not body["handles"]:
             return None
+        remaining_deadline = None
+        if deadline is not None:
+            if ep.started_at is None:
+                ep.started_at = current_time
+                remaining_deadline = float(deadline)
+            else:
+                remaining_deadline = (ep.started_at + timedelta(seconds=deadline) - now()).total_seconds()
+                if remaining_deadline <= 0:
+                    return None
         fact = _store_packet(db, ep, body)
+        if with_deadline:
+            return fact.id, body, remaining_deadline
         return fact.id, body
 
 

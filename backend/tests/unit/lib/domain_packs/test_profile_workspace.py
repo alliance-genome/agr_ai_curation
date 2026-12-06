@@ -66,7 +66,7 @@ def test_prep_checks_live_profile_access_without_open_generic_fallback(example, 
 @pytest.mark.parametrize("available", [True, False])
 def test_manual_profile_candidate_uses_durable_envelope_and_mapped_validation(example, monkeypatch, available):
     monkeypatch.setattr("src.lib.agent_studio.custom_profile_validators.runtime_validator_user_id",
-                        lambda user_id: 1)
+                        lambda user_id, **_kw: 1)
     monkeypatch.setattr("src.lib.curation_workspace.session_mutation_service.load_envelope_candidates_for_patch",
                         lambda *args, **kwargs: [])
     from uuid import uuid4

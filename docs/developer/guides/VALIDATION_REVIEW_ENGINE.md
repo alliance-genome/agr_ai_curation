@@ -365,9 +365,12 @@ After committing, `adapter.advance(checkpoint)` runs to handle any `runs_after` 
 validators unlocked by those accepts. If `admission.status` reports `ready=True`,
 review completes immediately with `0` supervisor reviewer turns; otherwise supervisor
 review runs on whatever undecided records remain. Cancellation, paper-run budget
-exhaustion, and expected review stops propagate; any other error reports to Sentry,
-emits a failed `review_quick_check.strict_skip` trace event, and fails open to the
-full supervisor review. Clean `accept` decisions from the supervisor reviewer may also
+exhaustion, and expected review stops (including episode deadline expiry) propagate;
+any other pre-commit quick-check failure reports to Sentry, emits a failed
+`review_quick_check.strict_skip` trace event, and fails open to the full supervisor
+review. Once auto-accepts commit, post-commit errors (such as wave-2 advancement
+stops or status-read failures) propagate through the normal review-stop handler with
+those committed accepts retained rather than being swallowed as fail-open. Clean `accept` decisions from the supervisor reviewer may also
 omit `reason` (`null`) unless noting a caveat or applicability assessment; non-trivial
 decisions (`retire`, `reject`, `defer`, `acknowledge_failure`, `revoke`, and
 applicability `accept`) still require a concise, record-specific biologist reason.
