@@ -31,40 +31,43 @@ import {
   Paper,
   Typography,
   Button,
-  List,
-  ListItem,
-  ListItemIcon,
-  ListItemText,
+  ButtonBase,
   Divider,
   FormControl,
-  InputLabel,
   Select,
   MenuItem,
   Alert,
   LinearProgress,
-  Chip,
   IconButton,
   Tooltip,
   Snackbar,
   Menu,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TableRow,
+  CircularProgress,
 } from '@mui/material';
+import { alpha, useTheme, type Theme } from '@mui/material/styles';
 import {
   Description as DocumentIcon,
   PlayArrow as StartIcon,
   Stop as CancelIcon,
   Download as DownloadIcon,
-  CheckCircle as SuccessIcon,
-  Error as ErrorIcon,
-  Schedule as PendingIcon,
-  Refresh as ProcessingIcon,
   Add as AddIcon,
   MoreVert as MoreVertIcon,
   ContentCopy as ContentCopyIcon,
   RateReview as RateReviewIcon,
   InfoOutlined as InfoOutlinedIcon,
-  Block as SkippedIcon,
   ExpandMore as ExpandMoreIcon,
   ExpandLess as ExpandLessIcon,
+  Close as CloseIcon,
+  ReceiptLong as AuditLogIcon,
+  CheckCircleOutlined as ValidFlowIcon,
+  ErrorOutlined as InvalidFlowIcon,
+  SwapHoriz as ChangePapersIcon,
 } from '@mui/icons-material';
 import { useLocation, useNavigate } from 'react-router-dom';
 import AuditPanel from '../components/AuditPanel';
@@ -90,6 +93,13 @@ import {
   setAsidePlacement,
   setAsideViewButtonLabel,
 } from '@/features/curation/setAside/setAsideSummary';
+import {
+  getTactileButtonSx,
+  getTactileIconButtonSx,
+  tactileButtonSx,
+  tactileIconButtonSx,
+} from '../components/common/buttonStyles';
+import { MONO_FONT_FAMILY } from '../theme';
 
 // Valid audit event types that should be shown in the batch audit panel
 // NOTE: Excludes AGENT_THINKING because it emits per-token events that
@@ -449,10 +459,99 @@ interface SetupDocumentFilesState {
   error: string | null;
 }
 
+type StatusPillTone = 'neutral' | 'primary' | 'success' | 'warning' | 'error';
+
+const getStatusPillColors = (theme: Theme, tone: StatusPillTone) => {
+  const isDark = theme.palette.mode === 'dark';
+  if (tone === 'neutral') {
+    return {
+      dot: theme.palette.text.secondary,
+      text: theme.palette.text.secondary,
+      bg: alpha(theme.palette.text.primary, isDark ? 0.08 : 0.05),
+      border: theme.palette.divider,
+    };
+  }
+  const paletteColor = theme.palette[tone];
+  return {
+    dot: paletteColor.main,
+    text: isDark ? paletteColor.light : paletteColor.dark,
+    bg: alpha(paletteColor.main, isDark ? 0.14 : 0.1),
+    border: alpha(paletteColor.main, 0.3),
+  };
+};
+
+interface StatusPillProps {
+  tone: StatusPillTone;
+  label: string;
+  pulse?: boolean;
+  'data-testid'?: string;
+}
+
+const StatusPill: React.FC<StatusPillProps> = ({
+  tone,
+  label,
+  pulse = false,
+  'data-testid': dataTestId,
+}) => {
+  const theme = useTheme();
+  const colors = getStatusPillColors(theme, tone);
+
+  return (
+    <Box
+      component="span"
+      data-testid={dataTestId}
+      sx={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 0.75,
+        height: 24,
+        px: 1.25,
+        borderRadius: '999px',
+        border: `1px solid ${colors.border}`,
+        backgroundColor: colors.bg,
+        color: colors.text,
+        fontSize: '0.75rem',
+        fontWeight: 500,
+        lineHeight: 1,
+        whiteSpace: 'nowrap',
+        cursor: 'default',
+        userSelect: 'none',
+        flexShrink: 0,
+      }}
+    >
+      <Box
+        component="span"
+        aria-hidden
+        sx={{
+          width: 6,
+          height: 6,
+          borderRadius: '50%',
+          backgroundColor: colors.dot,
+          flexShrink: 0,
+          ...(pulse
+            ? {
+                '@keyframes batchStatusPulse': {
+                  '0%, 100%': { opacity: 1, transform: 'scale(1)' },
+                  '50%': { opacity: 0.45, transform: 'scale(0.85)' },
+                },
+                animation: 'batchStatusPulse 1.6s ease-in-out infinite',
+                '@media (prefers-reduced-motion: reduce)': {
+                  animation: 'none',
+                },
+              }
+            : {}),
+        }}
+      />
+      <span>{label}</span>
+    </Box>
+  );
+};
+
 interface BatchState {
   status: BatchStatus;
   documents: BatchDocument[];
   selectedFlowId: string | null;
+  selectedFlowName: string | null;
   flowValidation: { valid: boolean; errors: string[] } | null;
   completedCount: number;
   failedCount: number;
@@ -464,6 +563,7 @@ interface BatchState {
 }
 
 const BatchPage: React.FC = () => {
+  const theme = useTheme();
   const location = useLocation();
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -487,6 +587,7 @@ const BatchPage: React.FC = () => {
       set_aside: null,
     })),
     selectedFlowId: null,
+    selectedFlowName: null,
     flowValidation: null,
     completedCount: 0,
     failedCount: 0,
@@ -494,6 +595,16 @@ const BatchPage: React.FC = () => {
     reviewPendingCount: 0, reviewExhaustedCount: 0, interruptedCount: 0,
     totalCount: selectedDocuments.length,
   });
+
+  // Collapsible Audit Log right drawer: open by default while running, collapsed on Setup/Completed
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const prevBatchStatusRef = useRef<BatchStatus>(batchState.status);
+  useEffect(() => {
+    if (prevBatchStatusRef.current !== batchState.status) {
+      prevBatchStatusRef.current = batchState.status;
+      setAuditDrawerOpen(batchState.status === 'running');
+    }
+  }, [batchState.status]);
 
   // Keep latest hydrated documents available to SSE audit handlers without tearing down EventSource
   const batchDocumentsRef = useRef<BatchDocument[]>(batchState.documents);
@@ -503,6 +614,7 @@ const BatchPage: React.FC = () => {
   const [filesByDocId, setFilesByDocId] = useState<Record<string, SetupDocumentFilesState>>({});
   const [selectedFileIdsByDocId, setSelectedFileIdsByDocId] = useState<Record<string, string[]>>({});
   const [clearedBySupplementsOnlyDocIds, setClearedBySupplementsOnlyDocIds] = useState<Set<string>>(() => new Set());
+  const [activeReadingShortcut, setActiveReadingShortcut] = useState<BatchReadingShortcut | null>('all');
   const [isStartingBatch, setIsStartingBatch] = useState(false);
 
   // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
@@ -704,6 +816,7 @@ const BatchPage: React.FC = () => {
   }, [batchState.status, setupDocIdsKey, loadDocumentFiles]);
 
   const handleDocumentReadingChange = useCallback((docId: string, nextSelectedIds: string[]) => {
+    setActiveReadingShortcut(null);
     setSelectedFileIdsByDocId((prev) => ({
       ...prev,
       [docId]: nextSelectedIds,
@@ -730,6 +843,7 @@ const BatchPage: React.FC = () => {
       }
     }
 
+    setActiveReadingShortcut(shortcut);
     setSelectedFileIdsByDocId(nextSelections);
     setClearedBySupplementsOnlyDocIds(nextClearedBySupplementsOnly);
   }, [batchState.documents, filesByDocId]);
@@ -869,6 +983,7 @@ const BatchPage: React.FC = () => {
     setBatchState(prev => ({
       ...prev,
       selectedFlowId: flowId,
+      selectedFlowName: flows.find((f) => f.id === flowId)?.name ?? null,
       flowValidation: null,
     }));
 
@@ -1270,6 +1385,7 @@ const BatchPage: React.FC = () => {
             status: batch.status === 'pending' ? 'running' : batch.status,
             documents: batch.documents.map(mapBatchDocument),
             selectedFlowId: batch.flow_id,
+            selectedFlowName: batch.flow_name ?? runningBatch.flow_name ?? null,
             flowValidation: null,
             completedCount: batch.completed_documents,
             failedCount: batch.failed_documents,
@@ -1358,6 +1474,7 @@ const BatchPage: React.FC = () => {
         status: batch.status === 'pending' ? 'running' : batch.status,
         documents: mappedDocuments,
         selectedFlowId: batch.flow_id,
+        selectedFlowName: batch.flow_name ?? null,
         completedCount: batch.completed_documents,
         failedCount: batch.failed_documents,
         skippedCount: batch.skipped_documents,
@@ -1590,6 +1707,7 @@ const BatchPage: React.FC = () => {
         status: batch.status === 'pending' ? 'running' : batch.status,
         documents: batch.documents.map(mapBatchDocument),
         selectedFlowId: batch.flow_id,
+        selectedFlowName: batch.flow_name ?? recentBatches.find((b) => b.id === batchId)?.flow_name ?? null,
         flowValidation: null,
         completedCount: batch.completed_documents,
         failedCount: batch.failed_documents,
@@ -1619,47 +1737,17 @@ const BatchPage: React.FC = () => {
     }
   };
 
-  // Get status chip color for batch status
-  const getBatchStatusColor = (status: string): 'default' | 'primary' | 'success' | 'error' | 'warning' => {
-    switch (status) {
-      case 'completed':
-        return 'success';
-      case 'running':
-      case 'pending':
-        return 'primary';
-      case 'cancelled':
-        return 'warning';
-      default:
-        return 'default';
-    }
-  };
-
-  // Render document status icon
-  const getStatusIcon = (status: DocumentStatus) => {
-    switch (status) {
-      case 'completed':
-        return <SuccessIcon color="success" />;
-      case 'failed':
-        return <ErrorIcon color="error" />;
-      case 'skipped':
-        return <SkippedIcon color="disabled" />;
-      case 'review_pending':
-      case 'review_exhausted':
-      case 'interrupted':
-        return <PendingIcon color="warning" />;
-      case 'processing':
-        return <ProcessingIcon color="primary" sx={{ animation: 'spin 1s linear infinite' }} />;
-      default:
-        return <PendingIcon color="disabled" />;
-    }
-  };
-
   const reviewOutcomeLabel = (status: DocumentStatus): string | undefined => ({
     review_pending: 'Awaiting review — saved results retained',
     review_exhausted: 'Review limit reached — saved results retained',
     interrupted: 'Interrupted — saved results retained',
   } as Partial<Record<DocumentStatus, string>>)[status];
   const reviewedStopCount = batchState.reviewPendingCount + batchState.reviewExhaustedCount + batchState.interruptedCount;
+
+  const resolvedFlowName =
+    flows.find((f) => f.id === batchState.selectedFlowId)?.name
+    || batchState.selectedFlowName
+    || null;
 
   // Papers that finished with records the review set aside
   const setAsideDocuments = batchState.documents.filter(
@@ -1692,44 +1780,72 @@ const BatchPage: React.FC = () => {
       : []))
     : [];
 
+  const handleStartNewBatch = useCallback(() => {
+    invalidatePendingRecentBatchRequest();
+    setActiveBatchId(null);
+    setExpandedReadDocIds({});
+    setFilesByDocId({});
+    setSelectedFileIdsByDocId({});
+    setClearedBySupplementsOnlyDocIds(new Set());
+    setActiveReadingShortcut('all');
+    replaceAuditEvents([]);
+    setBatchState((prev) => ({
+      ...prev,
+      status: 'setup',
+      documents: [],
+      selectedFlowId: null,
+      selectedFlowName: null,
+      flowValidation: null,
+      completedCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      reviewPendingCount: 0,
+      reviewExhaustedCount: 0,
+      interruptedCount: 0,
+      totalCount: 0,
+    }));
+  }, [invalidatePendingRecentBatchRequest, replaceAuditEvents]);
+
   const renderSetAsideRowNotice = (doc: BatchDocument, summary: FlowSetAsideSummary) => {
     const leftOut = isLeftOutSomewhere(setAsidePlacement(summary));
+    const isDark = theme.palette.mode === 'dark';
     return (
-      <Box sx={{ mt: 0.5 }}>
-        {/* Right padding keeps the label clear of the row's action icons. */}
-        <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5, pr: 9, color: leftOut ? 'warning.main' : 'text.secondary' }}>
-          <InfoOutlinedIcon aria-hidden sx={{ fontSize: '0.95rem', mt: '2px' }} />
-          <Typography variant="caption" sx={{ fontWeight: leftOut ? 600 : 400 }}>
+      <Box sx={{ mt: 0.75, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1 }}>
+        <Box
+          sx={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 0.5,
+            color: leftOut
+              ? (isDark ? theme.palette.warning.light : theme.palette.warning.dark)
+              : 'text.secondary',
+          }}
+        >
+          <InfoOutlinedIcon aria-hidden sx={{ fontSize: 16, flexShrink: 0 }} />
+          <Typography variant="caption" sx={{ fontWeight: leftOut ? 600 : 400, lineHeight: 1.35 }}>
             {setAsideFinishedLabel(summary)}
           </Typography>
         </Box>
         <Button
+          type="button"
           size="small"
           variant={leftOut ? 'outlined' : 'text'}
           color={leftOut ? 'warning' : 'primary'}
           aria-label={`${summary.count === 1 ? 'View set-aside record' : 'View set-aside records'} for ${doc.title}`}
           onClick={() => openSetAsideViewer([doc])}
-          sx={{ mt: 0.5, ml: 2.25, py: 0, textTransform: 'none', whiteSpace: 'nowrap' }}
+          sx={{
+            minHeight: 24,
+            py: 0,
+            px: leftOut ? 1 : 0.5,
+            fontSize: '0.75rem',
+            whiteSpace: 'nowrap',
+          }}
         >
           {setAsideViewButtonLabel(summary)}
         </Button>
       </Box>
     );
   };
-
-  const renderSkippedRowSecondary = (doc: BatchDocument) => (
-    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mt: 0.25, pr: 4 }}>
-      <Chip
-        label="Skipped"
-        size="small"
-        variant="outlined"
-        sx={{ height: 20, fontSize: '0.7rem' }}
-      />
-      <Typography variant="caption" color="text.secondary">
-        {doc.skip_reason?.trim() || DEFAULT_BATCH_SKIP_REASON}
-      </Typography>
-    </Box>
-  );
 
   const renderFilesReadRowSection = (doc: BatchDocument) => {
     if (!canShowFilesReadProvenance(doc.status) || !Array.isArray(doc.files_read) || doc.files_read.length === 0) {
@@ -1738,7 +1854,7 @@ const BatchPage: React.FC = () => {
     const isExpanded = Boolean(expandedReadDocIds[doc.id]);
     const summaryLabel = formatFilesReadSummary(doc.files_read);
     return (
-      <Box sx={{ mt: 0.5, pr: 9 }}>
+      <Box>
         <Button
           type="button"
           size="small"
@@ -1746,18 +1862,21 @@ const BatchPage: React.FC = () => {
           color="inherit"
           aria-expanded={isExpanded}
           onClick={() => toggleExpandedFilesRead(doc.id)}
-          endIcon={isExpanded ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />}
+          endIcon={isExpanded ? <ExpandLessIcon sx={{ fontSize: 16 }} /> : <ExpandMoreIcon sx={{ fontSize: 16 }} />}
           sx={{
             p: 0,
             minWidth: 0,
-            minHeight: 0,
-            textTransform: 'none',
+            minHeight: 24,
             fontSize: '0.75rem',
-            fontWeight: 400,
+            fontWeight: 500,
             color: 'text.secondary',
             justifyContent: 'flex-start',
             textAlign: 'left',
             '& .MuiButton-endIcon': { ml: 0.25 },
+            '&:hover': {
+              color: 'text.primary',
+              backgroundColor: 'transparent',
+            },
           }}
         >
           {summaryLabel}
@@ -1767,7 +1886,7 @@ const BatchPage: React.FC = () => {
             component="ul"
             sx={{
               m: 0,
-              mt: 0.25,
+              mt: 0.5,
               pl: 2,
               listStyleType: 'disc',
             }}
@@ -1778,7 +1897,7 @@ const BatchPage: React.FC = () => {
                 component="li"
                 variant="caption"
                 color="text.secondary"
-                sx={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                sx={{ overflowWrap: 'anywhere', wordBreak: 'break-word', lineHeight: 1.4 }}
               >
                 {formatFileReadItemLabel(file)}
               </Typography>
@@ -1795,263 +1914,1248 @@ const BatchPage: React.FC = () => {
     ? (processedCount / batchState.totalCount) * 100
     : 0;
 
-  // Render setup panel (left side)
-  const renderSetupPanel = () => {
-    const shortcutsDisabled = batchState.documents.length === 0 || anyFilesLoading || anyFilesError || isStartingBatch;
-    const startDisabled =
-      !batchState.selectedFlowId
-      || !batchState.flowValidation?.valid
-      || batchState.documents.length === 0
-      || anyFilesLoading
-      || anyFilesError
-      || runnableDocumentCount === 0
-      || isStartingBatch;
+  const isSetup = batchState.status === 'setup';
+  const isRunning = batchState.status === 'running';
+  const isTerminal = batchState.status === 'completed' || batchState.status === 'cancelled';
+  const hasDownloadableFiles = batchState.documents.some(
+    (doc) => doc.status === 'completed' && doc.result_files.length > 0,
+  );
+  const shortcutsDisabled = batchState.documents.length === 0 || anyFilesLoading || anyFilesError || isStartingBatch;
+  const startDisabled =
+    !batchState.selectedFlowId
+    || !batchState.flowValidation?.valid
+    || batchState.documents.length === 0
+    || anyFilesLoading
+    || anyFilesError
+    || runnableDocumentCount === 0
+    || isStartingBatch;
+
+  const getHeaderStatusPill = (): { tone: StatusPillTone; label: string; pulse?: boolean } => {
+    if (isSetup) {
+      if (batchState.documents.length === 0) {
+        return { tone: 'neutral', label: 'No papers selected' };
+      }
+      const paperNoun = batchState.documents.length === 1 ? 'paper' : 'papers';
+      if (anyFilesError) {
+        return { tone: 'error', label: 'File error' };
+      }
+      if (!anyFilesLoading && runnableDocumentCount === 0) {
+        return { tone: 'warning', label: 'All skipped' };
+      }
+      if (startDisabled) {
+        const flowInvalid = Boolean(batchState.flowValidation && !batchState.flowValidation.valid);
+        return {
+          tone: flowInvalid ? 'error' : 'neutral',
+          label: `Setup · ${batchState.documents.length} ${paperNoun}`,
+        };
+      }
+      return {
+        tone: 'primary',
+        label: `Ready to run · ${batchState.documents.length} ${paperNoun}`,
+      };
+    }
+    if (isRunning) {
+      return {
+        tone: 'primary',
+        label: `Running · ${processedCount} / ${batchState.totalCount} done`,
+        pulse: true,
+      };
+    }
+    if (batchState.status === 'cancelled') {
+      return { tone: 'warning', label: 'Cancelled' };
+    }
+    const tone: StatusPillTone = batchState.failedCount > 0 && batchState.completedCount === 0
+      ? 'error'
+      : batchState.failedCount > 0 || reviewedStopCount > 0
+        ? 'warning'
+        : 'success';
+    return {
+      tone,
+      label: `Completed · ${batchState.completedCount} / ${batchState.totalCount} succeeded`,
+    };
+  };
+
+  const getRecentBatchPillProps = (status: BatchSummary['status']): { tone: StatusPillTone; label: string } => {
+    switch (status) {
+      case 'completed':
+        return { tone: 'success', label: 'Completed' };
+      case 'running':
+        return { tone: 'primary', label: 'Running' };
+      case 'pending':
+        return { tone: 'primary', label: 'Pending' };
+      case 'cancelled':
+        return { tone: 'warning', label: 'Cancelled' };
+      default:
+        return { tone: 'neutral', label: status };
+    }
+  };
+
+  const getDocumentStatusPill = (
+    doc: BatchDocument,
+    setupMeta?: { isFileLoading: boolean; fileError: string | null; skipWarning: string | null },
+  ): { tone: StatusPillTone; label: string; pulse?: boolean } => {
+    if (isSetup && setupMeta) {
+      if (setupMeta.isFileLoading) return { tone: 'neutral', label: 'Loading' };
+      if (setupMeta.fileError) return { tone: 'error', label: 'File error' };
+      if (setupMeta.skipWarning) return { tone: 'warning', label: 'Will skip' };
+      return { tone: 'neutral', label: 'Queued' };
+    }
+
+    switch (doc.status) {
+      case 'processing':
+        return { tone: 'primary', label: 'Running', pulse: true };
+      case 'completed':
+        return doc.output_status === 'partial'
+          ? { tone: 'warning', label: 'Partial' }
+          : { tone: 'success', label: 'Complete' };
+      case 'failed':
+        return { tone: 'error', label: 'Failed' };
+      case 'skipped':
+        return { tone: 'neutral', label: 'Skipped' };
+      case 'review_pending':
+        return { tone: 'warning', label: 'Awaiting review' };
+      case 'review_exhausted':
+        return { tone: 'warning', label: 'Review limit' };
+      case 'interrupted':
+        return { tone: 'warning', label: 'Interrupted' };
+      default:
+        return { tone: 'neutral', label: 'Queued' };
+    }
+  };
+
+  const headerPill = getHeaderStatusPill();
+  const isFlowInvalid = isSetup && Boolean(batchState.flowValidation && !batchState.flowValidation.valid);
+  const isFlowValid = isSetup && Boolean(batchState.flowValidation?.valid);
+
+  const hasActiveNotices = Boolean(
+    (isSetup && (flowLoadError || isFlowInvalid || anyFilesError))
+    || (isTerminal && setAsideDocuments.length > 1),
+  );
+
+  const readingScopeOptions: Array<{ key: BatchReadingShortcut; label: string }> = [
+    { key: 'all', label: 'All files' },
+    { key: 'main_only', label: 'Main only' },
+    { key: 'supplements_only', label: 'Supplements' },
+  ];
+
+  const renderDocumentOutputCell = (
+    doc: BatchDocument,
+    setupMeta?: { isFileLoading: boolean; fileError: string | null; skipWarning: string | null },
+  ) => {
+    if (isSetup && setupMeta) {
+      if (setupMeta.isFileLoading) {
+        return (
+          <Typography variant="caption" color="text.secondary">
+            Checking files…
+          </Typography>
+        );
+      }
+      if (setupMeta.fileError) {
+        return (
+          <Typography variant="caption" color="error">
+            Needs file retry
+          </Typography>
+        );
+      }
+      if (setupMeta.skipWarning) {
+        return (
+          <Typography variant="caption" color="text.secondary">
+            Skipped on run
+          </Typography>
+        );
+      }
+      return (
+        <Typography variant="caption" color="text.secondary">
+          Ready
+        </Typography>
+      );
+    }
+
+    if (doc.status === 'skipped') {
+      return (
+        <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+          {doc.skip_reason?.trim() || DEFAULT_BATCH_SKIP_REASON}
+        </Typography>
+      );
+    }
+
+    if (doc.status === 'processing') {
+      return (
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}>
+          <CircularProgress size={14} thickness={5} />
+          <Typography variant="body2" color="primary" sx={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+            Processing...
+          </Typography>
+        </Box>
+      );
+    }
+
+    if (doc.status === 'pending') {
+      return (
+        <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+          Waiting in queue
+        </Typography>
+      );
+    }
+
+    if (doc.status === 'failed') {
+      return (
+        <Typography
+          variant="body2"
+          sx={{
+            fontSize: '0.8125rem',
+            color: theme.palette.mode === 'dark' ? theme.palette.error.light : theme.palette.error.dark,
+            overflowWrap: 'anywhere',
+          }}
+        >
+          {doc.error_message || 'Processing failed'}
+        </Typography>
+      );
+    }
+
+    const retainedOutcome = reviewOutcomeLabel(doc.status);
+    if (retainedOutcome) {
+      return (
+        <Typography
+          variant="body2"
+          sx={{
+            fontSize: '0.8125rem',
+            color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark,
+          }}
+        >
+          {retainedOutcome}
+        </Typography>
+      );
+    }
+
+    const missingSummary = getMissingOutputSummary(doc);
+    const emptySummary = getEmptyOutputSummary(doc);
+    const filesSummary = doc.result_files.length > 0
+      ? `${doc.output_status === 'partial' ? 'Partial output · ' : ''}${doc.result_files
+        .map((resultFile) => `${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`)
+        .join(' · ')}${missingSummary ? ` · Missing: ${missingSummary}` : ''}${emptySummary ? ` · ${emptySummary}` : ''}`
+      : emptySummary || (missingSummary ? `Missing: ${missingSummary}` : '');
 
     return (
-      <Paper sx={{ p: 3, height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
-        <Typography variant="h6" gutterBottom>
-          Batch Setup
-        </Typography>
-
-        {/* Documents Section */}
-        <Box sx={{ mb: 2.5, flexShrink: 0 }}>
-          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
-            <Typography variant="subtitle2" sx={{
-              color: "text.secondary"
-            }}>
-              Documents ({batchState.documents.length} selected)
+      <Box>
+        {filesSummary ? (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+            <Typography
+              variant="body2"
+              color={doc.result_files.length > 0 ? 'text.primary' : 'text.secondary'}
+              sx={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}
+            >
+              {filesSummary}
             </Typography>
-            <Button size="small" onClick={handleChangeDocuments} disabled={isStartingBatch}>
-              Change
-            </Button>
+            {doc.result_files.map((resultFile) => (
+              <Tooltip
+                key={resultFile.file_id}
+                title={`Download ${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`}
+              >
+                <IconButton
+                  size="small"
+                  aria-label={`Download ${resultFile.filename}`}
+                  onClick={() => handleDownloadFile(resultFile)}
+                  sx={{
+                    ...getTactileIconButtonSx(theme),
+                    width: 26,
+                    height: 26,
+                    minHeight: 26,
+                  }}
+                >
+                  <DownloadIcon sx={{ fontSize: 16 }} />
+                </IconButton>
+              </Tooltip>
+            ))}
+          </Box>
+        ) : (
+          <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+            Finished
+          </Typography>
+        )}
+        {doc.set_aside && renderSetAsideRowNotice(doc, doc.set_aside)}
+      </Box>
+    );
+  };
+
+  const renderReadingCell = (
+    doc: BatchDocument,
+    setupMeta?: {
+      isFileLoading: boolean;
+      fileError: string | null;
+      readyFiles: ViewerFile[];
+      selectedIds: string[];
+      skipWarning: string | null;
+    },
+  ) => {
+    if (isSetup && setupMeta) {
+      return (
+        <Box>
+          {setupMeta.isFileLoading ? (
+            <Typography variant="caption" color="text.secondary">
+              Loading files…
+            </Typography>
+          ) : setupMeta.fileError ? (
+            <Box
+              role="alert"
+              sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}
+            >
+              <Typography variant="caption" color="error">
+                {setupMeta.fileError}
+              </Typography>
+              <Button
+                type="button"
+                size="small"
+                variant="text"
+                disabled={isStartingBatch}
+                onClick={() => void loadDocumentFiles(doc.document_id)}
+                sx={{ minWidth: 0, minHeight: 24, py: 0, px: 0.5, fontSize: '0.75rem' }}
+              >
+                Retry
+              </Button>
+            </Box>
+          ) : (
+            <FileReadingMenu
+              files={setupMeta.readyFiles}
+              selectedFileIds={setupMeta.selectedIds}
+              onChange={(nextIds) => handleDocumentReadingChange(doc.document_id, nextIds)}
+              disabled={isStartingBatch}
+              ariaLabel="Reading"
+              size="small"
+            />
+          )}
+          {setupMeta.skipWarning && (
+            <Typography
+              variant="caption"
+              sx={{
+                display: 'block',
+                mt: 0.5,
+                color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark,
+              }}
+            >
+              {setupMeta.skipWarning}
+            </Typography>
+          )}
+        </Box>
+      );
+    }
+
+    const provenanceSection = renderFilesReadRowSection(doc);
+    if (provenanceSection) {
+      return provenanceSection;
+    }
+
+    if (doc.status === 'skipped') {
+      return (
+        <Typography variant="caption" color="text.secondary">
+          0 files
+        </Typography>
+      );
+    }
+
+    if (Array.isArray(doc.selected_file_ids)) {
+      if (doc.selected_file_ids.length === 0) {
+        return (
+          <Typography variant="caption" color="text.secondary">
+            0 files
+          </Typography>
+        );
+      }
+      return (
+        <Typography variant="caption" color="text.secondary">
+          {doc.selected_file_ids.length} {doc.selected_file_ids.length === 1 ? 'file' : 'files'} selected
+        </Typography>
+      );
+    }
+
+    return (
+      <Typography variant="caption" color="text.secondary">
+        —
+      </Typography>
+    );
+  };
+
+  return (
+    <Box
+      sx={{
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        height: '100%',
+        minHeight: 0,
+        overflow: 'hidden',
+        bgcolor: 'background.default',
+      }}
+    >
+      {/* Row 1: Compact 54px Top Header Bar */}
+      <Box
+        component="header"
+        sx={{
+          minHeight: 54,
+          px: 2,
+          py: 1,
+          borderBottom: 1,
+          borderColor: 'divider',
+          bgcolor: 'background.paper',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1.5,
+          flexWrap: 'wrap',
+          flexShrink: 0,
+        }}
+      >
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, minWidth: 0 }}>
+          <Typography
+            variant="h6"
+            component="h1"
+            sx={{ fontWeight: 700, fontSize: '1.0625rem', lineHeight: 1.2, letterSpacing: '-0.01em' }}
+          >
+            Batch
+          </Typography>
+          <StatusPill
+            tone={headerPill.tone}
+            label={headerPill.label}
+            pulse={headerPill.pulse}
+            data-testid="batch-status-pill"
+          />
+        </Box>
+
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          {/* Compact Flow Selector + Validation Indicator */}
+          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
+            <FormControl
+              size="small"
+              error={isFlowInvalid}
+              sx={{ minWidth: 196, maxWidth: 260 }}
+            >
+              <Select
+                value={batchState.selectedFlowId || ''}
+                displayEmpty
+                onChange={(e) => handleFlowChange(e.target.value)}
+                disabled={!isSetup || loadingFlows || batchState.documents.length === 0 || isStartingBatch}
+                inputProps={{ 'aria-label': 'Curation flow' }}
+                renderValue={(selected) => {
+                  if (!selected) {
+                    return (
+                      <Typography component="span" variant="body2" color="text.secondary" noWrap sx={{ fontSize: '0.8125rem' }}>
+                        {loadingFlows ? 'Loading flows…' : 'Select a flow'}
+                      </Typography>
+                    );
+                  }
+                  const displayName =
+                    flows.find((f) => f.id === selected)?.name
+                    || batchState.selectedFlowName
+                    || 'Unknown flow';
+                  return (
+                    <Typography component="span" variant="body2" noWrap sx={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+                      {displayName}
+                    </Typography>
+                  );
+                }}
+                sx={{
+                  height: 30,
+                  borderRadius: '6px',
+                  fontSize: '0.8125rem',
+                  '& .MuiSelect-select': {
+                    py: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    height: '30px',
+                    boxSizing: 'border-box',
+                  },
+                }}
+              >
+                {batchState.selectedFlowId && !flows.some((flow) => flow.id === batchState.selectedFlowId) && (
+                  <MenuItem value={batchState.selectedFlowId}>
+                    {batchState.selectedFlowName || 'Unknown flow'}
+                  </MenuItem>
+                )}
+                {flows.map((flow) => (
+                  <MenuItem key={flow.id} value={flow.id}>
+                    {flow.name}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+
+            {isFlowValid && (
+              <Tooltip title="Valid: PDF input, file output" arrow>
+                <ValidFlowIcon
+                  aria-label="Valid: PDF input, file output"
+                  sx={{ fontSize: 18, color: 'success.main', flexShrink: 0 }}
+                />
+              </Tooltip>
+            )}
+            {isFlowInvalid && (
+              <Tooltip title={batchState.flowValidation?.errors.join(' · ') || 'Invalid flow'} arrow>
+                <InvalidFlowIcon
+                  aria-label="Flow validation warning"
+                  sx={{ fontSize: 18, color: 'error.main', flexShrink: 0 }}
+                />
+              </Tooltip>
+            )}
           </Box>
 
-          {batchState.documents.length === 0 ? (
-            <Alert severity="info" sx={{ mb: 2 }}>
-              No documents selected. Go to the Documents page to select documents for batch processing.
-              <Button
-                size="small"
-                startIcon={<AddIcon />}
-                onClick={handleChangeDocuments}
-                sx={{ mt: 1, display: 'block' }}
-              >
-                Select Documents
-              </Button>
-            </Alert>
-          ) : (
+          {/* Collapsible Audit Log Drawer Toggle */}
+          <Button
+            type="button"
+            variant="outlined"
+            size="small"
+            aria-expanded={auditDrawerOpen}
+            aria-controls="batch-audit-drawer"
+            onClick={() => setAuditDrawerOpen((prev) => !prev)}
+            startIcon={<AuditLogIcon sx={{ fontSize: 16 }} />}
+            sx={(t) => ({
+              ...getTactileButtonSx(t),
+              ...(auditDrawerOpen
+                ? {
+                    borderColor: alpha(t.palette.primary.main, 0.5),
+                    backgroundColor: alpha(t.palette.primary.main, t.palette.mode === 'dark' ? 0.16 : 0.08),
+                    color: t.palette.mode === 'dark' ? t.palette.primary.light : t.palette.primary.dark,
+                  }
+                : {}),
+            })}
+          >
+            <span>Audit Log</span>
+            <Box
+              component="span"
+              data-testid="audit-log-count"
+              sx={{
+                ml: 0.75,
+                px: 0.625,
+                minWidth: 18,
+                height: 18,
+                borderRadius: '999px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontFamily: MONO_FONT_FAMILY,
+                fontSize: '0.6875rem',
+                fontWeight: 600,
+                lineHeight: 1,
+                backgroundColor: isRunning || auditEvents.length > 0
+                  ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.14)
+                  : alpha(theme.palette.text.primary, theme.palette.mode === 'dark' ? 0.1 : 0.07),
+                color: isRunning || auditEvents.length > 0
+                  ? (theme.palette.mode === 'dark' ? theme.palette.primary.light : theme.palette.primary.dark)
+                  : theme.palette.text.secondary,
+              }}
+            >
+              {auditEvents.length}
+            </Box>
+          </Button>
+
+          {/* Header Action Hierarchy: 1 Primary CTA (+ 1 quiet secondary on Completed) */}
+          {isSetup && (
+            <Button
+              type="button"
+              variant="contained"
+              size="small"
+              startIcon={<StartIcon sx={{ fontSize: 18 }} />}
+              onClick={handleStartBatch}
+              disabled={startDisabled}
+            >
+              Run batch
+            </Button>
+          )}
+
+          {isRunning && (
+            <Button
+              type="button"
+              variant="outlined"
+              color="error"
+              size="small"
+              startIcon={<CancelIcon sx={{ fontSize: 18 }} />}
+              onClick={handleCancelBatch}
+            >
+              Cancel batch
+            </Button>
+          )}
+
+          {isTerminal && (
             <>
-              {/* Batch-wide Reading shortcuts */}
-              <Box sx={{ mb: 1.5 }}>
-                <Typography
-                  variant="caption"
-                  color="text.secondary"
-                  sx={{ display: 'block', fontWeight: 600, mb: 0.75 }}
-                >
-                  Set for all papers
-                </Typography>
-                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75 }}>
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="outlined"
-                    disabled={shortcutsDisabled}
-                    onClick={() => handleApplyReadingShortcut('all')}
-                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
-                  >
-                    All files
-                  </Button>
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="outlined"
-                    disabled={shortcutsDisabled}
-                    onClick={() => handleApplyReadingShortcut('main_only')}
-                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
-                  >
-                    Main paper only
-                  </Button>
-                  <Button
-                    type="button"
-                    size="small"
-                    variant="outlined"
-                    disabled={shortcutsDisabled}
-                    onClick={() => handleApplyReadingShortcut('supplements_only')}
-                    sx={{ textTransform: 'none', py: 0.25, px: 1, fontSize: '0.75rem' }}
-                  >
-                    Supplements only
-                  </Button>
-                </Box>
-                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
-                  Shortcuts tick the menus below.
-                </Typography>
-              </Box>
-
-              <Paper variant="outlined" sx={{ maxHeight: 280, overflow: 'auto' }}>
-                <List dense>
-                  {batchState.documents.map((doc) => {
-                    const fileState = filesByDocId[doc.document_id];
-                    const isFileLoading = !fileState || fileState.status === 'loading';
-                    const fileError = fileState?.status === 'error' ? fileState.error : null;
-                    const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
-                    const selectedIds = selectedFileIdsByDocId[doc.document_id] ?? [];
-                    const skipWarning = fileState?.status === 'ready'
-                      ? getSetupSkipWarning(
-                        readyFiles,
-                        selectedIds,
-                        clearedBySupplementsOnlyDocIds.has(doc.document_id),
-                      )
-                      : null;
-
-                    return (
-                      <ListItem
-                        key={doc.id}
-                        alignItems="flex-start"
-                        secondaryAction={
-                          <IconButton
-                            edge="end"
-                            size="small"
-                            onClick={(e) => handleDocumentMenuOpen(e, doc)}
-                            aria-label="document actions"
-                          >
-                            <MoreVertIcon fontSize="small" />
-                          </IconButton>
-                        }
-                      >
-                        <ListItemIcon sx={{ minWidth: 32, mt: 0.5 }}>
-                          <DocumentIcon fontSize="small" />
-                        </ListItemIcon>
-                        <ListItemText
-                          primary={doc.title}
-                          secondary={
-                            <Box sx={{ mt: 0.5 }}>
-                              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', maxWidth: '100%' }}>
-                                <Typography variant="caption" color="text.secondary">
-                                  Reading:
-                                </Typography>
-                                {isFileLoading ? (
-                                  <Typography variant="caption" color="text.secondary">
-                                    Loading files…
-                                  </Typography>
-                                ) : fileError ? (
-                                  <Box
-                                    role="alert"
-                                    sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}
-                                  >
-                                    <Typography variant="caption" color="error">
-                                      {fileError}
-                                    </Typography>
-                                    <Button
-                                      type="button"
-                                      size="small"
-                                      variant="text"
-                                      disabled={isStartingBatch}
-                                      onClick={() => void loadDocumentFiles(doc.document_id)}
-                                      sx={{ minWidth: 0, p: 0, textTransform: 'none', fontSize: '0.75rem' }}
-                                    >
-                                      Retry
-                                    </Button>
-                                  </Box>
-                                ) : (
-                                  <FileReadingMenu
-                                    files={readyFiles}
-                                    selectedFileIds={selectedIds}
-                                    onChange={(nextIds) => handleDocumentReadingChange(doc.document_id, nextIds)}
-                                    disabled={isStartingBatch}
-                                    ariaLabel="Reading"
-                                    size="small"
-                                  />
-                                )}
-                              </Box>
-                              {skipWarning && (
-                                <Typography
-                                  variant="caption"
-                                  color="text.secondary"
-                                  sx={{ display: 'block', mt: 0.5 }}
-                                >
-                                  {skipWarning}
-                                </Typography>
-                              )}
-                            </Box>
-                          }
-                          sx={{ pr: 3, my: 0.25 }}
-                          slotProps={{
-                            primary: { noWrap: true },
-                            secondary: { component: 'div' },
-                          }}
-                        />
-                      </ListItem>
-                    );
-                  })}
-                </List>
-              </Paper>
+              <Button
+                type="button"
+                variant={hasDownloadableFiles ? 'outlined' : 'contained'}
+                size="small"
+                startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+                onClick={handleStartNewBatch}
+                sx={hasDownloadableFiles ? tactileButtonSx : undefined}
+              >
+                New batch
+              </Button>
+              <Button
+                type="button"
+                variant={hasDownloadableFiles ? 'contained' : 'outlined'}
+                size="small"
+                startIcon={<DownloadIcon sx={{ fontSize: 18 }} />}
+                disabled={!hasDownloadableFiles}
+                onClick={handleDownloadZip}
+                sx={!hasDownloadableFiles ? tactileButtonSx : undefined}
+              >
+                Download ZIP
+              </Button>
             </>
           )}
         </Box>
+      </Box>
 
-        <Divider sx={{ my: 2 }} />
-
-        {/* Flow Selection */}
-        <Box sx={{ mb: 3, flexShrink: 0 }}>
-          <Typography variant="subtitle2" gutterBottom sx={{
-            color: "text.secondary"
-          }}>
-            Flow
-          </Typography>
-          <FormControl fullWidth size="small">
-            <InputLabel>Select a flow</InputLabel>
-            <Select
-              value={batchState.selectedFlowId || ''}
-              label="Select a flow"
-              onChange={(e) => handleFlowChange(e.target.value)}
-              disabled={loadingFlows || batchState.documents.length === 0 || isStartingBatch}
-            >
-              {flows.map((flow) => (
-                <MenuItem key={flow.id} value={flow.id}>
-                  {flow.name}
-                </MenuItem>
-              ))}
-            </Select>
-          </FormControl>
-
-          {flowLoadError && (
-            <Alert severity="error" sx={{ mt: 1 }}>
-              {flowLoadError}
-            </Alert>
+      {/* Row 2: Compact 42px Context & Scope Subbar */}
+      <Box
+        sx={{
+          minHeight: 42,
+          px: 2,
+          py: 0.75,
+          borderBottom: 1,
+          borderColor: 'divider',
+          bgcolor: theme.palette.mode === 'dark'
+            ? alpha(theme.palette.background.paper, 0.55)
+            : alpha(theme.palette.background.paper, 0.85),
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1.5,
+          flexWrap: 'wrap',
+          flexShrink: 0,
+        }}
+      >
+        {/* Left: Metadata summary + context controls */}
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap', minWidth: 0 }}>
+          {isSetup && (
+            <>
+              <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+                {batchState.documents.length === 0
+                  ? '0 papers selected'
+                  : anyFilesLoading
+                    ? `${batchState.documents.length} ${batchState.documents.length === 1 ? 'paper' : 'papers'} · Loading files…`
+                    : anyFilesError
+                      ? `${batchState.documents.length} ${batchState.documents.length === 1 ? 'paper' : 'papers'} · File list unavailable`
+                      : formatRunCountSummary(runnableDocumentCount, batchState.documents.length)}
+              </Typography>
+              {isFlowValid && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>
+                    ·
+                  </Typography>
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      fontSize: '0.8125rem',
+                      color: theme.palette.mode === 'dark' ? theme.palette.success.light : theme.palette.success.dark,
+                    }}
+                  >
+                    Valid: PDF input, file output
+                  </Typography>
+                </>
+              )}
+              <Button
+                type="button"
+                variant="outlined"
+                size="small"
+                startIcon={<ChangePapersIcon sx={{ fontSize: 16 }} />}
+                onClick={handleChangeDocuments}
+                disabled={isStartingBatch}
+                sx={tactileButtonSx}
+              >
+                Change papers
+              </Button>
+            </>
           )}
 
-          {/* Flow Validation Status */}
-          {batchState.flowValidation && (
-            <Box sx={{ mt: 1 }}>
-              {batchState.flowValidation.valid ? (
-                <Alert severity="success" sx={{ py: 0.5 }}>
-                  Valid: PDF input, file output
-                </Alert>
-              ) : (
-                <Alert severity="error" sx={{ py: 0.5 }}>
-                  {batchState.flowValidation.errors.map((err, i) => (
-                    <div key={i}>{err}</div>
-                  ))}
-                </Alert>
+          {isRunning && (
+            <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+              <Box component="span" sx={{ color: 'text.primary', fontWeight: 500 }}>
+                {processedCount} / {batchState.totalCount}
+              </Box>
+              {' '}· {Math.round(progressPercent)}%
+              {batchState.skippedCount > 0 ? ` · ${batchState.skippedCount} skipped` : ''}
+              {batchState.failedCount > 0 ? ` · ${batchState.failedCount} failed` : ''}
+              {resolvedFlowName ? ` · Flow: ${resolvedFlowName}` : ''}
+            </Typography>
+          )}
+
+          {isTerminal && (
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+              <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+                Flow: {resolvedFlowName || 'Unknown'}
+              </Typography>
+              <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>
+                ·
+              </Typography>
+              <Typography
+                variant="body2"
+                sx={{
+                  fontSize: '0.8125rem',
+                  fontWeight: 500,
+                  color: batchState.completedCount > 0
+                    ? (theme.palette.mode === 'dark' ? theme.palette.success.light : theme.palette.success.dark)
+                    : 'text.secondary',
+                }}
+              >
+                {batchState.completedCount} successful
+              </Typography>
+              {batchState.reviewPendingCount > 0 && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>·</Typography>
+                  <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
+                    {batchState.reviewPendingCount} awaiting review
+                  </Typography>
+                </>
+              )}
+              {batchState.reviewExhaustedCount > 0 && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>·</Typography>
+                  <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
+                    {batchState.reviewExhaustedCount} review limits reached
+                  </Typography>
+                </>
+              )}
+              {batchState.interruptedCount > 0 && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>·</Typography>
+                  <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: theme.palette.mode === 'dark' ? theme.palette.warning.light : theme.palette.warning.dark }}>
+                    {batchState.interruptedCount} interrupted
+                  </Typography>
+                </>
+              )}
+              {batchState.skippedCount > 0 && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>·</Typography>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }}>
+                    {batchState.skippedCount} skipped
+                  </Typography>
+                </>
+              )}
+              {batchState.failedCount > 0 && (
+                <>
+                  <Typography variant="body2" color="text.secondary" sx={{ fontSize: '0.8125rem' }} aria-hidden>·</Typography>
+                  <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: theme.palette.mode === 'dark' ? theme.palette.error.light : theme.palette.error.dark }}>
+                    {batchState.failedCount} failed
+                  </Typography>
+                </>
               )}
             </Box>
           )}
         </Box>
 
-        {/* Recent Batches Section */}
-        {recentBatches.length > 0 && (
-          <>
-            <Divider sx={{ my: 2 }} />
-            <Box sx={{ mb: 2, flexShrink: 0 }}>
-              <Typography variant="subtitle2" gutterBottom sx={{
-                color: "text.secondary"
-              }}>
-                Recent Batches
+        {/* Right: Segmented Reading-Scope Control (Setup) or Set-Aside Trigger (Completed) */}
+        {isSetup && batchState.documents.length > 0 && (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 500 }}>
+              Reading scope
+            </Typography>
+            <Box
+              role="group"
+              aria-label="Reading scope for all papers"
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                p: '2px',
+                borderRadius: '6px',
+                border: 1,
+                borderColor: 'divider',
+                backgroundColor: theme.palette.mode === 'dark'
+                  ? alpha(theme.palette.common.white, 0.03)
+                  : alpha(theme.palette.text.primary, 0.03),
+              }}
+            >
+              {readingScopeOptions.map((option) => {
+                const isSelected = activeReadingShortcut === option.key;
+                return (
+                  <Button
+                    key={option.key}
+                    type="button"
+                    size="small"
+                    variant="text"
+                    disabled={shortcutsDisabled}
+                    aria-pressed={isSelected}
+                    onClick={() => handleApplyReadingShortcut(option.key)}
+                    sx={{
+                      minWidth: 0,
+                      minHeight: 24,
+                      height: 24,
+                      px: 1.25,
+                      py: 0,
+                      borderRadius: '4px',
+                      fontSize: '0.75rem',
+                      fontWeight: isSelected ? 600 : 500,
+                      color: isSelected
+                        ? (theme.palette.mode === 'dark' ? theme.palette.primary.light : theme.palette.primary.dark)
+                        : 'text.secondary',
+                      backgroundColor: isSelected
+                        ? (theme.palette.mode === 'dark'
+                          ? alpha(theme.palette.primary.main, 0.2)
+                          : theme.palette.background.paper)
+                        : 'transparent',
+                      boxShadow: isSelected && theme.palette.mode === 'light'
+                        ? `0 1px 2px ${alpha(theme.palette.text.primary, 0.1)}`
+                        : 'none',
+                      '&:hover': {
+                        backgroundColor: isSelected
+                          ? (theme.palette.mode === 'dark'
+                            ? alpha(theme.palette.primary.main, 0.26)
+                            : theme.palette.background.paper)
+                          : theme.palette.action.hover,
+                        color: isSelected
+                          ? (theme.palette.mode === 'dark' ? theme.palette.primary.light : theme.palette.primary.dark)
+                          : 'text.primary',
+                      },
+                    }}
+                  >
+                    {option.label}
+                  </Button>
+                );
+              })}
+            </Box>
+          </Box>
+        )}
+
+        {isTerminal && setAsideTotal > 0 && (
+          <Button
+            type="button"
+            size="small"
+            variant="outlined"
+            color={setAsideAnyLeftOut ? 'warning' : 'inherit'}
+            startIcon={<InfoOutlinedIcon sx={{ fontSize: 16 }} />}
+            onClick={() => openSetAsideViewer(setAsideDocuments)}
+            sx={(t) => ({
+              ...getTactileButtonSx(t),
+              ...(setAsideAnyLeftOut
+                ? {
+                    borderColor: alpha(t.palette.warning.main, 0.5),
+                    color: t.palette.mode === 'dark' ? t.palette.warning.light : t.palette.warning.dark,
+                    backgroundColor: alpha(t.palette.warning.main, t.palette.mode === 'dark' ? 0.12 : 0.08),
+                    '&:hover': {
+                      borderColor: t.palette.warning.main,
+                      backgroundColor: alpha(t.palette.warning.main, t.palette.mode === 'dark' ? 0.18 : 0.14),
+                    },
+                  }
+                : {}),
+            })}
+          >
+            {setAsideChipLabel}
+          </Button>
+        )}
+      </Box>
+
+      {/* Running Progress Bar */}
+      {isRunning && (
+        <LinearProgress
+          variant="determinate"
+          value={progressPercent}
+          sx={{ height: 3, flexShrink: 0 }}
+        />
+      )}
+
+      {/* Main Split Workspace: Full-Width Paper Queue + Collapsible Right Audit Drawer */}
+      <Box sx={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
+        {/* Primary Paper Queue Column */}
+        <Box
+          sx={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          }}
+        >
+          {/* Unified Notice Strip (auto-hidden when healthy) */}
+          {hasActiveNotices && (
+            <Box
+              sx={{
+                px: 2,
+                pt: 1.5,
+                pb: 0.5,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1,
+                flexShrink: 0,
+              }}
+            >
+              {isSetup && flowLoadError && (
+                <Alert severity="error" sx={{ py: 0.5 }}>
+                  {flowLoadError}
+                </Alert>
+              )}
+
+              {isFlowInvalid && batchState.flowValidation && (
+                <Alert severity="error" sx={{ py: 0.5 }}>
+                  {batchState.flowValidation.errors.map((err, i) => (
+                    <Box key={i}>{err}</Box>
+                  ))}
+                </Alert>
+              )}
+
+              {isSetup && anyFilesError && (
+                <Alert severity="error" sx={{ py: 0.5 }}>
+                  Could not load files for one or more selected papers. Retry before starting.
+                </Alert>
+              )}
+
+              {isTerminal && setAsideDocuments.length > 1 && (
+                <Alert
+                  severity={setAsideAnyLeftOut ? 'warning' : 'info'}
+                  sx={{ py: 0.5, alignItems: 'center' }}
+                  action={
+                    <Button
+                      type="button"
+                      size="small"
+                      variant="outlined"
+                      color={setAsideAnyLeftOut ? 'warning' : 'primary'}
+                      onClick={() => openSetAsideViewer(setAsideDocuments)}
+                      sx={{ whiteSpace: 'nowrap' }}
+                    >
+                      View all set-aside records
+                    </Button>
+                  }
+                >
+                  <Box component="span" sx={{ fontWeight: 600 }}>
+                    {recordCountText(setAsideTotal)} set aside in {setAsideDocuments.length} papers.
+                  </Box>
+                  {setAsideSummarySentence && ` ${setAsideSummarySentence}`}
+                </Alert>
+              )}
+            </Box>
+          )}
+
+          {/* Queue Body: Centered Empty State or Full-Width 5-Column Paper Table */}
+          {isSetup && batchState.documents.length === 0 ? (
+            <Box
+              sx={{
+                flex: 1,
+                minHeight: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                textAlign: 'center',
+                px: 3,
+                py: 4,
+              }}
+            >
+              <Box
+                sx={{
+                  width: 48,
+                  height: 48,
+                  borderRadius: '50%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.14 : 0.1),
+                  color: theme.palette.mode === 'dark' ? theme.palette.primary.light : theme.palette.primary.main,
+                  mb: 2,
+                }}
+              >
+                <DocumentIcon sx={{ fontSize: 20 }} />
+              </Box>
+              <Typography variant="h6" sx={{ fontWeight: 600, fontSize: '1rem', mb: 0.5 }}>
+                No documents selected
               </Typography>
-              <Paper variant="outlined" sx={{ maxHeight: 180, overflow: 'auto' }}>
-                <List dense>
-                  {recentBatches.map((batch) => (
-                    <ListItem
+              <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 420, mb: 2.5 }}>
+                Choose papers from Documents to configure reading scope and run a batch flow.
+              </Typography>
+              <Button
+                type="button"
+                variant="contained"
+                size="medium"
+                startIcon={<AddIcon sx={{ fontSize: 18 }} />}
+                onClick={handleChangeDocuments}
+              >
+                Select documents
+              </Button>
+            </Box>
+          ) : (
+            <Box
+              sx={{
+                flex: 1,
+                minHeight: 0,
+                px: 2,
+                py: 1.5,
+                display: 'flex',
+                flexDirection: 'column',
+              }}
+            >
+              <TableContainer
+                component={Paper}
+                variant="outlined"
+                sx={{
+                  maxHeight: '100%',
+                  overflow: 'auto',
+                  borderColor: 'divider',
+                  borderRadius: '8px',
+                }}
+              >
+                <Table
+                  stickyHeader
+                  size="small"
+                  aria-label="Batch paper queue"
+                  sx={{
+                    width: '100%',
+                    borderCollapse: 'separate',
+                  }}
+                >
+                  <TableHead>
+                    <TableRow>
+                      <TableCell
+                        sx={{
+                          width: 148,
+                          bgcolor: 'background.paper',
+                          color: 'text.secondary',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          py: 1.125,
+                          px: 1.5,
+                          borderBottom: 1,
+                          borderColor: 'divider',
+                        }}
+                      >
+                        Status
+                      </TableCell>
+                      <TableCell
+                        sx={{
+                          minWidth: 240,
+                          bgcolor: 'background.paper',
+                          color: 'text.secondary',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          py: 1.125,
+                          px: 1.5,
+                          borderBottom: 1,
+                          borderColor: 'divider',
+                        }}
+                      >
+                        Paper
+                      </TableCell>
+                      <TableCell
+                        sx={{
+                          width: 230,
+                          bgcolor: 'background.paper',
+                          color: 'text.secondary',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          py: 1.125,
+                          px: 1.5,
+                          borderBottom: 1,
+                          borderColor: 'divider',
+                        }}
+                      >
+                        Reading
+                      </TableCell>
+                      <TableCell
+                        sx={{
+                          minWidth: 240,
+                          bgcolor: 'background.paper',
+                          color: 'text.secondary',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          py: 1.125,
+                          px: 1.5,
+                          borderBottom: 1,
+                          borderColor: 'divider',
+                        }}
+                      >
+                        Progress / Output
+                      </TableCell>
+                      <TableCell
+                        align="right"
+                        sx={{
+                          width: 220,
+                          bgcolor: 'background.paper',
+                          color: 'text.secondary',
+                          fontSize: '0.75rem',
+                          fontWeight: 600,
+                          py: 1.125,
+                          px: 1.5,
+                          borderBottom: 1,
+                          borderColor: 'divider',
+                        }}
+                      >
+                        Actions
+                      </TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {batchState.documents.map((doc) => {
+                      const fileState = filesByDocId[doc.document_id];
+                      const isFileLoading = !fileState || fileState.status === 'loading';
+                      const fileError = fileState?.status === 'error' ? fileState.error : null;
+                      const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
+                      const selectedIds = selectedFileIdsByDocId[doc.document_id] ?? [];
+                      const skipWarning = fileState?.status === 'ready'
+                        ? getSetupSkipWarning(
+                          readyFiles,
+                          selectedIds,
+                          clearedBySupplementsOnlyDocIds.has(doc.document_id),
+                        )
+                        : null;
+                      const setupMeta = isSetup
+                        ? { isFileLoading, fileError, readyFiles, selectedIds, skipWarning }
+                        : undefined;
+                      const statusPill = getDocumentStatusPill(doc, setupMeta);
+                      const isProcessingRow = doc.status === 'processing';
+                      const isSkippedRow = doc.status === 'skipped' || Boolean(setupMeta?.skipWarning);
+
+                      return (
+                        <TableRow
+                          key={doc.id}
+                          hover
+                          sx={{
+                            backgroundColor: isProcessingRow
+                              ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.08 : 0.04)
+                              : undefined,
+                            '&:last-child td': {
+                              borderBottom: 0,
+                            },
+                          }}
+                        >
+                          {/* 1. Status */}
+                          <TableCell sx={{ verticalAlign: 'top', py: 1.25, px: 1.5, whiteSpace: 'nowrap' }}>
+                            <StatusPill
+                              tone={statusPill.tone}
+                              label={statusPill.label}
+                              pulse={statusPill.pulse}
+                            />
+                          </TableCell>
+
+                          {/* 2. Paper */}
+                          <TableCell sx={{ verticalAlign: 'top', py: 1.25, px: 1.5 }}>
+                            <Typography
+                              variant="body2"
+                              sx={{
+                                fontWeight: 500,
+                                fontSize: '0.875rem',
+                                lineHeight: 1.35,
+                                color: isSkippedRow ? 'text.secondary' : 'text.primary',
+                                overflowWrap: 'anywhere',
+                              }}
+                            >
+                              {doc.title}
+                            </Typography>
+                            <Box
+                              sx={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 0.75,
+                                mt: 0.25,
+                                fontFamily: MONO_FONT_FAMILY,
+                                fontSize: '0.75rem',
+                                color: 'text.secondary',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <Box component="span">{doc.document_id}</Box>
+                              {doc.processing_time_ms != null && (
+                                <>
+                                  <Box component="span" aria-hidden>·</Box>
+                                  <Box component="span">{doc.processing_time_ms}ms</Box>
+                                </>
+                              )}
+                            </Box>
+                          </TableCell>
+
+                          {/* 3. Reading */}
+                          <TableCell sx={{ verticalAlign: 'top', py: 1.25, px: 1.5 }}>
+                            {renderReadingCell(doc, setupMeta)}
+                          </TableCell>
+
+                          {/* 4. Progress / Output */}
+                          <TableCell sx={{ verticalAlign: 'top', py: 1.25, px: 1.5 }}>
+                            {renderDocumentOutputCell(doc, setupMeta)}
+                          </TableCell>
+
+                          {/* 5. Actions */}
+                          <TableCell align="right" sx={{ verticalAlign: 'top', py: 1.25, px: 1.5, whiteSpace: 'nowrap' }}>
+                            <Box sx={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.75 }}>
+                              {doc.status === 'completed' && activeBatchId && (
+                                doc.review_session_ids.length > 0 ? (
+                                  <AuthoritativeReviewAndCurateButton
+                                    authoritativeReviewSessionIds={doc.review_session_ids}
+                                    documentId={doc.document_id}
+                                    flowRunId={doc.flow_run_id}
+                                    originSessionId={doc.origin_session_id}
+                                    adapterKeys={doc.adapter_keys}
+                                    label={doc.review_session_ids.length === 1 ? 'Open in Curation →' : 'Open in Curation'}
+                                    iconOnly={false}
+                                    variant="outlined"
+                                    size="small"
+                                    sx={(t) => ({
+                                      ...getTactileButtonSx(t),
+                                      borderColor: alpha(t.palette.primary.main, 0.45),
+                                      color: t.palette.mode === 'dark' ? t.palette.primary.light : t.palette.primary.dark,
+                                    })}
+                                  />
+                                ) : (
+                                  <AuthoritativeReviewAndCurateButton
+                                    authoritativeReviewSessionIds={doc.review_session_ids}
+                                    disabledReason="No prepared review sessions are available for this completed document."
+                                    documentId={doc.document_id}
+                                    flowRunId={doc.flow_run_id}
+                                    originSessionId={doc.origin_session_id}
+                                    adapterKeys={doc.adapter_keys}
+                                    iconOnly={true}
+                                    size="small"
+                                    sx={tactileIconButtonSx}
+                                  />
+                                )
+                              )}
+                              <Tooltip title="Paper actions">
+                                <IconButton
+                                  size="small"
+                                  onClick={(e) => handleDocumentMenuOpen(e, doc)}
+                                  aria-label="document actions"
+                                  sx={tactileIconButtonSx}
+                                >
+                                  <MoreVertIcon sx={{ fontSize: 16 }} />
+                                </IconButton>
+                              </Tooltip>
+                            </Box>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+            </Box>
+          )}
+
+          {/* Compact Recent Batches Footer Strip (Setup only, auto-hidden when empty) */}
+          {isSetup && recentBatches.length > 0 && (
+            <Box
+              component="section"
+              aria-label="Recent batches"
+              sx={{
+                borderTop: 1,
+                borderColor: 'divider',
+                bgcolor: 'background.paper',
+                px: 2,
+                py: 1.25,
+                flexShrink: 0,
+              }}
+            >
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                sx={{ display: 'block', fontWeight: 600, mb: 0.75 }}
+              >
+                Recent batches
+              </Typography>
+              <Box
+                sx={{
+                  display: 'flex',
+                  gap: 1,
+                  overflowX: 'auto',
+                  pb: 0.25,
+                }}
+              >
+                {recentBatches.map((batch) => {
+                  const recentPill = getRecentBatchPillProps(batch.status);
+                  return (
+                    <ButtonBase
                       key={batch.id}
+                      disabled={isStartingBatch}
                       aria-disabled={isStartingBatch || undefined}
                       onClick={() => {
                         if (!isStartingBatch) {
@@ -2059,406 +3163,115 @@ const BatchPage: React.FC = () => {
                         }
                       }}
                       sx={{
-                        cursor: isStartingBatch ? 'default' : 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'flex-start',
+                        gap: 0.5,
+                        px: 1.25,
+                        py: 0.75,
+                        minWidth: 210,
+                        maxWidth: 260,
+                        flexShrink: 0,
+                        borderRadius: '6px',
+                        border: 1,
+                        borderColor: 'divider',
+                        bgcolor: theme.palette.mode === 'dark'
+                          ? alpha(theme.palette.common.white, 0.03)
+                          : theme.palette.background.default,
+                        textAlign: 'left',
                         opacity: isStartingBatch ? 0.6 : 1,
-                        '&:hover': isStartingBatch ? undefined : { bgcolor: 'action.hover' },
+                        transition: 'border-color 150ms ease, background-color 150ms ease',
+                        '&:hover': isStartingBatch
+                          ? undefined
+                          : {
+                              bgcolor: 'action.hover',
+                              borderColor: alpha(theme.palette.primary.main, 0.45),
+                            },
+                        '&:focus-visible': {
+                          outline: `2px solid ${theme.palette.primary.main}`,
+                          outlineOffset: 2,
+                        },
                       }}
                     >
-                      <ListItemText
-                        primary={
-                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                            <Typography variant="body2" noWrap sx={{ flexGrow: 1 }}>
-                              {batch.flow_name || `Batch ${batch.id.slice(0, 8)}`}
-                            </Typography>
-                            <Chip
-                              label={batch.status}
-                              size="small"
-                              color={getBatchStatusColor(batch.status)}
-                              sx={{ height: 20, fontSize: '0.7rem' }}
-                            />
-                          </Box>
-                        }
-                        secondary={
-                          <Typography variant="caption" sx={{
-                            color: "text.secondary"
-                          }}>
-                            {batch.completed_documents}/{batch.total_documents} docs
-                            {batch.skipped_documents > 0 ? ` • ${batch.skipped_documents} skipped` : ''} •{' '}
-                            {new Date(batch.created_at).toLocaleDateString()}
-                          </Typography>
-                        }
-                      />
-                    </ListItem>
-                  ))}
-                </List>
-              </Paper>
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, width: '100%' }}>
+                        <Typography variant="body2" noWrap sx={{ fontWeight: 500, fontSize: '0.8125rem' }}>
+                          {batch.flow_name || `Batch ${batch.id.slice(0, 8)}`}
+                        </Typography>
+                        <StatusPill tone={recentPill.tone} label={recentPill.label} />
+                      </Box>
+                      <Typography variant="caption" color="text.secondary" noWrap sx={{ width: '100%' }}>
+                        {batch.completed_documents}/{batch.total_documents} docs
+                        {batch.skipped_documents > 0 ? ` · ${batch.skipped_documents} skipped` : ''}
+                        {' · '}
+                        {new Date(batch.created_at).toLocaleDateString()}
+                      </Typography>
+                    </ButtonBase>
+                  );
+                })}
+              </Box>
             </Box>
-          </>
-        )}
-
-        <Box sx={{ flexGrow: 1 }} />
-
-        {anyFilesError && (
-          <Alert severity="error" sx={{ mb: 1.5, py: 0.5, flexShrink: 0 }}>
-            Could not load files for one or more selected papers. Retry before starting.
-          </Alert>
-        )}
-
-        {/* Run count + Start Button */}
-        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap', flexShrink: 0 }}>
-          {batchState.documents.length > 0 && (
-            <Typography variant="body2" color="text.secondary" sx={{ fontWeight: 500 }}>
-              {anyFilesLoading
-                ? 'Loading files…'
-                : anyFilesError
-                  ? 'File list unavailable'
-                  : formatRunCountSummary(runnableDocumentCount, batchState.documents.length)}
-            </Typography>
           )}
-          <Button
-            variant="contained"
-            size="large"
-            startIcon={<StartIcon />}
-            onClick={handleStartBatch}
-            disabled={startDisabled}
-            sx={{ flexGrow: batchState.documents.length === 0 ? 1 : 0, ml: 'auto' }}
+        </Box>
+
+        {/* Collapsible Right Drawer: Audit Log */}
+        {auditDrawerOpen && (
+          <Box
+            id="batch-audit-drawer"
+            component="aside"
+            aria-label="Audit Log"
+            sx={{
+              width: { xs: '100%', sm: '45vw', md: 350 },
+              maxWidth: '100%',
+              flexShrink: 0,
+              minHeight: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              borderLeft: 1,
+              borderColor: 'divider',
+              bgcolor: 'background.paper',
+            }}
           >
-            Start Batch
-          </Button>
-        </Box>
-      </Paper>
-    );
-  };
-
-  // Render running panel (left side during processing)
-  const renderRunningPanel = () => (
-    <Paper sx={{ p: 3, height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Typography variant="h6" gutterBottom>
-        Progress
-      </Typography>
-
-      {/* Progress Bar */}
-      <Box sx={{ mb: 3 }}>
-        <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 1 }}>
-          <Typography variant="body2">
-            {processedCount} / {batchState.totalCount}
-          </Typography>
-          <Typography variant="body2">{Math.round(progressPercent)}%</Typography>
-        </Box>
-        <LinearProgress variant="determinate" value={progressPercent} />
-      </Box>
-
-      {/* Document Status List */}
-      <Paper variant="outlined" sx={{ flexGrow: 1, overflow: 'auto', mb: 2 }}>
-        <List dense>
-          {batchState.documents.map((doc) => (
-            <ListItem
-              key={doc.id}
-              alignItems="flex-start"
-              secondaryAction={
-                <Box sx={{ display: 'flex', gap: 0.5 }}>
-                  {doc.status === 'completed' && activeBatchId && (
-                    <AuthoritativeReviewAndCurateButton
-                      authoritativeReviewSessionIds={doc.review_session_ids}
-                      disabledReason="No prepared review sessions are available for this completed document."
-                      documentId={doc.document_id}
-                      flowRunId={doc.flow_run_id}
-                      originSessionId={doc.origin_session_id}
-                      adapterKeys={doc.adapter_keys}
-                      iconOnly={true}
-                      size="small"
-                    />
-                  )}
-                  <IconButton
-                    edge="end"
-                    size="small"
-                    onClick={(e) => handleDocumentMenuOpen(e, doc)}
-                    aria-label="document actions"
-                  >
-                    <MoreVertIcon fontSize="small" />
-                  </IconButton>
-                </Box>
-              }
+            <Box
+              sx={{
+                minHeight: 44,
+                px: 1.5,
+                borderBottom: 1,
+                borderColor: 'divider',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 1,
+                flexShrink: 0,
+              }}
             >
-              <ListItemIcon sx={{ minWidth: 36, mt: 0.5 }}>
-                {getStatusIcon(doc.status)}
-              </ListItemIcon>
-              <ListItemText
-                primary={doc.title}
-                secondary={
-                  <>
-                    {doc.status === 'skipped'
-                      ? renderSkippedRowSecondary(doc)
-                      : (
-                        doc.status === 'processing' ? 'Processing...' :
-                        doc.status === 'completed' ? `${doc.processing_time_ms}ms` :
-                        doc.status === 'failed' ? doc.error_message :
-                        reviewOutcomeLabel(doc.status) || 'Pending'
-                      )}
-                    {renderFilesReadRowSection(doc)}
-                  </>
-                }
-                sx={{ pr: 2 }}
-                slotProps={{
-                  primary: { noWrap: true },
-                  secondary: { component: 'div' },
-                }}
-              />
-            </ListItem>
-          ))}
-        </List>
-      </Paper>
-
-      {/* Cancel Button */}
-      <Button
-        variant="outlined"
-        color="error"
-        startIcon={<CancelIcon />}
-        onClick={handleCancelBatch}
-        fullWidth
-      >
-        Cancel Batch
-      </Button>
-    </Paper>
-  );
-
-  // Render completed panel (left side when done)
-  const renderCompletedPanel = () => (
-    <Paper sx={{ p: 3, height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Typography variant="h6" gutterBottom>
-        Batch Complete
-      </Typography>
-
-      {/* Summary */}
-      <Box sx={{ mb: 2 }}>
-        <Typography variant="body2" sx={{
-          color: "text.secondary"
-        }}>
-          Flow: {flows.find(f => f.id === batchState.selectedFlowId)?.name || 'Unknown'}
-        </Typography>
-        <Box sx={{ display: 'flex', gap: 1, mt: 1, flexWrap: 'wrap' }}>
-          <Chip
-            icon={<SuccessIcon />}
-            label={`${batchState.completedCount} successful`}
-            color="success"
-            size="small"
-          />
-          {setAsideTotal > 0 && (
-            <Chip
-              size="small"
-              variant="outlined"
-              color={setAsideAnyLeftOut ? 'warning' : 'default'}
-              icon={<InfoOutlinedIcon />}
-              label={setAsideChipLabel}
-              onClick={() => openSetAsideViewer(setAsideDocuments)}
-            />
-          )}
-          {batchState.reviewPendingCount > 0 && <Chip size="small" color="warning" label={`${batchState.reviewPendingCount} awaiting review`} />}
-          {batchState.reviewExhaustedCount > 0 && <Chip size="small" color="warning" label={`${batchState.reviewExhaustedCount} review limits reached`} />}
-          {batchState.interruptedCount > 0 && <Chip size="small" color="warning" label={`${batchState.interruptedCount} interrupted`} />}
-          {batchState.skippedCount > 0 && (
-            <Chip
-              icon={<SkippedIcon />}
-              label={`${batchState.skippedCount} skipped`}
-              variant="outlined"
-              size="small"
-            />
-          )}
-          {batchState.failedCount > 0 && (
-            <Chip
-              icon={<ErrorIcon />}
-              label={`${batchState.failedCount} failed`}
-              color="error"
-              size="small"
-            />
-          )}
-        </Box>
-      </Box>
-
-      {setAsideDocuments.length > 1 && (
-        <Box
-          sx={{
-            mb: 2,
-            p: 1.5,
-            border: 1,
-            borderRadius: 1,
-            borderColor: setAsideAnyLeftOut ? 'warning.main' : 'divider',
-          }}
-        >
-          <Typography variant="body2">
-            <Box component="span" sx={{ fontWeight: 700 }}>
-              {recordCountText(setAsideTotal)} set aside in {setAsideDocuments.length} papers.
-            </Box>
-            {setAsideSummarySentence && ` ${setAsideSummarySentence}`}
-          </Typography>
-          <Button
-            size="small"
-            variant="outlined"
-            color={setAsideAnyLeftOut ? 'warning' : 'primary'}
-            onClick={() => openSetAsideViewer(setAsideDocuments)}
-            sx={{ mt: 1, textTransform: 'none' }}
-          >
-            View all set-aside records
-          </Button>
-        </Box>
-      )}
-
-      {/* Results List */}
-      <Typography variant="subtitle2" gutterBottom sx={{
-        color: "text.secondary"
-      }}>
-        Results
-      </Typography>
-      <Paper variant="outlined" sx={{ flexGrow: 1, overflow: 'auto', mb: 2 }}>
-        <List dense>
-          {batchState.documents.map((doc) => (
-            <ListItem
-              key={doc.id}
-              alignItems="flex-start"
-              secondaryAction={
-                <Box sx={{ display: 'flex', gap: 0.5 }}>
-                  {doc.status === 'completed' && activeBatchId && (
-                    <AuthoritativeReviewAndCurateButton
-                      authoritativeReviewSessionIds={doc.review_session_ids}
-                      disabledReason="No prepared review sessions are available for this completed document."
-                      documentId={doc.document_id}
-                      flowRunId={doc.flow_run_id}
-                      originSessionId={doc.origin_session_id}
-                      adapterKeys={doc.adapter_keys}
-                      iconOnly={true}
-                      size="small"
-                    />
-                  )}
-                  <IconButton
-                    size="small"
-                    onClick={(e) => handleDocumentMenuOpen(e, doc)}
-                    aria-label="document actions"
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+                  Audit Log
+                </Typography>
+                {isRunning ? (
+                  <StatusPill tone="primary" label="Live" pulse />
+                ) : (
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ fontFamily: MONO_FONT_FAMILY }}
                   >
-                    <MoreVertIcon fontSize="small" />
-                  </IconButton>
-                  {doc.status === 'completed' && doc.result_files.map((resultFile) => (
-                    <Tooltip
-                      key={resultFile.file_id}
-                      title={`Download ${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`}
-                    >
-                      <IconButton
-                        edge="end"
-                        size="small"
-                        aria-label={`Download ${resultFile.filename}`}
-                        onClick={() => handleDownloadFile(resultFile)}
-                      >
-                        <DownloadIcon fontSize="small" />
-                      </IconButton>
-                    </Tooltip>
-                  ))}
-                </Box>
-              }
-            >
-              <ListItemIcon sx={{ minWidth: 36, mt: 0.5 }}>
-                {getStatusIcon(doc.status)}
-              </ListItemIcon>
-              <ListItemText
-                primary={doc.title}
-                secondary={
-                  <>
-                    {doc.status === 'skipped'
-                      ? renderSkippedRowSecondary(doc)
-                      : (
-                        reviewOutcomeLabel(doc.status) || (doc.status === 'failed'
-                          ? doc.error_message
-                          : doc.result_files.length
-                            ? `${doc.output_status === 'partial' ? 'Partial output · ' : ''}${doc.result_files
-                              .map((resultFile) => `${resultFile.filename}${resultFile.formatter_label ? ` (${resultFile.formatter_label}${resultFile.source_label ? ` from ${resultFile.source_label}` : ''})` : ''}`)
-                              .join(' · ')}${getMissingOutputSummary(doc) ? ` · Missing: ${getMissingOutputSummary(doc)}` : ''}${getEmptyOutputSummary(doc) ? ` · ${getEmptyOutputSummary(doc)}` : ''}`
-                            : getEmptyOutputSummary(doc) || undefined)
-                      )}
-                    {renderFilesReadRowSection(doc)}
-                    {doc.status === 'completed' && doc.set_aside && renderSetAsideRowNotice(doc, doc.set_aside)}
-                  </>
-                }
-                sx={{ pr: 2 }}
-                slotProps={{
-                  primary: { noWrap: true },
-                  secondary: { component: 'div' },
-                }}
-              />
-            </ListItem>
-          ))}
-        </List>
-      </Paper>
-
-      {/* Action Buttons */}
-      <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-        <Button
-          variant="contained"
-          startIcon={<DownloadIcon />}
-          disabled={!batchState.documents.some(doc => doc.status === 'completed' && doc.result_files.length > 0)}
-          onClick={handleDownloadZip}
-          fullWidth
-        >
-          Download ZIP
-        </Button>
-        <Button
-          variant="outlined"
-          startIcon={<AddIcon />}
-          onClick={() => {
-            invalidatePendingRecentBatchRequest();
-            setActiveBatchId(null);
-            setExpandedReadDocIds({});
-            setFilesByDocId({});
-            setSelectedFileIdsByDocId({});
-            setClearedBySupplementsOnlyDocIds(new Set());
-            replaceAuditEvents([]);
-            setBatchState(prev => ({
-              ...prev,
-              status: 'setup',
-              documents: [],
-              selectedFlowId: null,
-              flowValidation: null,
-              completedCount: 0,
-              failedCount: 0,
-              skippedCount: 0,
-              reviewPendingCount: 0, reviewExhaustedCount: 0, interruptedCount: 0,
-              totalCount: 0,
-            }));
-          }}
-          fullWidth
-        >
-          Start New Batch
-        </Button>
-      </Box>
-    </Paper>
-  );
-
-  // Render appropriate left panel based on status
-  const renderLeftPanel = () => {
-    switch (batchState.status) {
-      case 'running':
-        return renderRunningPanel();
-      case 'completed':
-      case 'cancelled':
-        return renderCompletedPanel();
-      default:
-        return renderSetupPanel();
-    }
-  };
-
-  return (
-    <Box sx={{ display: 'flex', justifyContent: 'center', width: '100%', height: '100%', p: 2 }}>
-      <Box sx={{ display: 'flex', gap: 2, width: '100%', maxWidth: 1200, minHeight: 0 }}>
-        {/* Left Panel - Setup/Progress/Results */}
-        <Box sx={{ width: 400, flexShrink: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          {renderLeftPanel()}
-        </Box>
-
-        {/* Right Panel - Audit Log */}
-        <Box sx={{ flexGrow: 1, minWidth: 0 }}>
-          <Paper sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-            <Box sx={{ p: 2, borderBottom: 1, borderColor: 'divider' }}>
-              <Typography variant="h6">Audit Log</Typography>
+                    {auditEvents.length} {auditEvents.length === 1 ? 'event' : 'events'}
+                  </Typography>
+                )}
+              </Box>
+              <Tooltip title="Close audit log">
+                <IconButton
+                  size="small"
+                  aria-label="Close audit log"
+                  onClick={() => setAuditDrawerOpen(false)}
+                  sx={tactileIconButtonSx}
+                >
+                  <CloseIcon sx={{ fontSize: 16 }} />
+                </IconButton>
+              </Tooltip>
             </Box>
-            <Box sx={{ flexGrow: 1, minHeight: 0 }}>
-              {/* CR-1: Use correct AuditPanel props interface */}
+            <Box sx={{ flex: 1, minHeight: 0 }}>
               <AuditPanel
                 sessionId={activeBatchId}
                 sseEvents={[]}
@@ -2472,11 +3285,11 @@ const BatchPage: React.FC = () => {
                   }
                 }}
                 onStop={handleCancelBatch}
-                isStreaming={batchState.status === 'running'}
+                isStreaming={isRunning}
               />
             </Box>
-          </Paper>
-        </Box>
+          </Box>
+        )}
       </Box>
 
       {/* Toast Notification */}
@@ -2510,12 +3323,12 @@ const BatchPage: React.FC = () => {
         }}
       >
         <MenuItem onClick={handleProvideFeedback}>
-          <RateReviewIcon fontSize="small" sx={{ mr: 1 }} />
+          <RateReviewIcon sx={{ fontSize: 16, mr: 1 }} />
           Provide Feedback
         </MenuItem>
         <Divider />
         <MenuItem onClick={handleCopyTraceId}>
-          <ContentCopyIcon fontSize="small" sx={{ mr: 1 }} />
+          <ContentCopyIcon sx={{ fontSize: 16, mr: 1 }} />
           Copy Trace ID
         </MenuItem>
       </Menu>
@@ -2524,7 +3337,7 @@ const BatchPage: React.FC = () => {
       <SetAsideRecordsDialog
         open={setAsideViewer.open && setAsidePapers.length > 0}
         onClose={() => setSetAsideViewer((current) => ({ ...current, open: false }))}
-        flowName={flows.find(f => f.id === batchState.selectedFlowId)?.name || 'Unknown'}
+        flowName={resolvedFlowName || 'Unknown'}
         papers={setAsidePapers}
       />
 
