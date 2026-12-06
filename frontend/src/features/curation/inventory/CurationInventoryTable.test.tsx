@@ -220,4 +220,24 @@ describe('CurationInventoryTable', () => {
     expect(screen.getByText('Light mode paper')).toBeInTheDocument()
     expect(screen.getByText('fly-gene-paper.pdf')).toBeInTheDocument()
   })
+
+  it('displays Not started in the Updated cell for unworked sessions while retaining Prepared in the tooltip', async () => {
+    const user = userEvent.setup()
+    const unworkedSession = buildSession({
+      session_id: 'session-unworked',
+      status: 'new',
+      prepared_at: '2026-03-20T12:00:00Z',
+      last_worked_at: null,
+    })
+
+    renderTable([unworkedSession])
+
+    const updatedText = screen.getByText('Not started')
+    expect(updatedText).toBeInTheDocument()
+
+    await user.hover(updatedText)
+
+    expect(await screen.findByText(/Prepared: Mar 20, 2026/i)).toBeInTheDocument()
+    expect(screen.getByText('Last worked: Not started')).toBeInTheDocument()
+  })
 })

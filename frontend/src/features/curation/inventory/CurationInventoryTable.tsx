@@ -159,7 +159,7 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
   const progressTooltip = `${reviewedCount} of ${totalCount} reviewed${hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ''}`
 
   const identifierLine = getDocumentIdentifierLine(session, { nested })
-  const relativeUpdated = formatRelativeTimestamp(session.last_worked_at ?? session.prepared_at)
+  const relativeUpdated = formatRelativeTimestamp(session.last_worked_at)
   const updatedTooltip = (
     <Stack spacing={0.25}>
       <Box component="span">{`Prepared: ${formatSessionTimestamp(session.prepared_at)}`}</Box>
