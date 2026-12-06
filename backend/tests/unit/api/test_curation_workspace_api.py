@@ -2,6 +2,7 @@
 from unittest.mock import AsyncMock
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -1178,15 +1179,19 @@ async def test_patch_review_envelope_field_rejects_path_body_mismatch(monkeypatc
 
 @pytest.mark.asyncio
 async def test_post_submission_preview_delegates_to_service(monkeypatch):
+    from src.lib.document_sources import access as document_source_access
+
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
     monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
     expected = object()
     captured: dict[str, object] = {}
 
-    def _submission_preview(db, session_id, request, *, actor_claims):
+    def _submission_preview(db, session_id, request, *, actor_claims, auth_context=None):
         captured["db"] = db
         captured["session_id"] = session_id
         captured["request"] = request
         captured["actor_claims"] = actor_claims
+        captured["auth_context"] = auth_context
         return expected
 
     monkeypatch.setattr(module, "submission_preview", _submission_preview)
@@ -1198,39 +1203,50 @@ async def test_post_submission_preview_delegates_to_service(monkeypatch):
         candidate_ids=[str(uuid4())],
         include_payload=True,
     )
+    http_request = SimpleNamespace(
+        cookies={"auth_token": "cookie-id-token-preview"},
+        state=SimpleNamespace(),
+    )
     db = MagicMock()
+    user = {
+        "sub": "user-1",
+        "iss": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example",
+        "cognito:groups": ["rgd-curators"],
+    }
 
     response = await module.post_submission_preview(
         session_id,
         request,
-        user={"sub": "user-1", "cognito:groups": ["rgd-curators"]},
+        http_request,
+        user=user,
         db=db,
     )
 
     assert response is expected
-    assert captured == {
-        "db": db,
-        "session_id": session_id,
-        "request": request,
-        "actor_claims": {
-            "sub": "user-1",
-            "cognito:groups": ["rgd-curators"],
-        },
-    }
+    assert captured["db"] is db
+    assert captured["session_id"] == session_id
+    assert captured["request"] is request
+    assert captured["actor_claims"] == user
+    assert captured["auth_context"].bearer_token == "cookie-id-token-preview"
+    assert captured["auth_context"].authorized_group_ids == ("RGD",)
     db.commit.assert_called_once_with()
 
 
 @pytest.mark.asyncio
 async def test_post_submission_execute_delegates_to_service(monkeypatch):
+    from src.lib.document_sources import access as document_source_access
+
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
     monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
     expected = object()
     captured: dict[str, object] = {}
 
-    def _execute_submission(db, session_id, request, actor_claims):
+    def _execute_submission(db, session_id, request, *, actor_claims, auth_context=None):
         captured["db"] = db
         captured["session_id"] = session_id
         captured["request"] = request
         captured["actor_claims"] = actor_claims
+        captured["auth_context"] = auth_context
         return expected
 
     monkeypatch.setattr(module, "execute_submission", _execute_submission)
@@ -1242,25 +1258,83 @@ async def test_post_submission_execute_delegates_to_service(monkeypatch):
         target_key="review_export_bundle",
         candidate_ids=[str(uuid4())],
     )
-    user = {"sub": "user-1", "email": "user-1@example.org"}
+    http_request = SimpleNamespace(
+        cookies={"auth_token": "stale-cookie-token"},
+        state=SimpleNamespace(refreshed_id_token="refreshed-id-token-exec"),
+    )
+    user = {
+        "sub": "user-1",
+        "iss": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example",
+        "email": "user-1@example.org",
+        "cognito:groups": ["WormBaseCurator"],
+    }
     db = _TransactionSpy()
 
     response = await module.post_submission_execute(
         session_id,
         request,
+        http_request,
         user=user,
         db=db,
     )
 
     assert response is expected
-    assert captured == {
-        "db": db,
-        "session_id": session_id,
-        "request": request,
-        "actor_claims": user,
-    }
+    assert captured["db"] is db
+    assert captured["session_id"] == session_id
+    assert captured["request"] is request
+    assert captured["actor_claims"] == user
+    assert captured["auth_context"].bearer_token == "refreshed-id-token-exec"
+    assert captured["auth_context"].authorized_group_ids == ("WB",)
     assert db.commit_calls == 1
     assert db.rollback_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_post_submission_preview_ignores_cookie_in_dev_mode_or_without_issuer(monkeypatch):
+    from src.lib.document_sources import access as document_source_access
+
+    monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
+    captured_contexts = []
+
+    def _submission_preview(db, session_id, request, *, actor_claims, auth_context=None):
+        _ = db, session_id, request, actor_claims
+        captured_contexts.append(auth_context)
+        return object()
+
+    monkeypatch.setattr(module, "submission_preview", _submission_preview)
+    session_id = uuid4()
+    request = CurationSubmissionPreviewRequest(session_id=str(session_id), mode="preview")
+    http_request = SimpleNamespace(
+        cookies={"auth_token": "unvalidated-browser-cookie"},
+        state=SimpleNamespace(),
+    )
+
+    # Missing issuer claim -> cookie must NOT be forwarded.
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
+    await module.post_submission_preview(
+        session_id,
+        request,
+        http_request,
+        user={"sub": "user-1", "cognito:groups": ["WormBaseCurator"]},
+        db=MagicMock(),
+    )
+
+    # DEV_MODE=true -> cookie must NOT be forwarded even if claims contain an issuer.
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: True)
+    await module.post_submission_preview(
+        session_id,
+        request,
+        http_request,
+        user={
+            "sub": "dev-user-123",
+            "iss": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example",
+            "cognito:groups": ["WormBaseCurator"],
+        },
+        db=MagicMock(),
+    )
+
+    assert [ctx.bearer_token for ctx in captured_contexts] == [None, None]
+    assert [ctx.authorized_group_ids for ctx in captured_contexts] == [("WB",), ("WB",)]
 
 
 @pytest.mark.asyncio
@@ -1279,12 +1353,14 @@ async def test_post_submission_execute_rolls_back_rejected_attempt(monkeypatch):
         target_key="review_export_bundle",
         candidate_ids=[str(uuid4())],
     )
+    http_request = SimpleNamespace(cookies={}, state=SimpleNamespace())
     db = _TransactionSpy()
 
     with pytest.raises(module.HTTPException, match="No eligible candidates"):
         await module.post_submission_execute(
             session_id,
             request,
+            http_request,
             user={"sub": "user-1"},
             db=db,
         )
@@ -1299,12 +1375,15 @@ async def test_post_submission_retry_delegates_to_service(monkeypatch):
     expected = object()
     captured: dict[str, object] = {}
 
-    def _retry_submission(db, session_id, submission_id, request, actor_claims):
+    def _retry_submission(
+        db, session_id, submission_id, request, *, actor_claims, auth_context=None
+    ):
         captured["db"] = db
         captured["session_id"] = session_id
         captured["submission_id"] = submission_id
         captured["request"] = request
         captured["actor_claims"] = actor_claims
+        captured["auth_context"] = auth_context
         return expected
 
     monkeypatch.setattr(module, "retry_submission", _retry_submission)
@@ -1315,25 +1394,29 @@ async def test_post_submission_retry_delegates_to_service(monkeypatch):
         submission_id=str(submission_id),
         reason="Retry after downstream outage.",
     )
-    user = {"sub": "user-1", "email": "user-1@example.org"}
+    http_request = SimpleNamespace(
+        cookies={"auth_token": "cookie-should-not-pass-for-api-key"},
+        state=SimpleNamespace(),
+    )
+    user = {"sub": "api-key-test-user", "email": "user-1@example.org"}
     db = _TransactionSpy()
 
     response = await module.post_submission_retry(
         session_id,
         submission_id,
         request,
+        http_request,
         user=user,
         db=db,
     )
 
     assert response is expected
-    assert captured == {
-        "db": db,
-        "session_id": session_id,
-        "submission_id": submission_id,
-        "request": request,
-        "actor_claims": user,
-    }
+    assert captured["db"] is db
+    assert captured["session_id"] == session_id
+    assert captured["submission_id"] == submission_id
+    assert captured["request"] is request
+    assert captured["actor_claims"] == user
+    assert captured["auth_context"].bearer_token is None
     assert db.commit_calls == 1
     assert db.rollback_calls == 0
 

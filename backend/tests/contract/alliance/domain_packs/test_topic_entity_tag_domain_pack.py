@@ -41,10 +41,12 @@ from agr_ai_curation_alliance.domain_packs import (  # noqa: E402
     load_alliance_domain_pack_registry,
 )
 from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (  # noqa: E402
+    TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
     TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
     TOPIC_ENTITY_TAG_OBJECT_TYPE,
     TOPIC_ENTITY_TAG_TOPIC,
+    TopicTagAbcSubmissionAdapter,
     materialize_topic_entity_tag_builder_state,
 )
 from agr_ai_curation_alliance.tools import topic_entity_tag_builder_tools as tools  # noqa: E402
@@ -569,14 +571,21 @@ def test_pack_pins_the_abc_and_atp_contract():
     )
 
 
-def test_topic_tag_registers_both_downloads_and_no_submission_transport():
+def test_topic_tag_registers_both_downloads_and_abc_submission_transport():
     assert curation_adapters._STRUCTURED_ADAPTER_DOMAIN_PACKS[TOPIC_ENTITY_TAG_ADAPTER_KEY] == (
         TOPIC_ENTITY_TAG_DOMAIN_PACK_ID
     )
     adapter = curation_adapters._export_adapter_for(TOPIC_ENTITY_TAG_ADAPTER_KEY)
     assert tuple(adapter.workspace_download_formats.values()) == ("JSON", "TSV")
-    assert adapter.supported_target_keys == tuple(adapter.workspace_download_formats)
-    assert curation_adapters._submission_transport_adapters_for(TOPIC_ENTITY_TAG_ADAPTER_KEY) == ()
+    assert adapter.direct_submit_target_keys == (TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,)
+    assert adapter.supported_target_keys == (
+        *adapter.workspace_download_formats,
+        TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+    )
+    transports = curation_adapters._submission_transport_adapters_for(TOPIC_ENTITY_TAG_ADAPTER_KEY)
+    assert len(transports) == 1
+    assert isinstance(transports[0], TopicTagAbcSubmissionAdapter)
+    assert transports[0].supported_target_keys == (TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,)
 
 
 def test_agent_declares_builder_tools_and_curation_routing_without_lookups():

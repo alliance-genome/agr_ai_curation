@@ -1,5 +1,8 @@
-"""Download the reviewed topic-tag record and its evidence."""
+"""Download or prepare direct-submit payloads for reviewed topic-tag records."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
 import csv
 import io
 import json
@@ -12,8 +15,17 @@ from src.lib.curation_workspace.export_adapters.json_bundle import (
 )
 from src.lib.document_files.historical_evidence import display_evidence_record
 from src.lib.domain_packs.evidence_snapshot import EvidenceSnapshot
-from src.schemas.curation_workspace import CurationExportPayloadContext, SubmissionMode
+from src.schemas.curation_workspace import (
+    CurationExportPayloadContext,
+    SubmissionMode,
+    SubmissionTargetKey,
+)
 from src.schemas.domain_envelope import DefinitionState
+
+from .constants import (
+    TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
+    TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+)
 
 
 class TopicTagExportAdapter(JsonBundleExportAdapter):
@@ -21,13 +33,44 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
         DEFAULT_JSON_BUNDLE_TARGET_KEY: "JSON",
         "topic_entity_tag_tsv": "TSV",
     }
+    direct_submit_target_keys = (TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,)
     # Plain review records retain the tagged definition as saved in the envelope.
     export_object_states = (DefinitionState.STABLE, DefinitionState.IN_DEVELOPMENT)
 
     def __init__(self, *, adapter_key: str) -> None:
         super().__init__(adapter_key=adapter_key)
-        self.supported_target_keys = tuple(self.workspace_download_formats)
-        self.supported_submission_modes = (SubmissionMode.EXPORT,)
+        self.supported_target_keys = (
+            *self.workspace_download_formats,
+            *self.direct_submit_target_keys,
+        )
+        self.supported_submission_modes = (
+            SubmissionMode.PREVIEW,
+            SubmissionMode.EXPORT,
+            SubmissionMode.DIRECT_SUBMIT,
+        )
+
+    def _validate_submission_request(
+        self,
+        *,
+        mode: SubmissionMode,
+        target_key: SubmissionTargetKey,
+    ) -> None:
+        super()._validate_submission_request(mode=mode, target_key=target_key)
+        if mode == SubmissionMode.EXPORT and target_key not in self.workspace_download_formats:
+            supported_exports = ", ".join(self.workspace_download_formats)
+            raise ValueError(
+                f"Export adapter '{self.adapter_key}' does not support export target "
+                f"'{target_key}'. Supported export targets: {supported_exports}"
+            )
+        if (
+            mode == SubmissionMode.DIRECT_SUBMIT
+            and target_key not in self.direct_submit_target_keys
+        ):
+            supported_direct = ", ".join(self.direct_submit_target_keys)
+            raise ValueError(
+                f"Export adapter '{self.adapter_key}' does not support direct-submit "
+                f"target '{target_key}'. Supported direct-submit targets: {supported_direct}"
+            )
 
     def build_export_bundle(
         self,
@@ -36,6 +79,12 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
         target_key: str,
         export_context: CurationExportPayloadContext,
     ) -> ExportBundleArtifact:
+        if target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY:
+            return self._build_abc_validate_bundle(
+                target_key=target_key,
+                export_context=export_context,
+            )
+
         # An envelope can retain evidence collected for proposals the curator did
         # not accept. Scope both files to the exact links on the published tags.
         export_context = export_context.model_copy(deep=True)
@@ -77,6 +126,67 @@ class TopicTagExportAdapter(JsonBundleExportAdapter):
             content_type="text/tab-separated-values",
             filename=f"{self.adapter_key}-{export_context.session_id}.tsv",
         )
+
+    def _build_abc_validate_bundle(
+        self,
+        *,
+        target_key: str,
+        export_context: CurationExportPayloadContext,
+    ) -> ExportBundleArtifact:
+        raw_reference = (
+            export_context.document.reference_curie
+            if export_context.document is not None
+            else None
+        )
+        reference_curie = (
+            raw_reference.strip()
+            if isinstance(raw_reference, str) and raw_reference.strip()
+            else None
+        )
+
+        tags: list[dict[str, Any]] = []
+        for draft_candidate in export_context.candidates:
+            fields = {
+                field.field_key: field.value for field in draft_candidate.draft.fields
+            }
+            tags.append(_abc_validate_tag_fields(fields))
+        for candidate in export_context.domain_envelope_candidates:
+            raw_fields = candidate.get("payload")
+            fields = raw_fields if isinstance(raw_fields, Mapping) else {}
+            tags.append(_abc_validate_tag_fields(fields))
+
+        payload_json: dict[str, Any] = {
+            "schema_version": 1,
+            "bundle_type": TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
+            "adapter_key": self.adapter_key,
+            "target_key": target_key,
+            "session_id": export_context.session_id,
+            "reference_curie": reference_curie,
+            "tags": tags,
+        }
+        return ExportBundleArtifact(
+            payload_json=payload_json,
+            payload_text=json.dumps(payload_json, indent=2, sort_keys=True),
+            content_type="application/json",
+        )
+
+
+def _abc_validate_tag_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only ABC /topic_entity_tag/validate fields, omitting blank notes."""
+
+    tag: dict[str, Any] = {
+        "topic": fields.get("topic"),
+        "mod_abbreviation": fields.get("mod_abbreviation"),
+        "negated": fields.get("negated"),
+    }
+    raw_note = fields.get("note")
+    if isinstance(raw_note, str):
+        stripped_note = raw_note.strip()
+        if stripped_note:
+            tag["note"] = stripped_note
+    elif raw_note is not None:
+        tag["note"] = raw_note
+    return tag
 
 
 def _select_tag_evidence(context: CurationExportPayloadContext) -> dict:

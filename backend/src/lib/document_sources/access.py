@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Request
 
+from src.config import is_dev_mode
 from src.lib.config.groups_loader import (
     get_group_claim_key,
     get_groups_for_provider_groups,
@@ -53,7 +54,7 @@ async def build_document_source_request_context(
         curator_token = (await get_development_reader_credentials()).token
         bearer_kind = ProviderBearerKind.SERVICE
     else:
-        curator_token = _extract_curator_token(request, user_claims)
+        curator_token = extract_curator_token(request, user_claims)
         bearer_kind = ProviderBearerKind.CURATOR
     authorized_group_ids = tuple(get_groups_for_provider_groups(list(provider_groups)))
     return DocumentSourceRequestContext(
@@ -85,11 +86,17 @@ def _coerce_group_values(value: object) -> tuple[str, ...]:
     return ()
 
 
-def _extract_curator_token(
+def extract_curator_token(
     request: Request | None,
     user_claims: Mapping[str, Any],
+    *,
+    require_verified_issuer: bool = False,
 ) -> str | None:
+    """Return the validated browser curator token for the current request, if any."""
+
     if request is None:
+        return None
+    if require_verified_issuer and not _claims_have_verified_issuer(user_claims):
         return None
     if _claims_allow_cookie_token(user_claims):
         token = (
@@ -100,6 +107,13 @@ def _extract_curator_token(
         if token:
             return token
     return None
+
+
+def _claims_have_verified_issuer(user_claims: Mapping[str, Any]) -> bool:
+    if is_dev_mode():
+        return False
+    issuer = user_claims.get("iss")
+    return isinstance(issuer, str) and bool(issuer.strip())
 
 
 def _claims_allow_cookie_token(user_claims: Mapping[str, Any]) -> bool:

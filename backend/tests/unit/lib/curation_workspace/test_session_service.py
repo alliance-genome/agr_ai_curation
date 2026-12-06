@@ -4717,7 +4717,7 @@ def test_submission_retry_reconciles_after_local_finalization_rollback_without_r
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             persisted = db_session.scalar(
                 select(SubmissionModel).where(
@@ -4728,7 +4728,7 @@ def test_submission_retry_reconciles_after_local_finalization_rollback_without_r
             assert persisted.attempt_state == "sending"
             return {"status": "accepted", "external_reference": "target:accepted"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             self.reconcile_calls += 1
             return {"status": "accepted", "external_reference": "target:accepted"}
 
@@ -4844,11 +4844,11 @@ def test_reused_submission_key_replays_unchanged_non_envelope_intent(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("A terminal accepted submission is not reconciled")
 
     adapter = CountingAdapter()
@@ -4904,11 +4904,11 @@ def test_reused_submission_key_replays_unchanged_domain_envelope_intent(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("A terminal accepted submission is not reconciled")
 
     adapter = CountingAdapter()
@@ -4964,11 +4964,11 @@ def test_reused_submission_key_rejects_changed_domain_envelope_revision(
         def __init__(self):
             self.submit_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             return {"status": "accepted"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("A terminal accepted submission is not reconciled")
 
     adapter = CountingAdapter()
@@ -5029,11 +5029,11 @@ def test_unknown_submission_outcome_is_not_blindly_resent(db_session, monkeypatc
             self.submit_calls = 0
             self.reconcile_calls = 0
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.submit_calls += 1
             raise TimeoutError("outcome unavailable")
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             self.reconcile_calls += 1
             return None
 
@@ -5096,7 +5096,7 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
             self.keys = []
             self.field_values = []
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             self.keys.append(idempotency_key)
             payload_json = payload.payload_json
             assert isinstance(payload_json, dict)
@@ -5107,7 +5107,7 @@ def test_confirmed_failure_retry_reuses_attempt_and_idempotency_key(db_session, 
                 raise SubmissionTransportError("Confirmed rejection")
             return {"status": "accepted"}
 
-        def reconcile(self, *, payload, idempotency_key):
+        def reconcile(self, *, payload, idempotency_key, auth_context=None):
             raise AssertionError("Confirmed failures are safe to retry directly")
 
     adapter = FailThenAcceptAdapter()
@@ -5348,7 +5348,7 @@ def test_execute_submission_records_target_submission_state_and_history(
     class StatefulSubmissionAdapter:
         transport_key = "stateful_submission"
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {
@@ -5427,7 +5427,7 @@ def test_execute_submission_persists_validation_errors_without_marking_session_s
     class StubSubmissionAdapter:
         transport_key = "stub_submission"
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             assert idempotency_key
             assert payload.mode == SubmissionMode.DIRECT_SUBMIT
             return {
@@ -5484,7 +5484,7 @@ def test_execute_submission_records_untyped_transport_errors_as_unknown(
     class ExplodingSubmissionAdapter:
         transport_key = "exploding_submission"
 
-        def submit(self, *, payload, idempotency_key):
+        def submit(self, *, payload, idempotency_key, auth_context=None):
             assert idempotency_key
             assert payload.target_key == DEFAULT_JSON_BUNDLE_TARGET_KEY
             raise RuntimeError("timeout talking to downstream submitter")

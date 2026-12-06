@@ -273,6 +273,124 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
             ["topic", "mod", "negated", "note", "rationale", "evidence"],
             [tag["topic"], "WB", "true", note, tag["rationale"], "[]"],
         ]
+
+        # Guarded ABC direct submit accepts the same published IN_DEVELOPMENT
+        # domain-envelope record (no definition_state blocker).
+        import httpx
+        from agr_ai_curation_alliance.domain_packs.topic_entity_tag import (
+            TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+            TopicTagAbcSubmissionAdapter,
+        )
+        from src.lib.curation_workspace import session_submission_service as sub_service
+        from src.lib.curation_workspace.submission_adapters import (
+            SubmissionAdapterRegistry,
+            SubmissionAuthContext,
+        )
+        from src.models.sql.pdf_document import PDFDocument
+        from src.schemas.curation_workspace import (
+            CurationSubmissionExecuteRequest,
+            CurationSubmissionStatus,
+        )
+
+        doc = db.get(PDFDocument, scope.document_id)
+        assert doc is not None
+        doc.source_provider_reference_curie = "AGRKB:101000000055784"
+        db.add(doc)
+        db.commit()
+
+        monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_ENABLED", "true")
+        monkeypatch.setenv(
+            "ABC_TOPIC_TAG_SUBMISSION_BASE_URL",
+            "https://stage-literature-rest.alliancegenome.org",
+        )
+        abc_posts: list[dict] = []
+
+        def _abc_handler(req: httpx.Request) -> httpx.Response:
+            if req.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "mod_corpus_associations": [
+                            {"mod_abbreviation": "WB", "corpus": True}
+                        ]
+                    },
+                )
+            body = json.loads(req.content.decode("utf-8"))
+            abc_posts.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "topic_entity_tag_id": 5234999,
+                    "outcome": "created",
+                    "replaced": False,
+                    "deleted_tag_ids": [],
+                    "tag": {
+                        "topic_entity_tag_id": 5234999,
+                        "reference_curie": body["reference_curie"],
+                        "topic": body["topic"],
+                        "negated": body["negated"],
+                        "note": body.get("note"),
+                    },
+                },
+            )
+
+        transport = httpx.MockTransport(_abc_handler)
+        abc_adapter = TopicTagAbcSubmissionAdapter(
+            http_client_factory=lambda timeout: httpx.Client(
+                transport=transport,
+                timeout=httpx.Timeout(timeout),
+                follow_redirects=False,
+            )
+        )
+        monkeypatch.setattr(
+            sub_service,
+            "_submission_adapter_registry",
+            lambda: SubmissionAdapterRegistry(adapters=(abc_adapter,)),
+        )
+
+        auth_ctx = SubmissionAuthContext(
+            bearer_token="curator-lifecycle-token",
+            authorized_group_ids=("WB",),
+        )
+        wb_claims = {"sub": scope.owner_id, "cognito:groups": ["WormBaseCurator"]}
+        direct_preview = submission_preview(
+            db,
+            session_id,
+            CurationSubmissionPreviewRequest(
+                session_id=str(session_id),
+                mode=SubmissionMode.DIRECT_SUBMIT,
+                candidate_ids=[decision.candidate.candidate_id],
+            ),
+            actor_claims=wb_claims,
+            auth_context=auth_ctx,
+        )
+        assert direct_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
+        assert direct_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
+        assert direct_preview.submission.readiness[0].ready is True
+
+        executed = sub_service.execute_submission(
+            db,
+            session_id,
+            CurationSubmissionExecuteRequest(
+                session_id=str(session_id),
+                idempotency_key=str(uuid4()),
+                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+                candidate_ids=[decision.candidate.candidate_id],
+            ),
+            actor_claims=wb_claims,
+            auth_context=auth_ctx,
+        )
+        assert executed.submission.status is CurationSubmissionStatus.ACCEPTED
+        assert executed.submission.external_reference == "5234999"
+        assert abc_posts == [
+            {
+                "reference_curie": "AGRKB:101000000055784",
+                "topic": tag["topic"],
+                "mod_abbreviation": "WB",
+                "negated": True,
+                "note": note,
+            }
+        ]
         db.rollback()
 
     assert decision.candidate.status.value == "accepted"

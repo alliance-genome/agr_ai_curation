@@ -61,6 +61,8 @@ from src.lib.curation_workspace.session_validation_service import (
 )
 from src.lib.curation_workspace.submission_adapters import (
     DIRECT_SUBMISSION_RESULT_STATUSES,
+    SubmissionAuthContext,
+    SubmissionReadinessResult,
     SubmissionTransportAdapter,
     SubmissionTransportError,
     SubmissionTransportResult,
@@ -1713,7 +1715,12 @@ def _default_direct_submission_target_key(
     if not supported_target_keys:
         export_adapter = _export_adapter_registry().get(adapter_key)
         if export_adapter is not None:
-            supported_target_keys = tuple(export_adapter.supported_target_keys)
+            direct_submit_targets = getattr(export_adapter, "direct_submit_target_keys", None)
+            supported_target_keys = tuple(
+                direct_submit_targets
+                if direct_submit_targets is not None
+                else export_adapter.supported_target_keys
+            )
 
     if not supported_target_keys:
         raise HTTPException(
@@ -1795,6 +1802,46 @@ def _resolve_submission_transport_adapter(target_key: str) -> SubmissionTranspor
             exc=exc,
             level=logging.WARNING,
         )
+
+
+def _optional_submission_transport_adapter(target_key: str) -> Any | None:
+    try:
+        return _resolve_submission_transport_adapter(target_key)
+    except (AttributeError, HTTPException):
+        return None
+
+
+def _supported_object_states_for_target(target_key: str) -> Sequence[DefinitionState]:
+    transport_adapter = _optional_submission_transport_adapter(target_key)
+    if transport_adapter is None:
+        return (DefinitionState.STABLE,)
+    return getattr(transport_adapter, "supported_object_states", (DefinitionState.STABLE,))
+
+
+def _export_adapter_supports_direct_submit(adapter_key: str, target_key: str) -> bool:
+    export_adapter = _export_adapter_registry().get(adapter_key)
+    if export_adapter is None:
+        return False
+    modes = getattr(export_adapter, "supported_submission_modes", ())
+    targets = getattr(export_adapter, "supported_target_keys", ())
+    return (
+        SubmissionMode.DIRECT_SUBMIT in modes
+        and (not targets or target_key in targets)
+        and callable(getattr(export_adapter, "build_submission_payload", None))
+    )
+
+
+def _effective_submission_auth_context(
+    auth_context: SubmissionAuthContext | None,
+    actor_claims: Mapping[str, Any],
+) -> SubmissionAuthContext:
+    if auth_context is not None and auth_context.authorized_group_ids:
+        return auth_context
+    resolved_groups = tuple(active_groups_from_actor_claims(actor_claims))
+    return SubmissionAuthContext(
+        bearer_token=auth_context.bearer_token if auth_context is not None else None,
+        authorized_group_ids=resolved_groups,
+    )
 
 
 def _base_submission_payload_context(
@@ -2255,6 +2302,7 @@ def _execute_direct_submission_attempt(
     intent_fingerprint: str | None,
     retry_confirmed_failure: bool = False,
     action_metadata: Mapping[str, Any] | None = None,
+    auth_context: SubmissionAuthContext | None = None,
 ) -> tuple[CurationSubmissionRecord, CurationActionLogEntry]:
     """Durably stage, deliver, and reconcile one idempotent submission attempt."""
 
@@ -2270,6 +2318,27 @@ def _execute_direct_submission_attempt(
     replayed_terminal_attempt = False
 
     if submission_row is None:
+        if hasattr(transport_adapter, "check_readiness"):
+            readiness_result = transport_adapter.check_readiness(
+                payload=payload,
+                auth_context=auth_context,
+            )
+            if not readiness_result.ready:
+                message = (
+                    readiness_result.response_message
+                    or (
+                        readiness_result.validation_errors[0]
+                        if readiness_result.validation_errors
+                        else "Submission pre-flight checks failed."
+                    )
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "message": message,
+                        "validation_errors": list(readiness_result.validation_errors),
+                    },
+                )
         submission_row = SubmissionModel(
             session_id=session_row.id,
             adapter_key=adapter_key,
@@ -2386,6 +2455,7 @@ def _execute_direct_submission_attempt(
                 result = transport_adapter.reconcile(
                     payload=payload,
                     idempotency_key=idempotency_key,
+                    auth_context=auth_context,
                 )
                 if result is None:
                     result = normalize_submission_transport_result(
@@ -2402,6 +2472,7 @@ def _execute_direct_submission_attempt(
                     transport_adapter.submit(
                         payload=payload,
                         idempotency_key=idempotency_key,
+                        auth_context=auth_context,
                     )
                 )
         except Exception as exc:
@@ -2601,6 +2672,8 @@ def submission_preview(
     session_id: str | UUID,
     request: CurationSubmissionPreviewRequest,
     actor_claims: dict[str, Any],
+    *,
+    auth_context: SubmissionAuthContext | None = None,
 ) -> CurationSubmissionPreviewResponse:
     normalized_session_id = _normalize_uuid(session_id, field_name="session_id")
     request_session_id = _normalize_uuid(request.session_id, field_name="session_id")
@@ -2630,6 +2703,8 @@ def submission_preview(
             mode=request.mode,
             requested_target_key=request.target_key,
         )
+        if request.mode == SubmissionMode.DIRECT_SUBMIT:
+            export_object_states = _supported_object_states_for_target(target_key)
     candidate_map, target_candidate_ids = _resolve_submission_target_candidate_ids(
         session_row,
         request.candidate_ids,
@@ -2695,35 +2770,94 @@ def submission_preview(
     ]
 
     complete_download = bool(ready_candidates) and len(ready_candidates) == len(readiness)
-    payload = (
-        (
-            _build_submission_execute_payload(
-                db=db,
-                session_row=session_row,
-                mode=request.mode,
-                target_key=target_key,
-                ready_candidates=ready_candidates,
-                session_validation=session_validation,
-                domain_context=domain_context,
-                readiness=readiness,
-            )
-            if request.mode == SubmissionMode.EXPORT
-            else _build_submission_preview_payload(
-                db=db,
-                session_row=session_row,
-                submission_adapter=submission_adapter,
-                mode=request.mode,
-                target_key=target_key,
-                ready_candidates=ready_candidates,
-                session_validation=session_validation,
-                domain_context=domain_context,
-                readiness=readiness,
-            )
+    transport_readiness: SubmissionReadinessResult | None = None
+    if request.mode == SubmissionMode.DIRECT_SUBMIT:
+        transport_adapter = _optional_submission_transport_adapter(target_key)
+        should_build_direct_payload = request.include_payload or (
+            transport_adapter is not None and hasattr(transport_adapter, "check_readiness")
         )
-        if request.include_payload and (not workspace_download or complete_download)
-        else None
+        direct_payload = (
+            (
+                _build_submission_execute_payload(
+                    db=db,
+                    session_row=session_row,
+                    mode=request.mode,
+                    target_key=target_key,
+                    ready_candidates=ready_candidates,
+                    session_validation=session_validation,
+                    domain_context=domain_context,
+                    readiness=readiness,
+                )
+                if _export_adapter_supports_direct_submit(session_row.adapter_key, target_key)
+                else _build_submission_preview_payload(
+                    db=db,
+                    session_row=session_row,
+                    submission_adapter=submission_adapter,
+                    mode=request.mode,
+                    target_key=target_key,
+                    ready_candidates=ready_candidates,
+                    session_validation=session_validation,
+                    domain_context=domain_context,
+                    readiness=readiness,
+                )
+            )
+            if should_build_direct_payload
+            else None
+        )
+        if (
+            direct_payload is not None
+            and transport_adapter is not None
+            and hasattr(transport_adapter, "check_readiness")
+        ):
+            effective_auth_context = _effective_submission_auth_context(
+                auth_context, actor_claims
+            )
+            transport_readiness = transport_adapter.check_readiness(
+                payload=direct_payload,
+                auth_context=effective_auth_context,
+            )
+        payload = direct_payload if request.include_payload else None
+    else:
+        payload = (
+            (
+                _build_submission_execute_payload(
+                    db=db,
+                    session_row=session_row,
+                    mode=request.mode,
+                    target_key=target_key,
+                    ready_candidates=ready_candidates,
+                    session_validation=session_validation,
+                    domain_context=domain_context,
+                    readiness=readiness,
+                )
+                if request.mode == SubmissionMode.EXPORT
+                else _build_submission_preview_payload(
+                    db=db,
+                    session_row=session_row,
+                    submission_adapter=submission_adapter,
+                    mode=request.mode,
+                    target_key=target_key,
+                    ready_candidates=ready_candidates,
+                    session_validation=session_validation,
+                    domain_context=domain_context,
+                    readiness=readiness,
+                )
+            )
+            if request.include_payload and (not workspace_download or complete_download)
+            else None
+        )
+    submission_warnings = dedupe(
+        [
+            *(payload.warnings if payload is not None else ()),
+            *(transport_readiness.warnings if transport_readiness is not None else ()),
+        ]
     )
-    submission_warnings = list(payload.warnings) if payload is not None else []
+    if request.mode == SubmissionMode.EXPORT:
+        preview_status = CurationSubmissionStatus.EXPORT_READY
+    elif transport_readiness is not None and not transport_readiness.ready:
+        preview_status = CurationSubmissionStatus.VALIDATION_ERRORS
+    else:
+        preview_status = CurationSubmissionStatus.PREVIEW_READY
 
     return CurationSubmissionPreviewResponse(
         submission=CurationSubmissionRecord(
@@ -2732,17 +2866,27 @@ def submission_preview(
             adapter_key=session_row.adapter_key,
             mode=request.mode,
             target_key=target_key,
-            status=(
-                CurationSubmissionStatus.EXPORT_READY
-                if request.mode == SubmissionMode.EXPORT
-                else CurationSubmissionStatus.PREVIEW_READY
-            ),
+            status=preview_status,
             readiness=readiness,
             payload=_submission_payload_model_input(payload),
             requested_at=datetime.now(timezone.utc),
             completed_at=datetime.now(timezone.utc),
-            validation_errors=[],
+            response_message=(
+                transport_readiness.response_message
+                if transport_readiness is not None
+                else None
+            ),
+            validation_errors=(
+                list(transport_readiness.validation_errors)
+                if transport_readiness is not None
+                else []
+            ),
             warnings=submission_warnings,
+            submission_state=(
+                dict(transport_readiness.submission_state)
+                if transport_readiness is not None
+                else {}
+            ),
         ),
         session_validation=session_validation,
     )
@@ -2753,6 +2897,8 @@ def execute_submission(
     session_id: str | UUID,
     request: CurationSubmissionExecuteRequest,
     actor_claims: dict[str, Any],
+    *,
+    auth_context: SubmissionAuthContext | None = None,
 ) -> CurationSubmissionExecuteResponse:
     """Execute a submission after committing its intent and sending state."""
 
@@ -2805,6 +2951,7 @@ def execute_submission(
         target_candidate_ids=target_candidate_ids,
         expected_envelope_revisions=request.expected_envelope_revisions,
         active_groups=active_groups_from_actor_claims(actor_claims),
+        export_object_states=_supported_object_states_for_target(request.target_key),
     )
     readiness = _dedupe_envelope_scoped_readiness([
         _candidate_submission_readiness(
@@ -2852,6 +2999,7 @@ def execute_submission(
         ready_candidates=ready_candidates,
         domain_context=domain_context,
     )
+    effective_auth_context = _effective_submission_auth_context(auth_context, actor_claims)
     response_submission, action_log_entry = _execute_direct_submission_attempt(
         db=db,
         session_row=session_row,
@@ -2865,6 +3013,7 @@ def execute_submission(
         action_type=CurationActionType.SUBMISSION_EXECUTED,
         idempotency_key=request.idempotency_key,
         intent_fingerprint=intent_fingerprint,
+        auth_context=effective_auth_context,
     )
     db.expire_all()
 
@@ -2892,6 +3041,8 @@ def retry_submission(
     submission_id: str | UUID,
     request: CurationSubmissionRetryRequest,
     actor_claims: dict[str, Any],
+    *,
+    auth_context: SubmissionAuthContext | None = None,
 ) -> CurationSubmissionRetryResponse:
     """Safely retry a confirmed failure or reconcile an ambiguous attempt."""
 
@@ -2954,6 +3105,7 @@ def retry_submission(
         target_candidate_ids=target_candidate_ids,
         expected_envelope_revisions=request.expected_envelope_revisions,
         active_groups=active_groups_from_actor_claims(actor_claims),
+        export_object_states=_supported_object_states_for_target(original_submission.target_key),
     )
     readiness = _dedupe_envelope_scoped_readiness([
         _candidate_submission_readiness(
@@ -2994,6 +3146,7 @@ def retry_submission(
         readiness=readiness,
     )
     retry_reason = _normalized_optional_string(request.reason, field_name="reason")
+    effective_auth_context = _effective_submission_auth_context(auth_context, actor_claims)
     response_submission, action_log_entry = _execute_direct_submission_attempt(
         db=db,
         session_row=session_row,
@@ -3014,6 +3167,7 @@ def retry_submission(
             "original_submission_id": str(original_submission.id),
             "retry_reason": retry_reason,
         },
+        auth_context=effective_auth_context,
     )
     db.expire_all()
 
