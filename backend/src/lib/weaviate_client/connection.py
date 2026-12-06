@@ -249,19 +249,24 @@ def set_connection(connection: WeaviateConnection) -> None:
     _connection = connection
 
 
-def connect_to_weaviate(url: str = "http://localhost:8080",
-                        api_key: Optional[str] = None) -> WeaviateClient:
+def connect_to_weaviate(
+    url: str = "http://localhost:8080",
+    api_key: Optional[str] = None,
+    *,
+    caller_reports_failure: bool = False,
+) -> WeaviateClient:
     """Establish a global Weaviate connection.
 
     Args:
         url: Weaviate instance URL
         api_key: Optional API key for authentication
+        caller_reports_failure: Let the caller report a connection failure.
 
     Returns:
         Weaviate client instance
     """
     connection = WeaviateConnection(url, api_key)
-    client = connection.connect()
+    client = connection.connect(caller_reports_failure=caller_reports_failure)
     require_expected_engine_version(client)
     set_connection(connection)
     return client

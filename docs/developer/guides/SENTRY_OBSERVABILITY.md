@@ -409,17 +409,22 @@ TraceReview with no trace errors.
 
 ## Initialization
 
-Backend initialization lives in `backend/src/lib/observability/sentry.py` and is
-called during app startup and, when both benchmark execution gates are enabled,
-as the first step of standalone benchmark worker runtime initialization. Disabled
-workers skip Sentry and all other runtime initialization. With a configured DSN,
+Backend initialization lives in `backend/src/lib/observability/sentry.py`. The
+API calls it during app startup. The standalone Weaviate CLI calls it before
+connecting to Weaviate, and the benchmark worker calls it as its first runtime
+initialization step when both execution gates are enabled. Disabled workers
+skip Sentry and all other runtime initialization. With a configured DSN,
 the API refuses to start if DSN validation, SDK import, or core SDK setup fails.
 The startup error omits configuration values and the underlying exception.
-Optional AI integration loading remains warn-only. The standalone benchmark
-worker retains its best-effort startup policy.
-Both processes use the SDK's default atexit integration to flush pending Sentry
-events on process exit; the worker also retains its explicit Langfuse flush after
-claim tasks stop.
+Optional AI integration loading remains warn-only. The standalone worker and CLI
+log a warning and continue if Sentry initialization fails. All three processes
+use the SDK's default atexit integration to flush pending Sentry events on exit.
+The worker also flushes Langfuse after claim tasks stop.
+The CLI owns the startup error log for connection and engine-version failures.
+It logs a fixed message and the exception class so log promotion produces one
+event without connection details.
+Application error and transaction events omit the SDK's `extra["sys.argv"]`
+field because command arguments can contain API keys and raw identifiers.
 
 Configured Langfuse failures report under component `langfuse` and group by
 operation (`initialization_failed`, `instrumentation_failed`,

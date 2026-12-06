@@ -10,7 +10,7 @@ from src.lib.weaviate_client import cli as weaviate_cli
 
 
 def _invoke_list_documents(monkeypatch, response, *args):
-    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_: None)
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
     monkeypatch.setattr(weaviate_cli, "list_documents", lambda *_args, **_kwargs: response)
 
     return CliRunner().invoke(
@@ -103,7 +103,7 @@ def test_get_document_text_uses_lean_document_result(monkeypatch):
             "schema_version": "1.0",
         }
     )
-    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_: None)
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
     monkeypatch.setattr(weaviate_cli, "get_document", get_document)
 
     result = CliRunner().invoke(
@@ -123,7 +123,7 @@ def test_get_document_text_uses_lean_document_result(monkeypatch):
 @pytest.mark.parametrize("options", [["--show-chunks"], ["--output-format", "json"]])
 def test_get_document_fetches_preview_for_outputs_that_display_it(monkeypatch, options):
     get_document = AsyncMock(return_value={"chunks": [{"content": "preview text"}], "total_chunks": 1})
-    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_: None)
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
     monkeypatch.setattr(weaviate_cli, "get_document", get_document)
     result = CliRunner().invoke(weaviate_cli.cli, ["get-document", "doc", "--user-id", "user", *options])
     assert result.exit_code == 0
