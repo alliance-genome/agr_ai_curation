@@ -142,7 +142,7 @@ function ChatNoticeBars({
                 size="small"
                 value={refineText}
                 onChange={(event) => onRefineTextChange(event.target.value)}
-                placeholder="e.g., Use limit 50 for mouse (MGI)"
+                placeholder="e.g., Use limit 50 and add a species or provider filter"
                 slotProps={{
                   htmlInput: {
                     'aria-label': 'Refine query instructions',

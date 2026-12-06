@@ -59,7 +59,7 @@ describe('ChatNoticeBars', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Query too broad. Please refine.')
 
-    const input = screen.getByPlaceholderText('e.g., Use limit 50 for mouse (MGI)')
+    const input = screen.getByPlaceholderText('e.g., Use limit 50 and add a species or provider filter')
     await user.type(input, '!')
     expect(onRefineTextChange).toHaveBeenCalled()
 
