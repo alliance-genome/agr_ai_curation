@@ -338,6 +338,7 @@ def _build_execute_flow_summary_content(
     status: str,
     final_user_output: Optional[str],
     failure_reason: Optional[str],
+    curation_handoff_session_count: int = 0,
 ) -> str:
     """Build the user-visible durable transcript content for one completed flow turn."""
 
@@ -349,6 +350,10 @@ def _build_execute_flow_summary_content(
             "Flow failed before producing a final output. "
             f"Reason: {_format_flow_failure_reason(failure_reason)}"
         )
+    if curation_handoff_session_count == 1:
+        return "Prepared 1 curation review session."
+    if curation_handoff_session_count > 1:
+        return f"Prepared {curation_handoff_session_count} curation review sessions."
     return "No final user-visible output was emitted."
 
 
@@ -481,11 +486,19 @@ def _build_execute_flow_summary_row(
         if created_at is not None:
             break
 
+    curation_handoff = payload_json.get("curation_handoff")
+    curation_handoff_session_count = (
+        len(curation_handoff.get("review_session_ids") or [])
+        if isinstance(curation_handoff, dict)
+        else 0
+    )
+
     return ExecuteFlowTranscriptRow(
         content=_build_execute_flow_summary_content(
             status=status,
             final_user_output=final_user_output,
             failure_reason=failure_reason,
+            curation_handoff_session_count=curation_handoff_session_count,
         ),
         message_type=FLOW_SUMMARY_MESSAGE_TYPE,
         payload_json=payload_json,

@@ -2013,6 +2013,19 @@ def test_execute_flow_endpoint_replays_completed_turn_without_rerunning(
     )
     assert [message.role for message in stored_turn_messages] == ["user", "flow"]
     assert stored_turn_messages[1].message_type == chat.FLOW_SUMMARY_MESSAGE_TYPE
+    serialized = chat._serialize_message(stored_turn_messages[1])
+    if review_session_ids:
+        assert stored_turn_messages[1].payload_json["curation_handoff"] == {
+            "review_session_ids": review_session_ids,
+            "adapter_keys": adapter_keys,
+        }
+        assert serialized.payload_json["curation_handoff"] == {
+            "review_session_ids": review_session_ids,
+            "adapter_keys": adapter_keys,
+        }
+    else:
+        assert "curation_handoff" not in stored_turn_messages[1].payload_json
+        assert "curation_handoff" not in serialized.payload_json
     assert stored_turn_messages[1].payload_json[chat.FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY].startswith(
         "Flow execution summary for follow-up questions"
     )
@@ -3770,3 +3783,108 @@ async def test_incomplete_review_publishes_saved_source_to_flow_card(monkeypatch
     assert _PROVIDER_REFUSAL_SENTINEL not in json.dumps(events)
     assert finished in summary[chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY]
     assert summary["flow_run_id"] == finished["flow_run_id"]
+
+
+def test_flow_summary_row_persists_and_serializes_handoff_only_completion():
+    row = chat._build_execute_flow_summary_row(
+        flow_id="flow-handoff",
+        flow_name="Handoff Only Flow",
+        flow_run_id="run-handoff",
+        session_id="session-handoff",
+        document_id="doc-1",
+        status="completed",
+        trace_id="trace-handoff",
+        final_user_output=None,
+        failure_reason=None,
+        assistant_message="Flow summary",
+        run_started_event=None,
+        terminal_events=[
+            {
+                "type": "CURATION_HANDOFF_READY",
+                "details": {
+                    "review_session_ids": ["review-session-1"],
+                    "adapter_keys": ["gene"],
+                    "document_id": "doc-1",
+                },
+            },
+            {
+                "type": "FLOW_FINISHED",
+                "status": "completed",
+                "review_session_ids": ["review-session-1"],
+            },
+        ],
+    )
+
+    assert row.content == "Prepared 1 curation review session."
+    assert row.payload_json["curation_handoff"] == {
+        "review_session_ids": ["review-session-1"],
+        "adapter_keys": ["gene"],
+        "document_id": "doc-1",
+    }
+
+    legacy_record = SimpleNamespace(
+        message_id="msg-legacy-handoff",
+        session_id="session-handoff",
+        chat_kind=chat.ASSISTANT_CHAT_KIND,
+        turn_id="turn-handoff",
+        role="flow",
+        message_type=chat.FLOW_SUMMARY_MESSAGE_TYPE,
+        content="No final user-visible output was emitted.",
+        payload_json={
+            "flow_id": "flow-handoff",
+            chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: [
+                {
+                    "type": "CURATION_HANDOFF_READY",
+                    "details": {
+                        "review_session_ids": ["review-legacy-1", "review-legacy-2"],
+                        "adapter_keys": ["gene", "allele"],
+                        "document_id": "doc-1",
+                    },
+                },
+            ],
+        },
+        trace_id="trace-handoff",
+        created_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
+    )
+
+    serialized = chat._serialize_message(legacy_record)
+    assert serialized.payload_json["curation_handoff"] == {
+        "review_session_ids": ["review-legacy-1", "review-legacy-2"],
+        "adapter_keys": ["gene", "allele"],
+        "document_id": "doc-1",
+    }
+    assert chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY not in serialized.payload_json
+
+
+def test_flow_summary_row_omits_curation_handoff_when_review_session_ids_empty():
+    row = chat._build_execute_flow_summary_row(
+        flow_id="flow-empty-handoff",
+        flow_name="Empty Handoff Flow",
+        flow_run_id="run-empty-handoff",
+        session_id="session-empty-handoff",
+        document_id="doc-1",
+        status="completed",
+        trace_id="trace-empty-handoff",
+        final_user_output=None,
+        failure_reason=None,
+        assistant_message="Flow summary",
+        run_started_event=None,
+        terminal_events=[
+            {
+                "type": "CURATION_HANDOFF_READY",
+                "details": {
+                    "review_session_ids": [],
+                    "adapter_keys": ["gene"],
+                    "document_id": "doc-1",
+                },
+            },
+            {
+                "type": "FLOW_FINISHED",
+                "status": "completed",
+                "review_session_ids": [],
+            },
+        ],
+    )
+
+    assert "curation_handoff" not in row.payload_json
+    assert row.content == "No final user-visible output was emitted."

@@ -167,6 +167,12 @@ def validate_chat_curation_prep_request(
     return context, adapter_keys
 
 
+_CHAT_PREP_SOURCE_KINDS = (
+    CurationExtractionSourceKind.CHAT,
+    CurationExtractionSourceKind.FLOW,
+)
+
+
 def _load_chat_prep_context(
     *,
     session_id: str,
@@ -177,7 +183,7 @@ def _load_chat_prep_context(
         db=db,
         origin_session_id=session_id,
         user_id=user_id,
-        source_kind=CurationExtractionSourceKind.CHAT,
+        source_kinds=_CHAT_PREP_SOURCE_KINDS,
         exclude_agent_keys=[CURATION_PREP_AGENT_ID],
     )
     document_ids = _unique_non_empty(record.document_id for record in extraction_results)

@@ -2962,4 +2962,220 @@ describe('Chat local container auto-scroll', () => {
     })
     expect(scrollIntoViewMock).not.toHaveBeenCalled()
   })
+
+  it('surfaces CURATION_HANDOFF_READY for a single session and preserves it across remount', async () => {
+    const view = renderChat({
+      sessionId: 'session-handoff-1',
+      events: [
+        {
+          type: 'CURATION_HANDOFF_READY',
+          session_id: 'session-handoff-1',
+          turn_id: 'turn-handoff-1',
+          timestamp: '2026-12-06T00:00:00Z',
+          details: {
+            review_session_ids: ['review-session-42'],
+            adapter_keys: ['topic_entity_tag'],
+            document_id: 'doc-1',
+          },
+        },
+      ],
+    })
+
+    expect(await screen.findByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-session-42',
+    )
+    view.unmount()
+
+    renderChat({ sessionId: 'session-handoff-1' })
+    expect(await screen.findByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-session-42',
+    )
+  })
+
+  it('attaches multi-session CURATION_HANDOFF_READY links to the same flow turn assistant message', async () => {
+    renderChat({
+      sessionId: 'session-handoff-multi',
+      events: [
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-handoff-multi',
+          turn_id: 'turn-multi',
+          timestamp: '2026-12-06T00:00:00Z',
+          details: {
+            output: 'Flow extracted gene and allele annotations.',
+            formatter_node_id: 'chat-out',
+          },
+        },
+        {
+          type: 'CURATION_HANDOFF_READY',
+          session_id: 'session-handoff-multi',
+          turn_id: 'turn-multi',
+          timestamp: '2026-12-06T00:00:01Z',
+          details: {
+            review_session_ids: ['review-gene', 'review-allele'],
+            adapter_keys: ['gene', 'allele'],
+            document_id: 'doc-1',
+          },
+        },
+      ],
+    })
+
+    expect(await screen.findByText('Flow extracted gene and allele annotations.')).toBeInTheDocument()
+    expect(screen.getByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open Gene Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-gene',
+    )
+    expect(screen.getByRole('link', { name: 'Open Allele Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-allele',
+    )
+    expect(screen.getByRole('link', { name: 'Open Curation Queue' })).toHaveAttribute(
+      'href',
+      '/curation',
+    )
+    expect(screen.getAllByTestId('curation-handoff-card')).toHaveLength(1)
+  })
+
+  it('does not render a curation handoff card when review_session_ids is empty', async () => {
+    renderChat({
+      sessionId: 'session-handoff-empty',
+      events: [
+        {
+          type: 'CHAT_OUTPUT_READY',
+          session_id: 'session-handoff-empty',
+          turn_id: 'turn-empty',
+          timestamp: '2026-12-06T00:00:00Z',
+          details: {
+            output: 'Flow completed with no review sessions.',
+          },
+        },
+        {
+          type: 'CURATION_HANDOFF_READY',
+          session_id: 'session-handoff-empty',
+          turn_id: 'turn-empty',
+          timestamp: '2026-12-06T00:00:01Z',
+          details: {
+            review_session_ids: [],
+            adapter_keys: ['gene'],
+          },
+        },
+      ],
+    })
+
+    expect(await screen.findByText('Flow completed with no review sessions.')).toBeInTheDocument()
+    expect(screen.queryByTestId('curation-handoff-card')).not.toBeInTheDocument()
+  })
+
+  it('restores a curation handoff card from server flow_summary history and suppresses legacy placeholder text', async () => {
+    const messages = buildRestorableChatMessages([
+      {
+        message_id: 'summary-handoff-1',
+        session_id: 'session-restore-handoff',
+        chat_kind: 'assistant_chat',
+        role: 'flow',
+        message_type: 'flow_summary',
+        turn_id: 'turn-restore',
+        created_at: '2026-12-06T00:00:00Z',
+        content: 'No final user-visible output was emitted.',
+        payload_json: {
+          curation_handoff: {
+            review_session_ids: ['review-restored-1'],
+            adapter_keys: ['gene'],
+            document_id: 'doc-1',
+          },
+        },
+      },
+    ])
+
+    renderChat({
+      sessionId: 'session-restore-handoff',
+      restoredTranscript: { sessionId: 'session-restore-handoff', messages },
+    })
+
+    expect(await screen.findByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-restored-1',
+    )
+    expect(screen.queryByText('No final user-visible output was emitted.')).not.toBeInTheDocument()
+  })
+
+  it('preserves curation handoff when CURATION_HANDOFF_READY arrives before TEXT_MESSAGE_CONTENT on the same turn', async () => {
+    renderChat({
+      sessionId: 'session-handoff-before-text',
+      events: [
+        {
+          type: 'CURATION_HANDOFF_READY',
+          session_id: 'session-handoff-before-text',
+          turn_id: 'turn-before-text',
+          timestamp: '2026-12-06T00:00:00Z',
+          details: {
+            review_session_ids: ['review-preferred-1'],
+            adapter_keys: ['gene'],
+            document_id: 'doc-1',
+          },
+        },
+        {
+          type: 'TEXT_MESSAGE_CONTENT',
+          session_id: 'session-handoff-before-text',
+          turn_id: 'turn-before-text',
+          timestamp: '2026-12-06T00:00:01Z',
+          content: "Flow 'Gene Flow' completed. Review the generated results above.",
+        },
+      ],
+    })
+
+    expect(
+      await screen.findByText("Flow 'Gene Flow' completed. Review the generated results above."),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-preferred-1',
+    )
+    expect(screen.getAllByTestId('curation-handoff-card')).toHaveLength(1)
+  })
+
+  it('keeps FILE_READY download cards separate from CURATION_HANDOFF_READY on the same turn', async () => {
+    renderChat({
+      sessionId: 'session-file-and-handoff',
+      events: [
+        {
+          type: 'FILE_READY',
+          session_id: 'session-file-and-handoff',
+          turn_id: 'turn-file-handoff',
+          timestamp: '2026-12-06T00:00:00Z',
+          details: {
+            file_id: 'file-export-1',
+            filename: 'annotations.tsv',
+            format: 'tsv',
+            download_url: '/api/files/file-export-1/download',
+          },
+        },
+        {
+          type: 'CURATION_HANDOFF_READY',
+          session_id: 'session-file-and-handoff',
+          turn_id: 'turn-file-handoff',
+          timestamp: '2026-12-06T00:00:01Z',
+          details: {
+            review_session_ids: ['review-after-file'],
+            adapter_keys: ['gene'],
+            document_id: 'doc-1',
+          },
+        },
+      ],
+    })
+
+    expect(await screen.findByText('annotations.tsv')).toBeInTheDocument()
+    expect(screen.getByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
+      'href',
+      '/curation/review-after-file',
+    )
+  })
 })

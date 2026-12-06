@@ -104,7 +104,10 @@ async def test_whole_result_preview_confirms_once_without_assistant_phrase(conte
     assert context.captured["scope"]["user_id"] == "user"
     assert context.captured["scope"]["origin_session_id"] == "session"
     assert context.captured["scope"]["document_id"] == "doc"
-    assert context.captured["scope"]["source_kind"].value == "chat"
+    assert context.captured["scope"]["source_kinds"] == (
+        CurationExtractionSourceKind.CHAT,
+        CurationExtractionSourceKind.FLOW,
+    )
     args, kwargs = context.run.call_args
     assert args[0] == context.records
     assert kwargs["scope_confirmation"].expected_review_row_count == 14
@@ -273,4 +276,29 @@ async def test_zero_active_confirmation_requires_canonical_retirement(context, m
     result = await call("confirm", expected_candidate_count=0, authoritative_user_request="Yes")
     assert result["status"] == "prepared"
     assert result["candidate_count"] == 0
+    context.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_flow_extraction_result_in_chat_session_can_preview_and_confirm(context):
+    context.records[0] = context.records[0].model_copy(
+        update={
+            "extraction_result_id": "flow-r1",
+            "source_kind": CurationExtractionSourceKind.FLOW,
+            "flow_run_id": "flow-run-1",
+        }
+    )
+    preview = await call(result_refs=["extraction-result:flow-r1"])
+    assert preview["status"] == "confirmation_required"
+    assert context.captured["scope"]["source_kinds"] == (
+        CurationExtractionSourceKind.CHAT,
+        CurationExtractionSourceKind.FLOW,
+    )
+    result = await call(
+        "confirm",
+        result_refs=["extraction-result:flow-r1"],
+        authoritative_user_request="Yes",
+    )
+    assert result["status"] == "prepared"
+    assert result["candidate_count"] == 14
     context.run.assert_awaited_once()

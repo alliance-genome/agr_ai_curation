@@ -1010,11 +1010,58 @@ def _history_table_notices(
     return notices
 
 
+def _history_curation_handoff(
+    terminal_events: Sequence[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Project durable curation handoff metadata from completed terminal events."""
+    for event in reversed(terminal_events):
+        if event.get("type") != "CURATION_HANDOFF_READY":
+            continue
+        details = event.get("details")
+        container = details if isinstance(details, dict) else event
+        raw_session_ids = container.get("review_session_ids")
+        if not isinstance(raw_session_ids, list):
+            return None
+        review_session_ids = list(
+            dict.fromkeys(
+                normalized
+                for raw_id in raw_session_ids
+                if isinstance(raw_id, str) and (normalized := raw_id.strip())
+            )
+        )
+        if not review_session_ids:
+            return None
+        raw_adapter_keys = container.get("adapter_keys")
+        adapter_keys = (
+            [
+                normalized
+                for raw_key in raw_adapter_keys
+                if isinstance(raw_key, str) and (normalized := raw_key.strip())
+            ]
+            if isinstance(raw_adapter_keys, list)
+            else []
+        )
+        raw_document_id = container.get("document_id")
+        document_id = (
+            raw_document_id.strip()
+            if isinstance(raw_document_id, str) and raw_document_id.strip()
+            else None
+        )
+        return {
+            "review_session_ids": review_session_ids,
+            "adapter_keys": adapter_keys,
+            **({"document_id": document_id} if document_id else {}),
+        }
+    return None
+
+
 def _flow_transcript_payload(terminal_events: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Save the public table notices alongside the private terminal events."""
+    """Save the public table notices and curation handoff alongside the private terminal events."""
     payload: dict[str, Any] = {_FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: list(terminal_events)}
     if notices := _history_table_notices(terminal_events, include_record_keys=False):
         payload["set_aside_notices"] = notices
+    if handoff := _history_curation_handoff(terminal_events):
+        payload["curation_handoff"] = handoff
     return payload
 
 
@@ -1057,6 +1104,9 @@ def _serialize_message(
         }
         if notices := _history_table_notices(_preferred_flow_replay_events(record), include_record_keys=True):
             payload_json["set_aside_notices"] = notices
+        if "curation_handoff" not in payload_json:
+            if handoff := _history_curation_handoff(_preferred_flow_replay_events(record)):
+                payload_json["curation_handoff"] = handoff
     elif isinstance(record.payload_json, list):
         payload_json = list(record.payload_json)
 

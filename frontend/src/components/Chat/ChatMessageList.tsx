@@ -6,6 +6,7 @@ import ReviewAndCurateButton from '@/features/curation/components/ReviewAndCurat
 import type { CurationWorkspaceLaunchTarget } from '@/features/curation/navigation/openCurationWorkspace'
 
 import ChatTableOutputs from './ChatTableOutputs'
+import CurationHandoffCard from './CurationHandoffCard'
 import EvidenceCard from './EvidenceCard'
 import FileDownloadCard from './FileDownloadCard'
 import FlowRunProgressBar from './FlowRunProgressBar'
@@ -15,6 +16,7 @@ import { buildAssistantNoticeStyle } from './chatStyles'
 import {
   formatReadingChangedNoticeDisplay,
   getAssistantStatusNotice,
+  isLegacyEmptyFlowSummaryPlaceholder,
 } from './chatMessageUtils'
 import type { FlowRunProgress } from './flowRunProgress'
 import type { ChatCssVariables, Message } from './types'
@@ -114,7 +116,12 @@ function ChatMessageList({
             )
           }
 
-          if (message.role === 'assistant' || (message.role === 'flow' && message.setAsideNotices?.length)) {
+          if (
+            message.role === 'assistant'
+            || (message.role === 'flow' && (message.setAsideNotices?.length || message.curationHandoff))
+          ) {
+            const hasVisibleText = Boolean(message.content.trim())
+              && !(message.curationHandoff && isLegacyEmptyFlowSummaryPlaceholder(message.content))
             return (
               <div
                 key={message.id || index}
@@ -141,9 +148,12 @@ function ChatMessageList({
                       <FileDownloadCard file={message.fileData} />
                     ) : message.setAsideNotices?.length ? (
                       <ChatTableOutputs content={message.content} notices={message.setAsideNotices} />
-                    ) : (
+                    ) : hasVisibleText ? (
                       message.content
-                    )}
+                    ) : null}
+                    {message.curationHandoff ? (
+                      <CurationHandoffCard handoff={message.curationHandoff} />
+                    ) : null}
                   </div>
                   {message.validationReview && message.validationReview.results.length > 0 ? (
                     <div role="status" className="validation-review-status">

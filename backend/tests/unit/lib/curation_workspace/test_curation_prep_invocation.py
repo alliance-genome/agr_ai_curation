@@ -26,9 +26,12 @@ def _default_conversation_message_count(monkeypatch: pytest.MonkeyPatch) -> None
 
 def _make_extraction_result(
     *,
+    extraction_result_id: str = "extract-1",
     candidate_count: int = 2,
     adapter_key: str | None = "gene",
     agent_key: str = "gene_extractor",
+    source_kind: CurationExtractionSourceKind = CurationExtractionSourceKind.CHAT,
+    flow_run_id: str | None = None,
     payload_json: dict | None = None,
     metadata: dict | None = None,
 ) -> CurationExtractionResultRecord:
@@ -75,14 +78,14 @@ def _make_extraction_result(
     )
     return CurationExtractionResultRecord.model_validate(
         {
-            "extraction_result_id": "extract-1",
+            "extraction_result_id": extraction_result_id,
             "document_id": "document-1",
             "adapter_key": adapter_key,
             "agent_key": agent_key,
-            "source_kind": CurationExtractionSourceKind.CHAT,
+            "source_kind": source_kind,
             "origin_session_id": "session-1",
             "trace_id": "trace-1",
-            "flow_run_id": None,
+            "flow_run_id": flow_run_id,
             "user_id": "user-1",
             "candidate_count": candidate_count,
             "conversation_summary": "Conversation focused on evidence-backed extraction findings.",
@@ -784,3 +787,73 @@ async def test_all_retired_chat_can_preview_and_prepare_history(monkeypatch):
         user_id="user-1", db=object())
     assert response.candidate_count == 0
     run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chat_prep_preview_and_run_discover_flow_extractions_from_chat_session(monkeypatch):
+    captured_queries: list[dict[str, object]] = []
+    flow_record = _make_extraction_result(
+        extraction_result_id="extract-flow-1",
+        candidate_count=2,
+        adapter_key="gene",
+        source_kind=CurationExtractionSourceKind.FLOW,
+        flow_run_id="flow-run-1",
+    )
+
+    def _fake_list_extraction_results(**kwargs):
+        captured_queries.append(dict(kwargs))
+        allowed_kinds = set(kwargs.get("source_kinds") or ())
+        if flow_record.source_kind in allowed_kinds:
+            return [flow_record]
+        return []
+
+    monkeypatch.setattr(module, "list_extraction_results", _fake_list_extraction_results)
+
+    preview = module.build_chat_curation_prep_preview(
+        session_id="session-1",
+        user_id="user-1",
+        db=object(),
+    )
+
+    assert preview.ready is True
+    assert preview.candidate_count == 2
+    assert preview.preparable_candidate_count == 2
+    assert preview.extraction_result_count == 1
+    assert preview.adapter_keys == ["gene"]
+    assert captured_queries[-1]["origin_session_id"] == "session-1"
+    assert captured_queries[-1]["user_id"] == "user-1"
+    assert captured_queries[-1]["source_kinds"] == (
+        CurationExtractionSourceKind.CHAT,
+        CurationExtractionSourceKind.FLOW,
+    )
+    assert captured_queries[-1]["exclude_agent_keys"] == [module.CURATION_PREP_AGENT_ID]
+    assert "source_kind" not in captured_queries[-1]
+
+    captured_prep: dict[str, object] = {}
+
+    async def _fake_run_curation_prep(
+        extraction_results,
+        *,
+        scope_confirmation,
+        db=None,
+        persistence_context=None,
+    ):
+        captured_prep["extraction_results"] = extraction_results
+        captured_prep["scope_confirmation"] = scope_confirmation
+        return _make_prep_output(candidate_count=2)
+
+    monkeypatch.setattr(module, "run_curation_prep", _fake_run_curation_prep)
+
+    result = await module.run_chat_curation_prep(
+        CurationPrepChatRunRequest(session_id="session-1"),
+        user_id="user-1",
+        db=object(),
+    )
+
+    assert result.candidate_count == 2
+    assert result.adapter_keys == ["gene"]
+    assert captured_prep["extraction_results"] == [flow_record]
+    assert captured_queries[-1]["source_kinds"] == (
+        CurationExtractionSourceKind.CHAT,
+        CurationExtractionSourceKind.FLOW,
+    )

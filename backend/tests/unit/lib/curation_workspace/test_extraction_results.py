@@ -255,8 +255,10 @@ class _Field:
             return True
         return _FilterCondition(field_name=self.name, operator="eq", value=_other)
 
-    def in_(self, _values):
-        return True
+    def in_(self, values):
+        if self.name is None:
+            return True
+        return _FilterCondition(field_name=self.name, operator="in", value=tuple(values))
 
     def notin_(self, values):
         if self.name is None:
@@ -327,6 +329,12 @@ class _FakeExecuteResult:
                     row
                     for row in rows
                     if getattr(row, condition.field_name) == condition.value
+                ]
+            elif condition.operator == "in":
+                rows = [
+                    row
+                    for row in rows
+                    if getattr(row, condition.field_name) in condition.value
                 ]
             elif condition.operator == "not_in":
                 rows = [
@@ -1393,6 +1401,80 @@ def test_list_extraction_results_applies_filters_and_ordering(monkeypatch):
     assert results[1].metadata == {"tool_name": "ask_disease_specialist"}
     assert session.execute_calls == 1
     assert [field.field_name for field in session.last_statement.order_fields] == ["created_at", "id"]
+
+
+def test_list_extraction_results_supports_multiple_source_kinds_and_excludes_others(monkeypatch):
+    document_id = uuid4()
+    rows = [
+        _record_row(
+            id=1,
+            document_id=document_id,
+            source_kind=CurationExtractionSourceKind.CHAT,
+            origin_session_id="session-1",
+            created_at=datetime(2026, 3, 21, 0, 1, tzinfo=timezone.utc),
+        ),
+        _record_row(
+            id=2,
+            document_id=document_id,
+            source_kind=CurationExtractionSourceKind.FLOW,
+            origin_session_id="session-1",
+            flow_run_id="flow-run-1",
+            created_at=datetime(2026, 3, 21, 0, 2, tzinfo=timezone.utc),
+        ),
+        _record_row(
+            id=3,
+            document_id=document_id,
+            source_kind=CurationExtractionSourceKind.MANUAL_IMPORT,
+            origin_session_id="session-1",
+            created_at=datetime(2026, 3, 21, 0, 3, tzinfo=timezone.utc),
+        ),
+        _record_row(
+            id=4,
+            document_id=document_id,
+            source_kind=CurationExtractionSourceKind.FLOW,
+            origin_session_id="batch-1-doc-12345678",
+            flow_run_id="batch-flow-run",
+            created_at=datetime(2026, 3, 21, 0, 4, tzinfo=timezone.utc),
+        ),
+        _record_row(
+            id=5,
+            document_id=document_id,
+            source_kind=CurationExtractionSourceKind.FLOW,
+            origin_session_id="session-1",
+            agent_key="curation_prep",
+            created_at=datetime(2026, 3, 21, 0, 5, tzinfo=timezone.utc),
+        ),
+    ]
+    session = _FakeSelectSession(rows=rows)
+
+    monkeypatch.setattr(module, "CurationExtractionResultRecordModel", _fake_select_model())
+    monkeypatch.setattr(module, "select", lambda _model: _FakeSelectStatement())
+
+    results = module.list_extraction_results(
+        origin_session_id="session-1",
+        user_id="user-1",
+        source_kinds=(CurationExtractionSourceKind.CHAT, CurationExtractionSourceKind.FLOW),
+        exclude_agent_keys=["curation_prep"],
+        db=session,
+    )
+
+    assert [record.extraction_result_id for record in results] == ["1", "2"]
+    assert [record.source_kind for record in results] == [
+        CurationExtractionSourceKind.CHAT,
+        CurationExtractionSourceKind.FLOW,
+    ]
+    assert module.list_extraction_results(
+        origin_session_id="session-1",
+        user_id="user-1",
+        source_kinds=(),
+        db=session,
+    ) == []
+    with pytest.raises(ValueError, match="either source_kind or source_kinds"):
+        module.list_extraction_results(
+            source_kind=CurationExtractionSourceKind.CHAT,
+            source_kinds=(CurationExtractionSourceKind.FLOW,),
+            db=session,
+        )
 
 
 @pytest.fixture(autouse=True)
