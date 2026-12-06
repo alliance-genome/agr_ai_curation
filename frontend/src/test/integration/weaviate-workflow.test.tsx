@@ -400,12 +400,13 @@ describe('Weaviate Workflow Integration Tests', () => {
       render(<DocumentsPage />);
 
       // The real page lazy-loads the list before it can expose the row actions.
-      const rowDeleteButton = await screen.findByRole(
+      const moreActionsButton = await screen.findByRole(
         'button',
-        { name: 'Delete Locked Library Paper' },
+        { name: 'More actions for Locked Library Paper' },
         { timeout: 5000 },
       );
-      await user.click(rowDeleteButton);
+      await user.click(moreActionsButton);
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       let confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       await user.click(within(confirmDialog).getByRole('button', { name: 'Delete paper' }));
@@ -415,12 +416,14 @@ describe('Weaviate Workflow Integration Tests', () => {
       });
       expect(screen.getAllByRole('alert')).toHaveLength(1);
       expect(screen.getAllByText(lockedMessage)).toHaveLength(1);
-      expect(rowDeleteButton).toBeEnabled();
-      expect(rowDeleteButton).toHaveFocus();
+      expect(moreActionsButton).toBeEnabled();
+      await waitFor(() => {
+        expect(moreActionsButton).toHaveFocus();
+      });
 
       // Now trigger delete from DocumentDetailsDialog on the same real DocumentsPage.
-      const viewButton = screen.getByTestId('VisibilityIcon').closest('button') as HTMLElement;
-      await user.click(viewButton);
+      await user.click(moreActionsButton);
+      await user.click(screen.getByRole('menuitem', { name: 'View Details' }));
 
       const detailsDialog = await screen.findByRole('dialog');
       const detailsDeleteButton = await within(detailsDialog).findByRole('button', { name: 'Delete' });

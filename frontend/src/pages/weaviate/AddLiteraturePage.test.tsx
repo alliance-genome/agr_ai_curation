@@ -142,18 +142,29 @@ describe('AddLiteraturePage', () => {
     stubRoutedFetch();
   });
 
-  it('renders production Add Literature controls with an empty shared results table', () => {
+  it('renders streamlined 2-column Add Literature intake with prominent left-column mode tabs and empty results table', () => {
     render(<AddLiteraturePage />);
 
-    expect(screen.getByRole('heading', { name: 'Add Literature' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /Identifiers/i })).toBeInTheDocument();
-    expect(screen.getByText('Add Publication by Identifiers')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Resolve' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Resolve and Import' })).toBeDisabled();
-    expect(screen.getByText('PDF Jobs')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Identifier Results' })).toBeInTheDocument();
-    expect(screen.getByRole('table', { name: 'Literature import results' })).toBeInTheDocument();
-    expect(screen.getByText('No import results yet.')).toBeInTheDocument();
+    // Oversized duplicate headings and decorative Library intake chip are removed
+    expect(screen.queryByRole('heading', { name: 'Add Literature' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Library intake')).not.toBeInTheDocument();
+    expect(screen.queryByText('Add Publication by Identifiers')).not.toBeInTheDocument();
+
+    const inputColumn = screen.getByTestId('add-literature-input-column');
+    const resultsColumn = screen.getByTestId('add-literature-results-column');
+
+    const byIdentifiersTab = within(inputColumn).getByRole('tab', { name: /By Identifiers/i });
+    const uploadPdfsTab = within(inputColumn).getByRole('tab', { name: /Upload PDFs/i });
+    expect(byIdentifiersTab).toHaveAttribute('aria-selected', 'true');
+    expect(uploadPdfsTab).toBeInTheDocument();
+
+    expect(within(inputColumn).getByRole('button', { name: 'Resolve' })).toBeDisabled();
+    expect(within(inputColumn).getByRole('button', { name: 'Resolve and Import' })).toBeDisabled();
+
+    expect(within(resultsColumn).getByRole('heading', { name: 'Identifier Results' })).toBeInTheDocument();
+    expect(within(resultsColumn).getByRole('table', { name: 'Literature import results' })).toBeInTheDocument();
+    expect(within(resultsColumn).getByText('No import results yet.')).toBeInTheDocument();
+    expect(within(resultsColumn).getByText('PDF Jobs')).toBeInTheDocument();
     expect(screen.queryByText(/Successful source retrievals/i)).not.toBeInTheDocument();
     expect(screen.queryByText('Review states')).not.toBeInTheDocument();
   });

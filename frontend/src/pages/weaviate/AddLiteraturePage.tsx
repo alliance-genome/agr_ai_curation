@@ -29,7 +29,6 @@ import {
   useTheme,
 } from '@mui/material';
 import {
-  Article as ArticleIcon,
   CheckCircle as CheckCircleIcon,
   CloudUpload as CloudUploadIcon,
   ContentCopy as ContentCopyIcon,
@@ -43,6 +42,7 @@ import {
   Search as SearchIcon,
   WarningAmber as WarningAmberIcon,
 } from '@mui/icons-material';
+import { tactileButtonSx } from '@/components/common/buttonStyles';
 import { UNNAMED_FILE_LABEL } from '@/components/pdfViewer/viewerFiles';
 import {
   uploadPdfDocument,
@@ -1246,70 +1246,77 @@ const AddLiteraturePage: React.FC = () => {
   );
 
   return (
-    <Box sx={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto', pr: { xs: 0, md: 1 } }}>
-      <Stack spacing={2.5} sx={{ pb: 3 }}>
+    <Box
+      data-testid="add-literature-workspace"
+      sx={{
+        flex: '1 1 auto',
+        minHeight: 0,
+        overflow: 'auto',
+        pr: { xs: 0, md: 0.5 },
+      }}
+    >
+      <Box
+        data-testid="add-literature-columns"
+        sx={{
+          display: 'grid',
+          gridTemplateColumns: {
+            xs: '1fr',
+            lg: 'minmax(360px, 5fr) minmax(0, 7fr)',
+          },
+          gap: 2,
+          alignItems: 'start',
+          pb: 3,
+        }}
+      >
+        {/* Left Column: Intake Controls with Mode Tabs Prominent at Top */}
         <Paper
           variant="outlined"
+          data-testid="add-literature-input-column"
           sx={{
-            p: { xs: 2, md: 2.5 },
-            borderRadius: 1,
-            borderColor: alpha(theme.palette.primary.main, 0.22),
-            background: `linear-gradient(135deg, ${alpha(theme.palette.background.paper, 0.98)}, ${alpha(theme.palette.primary.main, 0.04)})`,
+            borderRadius: '8px',
+            overflow: 'hidden',
           }}
         >
-          <Stack spacing={2}>
-            <Stack
-              direction={{ xs: 'column', md: 'row' }}
-              spacing={1.5}
-              sx={{
-                justifyContent: "space-between",
-                alignItems: { xs: 'flex-start', md: 'center' }
-              }}>
-              <Box>
-                <Typography variant="h4" component="h1" sx={{ fontWeight: 700 }}>
-                  Add Literature
-                </Typography>
-                <Typography
-                  variant="body2"
-                  sx={{
-                    color: "text.secondary",
-                    mt: 0.5,
-                    maxWidth: 720
-                  }}>
-                  Add PDFs directly, or resolve source identifiers and retrieve the PDF when the catalog can provide it.
-                </Typography>
-              </Box>
-              <Chip
-                icon={<ArticleIcon />}
-                label="Library intake"
-                color="success"
-                variant="outlined"
-                sx={{ borderRadius: 1 }}
-              />
-            </Stack>
-
+          <Box
+            sx={{
+              borderBottom: 1,
+              borderColor: 'divider',
+              px: 1.5,
+              bgcolor: 'background.paper',
+            }}
+          >
             <Tabs
               value={mode}
               onChange={handleModeChange}
               aria-label="Literature import mode"
-              variant="fullWidth"
+              sx={{
+                minHeight: 40,
+                '& .MuiTab-root': {
+                  minHeight: 40,
+                  py: 0.75,
+                  px: 1.5,
+                  fontSize: '0.8125rem',
+                },
+              }}
             >
-              <Tab value="identifiers" icon={<SearchIcon fontSize="small" />} iconPosition="start" label="Identifiers" />
-              <Tab value="upload" icon={<CloudUploadIcon fontSize="small" />} iconPosition="start" label="Upload PDFs" />
+              <Tab
+                value="identifiers"
+                icon={<SearchIcon sx={{ fontSize: 18 }} />}
+                iconPosition="start"
+                label="By Identifiers"
+              />
+              <Tab
+                value="upload"
+                icon={<CloudUploadIcon sx={{ fontSize: 18 }} />}
+                iconPosition="start"
+                label="Upload PDFs"
+              />
             </Tabs>
+          </Box>
 
+          <Box sx={{ p: 2 }}>
             {mode === 'identifiers' ? (
-              <>
-                <Box>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                    Add Publication by Identifiers
-                  </Typography>
-                  <Typography variant="body2" sx={{
-                    color: "text.secondary"
-                  }}>
-                    Resolve identifiers first, then import the resolved PDF-backed publications when the batch looks right.
-                  </Typography>
-                </Box>
+              <Stack spacing={1.5}>
                 {providerPresentationError && (
                   <Alert severity="error">{providerPresentationError}</Alert>
                 )}
@@ -1318,7 +1325,7 @@ const AddLiteraturePage: React.FC = () => {
                   value={identifiers}
                   onChange={handleIdentifierChange}
                   multiline
-                  minRows={5}
+                  minRows={6}
                   fullWidth
                   placeholder={identifierPlaceholder}
                   helperText={identifierHelp}
@@ -1326,46 +1333,63 @@ const AddLiteraturePage: React.FC = () => {
                     input: {
                       sx: {
                         alignItems: 'flex-start',
-                        fontFamily: 'monospace',
-                        fontSize: '0.92rem',
+                        fontFamily: theme.typography.monoFontFamily,
+                        fontSize: '0.875rem',
                       },
-                    }
+                    },
                   }}
                 />
-                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{
-                  alignItems: { xs: 'stretch', sm: 'center' }
-                }}>
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  useFlexGap
+                  sx={{
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <Button
+                    size="small"
                     variant="outlined"
-                    startIcon={<SearchIcon />}
+                    startIcon={<SearchIcon sx={{ fontSize: 16 }} />}
                     onClick={handleResolve}
                     disabled={isWorking || !identifiers.trim()}
-                    sx={{ minWidth: 120 }}
+                    sx={tactileButtonSx}
                   >
                     Resolve
                   </Button>
                   <Button
+                    size="small"
                     variant="contained"
-                    startIcon={<PlayArrowIcon />}
+                    startIcon={<PlayArrowIcon sx={{ fontSize: 18 }} />}
                     onClick={handleResolveAndImport}
                     disabled={isWorking || !identifiers.trim()}
-                    sx={{ minWidth: 160 }}
                   >
                     {selectedSupplementCount > 0
                       ? importWithSupplementsButtonText(selectedSupplementCount)
                       : 'Resolve and Import'}
                   </Button>
-                  <Button variant="outlined" startIcon={<RefreshIcon />} onClick={handleReset} disabled={isWorking}>
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    startIcon={<RefreshIcon sx={{ fontSize: 16 }} />}
+                    onClick={handleReset}
+                    disabled={isWorking}
+                    sx={tactileButtonSx}
+                  >
                     Reset
                   </Button>
                 </Stack>
+                <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.75rem' }}>
+                  Resolve checks availability as a dry run. Resolve and Import starts background jobs shown in PDF Jobs.
+                </Typography>
                 {identifierFeedback && (
                   <Alert
                     severity={identifierFeedback.severity}
                     role="status"
                     aria-live="polite"
                     icon={isWorking ? false : undefined}
-                    sx={{ borderRadius: 1 }}
+                    sx={{ borderRadius: '6px' }}
                   >
                     <Stack spacing={0.75}>
                       <Typography variant="body2">{identifierFeedback.message}</Typography>
@@ -1373,338 +1397,354 @@ const AddLiteraturePage: React.FC = () => {
                     </Stack>
                   </Alert>
                 )}
-                <Alert severity="info" sx={{ borderRadius: 1 }}>
-                  Resolve is a dry run. Resolve and Import starts PDF-backed jobs that continue in the background and remain visible in PDF Jobs.
-                </Alert>
-              </>
+              </Stack>
             ) : (
-              <Paper
-                variant="outlined"
-                sx={{
-                  p: 2,
-                  borderRadius: 1,
-                  borderStyle: 'dashed',
-                  borderColor: alpha(theme.palette.primary.main, 0.45),
-                  bgcolor: alpha(theme.palette.primary.main, 0.04),
-                }}
-              >
-                <Stack spacing={1.5}>
-                  <Box>
-                    <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                      Upload PDFs
+              <Stack spacing={1.5}>
+                <Paper
+                  variant="outlined"
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={handleUploadDrop}
+                  sx={{
+                    p: { xs: 2.5, md: 3 },
+                    borderRadius: '8px',
+                    borderStyle: 'dashed',
+                    borderColor: alpha(theme.palette.primary.main, 0.45),
+                    bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.06 : 0.04),
+                    textAlign: 'center',
+                  }}
+                >
+                  <Stack spacing={1.25} sx={{ alignItems: 'center' }}>
+                    <CloudUploadIcon color="primary" sx={{ fontSize: 28 }} />
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      Drop PDFs here or choose files
                     </Typography>
-                    <Typography variant="body2" sx={{
-                      color: "text.secondary"
-                    }}>
-                      Uploaded PDFs still use the existing processing path when no source md5 match is found.
-                    </Typography>
-                  </Box>
-                  <Paper
-                    variant="outlined"
-                    onDragOver={(event) => event.preventDefault()}
-                    onDrop={handleUploadDrop}
-                    sx={{
-                      p: { xs: 2, md: 3 },
-                      borderRadius: 1,
-                      borderStyle: 'dashed',
-                      borderColor: alpha(theme.palette.primary.main, 0.55),
-                      bgcolor: alpha(theme.palette.background.paper, 0.55),
-                      textAlign: 'center',
-                    }}
-                  >
-                    <Stack spacing={1.25} sx={{
-                      alignItems: "center"
-                    }}>
-                      <CloudUploadIcon color="primary" />
-                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                        Drop PDFs here or choose files
-                      </Typography>
-                      <Typography
-                        variant="caption"
-                        sx={{
-                          color: "text.secondary",
-                          maxWidth: 560
-                        }}>
-                        Processing continues in the background, with progress visible in PDF Jobs and final documents available in the Library.
-                      </Typography>
-                      <Button variant="contained" component="label" startIcon={<CloudUploadIcon />} disabled={isUploading}>
-                        Choose PDFs
-                        <input hidden multiple type="file" accept="application/pdf" onChange={handleFileSelect} />
-                      </Button>
-                    </Stack>
-                  </Paper>
-                  {uploadMessage && (
-                    <Alert
-                      severity={uploadStatus === 'error' ? 'error' : uploadStatus === 'complete' ? 'success' : 'info'}
-                      sx={{ borderRadius: 1 }}
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        color: 'text.secondary',
+                        maxWidth: 420,
+                        fontSize: '0.75rem',
+                      }}
                     >
-                      {uploadMessage}
-                    </Alert>
-                  )}
-                </Stack>
-              </Paper>
+                      Processing continues in the background, with progress visible in PDF Jobs and final documents available in the Library.
+                    </Typography>
+                    <Button
+                      size="small"
+                      variant="contained"
+                      component="label"
+                      startIcon={<CloudUploadIcon sx={{ fontSize: 18 }} />}
+                      disabled={isUploading}
+                    >
+                      Choose PDFs
+                      <input hidden multiple type="file" accept="application/pdf" onChange={handleFileSelect} />
+                    </Button>
+                  </Stack>
+                </Paper>
+                {uploadMessage && (
+                  <Alert
+                    severity={uploadStatus === 'error' ? 'error' : uploadStatus === 'complete' ? 'success' : 'info'}
+                    sx={{ borderRadius: '6px' }}
+                  >
+                    {uploadMessage}
+                  </Alert>
+                )}
+              </Stack>
             )}
-          </Stack>
+          </Box>
         </Paper>
 
-        <Paper variant="outlined" sx={{ borderRadius: 1, overflow: 'hidden' }}>
-          <Box sx={{ px: 2, py: 1.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <Box>
-              <Typography variant="h6" sx={{ fontWeight: 700 }}>
+        {/* Right Column: Live Resolution / Import Results & Background PDF Jobs */}
+        <Stack spacing={2} data-testid="add-literature-results-column" sx={{ minWidth: 0 }}>
+          <Paper variant="outlined" sx={{ borderRadius: '8px', overflow: 'hidden' }}>
+            <Box
+              sx={{
+                minHeight: 44,
+                px: 2,
+                py: 1,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 1.5,
+              }}
+            >
+              <Typography
+                variant="subtitle1"
+                component="h2"
+                sx={{ fontWeight: 600, fontSize: '0.9375rem' }}
+              >
                 {mode === 'identifiers' ? 'Identifier Results' : 'Upload Results'}
               </Typography>
-              <Typography variant="body2" sx={{
-                color: "text.secondary"
-              }}>
-                PDF-backed source retrievals and upload jobs land in the Library.
+              <Typography variant="caption" sx={{ color: 'text.secondary', fontSize: '0.75rem' }}>
+                {results.length} result{results.length === 1 ? '' : 's'}
               </Typography>
             </Box>
-            <Chip
-              label={`${results.length} result${results.length === 1 ? '' : 's'}`}
-              variant="outlined"
-              sx={{ borderRadius: 1 }}
-            />
-          </Box>
-          <Divider />
+            <Divider />
 
-          <TableContainer sx={{ maxHeight: { xs: 520, md: 620 } }}>
-            <Table stickyHeader size="small" aria-label="Literature import results">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Identifier</TableCell>
-                  <TableCell>Status</TableCell>
-                  <TableCell>Document</TableCell>
-                  <TableCell>Source</TableCell>
-                  <TableCell align="right">Action</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {results.length === 0 ? (
+            <TableContainer sx={{ maxHeight: { xs: 440, lg: 520 } }}>
+              <Table stickyHeader size="small" aria-label="Literature import results">
+                <TableHead>
                   <TableRow>
-                    <TableCell colSpan={5}>
-                      <Typography variant="body2" sx={{
-                        color: "text.secondary"
-                      }}>
-                        No import results yet.
-                      </Typography>
-                    </TableCell>
+                    <TableCell>Identifier</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell>Document</TableCell>
+                    <TableCell>Source</TableCell>
+                    <TableCell align="right">Action</TableCell>
                   </TableRow>
-                ) : results.map((result, rowIndex) => {
-                  const rowKey = `${rowIndex}-${result.identifier}-${result.status}-${result.documentId ?? result.jobId ?? result.message}`;
-                  const panelId = `${panelIdPrefix}-supplements-${rowIndex}`;
-                  const listingEntry = paperListings[result.identifier];
-                  const listingDuplicate = listingEntry?.status === 'loaded'
-                    && isListingAlreadyInLibrary(listingEntry.listing);
-                  const listingImportDisabled = listingEntry?.status === 'refused'
-                    && listingRefusalText(listingEntry.code, listingEntry.httpStatus, displayProvider) === null;
-                  const isDuplicateRow = result.status === 'duplicate' || listingDuplicate;
-                  const effectiveDocumentId = result.documentId
-                    ?? (listingDuplicate ? (listingEntry.listing.existing_document_id ?? undefined) : undefined);
-                  const canOpen = Boolean(effectiveDocumentId) && result.status !== 'conversion_running';
-                  const tone = isDuplicateRow ? statusTone.duplicate : statusTone[result.status];
-                  const canChooseSupplements = canChooseSupplementsForResult(result)
-                    && !listingDuplicate
-                    && !listingImportDisabled;
-                  const isExpanded = canChooseSupplements && Boolean(expandedIdentifiers[result.identifier]);
-                  const selectedForPaper = selectedSupplementsByIdentifier[result.identifier];
-                  const selectedForPaperCount = selectedForPaper ? Object.keys(selectedForPaper).length : 0;
-                  const statusMessage = result.errorCode === 'file_not_tickable'
-                    ? fileNoLongerChoosableText(shortProvider)
-                    : result.message;
+                </TableHead>
+                <TableBody>
+                  {results.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={5} sx={{ py: 3 }}>
+                        <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                          No import results yet.
+                        </Typography>
+                      </TableCell>
+                    </TableRow>
+                  ) : results.map((result, rowIndex) => {
+                    const rowKey = `${rowIndex}-${result.identifier}-${result.status}-${result.documentId ?? result.jobId ?? result.message}`;
+                    const panelId = `${panelIdPrefix}-supplements-${rowIndex}`;
+                    const listingEntry = paperListings[result.identifier];
+                    const listingDuplicate = listingEntry?.status === 'loaded'
+                      && isListingAlreadyInLibrary(listingEntry.listing);
+                    const listingImportDisabled = listingEntry?.status === 'refused'
+                      && listingRefusalText(listingEntry.code, listingEntry.httpStatus, displayProvider) === null;
+                    const isDuplicateRow = result.status === 'duplicate' || listingDuplicate;
+                    const effectiveDocumentId = result.documentId
+                      ?? (listingDuplicate ? (listingEntry.listing.existing_document_id ?? undefined) : undefined);
+                    const canOpen = Boolean(effectiveDocumentId) && result.status !== 'conversion_running';
+                    const tone = isDuplicateRow ? statusTone.duplicate : statusTone[result.status];
+                    const canChooseSupplements = canChooseSupplementsForResult(result)
+                      && !listingDuplicate
+                      && !listingImportDisabled;
+                    const isExpanded = canChooseSupplements && Boolean(expandedIdentifiers[result.identifier]);
+                    const selectedForPaper = selectedSupplementsByIdentifier[result.identifier];
+                    const selectedForPaperCount = selectedForPaper ? Object.keys(selectedForPaper).length : 0;
+                    const statusMessage = result.errorCode === 'file_not_tickable'
+                      ? fileNoLongerChoosableText(shortProvider)
+                      : result.message;
 
-                  return (
-                    <React.Fragment key={rowKey}>
-                      <TableRow hover>
-                        <TableCell>
-                          <Stack spacing={0.25}>
-                            <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700 }}>
-                              {result.identifier}
-                            </Typography>
-                            <Typography variant="caption" sx={{
-                              color: "text.secondary"
-                            }}>
-                              {result.normalizedIdentifier ?? 'No normalized identifier'}
-                            </Typography>
-                          </Stack>
-                        </TableCell>
-                        <TableCell>
-                          <Stack spacing={0.75}>
-                            <Chip
-                              icon={tone.icon}
-                              label={tone.label}
-                              color={tone.chipColor}
-                              size="small"
-                              variant={!isDuplicateRow && (result.status === 'imported' || result.status === 'resolved') ? 'filled' : 'outlined'}
-                              sx={{ alignSelf: 'flex-start', borderRadius: 1 }}
-                            />
-                            {isDuplicateRow ? (
-                              <Stack spacing={0.25}>
+                    const isDark = theme.palette.mode === 'dark';
+                    const tonePalette = tone.chipColor === 'default'
+                      ? null
+                      : theme.palette[tone.chipColor];
+                    const pillColor = tonePalette ? tonePalette.main : theme.palette.text.secondary;
+                    const pillTextColor = tonePalette
+                      ? (isDark ? tonePalette.light : tonePalette.dark)
+                      : theme.palette.text.secondary;
+
+                    return (
+                      <React.Fragment key={rowKey}>
+                        <TableRow hover>
+                          <TableCell>
+                            <Stack spacing={0.25}>
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  fontFamily: theme.typography.monoFontFamily,
+                                  fontWeight: 600,
+                                  fontSize: '0.8125rem',
+                                }}
+                              >
+                                {result.identifier}
+                              </Typography>
+                              <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                {result.normalizedIdentifier ?? 'No normalized identifier'}
+                              </Typography>
+                            </Stack>
+                          </TableCell>
+                          <TableCell>
+                            <Stack spacing={0.5}>
+                              <Box
+                                component="span"
+                                sx={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 0.5,
+                                  alignSelf: 'flex-start',
+                                  height: 24,
+                                  px: 1,
+                                  borderRadius: '999px',
+                                  border: `1px solid ${alpha(pillColor, isDark ? 0.38 : 0.3)}`,
+                                  bgcolor: alpha(pillColor, isDark ? 0.14 : 0.09),
+                                  color: pillTextColor,
+                                  fontSize: '0.75rem',
+                                  fontWeight: 500,
+                                  lineHeight: 1.2,
+                                  whiteSpace: 'nowrap',
+                                  cursor: 'default',
+                                  '& svg': {
+                                    fontSize: 14,
+                                    color: pillColor,
+                                  },
+                                }}
+                              >
+                                {tone.icon}
+                                {tone.label}
+                              </Box>
+                              {isDuplicateRow ? (
+                                <Stack spacing={0.25}>
+                                  <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                    {NOT_TICKABLE_REASON_TEXT.paper_already_in_library(displayProvider)}
+                                  </Typography>
+                                  {effectiveDocumentId ? (
+                                    <Link
+                                      component={RouterLink}
+                                      to={libraryDocumentPath(effectiveDocumentId)}
+                                      variant="caption"
+                                      underline="hover"
+                                      sx={{ alignSelf: 'flex-start' }}
+                                    >
+                                      {ADD_LITERATURE_TEXT.openInLibraryToAddFiles}
+                                    </Link>
+                                  ) : null}
+                                </Stack>
+                              ) : (
                                 <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                                  {NOT_TICKABLE_REASON_TEXT.paper_already_in_library(displayProvider)}
+                                  {statusMessage}
                                 </Typography>
-                                {effectiveDocumentId ? (
-                                  <Link
-                                    component={RouterLink}
-                                    to={libraryDocumentPath(effectiveDocumentId)}
-                                    variant="caption"
-                                    underline="hover"
-                                    sx={{ alignSelf: 'flex-start' }}
-                                  >
-                                    {ADD_LITERATURE_TEXT.openInLibraryToAddFiles}
-                                  </Link>
-                                ) : null}
+                              )}
+                            </Stack>
+                          </TableCell>
+                          <TableCell>
+                            {result.filename ? (
+                              <Stack spacing={0.25}>
+                                <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                                  {result.filename}
+                                </Typography>
+                                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                  {result.jobId
+                                    ? `Job ${result.jobId}`
+                                    : isDuplicateRow
+                                      ? 'Existing document'
+                                      : result.status === 'resolved' && !listingImportDisabled
+                                        ? 'Ready to import'
+                                        : result.status === 'imported'
+                                          ? result.source?.provider === 'manual_upload'
+                                            ? 'Queued upload'
+                                            : 'Queued document'
+                                          : effectiveDocumentId
+                                            ? 'Document available'
+                                            : 'Document pending'}
+                                </Typography>
                               </Stack>
                             ) : (
-                              <Typography variant="caption" sx={{
-                                color: "text.secondary"
-                              }}>
-                                {statusMessage}
+                              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                                Not queued
                               </Typography>
                             )}
-                          </Stack>
-                        </TableCell>
-                        <TableCell>
-                          {result.filename ? (
-                            <Stack spacing={0.25}>
-                              <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                                {result.filename}
-                              </Typography>
-                              <Typography variant="caption" sx={{
-                                color: "text.secondary"
-                              }}>
-                                {result.jobId
-                                  ? `Job ${result.jobId}`
-                                  : isDuplicateRow
-                                    ? 'Existing document'
-                                    : result.status === 'resolved' && !listingImportDisabled
-                                      ? 'Ready to import'
-                                      : result.status === 'imported'
-                                        ? result.source?.provider === 'manual_upload'
-                                          ? 'Queued upload'
-                                          : 'Queued document'
-                                        : effectiveDocumentId
-                                          ? 'Document available'
-                                          : 'Document pending'}
-                              </Typography>
-                            </Stack>
-                          ) : (
-                            <Typography variant="body2" sx={{
-                              color: "text.secondary"
-                            }}>
-                              Not queued
-                            </Typography>
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          {result.source ? (
-                            <Stack spacing={0.25}>
-                              <Typography variant="caption" sx={{ fontFamily: 'monospace' }}>
-                                PDF {result.source.pdfArtifactId} / {convertedSourceLabel(result)}
-                              </Typography>
-                              <Typography variant="caption" sx={{
-                                color: "text.secondary"
-                              }}>
-                                {result.source.viewerMode}
-                              </Typography>
-                            </Stack>
-                          ) : (
-                            <Typography variant="body2" sx={{
-                              color: "text.secondary"
-                            }}>
-                              No local PDF
-                            </Typography>
-                          )}
-                        </TableCell>
-                        <TableCell align="right">
-                          {canChooseSupplements ? (
-                            <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end', alignItems: 'center' }}>
-                              {selectedForPaperCount > 0 ? (
-                                <Chip
-                                  size="small"
-                                  color="primary"
-                                  variant="outlined"
-                                  label={`${selectedForPaperCount} selected`}
-                                />
-                              ) : null}
-                              <Button
-                                size="small"
-                                variant="outlined"
-                                endIcon={isExpanded ? <ExpandLessIcon /> : <ExpandMoreIcon />}
-                                aria-label={`${ADD_LITERATURE_TEXT.chooseSupplements} for ${result.identifier}`}
-                                aria-expanded={isExpanded}
-                                aria-controls={panelId}
-                                onClick={() => handleToggleChooseSupplements(result.identifier)}
-                                disabled={isWorking}
-                              >
-                                {ADD_LITERATURE_TEXT.chooseSupplements}
-                              </Button>
-                            </Stack>
-                          ) : (
-                            <Tooltip
-                              title={
-                                canOpen
-                                  ? 'View in Library'
-                                  : result.status === 'resolved' && !isDuplicateRow && !listingImportDisabled
-                                    ? 'Ready to import'
-                                    : 'No PDF-backed document available'
-                              }
-                            >
-                              <span>
-                                <IconButton
-                                  size="small"
-                                  color="success"
-                                  disabled={!canOpen}
-                                  onClick={() => handleViewDocument(effectiveDocumentId, isDuplicateRow)}
-                                  aria-label={`View ${result.filename ?? result.identifier} in Library`}
+                          </TableCell>
+                          <TableCell>
+                            {result.source ? (
+                              <Stack spacing={0.25}>
+                                <Typography
+                                  variant="caption"
+                                  sx={{ fontFamily: theme.typography.monoFontFamily }}
                                 >
-                                  <FileOpenIcon fontSize="small" />
-                                </IconButton>
-                              </span>
-                            </Tooltip>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                      {isExpanded ? (
-                        <TableRow>
-                          <TableCell
-                            colSpan={5}
-                            sx={{
-                              bgcolor: alpha(theme.palette.primary.main, 0.02),
-                              py: 1.5,
-                              px: 2,
-                            }}
-                          >
-                            <PaperSupplementsPanel
-                              panelId={panelId}
-                              identifier={result.identifier}
-                              entry={listingEntry}
-                              displayProvider={displayProvider}
-                              selectedByFileId={selectedForPaper}
-                              disabled={isWorking}
-                              onToggleFile={handleToggleSupplementSelection}
-                              onRetry={(targetIdentifier) => {
-                                void loadPaperSourceFiles(targetIdentifier);
-                              }}
-                            />
+                                  PDF {result.source.pdfArtifactId} / {convertedSourceLabel(result)}
+                                </Typography>
+                                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                  {result.source.viewerMode}
+                                </Typography>
+                              </Stack>
+                            ) : (
+                              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                                No local PDF
+                              </Typography>
+                            )}
+                          </TableCell>
+                          <TableCell align="right">
+                            {canChooseSupplements ? (
+                              <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end', alignItems: 'center' }}>
+                                {selectedForPaperCount > 0 ? (
+                                  <Chip
+                                    size="small"
+                                    color="primary"
+                                    variant="outlined"
+                                    label={`${selectedForPaperCount} selected`}
+                                    sx={{ borderRadius: '999px', height: 22 }}
+                                  />
+                                ) : null}
+                                <Button
+                                  size="small"
+                                  variant="outlined"
+                                  endIcon={isExpanded ? <ExpandLessIcon sx={{ fontSize: 16 }} /> : <ExpandMoreIcon sx={{ fontSize: 16 }} />}
+                                  aria-label={`${ADD_LITERATURE_TEXT.chooseSupplements} for ${result.identifier}`}
+                                  aria-expanded={isExpanded}
+                                  aria-controls={panelId}
+                                  onClick={() => handleToggleChooseSupplements(result.identifier)}
+                                  disabled={isWorking}
+                                  sx={tactileButtonSx}
+                                >
+                                  {ADD_LITERATURE_TEXT.chooseSupplements}
+                                </Button>
+                              </Stack>
+                            ) : (
+                              <Tooltip
+                                title={
+                                  canOpen
+                                    ? 'View in Library'
+                                    : result.status === 'resolved' && !isDuplicateRow && !listingImportDisabled
+                                      ? 'Ready to import'
+                                      : 'No PDF-backed document available'
+                                }
+                              >
+                                <span>
+                                  <IconButton
+                                    size="small"
+                                    color="success"
+                                    disabled={!canOpen}
+                                    onClick={() => handleViewDocument(effectiveDocumentId, isDuplicateRow)}
+                                    aria-label={`View ${result.filename ?? result.identifier} in Library`}
+                                  >
+                                    <FileOpenIcon sx={{ fontSize: 16 }} />
+                                  </IconButton>
+                                </span>
+                              </Tooltip>
+                            )}
                           </TableCell>
                         </TableRow>
-                      ) : null}
-                    </React.Fragment>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </TableContainer>
-        </Paper>
+                        {isExpanded ? (
+                          <TableRow>
+                            <TableCell
+                              colSpan={5}
+                              sx={{
+                                bgcolor: alpha(theme.palette.primary.main, 0.02),
+                                py: 1.5,
+                                px: 2,
+                              }}
+                            >
+                              <PaperSupplementsPanel
+                                panelId={panelId}
+                                identifier={result.identifier}
+                                entry={listingEntry}
+                                displayProvider={displayProvider}
+                                selectedByFileId={selectedForPaper}
+                                disabled={isWorking}
+                                onToggleFile={handleToggleSupplementSelection}
+                                onRetry={(targetIdentifier) => {
+                                  void loadPaperSourceFiles(targetIdentifier);
+                                }}
+                              />
+                            </TableCell>
+                          </TableRow>
+                        ) : null}
+                      </React.Fragment>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          </Paper>
 
-        <PdfJobsPanel
-          jobs={jobs}
-          loading={jobsLoading}
-          onCancelJob={handleCancelJob}
-          providerShortLabel={providerPresentation?.shortLabel}
-          providerLabel={providerPresentation?.displayLabel}
-        />
-      </Stack>
+          <PdfJobsPanel
+            jobs={jobs}
+            loading={jobsLoading}
+            onCancelJob={handleCancelJob}
+            providerShortLabel={providerPresentation?.shortLabel}
+            providerLabel={providerPresentation?.displayLabel}
+          />
+        </Stack>
+      </Box>
     </Box>
   );
 };

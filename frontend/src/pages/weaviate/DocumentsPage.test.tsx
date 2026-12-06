@@ -31,6 +31,8 @@ interface MockDocumentListProps {
   onDelete?: (id: string) => Promise<void> | void;
   onReembed?: (id: string) => void;
   onMetadataUpdate?: (id: string, title: string, filename: string) => Promise<void>;
+  selectedIds?: string[];
+  onSelectionChange?: (ids: string[]) => void;
 }
 
 interface MockInlineFilterBarProps {
@@ -56,6 +58,8 @@ vi.mock('../../components/weaviate/DocumentList', () => ({
     onDelete,
     onReembed,
     onMetadataUpdate,
+    selectedIds,
+    onSelectionChange,
   }: MockDocumentListProps) => {
     capturedDocumentListRefresh = onRefresh;
     capturedDocumentListDelete = onDelete;
@@ -71,9 +75,16 @@ vi.mock('../../components/weaviate/DocumentList', () => ({
       data-first-document-id={documents[0]?.id ?? ''}
       data-first-document-file-size={String(documents[0]?.fileSize ?? '')}
       data-first-document-status={documents[0]?.processingStatus ?? ''}
+      data-selected-count={String(selectedIds?.length ?? 0)}
     >
       {filterBar}
       {documents.map((document) => <span key={document.id}>{document.filename}</span>)}
+      <button
+        type="button"
+        onClick={() => onSelectionChange?.(documents.map((document) => document.id))}
+      >
+        Select all rows
+      </button>
       <button
         type="button"
         onClick={() => onPaginationModelChange?.({ page: 2, pageSize: 50 })}
@@ -576,5 +587,23 @@ describe('DocumentsPage request ownership', () => {
     expect(screen.getByTestId('document-list')).toHaveAttribute('data-total-count', '119');
     expect(vi.mocked(global.fetch)).toHaveBeenCalledTimes(4);
     expect(fetchUrl(3)).toContain('page=3&page_size=50');
+  });
+
+  it('shows the soft-accent bulk selection bar with Clear and Start Batch actions when rows are selected', async () => {
+    vi.mocked(global.fetch).mockResolvedValue(documentListResponse('batch-doc', 1));
+
+    render(<DocumentsPage />);
+    await screen.findByText('batch-doc.pdf');
+
+    expect(screen.queryByTestId('documents-bulk-selection-bar')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select all rows' }));
+
+    const selectionBar = screen.getByTestId('documents-bulk-selection-bar');
+    expect(selectionBar).toHaveTextContent('1 selected (max 10)');
+    expect(screen.getByRole('button', { name: 'Start Batch' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(screen.queryByTestId('documents-bulk-selection-bar')).not.toBeInTheDocument();
   });
 });

@@ -1,4 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   columnOrderingFeature,
@@ -22,58 +23,63 @@ import {
 import {
   Alert,
   Box,
+  Button,
+  Checkbox,
   Chip,
+  CircularProgress,
+  Divider,
   IconButton,
+  LinearProgress,
+  List,
+  ListItem,
+  ListItemIcon,
+  ListItemText,
+  Menu,
+  MenuItem,
   Paper,
+  Popover,
+  Stack,
   Table,
   TableBody,
   TableCell,
   TableContainer,
   TableHead,
-  TableRow,
-  Tooltip,
-  LinearProgress,
-  Button,
-  Checkbox,
-  List,
-  ListItem,
-  ListItemText,
-  Popover,
-  Stack,
-  Typography,
-  CircularProgress,
   TablePagination,
+  TableRow,
   TableSortLabel,
   ToggleButton,
   ToggleButtonGroup,
+  Tooltip,
+  Typography,
+  alpha,
 } from '@mui/material';
 import {
-  Delete,
-  Refresh,
-  Visibility,
-  CloudUpload,
-  FileOpen,
-  Download,
-  Edit,
   ArrowDownward,
   ArrowUpward,
+  CloudUpload,
+  Delete,
+  Download,
+  Edit,
+  FileOpen,
+  MoreHoriz,
+  RateReview,
+  Refresh,
   RestartAlt,
   ViewColumn,
+  Visibility,
 } from '@mui/icons-material';
 import DeleteDocumentDialog, { getPaperDisplayName } from './DeleteDocumentDialog';
 import DocumentDetailsDialog from './DocumentDetailsDialog';
 import DocumentDownloadDialog from './DocumentDownloadDialog';
 import { documentSourceProviderConfigQueryKey } from './DocumentFilesSection';
 import EditDocumentDialog from './EditDocumentDialog';
+import { filesCountAriaLabel } from './paperFileReasonText';
 import {
-  LIBRARY_FILES_COLUMN_TEXT,
-  filesCountAriaLabel,
-} from './paperFileReasonText';
-import {
+  DocumentSourceProvenance,
+  DocumentSourceProviderConfiguration,
   DocumentSummary,
   fetchDocumentSourceProviderConfiguration,
   isActiveDocumentStatus,
-  DocumentSourceProvenance,
   usePdfExtractionHealth,
 } from '../../services/weaviate';
 import { emitGlobalToast } from '../../lib/globalNotifications';
@@ -82,14 +88,23 @@ import {
   documentSourceProviderLabel,
   documentSourceReferenceLabel,
   resolveLinkedProviderBadgeLabel,
+  resolveProviderShortLabelFromMetadata,
 } from '../../utils/documentSourcePresentation';
 import {
   uploadPdfDocument,
   validatePdfSelection,
 } from '@/features/documents/pdfUploadFlow';
 import { useLoadDocumentForChat } from '@/features/documents/useLoadDocumentForChat';
-import PreparedReviewAndCurateButton from '@/features/curation/components/PreparedReviewAndCurateButton';
+import { openCurationWorkspace } from '@/features/curation/navigation/openCurationWorkspace';
+import { RESULT_QUOTES_REMOVED_FILE_ERROR_CODE } from '@/features/curation/services/api';
+import { CurationWorkspaceRequestError } from '@/features/curation/services/curationWorkspaceService';
 import { useAuth } from '@/contexts/AuthContext';
+import {
+  getTactileButtonSx,
+  getTactileIconButtonSx,
+  tactileButtonSx,
+  tactileIconButtonSx,
+} from '@/components/common/buttonStyles';
 import {
   clearDocumentTablePreferences,
   defaultDocumentTablePreferences,
@@ -98,8 +113,8 @@ import {
   normalizeDocumentTablePreferences,
   reorderDocumentTableColumns,
   saveDocumentTablePreferences,
-  type DocumentTablePreferences,
   type DocumentTableDensity,
+  type DocumentTablePreferences,
 } from '@/features/documents/documentTablePreferences';
 import type {
   DocumentPaginationModel,
@@ -143,16 +158,10 @@ const PDF_BACKGROUND_PROCESSING_TOAST =
 const PDF_BACKGROUND_PROCESSING_TOAST_AUTO_HIDE_MS = 6000;
 
 const DOCUMENT_COLUMN_OPTIONS = [
-  { field: 'filename', label: 'Filename' },
-  { field: 'title', label: 'Title' },
-  { field: 'sourceProvenance', label: 'Source' },
-  { field: 'ready_file_count', label: LIBRARY_FILES_COLUMN_TEXT.header },
-  { field: 'fileSize', label: 'Size' },
-  { field: 'creationDate', label: 'Created' },
+  { field: 'filename', label: 'Paper' },
+  { field: 'sourceAndFiles', label: 'Source & Files' },
   { field: 'processingStatus', label: 'Status' },
-  { field: 'vectorCount', label: 'Vectors' },
-  { field: 'chunkCount', label: 'Chunks' },
-  { field: 'actions', label: 'Actions' },
+  { field: 'creationDate', label: 'Updated & Actions' },
 ] as const;
 const DOCUMENT_COLUMN_FIELDS = DOCUMENT_COLUMN_OPTIONS.map(({ field }) => field);
 const DOCUMENT_PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
@@ -289,25 +298,153 @@ const formatFileSize = (bytes: number | null | undefined): string => {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 };
 
-const getStatusColor = (
+const formatRelativeDate = (value: string | null | undefined): { label: string; full: string } => {
+  if (!value) {
+    return { label: '—', full: 'Date unavailable' };
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return { label: '—', full: 'Date unavailable' };
+  }
+
+  const full = date.toLocaleString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
+  const now = new Date();
+  const diffMs = now.getTime() - date.getTime();
+  if (diffMs >= 0) {
+    const diffMinutes = Math.floor(diffMs / 60_000);
+    if (diffMinutes < 1) return { label: 'Just now', full };
+    if (diffMinutes < 60) return { label: `${diffMinutes}m ago`, full };
+    const diffHours = Math.floor(diffMinutes / 60);
+    if (diffHours < 24) return { label: `${diffHours}h ago`, full };
+    const diffDays = Math.floor(diffHours / 24);
+    if (diffDays < 7) return { label: `${diffDays}d ago`, full };
+  }
+
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const label = date.toLocaleDateString('en-US', sameYear
+    ? { month: 'short', day: 'numeric' }
+    : { month: 'short', day: 'numeric', year: 'numeric' });
+  return { label, full };
+};
+
+type StatusPillTone = 'success' | 'error' | 'primary' | 'warning' | 'default';
+
+const getStatusPresentation = (
   status: string,
-): 'default' | 'primary' | 'success' | 'error' | 'warning' => {
+): { label: string; tone: StatusPillTone } => {
   switch (status) {
     case 'completed':
-      return 'success';
+      return { label: 'Ready', tone: 'success' };
     case 'failed':
-      return 'error';
+      return { label: 'Failed', tone: 'error' };
     case 'processing':
     case 'parsing':
     case 'chunking':
     case 'embedding':
     case 'storing':
-      return 'primary';
+      return { label: 'Processing', tone: 'primary' };
     case 'partial':
-      return 'warning';
+      return { label: 'Partial', tone: 'warning' };
     default:
-      return 'default';
+      return { label: 'Pending', tone: 'default' };
   }
+};
+
+const buildStatusTooltip = (document: DocumentSummary, rawStatus: string, label: string): string => {
+  const parts: string[] = [];
+  if (rawStatus !== label.toLowerCase() && rawStatus !== 'completed') {
+    parts.push(`Stage: ${rawStatus}`);
+  }
+  if (typeof document.chunkCount === 'number' && Number.isFinite(document.chunkCount)) {
+    parts.push(`${document.chunkCount.toLocaleString('en-US')} chunk${document.chunkCount === 1 ? '' : 's'}`);
+  }
+  if (typeof document.vectorCount === 'number' && Number.isFinite(document.vectorCount)) {
+    parts.push(`${document.vectorCount.toLocaleString('en-US')} vector${document.vectorCount === 1 ? '' : 's'}`);
+  }
+  if (document.fileSize !== null && document.fileSize !== undefined) {
+    parts.push(formatFileSize(document.fileSize));
+  }
+  return parts.length > 0 ? parts.join(' · ') : `Status: ${label}`;
+};
+
+const getPaperReferenceLabel = (document: DocumentSummary): string | null => {
+  if (document.sourceProvenance) {
+    return documentSourceReferenceLabel(document.sourceProvenance);
+  }
+  if (document.referenceLink) {
+    return documentReferenceLinkLabel(document.referenceLink);
+  }
+  return null;
+};
+
+const buildSourceAndFilesPresentation = (
+  document: DocumentSummary,
+  providerConfig: DocumentSourceProviderConfiguration | null,
+): {
+  badgeLabel: string;
+  tooltip: string;
+  tone: 'primary' | 'success' | 'default';
+  validFileCount: number | null;
+} => {
+  const source: DocumentSourceProvenance | null = document.sourceProvenance ?? null;
+  const referenceLink = document.referenceLink ?? null;
+  const validFileCount = isValidReadyFileCount(document.ready_file_count)
+    ? document.ready_file_count
+    : null;
+
+  let shortSourceLabel: string;
+  let fullSourceLabel: string;
+  let tone: 'primary' | 'success' | 'default';
+
+  if (source) {
+    shortSourceLabel = resolveProviderShortLabelFromMetadata(source.providerMetadata)
+      || documentSourceProviderLabel(source);
+    fullSourceLabel = documentSourceProviderLabel(source);
+    tone = 'primary';
+  } else if (referenceLink) {
+    const linkedBadgeLabel = resolveLinkedProviderBadgeLabel(referenceLink, providerConfig);
+    shortSourceLabel = `Uploaded · ${linkedBadgeLabel}`;
+    fullSourceLabel = `Uploaded PDF · ${linkedBadgeLabel}`;
+    tone = 'success';
+  } else {
+    shortSourceLabel = 'Uploaded PDF';
+    fullSourceLabel = 'Uploaded PDF · Not linked';
+    tone = 'default';
+  }
+
+  let filesSummary: string | null = null;
+  if (validFileCount !== null) {
+    if (validFileCount === 0) {
+      filesSummary = '0 files';
+    } else if (validFileCount === 1) {
+      filesSummary = 'Main';
+    } else {
+      filesSummary = `Main + ${(validFileCount - 1).toLocaleString('en-US')} supp`;
+    }
+  }
+
+  const badgeLabel = filesSummary ? `${shortSourceLabel} · ${filesSummary}` : shortSourceLabel;
+  const tooltipParts = [
+    fullSourceLabel,
+    validFileCount !== null ? filesCountAriaLabel(validFileCount) : null,
+    document.fileSize !== null && document.fileSize !== undefined
+      ? formatFileSize(document.fileSize)
+      : null,
+  ].filter(Boolean);
+
+  return {
+    badgeLabel,
+    tooltip: tooltipParts.join(' · '),
+    tone,
+    validFileCount,
+  };
 };
 
 const DeletingDocumentIdsContext = React.createContext<ReadonlySet<string>>(new Set());
@@ -319,7 +456,7 @@ interface DocumentRowActionsProps {
   onDownload: (id: string) => void;
   onReembed: (id: string) => void;
   onEdit?: (summary: DocumentSummary) => void;
-  onDeleteRequest: (summary: DocumentSummary) => void;
+  onDeleteRequest: (summary: DocumentSummary, triggerElement: HTMLElement | null) => void;
 }
 
 const DocumentRowActions: React.FC<DocumentRowActionsProps> = ({
@@ -331,77 +468,207 @@ const DocumentRowActions: React.FC<DocumentRowActionsProps> = ({
   onEdit,
   onDeleteRequest,
 }) => {
+  const navigate = useNavigate();
   const deletingDocumentIds = React.useContext(DeletingDocumentIdsContext);
+  const [menuAnchorEl, setMenuAnchorEl] = useState<HTMLElement | null>(null);
+  const [openingCuration, setOpeningCuration] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const disableLoad = summary.embeddingStatus !== 'completed';
   const paperDisplayName = getPaperDisplayName(summary);
   const isRowBusy = isDocumentBusy(summary) || deletingDocumentIds.has(summary.id);
+  const menuOpen = Boolean(menuAnchorEl);
+  const relativeDate = formatRelativeDate(summary.creationDate);
+
+  const closeMenu = () => {
+    setMenuAnchorEl(null);
+  };
+
+  const handleOpenReviewAndCurate = async () => {
+    closeMenu();
+    if (disableLoad || openingCuration) {
+      return;
+    }
+    setOpeningCuration(true);
+    try {
+      await openCurationWorkspace({
+        documentId: summary.id,
+        navigate,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to open the curation workspace.';
+      const isRemovedFileRefusal =
+        error instanceof CurationWorkspaceRequestError
+        && error.code === RESULT_QUOTES_REMOVED_FILE_ERROR_CODE;
+      emitGlobalToast({
+        message: isRemovedFileRefusal ? message : `Review & Curate failed: ${message}`,
+        severity: 'error',
+      });
+    } finally {
+      setOpeningCuration(false);
+    }
+  };
 
   return (
-    <Box sx={{ display: 'flex', alignItems: 'center' }}>
-      <Tooltip title="View Details">
-        <IconButton size="small" onClick={() => onViewDetails(summary.id)}>
-          <Visibility fontSize="small" />
-        </IconButton>
+    <Box
+      sx={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 1,
+        width: '100%',
+        minWidth: 0,
+      }}
+    >
+      <Tooltip title={relativeDate.full}>
+        <Typography
+          variant="caption"
+          noWrap
+          sx={{
+            color: 'text.secondary',
+            fontSize: '0.75rem',
+            minWidth: 0,
+          }}
+        >
+          {relativeDate.label}
+        </Typography>
       </Tooltip>
-      <Tooltip title="Load for Chat">
-        <span>
-          <IconButton
-            size="small"
-            onClick={() => onLoadForChat(summary)}
-            disabled={disableLoad}
-            color="success"
-          >
-            <FileOpen fontSize="small" />
-          </IconButton>
-        </span>
-      </Tooltip>
-      <PreparedReviewAndCurateButton
-        documentId={summary.id}
-        disabled={disableLoad}
-        iconOnly={true}
-        size="small"
-      />
-      <Tooltip title="Download">
-        <IconButton size="small" onClick={() => onDownload(summary.id)}>
-          <Download fontSize="small" />
-        </IconButton>
-      </Tooltip>
-      <Tooltip title="Re-embed">
-        <span>
-          <IconButton
-            size="small"
-            onClick={() => onReembed(summary.id)}
-            disabled={isRowBusy}
-          >
-            <Refresh fontSize="small" />
-          </IconButton>
-        </span>
-      </Tooltip>
-      {onEdit && (
-        <Tooltip title="Edit title and PDF filename">
+
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexShrink: 0 }}>
+        <Tooltip title={disableLoad ? 'Available once paper is ready' : 'Open in Chat'}>
           <span>
-            <IconButton
+            <Button
               size="small"
-              disabled={isRowBusy}
-              onClick={() => onEdit(summary)}
+              variant="outlined"
+              startIcon={<FileOpen sx={{ fontSize: 16 }} />}
+              onClick={() => onLoadForChat(summary)}
+              disabled={disableLoad}
+              sx={(theme) => ({
+                ...getTactileButtonSx(theme),
+                height: 28,
+                minHeight: 28,
+                px: 1,
+              })}
             >
-              <Edit fontSize="small" />
-            </IconButton>
+              Open in Chat
+            </Button>
           </span>
         </Tooltip>
-      )}
-      <Tooltip title="Delete">
-        <span>
+
+        <Tooltip title="More actions">
           <IconButton
+            ref={menuButtonRef}
             size="small"
-            aria-label={paperDisplayName ? `Delete ${paperDisplayName}` : 'Delete paper'}
-            onClick={() => onDeleteRequest(summary)}
-            disabled={isRowBusy}
+            aria-label={paperDisplayName ? `More actions for ${paperDisplayName}` : 'More actions'}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen ? 'true' : undefined}
+            onClick={(event) => setMenuAnchorEl(event.currentTarget)}
+            sx={(theme) => ({
+              ...getTactileIconButtonSx(theme),
+              width: 28,
+              height: 28,
+              minHeight: 28,
+            })}
           >
-            <Delete fontSize="small" />
+            <MoreHoriz sx={{ fontSize: 16 }} />
           </IconButton>
-        </span>
-      </Tooltip>
+        </Tooltip>
+
+        <Menu
+          anchorEl={menuAnchorEl}
+          open={menuOpen}
+          onClose={closeMenu}
+          anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+          transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+        >
+          <MenuItem
+            onClick={() => {
+              closeMenu();
+              onViewDetails(summary.id);
+            }}
+          >
+            <ListItemIcon>
+              <Visibility sx={{ fontSize: 16 }} />
+            </ListItemIcon>
+            <ListItemText>View Details</ListItemText>
+          </MenuItem>
+
+          <MenuItem
+            disabled={disableLoad || openingCuration}
+            onClick={() => void handleOpenReviewAndCurate()}
+          >
+            <ListItemIcon>
+              {openingCuration ? (
+                <CircularProgress size={16} color="inherit" />
+              ) : (
+                <RateReview sx={{ fontSize: 16 }} />
+              )}
+            </ListItemIcon>
+            <ListItemText>Review &amp; Curate</ListItemText>
+          </MenuItem>
+
+          <MenuItem
+            onClick={() => {
+              closeMenu();
+              onDownload(summary.id);
+            }}
+          >
+            <ListItemIcon>
+              <Download sx={{ fontSize: 16 }} />
+            </ListItemIcon>
+            <ListItemText>Download</ListItemText>
+          </MenuItem>
+
+          {onEdit && (
+            <MenuItem
+              disabled={isRowBusy}
+              onClick={() => {
+                closeMenu();
+                onEdit(summary);
+              }}
+            >
+              <ListItemIcon>
+                <Edit sx={{ fontSize: 16 }} />
+              </ListItemIcon>
+              <ListItemText>Edit Metadata</ListItemText>
+            </MenuItem>
+          )}
+
+          <MenuItem
+            disabled={isRowBusy}
+            onClick={() => {
+              closeMenu();
+              onReembed(summary.id);
+            }}
+          >
+            <ListItemIcon>
+              <Refresh sx={{ fontSize: 16 }} />
+            </ListItemIcon>
+            <ListItemText>Re-embed</ListItemText>
+          </MenuItem>
+
+          <Divider />
+
+          <MenuItem
+            disabled={isRowBusy}
+            onClick={() => {
+              closeMenu();
+              onDeleteRequest(summary, menuButtonRef.current);
+            }}
+            sx={{
+              color: 'error.main',
+              '& .MuiListItemIcon-root': {
+                color: 'error.main',
+              },
+            }}
+          >
+            <ListItemIcon>
+              <Delete sx={{ fontSize: 16 }} />
+            </ListItemIcon>
+            <ListItemText>Delete</ListItemText>
+          </MenuItem>
+        </Menu>
+      </Box>
     </Box>
   );
 };
@@ -452,6 +719,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
   onReembedRef.current = onReembed;
   const deletingDocumentIdsRef = useRef<Set<string>>(new Set());
   const deleteConfirmConsumedRef = useRef(true);
+  const deleteOpenerRef = useRef<HTMLElement | null>(null);
   const [internalPaginationModel, setInternalPaginationModel] = useState<DocumentPaginationModel>({
     page: 0,
     pageSize: 20,
@@ -669,10 +937,25 @@ const DocumentList: React.FC<DocumentListProps> = ({
     }
   }, [onDelete]);
 
-  const handleOpenDeleteConfirm = React.useCallback((summary: DocumentSummary) => {
+  const restoreDeleteOpenerFocus = React.useCallback(() => {
+    const opener = deleteOpenerRef.current;
+    if (opener && opener.isConnected) {
+      window.setTimeout(() => {
+        if (opener.isConnected) {
+          opener.focus();
+        }
+      }, 0);
+    }
+  }, []);
+
+  const handleOpenDeleteConfirm = React.useCallback((
+    summary: DocumentSummary,
+    triggerElement: HTMLElement | null,
+  ) => {
     if (isDocumentBusy(summary) || deletingDocumentIdsRef.current.has(summary.id)) {
       return;
     }
+    deleteOpenerRef.current = triggerElement;
     deleteConfirmConsumedRef.current = false;
     setDeleteError(null);
     setDeleteConfirmDocument(summary);
@@ -685,7 +968,8 @@ const DocumentList: React.FC<DocumentListProps> = ({
     deleteConfirmConsumedRef.current = true;
     setDeleteError(null);
     setDeleteConfirmDocument(null);
-  }, [deleteConfirmDocument]);
+    restoreDeleteOpenerFocus();
+  }, [deleteConfirmDocument, restoreDeleteOpenerFocus]);
 
   const handleConfirmDelete = React.useCallback(async () => {
     if (deleteConfirmConsumedRef.current || !deleteConfirmDocument) {
@@ -698,15 +982,20 @@ const DocumentList: React.FC<DocumentListProps> = ({
     }
     deleteConfirmConsumedRef.current = true;
     setDeleteError(null);
+    let failed = false;
     try {
       await executeDocumentDelete(targetId);
     } catch (error) {
+      failed = true;
       const message = error instanceof Error ? error.message : 'Failed to delete document';
       setDeleteError(message);
     } finally {
       setDeleteConfirmDocument((current) => (current?.id === targetId ? null : current));
+      if (failed) {
+        restoreDeleteOpenerFocus();
+      }
     }
-  }, [deleteConfirmDocument, executeDocumentDelete]);
+  }, [deleteConfirmDocument, executeDocumentDelete, restoreDeleteOpenerFocus]);
 
   const liveDeleteConfirmDocument = React.useMemo(() => {
     if (!deleteConfirmDocument) {
@@ -737,7 +1026,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
       }
       return doc;
     },
-    []
+    [],
   );
 
   const loadDocumentForChat = useLoadDocumentForChat();
@@ -801,7 +1090,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
         window.alert(`Queued ${succeeded}/${total} PDFs. Failed ${failures.length}: ${preview}${overflow}`);
       }
     },
-    [notifyBackgroundProcessingStarted, onPipelineStateChange, onRefresh, uploadDocumentFile]
+    [notifyBackgroundProcessingStarted, onPipelineStateChange, onRefresh, uploadDocumentFile],
   );
 
   const uploadSingleFile = React.useCallback(async (file: File) => {
@@ -841,7 +1130,6 @@ const DocumentList: React.FC<DocumentListProps> = ({
       await uploadMultipleFiles(validation.files);
     }
 
-    // Reset file input
     if (event.target) {
       event.target.value = '';
     }
@@ -857,7 +1145,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
           indeterminate={table.getIsSomePageRowsSelected() && !table.getIsAllPageRowsSelected()}
           onChange={table.getToggleAllPageRowsSelectedHandler()}
           slotProps={{
-            input: { 'aria-label': 'Select all documents on this page' }
+            input: { 'aria-label': 'Select all documents on this page' },
           }}
         />
       ),
@@ -869,239 +1157,203 @@ const DocumentList: React.FC<DocumentListProps> = ({
           onClick={row.getToggleSelectedHandler()}
           onChange={() => undefined}
           slotProps={{
-            input: { 'aria-label': `Select ${row.original.filename}` }
+            input: { 'aria-label': `Select ${row.original.filename}` },
           }}
         />
       ),
-      size: 52,
-      minSize: 52,
-      maxSize: 52,
+      size: 44,
+      minSize: 44,
+      maxSize: 44,
       enableHiding: false,
       enableResizing: false,
       enableSorting: false,
     })] : []),
     documentColumnHelper.accessor('filename', {
       id: 'filename',
-      header: 'Filename',
-      cell: ({ getValue }) => getValue(),
-      size: 240,
-      minSize: 150,
+      header: 'Paper',
+      size: 380,
+      minSize: 220,
       sortFn: (rowA, rowB, columnId) => compareTextValues(
         rowA.getValue(columnId),
         rowB.getValue(columnId),
       ),
-    }),
-    documentColumnHelper.accessor('title', {
-      id: 'title',
-      header: 'Title',
-      cell: ({ getValue }) => getValue() || '—',
-      size: 180,
-      minSize: 120,
-      enableSorting: false,
-    }),
-    documentColumnHelper.accessor('sourceProvenance', {
-      id: 'sourceProvenance',
-      header: 'Source',
-      size: 320,
-      minSize: 280,
-      enableSorting: false,
-      cell: ({ getValue, row }) => {
-        const source: DocumentSourceProvenance | null = getValue() ?? row.original.sourceProvenance ?? null;
-        const referenceLink = row.original.referenceLink ?? null;
-
-        if (source) {
-          const providerLabel = documentSourceProviderLabel(source);
-          const referenceLabel = documentSourceReferenceLabel(source);
-          const statusLabel = source.importStatus ?? source.artifactStatus ?? null;
-
-          return (
-            <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
-              <Stack
-                direction="row"
-                spacing={0.5}
-                useFlexGap
-                sx={{
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  minWidth: 0,
-                }}>
-                <Chip
-                  label={providerLabel}
-                  size="small"
-                  variant="filled"
-                  color="primary"
-                  sx={{ flexShrink: 0 }}
-                />
-                {statusLabel && (
-                  <Chip label={statusLabel} size="small" variant="outlined" sx={{ flexShrink: 0 }} />
-                )}
-              </Stack>
-              <Tooltip title={referenceLabel}>
-                <Typography
-                  variant="caption"
-                  noWrap
-                  sx={{
-                    color: 'text.secondary',
-                    display: 'block',
-                    maxWidth: '100%',
-                  }}>
-                  {referenceLabel}
-                </Typography>
-              </Tooltip>
-            </Stack>
-          );
-        }
-
-        if (referenceLink) {
-          const linkedBadgeLabel = resolveLinkedProviderBadgeLabel(referenceLink, providerConfig);
-          const linkedReferenceLabel = documentReferenceLinkLabel(referenceLink);
-
-          return (
-            <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
-              <Stack
-                direction="row"
-                spacing={0.5}
-                useFlexGap
-                sx={{
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  minWidth: 0,
-                }}>
-                <Chip
-                  label="Uploaded PDF"
-                  size="small"
-                  variant="outlined"
-                  color="default"
-                  sx={{ flexShrink: 0 }}
-                />
-                <Chip
-                  label={linkedBadgeLabel}
-                  size="small"
-                  variant="outlined"
-                  color="success"
-                  sx={{ flexShrink: 0 }}
-                />
-              </Stack>
-              <Tooltip title={linkedReferenceLabel}>
-                <Typography
-                  variant="caption"
-                  noWrap
-                  sx={{
-                    color: 'text.secondary',
-                    display: 'block',
-                    maxWidth: '100%',
-                  }}>
-                  {linkedReferenceLabel}
-                </Typography>
-              </Tooltip>
-            </Stack>
-          );
-        }
+      cell: ({ row }) => {
+        const document = row.original;
+        const trimmedTitle = document.title?.trim() || '';
+        const primaryLine = trimmedTitle || document.filename;
+        const referenceLabel = getPaperReferenceLabel(document);
+        const secondaryParts = trimmedTitle
+          ? [referenceLabel, document.filename].filter(Boolean)
+          : [referenceLabel].filter(Boolean);
+        const secondaryLine = secondaryParts.join(' · ');
 
         return (
-          <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
-            <Stack
-              direction="row"
-              spacing={0.5}
-              useFlexGap
-              sx={{
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                minWidth: 0,
-              }}>
-              <Chip
-                label="Uploaded PDF"
-                size="small"
-                variant="outlined"
-                color="default"
-                sx={{ flexShrink: 0 }}
-              />
-              <Chip
-                label="Not linked"
-                size="small"
-                variant="outlined"
-                color="warning"
-                sx={{ flexShrink: 0 }}
-              />
-            </Stack>
+          <Stack spacing={0.25} sx={{ minWidth: 0 }}>
+            <Tooltip title={primaryLine} enterDelay={400}>
+              <Typography
+                variant="body2"
+                noWrap
+                sx={{
+                  fontWeight: 600,
+                  color: 'text.primary',
+                  lineHeight: 1.35,
+                }}
+              >
+                {primaryLine}
+              </Typography>
+            </Tooltip>
+            {secondaryLine && (
+              <Tooltip title={secondaryLine} enterDelay={400}>
+                <Typography
+                  variant="caption"
+                  noWrap
+                  sx={(theme) => ({
+                    fontFamily: theme.typography.monoFontFamily,
+                    color: 'text.secondary',
+                    fontSize: '0.75rem',
+                    lineHeight: 1.3,
+                  })}
+                >
+                  {secondaryLine}
+                </Typography>
+              </Tooltip>
+            )}
           </Stack>
         );
       },
     }),
-    documentColumnHelper.accessor('ready_file_count', {
-      id: 'ready_file_count',
-      header: LIBRARY_FILES_COLUMN_TEXT.header,
-      size: 90,
-      minSize: 80,
+    documentColumnHelper.display({
+      id: 'sourceAndFiles',
+      header: 'Source & Files',
+      size: 200,
+      minSize: 150,
       enableSorting: false,
-      cell: ({ getValue }) => {
-        const count = getValue();
-        if (!isValidReadyFileCount(count)) {
-          return (
-            <Box component="span" sx={{ color: 'text.secondary' }}>
-              —
-            </Box>
-          );
-        }
+      cell: ({ row }) => {
+        const { badgeLabel, tooltip, tone, validFileCount } = buildSourceAndFilesPresentation(
+          row.original,
+          providerConfig,
+        );
 
         return (
-          <Box component="span" sx={{ position: 'relative', display: 'inline-block' }}>
-            <span aria-hidden="true">{count.toLocaleString('en-US')}</span>
-            <Box component="span" sx={VISUALLY_HIDDEN_SX}>
-              {filesCountAriaLabel(count)}
-            </Box>
+          <Box sx={{ display: 'inline-flex', alignItems: 'center', maxWidth: '100%' }}>
+            <Tooltip title={tooltip}>
+              <Chip
+                label={badgeLabel}
+                size="small"
+                variant="outlined"
+                sx={(theme) => {
+                  const isDark = theme.palette.mode === 'dark';
+                  const basePillSx = {
+                    borderRadius: '999px',
+                    height: 24,
+                    maxWidth: '100%',
+                    fontSize: '0.75rem',
+                    fontWeight: 500,
+                    cursor: 'default',
+                  };
+                  if (tone === 'primary') {
+                    return {
+                      ...basePillSx,
+                      borderColor: alpha(theme.palette.primary.main, isDark ? 0.4 : 0.35),
+                      bgcolor: alpha(theme.palette.primary.main, isDark ? 0.14 : 0.08),
+                      color: isDark ? theme.palette.primary.light : theme.palette.primary.dark,
+                    };
+                  }
+                  if (tone === 'success') {
+                    return {
+                      ...basePillSx,
+                      borderColor: alpha(theme.palette.success.main, isDark ? 0.4 : 0.35),
+                      bgcolor: alpha(theme.palette.success.main, isDark ? 0.14 : 0.08),
+                      color: isDark ? theme.palette.success.light : theme.palette.success.dark,
+                    };
+                  }
+                  return {
+                    ...basePillSx,
+                    borderColor: theme.palette.divider,
+                    bgcolor: isDark
+                      ? alpha(theme.palette.common.white, 0.05)
+                      : alpha(theme.palette.text.primary, 0.04),
+                    color: theme.palette.text.secondary,
+                  };
+                }}
+              />
+            </Tooltip>
+            {validFileCount !== null && (
+              <Box component="span" sx={VISUALLY_HIDDEN_SX}>
+                {filesCountAriaLabel(validFileCount)}
+              </Box>
+            )}
           </Box>
         );
       },
     }),
-    documentColumnHelper.accessor('fileSize', {
-      id: 'fileSize',
-      header: 'Size',
-      cell: ({ getValue }) => formatFileSize(getValue()),
-      size: 100,
-      minSize: 90,
-      sortFn: (rowA, rowB, columnId) => compareNumberValues(
-        rowA.getValue(columnId),
-        rowB.getValue(columnId),
-      ),
-      sortUndefined: false,
-    }),
-    documentColumnHelper.accessor('creationDate', {
-      id: 'creationDate',
-      header: 'Created',
-      cell: ({ getValue }) => {
-        const value = getValue();
-        return value ? new Date(value).toLocaleDateString() : '—';
-      },
-      size: 140,
-      minSize: 120,
-      sortFn: (rowA, rowB, columnId) => compareDateValues(
-        rowA.getValue(columnId),
-        rowB.getValue(columnId),
-      ),
-      sortUndefined: false,
-    }),
     documentColumnHelper.accessor('processingStatus', {
       id: 'processingStatus',
       header: 'Status',
-      size: 220,
-      minSize: 180,
+      size: 120,
+      minSize: 100,
       enableSorting: false,
       cell: ({ row }) => {
         const document = row.original;
-        const status = documentDisplayStatus(document);
+        const rawStatus = documentDisplayStatus(document);
+        const { label, tone } = getStatusPresentation(rawStatus);
+        const tooltipText = buildStatusTooltip(document, rawStatus, label);
+
         return (
-          <Stack spacing={0.25} sx={{ minWidth: 0, py: 0.5 }}>
-            <Chip
-              label={status}
-              size="small"
-              color={getStatusColor(status)}
-              variant={status === 'processing' ? 'outlined' : 'filled'}
-              sx={{ alignSelf: 'flex-start' }}
-            />
+          <Stack spacing={0.25} sx={{ minWidth: 0 }}>
+            <Tooltip title={tooltipText}>
+              <Box
+                component="span"
+                data-status={rawStatus}
+                data-status-tone={tone}
+                sx={(theme) => {
+                  const isDark = theme.palette.mode === 'dark';
+                  const paletteColor = tone === 'default'
+                    ? theme.palette.text.secondary
+                    : theme.palette[tone].main;
+                  const textColor = tone === 'default'
+                    ? theme.palette.text.secondary
+                    : isDark
+                      ? theme.palette[tone].light
+                      : theme.palette[tone].dark;
+                  return {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 0.625,
+                    alignSelf: 'flex-start',
+                    height: 24,
+                    px: 1,
+                    borderRadius: '999px',
+                    border: `1px solid ${alpha(paletteColor, isDark ? 0.38 : 0.3)}`,
+                    bgcolor: alpha(paletteColor, isDark ? 0.14 : 0.09),
+                    color: textColor,
+                    fontSize: '0.75rem',
+                    fontWeight: 500,
+                    lineHeight: 1.2,
+                    whiteSpace: 'nowrap',
+                    cursor: 'default',
+                  };
+                }}
+              >
+                <Box
+                  aria-hidden="true"
+                  component="span"
+                  sx={(theme) => ({
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    flexShrink: 0,
+                    bgcolor: tone === 'default'
+                      ? theme.palette.text.secondary
+                      : theme.palette[tone].main,
+                  })}
+                />
+                {label}
+              </Box>
+            </Tooltip>
             {document.errorMessage && (
               <Tooltip title={document.errorMessage}>
-                <Typography variant="caption" color="error" noWrap>
+                <Typography variant="caption" color="error" noWrap sx={{ fontSize: '0.6875rem' }}>
                   {document.errorMessage}
                 </Typography>
               </Tooltip>
@@ -1110,30 +1362,16 @@ const DocumentList: React.FC<DocumentListProps> = ({
         );
       },
     }),
-    documentColumnHelper.accessor('vectorCount', {
-      id: 'vectorCount',
-      header: 'Vectors',
-      size: 90,
-      minSize: 80,
-      sortFn: (rowA, rowB, columnId) => compareNumberValues(
+    documentColumnHelper.accessor('creationDate', {
+      id: 'creationDate',
+      header: 'Updated & Actions',
+      size: 276,
+      minSize: 248,
+      sortFn: (rowA, rowB, columnId) => compareDateValues(
         rowA.getValue(columnId),
         rowB.getValue(columnId),
       ),
       sortUndefined: false,
-    }),
-    documentColumnHelper.accessor('chunkCount', {
-      id: 'chunkCount',
-      header: 'Chunks',
-      size: 90,
-      minSize: 80,
-      enableSorting: false,
-    }),
-    documentColumnHelper.display({
-      id: 'actions',
-      header: 'Actions',
-      size: hasMetadataUpdate ? 280 : 240,
-      minSize: hasMetadataUpdate ? 280 : 240,
-      enableSorting: false,
       cell: ({ row }) => (
         <DocumentRowActions
           summary={row.original}
@@ -1219,6 +1457,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
     tablePreferences,
     DOCUMENT_COLUMN_FIELDS,
   );
+  const hasCustomColumnSizing = Object.keys(tablePreferences.columnSizing).length > 0;
   const columnLabels = new Map<string, string>(
     DOCUMENT_COLUMN_OPTIONS.map(({ field, label }) => [field, label]),
   );
@@ -1244,9 +1483,10 @@ const DocumentList: React.FC<DocumentListProps> = ({
             spacing={1}
             sx={{
               alignItems: { xs: 'stretch', sm: 'center' },
-              justifyContent: "space-between",
-              mb: 2
-            }}>
+              justifyContent: 'space-between',
+              mb: 1.5,
+            }}
+          >
             {extractionHealthQuery.isLoading ? (
               <Alert severity="info" sx={{ flex: 1 }}>
                 Checking PDF extraction service health…
@@ -1290,194 +1530,210 @@ const DocumentList: React.FC<DocumentListProps> = ({
               onClick={() => extractionHealthQuery.refetch()}
               disabled={extractionHealthQuery.isFetching}
               startIcon={extractionHealthQuery.isFetching ? <CircularProgress size={14} /> : undefined}
+              sx={tactileButtonSx}
             >
               Refresh Status
             </Button>
           </Stack>
 
           {uploadBlockedReason && (
-            <Alert severity="error" sx={{ mb: 2 }}>
+            <Alert severity="error" sx={{ mb: 1.5 }}>
               {uploadBlockedReason}
             </Alert>
           )}
         </>
       )}
 
-      <Stack
-        direction="row"
-        useFlexGap
-        spacing={2}
-        sx={{ mb: 2, flexWrap: 'wrap' }}
+      <Box
+        sx={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1.5,
+          borderBottom: filterBar ? 1 : 0,
+          borderColor: 'divider',
+          mb: 1.5,
+        }}
       >
-        {showUploadControls && (
-          <Button
-            variant="contained"
-            startIcon={<CloudUpload />}
-            onClick={handleUploadClick}
-            disabled={loading || pipelineBusy || uploadBlockedByExtraction}
-          >
-            UPLOAD DOCUMENT(S)
-          </Button>
-        )}
-        <Button
-          variant="outlined"
-          startIcon={<Refresh />}
-          onClick={onRefresh}
-          disabled={loading || pipelineBusy}
-        >
-          Refresh
-        </Button>
-        <Button
-          variant="outlined"
-          startIcon={<ViewColumn />}
-          onClick={(event) => setLayoutMenuAnchor(event.currentTarget)}
-          aria-controls={layoutMenuAnchor ? 'documents-table-layout-menu' : undefined}
-          aria-haspopup="dialog"
-          aria-expanded={layoutMenuAnchor ? 'true' : undefined}
-        >
-          Table layout
-        </Button>
-        <Button
-          variant="outlined"
-          startIcon={<RestartAlt />}
-          onClick={handleResetTableLayout}
-          disabled={!hasCustomTablePreferences}
-        >
-          Reset table layout
-        </Button>
-        <Popover
-          id="documents-table-layout-menu"
-          anchorEl={layoutMenuAnchor}
-          open={Boolean(layoutMenuAnchor)}
-          onClose={() => setLayoutMenuAnchor(null)}
-          anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
-          slotProps={{
-            paper: { role: 'dialog', 'aria-label': 'Documents table layout' }
+        {filterBar}
+
+        <Stack
+          direction="row"
+          useFlexGap
+          spacing={0.75}
+          sx={{
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            flexShrink: 0,
+            py: filterBar ? 0.5 : 0,
           }}
         >
-          <Box sx={{ px: 2, pt: 1.5 }}>
-            <Typography
-              variant="caption"
-              sx={{
-                color: "text.secondary",
-                display: "block",
-                mb: 0.75
-              }}>
-              Row density
-            </Typography>
-            <ToggleButtonGroup
-              exclusive
+          {showUploadControls && (
+            <Button
               size="small"
-              value={tablePreferences.density}
-              onChange={(_event, density: DocumentTableDensity | null) => handleDensityChange(density)}
-              aria-label="Documents table row density"
-              fullWidth
+              variant="contained"
+              startIcon={<CloudUpload sx={{ fontSize: 16 }} />}
+              onClick={handleUploadClick}
+              disabled={loading || pipelineBusy || uploadBlockedByExtraction}
             >
-              <ToggleButton value="compact" aria-label="Compact row density">
-                Compact
-              </ToggleButton>
-              <ToggleButton value="standard" aria-label="Standard row density">
-                Standard
-              </ToggleButton>
-            </ToggleButtonGroup>
-          </Box>
-          <List
-            dense
-            aria-label="Documents table columns"
-            sx={{ minWidth: 320 }}
+              Upload documents
+            </Button>
+          )}
+          <Tooltip title="Refresh documents">
+            <span>
+              <IconButton
+                size="small"
+                aria-label="Refresh"
+                onClick={onRefresh}
+                disabled={loading || pipelineBusy}
+                sx={tactileIconButtonSx}
+              >
+                <Refresh sx={{ fontSize: 16 }} />
+              </IconButton>
+            </span>
+          </Tooltip>
+          <Button
+            size="small"
+            variant="outlined"
+            startIcon={<ViewColumn sx={{ fontSize: 16 }} />}
+            onClick={(event) => setLayoutMenuAnchor(event.currentTarget)}
+            aria-controls={layoutMenuAnchor ? 'documents-table-layout-menu' : undefined}
+            aria-haspopup="dialog"
+            aria-expanded={layoutMenuAnchor ? 'true' : undefined}
+            sx={tactileButtonSx}
           >
-            {tablePreferences.columnOrder.map((field, index) => {
-              const label = columnLabels.get(field) ?? field;
-              const visible = tablePreferences.columnVisibilityModel[field] !== false;
-              return (
-                <ListItem key={field}>
-                  <Checkbox
-                    checked={visible}
-                    size="small"
-                    autoFocus={index === 0}
-                    onChange={() => handleToggleColumnVisibility(field)}
-                    slotProps={{
-                      input: { 'aria-label': `Show ${label} column` }
-                    }}
-                  />
-                  <ListItemText primary={label} />
-                  <Tooltip title="Move earlier">
-                    <span>
-                      <IconButton
-                        size="small"
-                        aria-label={`Move ${label} column earlier`}
-                        disabled={index === 0}
-                        onClick={() => {
-                          handleMoveColumn(field, -1);
-                        }}
-                      >
-                        <ArrowUpward fontSize="small" />
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="Move later">
-                    <span>
-                      <IconButton
-                        size="small"
-                        aria-label={`Move ${label} column later`}
-                        disabled={index === tablePreferences.columnOrder.length - 1}
-                        onClick={() => {
-                          handleMoveColumn(field, 1);
-                        }}
-                      >
-                        <ArrowDownward fontSize="small" />
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                </ListItem>
-              );
-            })}
-          </List>
-        </Popover>
-        {pipelineBusy && (
-          <Stack direction="row" spacing={1} sx={{
-            alignItems: "center"
-          }}>
-            <CircularProgress size={16} thickness={5} />
-            <Typography variant="body2" sx={{
-              color: "text.secondary"
-            }}>
-              {pipelineMessage ||
-                'Processing in progress.'}
-            </Typography>
-          </Stack>
-        )}
-        {showUploadControls && (
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf"
-            multiple
-            style={{ display: 'none' }}
-            onChange={handleFileSelect}
-          />
-        )}
-      </Stack>
-
-      {/* Optional filter bar */}
-      {filterBar}
+            Table layout
+          </Button>
+          <Tooltip title="Reset table layout">
+            <span>
+              <IconButton
+                size="small"
+                aria-label="Reset table layout"
+                onClick={handleResetTableLayout}
+                disabled={!hasCustomTablePreferences}
+                sx={tactileIconButtonSx}
+              >
+                <RestartAlt sx={{ fontSize: 16 }} />
+              </IconButton>
+            </span>
+          </Tooltip>
+          <Popover
+            id="documents-table-layout-menu"
+            anchorEl={layoutMenuAnchor}
+            open={Boolean(layoutMenuAnchor)}
+            onClose={() => setLayoutMenuAnchor(null)}
+            anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+            transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+            slotProps={{
+              paper: { role: 'dialog', 'aria-label': 'Documents table layout' },
+            }}
+          >
+            <Box sx={{ px: 2, pt: 1.5 }}>
+              <Typography
+                variant="caption"
+                sx={{
+                  color: 'text.secondary',
+                  display: 'block',
+                  mb: 0.75,
+                }}
+              >
+                Row density
+              </Typography>
+              <ToggleButtonGroup
+                exclusive
+                size="small"
+                value={tablePreferences.density}
+                onChange={(_event, density: DocumentTableDensity | null) => handleDensityChange(density)}
+                aria-label="Documents table row density"
+                fullWidth
+              >
+                <ToggleButton value="compact" aria-label="Compact row density">
+                  Compact
+                </ToggleButton>
+                <ToggleButton value="standard" aria-label="Standard row density">
+                  Standard
+                </ToggleButton>
+              </ToggleButtonGroup>
+            </Box>
+            <List
+              dense
+              aria-label="Documents table columns"
+              sx={{ minWidth: 300 }}
+            >
+              {tablePreferences.columnOrder.map((field, index) => {
+                const label = columnLabels.get(field) ?? field;
+                const visible = tablePreferences.columnVisibilityModel[field] !== false;
+                return (
+                  <ListItem key={field}>
+                    <Checkbox
+                      checked={visible}
+                      size="small"
+                      autoFocus={index === 0}
+                      onChange={() => handleToggleColumnVisibility(field)}
+                      slotProps={{
+                        input: { 'aria-label': `Show ${label} column` },
+                      }}
+                    />
+                    <ListItemText primary={label} />
+                    <Tooltip title="Move earlier">
+                      <span>
+                        <IconButton
+                          size="small"
+                          aria-label={`Move ${label} column earlier`}
+                          disabled={index === 0}
+                          onClick={() => {
+                            handleMoveColumn(field, -1);
+                          }}
+                        >
+                          <ArrowUpward sx={{ fontSize: 16 }} />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                    <Tooltip title="Move later">
+                      <span>
+                        <IconButton
+                          size="small"
+                          aria-label={`Move ${label} column later`}
+                          disabled={index === tablePreferences.columnOrder.length - 1}
+                          onClick={() => {
+                            handleMoveColumn(field, 1);
+                          }}
+                        >
+                          <ArrowDownward sx={{ fontSize: 16 }} />
+                        </IconButton>
+                      </span>
+                    </Tooltip>
+                  </ListItem>
+                );
+              })}
+            </List>
+          </Popover>
+          {pipelineBusy && (
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <CircularProgress size={16} thickness={5} />
+              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                {pipelineMessage || 'Processing in progress.'}
+              </Typography>
+            </Stack>
+          )}
+          {showUploadControls && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf"
+              multiple
+              style={{ display: 'none' }}
+              onChange={handleFileSelect}
+            />
+          )}
+        </Stack>
+      </Box>
 
       {deleteError && (
-        <Alert severity="error" onClose={() => setDeleteError(null)} sx={{ mb: 2 }}>
+        <Alert severity="error" onClose={() => setDeleteError(null)} sx={{ mb: 1.5 }}>
           {deleteError}
         </Alert>
-      )}
-
-      {loading && (
-        <LinearProgress
-          sx={{
-            position: 'absolute',
-            top: 60,
-            left: 0,
-            right: 0,
-            zIndex: 1,
-          }}
-        />
       )}
 
       <Box
@@ -1486,36 +1742,44 @@ const DocumentList: React.FC<DocumentListProps> = ({
           flex: hasDocuments ? '1 1 0' : '0 0 auto',
           minHeight: 0,
           overflow: 'hidden',
+          display: 'flex',
+          flexDirection: 'column',
         }}
       >
         {!hasDocuments ? (
-          <TableContainer component={Paper} variant="outlined" sx={{ maxWidth: '100%', overflowX: 'hidden' }}>
-            <Table size="small" sx={{ tableLayout: 'fixed' }}>
+          <TableContainer
+            component={Paper}
+            variant="outlined"
+            sx={{ maxWidth: '100%', overflowX: 'hidden', borderRadius: '8px' }}
+          >
+            {loading && <LinearProgress />}
+            <Table size="small" sx={{ tableLayout: 'fixed', width: '100%' }}>
               <TableHead>
                 <TableRow>
-                  <TableCell sx={{ width: '35%' }}>Filename</TableCell>
-                  <TableCell sx={{ width: '35%' }}>Title</TableCell>
-                  <TableCell sx={{ width: '15%' }}>Status</TableCell>
-                  <TableCell sx={{ width: '15%' }} align="center">
-                    Actions
-                  </TableCell>
+                  <TableCell sx={{ width: '44%' }}>Paper</TableCell>
+                  <TableCell sx={{ width: '20%' }}>Source &amp; Files</TableCell>
+                  <TableCell sx={{ width: '12%' }}>Status</TableCell>
+                  <TableCell sx={{ width: '24%' }}>Updated &amp; Actions</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
                 <TableRow>
-                  <TableCell colSpan={4} align="center" sx={{ py: 3 }}>
+                  <TableCell colSpan={4} align="center" sx={{ py: 4 }}>
                     <Stack
                       direction="row"
                       spacing={1}
                       sx={{
-                        alignItems: "center",
-                        justifyContent: "center"
-                      }}>
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
                       {loading && <CircularProgress size={16} />}
-                      <Typography variant="body2" sx={{
-                        color: "text.secondary"
-                      }}>
-                        {loading ? 'Loading documents…' : showUploadControls ? 'No documents yet. Upload a PDF to get started.' : 'No library documents yet.'}
+                      <Typography variant="body2" sx={{ color: 'text.secondary' }}>
+                        {loading
+                          ? 'Loading documents…'
+                          : showUploadControls
+                            ? 'No documents yet. Upload a PDF to get started.'
+                            : 'No library documents yet.'}
                       </Typography>
                     </Stack>
                   </TableCell>
@@ -1540,8 +1804,10 @@ const DocumentList: React.FC<DocumentListProps> = ({
               height: '100%',
               minHeight: 0,
               overflow: 'hidden',
+              borderRadius: '8px',
             }}
           >
+            {loading && <LinearProgress sx={{ flexShrink: 0 }} />}
             <TableContainer
               data-testid="documents-table-scroller"
               sx={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto' }}
@@ -1553,7 +1819,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
                 sx={{
                   tableLayout: 'fixed',
                   minWidth: '100%',
-                  width: table.getTotalSize(),
+                  width: hasCustomColumnSizing ? table.getTotalSize() : '100%',
                 }}
               >
                 <TableHead>
@@ -1562,6 +1828,7 @@ const DocumentList: React.FC<DocumentListProps> = ({
                       {headerGroup.headers.map((header) => {
                         const columnId = header.column.id;
                         const isSelectionColumn = columnId === DOCUMENT_SELECTION_COLUMN_ID;
+                        const isFlexiblePaperColumn = columnId === 'filename' && !hasCustomColumnSizing;
                         const sorted = header.column.getIsSorted();
                         const canSort = header.column.getCanSort();
                         const canResize = header.column.getCanResize();
@@ -1591,13 +1858,17 @@ const DocumentList: React.FC<DocumentListProps> = ({
                             title={isSelectionColumn ? undefined : `Drag ${columnLabel} to reorder. Use Table layout for keyboard reordering.`}
                             sx={{
                               position: 'relative',
-                              width: header.getSize(),
+                              width: isFlexiblePaperColumn ? 'auto' : header.getSize(),
                               minWidth: header.column.columnDef.minSize,
-                              maxWidth: header.column.columnDef.maxSize,
+                              maxWidth: isFlexiblePaperColumn ? undefined : header.column.columnDef.maxSize,
                               bgcolor: 'background.paper',
                               borderBottomColor: 'divider',
-                              px: isSelectionColumn ? 0.5 : 2,
-                              textAlign: columnId === 'actions' ? 'center' : 'left',
+                              px: isSelectionColumn ? 0.5 : 1.5,
+                              py: 1,
+                              fontSize: '0.75rem',
+                              fontWeight: 600,
+                              color: 'text.secondary',
+                              textAlign: 'left',
                               userSelect: 'none',
                             }}
                           >
@@ -1619,14 +1890,14 @@ const DocumentList: React.FC<DocumentListProps> = ({
                                 sx={{
                                   display: 'inline-block',
                                   width: 10,
-                                  height: 18,
-                                  mr: 0.75,
+                                  height: 16,
+                                  mr: 0.5,
                                   verticalAlign: 'middle',
                                   cursor: 'grab',
                                   backgroundImage: 'radial-gradient(circle, currentColor 1px, transparent 1.5px)',
                                   backgroundSize: '4px 4px',
                                   backgroundPosition: 'center',
-                                  opacity: 0.45,
+                                  opacity: 0.4,
                                 }}
                               />
                             )}
@@ -1712,37 +1983,42 @@ const DocumentList: React.FC<DocumentListProps> = ({
                   ))}
                 </TableHead>
                 <DeletingDocumentIdsContext.Provider value={deletingDocumentIds}>
-                <TableBody>
-                  {table.getRowModel().rows.map((row) => (
-                    <TableRow
-                      key={row.id}
-                      data-testid="document-table-row"
-                      selected={row.getIsSelected()}
-                      sx={{
-                        cursor: 'pointer',
-                        '&:hover': { bgcolor: 'action.hover' },
-                      }}
-                    >
-                      {row.getVisibleCells().map((cell) => (
-                        <TableCell
-                          key={cell.id}
-                          sx={{
-                            width: cell.column.getSize(),
-                            maxWidth: cell.column.getSize(),
-                            overflow: 'hidden',
-                            borderBottomColor: 'divider',
-                            px: cell.column.id === DOCUMENT_SELECTION_COLUMN_ID ? 0.5 : 2,
-                            py: tablePreferences.density === 'compact' ? 0.5 : 1.25,
-                            textOverflow: 'ellipsis',
-                            whiteSpace: cell.column.id === 'actions' ? 'nowrap' : 'normal',
-                          }}
-                        >
-                          <table.FlexRender cell={cell} />
-                        </TableCell>
-                      ))}
-                    </TableRow>
-                  ))}
-                </TableBody>
+                  <TableBody>
+                    {table.getRowModel().rows.map((row) => (
+                      <TableRow
+                        key={row.id}
+                        data-testid="document-table-row"
+                        selected={row.getIsSelected()}
+                        sx={{
+                          cursor: 'pointer',
+                          '&:hover': { bgcolor: 'action.hover' },
+                        }}
+                      >
+                        {row.getVisibleCells().map((cell) => {
+                          const columnId = cell.column.id;
+                          const isSelectionColumn = columnId === DOCUMENT_SELECTION_COLUMN_ID;
+                          const isFlexiblePaperColumn = columnId === 'filename' && !hasCustomColumnSizing;
+                          return (
+                            <TableCell
+                              key={cell.id}
+                              sx={{
+                                width: isFlexiblePaperColumn ? 'auto' : cell.column.getSize(),
+                                maxWidth: isFlexiblePaperColumn ? undefined : cell.column.getSize(),
+                                overflow: 'hidden',
+                                borderBottomColor: 'divider',
+                                px: isSelectionColumn ? 0.5 : 1.5,
+                                py: tablePreferences.density === 'compact' ? 0.625 : 1.125,
+                                textOverflow: 'ellipsis',
+                                whiteSpace: columnId === 'creationDate' ? 'nowrap' : 'normal',
+                              }}
+                            >
+                              <table.FlexRender cell={cell} />
+                            </TableCell>
+                          );
+                        })}
+                      </TableRow>
+                    ))}
+                  </TableBody>
                 </DeletingDocumentIdsContext.Provider>
               </Table>
             </TableContainer>

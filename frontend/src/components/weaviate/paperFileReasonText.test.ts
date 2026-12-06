@@ -24,7 +24,6 @@ import {
   FILE_REMOVAL_REFUSAL_TEXT,
   LIBRARY_ADD_TEXT,
   LIBRARY_DOWNLOAD_TEXT,
-  LIBRARY_FILES_COLUMN_TEXT,
   LIBRARY_REMOVE_TEXT,
   LISTING_REFUSAL_TEXT,
   NOT_TICKABLE_REASON_TEXT,
@@ -634,8 +633,7 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
     )
   })
 
-  it('matches Library Files column N46–N47 and Card 38 Try again', () => {
-    expect(LIBRARY_FILES_COLUMN_TEXT.header).toBe('Files')
+  it('matches Library file-count screen-reader label N47 and Card 38 Try again', () => {
     expect(filesCountAriaLabel(1)).toBe('1 file')
     expect(filesCountAriaLabel(5)).toBe('5 files')
     expect(TRY_AGAIN_BUTTON_TEXT).toBe('Try again')

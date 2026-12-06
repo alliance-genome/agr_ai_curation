@@ -4,7 +4,7 @@ import {
   safeSetJson,
 } from '@/lib/browserStorage'
 
-export const DOCUMENT_TABLE_PREFERENCES_VERSION = 1
+export const DOCUMENT_TABLE_PREFERENCES_VERSION = 2
 
 export type DocumentTableDensity = 'compact' | 'standard'
 
