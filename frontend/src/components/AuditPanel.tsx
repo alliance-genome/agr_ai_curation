@@ -519,7 +519,6 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
         height: '100%',
         display: 'flex',
         flexDirection: 'column',
-        position: 'relative',
         backgroundColor: 'transparent',
         borderRadius: '4px'
       }}
@@ -533,10 +532,8 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
           minHeight: 0,
           overflowY: 'auto',
           overflowX: 'hidden',
-          padding: '1.5rem',
-          paddingBottom: '60px', // Space for buttons
+          padding: '1.25rem',
           scrollBehavior: 'smooth',
-          borderTop: `1px solid ${theme.palette.divider}`,
           borderBottom: `1px solid ${theme.palette.divider}`,
           // Custom scrollbar styling to match chat panel
           '&::-webkit-scrollbar': {
@@ -584,18 +581,16 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
         )}
       </Box>
 
-      {/* Button container at bottom-left */}
+      {/* Non-overlapping flex footer for controls and legend */}
       <Box
         sx={{
-          position: 'absolute',
-          bottom: '12px',
-          left: '12px',
-          right: '12px',
+          flexShrink: 0,
+          px: 1.5,
+          py: 1.25,
           display: 'flex',
-          gap: '8px',
+          gap: 1,
           alignItems: 'center',
           flexWrap: 'wrap',
-          zIndex: 10
         }}
       >
         {/* Copy button */}
@@ -683,8 +678,8 @@ const AuditPanel: React.FC<AuditPanelProps> = ({
           Running
         </Box>
 
-        {/* Legend (aligned with controls) */}
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, marginLeft: '8px', flexWrap: 'nowrap' }}>
+        {/* Legend (aligned with controls, wraps cleanly on narrow drawers) */}
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
           {legendItems.map(item => (
             <Box key={item.label} sx={{ display: 'flex', alignItems: 'center', gap: 0.4 }}>
               <Box

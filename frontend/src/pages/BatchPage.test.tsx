@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { ThemeProvider } from '@mui/material/styles'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import BatchPage, { mapBatchDocument, parseCreatedBatchResponse, readBatchSetAside, requireBatchResultFiles } from './BatchPage'
+import { createAppTheme } from '../theme'
 import { DEFAULT_FLOW_LIST_PAGE_SIZE } from '@/services/agentStudioService'
 import { buildBatchAuditStorageKey } from '@/lib/aiCurationLocalCache'
 import { submitFeedback } from '@/services/feedbackService'
@@ -336,7 +338,7 @@ describe('BatchPage', () => {
       act(() => third.emit({
         ...liveBatch, type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, partial_documents: 0,
       }))
-      expect(screen.getByText('Batch Complete')).toBeInTheDocument()
+      expect(screen.getByText('Completed · 1 / 1 succeeded')).toBeInTheDocument()
       expect(JSON.parse(localStorage.getItem(auditKey)!)).toMatchObject([
         { type: 'TOOL_START' }, { type: 'TOOL_COMPLETE' },
         { type: 'SUPERVISOR_ERROR' }, { type: 'SUPERVISOR_COMPLETE' },
@@ -387,7 +389,7 @@ describe('BatchPage', () => {
       act(() => stream.emit({
         ...liveBatch, type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, partial_documents: 0,
       }))
-      expect(screen.getByText('Batch Complete')).toBeInTheDocument()
+      expect(screen.getByText('Completed · 1 / 1 succeeded')).toBeInTheDocument()
     })
 
     it('backs off after repeated snapshot errors and resets after a valid progress snapshot', async () => {
@@ -514,7 +516,7 @@ describe('BatchPage', () => {
       processing_time_ms: 1200,
     })
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Review & Curate' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Open in Curation →' }))
     await waitFor(() => {
       expect(openCurationWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({
         sessionId: 'review-gene',
@@ -757,7 +759,7 @@ describe('BatchPage', () => {
 
     const evidenceFlowLabels = await screen.findAllByText('Evidence Flow')
     fireEvent.click(evidenceFlowLabels[evidenceFlowLabels.length - 1])
-    await screen.findByText('Batch Complete')
+    await screen.findByText('Completed · 1 / 1 succeeded')
     expect(screen.getByText('Partial output · alleles.csv · genes.json')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Download alleles.csv' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Download genes.json' })).toBeInTheDocument()
@@ -774,7 +776,7 @@ describe('BatchPage', () => {
     fireEvent.change(screen.getByPlaceholderText(/enter your detailed feedback here/i), {
       target: { value: 'Batch document trace feedback' },
     })
-    fireEvent.click(screen.getByText('Batch Complete'))
+    fireEvent.click(screen.getByText('Completed · 1 / 1 succeeded'))
 
     expect(screen.getByPlaceholderText(/enter your detailed feedback here/i)).toHaveValue(
       'Batch document trace feedback'
@@ -879,7 +881,7 @@ describe('BatchPage', () => {
       mockSetAsideBatch()
       renderPage()
       fireEvent.click(await screen.findByText('Reagent table'))
-      await screen.findByText('Batch Complete')
+      await screen.findByText('Completed · 3 / 3 succeeded')
 
       expect(screen.getByText('3 successful')).toBeInTheDocument()
       expect(screen.getByText('Finished, 1 record set aside, not in the file')).toBeInTheDocument()
@@ -903,7 +905,7 @@ describe('BatchPage', () => {
       mockSetAsideBatch()
       renderPage()
       fireEvent.click(await screen.findByText('Reagent table'))
-      await screen.findByText('Batch Complete')
+      await screen.findByText('Completed · 3 / 3 succeeded')
 
       expect(screen.getByText('3 records set aside in 2 papers.')).toBeInTheDocument()
       expect(screen.getByText(/Some are not in the files\./)).toBeInTheDocument()
@@ -922,7 +924,7 @@ describe('BatchPage', () => {
       mockSetAsideBatch()
       renderPage()
       fireEvent.click(await screen.findByText('Reagent table'))
-      await screen.findByText('Batch Complete')
+      await screen.findByText('Completed · 3 / 3 succeeded')
 
       // The run set the record aside; the label and chip keep that count while a curator decides it.
       expect(screen.getByText('Finished, 1 record set aside, not in the file')).toBeInTheDocument()
@@ -962,22 +964,33 @@ describe('BatchPage', () => {
       renderPage()
       await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
       const stream = MockEventSource.instances[0]
-      stream.emit({
-        type: 'DOCUMENT_STATUS', batch_id: 'batch-live', document_id: 'doc-1', batch_document_id: 'bd-1',
-        position: 0, status: 'completed', result_files: [resultFile('alpha')],
-        review_details: { set_aside: setAside(1, 1, 0) },
+      act(() => {
+        stream.emit({
+          type: 'DOCUMENT_STATUS', batch_id: 'batch-live', document_id: 'doc-1', batch_document_id: 'bd-1',
+          position: 0, status: 'completed', result_files: [resultFile('alpha')],
+          review_details: { set_aside: setAside(1, 1, 0) },
+        })
       })
-      stream.emit({
-        type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, failed_documents: 0,
-        skipped_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
-        partial_documents: 0, total_documents: 1,
-      })
-
       expect(await screen.findByTestId('audit-warning'))
         .toHaveTextContent('Alpha paper: 1 record set aside by review, not in the file')
+
+      act(() => {
+        stream.emit({
+          type: 'BATCH_COMPLETE', status: 'completed', completed_documents: 1, failed_documents: 0,
+          skipped_documents: 0, review_pending_documents: 0, review_exhausted_documents: 0, interrupted_documents: 0,
+          partial_documents: 0, total_documents: 1,
+        })
+      })
+
       expect(await screen.findByText('Finished, 1 record set aside, not in the file')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '1 record set aside' })).toBeInTheDocument()
       expect(screen.queryByText(/set aside in \d+ papers/)).not.toBeInTheDocument()
+
+      // Completed collapses the drawer by default; 1-click Audit Log re-opens it with the warning intact.
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: /Audit Log/ }))
+      expect(screen.getByTestId('audit-warning'))
+        .toHaveTextContent('Alpha paper: 1 record set aside by review, not in the file')
     })
 
     it('reads a set-aside summary only for completed papers and rejects a corrupted one', () => {
@@ -1124,15 +1137,15 @@ describe('BatchPage', () => {
         { id: 'doc-2', title: 'Beta paper' },
       ])
 
-      expect(await screen.findByText('Shortcuts tick the menus below.')).toBeInTheDocument()
+      expect(screen.queryByText('Shortcuts tick the menus below.')).not.toBeInTheDocument()
       expect(await screen.findByRole('button', { name: 'Reading: All 3 files' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
       expect(screen.getByText('Running 2 of 2')).toBeInTheDocument()
 
       await selectValidFlow()
 
-      // Main paper only
-      fireEvent.click(screen.getByRole('button', { name: 'Main paper only' }))
+      // Main only
+      fireEvent.click(screen.getByRole('button', { name: 'Main only' }))
       expect(screen.getAllByRole('button', { name: 'Reading: Main paper' })).toHaveLength(2)
       expect(screen.getByText('Running 2 of 2')).toBeInTheDocument()
 
@@ -1141,14 +1154,14 @@ describe('BatchPage', () => {
       expect(screen.getByRole('button', { name: 'Reading: All 3 files' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
 
-      // Supplements only: doc-1 keeps 2 supplements, doc-2 (1-file paper) clears to Nothing selected with zero fallback to Main paper
-      fireEvent.click(screen.getByRole('button', { name: 'Supplements only' }))
+      // Supplements: doc-1 keeps 2 supplements, doc-2 (1-file paper) clears to Nothing selected with zero fallback to Main paper
+      fireEvent.click(screen.getByRole('button', { name: 'Supplements' }))
       expect(screen.getByRole('button', { name: 'Reading: 2 of 3 files' })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Reading: Nothing selected' })).toBeInTheDocument()
       expect(screen.getByText('Will be skipped — no supplements')).toBeInTheDocument()
       expect(screen.getByText('Running 1 of 2 (1 skipped)')).toBeInTheDocument()
 
-      const startButton = screen.getByRole('button', { name: 'Start Batch' })
+      const startButton = screen.getByRole('button', { name: 'Run batch' })
       expect(startButton).toBeEnabled()
       fireEvent.click(startButton)
 
@@ -1162,12 +1175,12 @@ describe('BatchPage', () => {
         })
       })
 
-      // Skipped paper is immediately shown as Skipped in Progress view
+      // Skipped paper is immediately shown as Skipped in Running view
       expect(await screen.findByText('Skipped')).toBeInTheDocument()
       expect(screen.getByText('No files selected')).toBeInTheDocument()
     })
 
-    it('shows "Will be skipped — no files selected" on manual clearing and disables Start Batch when all papers are skipped', async () => {
+    it('shows "Will be skipped — no files selected" on manual clearing and disables Run batch when all papers are skipped', async () => {
       setupTwoPapersMock({
         doc1Files: [
           makeViewerFile('doc-1', 'f-doc1-main', 'main', 'Alpha_Main.pdf', 0),
@@ -1195,7 +1208,7 @@ describe('BatchPage', () => {
       expect(screen.getByRole('button', { name: 'Reading: Nothing selected' })).toBeInTheDocument()
       expect(screen.getByText('Will be skipped — no files selected')).toBeInTheDocument()
       expect(screen.getByText('Running 1 of 2 (1 skipped)')).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeEnabled()
 
       // Now also manually untick doc-2's only file so X === 0
       fireEvent.click(screen.getByRole('button', { name: 'Reading: Main paper' }))
@@ -1204,10 +1217,11 @@ describe('BatchPage', () => {
 
       expect(screen.getAllByText('Will be skipped — no files selected')).toHaveLength(2)
       expect(screen.getByText('Running 0 of 2 (2 skipped)')).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeDisabled()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('All skipped')
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
     })
 
-    it('disables Start Batch while files are loading and when a paper file fetch fails, and recovers on Retry', async () => {
+    it('disables Run batch while files are loading and when a paper file fetch fails, and recovers on Retry', async () => {
       let resolveDoc1!: (response: Response) => void
       const doc1Deferred = new Promise<Response>((resolve) => {
         resolveDoc1 = resolve
@@ -1220,8 +1234,8 @@ describe('BatchPage', () => {
       ])
 
       await selectValidFlow()
-      expect(screen.getAllByText('Loading files…').length).toBeGreaterThanOrEqual(1)
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeDisabled()
+      expect(screen.getAllByText(/Loading files…/).length).toBeGreaterThanOrEqual(1)
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
 
       act(() => {
         resolveDoc1(jsonResponse({
@@ -1231,7 +1245,7 @@ describe('BatchPage', () => {
       })
 
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: 'Start Batch' })).toBeEnabled()
+        expect(screen.getByRole('button', { name: 'Run batch' })).toBeEnabled()
       })
       unmount()
 
@@ -1244,14 +1258,16 @@ describe('BatchPage', () => {
 
       await selectValidFlow()
       expect(await screen.findByText(/Failed to fetch the paper's files \(500\)/)).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeDisabled()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('File error')
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
 
       fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
 
       await waitFor(() => {
         expect(screen.getByRole('button', { name: 'Reading: All 3 files' })).toBeInTheDocument()
       })
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeEnabled()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Ready to run · 2 papers')
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeEnabled()
     })
 
     it('renders Skipped rows, Z skipped header chip, and expandable Read provenance from REST history including (removed) files', async () => {
@@ -1334,9 +1350,9 @@ describe('BatchPage', () => {
 
       renderPage()
       fireEvent.click(await screen.findByText('Provenance Flow'))
-      await screen.findByText('Batch Complete')
+      await screen.findByText('Completed · 1 / 3 succeeded')
 
-      // Batch Complete header chips
+      // Completed summary metadata
       expect(screen.getByText('1 successful')).toBeInTheDocument()
       expect(screen.getByText('1 awaiting review')).toBeInTheDocument()
       expect(screen.getByText('1 skipped')).toBeInTheDocument()
@@ -1479,7 +1495,7 @@ describe('BatchPage', () => {
         })
       })
 
-      expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
+      expect(await screen.findByText('Completed · 1 / 2 succeeded')).toBeInTheDocument()
       expect(screen.getByText('1 successful')).toBeInTheDocument()
       expect(screen.getByText('1 skipped')).toBeInTheDocument()
       expect(screen.getByText('Skipped')).toBeInTheDocument()
@@ -1606,16 +1622,18 @@ describe('BatchPage', () => {
           },
         })
       })
-      expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
+      expect(await screen.findByText('Completed · 1 / 2 succeeded')).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Read: Main paper' })).not.toBeInTheDocument()
 
-      // 3) Start New Batch clears AuditPanel in memory while leaving persisted history intact
+      // 3) New batch clears AuditPanel in memory while leaving persisted history intact
       const storedBeforeReset = localStorage.getItem(auditKey)
       expect(storedBeforeReset).toBeTruthy()
-      expect(Number(screen.getByTestId('audit-panel').getAttribute('data-event-count'))).toBeGreaterThan(0)
+      expect(Number(screen.getByTestId('audit-log-count').textContent)).toBeGreaterThan(0)
 
-      fireEvent.click(screen.getByRole('button', { name: 'Start New Batch' }))
-      expect(await screen.findByText('Batch Setup')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'New batch' }))
+      expect(await screen.findByText('No papers selected')).toBeInTheDocument()
+      expect(screen.getByTestId('audit-log-count')).toHaveTextContent('0')
+      fireEvent.click(screen.getByRole('button', { name: /Audit Log/ }))
       expect(screen.getByTestId('audit-panel')).toHaveAttribute('data-event-count', '0')
       expect(localStorage.getItem(auditKey)).toBe(storedBeforeReset)
       localStorage.removeItem(auditKey)
@@ -1681,15 +1699,15 @@ describe('BatchPage', () => {
       expect(await screen.findByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
       await selectValidFlow()
 
-      fireEvent.click(screen.getByRole('button', { name: 'Start Batch' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run batch' }))
 
       // While POST /api/batches is in flight, Setup & History controls are locked
-      expect(screen.getByRole('button', { name: 'Start Batch' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
       expect(screen.getByRole('button', { name: 'All files' })).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'Main paper only' })).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'Supplements only' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Main only' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Supplements' })).toBeDisabled()
       expect(screen.getByRole('button', { name: 'Reading: Main paper' })).toBeDisabled()
-      expect(screen.getByRole('button', { name: 'Change' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Change papers' })).toBeDisabled()
       expect(screen.getByRole('combobox')).toHaveAttribute('aria-disabled', 'true')
 
       fireEvent.click(screen.getByText('Old History Run'))
@@ -1719,11 +1737,11 @@ describe('BatchPage', () => {
         }))
       })
 
-      expect(await screen.findByText('Batch Complete')).toBeInTheDocument()
+      expect(await screen.findByText('Completed · 1 / 1 succeeded')).toBeInTheDocument()
       expect(screen.getByText('Flow: Authoritative Server Flow')).toBeInTheDocument()
     })
 
-    it('invalidates an in-flight Recent Batch GET when Start Batch begins so a stale response cannot overwrite the new batch', async () => {
+    it('invalidates an in-flight Recent Batch GET when Run batch begins so a stale response cannot overwrite the new batch', async () => {
       let resolveRecentBatch!: (response: Response) => void
       const recentBatchPromise = new Promise<Response>((resolve) => {
         resolveRecentBatch = resolve
@@ -1793,11 +1811,11 @@ describe('BatchPage', () => {
       expect(await screen.findByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
       await selectValidFlow()
 
-      // Click a recent batch (leaves GET /api/batches/batch-stale-history in flight), then click Start Batch
+      // Click a recent batch (leaves GET /api/batches/batch-stale-history in flight), then click Run batch
       fireEvent.click(await screen.findByText('Stale History Run'))
-      fireEvent.click(screen.getByRole('button', { name: 'Start Batch' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run batch' }))
 
-      expect(await screen.findByText('Progress')).toBeInTheDocument()
+      expect(await screen.findByText('Running · 0 / 1 done')).toBeInTheDocument()
       expect(screen.getByText('Alpha paper')).toBeInTheDocument()
       expect(screen.getByTestId('audit-event-SUPERVISOR_START')).toHaveTextContent(
         'Starting batch processing: 1 documents',
@@ -1825,10 +1843,10 @@ describe('BatchPage', () => {
         }))
       })
 
-      expect(screen.getByText('Progress')).toBeInTheDocument()
+      expect(screen.getByText('Running · 0 / 1 done')).toBeInTheDocument()
       expect(screen.getByText('Alpha paper')).toBeInTheDocument()
       expect(screen.queryByText('Stale paper')).not.toBeInTheDocument()
-      expect(screen.queryByText('Batch Complete')).not.toBeInTheDocument()
+      expect(screen.queryByText(/Completed ·/)).not.toBeInTheDocument()
       expect(screen.getByTestId('audit-event-SUPERVISOR_START')).toHaveTextContent(
         'Starting batch processing: 1 documents',
       )
@@ -1871,6 +1889,281 @@ describe('BatchPage', () => {
         ...validBase,
         documents: [null],
       })).toThrow('Batch creation response document[0] must be an object')
+    })
+  })
+
+  describe('full-width paper queue & collapsible Audit Log redesign (KANBAN-2262)', () => {
+    it('renders centered empty state when no documents are selected and keeps Audit Log collapsed by default', async () => {
+      renderPage([])
+
+      expect(screen.getByRole('heading', { name: 'Batch' })).toBeInTheDocument()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('No papers selected')
+      expect(screen.getByText('No documents selected')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Select documents' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+
+      const auditToggle = screen.getByRole('button', { name: /Audit Log/ })
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+
+      // 1-click toggle opens and closes the collapsible right Audit Log drawer
+      fireEvent.click(auditToggle)
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByTestId('audit-panel')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Close audit log' }))
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+    })
+
+    it('renders the 5-column full-width paper table on Setup and surfaces invalid flow validation errors', async () => {
+      mockFetch.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [{
+              id: 'flow-bad', user_id: 7, name: 'Chat Only Flow', description: 'Missing file output',
+              step_count: 1, execution_count: 0, last_executed_at: null,
+              created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+            }],
+            total: 1, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/flows/flow-bad/validate-batch') {
+          return Promise.resolve(jsonResponse({
+            valid: false,
+            errors: ['Flow must include a file output formatter for batch processing.'],
+          }))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([
+        { id: 'doc-1', title: 'Alpha paper' },
+        { id: 'doc-2', title: 'Beta paper' },
+      ])
+
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Setup · 2 papers')
+      const table = screen.getByRole('table', { name: 'Batch paper queue' })
+      expect(within(table).getByRole('columnheader', { name: 'Status' })).toBeInTheDocument()
+      expect(within(table).getByRole('columnheader', { name: 'Paper' })).toBeInTheDocument()
+      expect(within(table).getByRole('columnheader', { name: 'Reading' })).toBeInTheDocument()
+      expect(within(table).getByRole('columnheader', { name: 'Progress / Output' })).toBeInTheDocument()
+      expect(within(table).getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Change papers' })).toBeInTheDocument()
+
+      // Select an invalid flow -> shows warning icon + error alert and keeps Run batch disabled
+      const flowSelect = screen.getByRole('combobox', { name: 'Curation flow' })
+      await waitFor(() => expect(flowSelect).not.toHaveAttribute('aria-disabled', 'true'))
+      fireEvent.mouseDown(flowSelect)
+      fireEvent.click(await screen.findByRole('option', { name: 'Chat Only Flow' }))
+
+      expect(await screen.findByText('Flow must include a file output formatter for batch processing.')).toBeInTheDocument()
+      expect(screen.getByLabelText('Flow validation warning')).toBeInTheDocument()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Setup · 2 papers')
+      expect(screen.getByRole('button', { name: 'Run batch' })).toBeDisabled()
+    })
+
+    it('opens Audit Log automatically while Running, respects manual close across live SSE updates, auto-collapses on BATCH_COMPLETE, and supports Cancel batch', async () => {
+      let cancelCalled = false
+      mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE })
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return defaultViewerFilesResponse(docId)
+        }
+        if (url === '/api/batches') return jsonResponse({ batches: [] })
+        if (url === '/api/batches?status=active') return jsonResponse({ batches: [liveBatch] })
+        if (url === '/api/batches/batch-live') {
+          return jsonResponse({
+            ...liveBatch,
+            documents: [{
+              id: 'batch-doc-1', document_id: 'doc-1', document_title: 'Alpha paper',
+              position: 0, status: 'processing', result_files: [],
+            }],
+          })
+        }
+        if (url === '/api/batches/batch-live/cancel' && init?.method === 'POST') {
+          cancelCalled = true
+          return jsonResponse({ status: 'cancelling' })
+        }
+        throw new Error(`Unexpected fetch: ${url}`)
+      })
+
+      renderPage()
+      await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
+
+      // Open by default during Running
+      const auditToggle = screen.getByRole('button', { name: /Audit Log/ })
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByTestId('audit-panel')).toBeInTheDocument()
+      expect(screen.getByText('Live')).toBeInTheDocument()
+      expect(screen.getByRole('combobox', { name: 'Curation flow' })).toHaveAttribute('aria-disabled', 'true')
+
+      // Manual close while running stays closed even as live BATCH_STATUS & DOCUMENT_STATUS SSE events arrive
+      fireEvent.click(screen.getByRole('button', { name: 'Close audit log' }))
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+
+      act(() => {
+        MockEventSource.instances[0].emit({
+          ...liveBatch,
+          type: 'BATCH_STATUS',
+          completed_documents: 0,
+        })
+        MockEventSource.instances[0].emit({
+          ...liveDocument,
+          status: 'processing',
+        })
+      })
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+      expect(Number(screen.getByTestId('audit-log-count').textContent)).toBeGreaterThan(0)
+
+      // Reopen manually, then verify Cancel + BATCH_COMPLETE auto-collapses the open drawer
+      fireEvent.click(auditToggle)
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getByTestId('audit-panel')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel batch' }))
+      await waitFor(() => expect(cancelCalled).toBe(true))
+
+      act(() => {
+        MockEventSource.instances[0].emit({
+          ...liveBatch,
+          type: 'BATCH_COMPLETE',
+          status: 'cancelled',
+          completed_documents: 0,
+          partial_documents: 0,
+        })
+      })
+
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Cancelled')
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'New batch' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Download ZIP' })).toBeDisabled()
+    })
+
+    it('downloads ZIP and exposes multi-session Open in Curation picker on Completed batches', async () => {
+      let zipRequested = false
+      const createObjectURLSpy = vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:batch-zip')
+      const revokeObjectURLSpy = vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => {})
+      const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+      const completedBatch = {
+        id: 'batch-done-zip',
+        flow_id: 'flow-1',
+        flow_name: 'Evidence Flow',
+        status: 'completed',
+        total_documents: 1,
+        completed_documents: 1,
+        failed_documents: 0,
+        skipped_documents: 0,
+        review_pending_documents: 0,
+        review_exhausted_documents: 0,
+        interrupted_documents: 0,
+        created_at: '2026-04-03T00:00:00Z',
+      }
+      mockFetch.mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.startsWith('/api/flows?')) {
+          return Promise.resolve(jsonResponse({ flows: [], total: 0, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE }))
+        }
+        if (url.startsWith('/api/pdf-viewer/documents/') && url.endsWith('/files')) {
+          const docId = url.split('/')[4]
+          return Promise.resolve(defaultViewerFilesResponse(docId))
+        }
+        if (url === '/api/batches' || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [completedBatch] }))
+        }
+        if (url === '/api/batches/batch-done-zip') {
+          return Promise.resolve(jsonResponse({
+            ...completedBatch,
+            documents: [{
+              id: 'bd-1',
+              document_id: 'doc-1',
+              document_title: 'Alpha paper',
+              position: 0,
+              status: 'completed',
+              result_files: [{
+                file_id: 'file-1',
+                filename: 'results.tsv',
+                download_url: '/api/files/file-1/download',
+              }],
+              review_session_ids: ['review-gene', 'review-allele'],
+              adapter_keys: ['gene', 'allele'],
+              flow_run_id: 'flow-run-1',
+              origin_session_id: 'origin-1',
+              processing_time_ms: 810,
+            }],
+          }))
+        }
+        if (url === '/api/batches/batch-done-zip/download-zip') {
+          zipRequested = true
+          return Promise.resolve(new Response(new Blob(['zip-bytes']), { status: 200 }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage()
+      fireEvent.click(await screen.findByText('Evidence Flow'))
+      await screen.findByText('Completed · 1 / 1 succeeded')
+
+      // Collapsed by default on Completed
+      expect(screen.getByRole('button', { name: /Audit Log/ })).toHaveAttribute('aria-expanded', 'false')
+      expect(screen.queryByTestId('audit-panel')).not.toBeInTheDocument()
+
+      // Direct Download ZIP CTA works
+      const downloadZipButton = screen.getByRole('button', { name: 'Download ZIP' })
+      expect(downloadZipButton).toBeEnabled()
+      fireEvent.click(downloadZipButton)
+      await waitFor(() => expect(zipRequested).toBe(true))
+
+      // Multi-session Curation handoff button opens chooser menu directly from Actions column
+      fireEvent.click(screen.getByRole('button', { name: 'Open in Curation' }))
+      fireEvent.click(await screen.findByRole('button', { name: /gene — review-gene/ }))
+      await waitFor(() => {
+        expect(openCurationWorkspaceMock).toHaveBeenCalledWith(expect.objectContaining({
+          sessionId: 'review-gene',
+        }))
+      })
+
+      createObjectURLSpy.mockRestore()
+      revokeObjectURLSpy.mockRestore()
+      anchorClickSpy.mockRestore()
+    })
+
+    it.each(['dark', 'light'] as const)('renders cleanly in %s theme mode', async (mode) => {
+      render(
+        <ThemeProvider theme={createAppTheme(mode)}>
+          <MemoryRouter
+            initialEntries={[{
+              pathname: '/batch',
+              state: {
+                selectedDocumentIds: ['doc-1'],
+                selectedDocuments: [{ id: 'doc-1', title: 'Alpha paper' }],
+              },
+            }]}
+          >
+            <BatchPage />
+          </MemoryRouter>
+        </ThemeProvider>,
+      )
+
+      expect(screen.getByRole('heading', { name: 'Batch' })).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Reading: Main paper' })).toBeInTheDocument()
+      expect(screen.getByTestId('batch-status-pill')).toHaveTextContent('Setup · 1 paper')
     })
   })
 })
