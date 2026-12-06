@@ -1335,25 +1335,49 @@ def _record_trace_files_read(span: Any, *, user_id: str, trace_id: str, document
     """Add the run's files read (ids and display names only) to the trace metadata (ALL-1460).
 
     Diagnostic metadata, like the prompt versions logged beside it: a failure is
-    logged and never fails the curator's run.
+    logged and reported through the runtime observability facade and never fails
+    the curator's run.
     """
 
+    stage = "lookup"
     try:
         with SessionLocal() as db:
             files_read = files_read_for_result(
                 db, owner_id=user_id, run_id=trace_id, document_id=document_id, invocation_ids=None,
             )
-        span.update(metadata={
+        metadata = {
             "files_read": [
                 {"file_id": entry["file_id"], "file_name": entry["file_name"]} for entry in files_read
             ],
-        })
-    except Exception:
+        }
+        stage = "span_update"
+        span.update(metadata=metadata)
+    except Exception as exc:
+        message = "Failed to record trace files read metadata"
+        exception_type = type(exc).__name__
         logger.warning(
-            "Could not add the files read to the trace metadata",
-            extra={"trace_id": trace_id},
-            exc_info=True,
+            "%s (stage=%s, exception_type=%s)",
+            message,
+            stage,
+            exception_type,
+            extra={"trace_id": trace_id, "sentry_skip_event": True},
         )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="openai_runner",
+                operation="trace_files_read_failed",
+                level="warning",
+                context={"step": stage, "type": exception_type},
+                fingerprint=["trace_files_read_failed", stage, exception_type],
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Could not report trace files read failure (stage=%s)",
+                stage,
+                extra={"trace_id": trace_id, "sentry_skip_event": True},
+            )
 
 
 def _log_used_prompts_to_db(
