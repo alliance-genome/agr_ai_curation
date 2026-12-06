@@ -289,9 +289,12 @@ LinkML-aligned or submission-ready.
 """
     base_prompt += "\n" + render_studio_guide_index(guide_topics) + "\n"
 
-    # Static tab guidance precedes all per-user and per-run context.
-    static_additions: List[str] = []
     runtime_additions: List[str] = []
+    if user_greeting:
+        runtime_additions.append(f"""
+<current_user>
+{user_greeting}
+</current_user>""")
     if context:
         workshop_draft_tools: Optional[List[str]] = None
 
@@ -354,7 +357,7 @@ recommended uses, and default reasoning rather than relying on historical model 
 </agent_workshop_current_draft>""")
 
         if context.active_tab == "agent_workshop":
-            static_additions.append("""
+            runtime_additions.insert(0, """
 <agent_workshop_context>
 ## Current Context: Agent Workshop
 
@@ -612,14 +615,6 @@ Validators absent from `get_available_agents` are attachment-only and never flow
 </output_format>
 </flow_context>"""
 
-            static_additions.append(flow_context)
-
-    if user_greeting:
-        runtime_additions.insert(0, f"""
-<current_user>
-{user_greeting}
-</current_user>""")
-    if static_additions:
-        base_prompt += "\n" + "\n".join(static_additions)
+            runtime_additions.insert(0, flow_context)
 
     return AgentStudioPrompt(base_prompt, "\n".join(runtime_additions).strip() or None)

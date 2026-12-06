@@ -149,7 +149,8 @@ def test_flow_context_describes_grouped_output_sources(monkeypatch):
         list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _trace_id: None,
-    ).instructions
+    ).run_developer_context
+    assert prompt is not None
 
     assert (
         "one or more earlier extraction or typed validation nodes through ordered "
@@ -172,7 +173,8 @@ def test_flow_context_describes_current_flow_manifest_and_detail_calls(monkeypat
         list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _trace_id: None,
-    ).instructions
+    ).run_developer_context
+    assert prompt is not None
 
     assert "ALWAYS call `get_current_flow` tool FIRST" in prompt
     assert "`current_flow_manifest_v1` contract" in prompt
@@ -198,7 +200,8 @@ def test_flow_context_requires_complete_targeted_verification_evidence(monkeypat
         list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _trace_id: None,
-    ).instructions
+    ).run_developer_context
+    assert prompt is not None
 
     assert "read studio guide topic `flow_verification`" in prompt
     assert "Duplicate `output_key` is HIGH unless authoritative validation" in prompt
@@ -235,7 +238,8 @@ def test_flow_authoring_guidance_preserves_incremental_choices_and_explicit_over
         list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _trace_id: None,
-    ).instructions
+    ).run_developer_context
+    assert prompt is not None
     for instruction in (
         "guide a conversation one decision at a time",
         "just Initial Instructions",

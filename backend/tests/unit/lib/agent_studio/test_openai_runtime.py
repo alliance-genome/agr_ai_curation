@@ -875,16 +875,17 @@ async def test_studio_latest_turn_context_stays_out_of_durable_history(monkeypat
     monkeypatch.setattr(runtime, "_run_config", lambda **kw: RunConfig(model_provider=provider, tracing_disabled=True))
     monkeypatch.setattr(runtime, "close_owned_openai_resources", AsyncMock())
 
-    for n, role in enumerate(("user", "developer", "user")):
+    turns = (("user", "agent_workshop"), ("developer", "flows"), ("user", "agent_workshop"))
+    for n, (role, tab) in enumerate(turns):
+        workshop = AgentWorkshopContext(prompt_draft=f"draft-{n}") if tab == "agent_workshop" else None
         prompt = build_opus_system_prompt(
-            ChatContext(session_id="studio", trace_id=f"trace-{n}", active_tab="agent_workshop",
-                        agent_workshop=AgentWorkshopContext(prompt_draft=f"draft-{n}")),
+            ChatContext(session_id="studio", trace_id=f"trace-{n}", active_tab=tab, agent_workshop=workshop),
             user_name=f"Curator {n}", load_template=lambda: "Studio instructions",
             list_model_definitions=list, get_prompt_catalog=lambda: None,
             prepare_trace_context=lambda trace_id: f"Inspect {trace_id}",
         )
         assert prompt.run_developer_context is not None
-        for value in (f"Curator {n}", f"draft-{n}", f"trace-{n}"):
+        for value in (f"Curator {n}", f"trace-{n}"):
             assert value in prompt.run_developer_context
             assert value not in prompt.instructions
 
@@ -901,6 +902,13 @@ async def test_studio_latest_turn_context_stays_out_of_durable_history(monkeypat
         assert wire["instructions"].encode() == model.calls[0]["instructions"].encode()
         assert json.dumps(wire["input"][:-2]).encode() == history_before
         assert wire["input"][-2:] == [opener, {"role": "developer", "content": prompt.run_developer_context}]
+        turn_context = wire["input"][-1]["content"]
+        assert ("<flow_context>" in turn_context) == (tab == "flows")
+        assert ("<agent_workshop_context>" in turn_context) == (workshop is not None)
+        assert ("<agent_workshop_current_draft>" in turn_context) == (workshop is not None)
+        if workshop is not None:
+            assert f"draft-{n}" in turn_context
+        assert len(stored) == 2 * (n + 1)
         assert stored[-2] == opener
         assert stored[-1]["role"] == "assistant"
-        assert "agent_workshop_current_draft" not in json.dumps(stored)
+        assert stored[-1]["content"][0]["text"] == f"reply {n}"

@@ -149,13 +149,14 @@ def test_studio_always_sent_instructions_stay_within_budget(build_prompt, tab):
 
 def test_every_referenced_guide_topic_exists_and_is_indexed(build_prompt):
     topics = {topic.topic_id for topic in studio_guide.studio_guide_topics(_alliance_template())}
-    prompts = [build_prompt(context).instructions for context in _contexts().values()]
-
     referenced = set()
-    for prompt in prompts:
+    for context in _contexts().values():
+        parts = build_prompt(context)
+        assert parts.run_developer_context is not None
+        prompt = parts.instructions + "\n" + parts.run_developer_context
         referenced.update(re.findall(r"studio guide topic `([a-z0-9_]+)`", prompt))
         for topic_id in topics:
-            assert f"- `{topic_id}` (" in prompt
+            assert f"- `{topic_id}` (" in parts.instructions
     assert referenced, "tab guidance should point to the guide topics it relies on"
     assert referenced <= topics
 
@@ -199,16 +200,19 @@ def test_static_instructions_precede_per_user_and_per_run_context(build_prompt):
     flows = build_prompt(_contexts()["flows"])
     empty_workshop = build_prompt(ChatContext(active_tab="agent_workshop"))
 
-    assert empty_workshop.instructions.encode() == workshop.instructions.encode()
+    assert empty_workshop.instructions == workshop.instructions == flows.instructions == build_prompt(None).instructions
     assert empty_workshop.run_developer_context is not None
     assert "<agent_workshop_current_draft>" not in empty_workshop.run_developer_context
     assert workshop.run_developer_context is not None
     assert flows.run_developer_context is not None
-    assert workshop.instructions.index("## Studio Guide") < workshop.instructions.index("</agent_workshop_context>")
+    assert "## Studio Guide" in workshop.instructions
+    assert "<agent_workshop_context>" not in workshop.instructions
+    assert "<agent_workshop_context>" in workshop.run_developer_context
     assert "<current_user>" not in workshop.instructions
     assert "<agent_workshop_current_draft>" not in workshop.instructions
     assert workshop.run_developer_context.index("<current_user>") < workshop.run_developer_context.index("<agent_workshop_current_draft>")
-    assert "</flow_context>" in flows.instructions
+    assert "<flow_context>" not in flows.instructions
+    assert "<flow_context>" in flows.run_developer_context
     assert "Curator Example" not in flows.instructions
     assert "Curator Example" in flows.run_developer_context
     assert "{{USER_GREETING}}" not in workshop.instructions
