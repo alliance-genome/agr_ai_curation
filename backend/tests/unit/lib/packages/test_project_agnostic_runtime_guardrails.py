@@ -327,6 +327,7 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     Path("backend/tests/unit/lib/curation_workspace/test_envelope_field_patch_service.py"),
     Path("backend/tests/unit/lib/curation_workspace/test_extraction_results.py"),
     Path("backend/tests/unit/lib/curation_workspace/test_gene_expression_export_submission.py"),
+    Path("backend/tests/unit/lib/curation_workspace/test_topic_entity_tag_submission.py"),
     Path("backend/tests/unit/lib/curation_workspace/test_pipeline.py"),
     Path("backend/tests/unit/lib/curation_workspace/test_session_service.py"),
     Path("backend/tests/unit/lib/document_sources/test_abc_literature_provider.py"),

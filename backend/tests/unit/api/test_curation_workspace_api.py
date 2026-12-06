@@ -1179,7 +1179,9 @@ async def test_patch_review_envelope_field_rejects_path_body_mismatch(monkeypatc
 
 @pytest.mark.asyncio
 async def test_post_submission_preview_delegates_to_service(monkeypatch):
-    monkeypatch.setenv("DEV_MODE", "false")
+    from src.lib.document_sources import access as document_source_access
+
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
     monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
     expected = object()
     captured: dict[str, object] = {}
@@ -1232,7 +1234,9 @@ async def test_post_submission_preview_delegates_to_service(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_post_submission_execute_delegates_to_service(monkeypatch):
-    monkeypatch.setenv("DEV_MODE", "false")
+    from src.lib.document_sources import access as document_source_access
+
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
     monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
     expected = object()
     captured: dict[str, object] = {}
@@ -1287,6 +1291,8 @@ async def test_post_submission_execute_delegates_to_service(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_post_submission_preview_ignores_cookie_in_dev_mode_or_without_issuer(monkeypatch):
+    from src.lib.document_sources import access as document_source_access
+
     monkeypatch.setattr(module, "provision_user_async", AsyncMock(return_value=None))
     captured_contexts = []
 
@@ -1304,7 +1310,7 @@ async def test_post_submission_preview_ignores_cookie_in_dev_mode_or_without_iss
     )
 
     # Missing issuer claim -> cookie must NOT be forwarded.
-    monkeypatch.setenv("DEV_MODE", "false")
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: False)
     await module.post_submission_preview(
         session_id,
         request,
@@ -1314,7 +1320,7 @@ async def test_post_submission_preview_ignores_cookie_in_dev_mode_or_without_iss
     )
 
     # DEV_MODE=true -> cookie must NOT be forwarded even if claims contain an issuer.
-    monkeypatch.setenv("DEV_MODE", "true")
+    monkeypatch.setattr(document_source_access, "is_dev_mode", lambda: True)
     await module.post_submission_preview(
         session_id,
         request,

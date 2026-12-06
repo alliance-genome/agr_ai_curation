@@ -11,6 +11,9 @@ import pytest
 import yaml
 
 from src.lib.openai_agents.config import (
+    get_abc_topic_tag_submission_base_url,
+    get_abc_topic_tag_submission_enabled,
+    get_abc_topic_tag_submission_timeout_seconds,
     get_agent_context_capacity_headroom_tokens,
     get_batch_cancel_poll_interval_seconds,
     get_batch_max_parallel_papers,
@@ -139,6 +142,61 @@ def test_compose_forwards_operational_settings_to_consumers(
     assert getter() == default
     monkeypatch.setenv(key, str(override))
     assert getter() == override
+
+
+@pytest.mark.parametrize(
+    "key,compose_default,env_default,override,getter,expected_default,expected_override",
+    [
+        (
+            "ABC_TOPIC_TAG_SUBMISSION_ENABLED",
+            "false",
+            "false",
+            "true",
+            get_abc_topic_tag_submission_enabled,
+            False,
+            True,
+        ),
+        (
+            "ABC_TOPIC_TAG_SUBMISSION_BASE_URL",
+            "",
+            "",
+            "https://literature.example.org",
+            get_abc_topic_tag_submission_base_url,
+            "",
+            "https://literature.example.org",
+        ),
+        (
+            "ABC_TOPIC_TAG_SUBMISSION_TIMEOUT_SECONDS",
+            "20",
+            "20",
+            "35.5",
+            get_abc_topic_tag_submission_timeout_seconds,
+            20.0,
+            35.5,
+        ),
+    ],
+)
+def test_compose_forwards_topic_tag_submission_settings_to_backend(
+    monkeypatch,
+    key,
+    compose_default,
+    env_default,
+    override,
+    getter,
+    expected_default,
+    expected_override,
+):
+    for compose in (_load_dev_compose(), _load_compose()):
+        environment = compose["services"]["backend"]["environment"]
+        if isinstance(environment, list):
+            environment = _list_environment(environment)
+        assert environment[key] == f"${{{key}:-{compose_default}}}"
+    assert _load_env_assignments(ENV_EXAMPLE_PATH)[key] == env_default
+    monkeypatch.delenv("ABC_LITERATURE_API_BASE_URL", raising=False)
+    monkeypatch.delenv(key, raising=False)
+    assert getter() == expected_default
+    monkeypatch.setenv(key, override)
+    assert getter() == expected_override
 
 
 @pytest.mark.parametrize(

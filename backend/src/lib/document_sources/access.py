@@ -54,7 +54,7 @@ async def build_document_source_request_context(
         curator_token = (await get_development_reader_credentials()).token
         bearer_kind = ProviderBearerKind.SERVICE
     else:
-        curator_token = _extract_curator_token(request, user_claims)
+        curator_token = extract_curator_token(request, user_claims)
         bearer_kind = ProviderBearerKind.CURATOR
     authorized_group_ids = tuple(get_groups_for_provider_groups(list(provider_groups)))
     return DocumentSourceRequestContext(
@@ -107,9 +107,6 @@ def extract_curator_token(
         if token:
             return token
     return None
-
-
-_extract_curator_token = extract_curator_token
 
 
 def _claims_have_verified_issuer(user_claims: Mapping[str, Any]) -> bool:

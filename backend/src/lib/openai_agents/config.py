@@ -269,12 +269,12 @@ def get_submission_attempt_cleanup_interval_seconds() -> int:
 
 
 def get_abc_topic_tag_submission_enabled() -> bool:
-    """Feature kill switch for direct submission of topic entity tags to ABC."""
+    """Feature kill switch for topic-entity-tag direct submission."""
     return _get_env_bool("ABC_TOPIC_TAG_SUBMISSION_ENABLED", False)
 
 
 def get_abc_topic_tag_submission_base_url() -> str:
-    """Base URL for ABC topic entity tag submission, falling back to ABC Literature API."""
+    """Base URL for topic-entity-tag direct submission, falling back to the configured literature API base URL."""
     explicit = os.getenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
@@ -282,7 +282,7 @@ def get_abc_topic_tag_submission_base_url() -> str:
 
 
 def get_abc_topic_tag_submission_timeout_seconds() -> float:
-    """HTTP timeout in seconds for ABC topic entity tag readiness and write calls."""
+    """HTTP timeout in seconds for topic-entity-tag readiness and direct-submission calls."""
     value = _get_env_float_with_fallback("ABC_TOPIC_TAG_SUBMISSION_TIMEOUT_SECONDS", 20.0)
     if not math.isfinite(value) or value <= 0:
         logger.warning(

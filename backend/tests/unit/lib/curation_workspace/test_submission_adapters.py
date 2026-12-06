@@ -197,17 +197,17 @@ def test_submission_auth_context_never_exposes_bearer_token_in_repr_or_str():
     secret = "eyJhbGciOiJSUzI1NiJ9.super-secret-token-value.sig"
     ctx = SubmissionAuthContext(
         bearer_token=f"  {secret}  ",
-        authorized_group_ids=(" wb ", "WB", "", "fb"),
+        authorized_group_ids=(" group_a ", "GROUP_A", "", "group_b"),
     )
 
     assert ctx.has_bearer_token is True
     assert ctx.bearer_token == secret
-    assert ctx.authorized_group_ids == ("WB", "FB")
+    assert ctx.authorized_group_ids == ("GROUP_A", "GROUP_B")
     assert secret not in repr(ctx)
     assert secret not in str(ctx)
     assert (
         repr(ctx)
-        == "SubmissionAuthContext(bearer_token='[REDACTED]', authorized_group_ids=('WB', 'FB'))"
+        == "SubmissionAuthContext(bearer_token='[REDACTED]', authorized_group_ids=('GROUP_A', 'GROUP_B'))"
     )
 
     empty = SubmissionAuthContext(bearer_token="   ")
