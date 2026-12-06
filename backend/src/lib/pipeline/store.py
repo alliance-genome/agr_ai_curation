@@ -233,6 +233,39 @@ async def store_added_file_pieces(
     )
 
 
+async def _mark_cancelled_index_status_failed(document_id: str, user_id: str) -> None:
+    try:
+        result = await update_document_status_detailed(
+            document_id,
+            user_id,
+            processing_status="failed",
+            embedding_status="failed",
+            caller_reports_failure=True,
+        )
+        if result["success"] is True:
+            return
+        # The helper returns a fixed error code alongside raw provider detail.
+        context = {"error_code": result["error"]["code"]}
+    except Exception as exc:
+        context = {"exception_type": type(exc).__name__}
+
+    error = sanitized_runtime_error("Could not mark search-index status as failed during cancellation")
+    logger.warning("%s", error, extra={"sentry_skip_event": True, **context})
+    try:
+        report_runtime_exception(
+            error,
+            component="document_pipeline",
+            operation="pipeline_failure_index_status_write_failed",
+            context=context,
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Index status failure reporting unavailable during cancellation",
+            extra={"sentry_skip_event": True},
+        )
+
+
 async def _store_owned(
     chunks: Sequence[Union[DocumentChunk, Dict[str, Any]]],
     document_id: str,
@@ -281,10 +314,7 @@ async def _store_owned(
             # the caller owns SQL/job terminal status. A file added to a finished
             # paper never changes the paper's status.
             if write_paper_status:
-                await update_document_status_detailed(
-                    document_id, user_id,
-                    processing_status="failed", embedding_status="failed",
-                )
+                await _mark_cancelled_index_status_failed(document_id, user_id)
 
         finalizer = asyncio.create_task(finish_cancelled_storage())
         while not finalizer.done():

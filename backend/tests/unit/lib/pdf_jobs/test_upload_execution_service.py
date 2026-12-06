@@ -3219,6 +3219,7 @@ async def test_provider_timeout_waits_for_storage_before_terminal_job(monkeypatc
 
     async def status(*_args, **kwargs):
         properties.update(kwargs)
+        return {"success": True}
 
     async def ingest(request, *, weaviate_client):
         await store.store_to_weaviate(
