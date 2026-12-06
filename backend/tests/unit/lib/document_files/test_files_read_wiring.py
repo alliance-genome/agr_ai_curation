@@ -7,6 +7,8 @@ The lookup itself runs on PostgreSQL (tests/integration/persistence/test_extract
 from __future__ import annotations
 
 import json
+import logging
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -185,6 +187,363 @@ def test_the_trace_metadata_carries_file_ids_and_names_only(monkeypatch):
         {"file_id": "file-0", "file_name": "paper.pdf"},
         {"file_id": "file-1", "file_name": "Table S1.xlsx"},
     ]}}]
+
+
+@pytest.mark.parametrize(
+    ("stage", "error_factory", "expected_type"),
+    [
+        (
+            "lookup",
+            lambda: FilesReadIntegrityError(
+                "corrupt payload secret_filename.xlsx raw_history_secret"
+            ),
+            "FilesReadIntegrityError",
+        ),
+        (
+            "lookup",
+            lambda: _chained_error(
+                RuntimeError("SQL params secret_filename.xlsx Bearer secret-token-1234567890"),
+                ValueError("inner_history_payload_secret"),
+            ),
+            "RuntimeError",
+        ),
+        (
+            "span_update",
+            lambda: _chained_error(
+                RuntimeError("langfuse error secret_filename.xlsx Bearer secret-token-1234567890"),
+                ValueError("inner_span_secret"),
+            ),
+            "RuntimeError",
+        ),
+    ],
+)
+def test_trace_files_read_reports_sanitized_lookup_and_span_update_failures(
+    monkeypatch, caplog, stage, error_factory, expected_type,
+):
+    from src.lib.openai_agents import runner
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    reported = []
+    span_updates = []
+
+    def _lookup(db, **kwargs):
+        if stage == "lookup":
+            raise error_factory()
+        return FILES
+
+    def _update(**kwargs):
+        span_updates.append(kwargs)
+        if stage == "span_update":
+            raise error_factory()
+
+    monkeypatch.setattr(runner, "SessionLocal", _Session)
+    monkeypatch.setattr(runner, "files_read_for_result", _lookup)
+    monkeypatch.setattr(
+        runner,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+    span = SimpleNamespace(update=_update)
+    caplog.set_level(logging.WARNING, logger=runner.logger.name)
+
+    runner._record_trace_files_read(span, user_id="owner-1", trace_id="trace-1", document_id="doc-1")
+
+    assert len(span_updates) == (0 if stage == "lookup" else 1)
+    assert len(reported) == 1
+    reported_exc, reported_kwargs = reported[0]
+    assert isinstance(reported_exc, RuntimeError)
+    assert str(reported_exc) == "Failed to record trace files read metadata"
+    assert reported_exc.__traceback__ is not None
+    assert reported_exc.__cause__ is None
+    assert reported_exc.__context__ is None
+    assert reported_kwargs == {
+        "component": "openai_runner",
+        "operation": "trace_files_read_failed",
+        "level": "warning",
+        "context": {"step": stage, "type": expected_type},
+        "fingerprint": ["trace_files_read_failed", stage, expected_type],
+        "include_request": False,
+    }
+
+    warnings = [record for record in caplog.records if record.name == runner.logger.name]
+    assert len(warnings) == 1
+    assert getattr(warnings[0], "sentry_skip_event", False) is True
+    assert warnings[0].exc_info is None
+    combined = f"{reported_exc} {reported_kwargs} {caplog.text}"
+    for secret in (
+        "secret_filename.xlsx",
+        "raw_history_secret",
+        "inner_history_payload_secret",
+        "inner_span_secret",
+        "secret-token-1234567890",
+        "paper.pdf",
+        "Table S1.xlsx",
+    ):
+        assert secret not in combined
+
+
+def _chained_error(outer: Exception, cause: Exception) -> Exception:
+    try:
+        raise outer from cause
+    except Exception as exc:
+        return exc
+
+
+@pytest.mark.parametrize("redaction_enabled", ["false", "true"])
+def test_trace_files_read_failure_event_omits_request_and_retains_stage_and_exception_type(
+    monkeypatch, redaction_enabled,
+):
+    from src.lib.observability import sentry
+    from src.lib.openai_agents import runner
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", redaction_enabled)
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    captured_events = []
+
+    class _Scope:
+        def __init__(self):
+            self.level = None
+            self.fingerprint = None
+            self.tags = {}
+            self.contexts = {}
+            self.processors = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def add_event_processor(self, processor):
+            self.processors.append(processor)
+
+        def set_level(self, level):
+            self.level = level
+
+        def set_tag(self, key, value):
+            self.tags[key] = value
+
+        def set_context(self, key, value):
+            self.contexts[key] = value
+
+    active_scope = {}
+
+    class _FakeSentrySDK:
+        @staticmethod
+        def new_scope():
+            scope = _Scope()
+            active_scope["current"] = scope
+            return scope
+
+        @staticmethod
+        def capture_exception(exc):
+            scope = active_scope["current"]
+            event = {
+                "level": scope.level,
+                "fingerprint": scope.fingerprint,
+                "tags": dict(scope.tags),
+                "contexts": dict(scope.contexts),
+                "request": {"url": "https://example.org/api/chat/stream?doc=secret_filename.xlsx"},
+                "exception": {"values": [{"type": type(exc).__name__, "value": str(exc)}]},
+            }
+            hint = {"exc_info": (type(exc), exc, exc.__traceback__)}
+            for processor in scope.processors:
+                event = processor(event, hint)
+            event = sentry.before_send(event, hint)
+            captured_events.append(event)
+            return "event-123"
+
+    def _failing_lookup(db, **kwargs):
+        raise FilesReadIntegrityError(
+            "secret_filename.xlsx raw_history_secret Bearer secret-token-1234567890"
+        )
+
+    monkeypatch.setitem(sys.modules, "sentry_sdk", _FakeSentrySDK)
+    monkeypatch.setattr(runner, "SessionLocal", _Session)
+    monkeypatch.setattr(runner, "files_read_for_result", _failing_lookup)
+    span = SimpleNamespace(update=lambda **_kwargs: None)
+
+    runner._record_trace_files_read(span, user_id="owner-1", trace_id="trace-1", document_id="doc-1")
+
+    assert len(captured_events) == 1
+    event = captured_events[0]
+    assert "request" not in event
+    assert event["level"] == "warning"
+    assert event["tags"]["runtime_component"] == "openai_runner"
+    assert event["tags"]["operation"] == "trace_files_read_failed"
+    assert event["fingerprint"] == ["trace_files_read_failed", "lookup", "FilesReadIntegrityError"]
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "openai_runner",
+        "operation": "trace_files_read_failed",
+        "step": "lookup",
+        "type": "FilesReadIntegrityError",
+    }
+    serialized = json.dumps(event)
+    for secret in ("secret_filename.xlsx", "raw_history_secret", "secret-token-1234567890"):
+        assert secret not in serialized
+
+
+@pytest.mark.parametrize("stage", ["lookup", "span_update"])
+def test_trace_files_read_survives_reporting_failure(monkeypatch, caplog, stage):
+    from src.lib.openai_agents import runner
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def _lookup(db, **kwargs):
+        if stage == "lookup":
+            raise RuntimeError("secret_filename.xlsx raw_history_secret")
+        return FILES
+
+    def _update(**kwargs):
+        if stage == "span_update":
+            raise RuntimeError("secret_filename.xlsx span_secret")
+
+    def _broken_report(*_args, **_kwargs):
+        raise RuntimeError("reporter_secret_payload")
+
+    monkeypatch.setattr(runner, "SessionLocal", _Session)
+    monkeypatch.setattr(runner, "files_read_for_result", _lookup)
+    monkeypatch.setattr(runner, "report_runtime_exception", _broken_report)
+    span = SimpleNamespace(update=_update)
+    caplog.set_level(logging.WARNING, logger=runner.logger.name)
+
+    runner._record_trace_files_read(span, user_id="owner-1", trace_id="trace-1", document_id="doc-1")
+
+    warnings = [record for record in caplog.records if record.name == runner.logger.name]
+    assert len(warnings) == 2
+    assert all(getattr(record, "sentry_skip_event", False) is True for record in warnings)
+    assert all(record.exc_info is None for record in warnings)
+    for secret in ("secret_filename.xlsx", "raw_history_secret", "span_secret", "reporter_secret_payload"):
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage", "reporting_fails"),
+    [
+        ("lookup", False),
+        ("span_update", False),
+        ("lookup", True),
+        ("span_update", True),
+    ],
+)
+async def test_chat_run_completes_when_trace_files_read_or_reporting_fails(
+    monkeypatch, stage, reporting_fails,
+):
+    from src.lib.openai_agents import extraction_trace_events, runner
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    captured = {"reported": [], "flushed": 0}
+
+    class _RootSpan:
+        trace_id = "trace-abc"
+        id = "span-abc"
+
+        def update(self, **kwargs):
+            if "metadata" in kwargs and "files_read" in kwargs["metadata"] and stage == "span_update":
+                raise RuntimeError("langfuse update failed secret_filename.xlsx")
+
+        def set_trace_io(self, **_kwargs):
+            pass
+
+    class _NoopContext:
+        def __init__(self, value=None):
+            self._value = value
+
+        def __enter__(self):
+            return self._value
+
+        def __exit__(self, *_args):
+            return False
+
+    class _Langfuse:
+        def start_as_current_observation(self, **_kwargs):
+            return _NoopContext(_RootSpan())
+
+    def _lookup(db, **kwargs):
+        if stage == "lookup":
+            raise FilesReadIntegrityError("corrupt history secret_filename.xlsx")
+        return FILES
+
+    def _report(exc, **kwargs):
+        captured["reported"].append((exc, kwargs))
+        if reporting_fails:
+            raise RuntimeError("sentry reporter failed")
+        return True
+
+    async def _fake_run_agent_with_tracing(**_kwargs):
+        yield {
+            "type": "RUN_FINISHED",
+            "data": {
+                "response": "grounded answer",
+                "response_length": 15,
+                "tool_calls": 1,
+                "agents_used": ["Supervisor"],
+            },
+        }
+
+    monkeypatch.setattr(runner, "SessionLocal", _Session)
+    monkeypatch.setattr(runner, "files_read_for_result", _lookup)
+    monkeypatch.setattr(runner, "report_runtime_exception", _report)
+    monkeypatch.setattr(runner, "get_langfuse", lambda: _Langfuse())
+    monkeypatch.setattr(runner, "propagate_attributes", lambda **_kwargs: _NoopContext())
+    monkeypatch.setattr(runner, "flush_langfuse", lambda: captured.__setitem__("flushed", captured["flushed"] + 1))
+    monkeypatch.setattr(runner, "flush_agent_configs", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(runner, "clear_pending_configs", lambda: None)
+    monkeypatch.setattr(runner, "reset_consecutive_call_tracker", lambda: None)
+    monkeypatch.setattr(runner, "clear_prompt_context", lambda: None)
+    monkeypatch.setattr(runner, "commit_pending_prompts", lambda _agent: None)
+    monkeypatch.setattr(runner, "set_current_trace_id", lambda _trace_id: None)
+    monkeypatch.setattr(runner, "_log_used_prompts_to_db", lambda **_kwargs: 0)
+    monkeypatch.setattr(runner, "_run_agent_with_tracing", _fake_run_agent_with_tracing)
+    monkeypatch.setattr(extraction_trace_events, "write_extraction_trace_event", lambda **_kwargs: None)
+    monkeypatch.setattr(runner, "write_extraction_trace_event", lambda **_kwargs: None)
+    monkeypatch.setattr(runner, "write_stream_event", lambda *_args, **_kwargs: None)
+
+    events = []
+    async for event in runner.run_agent_streamed(
+        context_messages=[{"role": "user", "content": "check files"}],
+        user_id="owner-1",
+        document_id="doc-1",
+        session_id="session-1",
+        agent=SimpleNamespace(name="Supervisor", model="gpt-5", tools=[]),
+        doc_context=SimpleNamespace(hierarchy={"sections": []}, section_count=lambda: 0),
+    ):
+        events.append(event)
+
+    assert [event["type"] for event in events] == ["RUN_STARTED", "SUPERVISOR_START", "RUN_FINISHED"]
+    assert events[0]["data"]["trace_id"] == "trace-abc"
+    assert events[-1]["data"]["response"] == "grounded answer"
+    assert captured["flushed"] == 1
+    assert len(captured["reported"]) == 1
+    assert captured["reported"][0][1]["context"] == {
+        "step": stage,
+        "type": "FilesReadIntegrityError" if stage == "lookup" else "RuntimeError",
+    }
 
 
 def test_as_read_accepts_full_and_pre_012_entries_and_rejects_partial_entries():

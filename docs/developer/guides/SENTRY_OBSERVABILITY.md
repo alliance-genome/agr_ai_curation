@@ -742,6 +742,18 @@ ownership, omitted provider usage, and cancelled attempts do not report cost
 instrumentation failures. Companion warnings skip log-event promotion;
 Langfuse remains the source of model usage and cost evidence.
 
+Chat trace files-read metadata attribution reports lookup and Langfuse
+span-update failures under component `openai_runner` and operation
+`trace_files_read_failed` at level `warning`. Reports use a fixed, chain-free
+exception (`Failed to record trace files read metadata`), group by
+`["trace_files_read_failed", stage, exception_type]`, include only the bounded
+`step` (`lookup` or `span_update`) and `type` (exception class) in runtime
+context so both survive strict content redaction, and set
+`include_request=False` so request data, filenames, history payloads, and raw
+exceptions are omitted. Companion warnings skip log-event promotion without raw
+exception text or tracebacks, and reporting failures never fail the curator's
+run.
+
 Invalid persisted resolution records report at the shared resolvable-value read
 boundary with component `resolvable_values`, operation
 `read_invalid_persisted_record`, and category `invalid_persisted_resolution_record`.
