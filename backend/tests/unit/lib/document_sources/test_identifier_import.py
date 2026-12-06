@@ -2329,6 +2329,95 @@ async def test_post_commit_import_compensation_fails_undispatched_job_and_holds_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["dispatch_failure", "cancelled"])
+@pytest.mark.parametrize("reporter_broken", [False, True], ids=["reported", "reporter_failure"])
+async def test_rejected_undispatched_job_write_reports_abort_and_retains_owner(
+    monkeypatch, tmp_path, caplog, cancel, reporter_broken,
+):
+    import asyncio
+
+    from src.lib.document_cleanup import runtime
+    from src.lib.observability.sentry import hash_sentry_identifier
+
+    dispatch_error = RuntimeError("private dispatch error")
+    dispatch = _DispatchRecorder()
+    dispatch.dispatch_provider_markdown_execution = AsyncMock(side_effect=dispatch_error)
+    create_job = Mock(return_value=SimpleNamespace(job_id="private-job-id"))
+    report = Mock(side_effect=RuntimeError("private reporter detail") if reporter_broken else None)
+    monkeypatch.setattr(runtime, "report_runtime_exception", report)
+    loop = asyncio.get_running_loop()
+
+    def reject_write(*, job_id, **kwargs):
+        assert job_id == "private-job-id"
+        if cancel:
+            loop.call_soon_threadsafe(import_task.cancel, "cancelled during terminal write")
+        raise OSError("private status write detail")
+
+    sessions: list[_FakeSession] = []
+    delete_document = AsyncMock()
+    paper_lock = Mock()
+    service = IdentifierImportService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: _FakeSession(sessions),
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=_FakeProvider,
+        create_document_fn=AsyncMock(return_value={"success": True}),
+        create_job_fn=create_job,
+        get_document_fn=AsyncMock(return_value=None),
+        delete_document_fn=delete_document,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+        import_batch_limit_provider=lambda: 10,
+        mark_job_failed_fn=reject_write,
+        paper_operation_lock_fn=paper_lock,
+    )
+    import_task = asyncio.create_task(service.import_identifiers(
+        background_tasks=BackgroundTasks(),
+        identifiers="PMID:123",
+        user={"sub": "private-user"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token="private-token",
+        ),
+    ))
+    if cancel:
+        with pytest.raises(asyncio.CancelledError, match="cancelled during terminal write"):
+            await import_task
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            await import_task
+        assert raised.value is dispatch_error
+
+    paper_lock.assert_not_called()
+    delete_document.assert_not_awaited()
+    assert not any(session.deleted for session in sessions)
+    assert list(tmp_path.rglob("*.pdf"))
+
+    document_id = create_job.call_args.kwargs["document_id"]
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert str(error) == "Document intake compensation aborted"
+    assert error.__cause__ is None and error.__context__ is None
+    assert report.call_args.kwargs == {
+        "component": "document_sources",
+        "operation": "intake_compensation_aborted",
+        "context": {
+            "document_id_hash": hash_sentry_identifier(document_id),
+            "step": "undispatched_job_mark_failed",
+            "exception_type": "OSError",
+        },
+        "fingerprint": ["intake_compensation_aborted", "document_sources"],
+        "include_request": False,
+    }
+    assert "private" not in caplog.text
+    assert document_id not in caplog.text
+    assert all(record.sentry_skip_event for record in caplog.records)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("competing_mode", ["lock_held", "active_job"])
 async def test_post_commit_import_compensation_skips_when_competing_supplement_add_owns_paper(
     monkeypatch, tmp_path, competing_mode, caplog,
