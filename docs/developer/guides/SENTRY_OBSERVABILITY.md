@@ -607,6 +607,7 @@ under component `pdf_jobs`. Each failed operation emits a separate event.
 | `provider_markdown_close_failed` | Closing the Markdown import's provider raises. |
 | `provider_conversion_close_failed` | Closing the conversion import's provider raises. |
 | `supplement_stage_provider_close_failed` | Closing the supplement worker's provider raises. |
+| `supplement_stage_terminal_write_failed` | Marking the supplement job failed raises after its worker fails to launch. |
 
 Each event uses a fixed, chain-free error and omits the HTTP request, raw
 identifiers, exception text, and write-result details. A raised error contributes
@@ -1126,6 +1127,11 @@ fixed message and exception class with `sentry_skip_event=True`. The main paper
 stays usable. An error after the stage's job was made terminal elsewhere (the
 curator deleted the paper, which can make a listing fail, or a dead-wait
 cancel) is not a stage failure: no event, nothing more written.
+
+When the worker fails to launch, the upload service calls `mark_failed` on the
+supplement job. If that write also fails, the service reports
+`supplement_stage_terminal_write_failed` under `pdf_jobs`. The supplement job
+may still appear active. The completed main paper stays available.
 
 ### Topic-tag curator group refusal
 

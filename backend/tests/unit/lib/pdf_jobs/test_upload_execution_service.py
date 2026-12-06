@@ -4233,22 +4233,19 @@ async def test_complete_main_paper_marks_stage_job_failed_if_launch_raises(monke
 
 
 @pytest.mark.asyncio
-async def test_complete_main_paper_survives_stage_launch_and_mark_failed_both_raising(monkeypatch, index_status_write):
-    """If both start_supplement_stage AND stage mark_failed raise, main paper stays completed and cancel propagates."""
+@pytest.mark.parametrize("scenario", ["report", "reporter_failure", "cancel_during_write"])
+async def test_complete_main_paper_survives_stage_launch_and_mark_failed_both_raising(
+    monkeypatch, index_status_write, scenario,
+):
     import threading
 
     from src.lib.document_sources import supplement_wait
 
-    completed, mark_failed_calls = [], []
-    sql_failures = []
-
-    async def _ingest(request, *, weaviate_client):
-        del request, weaviate_client
-        return None
-
-    async def _sync_sql_failure(self, request, exc):
-        del self
-        sql_failures.append((request.document_id, str(exc)))
+    request = _markdown_request(supplements=_plan())
+    stage_job_id = "private-stage-job-id"
+    loop = asyncio.get_running_loop()
+    entered_write = asyncio.Event()
+    release_write = threading.Event()
 
     def _atomic_handoff(**kwargs):
         return (
@@ -4260,23 +4257,28 @@ async def test_complete_main_paper_survives_stage_launch_and_mark_failed_both_ra
                 message=kwargs["message"],
                 error_message=None,
             ),
-            SimpleNamespace(job_id="stage-double-boom"),
+            SimpleNamespace(job_id=stage_job_id),
         )
 
     def _boom_launch(**_kwargs):
-        raise RuntimeError("event loop refused task")
+        raise RuntimeError("private-launch-detail")
 
-    def _boom_mark_failed(**kwargs):
-        mark_failed_calls.append(kwargs)
-        raise RuntimeError("db unavailable while failing stage job")
+    def _boom_mark_failed(**_kwargs):
+        if scenario == "cancel_during_write":
+            loop.call_soon_threadsafe(entered_write.set)
+            release_write.wait(timeout=5)
+        raise OSError("private-terminal-write-detail")
 
-    _quiet_jobs(monkeypatch, completed)
-    monkeypatch.setattr(service_module.pdf_job_service, "mark_failed", _boom_mark_failed)
-    monkeypatch.setattr(UploadExecutionService, "_sync_provider_markdown_sql_failure", _sync_sql_failure)
-    monkeypatch.setattr(
-        "src.lib.observability.runtime.report_runtime_exception",
-        lambda *_args, **_kwargs: True,
-    )
+    _quiet_jobs(monkeypatch, [])
+    monkeypatch.setattr("src.lib.observability.cost_context.execution_context", lambda **fields: fields)
+    mark_failed = Mock(side_effect=_boom_mark_failed)
+    monkeypatch.setattr(service_module.pdf_job_service, "mark_failed", mark_failed)
+    sync_sql_failure = AsyncMock()
+    monkeypatch.setattr(UploadExecutionService, "_sync_provider_markdown_sql_failure", sync_sql_failure)
+    reporter = Mock(wraps=runtime.report_runtime_exception)
+    if scenario == "reporter_failure":
+        reporter.side_effect = RuntimeError("private-reporter-detail")
+    monkeypatch.setattr(runtime, "report_runtime_exception", reporter)
     monkeypatch.setattr(
         service_module.pdf_job_service,
         "complete_import_and_start_supplement_wait",
@@ -4287,53 +4289,55 @@ async def test_complete_main_paper_survives_stage_launch_and_mark_failed_both_ra
     service = UploadExecutionService(
         pipeline_tracker=tracker,
         document_source_provider_factory=lambda: _Provider(),
-        provider_markdown_ingestion_fn=_ingest,
+        provider_markdown_ingestion_fn=AsyncMock(return_value=None),
     )
 
-    # Normal execute_provider_markdown path: never corrupts main paper, syncs COMPLETED.
-    await service.execute_provider_markdown(_markdown_request(supplements=_plan()))
+    with _capture_upload_events(monkeypatch, event_level=logging.WARNING) as events:
+        sentry_sdk.get_isolation_scope().add_event_processor(
+            lambda event, hint: {**event, "request": {"url": f"/documents/{request.document_id}"}}
+        )
+        if scenario == "cancel_during_write":
+            task = asyncio.create_task(service._complete_main_paper(request, message="Processing completed"))
+            try:
+                await asyncio.wait_for(entered_write.wait(), timeout=5)
+                task.cancel()
+            finally:
+                release_write.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await service.execute_provider_markdown(request)
 
-    assert [call["job_id"] for call in mark_failed_calls] == ["stage-double-boom"]
+    mark_failed.assert_called_once_with(
+        job_id=stage_job_id, message=supplement_wait.SUPPLEMENT_STAGE_FAILED_MESSAGE, stage="failed",
+    )
     index_status_write.assert_not_awaited()
-    assert sql_failures == []
-    assert tracker.calls[-1]["document_id"] == "doc-job-provider"
+    sync_sql_failure.assert_not_awaited()
+    assert tracker.calls[-1]["document_id"] == request.document_id
     assert tracker.calls[-1]["stage"] == ProcessingStage.COMPLETED
     assert tracker.failure_calls == []
 
-    # Cancelled mid-handoff path: catches mark_failed error, syncs COMPLETED, and propagates CancelledError.
-    entered = threading.Event()
-    release = threading.Event()
-    mark_failed_calls.clear()
-    tracker.calls.clear()
-
-    def _slow_handoff(**kwargs):
-        entered.set()
-        release.wait(timeout=5)
-        return _atomic_handoff(**kwargs)
-
-    monkeypatch.setattr(
-        service_module.pdf_job_service,
-        "complete_import_and_start_supplement_wait",
-        _slow_handoff,
-    )
-    task = asyncio.create_task(
-        service._complete_main_paper(_markdown_request(supplements=_plan()), message="Processing completed")
-    )
-    while not entered.is_set():
-        await asyncio.sleep(0.005)
-    task.cancel()
-    await asyncio.sleep(0.01)
-    release.set()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert [call["job_id"] for call in mark_failed_calls] == ["stage-double-boom"]
-    index_status_write.assert_not_awaited()
-    assert sql_failures == []
-    assert tracker.calls[-1]["document_id"] == "doc-job-provider"
-    assert tracker.calls[-1]["stage"] == ProcessingStage.COMPLETED
-    assert tracker.failure_calls == []
+    operations = ["supplement_stage", "supplement_stage_terminal_write_failed"]
+    assert [call.kwargs["operation"] for call in reporter.call_args_list] == operations
+    if scenario == "reporter_failure":
+        assert events == []
+    else:
+        assert [event["tags"]["operation"] for event in events] == operations
+        launch, write = events
+        assert launch["contexts"]["runtime_exception"]["component"] == "document_sources"
+        assert write["contexts"]["runtime_exception"] == {
+            "component": "pdf_jobs", "operation": operations[1], "exception_type": "OSError",
+        }
+        messages = ["Supplement stage launch failed", "Could not record supplement stage launch failure"]
+        for event, message in zip(events, messages, strict=True):
+            error, = event["exception"]["values"]
+            assert error["value"] == message
+            assert "request" not in event
+        for private in (
+            "private-launch-detail", "private-terminal-write-detail", stage_job_id,
+            request.job_id, request.document_id, request.user_id, request.curator_token,
+        ):
+            assert private not in repr(events)
 
 
 @pytest.mark.asyncio
