@@ -29,12 +29,12 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 
 ### Add converted supplements later from the Library
 
-1. Open **Documents → Library**. The **Files** column shows how many ready files each paper holds.
+1. Open **Documents → Library**. The **Source & Files** column shows each paper's source, link state, and how many ready files it holds.
 2. Click **View Details** on a paper to open its details dialog. The **Files** section lists files already in the paper along with other files available from your configured literature source.
 3. Tick any converted supplements you want to include and click **Add 1 file** (or **Add {n} files**).
    - Adding from the Library only offers files that your literature source has already converted; use **Refresh details** in the dialog header to check again later.
    - Adding converted supplements from your literature source applies to papers imported from that source (for manually uploaded PDFs, use **Upload file** below). Adding or removing is paused while an import or add job is running on the paper.
-4. When the files finish adding while the details dialog is open, the paper's file list, the Library **Files** count, and any open PDF viewer for that paper refresh automatically. If you close the details dialog before the job finishes, reopen it later to check the result.
+4. When the files finish adding while the details dialog is open, the paper's file list, the Library **Source & Files** count, and any open PDF viewer for that paper refresh automatically. If you close the details dialog before the job finishes, reopen it later to check the result.
 
 ### Upload a supplemental file from your computer
 
@@ -50,7 +50,7 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 ### Remove a supplement
 
 1. Open the paper's details dialog from **Documents → Library** and click **Remove** next to a supplement in **Files**. (The main paper and a paper's only file cannot be removed individually.)
-2. Review the confirmation dialog and click **Remove file**. AI Curation will no longer read the file or show it in the viewer, while evidence already saved stays intact. Any open PDF viewer and the Library **Files** count update automatically.
+2. Review the confirmation dialog and click **Remove file**. AI Curation will no longer read the file or show it in the viewer, while evidence already saved stays intact. Any open PDF viewer and the Library **Source & Files** count update automatically.
    - If the paper's newest extraction result quotes that file, the confirmation dialog warns that Review & Curate will ask you to run the extraction again.
    - A file quoted in an existing review session cannot be removed on its own; to remove it, delete the paper.
 
@@ -108,7 +108,7 @@ In the review workspace, **Accept** and **Reject** update the selected record on
 
 You can use **Accept** with or without a reference, but the paper needs a reference before you can submit a curator-signed record to ABC. You can link or unlink an uploaded PDF from either **Documents → Library** or the paper’s **Curation Review** session; changes stay synchronized across both screens.
 
-In **Documents → Library**, the **Source** column shows each paper’s origin and link state:
+In **Documents → Library**, the **Source & Files** column shows each paper’s origin, link state, and ready-file count:
 
 - **ABC Literature** (with its reference or PMID) — imported through **Add Literature** or matched automatically by file checksum. That reference comes from the import, so **View Details → Source** shows an **Imported from ABC** badge with no **Link** or **Unlink** button.
 - **Uploaded PDF** + **Linked to ABC** (with its PMID/CURIE) — an uploaded PDF linked by a curator.
@@ -133,6 +133,6 @@ To remove a link added by a curator, open **Documents → Library → View Detai
 
 Workshop and Flow Builder keep unsaved recovery drafts in this browser for your account. If you return to unfinished work, choose **Resume draft** or **Discard draft**. Use **Save** for account storage; browser recovery is not a substitute.
 
-For an unexpected answer, use its **three-dot menu (⋮)** to send feedback or **Open in Agent Studio**. Describe the specific result and what you expected. For general configuration help, ask Studio AI Chat; **New chat** starts a fresh discussion without clearing your editor draft.
+For an unexpected answer, use its inline footer buttons (**Feedback**, **Agent Studio**, or **Debug ID** to copy the trace ID). Describe the specific result and what you expected. For general configuration help, ask Studio AI Chat; **New chat** starts a fresh discussion without clearing your editor draft.
 
 Continue with [Agent Studio](AGENT_STUDIO.md), [curation flows](CURATION_FLOWS.md), or [best practices](BEST_PRACTICES.md).
