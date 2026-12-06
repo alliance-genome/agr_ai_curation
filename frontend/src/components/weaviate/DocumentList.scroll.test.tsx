@@ -152,7 +152,8 @@ describe('DocumentList TanStack table scroll behavior', () => {
 
     const lowerRow = screen.getByText('doc-48.pdf').closest('tr');
     expect(lowerRow).not.toBeNull();
-    expect(within(lowerRow as HTMLElement).getByTestId('VisibilityIcon')).toBeInTheDocument();
+    expect(within(lowerRow as HTMLElement).getByRole('button', { name: 'Open in Chat' })).toBeInTheDocument();
+    expect(within(lowerRow as HTMLElement).getByRole('button', { name: 'More actions for Document 48' })).toBeInTheDocument();
     expect(tableScroller.scrollTop).toBeGreaterThan(0);
   });
 });

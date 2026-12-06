@@ -6,7 +6,10 @@ import {
   DOCUMENT_LOADING_STORAGE_KEY,
   DOCUMENT_LOAD_START_EVENT,
 } from '../../features/documents/documentLoadEvents';
-import { getDocumentTablePreferencesStorageKey } from '../../features/documents/documentTablePreferences';
+import {
+  DOCUMENT_TABLE_PREFERENCES_VERSION,
+  getDocumentTablePreferencesStorageKey,
+} from '../../features/documents/documentTablePreferences';
 
 const refetchHealthMock = vi.fn();
 const emitGlobalToastMock = vi.fn();
@@ -45,7 +48,7 @@ vi.mock('@/contexts/AuthContext', () => ({
 
 vi.mock('@/features/curation/navigation/openCurationWorkspace', async () => {
   const actual = await vi.importActual<typeof import('@/features/curation/navigation/openCurationWorkspace')>(
-    '@/features/curation/navigation/openCurationWorkspace'
+    '@/features/curation/navigation/openCurationWorkspace',
   );
 
   return {
@@ -61,7 +64,6 @@ vi.mock('../../services/weaviate', async () => {
     usePdfExtractionHealth: (options: unknown) => usePdfExtractionHealthMock(options),
   };
 });
-
 
 const mockNavigate = vi.fn();
 vi.mock('react-router-dom', async () => {
@@ -101,16 +103,15 @@ describe('DocumentList', () => {
     const firstRender = render(<DocumentList {...defaultProps} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Table layout' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Title column' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Move Source column earlier' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Move Source column earlier' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Status column' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Move Source & Files column earlier' }));
     firstRender.unmount();
 
     render(<DocumentList {...defaultProps} />);
 
-    expect(screen.queryByRole('columnheader', { name: /^Title/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: /^Status/ })).not.toBeInTheDocument();
     const headers = screen.getAllByRole('columnheader');
-    expect(headers[0]).toHaveTextContent('Source');
+    expect(headers[0]).toHaveTextContent('Source & Files');
   });
 
   it('supports keyboard column reordering from the layout popover', async () => {
@@ -119,70 +120,70 @@ describe('DocumentList', () => {
 
     await user.click(screen.getByRole('button', { name: 'Table layout' }));
 
-    const filenameCheckbox = screen.getByRole('checkbox', { name: 'Show Filename column' });
-    expect(filenameCheckbox).toHaveFocus();
+    const paperCheckbox = screen.getByRole('checkbox', { name: 'Show Paper column' });
+    expect(paperCheckbox).toHaveFocus();
 
     await user.tab();
-    const moveLaterButton = screen.getByRole('button', { name: 'Move Filename column later' });
+    const moveLaterButton = screen.getByRole('button', { name: 'Move Paper column later' });
     expect(moveLaterButton).toHaveFocus();
     await user.keyboard('{Enter}');
     await user.keyboard('{Escape}');
 
-    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Title');
+    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Source & Files');
   });
 
   it('persists header drag ordering across remounts', () => {
     const firstRender = render(<DocumentList {...defaultProps} />);
-    const filenameDragHandle = screen.getByLabelText('Drag Filename column');
-    const sourceHeader = screen.getByRole('columnheader', { name: /^Source/ });
+    const paperDragHandle = screen.getByLabelText('Drag Paper column');
+    const statusHeader = screen.getByRole('columnheader', { name: /^Status/ });
     const dataTransfer = {
       effectAllowed: 'none',
       setData: vi.fn(),
       getData: vi.fn(() => 'filename'),
     };
 
-    fireEvent.dragStart(filenameDragHandle, { dataTransfer });
-    fireEvent.dragOver(sourceHeader, { dataTransfer });
-    fireEvent.drop(sourceHeader, { dataTransfer });
+    fireEvent.dragStart(paperDragHandle, { dataTransfer });
+    fireEvent.dragOver(statusHeader, { dataTransfer });
+    fireEvent.drop(statusHeader, { dataTransfer });
 
-    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Title');
+    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Source & Files');
     firstRender.unmount();
     render(<DocumentList {...defaultProps} />);
-    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Title');
+    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Source & Files');
   });
 
   it('persists keyboard column resizing across remounts', () => {
     const firstRender = render(<DocumentList {...defaultProps} />);
-    const resizeHandle = screen.getByRole('separator', { name: 'Resize Filename column' });
-    expect(resizeHandle).toHaveAttribute('aria-valuenow', '240');
+    const resizeHandle = screen.getByRole('separator', { name: 'Resize Paper column' });
+    expect(resizeHandle).toHaveAttribute('aria-valuenow', '380');
 
     fireEvent.keyDown(resizeHandle, { key: 'ArrowRight' });
 
-    expect(screen.getByRole('separator', { name: 'Resize Filename column' }))
-      .toHaveAttribute('aria-valuenow', '250');
+    expect(screen.getByRole('separator', { name: 'Resize Paper column' }))
+      .toHaveAttribute('aria-valuenow', '390');
     firstRender.unmount();
     render(<DocumentList {...defaultProps} />);
-    expect(screen.getByRole('separator', { name: 'Resize Filename column' }))
-      .toHaveAttribute('aria-valuenow', '250');
+    expect(screen.getByRole('separator', { name: 'Resize Paper column' }))
+      .toHaveAttribute('aria-valuenow', '390');
   });
 
   it('keeps pointer resizing separate from native header dragging', async () => {
     const firstRender = render(<DocumentList {...defaultProps} />);
-    const resizeHandle = screen.getByRole('separator', { name: 'Resize Filename column' });
+    const resizeHandle = screen.getByRole('separator', { name: 'Resize Paper column' });
 
     expect(resizeHandle.closest('[draggable="true"]')).toBeNull();
-    fireEvent.mouseDown(resizeHandle, { clientX: 240, button: 0 });
-    fireEvent.mouseMove(document, { clientX: 280 });
-    fireEvent.mouseUp(document, { clientX: 280 });
+    fireEvent.mouseDown(resizeHandle, { clientX: 380, button: 0 });
+    fireEvent.mouseMove(document, { clientX: 420 });
+    fireEvent.mouseUp(document, { clientX: 420 });
 
     await waitFor(() => {
-      expect(screen.getByRole('separator', { name: 'Resize Filename column' }))
-        .toHaveAttribute('aria-valuenow', '280');
+      expect(screen.getByRole('separator', { name: 'Resize Paper column' }))
+        .toHaveAttribute('aria-valuenow', '420');
     });
     firstRender.unmount();
     render(<DocumentList {...defaultProps} />);
-    expect(screen.getByRole('separator', { name: 'Resize Filename column' }))
-      .toHaveAttribute('aria-valuenow', '280');
+    expect(screen.getByRole('separator', { name: 'Resize Paper column' }))
+      .toHaveAttribute('aria-valuenow', '420');
   });
 
   it('persists compact row density across remounts', () => {
@@ -201,64 +202,103 @@ describe('DocumentList', () => {
     render(<DocumentList {...defaultProps} />);
     fireEvent.click(screen.getByRole('button', { name: 'Table layout' }));
 
-    const filenameCheckbox = screen.getByRole('checkbox', { name: 'Show Filename column' });
+    const paperCheckbox = screen.getByRole('checkbox', { name: 'Show Paper column' });
     const disabledMoveButton = screen.getByRole('button', {
-      name: 'Move Filename column earlier',
+      name: 'Move Paper column earlier',
     });
     expect(disabledMoveButton).toBeDisabled();
 
     fireEvent.click(disabledMoveButton.parentElement as HTMLElement);
 
-    expect(filenameCheckbox).toBeChecked();
+    expect(paperCheckbox).toBeChecked();
     fireEvent.keyDown(screen.getByRole('presentation'), { key: 'Escape' });
-    expect(screen.getByRole('columnheader', { name: /^Filename/ })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /^Paper/ })).toBeInTheDocument();
   });
 
   it('keeps table preferences isolated by authenticated user', () => {
     localStorage.setItem(
       getDocumentTablePreferencesStorageKey('user-1'),
       JSON.stringify({
-        version: 1,
-        columnVisibilityModel: { title: false },
-        columnOrder: ['title', 'filename'],
+        version: DOCUMENT_TABLE_PREFERENCES_VERSION,
+        columnVisibilityModel: { processingStatus: false },
+        columnOrder: ['processingStatus', 'filename'],
       }),
     );
     useAuthMock.mockReturnValue({ user: { uid: 'user-2' } });
 
     render(<DocumentList {...defaultProps} />);
 
-    expect(screen.getByRole('columnheader', { name: /^Title/ })).toBeInTheDocument();
-    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Filename');
+    expect(screen.getByRole('columnheader', { name: /^Status/ })).toBeInTheDocument();
+    expect(screen.getAllByRole('columnheader')[0]).toHaveTextContent('Paper');
   });
 
   it('resets the persisted table layout to current defaults', () => {
     const firstRender = render(<DocumentList {...defaultProps} />);
     fireEvent.click(screen.getByRole('button', { name: 'Table layout' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Title column' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show Status column' }));
     fireEvent.keyDown(screen.getByRole('presentation'), { key: 'Escape' });
 
     const resetButton = screen.getByRole('button', { name: 'Reset table layout' });
     expect(resetButton).toBeEnabled();
     fireEvent.click(resetButton);
 
-    expect(screen.getByRole('columnheader', { name: /^Title/ })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /^Status/ })).toBeInTheDocument();
     expect(resetButton).toBeDisabled();
     expect(localStorage.getItem(getDocumentTablePreferencesStorageKey('user-1'))).toBeNull();
 
     firstRender.unmount();
     render(<DocumentList {...defaultProps} />);
-    expect(screen.getByRole('columnheader', { name: /^Title/ })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: /^Status/ })).toBeInTheDocument();
   });
 
-  it('renders document list with all documents', () => {
-    render(<DocumentList {...defaultProps} />);
+  it('renders a 5-column full-width table without forced horizontal overflow when checkboxSelection is enabled', () => {
+    render(<DocumentList {...defaultProps} checkboxSelection={true} />);
+
+    const table = screen.getByRole('table', { name: 'Documents table' });
+    expect(table).toHaveStyle({ width: '100%' });
+
+    const headers = screen.getAllByRole('columnheader');
+    expect(headers).toHaveLength(5);
+    expect(screen.getByRole('columnheader', { name: 'Paper' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Source & Files' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Updated & Actions' })).toBeInTheDocument();
 
     expect(screen.getByText('doc1.pdf')).toBeInTheDocument();
     expect(screen.getByText('doc2.pdf')).toBeInTheDocument();
     expect(screen.getByText('doc3.pdf')).toBeInTheDocument();
   });
 
-  it('shows durable failed processing state and error instead of stale pending embedding state', () => {
+  it('shows title on line 1 and referenceLabel with filename on line 2 in the Paper column', () => {
+    const docs = [
+      createTestDocument({
+        id: 'titled-doc',
+        title: 'Wing Development in Drosophila',
+        filename: 'wing-dev.pdf',
+        sourceProvenance: {
+          provider: 'abc_literature',
+          providerMetadata: {
+            displayLabel: 'ABC Literature',
+            shortLabel: 'ABC',
+            referenceLabelPriority: ['external_ids.pmid', 'reference_curie'],
+          },
+          referenceCurie: 'AGRKB:101000000055784',
+          externalIds: { pmid: '23970418' },
+          importStatus: 'imported',
+        },
+        ready_file_count: 2,
+      }),
+    ];
+
+    render(<DocumentList {...defaultProps} documents={docs} totalCount={1} />);
+
+    expect(screen.getByText('Wing Development in Drosophila')).toBeInTheDocument();
+    expect(screen.getByText('PMID: 23970418 · wing-dev.pdf')).toBeInTheDocument();
+    expect(screen.getByText('ABC · Main + 1 supp')).toBeInTheDocument();
+  });
+
+  it('shows durable failed processing state and error instead of stale pending embedding state', async () => {
+    const user = userEvent.setup();
     const failedDocument = createTestDocument({
       id: 'failed-provider-document',
       filename: 'provider-paper.pdf',
@@ -269,11 +309,13 @@ describe('DocumentList', () => {
 
     render(<DocumentList {...defaultProps} documents={[failedDocument]} totalCount={1} />);
 
-    expect(screen.getByText('failed')).toBeInTheDocument();
-    expect(screen.queryByText('pending')).not.toBeInTheDocument();
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(screen.queryByText('Pending')).not.toBeInTheDocument();
     expect(screen.getByText('S07: line 170: Table has no separator line')).toBeInTheDocument();
-    const deleteButton = screen.getByTestId('DeleteIcon').closest('button');
-    expect(deleteButton).not.toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'More actions for provider-paper.pdf' }));
+    const deleteMenuItem = screen.getByRole('menuitem', { name: 'Delete' });
+    expect(deleteMenuItem).not.toHaveAttribute('aria-disabled', 'true');
   });
 
   it('keeps an embedding failure visible after document processing completed', () => {
@@ -285,11 +327,11 @@ describe('DocumentList', () => {
 
     render(<DocumentList {...defaultProps} documents={[failedEmbeddingDocument]} totalCount={1} />);
 
-    expect(screen.getByText('failed')).toBeInTheDocument();
-    expect(screen.queryByText('completed')).not.toBeInTheDocument();
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(screen.queryByText('Ready')).not.toBeInTheDocument();
   });
 
-  it('renders generic provider provenance from presentation metadata', () => {
+  it('renders generic provider provenance from presentation metadata in Paper and Source & Files columns', () => {
     const docs = [
       createTestDocument({
         id: 'provider-doc',
@@ -322,20 +364,14 @@ describe('DocumentList', () => {
 
     render(<DocumentList {...defaultProps} documents={docs} totalCount={2} />);
 
-    expect(screen.getByText('Source')).toBeInTheDocument();
-    expect(screen.getByText('Source').closest('th')).toHaveStyle({ minWidth: '280px' });
+    expect(screen.getByRole('columnheader', { name: 'Source & Files' })).toBeInTheDocument();
     expect(screen.getByText('Genome Archive')).toBeInTheDocument();
     expect(screen.getByText('CATALOG: CAT-123')).toBeInTheDocument();
     expect(screen.queryByText('ARCHIVE:101')).not.toBeInTheDocument();
     expect(screen.getByText('Uploaded PDF')).toBeInTheDocument();
-    expect(screen.getByText('Not linked')).toBeInTheDocument();
-    expect(screen.getByText('Genome Archive').closest('.MuiChip-root')).toHaveStyle({
-      flexShrink: '0',
-    });
-    expect(screen.getByText('imported').closest('.MuiChip-root')).toHaveStyle({ flexShrink: '0' });
   });
 
-  it('distinguishes ABC-imported, Uploaded + Linked to ABC, and Uploaded + Not linked states in the Source column', async () => {
+  it('distinguishes ABC-imported, Uploaded + Linked to ABC, and Uploaded + Not linked states in Source & Files', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/api/weaviate/documents/source-provider') {
         return new Response(
@@ -360,6 +396,7 @@ describe('DocumentList', () => {
         createTestDocument({
           id: 'doc-imported',
           filename: 'abc-imported.pdf',
+          ready_file_count: 2,
           sourceProvenance: {
             provider: 'abc_literature',
             providerMetadata: {
@@ -397,18 +434,16 @@ describe('DocumentList', () => {
       render(<DocumentList {...defaultProps} documents={docs} totalCount={3} />);
 
       const importedRow = screen.getByText('abc-imported.pdf').closest('tr') as HTMLElement;
-      expect(within(importedRow).getByText('ABC Literature')).toBeInTheDocument();
+      expect(within(importedRow).getByText('ABC · Main + 1 supp')).toBeInTheDocument();
       expect(within(importedRow).getByText('PMID: 23970418')).toBeInTheDocument();
       expect(within(importedRow).queryByText('Uploaded PDF')).not.toBeInTheDocument();
 
       const linkedRow = screen.getByText('linked-upload.pdf').closest('tr') as HTMLElement;
-      expect(within(linkedRow).getByText('Uploaded PDF')).toBeInTheDocument();
-      expect(await within(linkedRow).findByText('Linked to ABC')).toBeInTheDocument();
+      expect(await within(linkedRow).findByText('Uploaded · Linked to ABC')).toBeInTheDocument();
       expect(within(linkedRow).getByText('PMID: 31415926 · AGRKB:101000000099999')).toBeInTheDocument();
 
       const unlinkedRow = screen.getByText('unlinked-upload.pdf').closest('tr') as HTMLElement;
       expect(within(unlinkedRow).getByText('Uploaded PDF')).toBeInTheDocument();
-      expect(within(unlinkedRow).getByText('Not linked')).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -421,22 +456,7 @@ describe('DocumentList', () => {
     expect(progressBar).toBeInTheDocument();
   });
 
-  it('formats file sizes correctly', () => {
-    const docs = [
-      createTestDocument({ id: '11', fileSize: 1024 }),         // 1 KB
-      createTestDocument({ id: '12', fileSize: 1048576 }),      // 1 MB
-      createTestDocument({ id: '13', fileSize: 1073741824 }),   // 1 GB
-    ];
-
-    render(<DocumentList {...defaultProps} documents={docs} />);
-
-    expect(screen.getByText('1 KB')).toBeInTheDocument();
-    expect(screen.getByText('1 MB')).toBeInTheDocument();
-    expect(screen.getByText('1 GB')).toBeInTheDocument();
-  });
-
   it('lists a paper without a main file, with no size, beside the others', () => {
-    // The Library list row the backend returns for a paper that holds supplements only.
     const { documents: [supplementsOnly] } = normalizeDocumentListResponse({
       documents: [{
         document_id: 'no-main',
@@ -468,52 +488,51 @@ describe('DocumentList', () => {
     );
 
     expect(screen.getByText('supplements-only-paper')).toBeInTheDocument();
-    expect(screen.getByText('1 KB')).toBeInTheDocument();
-    const row = screen.getByText('supplements-only-paper').closest('tr');
-    expect(row).not.toBeNull();
-    expect(within(row as HTMLElement).getAllByText('—').length).toBeGreaterThan(0);
   });
 
-  it('displays embedding status with correct colors', () => {
+  it('displays unified static status pills with semantic tones and chunk/vector counts in tooltip', async () => {
+    const user = userEvent.setup();
     render(<DocumentList {...defaultProps} />);
 
-    const completedChip = screen.getByText('completed');
-    const processingChip = screen.getByText('processing');
-    const failedChip = screen.getByText('failed');
+    const readyPill = screen.getByText('Ready');
+    const processingPill = screen.getByText('Processing');
+    const failedPill = screen.getByText('Failed');
 
-    expect(completedChip.closest('.MuiChip-root')).toHaveClass('MuiChip-colorSuccess');
-    expect(processingChip.closest('.MuiChip-root')).toHaveClass('MuiChip-colorPrimary');
-    expect(failedChip.closest('.MuiChip-root')).toHaveClass('MuiChip-colorError');
+    expect(readyPill).toHaveAttribute('data-status-tone', 'success');
+    expect(processingPill).toHaveAttribute('data-status-tone', 'primary');
+    expect(failedPill).toHaveAttribute('data-status-tone', 'error');
+
+    await user.hover(readyPill);
+    expect(await screen.findByText(/10 chunks · 100 vectors/i)).toBeInTheDocument();
   });
 
-  it('opens document detail dialog on view button click', async () => {
+  it('opens document detail dialog from View Details in the row overflow menu', async () => {
+    const user = userEvent.setup();
     render(<DocumentList {...defaultProps} />);
 
-    // Find the first view button
-    const viewButtons = screen.getAllByTestId('VisibilityIcon');
-    fireEvent.click(viewButtons[0].parentElement!);
+    await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+    await user.click(screen.getByRole('menuitem', { name: 'View Details' }));
 
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
-  it('calls onReembed when refresh button is clicked', () => {
+  it('calls onReembed when Re-embed is selected from the row overflow menu', async () => {
+    const user = userEvent.setup();
     render(<DocumentList {...defaultProps} />);
 
-    const refreshButtons = screen
-      .getAllByTestId('RefreshIcon')
-      .filter((icon) => icon.closest('td') !== null);
-    fireEvent.click(refreshButtons[0].parentElement!);
+    await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Re-embed' }));
 
     expect(defaultProps.onReembed).toHaveBeenCalledWith('1');
   });
 
-  it('opens a confirmation dialog before calling onDelete from the row delete button', async () => {
+  it('opens a confirmation dialog before calling onDelete from the row overflow Delete menu item', async () => {
     const user = userEvent.setup();
     render(<DocumentList {...defaultProps} />);
 
-    const deleteButton = screen.getByRole('button', { name: 'Delete doc1.pdf' });
-    await user.click(deleteButton);
+    await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
     expect(defaultProps.onDelete).not.toHaveBeenCalled();
 
@@ -541,8 +560,11 @@ describe('DocumentList', () => {
 
       render(<DocumentList {...defaultProps} documents={documents} totalCount={2} onDelete={onDelete} />);
 
-      const titledDeleteButton = screen.getByRole('button', { name: 'Delete Drosophila Wing Morphogenesis' });
-      await user.click(titledDeleteButton);
+      const titledMoreButton = screen.getByRole('button', {
+        name: 'More actions for Drosophila Wing Morphogenesis',
+      });
+      await user.click(titledMoreButton);
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       let confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       expect(confirmDialog).toHaveAccessibleDescription(
@@ -556,10 +578,15 @@ describe('DocumentList', () => {
         expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
       });
       expect(onDelete).not.toHaveBeenCalled();
-      expect(titledDeleteButton).toHaveFocus();
+      await waitFor(() => {
+        expect(titledMoreButton).toHaveFocus();
+      });
 
-      const filenameDeleteButton = screen.getByRole('button', { name: 'Delete untitled-paper.pdf' });
-      await user.click(filenameDeleteButton);
+      const filenameMoreButton = screen.getByRole('button', {
+        name: 'More actions for untitled-paper.pdf',
+      });
+      await user.click(filenameMoreButton);
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       expect(confirmDialog).toHaveAccessibleDescription(
@@ -572,10 +599,12 @@ describe('DocumentList', () => {
         expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
       });
       expect(onDelete).not.toHaveBeenCalled();
-      expect(filenameDeleteButton).toHaveFocus();
+      await waitFor(() => {
+        expect(filenameMoreButton).toHaveFocus();
+      });
     });
 
-    it('locks the confirm dialog and row delete icon while deletion is in flight and prevents double submit', async () => {
+    it('locks the confirm dialog while deletion is in flight and prevents double submit', async () => {
       const user = userEvent.setup();
       let resolveDelete!: () => void;
       const onDelete = vi.fn(
@@ -587,8 +616,8 @@ describe('DocumentList', () => {
 
       render(<DocumentList {...defaultProps} onDelete={onDelete} />);
 
-      const rowDeleteButton = screen.getByRole('button', { name: 'Delete doc1.pdf' });
-      await user.click(rowDeleteButton);
+      await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
@@ -603,7 +632,6 @@ describe('DocumentList', () => {
       const deletingButton = await within(confirmDialog).findByRole('button', { name: 'Deleting…' });
       expect(deletingButton).toBeDisabled();
       expect(within(confirmDialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
-      expect(rowDeleteButton).toBeDisabled();
 
       // Escape and backdrop clicks cannot dismiss the dialog while deletion is in flight.
       await user.keyboard('{Escape}');
@@ -617,7 +645,6 @@ describe('DocumentList', () => {
       await waitFor(() => {
         expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
       });
-      expect(rowDeleteButton).toBeEnabled();
     });
 
     it('re-enables controls, surfaces the error, and restores focus when row deletion fails', async () => {
@@ -632,14 +659,14 @@ describe('DocumentList', () => {
 
       render(<DocumentList {...defaultProps} onDelete={onDelete} />);
 
-      const rowDeleteButton = screen.getByRole('button', { name: 'Delete doc1.pdf' });
-      await user.click(rowDeleteButton);
+      const moreButton = screen.getByRole('button', { name: 'More actions for doc1.pdf' });
+      await user.click(moreButton);
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       await user.click(within(confirmDialog).getByRole('button', { name: 'Delete paper' }));
 
       expect(await within(confirmDialog).findByRole('button', { name: 'Deleting…' })).toBeDisabled();
-      expect(rowDeleteButton).toBeDisabled();
 
       rejectDelete(new Error('Paper deletion blocked by active job'));
 
@@ -649,8 +676,9 @@ describe('DocumentList', () => {
       expect(
         screen.getByText('Paper deletion blocked by active job').closest('[role="alert"]'),
       ).toBeInTheDocument();
-      expect(rowDeleteButton).toBeEnabled();
-      expect(rowDeleteButton).toHaveFocus();
+      await waitFor(() => {
+        expect(moreButton).toHaveFocus();
+      });
     });
 
     it('sends only one delete request on a double-click even if the first attempt rejects immediately', async () => {
@@ -659,8 +687,8 @@ describe('DocumentList', () => {
 
       render(<DocumentList {...defaultProps} onDelete={onDelete} />);
 
-      const rowDeleteButton = screen.getByRole('button', { name: 'Delete doc1.pdf' });
-      await user.click(rowDeleteButton);
+      await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
       const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
@@ -674,10 +702,9 @@ describe('DocumentList', () => {
       expect(
         screen.getByText('Conflict: paper is locked').closest('[role="alert"]'),
       ).toBeInTheDocument();
-      expect(rowDeleteButton).toBeEnabled();
     });
 
-    it('restores focus to the row delete icon after dismissal even when the Library documents refresh while the dialog is open', async () => {
+    it('restores focus to the row overflow trigger after dismissal even when the Library documents refresh while the dialog is open', async () => {
       const user = userEvent.setup();
       const onDelete = vi.fn();
       const initialDocuments = [
@@ -689,11 +716,11 @@ describe('DocumentList', () => {
         <DocumentList {...defaultProps} documents={initialDocuments} totalCount={2} onDelete={onDelete} />,
       );
 
-      const rowDeleteButton = screen.getByRole('button', { name: 'Delete Refreshed Paper' });
-      await user.click(rowDeleteButton);
+      const moreButton = screen.getByRole('button', { name: 'More actions for Refreshed Paper' });
+      await user.click(moreButton);
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
       expect(screen.getByRole('dialog', { name: 'Delete this paper?' })).toBeInTheDocument();
 
-      // Simulate a background Library refresh replacing the documents array with fresh objects.
       const refreshedDocuments = [
         createTestDocument({ id: '1', filename: 'doc1.pdf', title: 'Refreshed Paper' }),
         createTestDocument({ id: '2', filename: 'doc2.pdf' }),
@@ -706,7 +733,9 @@ describe('DocumentList', () => {
       await waitFor(() => {
         expect(screen.queryByRole('dialog', { name: 'Delete this paper?' })).not.toBeInTheDocument();
       });
-      expect(screen.getByRole('button', { name: 'Delete Refreshed Paper' })).toHaveFocus();
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'More actions for Refreshed Paper' })).toHaveFocus();
+      });
       expect(onDelete).not.toHaveBeenCalled();
     });
 
@@ -721,13 +750,13 @@ describe('DocumentList', () => {
         <DocumentList {...defaultProps} documents={idleDocuments} totalCount={1} onDelete={onDelete} />,
       );
 
-      await user.click(screen.getByRole('button', { name: 'Delete Busy Transition Paper' }));
+      await user.click(screen.getByRole('button', { name: 'More actions for Busy Transition Paper' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }));
       const confirmDialog = screen.getByRole('dialog', { name: 'Delete this paper?' });
       const confirmButton = within(confirmDialog).getByRole('button', { name: 'Delete paper' });
       const cancelButton = within(confirmDialog).getByRole('button', { name: 'Cancel' });
       expect(confirmButton).toBeEnabled();
 
-      // Refresh updates the same paper to actively processing while the confirm dialog is open.
       view.rerender(
         <DocumentList
           {...defaultProps}
@@ -756,7 +785,7 @@ describe('DocumentList', () => {
       expect(onDelete).not.toHaveBeenCalled();
     });
 
-    it('uses the same confirmation dialog from DocumentDetailsDialog and disables the row delete icon while in flight', async () => {
+    it('uses the same confirmation dialog from DocumentDetailsDialog', async () => {
       const user = userEvent.setup();
       let resolveDelete!: () => void;
       const onDelete = vi.fn(
@@ -804,8 +833,8 @@ describe('DocumentList', () => {
           />,
         );
 
-        const viewButtons = screen.getAllByTestId('VisibilityIcon');
-        await user.click(viewButtons[0].parentElement!);
+        await user.click(screen.getByRole('button', { name: 'More actions for Detailed Paper Title' }));
+        await user.click(screen.getByRole('menuitem', { name: 'View Details' }));
 
         const detailsDialog = await screen.findByRole('dialog');
         const detailsDeleteButton = await within(detailsDialog).findByRole('button', { name: 'Delete' });
@@ -824,7 +853,6 @@ describe('DocumentList', () => {
         expect(onDelete).toHaveBeenCalledTimes(1);
         expect(onDelete).toHaveBeenCalledWith('1');
         expect(await within(confirmDialog).findByRole('button', { name: 'Deleting…' })).toBeDisabled();
-        expect(screen.getByTestId('DeleteIcon').closest('button')).toBeDisabled();
 
         resolveDelete();
         await waitFor(() => {
@@ -891,8 +919,8 @@ describe('DocumentList', () => {
             />,
           );
 
-          const viewButtons = screen.getAllByTestId('VisibilityIcon');
-          await user.click(viewButtons[0].parentElement!);
+          await user.click(screen.getByRole('button', { name: 'More actions for Detailed Paper Title' }));
+          await user.click(screen.getByRole('menuitem', { name: 'View Details' }));
 
           const detailsDialog = await screen.findByRole('dialog');
           const detailsDeleteButton = await within(detailsDialog).findByRole('button', { name: 'Delete' });
@@ -930,16 +958,16 @@ describe('DocumentList', () => {
     );
   });
 
-  it('navigates to Home with document route state for Load for Chat', () => {
+  it('navigates to Home with document route state on direct Open in Chat click', () => {
     const loadStartListener = vi.fn();
     window.addEventListener(DOCUMENT_LOAD_START_EVENT, loadStartListener);
 
     render(<DocumentList {...defaultProps} />);
 
-    const loadButtons = screen
-      .getAllByTestId('FileOpenIcon')
-      .filter((icon) => icon.closest('td') !== null);
-    fireEvent.click(loadButtons[0].parentElement!);
+    const openButtons = screen.getAllByRole('button', { name: 'Open in Chat' });
+    expect(openButtons[0]).toBeEnabled();
+    expect(openButtons[1]).toBeDisabled();
+    fireEvent.click(openButtons[0]);
 
     expect(sessionStorage.getItem(DOCUMENT_LOADING_STORAGE_KEY)).toBe('true');
     expect(loadStartListener).toHaveBeenCalledTimes(1);
@@ -955,47 +983,36 @@ describe('DocumentList', () => {
     window.removeEventListener(DOCUMENT_LOAD_START_EVENT, loadStartListener);
   });
 
-  it('opens Review & Curate from the document action column', async () => {
+  it('opens Review & Curate from the row overflow menu', async () => {
+    const user = userEvent.setup();
     openCurationWorkspaceMock.mockResolvedValue('session-1');
 
     render(
       <DocumentList
         {...defaultProps}
-        documents={[createTestDocument({ id: 'doc-review', embeddingStatus: 'completed' })]}
-      />
+        documents={[createTestDocument({ id: 'doc-review', filename: 'review.pdf', embeddingStatus: 'completed' })]}
+      />,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: /review & curate/i }));
+    await user.click(screen.getByRole('button', { name: 'More actions for review.pdf' }));
+    await user.click(screen.getByRole('menuitem', { name: /Review & Curate/i }));
 
     await waitFor(() => {
       expect(openCurationWorkspaceMock).toHaveBeenCalledWith(
         expect.objectContaining({
           documentId: 'doc-review',
-        })
+        }),
       );
     });
   });
 
-  it('always renders Review & Curate button for completed documents', async () => {
-    render(
-      <DocumentList
-        {...defaultProps}
-        documents={[createTestDocument({ id: 'doc-without-session', embeddingStatus: 'completed' })]}
-      />
-    );
-
-    // Button should render immediately without any availability probe
-    expect(await screen.findByRole('button', { name: /review & curate/i })).toBeInTheDocument();
-  });
-
-  it('disables re-embed button for processing documents', () => {
+  it('disables Re-embed and Delete menu items for processing documents', async () => {
+    const user = userEvent.setup();
     render(<DocumentList {...defaultProps} />);
 
-    const refreshButtons = screen
-      .getAllByTestId('RefreshIcon')
-      .filter((icon) => icon.closest('td') !== null);
-    // Second document is processing
-    expect(refreshButtons[1].parentElement).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'More actions for doc2.pdf' }));
+    expect(screen.getByRole('menuitem', { name: 'Re-embed' })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: 'Delete' })).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('forwards controlled pagination, sorting, loading, and total row count to the grid', () => {
@@ -1010,7 +1027,7 @@ describe('DocumentList', () => {
         onPaginationModelChange={onPaginationModelChange}
         sortModel={[{ field: 'filename', sort: 'asc' }]}
         onSortModelChange={onSortModelChange}
-      />
+      />,
     );
 
     const grid = container.querySelector('[data-testid="documents-table-root"]');
@@ -1026,28 +1043,25 @@ describe('DocumentList', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
     expect(onPaginationModelChange).toHaveBeenCalledWith({ page: 3, pageSize: 50 });
 
-    fireEvent.click(screen.getByText('Filename'));
+    fireEvent.click(screen.getByText('Paper'));
     expect(onSortModelChange).toHaveBeenCalledWith([{ field: 'filename', sort: 'desc' }]);
   });
 
-  it('sorts rows by text, number, and date columns and toggles direction', () => {
+  it('sorts rows by Paper and Updated & Actions columns and toggles direction', () => {
     const documents = [
       createTestDocument({
         id: 'doc-gamma',
         filename: 'gamma.pdf',
-        fileSize: 3000,
         creationDate: '2024-01-03T00:00:00.000Z',
       }),
       createTestDocument({
         id: 'doc-alpha',
         filename: 'alpha.pdf',
-        fileSize: 1000,
         creationDate: '2024-01-02T00:00:00.000Z',
       }),
       createTestDocument({
         id: 'doc-beta',
         filename: 'beta.pdf',
-        fileSize: 2000,
         creationDate: '2024-01-01T00:00:00.000Z',
       }),
     ];
@@ -1061,40 +1075,34 @@ describe('DocumentList', () => {
 
     expect(getRenderedFilenames()).toEqual(['gamma.pdf', 'alpha.pdf', 'beta.pdf']);
 
-    const filenameHeader = screen.getByText('Filename');
-    fireEvent.click(filenameHeader);
+    const paperHeader = screen.getByText('Paper');
+    fireEvent.click(paperHeader);
     expect(getRenderedFilenames()).toEqual(['alpha.pdf', 'beta.pdf', 'gamma.pdf']);
-    expect(filenameHeader.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(paperHeader.closest('th')).toHaveAttribute('aria-sort', 'ascending');
 
-    fireEvent.click(filenameHeader);
+    fireEvent.click(paperHeader);
     expect(getRenderedFilenames()).toEqual(['gamma.pdf', 'beta.pdf', 'alpha.pdf']);
-    expect(filenameHeader.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(paperHeader.closest('th')).toHaveAttribute('aria-sort', 'descending');
 
-    fireEvent.click(screen.getByText('Size'));
-    expect(getRenderedFilenames()).toEqual(['alpha.pdf', 'beta.pdf', 'gamma.pdf']);
-
-    fireEvent.click(screen.getByText('Created'));
+    fireEvent.click(screen.getByText('Updated & Actions'));
     expect(getRenderedFilenames()).toEqual(['beta.pdf', 'alpha.pdf', 'gamma.pdf']);
   });
 
-  it('sorts nullable number and date values as missing values', () => {
+  it('sorts nullable date values as missing values', () => {
     const documents = [
       createTestDocument({
         id: 'doc-missing',
         filename: 'missing-values.pdf',
-        fileSize: null,
         creationDate: null,
       }),
       createTestDocument({
         id: 'doc-zero',
         filename: 'zero-values.pdf',
-        fileSize: 0,
         creationDate: '1970-01-01T00:00:00.000Z',
       }),
       createTestDocument({
         id: 'doc-current',
         filename: 'current-values.pdf',
-        fileSize: 2000,
         creationDate: '2024-01-01T00:00:00.000Z',
       }),
     ];
@@ -1106,28 +1114,14 @@ describe('DocumentList', () => {
 
     render(<DocumentList {...defaultProps} documents={documents} />);
 
-    fireEvent.click(screen.getByText('Size'));
+    fireEvent.click(screen.getByText('Updated & Actions'));
     expect(getRenderedFilenames()).toEqual([
       'zero-values.pdf',
       'current-values.pdf',
       'missing-values.pdf',
     ]);
 
-    fireEvent.click(screen.getByText('Size'));
-    expect(getRenderedFilenames()).toEqual([
-      'missing-values.pdf',
-      'current-values.pdf',
-      'zero-values.pdf',
-    ]);
-
-    fireEvent.click(screen.getByText('Created'));
-    expect(getRenderedFilenames()).toEqual([
-      'zero-values.pdf',
-      'current-values.pdf',
-      'missing-values.pdf',
-    ]);
-
-    fireEvent.click(screen.getByText('Created'));
+    fireEvent.click(screen.getByText('Updated & Actions'));
     expect(getRenderedFilenames()).toEqual([
       'missing-values.pdf',
       'current-values.pdf',
@@ -1135,23 +1129,8 @@ describe('DocumentList', () => {
     ]);
   });
 
-  it('displays correct column headers', () => {
-    render(<DocumentList {...defaultProps} />);
-
-    expect(screen.getByText('Filename')).toBeInTheDocument();
-    expect(screen.getByText('Title')).toBeInTheDocument();
-    expect(screen.getByText('Source')).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Files' })).toBeInTheDocument();
-    expect(screen.getByText('Size')).toBeInTheDocument();
-    expect(screen.getByText('Created')).toBeInTheDocument();
-    expect(screen.getByText('Status')).toBeInTheDocument();
-    expect(screen.getByText('Vectors')).toBeInTheDocument();
-    expect(screen.getByText('Chunks')).toBeInTheDocument();
-    expect(screen.getByText('Actions')).toBeInTheDocument();
-  });
-
-  describe('Files column (N46–N47)', () => {
-    it('renders the Files column header and keeps it non-sortable', () => {
+  describe('Source & Files column', () => {
+    it('renders the Source & Files column header and keeps it non-sortable', () => {
       const onSortModelChange = vi.fn();
       render(
         <DocumentList
@@ -1162,11 +1141,11 @@ describe('DocumentList', () => {
         />,
       );
 
-      const filesHeader = screen.getByRole('columnheader', { name: 'Files' });
-      expect(filesHeader).toHaveTextContent('Files');
-      expect(filesHeader).not.toHaveAttribute('aria-sort');
+      const header = screen.getByRole('columnheader', { name: 'Source & Files' });
+      expect(header).toHaveTextContent('Source & Files');
+      expect(header).not.toHaveAttribute('aria-sort');
 
-      fireEvent.click(within(filesHeader).getByText('Files'));
+      fireEvent.click(within(header).getByText('Source & Files'));
       expect(onSortModelChange).not.toHaveBeenCalled();
     });
 
@@ -1180,22 +1159,19 @@ describe('DocumentList', () => {
       render(<DocumentList {...defaultProps} documents={docs} totalCount={docs.length} />);
 
       const singleRow = screen.getByText('single-file.pdf').closest('tr') as HTMLElement;
-      const singleCell = within(singleRow).getByRole('cell', { name: '1 file' });
-      expect(within(singleCell).getByText('1')).toHaveAttribute('aria-hidden', 'true');
-      expect(within(singleCell).getByText('1 file')).toBeInTheDocument();
+      expect(within(singleRow).getByText('Uploaded PDF · Main')).toBeInTheDocument();
+      expect(within(singleRow).getByText('1 file')).toBeInTheDocument();
 
       const multiRow = screen.getByText('multi-file.pdf').closest('tr') as HTMLElement;
-      const multiCell = within(multiRow).getByRole('cell', { name: '3 files' });
-      expect(within(multiCell).getByText('3')).toHaveAttribute('aria-hidden', 'true');
-      expect(within(multiCell).getByText('3 files')).toBeInTheDocument();
+      expect(within(multiRow).getByText('Uploaded PDF · Main + 2 supp')).toBeInTheDocument();
+      expect(within(multiRow).getByText('3 files')).toBeInTheDocument();
 
       const zeroRow = screen.getByText('zero-ready.pdf').closest('tr') as HTMLElement;
-      const zeroCell = within(zeroRow).getByRole('cell', { name: '0 files' });
-      expect(within(zeroCell).getByText('0')).toHaveAttribute('aria-hidden', 'true');
-      expect(within(zeroCell).getByText('0 files')).toBeInTheDocument();
+      expect(within(zeroRow).getByText('Uploaded PDF · 0 files')).toBeInTheDocument();
+      expect(within(zeroRow).getByText('0 files')).toBeInTheDocument();
     });
 
-    it('renders an em-dash placeholder without fabricating counts when ready_file_count is null, omitted, or invalid', () => {
+    it('does not fabricate file counts when ready_file_count is null, omitted, or invalid', () => {
       const docs = [
         createTestDocument({ id: 'null-count', filename: 'processing-null.pdf', title: 'Processing Null', ready_file_count: null }),
         createTestDocument({ id: 'undefined-count', filename: 'omitted-count.pdf', title: 'Omitted Count' }),
@@ -1206,10 +1182,6 @@ describe('DocumentList', () => {
 
       render(<DocumentList {...defaultProps} documents={docs} totalCount={docs.length} />);
 
-      const headers = screen.getAllByRole('columnheader');
-      const filesColIndex = headers.findIndex((header) => header.textContent?.includes('Files'));
-      expect(filesColIndex).toBeGreaterThan(-1);
-
       for (const filename of [
         'processing-null.pdf',
         'omitted-count.pdf',
@@ -1218,10 +1190,10 @@ describe('DocumentList', () => {
         'nan-count.pdf',
       ]) {
         const row = screen.getByText(filename).closest('tr') as HTMLElement;
-        const filesCell = within(row).getAllByRole('cell')[filesColIndex];
-        expect(filesCell).toHaveTextContent('—');
-        expect(filesCell).toHaveAccessibleName('—');
-        expect(within(filesCell).queryByText(/\bfiles?\b/i)).not.toBeInTheDocument();
+        const sourceCell = within(row).getAllByRole('cell')[1];
+        expect(sourceCell).toHaveTextContent('Uploaded PDF');
+        expect(within(sourceCell).queryByText(/\bfiles?\b/i)).not.toBeInTheDocument();
+        expect(within(sourceCell).queryByText(/supp/i)).not.toBeInTheDocument();
       }
     });
 
@@ -1273,15 +1245,14 @@ describe('DocumentList', () => {
       render(<DocumentList {...defaultProps} documents={documents} totalCount={2} />);
 
       const multiRow = screen.getByText('normalized-multi.pdf').closest('tr') as HTMLElement;
-      expect(within(multiRow).getByRole('cell', { name: '4 files' })).toBeInTheDocument();
+      expect(within(multiRow).getByText('Uploaded PDF · Main + 3 supp')).toBeInTheDocument();
+      expect(within(multiRow).getByText('4 files')).toBeInTheDocument();
 
       const nullRow = screen.getByText('normalized-null.pdf').closest('tr') as HTMLElement;
-      const headers = screen.getAllByRole('columnheader');
-      const filesColIndex = headers.findIndex((header) => header.textContent?.includes('Files'));
-      expect(within(nullRow).getAllByRole('cell')[filesColIndex]).toHaveTextContent('—');
+      expect(within(nullRow).getByText('Uploaded PDF')).toBeInTheDocument();
     });
 
-    it('supports hiding and restoring the Files column from Table layout', () => {
+    it('supports hiding and restoring the Source & Files column from Table layout', () => {
       render(
         <DocumentList
           {...defaultProps}
@@ -1290,21 +1261,20 @@ describe('DocumentList', () => {
         />,
       );
 
-      expect(screen.getByRole('columnheader', { name: 'Files' })).toBeInTheDocument();
+      expect(screen.getByRole('columnheader', { name: 'Source & Files' })).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: 'Table layout' }));
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Show Files column' }));
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Show Source & Files column' }));
       fireEvent.keyDown(screen.getByRole('presentation'), { key: 'Escape' });
-      expect(screen.queryByRole('columnheader', { name: 'Files' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('columnheader', { name: 'Source & Files' })).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: 'Table layout' }));
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Show Files column' }));
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Show Source & Files column' }));
       fireEvent.keyDown(screen.getByRole('presentation'), { key: 'Escape' });
-      expect(screen.getByRole('columnheader', { name: 'Files' })).toBeInTheDocument();
+      expect(screen.getByRole('columnheader', { name: 'Source & Files' })).toBeInTheDocument();
     });
   });
 
-  it('formats dates correctly', () => {
-    const creationDate = new Date('2024-01-01T10:00:00');
+  it('formats dates cleanly in the Updated & Actions column', () => {
     const doc = createTestDocument({
       id: 'date-doc',
       creationDate: '2024-01-01T10:00:00',
@@ -1312,20 +1282,7 @@ describe('DocumentList', () => {
 
     render(<DocumentList {...defaultProps} documents={[doc]} />);
 
-    expect(screen.getByText(creationDate.toLocaleDateString())).toBeInTheDocument();
-  });
-
-  it('displays vector and chunk counts', () => {
-    const doc = createTestDocument({
-      id: 'counts-doc',
-      vectorCount: 150,
-      chunkCount: 25,
-    });
-
-    render(<DocumentList {...defaultProps} documents={[doc]} />);
-
-    expect(screen.getByText('150')).toBeInTheDocument();
-    expect(screen.getByText('25')).toBeInTheDocument();
+    expect(screen.getByText('Jan 1, 2024')).toBeInTheDocument();
   });
 
   it('handles empty document list', () => {
@@ -1338,11 +1295,11 @@ describe('DocumentList', () => {
 
   it('hides upload controls when rendered as the Library table', () => {
     const { container } = render(
-      <DocumentList {...defaultProps} documents={[]} totalCount={0} showUploadControls={false} />
+      <DocumentList {...defaultProps} documents={[]} totalCount={0} showUploadControls={false} />,
     );
 
     expect(screen.getByText('No library documents yet.')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'UPLOAD DOCUMENT(S)' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /upload document/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/PDF extraction service/i)).not.toBeInTheDocument();
     expect(container.querySelector('input[type="file"]')).not.toBeInTheDocument();
     expect(usePdfExtractionHealthMock).toHaveBeenCalledWith({ enabled: false });
@@ -1361,7 +1318,7 @@ describe('DocumentList', () => {
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
     const files = Array.from(
       { length: 11 },
-      (_, index) => new File(['test'], `doc-${index + 1}.pdf`, { type: 'application/pdf' })
+      (_, index) => new File(['test'], `doc-${index + 1}.pdf`, { type: 'application/pdf' }),
     );
 
     fireEvent.change(fileInput, { target: { files } });
@@ -1406,7 +1363,7 @@ describe('DocumentList', () => {
 
     await waitFor(() => {
       const uploadCalls = fetchSpy.mock.calls.filter(([url]) =>
-        String(url).includes('/api/weaviate/documents/upload')
+        String(url).includes('/api/weaviate/documents/upload'),
       );
       expect(uploadCalls).toHaveLength(2);
     });
@@ -1498,7 +1455,7 @@ describe('DocumentList', () => {
 
     await waitFor(() => {
       const uploadCalls = fetchSpy.mock.calls.filter(([url]) =>
-        String(url).includes('/api/weaviate/documents/upload')
+        String(url).includes('/api/weaviate/documents/upload'),
       );
       expect(uploadCalls).toHaveLength(2);
     });
@@ -1514,8 +1471,7 @@ describe('DocumentList', () => {
     const rows = container.querySelectorAll('[data-testid="document-table-row"]');
     expect(rows.length).toBeGreaterThan(0);
 
-    // The migration retains the existing row hover affordance.
-    rows.forEach(row => {
+    rows.forEach((row) => {
       expect(row).toHaveStyle({ cursor: 'pointer' });
     });
   });
@@ -1528,10 +1484,9 @@ describe('DocumentList', () => {
           {...defaultProps}
           checkboxSelection={true}
           onSelectionChange={onSelectionChange}
-        />
+        />,
       );
 
-      // Check for the checkbox column header (select all checkbox)
       const checkboxes = document.querySelectorAll('input[type="checkbox"]');
       expect(checkboxes.length).toBeGreaterThan(0);
     });
@@ -1541,10 +1496,9 @@ describe('DocumentList', () => {
         <DocumentList
           {...defaultProps}
           checkboxSelection={false}
-        />
+        />,
       );
 
-      // Should not have checkbox column
       const checkboxColumn = screen.queryByRole('checkbox', { name: 'Select all documents on this page' });
       expect(checkboxColumn).not.toBeInTheDocument();
     });
@@ -1556,12 +1510,10 @@ describe('DocumentList', () => {
           {...defaultProps}
           checkboxSelection={true}
           onSelectionChange={onSelectionChange}
-        />
+        />,
       );
 
-      // Find and click a row checkbox
       const checkboxes = document.querySelectorAll('input[type="checkbox"]');
-      // First checkbox is "select all", subsequent ones are row checkboxes
       const firstRowCheckbox = checkboxes[1];
       fireEvent.click(firstRowCheckbox);
 
@@ -1583,44 +1535,42 @@ describe('DocumentList', () => {
           checkboxSelection={true}
           selectedIds={['1', '2']}
           onSelectionChange={onSelectionChange}
-        />
+        />,
       );
 
-      // Check that selected rows have checked checkboxes
       const checkboxes = document.querySelectorAll('input[type="checkbox"]:checked');
-      // Should have at least 2 checked (the selected rows)
       expect(checkboxes.length).toBeGreaterThanOrEqual(2);
     });
 
     it('defaults checkboxSelection to false', () => {
       render(<DocumentList {...defaultProps} />);
 
-      // Should not have checkbox column when not explicitly enabled
       const checkboxColumn = screen.queryByRole('checkbox', { name: 'Select all documents on this page' });
       expect(checkboxColumn).not.toBeInTheDocument();
     });
   });
 
   describe('edit document functionality', () => {
-    it('accepts onMetadataUpdate prop', () => {
+    it('shows Edit Metadata menu item when onMetadataUpdate is provided', async () => {
+      const user = userEvent.setup();
       const onMetadataUpdate = vi.fn();
-      // Should render without errors when onMetadataUpdate is provided
-      const { container } = render(
+      render(
         <DocumentList
           {...defaultProps}
           onMetadataUpdate={onMetadataUpdate}
-        />
+        />,
       );
 
-      // Component should render successfully
-      expect(container.querySelector('[data-testid="documents-table-root"]')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+      expect(screen.getByRole('menuitem', { name: 'Edit Metadata' })).toBeInTheDocument();
     });
 
-    it('renders without onMetadataUpdate prop', () => {
-      const { container } = render(<DocumentList {...defaultProps} />);
+    it('omits Edit Metadata menu item when onMetadataUpdate is not provided', async () => {
+      const user = userEvent.setup();
+      render(<DocumentList {...defaultProps} />);
 
-      // Component should render successfully without onMetadataUpdate
-      expect(container.querySelector('[data-testid="documents-table-root"]')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'More actions for doc1.pdf' }));
+      expect(screen.queryByRole('menuitem', { name: 'Edit Metadata' })).not.toBeInTheDocument();
     });
   });
 
@@ -1726,7 +1676,8 @@ describe('DocumentList', () => {
           />,
         );
 
-        await user.click(screen.getByRole('button', { name: 'Download' }));
+        await user.click(screen.getByRole('button', { name: 'More actions for Paper With Supplements' }));
+        await user.click(screen.getByRole('menuitem', { name: 'Download' }));
 
         expect(await screen.findByText('Download Document Files')).toBeInTheDocument();
         expect(await screen.findByText('This paper also has 1 supplemental file.')).toBeInTheDocument();

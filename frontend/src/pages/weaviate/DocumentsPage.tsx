@@ -1,8 +1,9 @@
 import React, { Suspense, lazy, useState, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Alert, Box, Button, Paper, Snackbar, Typography } from '@mui/material';
+import { Alert, Box, Button, Snackbar, Typography, alpha } from '@mui/material';
 import { PlaylistPlay as BatchIcon } from '@mui/icons-material';
 import { useNavigate } from 'react-router-dom';
+import { tactileButtonSx } from '@/components/common/buttonStyles';
 import type {
   DocumentPaginationModel,
   DocumentSortModel,
@@ -335,7 +336,7 @@ const DocumentsPage: React.FC = () => {
 
   const filterBar = React.useMemo(
     () => (
-      <Box sx={{ py: 1, borderBottom: 1, borderColor: 'divider' }}>
+      <Box sx={{ flex: '1 1 auto', minWidth: 0 }}>
         <Suspense fallback={<DocumentsPageSectionFallback />}>
           <InlineFilterBar
             filters={filters}
@@ -362,43 +363,55 @@ const DocumentsPage: React.FC = () => {
     >
       {/* Selection Bar - shows when documents are selected */}
       {selectedDocumentIds.length > 0 && (
-        <Paper
-          elevation={2}
-          sx={{
+        <Box
+          role="region"
+          aria-label="Selected documents actions"
+          data-testid="documents-bulk-selection-bar"
+          sx={(theme) => ({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 1.5,
             px: 2,
-            py: 1,
-            bgcolor: 'primary.main',
-            color: 'primary.contrastText',
-            borderRadius: 0,
-          }}
+            py: 0.875,
+            mb: 1,
+            borderRadius: '6px',
+            bgcolor: alpha(theme.palette.primary.main, 0.12),
+            border: `1px solid ${alpha(theme.palette.primary.main, 0.35)}`,
+          })}
         >
-          <Typography variant="body2">
-            {selectedDocumentIds.length} document{selectedDocumentIds.length > 1 ? 's' : ''} selected
-            {' '}({MAX_BATCH_DOCUMENT_SELECTION} max)
+          <Typography
+            variant="body2"
+            sx={(theme) => ({
+              fontWeight: 600,
+              fontSize: '0.8125rem',
+              color: theme.palette.mode === 'dark'
+                ? theme.palette.primary.light
+                : theme.palette.primary.dark,
+            })}
+          >
+            {selectedDocumentIds.length} selected (max {MAX_BATCH_DOCUMENT_SELECTION})
           </Typography>
-          <Box sx={{ display: 'flex', gap: 1 }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
             <Button
               size="small"
               variant="outlined"
               onClick={() => setSelectedDocumentIds([])}
-              sx={{ color: 'inherit', borderColor: 'rgba(255,255,255,0.5)' }}
+              sx={tactileButtonSx}
             >
-              Clear Selection
+              Clear
             </Button>
             <Button
               size="small"
               variant="contained"
-              startIcon={<BatchIcon />}
+              startIcon={<BatchIcon sx={{ fontSize: 18 }} />}
               onClick={handleStartBatch}
-              sx={{ bgcolor: 'background.paper', color: 'primary.main', '&:hover': { bgcolor: 'grey.100' } }}
             >
               Start Batch
             </Button>
           </Box>
-        </Paper>
+        </Box>
       )}
 
       {/* Main Content */}
