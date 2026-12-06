@@ -341,6 +341,25 @@ def _mark_removed_or_busy(
         raise
 
 
+def _report_cancelled_mark_failure(exc: Exception) -> None:
+    from fastapi import HTTPException
+
+    from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
+
+    if isinstance(exc, (PaperRowsBusy, FileRemovalRefused, HTTPException)):
+        return
+
+    operation = "file_removal_mark_failed"
+    report_runtime_exception(
+        sanitized_runtime_error("Marking a file removed failed"),
+        component="document_files",
+        operation=operation,
+        tags={"failure_type": type(exc).__name__},
+        fingerprint=[operation],
+        include_request=False,
+    )
+
+
 def _delete_removed_row(
     document_id: UUID,
     file_id: UUID,
@@ -387,6 +406,7 @@ async def remove_paper_file(
         file_id,
         lock_connection=lock_connection,
         cancellable_before_start=True,
+        on_cancelled_error=_report_cancelled_mark_failure,
     )
     # From here a cancelled request stops the clean-up part way between phases (the row stays
     # ``removed`` with its range and paths, and a retry or the paper delete finishes it), while
