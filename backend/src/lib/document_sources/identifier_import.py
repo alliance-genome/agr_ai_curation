@@ -129,9 +129,17 @@ def _report_source_failure(exc: Exception, operation: str) -> None:
     if isinstance(exc, DocumentSourceAccessDenied):
         return
     try:
-        report_runtime_exception(exc, component="identifier_import", operation=operation)
+        if exception_chain_already_captured(exc):
+            return
+        report_runtime_exception(
+            sanitized_runtime_error("Document-source identifier lookup failed"),
+            component="identifier_import",
+            operation=operation,
+            context={"type": type(exc).__name__},
+            include_request=False,
+        )
     except Exception:
-        pass
+        logger.warning("Could not report document-source identifier failure", extra={"sentry_skip_event": True})
 
 
 def _report_service_login_expired(
@@ -951,8 +959,7 @@ class IdentifierImportService:
             normalization_provider = self._provider_factory()
         except (DocumentSourceConfigError, DocumentSourceError) as exc:
             _report_source_failure(exc, "source_normalization_failed")
-            logger.warning("Document-source identifier normalization unavailable: %s", exc,
-                           extra={"sentry_skip_event": True})
+            logger.warning("Document-source identifier normalization unavailable", extra={"sentry_skip_event": True})
             return IdentifierImportBatchResult(
                 results=tuple(
                     IdentifierImportItemResult(
@@ -1079,8 +1086,7 @@ class IdentifierImportService:
             normalization_provider = self._provider_factory()
         except (DocumentSourceConfigError, DocumentSourceError) as exc:
             _report_source_failure(exc, "source_normalization_failed")
-            logger.warning("Document-source identifier normalization unavailable: %s", exc,
-                           extra={"sentry_skip_event": True})
+            logger.warning("Document-source identifier normalization unavailable", extra={"sentry_skip_event": True})
             return IdentifierImportBatchResult(
                 results=tuple(
                     IdentifierImportItemResult(
@@ -1198,9 +1204,7 @@ class IdentifierImportService:
             else:
                 _report_source_failure(exc, "source_resolve_failed")
             logger.warning(
-                "Document-source identifier resolve failed for %s: %s",
-                normalized.normalized,
-                exc,
+                "Document-source identifier resolve failed",
                 extra={"sentry_skip_event": True},
             )
             return IdentifierImportItemResult(
@@ -1334,9 +1338,7 @@ class IdentifierImportService:
     ) -> IdentifierImportItemResult:
         if isinstance(exc, DocumentSourceAccessDenied):
             logger.warning(
-                "Document-source PDF access denied for %s: %s",
-                normalized.normalized,
-                exc,
+                "Document-source PDF access denied",
                 extra={"sentry_skip_event": True},
             )
             return IdentifierImportItemResult(
@@ -1355,9 +1357,7 @@ class IdentifierImportService:
         else:
             _report_source_failure(exc, "source_import_failed")
         logger.warning(
-            "Document-source identifier import failed for %s: %s",
-            normalized.normalized,
-            exc,
+            "Document-source identifier import failed",
             extra={"sentry_skip_event": True},
         )
         return IdentifierImportItemResult(
