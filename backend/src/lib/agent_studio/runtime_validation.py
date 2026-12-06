@@ -18,6 +18,10 @@ from src.lib.agent_studio.agent_finalize_invariant import (
     validate_agent_finalize_tool_invariant,
 )
 from src.lib.config.models_loader import index_models, list_models, load_models
+from src.lib.observability.runtime import (
+    report_runtime_exception,
+    sanitized_runtime_error,
+)
 from src.models.sql.agent import Agent as DBAgent
 from src.models.sql.agent_execution_revision import AgentExecutionRevision
 from src.models.sql.database import SessionLocal
@@ -271,18 +275,147 @@ def _allow_unseeded_package_runtime(
     return agent_count == 0 and not actual_system_agent_keys
 
 
-def _disable_agents_with_missing_tools(report: Dict[str, Any]) -> None:
+@dataclass(frozen=True)
+class _UnconfirmedDeactivation:
+    """Finding updates for candidates whose deactivation was not confirmed."""
+
+    finding_code: str
+    details_by_key: Dict[str, str]
+
+
+def _reconcile_unconfirmed_deactivations(
+    report: Dict[str, Any],
+    *,
+    disable_reasons: Dict[str, str],
+    confirmed_keys: set[str],
+    detail_prefix: str,
+    finding_code: str,
+    count_as_failed: bool,
+) -> Optional[_UnconfirmedDeactivation]:
+    """Update an in-memory startup report for candidates not confirmed disabled."""
+    unconfirmed_keys = set(disable_reasons) - confirmed_keys
+    if not unconfirmed_keys:
+        return None
+
+    report_warnings = report.get("warnings")
+    if not isinstance(report_warnings, list):
+        report_warnings = []
+        report["warnings"] = report_warnings
+
+    details_by_key: Dict[str, str] = {}
+    for agent in report.get("agents", []):
+        agent_key = str(agent.get("agent_key") or "")
+        if not agent.get("disabled") or agent_key not in unconfirmed_keys:
+            continue
+        reason = disable_reasons[agent_key]
+        detail = f"{detail_prefix}: {reason or 'missing runtime tool dependencies'}"
+        details_by_key[agent_key] = detail
+        agent["disabled"] = False
+        agent["disable_reason"] = None
+
+        agent_warnings = agent.get("warnings")
+        if not isinstance(agent_warnings, list):
+            agent_warnings = []
+            agent["warnings"] = agent_warnings
+        old_agent_warning = f"Disabled: {reason}" if reason else None
+        if old_agent_warning and old_agent_warning in agent_warnings:
+            agent_warnings[agent_warnings.index(old_agent_warning)] = detail
+        else:
+            agent_warnings.append(detail)
+
+        old_report_warning = f"{agent_key}: Disabled: {reason}" if reason else None
+        new_report_warning = f"{agent_key}: {detail}"
+        if old_report_warning and old_report_warning in report_warnings:
+            report_warnings[report_warnings.index(old_report_warning)] = new_report_warning
+        else:
+            report_warnings.append(new_report_warning)
+
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        summary = {}
+        report["summary"] = summary
+    summary["disabled_agent_count"] = sum(
+        1 for agent in report.get("agents", []) if agent.get("disabled")
+    )
+    if count_as_failed:
+        summary["deactivation_failed_agent_count"] = len(details_by_key)
+    if report.get("status") == "healthy" and details_by_key:
+        report["status"] = "degraded"
+
+    return _UnconfirmedDeactivation(
+        finding_code=finding_code,
+        details_by_key=details_by_key,
+    )
+
+
+def _apply_unconfirmed_deactivations_to_findings(
+    report: Dict[str, Any],
+    findings: Tuple[AgentRuntimeValidationFinding, ...],
+    unconfirmed: _UnconfirmedDeactivation,
+) -> Tuple[AgentRuntimeValidationFinding, ...]:
+    """Replace optimistic disabled findings for agents not confirmed disabled."""
+    updated: List[AgentRuntimeValidationFinding] = []
+    replaced_keys: set[str] = set()
+    for finding in findings:
+        if (
+            finding.code == "agent_disabled_missing_tools"
+            and finding.agent_key in unconfirmed.details_by_key
+        ):
+            replaced_keys.add(finding.agent_key)
+            updated.append(
+                AgentRuntimeValidationFinding(
+                    code=unconfirmed.finding_code,
+                    severity="warning",
+                    message=unconfirmed.details_by_key[finding.agent_key],
+                    agent_key=finding.agent_key,
+                    visibility=finding.visibility,
+                )
+            )
+        else:
+            updated.append(finding)
+
+    visibility_by_key = {
+        str(agent.get("agent_key") or ""): (
+            str(agent.get("visibility") or "").strip() or None
+        )
+        for agent in report.get("agents", [])
+        if str(agent.get("agent_key") or "").strip()
+    }
+    for agent_key, detail in unconfirmed.details_by_key.items():
+        if agent_key in replaced_keys:
+            continue
+        updated.append(
+            AgentRuntimeValidationFinding(
+                code=unconfirmed.finding_code,
+                severity="warning",
+                message=detail,
+                agent_key=agent_key,
+                visibility=visibility_by_key.get(agent_key),
+            )
+        )
+    return tuple(updated)
+
+
+def _disable_agents_with_missing_tools(
+    report: Dict[str, Any],
+    *,
+    target_logger: Optional[logging.Logger] = None,
+) -> Optional[_UnconfirmedDeactivation]:
     """Best-effort deactivate agents that reference unavailable tools."""
     disable_reasons = {
-        str(agent.get("agent_key") or "").strip(): str(agent.get("disable_reason") or "").strip()
+        str(agent.get("agent_key") or ""): str(agent.get("disable_reason") or "").strip()
         for agent in report.get("agents", [])
         if agent.get("disabled") and str(agent.get("agent_key") or "").strip()
     }
     if not disable_reasons:
-        return
+        return None
 
-    db = SessionLocal()
+    log = target_logger or logger
+    db = None
+    deactivation_failed = False
+    pending_deactivations: List[Tuple[str, str]] = []
     try:
+        db = SessionLocal()
         rows = (
             db.query(DBAgent)
             .filter(DBAgent.agent_key.in_(sorted(disable_reasons)))
@@ -291,19 +424,109 @@ def _disable_agents_with_missing_tools(report: Dict[str, Any]) -> None:
         for row in rows:
             row.is_active = False
             row.supervisor_enabled = False
-            logger.warning(
-                "Agent '%s' disabled: %s",
-                row.agent_key,
-                disable_reasons.get(str(row.agent_key), "missing runtime tool dependencies"),
-            )
+            agent_key = str(row.agent_key)
+            reason = disable_reasons.get(agent_key) or "missing runtime tool dependencies"
+            pending_deactivations.append((agent_key, reason))
         db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception(
-            "Failed to deactivate agent rows with missing runtime tool dependencies"
+    except Exception as exc:
+        deactivation_failed = True
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception as rollback_exc:
+                log.warning(
+                    "Failed to roll back agent deactivation transaction (exception_type=%s)",
+                    type(rollback_exc).__name__,
+                    extra={"sentry_skip_event": True},
+                )
+        exception_type = type(exc).__name__
+        message = "Failed to deactivate agent rows with missing runtime tool dependencies"
+        log.error(
+            "%s (exception_type=%s)",
+            message,
+            exception_type,
+            extra={"sentry_skip_event": True},
+        )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error(message),
+                component="agent_studio",
+                operation="startup_agent_deactivation_failed",
+                context={
+                    "type": exception_type,
+                    "candidate_count": len(disable_reasons),
+                },
+                fingerprint=[
+                    "agent_studio",
+                    "startup_agent_deactivation_failed",
+                    exception_type,
+                ],
+                include_request=False,
+            )
+        except Exception as report_exc:
+            log.warning(
+                "Failed to report startup agent deactivation failure (exception_type=%s)",
+                type(report_exc).__name__,
+                extra={"sentry_skip_event": True},
+            )
+        return _reconcile_unconfirmed_deactivations(
+            report,
+            disable_reasons=disable_reasons,
+            confirmed_keys=set(),
+            detail_prefix=f"Startup could not confirm deactivation ({exception_type})",
+            finding_code="agent_deactivation_failed",
+            count_as_failed=True,
         )
     finally:
-        db.close()
+        if db is not None:
+            try:
+                db.close()
+            except Exception as close_exc:
+                close_exception_type = type(close_exc).__name__
+                close_message = "Failed to close agent deactivation database session"
+                log.warning(
+                    "%s (exception_type=%s)",
+                    close_message,
+                    close_exception_type,
+                    extra={"sentry_skip_event": True},
+                )
+                if not deactivation_failed:
+                    try:
+                        report_runtime_exception(
+                            sanitized_runtime_error(close_message),
+                            component="agent_studio",
+                            operation="startup_agent_deactivation_close_failed",
+                            level="warning",
+                            context={"type": close_exception_type},
+                            fingerprint=[
+                                "agent_studio",
+                                "startup_agent_deactivation_close_failed",
+                                close_exception_type,
+                            ],
+                            include_request=False,
+                        )
+                    except Exception as report_exc:
+                        log.warning(
+                            "Failed to report startup agent deactivation session close failure (exception_type=%s)",
+                            type(report_exc).__name__,
+                            extra={"sentry_skip_event": True},
+                        )
+
+    for agent_key, reason in pending_deactivations:
+        log.warning(
+            "Agent '%s' disabled: %s",
+            _escape_log_value(agent_key),
+            _escape_log_value(reason),
+        )
+    confirmed_keys = {agent_key for agent_key, _reason in pending_deactivations}
+    return _reconcile_unconfirmed_deactivations(
+        report,
+        disable_reasons=disable_reasons,
+        confirmed_keys=confirmed_keys,
+        detail_prefix="Startup could not confirm deactivation (row not found)",
+        finding_code="agent_deactivation_unconfirmed",
+        count_as_failed=False,
+    )
 
 
 def _should_warn_for_user_agent_contract_violation(
@@ -718,6 +941,7 @@ def build_agent_runtime_report_with_findings(
                 "unhealthy_agent_count": unhealthy_agent_count,
                 "degraded_agent_count": degraded_agent_count,
                 "disabled_agent_count": disabled_agent_count,
+                "deactivation_failed_agent_count": 0,
                 "missing_tool_backfill_candidates": missing_tool_candidates,
                 "critical_missing_tool_backfill_candidates": critical_missing_tool_candidates,
                 "missing_system_agent_count": missing_system_agent_count,
@@ -755,18 +979,21 @@ def log_agent_runtime_validation_findings(
                 f"got {type(finding).__name__}"
             )
         agent_key, code, visibility = _format_finding_scope(finding)
+        extra: Dict[str, Any] = {
+            "agent_key": agent_key,
+            "validation_severity": finding.severity,
+            "warning_class": code,
+            "visibility": visibility,
+        }
+        if finding.code == "agent_deactivation_failed":
+            extra["sentry_skip_event"] = True
         log.warning(
             "Agent runtime validation %s (agent_key=%s class=%s visibility=%s)",
             finding.severity,
             agent_key,
             code,
             visibility,
-            extra={
-                "agent_key": agent_key,
-                "validation_severity": finding.severity,
-                "warning_class": code,
-                "visibility": visibility,
-            },
+            extra=extra,
         )
         logged += 1
     return logged
@@ -815,7 +1042,16 @@ def validate_and_cache_agent_runtime_contracts(
             ) from None
         raise
     is_valid = len(report.get("errors", [])) == 0
-    _disable_agents_with_missing_tools(report)
+    unconfirmed_deactivations = _disable_agents_with_missing_tools(
+        report,
+        target_logger=log,
+    )
+    if unconfirmed_deactivations is not None:
+        findings = _apply_unconfirmed_deactivations_to_findings(
+            report,
+            findings,
+            unconfirmed_deactivations,
+        )
     _startup_report = deepcopy(report)
     log_agent_runtime_validation_findings(findings, target_logger=log)
     if not is_valid:

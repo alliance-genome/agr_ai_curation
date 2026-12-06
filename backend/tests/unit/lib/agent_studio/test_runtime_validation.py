@@ -540,50 +540,683 @@ def test_validate_and_cache_agent_runtime_contracts_raises_on_error(monkeypatch)
         module.validate_and_cache_agent_runtime_contracts(strict_mode=True)
 
 
-def test_validate_and_cache_agent_runtime_contracts_disables_missing_tool_agents(monkeypatch):
+def test_validate_and_cache_agent_runtime_contracts_disables_missing_tool_agents(monkeypatch, caplog):
     import src.lib.agent_studio.runtime_validation as module
 
-    disable_calls = []
-    monkeypatch.setattr(
-        module,
-        "build_agent_runtime_report_with_findings",
-        lambda strict_mode=None: (
-            {
-                "status": "degraded",
-                "strict_mode": False,
-                "validated_at": "2026-02-25T00:00:00+00:00",
-                "errors": [],
-                "warnings": ["demo_agent: Unknown tool_ids: missing_tool"],
-                "agents": [
-                    {
-                        "agent_key": "demo_agent",
-                        "disabled": True,
-                        "disable_reason": "references tools from uninstalled package(s).",
-                    }
-                ],
-                "summary": {"disabled_agent_count": 1},
-            },
-            (
-                module.AgentRuntimeValidationFinding(
-                    code="unknown_tool_ids",
-                    severity="warning",
-                    message="Unknown tool_ids: missing_tool",
-                    agent_key="demo_agent",
-                    visibility="system",
-                ),
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        module,
-        "_disable_agents_with_missing_tools",
-        lambda report: disable_calls.append(report),
+    events = []
+    db_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
     )
 
-    report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [db_row]
+
+    class _Session:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            events.append("commit")
+
+        def rollback(self):
+            events.append("rollback")
+
+        def close(self):
+            events.append("close")
+
+    class _OrderTrackingHandler(logging.Handler):
+        def emit(self, record):
+            if "Agent 'demo_agent' disabled:" in record.getMessage():
+                events.append("logged_disabled")
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            )
+        ],
+        expected_system_keys={"demo_agent"},
+    )
+    reported = []
+    monkeypatch.setattr(module, "SessionLocal", _Session)
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+
+    handler = _OrderTrackingHandler()
+    module.logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=module.logger.name):
+            report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+    finally:
+        module.logger.removeHandler(handler)
 
     assert report["status"] == "degraded"
-    assert len(disable_calls) == 1
+    assert db_row.is_active is False
+    assert db_row.supervisor_enabled is False
+    assert events == ["commit", "close", "logged_disabled"]
+    assert reported == []
+
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert set(cached.keys()) == EXPECTED_REPORT_KEYS
+    assert set(cached["agents"][0].keys()) == EXPECTED_AGENT_ROW_KEYS
+    assert cached["agents"][0]["disabled"] is True
+    assert cached["summary"]["disabled_agent_count"] == 1
+    assert cached["summary"]["deactivation_failed_agent_count"] == 0
+    assert any(
+        record.getMessage()
+        == "Agent runtime validation warning (agent_key=demo_agent class=agent_disabled_missing_tools visibility=system)"
+        for record in caplog.records
+    )
+
+
+def test_validate_and_cache_records_deactivation_commit_failure_and_reports_sanitized_sentry(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+    from src.lib.observability import sentry as sentry_module
+
+    events = []
+    private_sql_secret = "UPDATE agents SET instructions = 'PRIVATE_PROMPT_SECRET' WHERE owner = 'curator_pat@example.org'"
+    inner_sql_secret = "INNER_SQL_BIND_PARAM_SECRET"
+    db_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [db_row]
+
+    class _FailingCommitSession:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            events.append("commit")
+            try:
+                raise ValueError(inner_sql_secret)
+            except ValueError as cause:
+                raise RuntimeError(private_sql_secret) from cause
+
+        def rollback(self):
+            events.append("rollback")
+
+        def close(self):
+            events.append("close")
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            )
+        ],
+        expected_system_keys={"demo_agent"},
+    )
+    reported = []
+    monkeypatch.setattr(module, "SessionLocal", _FailingCommitSession)
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert events == ["commit", "rollback", "close"]
+    assert report["status"] == "degraded"
+    assert report["errors"] == []
+
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert cached == report
+    assert set(cached.keys()) == EXPECTED_REPORT_KEYS
+    assert set(cached["agents"][0].keys()) == EXPECTED_AGENT_ROW_KEYS
+    assert cached["agents"][0]["disabled"] is False
+    assert cached["agents"][0]["disable_reason"] is None
+    assert cached["summary"]["disabled_agent_count"] == 0
+    assert cached["summary"]["deactivation_failed_agent_count"] == 1
+    assert not any("Disabled:" in msg for msg in cached["warnings"])
+    assert not any("Disabled:" in msg for msg in cached["agents"][0]["warnings"])
+    assert any(
+        "demo_agent: Startup could not confirm deactivation (RuntimeError):" in msg
+        for msg in cached["warnings"]
+    )
+    assert any(
+        "Startup could not confirm deactivation (RuntimeError):" in msg
+        for msg in cached["agents"][0]["warnings"]
+    )
+
+    assert len(reported) == 1
+    captured_exc, captured_kwargs = reported[0]
+    assert isinstance(captured_exc, RuntimeError)
+    assert str(captured_exc) == "Failed to deactivate agent rows with missing runtime tool dependencies"
+    assert captured_exc.__cause__ is None
+    assert captured_exc.__context__ is None
+    assert captured_exc.__traceback__ is not None
+    assert captured_kwargs == {
+        "component": "agent_studio",
+        "operation": "startup_agent_deactivation_failed",
+        "context": {"type": "RuntimeError", "candidate_count": 1},
+        "fingerprint": ["agent_studio", "startup_agent_deactivation_failed", "RuntimeError"],
+        "include_request": False,
+    }
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+    redacted_context = sentry_module._redact_runtime_exception_context(
+        {
+            "component": captured_kwargs["component"],
+            "operation": captured_kwargs["operation"],
+            **captured_kwargs["context"],
+        }
+    )
+    assert redacted_context == {
+        "component": "agent_studio",
+        "operation": "startup_agent_deactivation_failed",
+        "type": "RuntimeError",
+        "candidate_count": 1,
+    }
+
+    assert not any("Agent 'demo_agent' disabled:" in record.getMessage() for record in caplog.records)
+    assert not any("class=agent_disabled_missing_tools" in record.getMessage() for record in caplog.records)
+    deactivation_finding_records = [
+        record
+        for record in caplog.records
+        if record.getMessage()
+        == "Agent runtime validation warning (agent_key=demo_agent class=agent_deactivation_failed visibility=system)"
+    ]
+    assert len(deactivation_finding_records) == 1
+    assert getattr(deactivation_finding_records[0], "sentry_skip_event", False) is True
+    assert (
+        sentry_module._with_safe_log_record_metadata(
+            {"level": "warning"},
+            {"log_record": deactivation_finding_records[0]},
+        )
+        is None
+    )
+
+    error_records = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert (
+        error_records[0].getMessage()
+        == "Failed to deactivate agent rows with missing runtime tool dependencies (exception_type=RuntimeError)"
+    )
+    assert error_records[0].exc_info is None
+    assert getattr(error_records[0], "sentry_skip_event", False) is True
+
+    assert private_sql_secret not in caplog.text
+    assert "PRIVATE_PROMPT_SECRET" not in caplog.text
+    assert "curator_pat@example.org" not in caplog.text
+    assert inner_sql_secret not in caplog.text
+    assert private_sql_secret not in repr(cached)
+    assert inner_sql_secret not in repr(cached)
+
+
+def test_validate_and_cache_preserves_best_effort_startup_when_sentry_reporter_fails(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+
+    private_sql_secret = "PRIVATE_SQL_PARAM_SECRET_999"
+    reporter_secret = "SENTRY_REPORTER_SECRET_TOKEN_XYZ"
+    db_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [db_row]
+
+    class _FailingCommitSession:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            raise RuntimeError(private_sql_secret)
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            )
+        ],
+        expected_system_keys={"demo_agent"},
+    )
+    monkeypatch.setattr(module, "SessionLocal", _FailingCommitSession)
+
+    def _failing_reporter(_exc, **_kwargs):
+        raise ConnectionError(reporter_secret)
+
+    monkeypatch.setattr(module, "report_runtime_exception", _failing_reporter)
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert report["status"] == "degraded"
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert cached["agents"][0]["disabled"] is False
+    assert cached["agents"][0]["disable_reason"] is None
+    assert cached["summary"]["disabled_agent_count"] == 0
+    assert cached["summary"]["deactivation_failed_agent_count"] == 1
+
+    report_failure_logs = [
+        record
+        for record in caplog.records
+        if "Failed to report startup agent deactivation failure" in record.getMessage()
+    ]
+    assert len(report_failure_logs) == 1
+    assert "exception_type=ConnectionError" in report_failure_logs[0].getMessage()
+    assert report_failure_logs[0].exc_info is None
+    assert getattr(report_failure_logs[0], "sentry_skip_event", False) is True
+
+    assert private_sql_secret not in caplog.text
+    assert reporter_secret not in caplog.text
+    assert private_sql_secret not in repr(cached)
+    assert reporter_secret not in repr(cached)
+
+
+def test_validate_and_cache_handles_rollback_and_close_failures_without_breaking_startup(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+
+    db_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [db_row]
+
+    class _BrokenSession:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            raise RuntimeError("PRIVATE_COMMIT_SQL")
+
+        def rollback(self):
+            raise OSError("PRIVATE_ROLLBACK_SQL")
+
+        def close(self):
+            raise OSError("PRIVATE_CLOSE_SQL")
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            )
+        ],
+        expected_system_keys={"demo_agent"},
+    )
+    reported = []
+    monkeypatch.setattr(module, "SessionLocal", _BrokenSession)
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert report["status"] == "degraded"
+    assert report["agents"][0]["disabled"] is False
+    assert report["summary"]["disabled_agent_count"] == 0
+    assert report["summary"]["deactivation_failed_agent_count"] == 1
+    assert len(reported) == 1
+    assert "PRIVATE_COMMIT_SQL" not in caplog.text
+    assert "PRIVATE_ROLLBACK_SQL" not in caplog.text
+    assert "PRIVATE_CLOSE_SQL" not in caplog.text
+
+
+def test_validate_and_cache_counts_only_committed_deactivation_rows(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+
+    committed_row = SimpleNamespace(
+        agent_key="agent_committed",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+    events = []
+
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [committed_row]
+
+    class _PartialMatchSession:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            events.append("commit")
+
+        def rollback(self):
+            events.append("rollback")
+
+        def close(self):
+            events.append("close")
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="agent_committed",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool_a"],
+            ),
+            _agent(
+                agent_key="agent_missing",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool_b"],
+            ),
+        ],
+        expected_system_keys={"agent_committed", "agent_missing"},
+    )
+    reported = []
+    monkeypatch.setattr(module, "SessionLocal", _PartialMatchSession)
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert events == ["commit", "close"]
+    assert reported == []
+    assert committed_row.is_active is False
+    assert committed_row.supervisor_enabled is False
+
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert cached == report
+    assert cached["summary"]["disabled_agent_count"] == 1
+    assert cached["summary"]["deactivation_failed_agent_count"] == 0
+
+    agents_by_key = {agent["agent_key"]: agent for agent in cached["agents"]}
+    assert agents_by_key["agent_committed"]["disabled"] is True
+    assert any("Disabled:" in msg for msg in agents_by_key["agent_committed"]["warnings"])
+    assert agents_by_key["agent_missing"]["disabled"] is False
+    assert agents_by_key["agent_missing"]["disable_reason"] is None
+    assert not any("Disabled:" in msg for msg in agents_by_key["agent_missing"]["warnings"])
+    assert any(
+        "Startup could not confirm deactivation (row not found):" in msg
+        for msg in agents_by_key["agent_missing"]["warnings"]
+    )
+    assert any(
+        "agent_committed: Disabled:" in msg
+        for msg in cached["warnings"]
+    )
+    assert not any(
+        "agent_missing: Disabled:" in msg
+        for msg in cached["warnings"]
+    )
+    assert any(
+        "agent_missing: Startup could not confirm deactivation (row not found):" in msg
+        for msg in cached["warnings"]
+    )
+
+    assert any("Agent 'agent_committed' disabled:" in r.getMessage() for r in caplog.records)
+    assert not any("Agent 'agent_missing' disabled:" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.getMessage()
+        == "Agent runtime validation warning (agent_key=agent_committed class=agent_disabled_missing_tools visibility=system)"
+        for r in caplog.records
+    )
+    assert any(
+        r.getMessage()
+        == "Agent runtime validation warning (agent_key=agent_missing class=agent_deactivation_unconfirmed visibility=system)"
+        for r in caplog.records
+    )
+
+
+def test_validate_and_cache_reports_close_failure_after_committed_deactivation(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+
+    close_secret = "PRIVATE_SESSION_CLOSE_CONN_SECRET"
+    db_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+    events = []
+
+    class _Query:
+        def filter(self, *_args, **_kwargs):
+            return self
+
+        def all(self):
+            return [db_row]
+
+    class _FailingCloseSession:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            events.append("commit")
+
+        def rollback(self):
+            events.append("rollback")
+
+        def close(self):
+            events.append("close")
+            raise OSError(close_secret)
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            )
+        ],
+        expected_system_keys={"demo_agent"},
+    )
+    reported = []
+    monkeypatch.setattr(module, "SessionLocal", _FailingCloseSession)
+    monkeypatch.setattr(
+        module,
+        "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)) or True,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert events == ["commit", "close"]
+    assert db_row.is_active is False
+    assert db_row.supervisor_enabled is False
+    assert report["status"] == "degraded"
+
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert cached["agents"][0]["disabled"] is True
+    assert cached["summary"]["disabled_agent_count"] == 1
+    assert cached["summary"]["deactivation_failed_agent_count"] == 0
+    assert any("Agent 'demo_agent' disabled:" in r.getMessage() for r in caplog.records)
+
+    assert len(reported) == 1
+    captured_exc, captured_kwargs = reported[0]
+    assert isinstance(captured_exc, RuntimeError)
+    assert str(captured_exc) == "Failed to close agent deactivation database session"
+    assert captured_exc.__cause__ is None
+    assert captured_exc.__context__ is None
+    assert captured_kwargs == {
+        "component": "agent_studio",
+        "operation": "startup_agent_deactivation_close_failed",
+        "level": "warning",
+        "context": {"type": "OSError"},
+        "fingerprint": ["agent_studio", "startup_agent_deactivation_close_failed", "OSError"],
+        "include_request": False,
+    }
+
+    close_logs = [
+        record
+        for record in caplog.records
+        if "Failed to close agent deactivation database session" in record.getMessage()
+    ]
+    assert len(close_logs) == 1
+    assert "exception_type=OSError" in close_logs[0].getMessage()
+    assert close_logs[0].exc_info is None
+    assert getattr(close_logs[0], "sentry_skip_event", False) is True
+    assert close_secret not in caplog.text
+    assert close_secret not in repr(cached)
+
+
+def test_validate_and_cache_preserves_exact_agent_key_whitespace_during_deactivation(
+    monkeypatch,
+    caplog,
+):
+    import src.lib.agent_studio.runtime_validation as module
+
+    healthy_row = SimpleNamespace(
+        agent_key="demo_agent",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+    padded_row = SimpleNamespace(
+        agent_key="demo_agent ",
+        is_active=True,
+        supervisor_enabled=True,
+    )
+    queried_keys = []
+
+    class _Query:
+        def filter(self, criterion):
+            values = list(criterion.right.value)
+            queried_keys.extend(values)
+            self._matching = [
+                row for row in (healthy_row, padded_row) if row.agent_key in values
+            ]
+            return self
+
+        def all(self):
+            return list(self._matching)
+
+    class _Session:
+        def query(self, _model):
+            return _Query()
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    _configure_basic_runtime_report_deps(
+        monkeypatch,
+        [
+            _agent(
+                agent_key="demo_agent",
+                visibility="system",
+                user_id=None,
+                tool_ids=["demo_search_tool"],
+            ),
+            _agent(
+                agent_key="demo_agent ",
+                visibility="system",
+                user_id=None,
+                tool_ids=["missing_tool"],
+            ),
+        ],
+        expected_system_keys={"demo_agent", "demo_agent "},
+    )
+    monkeypatch.setattr(module, "SessionLocal", _Session)
+
+    with caplog.at_level(logging.WARNING, logger=module.logger.name):
+        report = module.validate_and_cache_agent_runtime_contracts(strict_mode=False)
+
+    assert queried_keys == ["demo_agent "]
+    assert healthy_row.is_active is True
+    assert healthy_row.supervisor_enabled is True
+    assert padded_row.is_active is False
+    assert padded_row.supervisor_enabled is False
+
+    cached = module.get_startup_agent_validation_report()
+    assert cached is not None
+    assert cached == report
+    assert cached["summary"]["disabled_agent_count"] == 1
+    assert cached["summary"]["deactivation_failed_agent_count"] == 0
+    agents_by_key = {agent["agent_key"]: agent for agent in cached["agents"]}
+    assert agents_by_key["demo_agent"]["disabled"] is False
+    assert agents_by_key["demo_agent "]["disabled"] is True
+    assert any(
+        record.getMessage()
+        == "Agent runtime validation warning (agent_key=demo_agent  class=agent_disabled_missing_tools visibility=system)"
+        for record in caplog.records
+    )
+    assert not any(
+        "class=agent_deactivation_unconfirmed" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def _identity_lookup_report(monkeypatch, row, *, strict):
