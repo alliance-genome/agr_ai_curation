@@ -1,5 +1,7 @@
 import type { RefObject } from 'react'
 
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
+import { Box, IconButton } from '@mui/material'
 import { useTheme } from '@mui/material/styles'
 
 import ReviewAndCurateButton from '@/features/curation/components/ReviewAndCurateButton'
@@ -38,6 +40,19 @@ interface ChatMessageListProps {
   onUnsupportedEvidenceReview: () => void
 }
 
+function isAssistantTurnMessage(message: Message): boolean {
+  if (message.type === 'reading_changed') {
+    return false
+  }
+  if (message.role === 'flow' && message.flowStepEvidence) {
+    return false
+  }
+  return (
+    message.role === 'assistant'
+    || (message.role === 'flow' && Boolean(message.setAsideNotices?.length || message.curationHandoff))
+  )
+}
+
 function ChatMessageList({
   messages,
   isLoading,
@@ -54,6 +69,14 @@ function ChatMessageList({
 }: ChatMessageListProps) {
   const theme = useTheme()
 
+  let lastAssistantIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (isAssistantTurnMessage(messages[i])) {
+      lastAssistantIndex = i
+      break
+    }
+  }
+
   return (
     <div ref={messagesContainerRef} className="messages-container" data-testid="messages-container" style={{
       flex: 1,
@@ -66,7 +89,6 @@ function ChatMessageList({
       gap: '1.5rem',
       backgroundColor: 'transparent',
       scrollBehavior: 'smooth',
-      borderTop: `1px solid ${chatCssVariables['--chat-subtle-divider']}`,
       borderBottom: `1px solid ${chatCssVariables['--chat-subtle-divider']}`,
     }}>
       {messages.length === 0 && !isLoading ? (
@@ -115,20 +137,28 @@ function ChatMessageList({
             )
           }
 
-          if (
-            message.role === 'assistant'
-            || (message.role === 'flow' && (message.setAsideNotices?.length || message.curationHandoff))
-          ) {
+          if (isAssistantTurnMessage(message)) {
             const hasVisibleText = Boolean(message.content.trim())
+            const hasInlineReviewSurface = Boolean(
+              message.curationHandoff
+              || hasEvidenceCard
+              || (message.reviewAndCurateTarget && message.evidenceCurationSupported === true),
+            )
+            const isLatestAssistant = index === lastAssistantIndex
+
             return (
-              <div
+              <Box
                 key={message.id || index}
-                style={{
+                className="assistant-turn"
+                sx={{
                   alignSelf: 'flex-start',
                   maxWidth: '85%',
                   display: 'flex',
                   flexDirection: 'column',
                   minWidth: 0,
+                  '&:hover .message-actions, &:focus-within .message-actions': {
+                    opacity: 1,
+                  },
                 }}
               >
                 <div
@@ -178,21 +208,6 @@ function ChatMessageList({
                       {assistantStatusNotice.text}
                     </div>
                   ) : null}
-                  <MessageActions
-                    messageContent={message.content}
-                    sessionId={sessionId ?? undefined}
-                    traceId={message.traceIds && message.traceIds.length > 0 ? message.traceIds[message.traceIds.length - 1] : undefined}
-                    onFeedbackClick={() => onFeedbackClick(message.content, message.traceIds)}
-                    reviewAndCurateTarget={message.reviewAndCurateTarget}
-                    onReviewAndCurateOpened={(curationSessionId) => {
-                      const messageId = message.id
-                      if (!messageId) {
-                        return
-                      }
-
-                      onReviewAndCurateOpened(messageId, curationSessionId)
-                    }}
-                  />
                 </div>
 
                 {hasEvidenceCard ? (
@@ -219,7 +234,24 @@ function ChatMessageList({
                     }}
                   />
                 ) : null}
-              </div>
+
+                <MessageActions
+                  messageContent={message.content}
+                  sessionId={sessionId ?? undefined}
+                  traceId={message.traceIds && message.traceIds.length > 0 ? message.traceIds[message.traceIds.length - 1] : undefined}
+                  isLatest={isLatestAssistant}
+                  onFeedbackClick={() => onFeedbackClick(message.content, message.traceIds)}
+                  reviewAndCurateTarget={hasInlineReviewSurface ? null : message.reviewAndCurateTarget}
+                  onReviewAndCurateOpened={(curationSessionId) => {
+                    const messageId = message.id
+                    if (!messageId) {
+                      return
+                    }
+
+                    onReviewAndCurateOpened(messageId, curationSessionId)
+                  }}
+                />
+              </Box>
             )
           }
 
@@ -235,16 +267,16 @@ function ChatMessageList({
                 {message.content}
               </div>
               <div className="user-message-actions" tabIndex={0} role="group" aria-label="Your message actions">
-                <button
+                <IconButton
+                  type="button"
+                  size="small"
                   className="copy-button"
                   aria-label="Copy your message"
                   onClick={() => onCopyMessage(message.content)}
                   title="Copy to clipboard"
                 >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/>
-                  </svg>
-                </button>
+                  <ContentCopyRoundedIcon sx={{ fontSize: 16 }} />
+                </IconButton>
               </div>
             </div>
           )

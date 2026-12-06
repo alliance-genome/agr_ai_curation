@@ -645,7 +645,7 @@ describe('HomePage durable session bootstrap', () => {
     expect(uploadOperation.ownsLatest()).toBe(true)
     dispatchChatDocumentChanged(uploadPayload)
 
-    expect(await screen.findByText('Active paper: upload.pdf')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
     await waitFor(() => {
       expect(viewerDocumentChangedSpy).toHaveBeenCalledTimes(1)
     })
@@ -662,8 +662,9 @@ describe('HomePage durable session bootstrap', () => {
     expect(Number(loadBodies[1].intent_generation)).toBeGreaterThan(
       Number(loadBodies[0].intent_generation),
     )
-    expect(screen.getByText('Active paper: upload.pdf')).toBeInTheDocument()
-    expect(screen.queryByText('Active paper: route.pdf')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Session details' }))
+    expect(screen.getByText('upload.pdf')).toBeInTheDocument()
+    expect(screen.queryByText('route.pdf')).not.toBeInTheDocument()
     expect(localStorage.getItem(chatStorageKeys.activeDocument)).toContain('doc-upload')
     expect(localStorage.getItem(chatStorageKeys.pdfViewerSession)).toContain('doc-upload')
     expect(viewerDocumentChangedSpy).toHaveBeenCalledTimes(1)
@@ -1134,7 +1135,9 @@ describe('HomePage durable session bootstrap', () => {
       renderHomePage('/?session=session-42')
 
       expect(await screen.findByText('Restored response')).toBeInTheDocument()
-      expect(await screen.findByText('Active paper: resume.pdf')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Session details' }))
+      expect(screen.getByText('resume.pdf')).toBeInTheDocument()
 
       await waitFor(() => {
         expect(pdfDocumentChangedSpy).toHaveBeenCalled()
@@ -1411,9 +1414,6 @@ function parseHistoryDetailRequest(url: string): {
 }
 
 function realChatSupportResponse(url: string, init?: RequestInit): Response | null {
-  if (url === '/api/chat/studio-reminder/config') {
-    return jsonResponse({ enabled: false, message_chars: 1800, context_chars: 650, context_messages: 2 })
-  }
   if (url === '/api/chat/document' && init?.method === 'DELETE') {
     return jsonResponse({ active: false, document: null })
   }
@@ -1842,7 +1842,7 @@ describe('HomePage resumed transcript hydration', () => {
     fireEvent.change(screen.getByPlaceholderText('Type your message...'), {
       target: { value: 'Follow-up question' },
     })
-    fireEvent.click(document.querySelector('.send-button') as HTMLButtonElement)
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     expect(await screen.findByText('Follow-up question')).toBeInTheDocument()
     expect(chatStreamStub.sendMessage).toHaveBeenCalledWith(
@@ -1912,7 +1912,7 @@ describe('flow document selection', () => {
 
   async function openChat() {
     renderHomePage('/?session=session-a')
-    await screen.findByText('Active paper: paper.pdf')
+    await screen.findByRole('button', { name: 'Unload paper' })
     await waitFor(() => expect(localStorage.getItem(keys.activeDocument)).toContain('selected-paper'))
   }
 
@@ -2000,7 +2000,7 @@ describe('flow document selection', () => {
       session: { session_id: 'session-b' }, active_document: selectedDocument,
       messages: [], next_message_cursor: null,
     })) })
-    await screen.findByText('Active paper: next.pdf')
+    await waitFor(() => expect(localStorage.getItem(keys.activeDocument)).toContain('next-paper'))
     await act(async () => { await runFlow() })
     expect(chatStreamStub.executeFlow).toHaveBeenCalledWith('flow-1', 'session-b', 'next-paper')
   })

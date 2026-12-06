@@ -20,16 +20,6 @@ function getNoticeColor(theme: Theme, tone: ChatNoticeTone): string {
   }
 }
 
-export function buildNoticeStyle(theme: Theme, tone: ChatNoticeTone): CSSProperties {
-  const color = getNoticeColor(theme, tone)
-
-  return {
-    border: `1px solid ${alpha(color, tone === 'warning' ? 0.4 : 0.35)}`,
-    background: alpha(color, tone === 'warning' ? 0.12 : 0.08),
-    color,
-  }
-}
-
 export function buildAssistantNoticeStyle(theme: Theme, tone: ChatNoticeTone): CSSProperties {
   const color = getNoticeColor(theme, tone)
   const textColor = theme.palette.secondary.contrastText
@@ -42,30 +32,9 @@ export function buildAssistantNoticeStyle(theme: Theme, tone: ChatNoticeTone): C
   }
 }
 
-export function buildSolidButtonStyle(
-  theme: Theme,
-  backgroundColor: string,
-  disabled: boolean,
-): Pick<CSSProperties, 'backgroundColor' | 'color' | 'cursor'> {
-  if (disabled) {
-    return {
-      backgroundColor: theme.palette.action.disabledBackground,
-      color: theme.palette.text.disabled,
-      cursor: 'not-allowed',
-    }
-  }
-
-  return {
-    backgroundColor,
-    color: theme.palette.getContrastText(backgroundColor),
-    cursor: 'pointer',
-  }
-}
-
 export function buildChatCssVariables(theme: Theme): ChatCssVariables {
   const isDark = theme.palette.mode === 'dark'
   const actionBaseColor = isDark ? theme.palette.common.white : theme.palette.text.primary
-  const warningColor = getNoticeColor(theme, 'warning')
 
   return {
     '--chat-text-primary': theme.palette.text.primary,
@@ -80,18 +49,7 @@ export function buildChatCssVariables(theme: Theme): ChatCssVariables {
     '--chat-action-solid-bg': theme.palette.background.paper,
     '--chat-action-border': alpha(actionBaseColor, isDark ? 0.2 : 0.18),
     '--chat-action-hover-bg': alpha(actionBaseColor, isDark ? 0.18 : 0.1),
-    '--chat-input-border': alpha(theme.palette.text.primary, isDark ? 0.23 : 0.28),
     '--chat-input-focus-border': theme.palette.primary.main,
-    '--chat-input-placeholder': alpha(theme.palette.text.primary, isDark ? 0.5 : 0.45),
-    '--chat-send-bg': theme.palette.primary.main,
-    '--chat-send-hover-bg': theme.palette.primary.dark,
-    '--chat-send-color': theme.palette.primary.contrastText,
-    '--chat-send-shadow': `0 2px 4px ${alpha(theme.palette.primary.main, isDark ? 0.3 : 0.24)}`,
-    '--chat-send-hover-shadow': `0 4px 8px ${alpha(theme.palette.primary.main, isDark ? 0.4 : 0.32)}`,
-    '--chat-send-disabled-bg': theme.palette.action.disabledBackground,
-    '--chat-warning-bg': alpha(warningColor, isDark ? 0.18 : 0.16),
-    '--chat-warning-color': isDark ? theme.palette.warning.light : theme.palette.text.primary,
-    '--chat-warning-border': alpha(warningColor, 0.7),
     '--chat-empty-color': alpha(theme.palette.text.primary, isDark ? 0.5 : 0.52),
     '--chat-scrollbar-track': alpha(theme.palette.text.primary, isDark ? 0.05 : 0.08),
     '--chat-scrollbar-thumb': alpha(theme.palette.text.primary, isDark ? 0.15 : 0.22),

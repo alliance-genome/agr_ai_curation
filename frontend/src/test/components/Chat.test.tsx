@@ -812,7 +812,9 @@ describe('Chat persistence', () => {
 
       renderChat()
 
-      expect(await screen.findByText('Active paper: doc-7.pdf')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Session details' }))
+      expect(screen.getByText('doc-7.pdf')).toBeInTheDocument()
 
       await waitFor(() => {
         expect(listener).toHaveBeenCalled()
@@ -897,7 +899,9 @@ describe('Chat persistence', () => {
 
       const { unmount } = renderChat()
 
-      expect(await screen.findByText('Active paper: doc-late.pdf')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Session details' }))
+      expect(screen.getByText('doc-late.pdf')).toBeInTheDocument()
 
       unmount()
 
@@ -1050,7 +1054,7 @@ describe('Chat persistence', () => {
       })
 
       renderChat()
-      expect(await screen.findByText('Active paper: doc-a.pdf')).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
 
       fireEvent.click(screen.getByRole('button', { name: 'Unload paper' }))
       expect(await screen.findByRole('button', { name: 'Unloading...' })).toBeDisabled()
@@ -1064,8 +1068,9 @@ describe('Chat persistence', () => {
         }))
       })
 
-      expect(await screen.findByText('Active paper: doc-b.pdf')).toBeInTheDocument()
-      expect(screen.getByRole('button', { name: 'Unload paper' })).not.toBeDisabled()
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Unload paper' })).not.toBeDisabled()
+      })
 
       await waitFor(() => {
         expect(localStorage.getItem(chatStorageKeys.activeDocument)).toContain('"id":"doc-b"')
@@ -1080,8 +1085,9 @@ describe('Chat persistence', () => {
         await Promise.resolve()
       })
 
-      expect(screen.getByText('Active paper: doc-b.pdf')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Unload paper' })).not.toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Session details' }))
+      expect(screen.getByText('doc-b.pdf')).toBeInTheDocument()
       expect(alertSpy).not.toHaveBeenCalled()
       expect(localStorage.getItem(chatStorageKeys.activeDocument)).toContain('"id":"doc-b"')
       expect(localStorage.getItem(chatStorageKeys.pdfViewerSession)).toContain('"documentId":"doc-b"')
@@ -1183,9 +1189,7 @@ describe('Chat persistence', () => {
       await screen.findByText('The assistant response that needs curator feedback.')
     ).toBeInTheDocument()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Show message actions' }))
-    fireEvent.click(screen.getByRole('button', { name: 'more actions' }))
-    fireEvent.click(await screen.findByText('Provide Feedback'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Feedback' }))
 
     const dialog = await screen.findByRole('dialog', { name: 'Provide Feedback' })
     expect(dialog).toHaveAttribute('aria-modal', 'false')
@@ -1489,48 +1493,54 @@ describe('Chat persistence', () => {
     ).toBeInTheDocument()
   })
 
-  it('shows the durable session ID controls in the header when a session exists', () => {
+  it('shows the durable session ID controls in the Session details popover when a session exists', async () => {
+    const user = userEvent.setup()
     renderChat({ sessionId: 'session-1' })
 
-    expect(screen.getByText('Session: session-1')).toBeInTheDocument()
-    expect(screen.getByText('Full session ID: session-1')).toHaveClass('chat-header__sr-only')
+    expect(screen.queryByText('session-1')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Session details' }))
+    expect(screen.getByText('session-1')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Copy session ID' })).toBeInTheDocument()
   })
 
-  it('does not render session ID controls when there is no session ID', () => {
+  it('does not render copy session ID controls when there is no session ID', async () => {
+    const user = userEvent.setup()
     renderChat({ sessionId: null })
 
-    expect(screen.queryByText(/Session:/)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Session details' }))
+    expect(screen.getByText('No active session')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Copy session ID' })).not.toBeInTheDocument()
   })
 
-  it('keeps long session IDs compact while exposing the full value for copy access', () => {
+  it('keeps long session IDs out of the header bar and exposes the full value inside Session details', async () => {
+    const user = userEvent.setup()
     const longSessionId = '31c45cf4-5dbf-48fe-811c-a9184351fe15'
 
     renderChat({ sessionId: longSessionId })
 
-    expect(screen.getByText('Session: 31c45cf4...51fe15')).toBeInTheDocument()
     expect(screen.queryByText(longSessionId)).not.toBeInTheDocument()
-    expect(screen.getByText(`Full session ID: ${longSessionId}`)).toHaveClass('chat-header__sr-only')
-    expect(screen.getByRole('button', { name: 'Copy session ID' })).toHaveAttribute(
-      'title',
-      `Copy session ID: ${longSessionId}`,
-    )
+
+    await user.click(screen.getByRole('button', { name: 'Session details' }))
+    expect(screen.getByText(longSessionId)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy session ID' })).toBeInTheDocument()
   })
 
-  it('copies the durable session ID from the header and clears the feedback after 1.5 seconds', async () => {
+  it('copies the durable session ID from Session details and clears the feedback after 1.5 seconds', async () => {
     const user = userEvent.setup()
     const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText')
 
     renderChat({ sessionId: 'session-1' })
 
-    await user.click(screen.getByRole('button', { name: 'Copy session ID' }))
+    await user.click(screen.getByRole('button', { name: 'Session details' }))
+    const dialog = screen.getByRole('dialog', { name: 'Session details' })
+    await user.click(within(dialog).getByRole('button', { name: 'Copy session ID' }))
 
     expect(writeTextSpy).toHaveBeenCalledWith('session-1')
-    expect(screen.getByText('Copied!')).toBeInTheDocument()
+    expect(within(dialog).getByRole('status')).toHaveTextContent('Copied!')
 
     await waitFor(() => {
-      expect(screen.queryByText('Copied!')).not.toBeInTheDocument()
+      expect(within(dialog).getByRole('status')).not.toHaveTextContent('Copied!')
     }, { timeout: 2500 })
   })
 
@@ -1928,8 +1938,7 @@ describe('Chat persistence', () => {
 
     openCurationWorkspaceMock.mockClear()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Show message actions' }))
-    fireEvent.click(screen.getByRole('button', { name: /review & curate/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /review & curate/i }))
 
     await waitFor(() => {
       expect(openCurationWorkspaceMock).toHaveBeenCalledWith(
