@@ -222,6 +222,92 @@ def test_nonreasoning_model_clears_server_default_effort(configured, monkeypatch
     assert all(slot.default_route.reasoning_effort is None for slot in catalog.route_slots)
 
 
+def test_saved_defaults_apply_catalog_reasoning_map_while_explicit_routes_stay_strict(
+    configured, monkeypatch, tmp_path, request,
+):
+    from src.lib.benchmarks.errors import BenchmarkCatalogError
+    from src.lib.benchmarks.models import BenchmarkSuite
+    from src.lib.benchmarks.suites import resolve_suite
+    from src.lib.config import models_loader
+    from src.lib.openai_agents.config import UnsupportedReasoningEffortError, resolve_model_provider
+    from tests.unit.lib.benchmarks.test_source_revisions import source_receipt
+
+    catalog_path = tmp_path / "models.yaml"
+    catalog_path.write_text(
+        "models:\n"
+        "  - model_id: sol-2\n"
+        "    provider: openai\n"
+        "    replaces: [sol-1]\n"
+        "    supports_reasoning: true\n"
+        "    reasoning_options: [low, medium, high]\n"
+        "    reasoning_map:\n"
+        "      xhigh: high\n",
+        encoding="utf-8",
+    )
+    request.addfinalizer(models_loader.reset_cache)
+    models_loader.load_models(catalog_path, packages_dir=tmp_path / "no-packages", force_reload=True)
+    monkeypatch.setattr(runtime, "list_models", models_loader.list_models)
+    monkeypatch.setattr(runtime, "resolve_model_provider", resolve_model_provider)
+
+    configured.rows[0].model_id = "sol-1"
+    configured.rows[0].model_reasoning = "xhigh"
+    configured.rows[1].model_id = "sol-1"
+    configured.rows[1].model_reasoning = "XHigh"
+    configured.supervisor.model = "sol-1"
+    configured.supervisor.reasoning = "xhigh"
+
+    receipt = source_receipt()
+    configured.rows.append(
+        NS(agent_key=receipt.agent_key, model_id="sol-1", model_reasoning="xhigh", visibility="private")
+    )
+    monkeypatch.setattr(runtime, "current_execution_receipt", lambda *a, **k: receipt)
+    monkeypatch.setattr(
+        runtime,
+        "get_execution_revision",
+        lambda *a, **k: (NS(), NS(model_id="sol-1", model_reasoning="xhigh", curation={})),
+    )
+
+    catalog = runtime.build_curator_route_catalog(object(), configured.curator)
+    slots = {slot.slot: slot.default_route for slot in catalog.route_slots}
+    for slot_name in ("supervisor", "agent:extractor", "agent:validator", f"agent:{receipt.agent_key}"):
+        assert slots[slot_name].provider == "openai"
+        assert slots[slot_name].model == "sol-2"
+        assert slots[slot_name].reasoning_effort == "high"
+
+    # Explicitly selecting a mapped-only effort in a benchmark arm must still be rejected.
+    suite = BenchmarkSuite.model_validate({
+        "schema_version": 2,
+        "suite_id": "strict-explicit-route",
+        "cases": [{
+            "case_id": "paper",
+            "target": {"kind": "agent", "id": "extractor"},
+            "input": {
+                "resolver": "fixture",
+                "reference": "paper",
+                "version": "1",
+                "digest": "sha256:" + "b" * 64,
+            },
+        }],
+        "configurations": [{
+            "configuration_id": "explicit-unoffered-effort",
+            "routes": {
+                "agent:extractor": {
+                    "provider": "openai",
+                    "model": "sol-2",
+                    "reasoning_effort": "xhigh",
+                },
+            },
+        }],
+    })
+    with pytest.raises(BenchmarkCatalogError, match="reasoning effort 'xhigh' is not supported by 'sol-2'"):
+        resolve_suite(suite, catalog, max_cases=10, max_configurations=10, max_repetitions=5, max_cells=50)
+
+    # An unoffered saved effort with no reviewed reasoning_map entry is still refused.
+    configured.rows[0].model_reasoning = "minimal"
+    with pytest.raises(UnsupportedReasoningEffortError, match="'minimal' is not offered by model 'sol-2'"):
+        runtime.build_curator_route_catalog(object(), configured.curator)
+
+
 def test_real_package_catalog_and_hydrated_recipes(monkeypatch):
     from src.lib.config.agent_loader import load_agent_definitions, canonical_system_agent_key
     from src.lib.packages.flow_recipes import load_flow_recipe_catalog

@@ -14,7 +14,7 @@ from src.lib.agent_studio.execution_revision_service import (
 from src.schemas.agent_execution_revision import AgentExecutionReceipt
 from src.lib.agent_studio.flow_tools import build_flow_definition_from_recipe
 from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
-from src.lib.config.models_loader import list_models, resolve_model_id
+from src.lib.config.models_loader import index_models, list_models
 from src.lib.curation_workspace.curation_prep_constants import CURATION_PREP_AGENT_ID
 from src.lib.flow_edge_roles import SUPPORTED_OUTPUT_FORMATTER_AGENT_IDS
 from src.lib.flows.executor import CURATION_HANDOFF_AGENT_ID
@@ -22,7 +22,12 @@ from src.lib.flows.validation_attachments import (
     validation_attachment_options_for_agent,
     validation_schedule_from_node_data,
 )
-from src.lib.openai_agents.config import get_agent_config, normalize_reasoning_effort, resolve_model_provider
+from src.lib.openai_agents.config import (
+    get_agent_config,
+    normalize_reasoning_effort,
+    requested_reasoning_effort,
+    resolve_model_provider,
+)
 
 from .catalog import build_route_catalog
 from .execution_context import BenchmarkCuratorContext
@@ -56,16 +61,22 @@ def build_curator_route_catalog(
     }
     visible = {key: agent for key, agent in all_visible.items() if key not in runtime_only}
     models = list_models()
-    models_by_id = {model.model_id: model for model in models}
+    models_by_id = index_models(models)
 
     def route(model: str, reasoning: str | None) -> BenchmarkSuiteRoute:
-        # A saved replaced id is benchmarked as the entry replacing it (ALL-1708).
-        model = resolve_model_id(model)
+        # A saved replaced id is benchmarked as the entry replacing it (ALL-1708),
+        # applying the catalog entry's reviewed reasoning_map to saved defaults.
         definition = models_by_id.get(model)
+        resolved = definition.model_id if definition is not None else model
+        if definition is None:
+            effort = normalize_reasoning_effort(reasoning)
+        elif definition.supports_reasoning:
+            effort = requested_reasoning_effort(definition, reasoning)
+        else:
+            effort = None
         return BenchmarkSuiteRoute(
-            provider=resolve_model_provider(model), model=model,
-            reasoning_effort=normalize_reasoning_effort(reasoning)
-            if definition is None or definition.supports_reasoning else None,
+            provider=resolve_model_provider(resolved), model=resolved,
+            reasoning_effort=effort,
         )
 
     sources: dict[str, AgentExecutionReceipt] = {}
