@@ -1861,7 +1861,7 @@ describe('PdfViewer evidence navigation', () => {
     expect(
       screen.queryByText('Evidence on this page. Quote text was not matched reliably enough to highlight.'),
     ).not.toBeInTheDocument()
-    expect(screen.getByText('Page 6')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('p.6')
   })
 
   it('keeps the native fragment highlighted when a longer PDF.js upgrade cannot be verified', async () => {
@@ -3431,9 +3431,10 @@ describe('PdfViewer evidence navigation', () => {
       matchedPage: 3,
     }))
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
-    expect(
-      screen.getAllByText('Evidence on this page. Quote text was not matched reliably enough to highlight.'),
-    ).toHaveLength(2)
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Evidence on this page. Quote text was not matched reliably enough to highlight.',
+    )
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Page fallback · p.3')
   })
 
   it('degrades to page fallback when PDF.js finds a quote but no reliable text-layer rects can be derived', async () => {
@@ -3523,9 +3524,10 @@ describe('PdfViewer evidence navigation', () => {
 
     expect(eventBus.findQueries).toEqual(['Raw quote with “smart” punctuation'])
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
-    expect(
-      screen.getAllByText('Evidence on this page. Quote text was not matched reliably enough to highlight.'),
-    ).toHaveLength(2)
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Evidence on this page. Quote text was not matched reliably enough to highlight.',
+    )
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Page fallback · p.3')
   })
 
   it('does not treat a zero-count PDF.js FOUND state as a real quote match', async () => {
@@ -3669,7 +3671,7 @@ describe('PdfViewer evidence navigation', () => {
     }))
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
     expect(getNativeSelectedHighlights(iframe)).toHaveLength(1)
-    expect(screen.getByText('Page 3')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('p.3')
   })
 
   it('falls back to subsection highlighting before a plain page banner when quote rects are unavailable', async () => {
@@ -3750,8 +3752,7 @@ describe('PdfViewer evidence navigation', () => {
       degraded: true,
       matchedPage: 6,
     }))
-    expect(screen.getByText('Page 6')).toBeInTheDocument()
-    expect(screen.getByText('Section fallback')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('Section fallback · p.6')
     await waitFor(() => {
       expect(getEvidenceHighlightRects(iframe)).toHaveLength(1)
     })
@@ -3860,7 +3861,7 @@ describe('PdfViewer evidence navigation', () => {
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
     expect(getNativeSelectedHighlights(iframe).some((node) => node.textContent?.includes(fastQuery))).toBe(true)
     expect(eventBus.findQueries).toEqual([fastQuery])
-    expect(screen.getByText('Page 3')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('p.3')
   })
 
   it('ignores stale async section fallback results when a newer evidence click wins', async () => {
@@ -3996,7 +3997,7 @@ describe('PdfViewer evidence navigation', () => {
     }))
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
     expect(getNativeSelectedHighlights(iframe).some((node) => node.textContent?.includes(fastQuery))).toBe(true)
-    expect(screen.getByText('Page 3')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent('p.3')
     expect(eventBus.findQueries[0]).toBe(slowSection)
     expect(eventBus.findQueries.at(-1)).toBe(fastQuery)
     expect(eventBus.findQueries.filter((query) => query === fastQuery).length).toBeGreaterThanOrEqual(1)
@@ -4063,8 +4064,9 @@ describe('PdfViewer evidence navigation', () => {
     }))
     expect(getEvidenceHighlightRects(iframe)).toHaveLength(0)
     // Evidence with no page: the file is open, and the banner says the quote was not located in it.
-    expect(
-      screen.getAllByText('Opened unresolved.pdf, but this quote could not be located in it.'),
-    ).toHaveLength(2)
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Opened unresolved.pdf, but this quote could not be located in it.',
+    )
+    expect(screen.getByTestId('pdf-evidence-status-pill')).toHaveTextContent(/^Unresolved$/)
   })
 })

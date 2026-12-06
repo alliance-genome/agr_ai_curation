@@ -630,7 +630,7 @@ describe('P9b review fixes', () => {
     expect({ rows: rowReads, heading: headingReads }).toEqual(readsAfterFirstRender)
   })
 
-  it('F6: a fragment found in more than one place shows the plainer note under the chips', async () => {
+  it('F6: a fragment found in more than one place exposes the plainer note on the status pill', async () => {
     stubViewerFetch({
       textBlocks: [
         { ...TEXT_SUPPLEMENT_BLOCKS.blocks[2]!, text: 'Strain A grew.' },
@@ -642,19 +642,25 @@ describe('P9b review fixes', () => {
       dispatchPDFViewerNavigateEvidence(chatCommand({ verified_quote: 'Strain A grew.', file_id: TEXT_SUPPLEMENT_FILE_ID, file_name: 'Table_S1.xlsx' }))
     })
 
-    expect(await screen.findByText(
-      'This quote appears more than once in this file. The highlighted place is the first one in the evidence\'s section, or the first in the file if that section has none.',
-    )).toBeInTheDocument()
+    const expectedNote = 'This quote appears more than once in this file. The highlighted place is the first one in the evidence\'s section, or the first in the file if that section has none.'
+    const statusPill = await screen.findByTestId('pdf-evidence-status-pill')
+    expect(statusPill).toHaveAttribute('aria-label', expect.stringContaining(expectedNote))
+    fireEvent.mouseOver(statusPill)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(expectedNote)
   })
 
-  it('F6: a found text quote shows its note under the chips', async () => {
+  it('F6: a found text quote exposes its note on the status pill', async () => {
     stubViewerFetch()
     await showFourFilePaper()
     act(() => {
       dispatchPDFViewerNavigateEvidence(chatCommand({ verified_quote: '| XS0401 | 25 C |', file_id: TEXT_SUPPLEMENT_FILE_ID, file_name: 'Table_S1.xlsx' }))
     })
     await screen.findByRole('row', { current: true })
-    expect(screen.getByText('The quote was found exactly in this text file.')).toBeInTheDocument()
+    const expectedNote = 'The quote was found exactly in this text file.'
+    const statusPill = screen.getByTestId('pdf-evidence-status-pill')
+    expect(statusPill).toHaveAttribute('aria-label', expect.stringContaining(expectedNote))
+    fireEvent.mouseOver(statusPill)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(expectedNote)
   })
 
   it('F7: a PDF supplement that cannot be reached shows its error in its own pane, not Home\'s backdrop', async () => {

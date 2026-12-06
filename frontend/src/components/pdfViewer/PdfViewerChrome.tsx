@@ -3,7 +3,6 @@ import {
   Alert,
   Box,
   Button,
-  Chip,
   CircularProgress,
   Divider,
   IconButton,
@@ -141,8 +140,7 @@ export function PdfViewerChrome({
 }: PdfViewerChromeProps) {
   const theme = useTheme()
   const isCurationVariant = variant === 'curation'
-  const isDarkCuration = isCurationVariant && theme.palette.mode === 'dark'
-  const isLightCuration = isCurationVariant && theme.palette.mode === 'light'
+  const isDarkMode = theme.palette.mode === 'dark'
   const showsPdf = activeFile !== null && isPdfFile(activeFile)
   const controlsDisabled = !activeDocument || status !== 'ready'
   const searchDisabled = controlsDisabled || searchQuery.trim().length === 0
@@ -165,6 +163,48 @@ export function PdfViewerChrome({
     }
   }
 
+  const toolbarIconButtonSx = {
+    width: 28,
+    height: 28,
+    p: 0,
+    flexShrink: 0,
+    borderRadius: '6px',
+    border: `1px solid ${theme.palette.divider}`,
+    backgroundColor: isDarkMode
+      ? alpha(theme.palette.common.white, 0.04)
+      : theme.palette.background.paper,
+    color: theme.palette.text.primary,
+    '&:hover': {
+      backgroundColor: theme.palette.action.hover,
+      borderColor: alpha(theme.palette.primary.main, 0.45),
+    },
+    '&.Mui-disabled': {
+      borderColor: theme.palette.divider,
+      backgroundColor: 'transparent',
+      color: theme.palette.action.disabled,
+    },
+    '@media (hover: none)': {
+      width: 44,
+      height: 44,
+    },
+  } as const
+
+  const statusTone = navigationResult ? getNavigationBadgeColor(navigationResult) : null
+  const statusPalette = statusTone ? theme.palette[statusTone] : null
+  const statusLabel = navigationResult
+    ? (navigationResult.chipLabel ?? formatLocatorQualityLabel(navigationResult.locatorQuality))
+    : null
+  const statusPageText = navigationResult && navigationResult.matchedPage !== null
+    ? `p.${navigationResult.matchedPage}`
+    : null
+  const statusSummary = statusLabel
+    ? (statusPageText ? `${statusLabel} · ${statusPageText}` : statusLabel)
+    : ''
+  const statusTooltip = navigationBannerMessage?.trim() ?? ''
+  const statusAriaLabel = statusTooltip && statusTooltip !== statusSummary
+    ? `${statusSummary}. ${statusTooltip}`
+    : statusSummary
+
   return (
     <Paper
       elevation={isCurationVariant ? 0 : 3}
@@ -179,297 +219,253 @@ export function PdfViewerChrome({
         flexDirection: 'column',
         overflow: 'hidden',
         borderRadius: isCurationVariant ? 1.5 : undefined,
-        border: isDarkCuration
-          ? `1px solid ${alpha(theme.palette.primary.light, 0.2)}`
-          : isLightCuration
-            ? `1px solid ${theme.palette.divider}`
-            : undefined,
-        backgroundColor: isDarkCuration
-          ? '#071524'
-          : 'background.paper',
-        boxShadow: isDarkCuration
-          ? `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.05)}, 0 18px 40px ${alpha('#000', 0.24)}`
-          : isLightCuration
-            ? 'none'
-            : undefined,
+        border: isCurationVariant ? `1px solid ${theme.palette.divider}` : undefined,
+        backgroundColor: theme.palette.background.paper,
+        boxShadow: isCurationVariant ? 'none' : undefined,
       }}
     >
       <Box
+        data-testid="pdf-viewer-chrome-header"
         sx={{
-          px: isCurationVariant ? 1.5 : 2,
-          py: isCurationVariant ? 1 : 2,
           minWidth: 0,
-          borderBottom: 1,
-          borderColor: isDarkCuration ? alpha(theme.palette.primary.light, 0.16) : 'divider',
-          background: isDarkCuration
-            ? `linear-gradient(180deg, ${alpha(theme.palette.primary.main, 0.08)}, ${alpha('#071524', 0)})`
-            : isLightCuration
-              ? alpha(theme.palette.background.default, 0.7)
-              : undefined,
+          flexShrink: 0,
+          backgroundColor: theme.palette.background.paper,
         }}
       >
         {activeDocument ? (
-          <Stack spacing={isCurationVariant ? 1 : 0.5}>
-            {isCurationVariant ? (
-              <Typography
-                variant="subtitle2"
-                sx={{
-                  color: isDarkCuration ? alpha(theme.palette.common.white, 0.92) : 'text.primary',
-                  fontSize: '0.8125rem',
-                  fontWeight: 600,
-                  letterSpacing: 0,
-                  lineHeight: 1.25,
-                }}
-              >
-                Document viewer
-              </Typography>
-            ) : null}
-            <ViewerFileTabs
-              files={activeDocument.files}
-              activeFileId={activeDocument.activeFileId}
-              onSelectFile={onSelectFile}
-            />
-            {activeDocument.mainFileUnavailable ? (
-              <Alert severity="info" variant="outlined" sx={{ py: 0 }}>
-                {MAIN_FILE_UNAVAILABLE_MESSAGE}
-              </Alert>
-            ) : null}
-            {navigationResult && (
-              <>
-                <Stack direction="row" spacing={1} sx={{ flexWrap: 'wrap' }}>
-                  <Chip
-                    size="small"
-                    color={getNavigationBadgeColor(navigationResult)}
-                    label={navigationResult.chipLabel ?? formatLocatorQualityLabel(navigationResult.locatorQuality)}
-                    sx={{
-                      marginTop: 0.5,
-                      ...(isCurationVariant && {
-                        height: 24,
-                        borderRadius: 999,
-                        fontWeight: 600,
-                        '& .MuiChip-label': { px: 1 },
-                      }),
-                    }}
-                  />
-                  <Chip
-                    size="small"
-                    variant="outlined"
-                    label={navigationResult.mode === 'hover' ? 'Hover sync' : 'Selection sync'}
-                    sx={{
-                      marginTop: 0.5,
-                      ...(isCurationVariant && {
-                        height: 24,
-                        borderColor: isDarkCuration
-                          ? alpha(theme.palette.primary.main, 0.54)
-                          : alpha(theme.palette.primary.main, 0.4),
-                        color: isDarkCuration ? theme.palette.primary.light : theme.palette.primary.main,
-                        fontWeight: 600,
-                        '& .MuiChip-label': { px: 1 },
-                      }),
-                    }}
-                  />
-                  {navigationResult.matchedPage !== null && (
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      label={`Page ${navigationResult.matchedPage}`}
-                      sx={{
-                        marginTop: 0.5,
-                        ...(isCurationVariant && {
-                          height: 24,
-                          borderColor: isDarkCuration
-                            ? alpha(theme.palette.common.white, 0.18)
-                            : theme.palette.divider,
-                          color: isDarkCuration
-                            ? alpha(theme.palette.common.white, 0.78)
-                            : theme.palette.text.secondary,
-                          fontWeight: 600,
-                          '& .MuiChip-label': { px: 1 },
-                        }),
-                      }}
-                    />
-                  )}
-                </Stack>
-                <Typography
-                  variant="body2"
-                  color={navigationResult.degraded ? 'warning.main' : 'text.secondary'}
-                >
-                  {navigationBannerMessage}
-                </Typography>
-              </>
-            )}
-            {showsPdf ? (
+          <>
+            {/* Row 1 (44px): File tabs + single compact evidence status pill */}
             <Box
+              data-testid="pdf-viewer-header-row"
               sx={{
-                pt: isCurationVariant ? 0 : 0.75,
+                minHeight: 44,
+                px: 1.25,
                 display: 'flex',
-                flexWrap: 'wrap',
                 alignItems: 'center',
+                justifyContent: 'space-between',
                 gap: 1,
                 minWidth: 0,
-                '& .MuiIconButton-root': isDarkCuration
-                  ? {
-                      border: `1px solid ${alpha(theme.palette.common.white, 0.1)}`,
-                      borderRadius: 1,
-                      color: alpha(theme.palette.common.white, 0.82),
-                      height: 30,
-                      width: 30,
-                      '&:hover': {
-                        backgroundColor: alpha(theme.palette.primary.main, 0.14),
-                        borderColor: alpha(theme.palette.primary.main, 0.42),
-                      },
-                    }
-                  : isLightCuration
-                    ? {
-                        border: `1px solid ${theme.palette.divider}`,
-                        borderRadius: 1,
-                        color: theme.palette.text.primary,
-                        height: 30,
-                        width: 30,
-                        '&:hover': {
-                          backgroundColor: theme.palette.action.hover,
-                          borderColor: alpha(theme.palette.primary.main, 0.42),
-                        },
-                      }
-                    : undefined,
+                borderBottom: 1,
+                borderColor: 'divider',
               }}
             >
-              <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
-                <Tooltip title="Previous page">
-                  <span>
-                    <IconButton
-                      aria-label="Previous PDF page"
-                      size="small"
-                      disabled={controlsDisabled || currentPage <= 1}
-                      onClick={onPreviousPage}
-                    >
-                      <ChevronLeftIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-                <Typography
-                  variant="body2"
-                  sx={{
-                    color: 'text.secondary',
-                    minWidth: 72,
-                    textAlign: 'center',
-                    ...(isCurationVariant && {
-                      color: isDarkCuration ? alpha(theme.palette.common.white, 0.82) : 'text.primary',
-                      fontVariantNumeric: 'tabular-nums',
+              <ViewerFileTabs
+                files={activeDocument.files}
+                activeFileId={activeDocument.activeFileId}
+                onSelectFile={onSelectFile}
+              />
+              {navigationResult && statusPalette && statusLabel ? (
+                <Tooltip
+                  arrow
+                  describeChild
+                  placement="bottom-end"
+                  title={statusTooltip}
+                >
+                  <Box
+                    aria-label={statusAriaLabel}
+                    data-status-tone={statusTone ?? undefined}
+                    data-testid="pdf-evidence-status-pill"
+                    role="status"
+                    tabIndex={0}
+                    sx={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 0.5,
+                      height: 24,
+                      px: 1,
+                      borderRadius: 999,
+                      border: `1px solid ${alpha(statusPalette.main, 0.3)}`,
+                      backgroundColor: alpha(statusPalette.main, isDarkMode ? 0.14 : 0.1),
+                      color: isDarkMode ? statusPalette.light : statusPalette.dark,
+                      fontSize: '0.6875rem',
                       fontWeight: 500,
-                      fontSize: '0.75rem',
-                    }),
-                  }}>
-                  {currentPage} / {activeFile?.page_count}
-                </Typography>
-                <Tooltip title="Next page">
-                  <span>
-                    <IconButton
-                      aria-label="Next PDF page"
-                      size="small"
-                      disabled={controlsDisabled || currentPage >= (activeFile?.page_count ?? 0)}
-                      onClick={onNextPage}
-                    >
-                      <ChevronRightIcon fontSize="small" />
-                    </IconButton>
-                  </span>
+                      lineHeight: 1.2,
+                      whiteSpace: 'nowrap',
+                      cursor: 'default',
+                      flexShrink: 0,
+                      '&:focus-visible': {
+                        outline: `2px solid ${theme.palette.primary.main}`,
+                        outlineOffset: 2,
+                      },
+                    }}
+                  >
+                    <Box
+                      aria-hidden
+                      component="span"
+                      sx={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        backgroundColor: statusPalette.main,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>{statusLabel}</span>
+                    {statusPageText ? (
+                      <>
+                        {' '}
+                        <Box aria-hidden component="span" sx={{ opacity: 0.55 }}>
+                          ·
+                        </Box>
+                        {' '}
+                        <Box component="span" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {statusPageText}
+                        </Box>
+                      </>
+                    ) : null}
+                  </Box>
                 </Tooltip>
-              </Stack>
-              <Divider orientation="vertical" flexItem sx={{ display: { xs: 'none', sm: 'block' } }} />
-              <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
-                <Tooltip title="Zoom out">
-                  <span>
-                    <IconButton
-                      aria-label="Zoom out"
-                      size="small"
-                      disabled={controlsDisabled || zoomLevel <= 10}
-                      onClick={onZoomOut}
-                    >
-                      <ZoomOutIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-                <Typography
-                  variant="body2"
-                  sx={{
-                    color: 'text.secondary',
-                    minWidth: 48,
-                    textAlign: 'center',
-                    ...(isCurationVariant && {
-                      color: isDarkCuration ? alpha(theme.palette.common.white, 0.82) : 'text.primary',
-                      fontVariantNumeric: 'tabular-nums',
-                      fontWeight: 500,
-                      fontSize: '0.75rem',
-                    }),
-                  }}>
-                  {zoomLevel}%
-                </Typography>
-                <Tooltip title="Zoom in">
-                  <span>
-                    <IconButton
-                      aria-label="Zoom in"
-                      size="small"
-                      disabled={controlsDisabled || zoomLevel >= 500}
-                      onClick={onZoomIn}
-                    >
-                      <ZoomInIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-                <Tooltip title="Automatic zoom">
-                  <span>
-                    <IconButton
-                      aria-label="Automatic zoom"
-                      size="small"
-                      disabled={controlsDisabled}
-                      onClick={onZoomAuto}
-                    >
-                      <FitScreenIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-              </Stack>
-              <TextField
-                size="small"
-                value={searchQuery}
-                onChange={handleSearchChange}
-                onKeyDown={handleSearchKeyDown}
-                disabled={controlsDisabled}
-                placeholder="Find in PDF"
+              ) : null}
+            </Box>
+
+            {activeDocument.mainFileUnavailable ? (
+              <Box sx={{ px: 1.25, py: 0.5, borderBottom: 1, borderColor: 'divider' }}>
+                <Alert severity="info" variant="outlined" sx={{ py: 0 }}>
+                  {MAIN_FILE_UNAVAILABLE_MESSAGE}
+                </Alert>
+              </Box>
+            ) : null}
+
+            {/* Row 2 (36px): Compact page navigation, zoom controls, and Find in PDF */}
+            {showsPdf ? (
+              <Box
+                data-testid="pdf-viewer-controls-row"
                 sx={{
-                  flex: '1 1 12rem',
+                  minHeight: 36,
+                  px: 1.25,
+                  py: 0.5,
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 0.75,
                   minWidth: 0,
-                  maxWidth: '100%',
-                  '& .MuiInputBase-root': {
-                    minWidth: 0,
-                  },
-                  '& .MuiInputBase-input': {
-                    minWidth: 0,
-                  },
-                  ...(isDarkCuration && {
-                    '& .MuiOutlinedInput-root': {
-                      backgroundColor: alpha('#020915', 0.58),
-                      borderRadius: 1,
-                      color: alpha(theme.palette.common.white, 0.88),
-                      '& fieldset': {
-                        borderColor: alpha(theme.palette.common.white, 0.13),
-                      },
-                      '&:hover fieldset': {
-                        borderColor: alpha(theme.palette.primary.light, 0.38),
-                      },
-                      '&.Mui-focused fieldset': {
-                        borderColor: theme.palette.primary.main,
-                      },
-                    },
-                    '& .MuiInputBase-input': {
+                  borderBottom: 1,
+                  borderColor: 'divider',
+                  backgroundColor: isDarkMode
+                    ? alpha(theme.palette.background.default, 0.45)
+                    : alpha(theme.palette.background.default, 0.75),
+                }}
+              >
+                <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
+                  <Tooltip title="Previous page">
+                    <span>
+                      <IconButton
+                        aria-label="Previous PDF page"
+                        size="small"
+                        disabled={controlsDisabled || currentPage <= 1}
+                        onClick={onPreviousPage}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ChevronLeftIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      color: 'text.primary',
+                      minWidth: 52,
+                      textAlign: 'center',
+                      fontVariantNumeric: 'tabular-nums',
+                      fontWeight: 500,
                       fontSize: '0.75rem',
-                    },
-                  }),
-                  ...(isLightCuration && {
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {currentPage} / {activeFile?.page_count}
+                  </Typography>
+                  <Tooltip title="Next page">
+                    <span>
+                      <IconButton
+                        aria-label="Next PDF page"
+                        size="small"
+                        disabled={controlsDisabled || currentPage >= (activeFile?.page_count ?? 0)}
+                        onClick={onNextPage}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ChevronRightIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Stack>
+                <Divider orientation="vertical" flexItem sx={{ my: 0.5, display: { xs: 'none', sm: 'block' } }} />
+                <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
+                  <Tooltip title="Zoom out">
+                    <span>
+                      <IconButton
+                        aria-label="Zoom out"
+                        size="small"
+                        disabled={controlsDisabled || zoomLevel <= 10}
+                        onClick={onZoomOut}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ZoomOutIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Typography
+                    variant="body2"
+                    sx={{
+                      color: 'text.primary',
+                      minWidth: 42,
+                      textAlign: 'center',
+                      fontVariantNumeric: 'tabular-nums',
+                      fontWeight: 500,
+                      fontSize: '0.75rem',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {zoomLevel}%
+                  </Typography>
+                  <Tooltip title="Zoom in">
+                    <span>
+                      <IconButton
+                        aria-label="Zoom in"
+                        size="small"
+                        disabled={controlsDisabled || zoomLevel >= 500}
+                        onClick={onZoomIn}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ZoomInIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="Automatic zoom">
+                    <span>
+                      <IconButton
+                        aria-label="Automatic zoom"
+                        size="small"
+                        disabled={controlsDisabled}
+                        onClick={onZoomAuto}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <FitScreenIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Stack>
+                <Divider orientation="vertical" flexItem sx={{ my: 0.5, display: { xs: 'none', sm: 'block' } }} />
+                <TextField
+                  size="small"
+                  value={searchQuery}
+                  onChange={handleSearchChange}
+                  onKeyDown={handleSearchKeyDown}
+                  disabled={controlsDisabled}
+                  placeholder="Find in PDF"
+                  sx={{
+                    flex: '1 1 9rem',
+                    minWidth: 112,
+                    maxWidth: '100%',
                     '& .MuiOutlinedInput-root': {
-                      backgroundColor: theme.palette.background.paper,
-                      borderRadius: 1,
+                      height: 28,
+                      minWidth: 0,
+                      borderRadius: '6px',
+                      backgroundColor: isDarkMode
+                        ? alpha(theme.palette.background.default, 0.72)
+                        : theme.palette.background.paper,
                       color: theme.palette.text.primary,
+                      pl: 0.75,
+                      pr: searchMatchLabel ? 0.75 : 0.5,
                       '& fieldset': {
                         borderColor: theme.palette.divider,
                       },
@@ -481,63 +477,93 @@ export function PdfViewerChrome({
                       },
                     },
                     '& .MuiInputBase-input': {
+                      minWidth: 0,
+                      py: 0,
                       fontSize: '0.75rem',
+                      lineHeight: 1.2,
                     },
-                  }),
-                }}
-                slotProps={{
-                  input: {
-                    startAdornment: (
-                      <InputAdornment position="start">
-                        <SearchIcon fontSize="small" color="action" />
-                      </InputAdornment>
-                    ),
-                    endAdornment: searchMatchLabel ? (
-                      <InputAdornment position="end">
-                        <Typography
-                          variant="caption"
-                          color={searchNotFound ? 'error.main' : 'text.secondary'}
-                          sx={{ whiteSpace: 'nowrap' }}
-                        >
-                          {searchMatchLabel}
-                        </Typography>
-                      </InputAdornment>
-                    ) : undefined,
-                  },
-
-                  htmlInput: { 'aria-label': 'Find in PDF' }
-                }} />
-              <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
-                <Tooltip title="Previous match">
-                  <span>
-                    <IconButton
-                      aria-label="Previous PDF search match"
-                      size="small"
-                      disabled={searchDisabled}
-                      onClick={onSearchPrevious}
-                    >
-                      <ChevronLeftIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-                <Tooltip title="Next match">
-                  <span>
-                    <IconButton
-                      aria-label="Next PDF search match"
-                      size="small"
-                      disabled={searchDisabled}
-                      onClick={onSearchNext}
-                    >
-                      <ChevronRightIcon fontSize="small" />
-                    </IconButton>
-                  </span>
-                </Tooltip>
-              </Stack>
-            </Box>
+                  }}
+                  slotProps={{
+                    input: {
+                      startAdornment: (
+                        <InputAdornment position="start" sx={{ mr: 0.5 }}>
+                          <SearchIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                        </InputAdornment>
+                      ),
+                      endAdornment: searchMatchLabel ? (
+                        <InputAdornment position="end" sx={{ ml: 0.5 }}>
+                          <Typography
+                            variant="caption"
+                            color={searchNotFound ? 'error.main' : 'text.secondary'}
+                            sx={{
+                              whiteSpace: 'nowrap',
+                              fontSize: '0.6875rem',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {searchMatchLabel}
+                          </Typography>
+                        </InputAdornment>
+                      ) : undefined,
+                    },
+                    htmlInput: { 'aria-label': 'Find in PDF' },
+                  }}
+                />
+                <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flex: '0 0 auto', minWidth: 0 }}>
+                  <Tooltip title="Previous match">
+                    <span>
+                      <IconButton
+                        aria-label="Previous PDF search match"
+                        size="small"
+                        disabled={searchDisabled}
+                        onClick={onSearchPrevious}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ChevronLeftIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title="Next match">
+                    <span>
+                      <IconButton
+                        aria-label="Next PDF search match"
+                        size="small"
+                        disabled={searchDisabled}
+                        onClick={onSearchNext}
+                        sx={toolbarIconButtonSx}
+                      >
+                        <ChevronRightIcon sx={{ fontSize: 16 }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </Stack>
+              </Box>
             ) : null}
-          </Stack>
+          </>
         ) : (
-          <Typography variant="h6">No document loaded</Typography>
+          <Box
+            data-testid="pdf-viewer-header-row"
+            sx={{
+              minHeight: 44,
+              px: 1.5,
+              display: 'flex',
+              alignItems: 'center',
+              borderBottom: 1,
+              borderColor: 'divider',
+            }}
+          >
+            <Typography
+              variant="subtitle2"
+              sx={{
+                color: 'text.secondary',
+                fontSize: '0.875rem',
+                fontWeight: 500,
+                lineHeight: 1.25,
+              }}
+            >
+              No document loaded
+            </Typography>
+          </Box>
         )}
         <Box
           role="status"
@@ -555,11 +581,7 @@ export function PdfViewerChrome({
           position: 'relative',
           minHeight: 0,
           minWidth: 0,
-          backgroundColor: isDarkCuration
-            ? '#030a13'
-            : isLightCuration
-              ? '#eef3f8'
-              : undefined,
+          backgroundColor: theme.palette.background.default,
         }}
       >
         {activeDocument && navigationResult?.degraded && navigationBannerMessage && (
@@ -728,11 +750,7 @@ export function PdfViewerChrome({
             pointerEvents: activeDocument ? 'auto' : 'none',
             width: '100%',
             height: '100%',
-            backgroundColor: isDarkCuration
-              ? '#030a13'
-              : isLightCuration
-                ? '#eef3f8'
-                : theme.palette.background.default,
+            backgroundColor: theme.palette.background.default,
           }}
         />
       </Box>

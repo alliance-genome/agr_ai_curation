@@ -27,51 +27,53 @@ const defaultUploadDialog = {
   message: '',
 }
 
-const renderChrome = (overrides: Partial<Parameters<typeof PdfViewerChrome>[0]> = {}) => {
-  const props: Parameters<typeof PdfViewerChrome>[0] = {
-    activeDocument: null,
-    activeFile: null,
-    fileAnnouncement: '',
-    idleNotice: null,
-    onSelectFile: vi.fn(),
-    textNavigation: null,
-    onTextNavigationResult: vi.fn(),
-    onDismissNavigationResult: vi.fn(),
-    status: 'idle',
-    error: null,
-    retryKey: 0,
-    viewerSrc: '/pdfjs/web/viewer.html',
-    iframeRef: createRef<HTMLIFrameElement>(),
-    navigationResult: null,
-    navigationBannerMessage: null,
-    dragActive: false,
-    uploadInFlight: false,
-    dropError: null,
-    uploadDialog: defaultUploadDialog,
-    currentPage: 1,
-    zoomLevel: 100,
-    searchQuery: '',
-    searchCurrent: null,
-    searchTotal: null,
-    searchNotFound: false,
-    onDragEnter: vi.fn(),
-    onDragOver: vi.fn(),
-    onDragLeave: vi.fn(),
-    onDrop: vi.fn(),
-    onRetry: vi.fn(),
-    onCloseUploadDialog: vi.fn(),
-    onPreviousPage: vi.fn(),
-    onNextPage: vi.fn(),
-    onZoomOut: vi.fn(),
-    onZoomIn: vi.fn(),
-    onZoomAuto: vi.fn(),
-    onSearchQueryChange: vi.fn(),
-    onSearchNext: vi.fn(),
-    onSearchPrevious: vi.fn(),
-    ...overrides,
-  }
+const buildChromeProps = (
+  overrides: Partial<Parameters<typeof PdfViewerChrome>[0]> = {},
+): Parameters<typeof PdfViewerChrome>[0] => ({
+  activeDocument: null,
+  activeFile: null,
+  fileAnnouncement: '',
+  idleNotice: null,
+  onSelectFile: vi.fn(),
+  textNavigation: null,
+  onTextNavigationResult: vi.fn(),
+  onDismissNavigationResult: vi.fn(),
+  status: 'idle',
+  error: null,
+  retryKey: 0,
+  viewerSrc: '/pdfjs/web/viewer.html',
+  iframeRef: createRef<HTMLIFrameElement>(),
+  navigationResult: null,
+  navigationBannerMessage: null,
+  dragActive: false,
+  uploadInFlight: false,
+  dropError: null,
+  uploadDialog: defaultUploadDialog,
+  currentPage: 1,
+  zoomLevel: 100,
+  searchQuery: '',
+  searchCurrent: null,
+  searchTotal: null,
+  searchNotFound: false,
+  onDragEnter: vi.fn(),
+  onDragOver: vi.fn(),
+  onDragLeave: vi.fn(),
+  onDrop: vi.fn(),
+  onRetry: vi.fn(),
+  onCloseUploadDialog: vi.fn(),
+  onPreviousPage: vi.fn(),
+  onNextPage: vi.fn(),
+  onZoomOut: vi.fn(),
+  onZoomIn: vi.fn(),
+  onZoomAuto: vi.fn(),
+  onSearchQueryChange: vi.fn(),
+  onSearchNext: vi.fn(),
+  onSearchPrevious: vi.fn(),
+  ...overrides,
+})
 
-  return render(<PdfViewerChrome {...props} />)
+const renderChrome = (overrides: Partial<Parameters<typeof PdfViewerChrome>[0]> = {}) => {
+  return render(<PdfViewerChrome {...buildChromeProps(overrides)} />)
 }
 
 describe('PdfViewerChrome', () => {
@@ -103,7 +105,7 @@ describe('PdfViewerChrome', () => {
     },
   )
 
-  it('renders document and navigation chrome for an active document', () => {
+  it('renders streamlined 2-row chrome and a single unified evidence status pill', async () => {
     const navigationResult: PdfViewerNavigationResult = {
       status: 'matched',
       strategy: 'exact-quote',
@@ -119,24 +121,42 @@ describe('PdfViewerChrome', () => {
       matchesTotal: 1,
       currentMatch: 1,
       attemptedQueries: ['evidence quote'],
-      note: 'Matched exact quote.',
+      note: 'Localized exact quote on page 3.',
     }
 
     renderChrome({
       activeDocument: paperDocument,
       activeFile: paperDocument.files[0]!,
       status: 'ready',
+      variant: 'curation',
       viewerSrc: '/pdfjs/web/viewer.html?file=/documents/doc-1/viewer',
       navigationResult,
-      navigationBannerMessage: 'Exact quote matched.',
+      navigationBannerMessage: 'Localized exact quote on page 3.',
     })
 
+    expect(screen.getByTestId('pdf-viewer-header-row')).toBeInTheDocument()
+    expect(screen.getByTestId('pdf-viewer-controls-row')).toBeInTheDocument()
     expect(screen.getByText('paper.pdf')).toBeInTheDocument()
+    expect(screen.queryByText('Document viewer')).not.toBeInTheDocument()
+    expect(screen.queryByText('Selection sync')).not.toBeInTheDocument()
+    expect(screen.queryByText('Hover sync')).not.toBeInTheDocument()
+    expect(screen.queryByText('Page 3')).not.toBeInTheDocument()
+    expect(screen.queryByText('Localized exact quote on page 3.')).not.toBeInTheDocument()
     expect(screen.queryByText(/12 pages/)).not.toBeInTheDocument()
     expect(screen.queryByText(/Serving from/)).not.toBeInTheDocument()
-    expect(screen.getByText('Exact quote')).toBeInTheDocument()
-    expect(screen.getByText('Selection sync')).toBeInTheDocument()
-    expect(screen.getByText('Page 3')).toBeInTheDocument()
+
+    const statusPill = screen.getByTestId('pdf-evidence-status-pill')
+    expect(statusPill).toHaveAttribute('role', 'status')
+    expect(statusPill).toHaveAttribute('data-status-tone', 'success')
+    expect(statusPill).toHaveTextContent('Exact quote · p.3')
+    expect(statusPill).toHaveAttribute(
+      'aria-label',
+      'Exact quote · p.3. Localized exact quote on page 3.',
+    )
+
+    fireEvent.mouseOver(statusPill)
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Localized exact quote on page 3.')
+
     expect(screen.getByRole('button', { name: 'Previous PDF page' })).toBeInTheDocument()
     expect(screen.getByText('1 / 12')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Zoom out' })).toBeInTheDocument()
@@ -147,7 +167,50 @@ describe('PdfViewerChrome', () => {
     expect(screen.getByTitle('PDF Viewer')).toHaveStyle({ pointerEvents: 'auto' })
   })
 
-  it('wires curator PDF toolbar controls to callbacks', () => {
+  it('omits page suffix in the evidence status pill when matchedPage is null and keeps degraded alert', () => {
+    const onDismissNavigationResult = vi.fn()
+    const navigationResult: PdfViewerNavigationResult = {
+      status: 'document-fallback',
+      strategy: 'document',
+      locatorQuality: 'document_only',
+      degraded: true,
+      mode: 'hover',
+      documentId: 'doc-1',
+      quote: 'evidence quote',
+      pageHints: [],
+      sectionTitle: null,
+      matchedQuery: null,
+      matchedPage: null,
+      matchesTotal: 0,
+      currentMatch: 0,
+      attemptedQueries: [],
+      note: 'Evidence is document-scoped only.',
+    }
+
+    renderChrome({
+      activeDocument: paperDocument,
+      activeFile: paperDocument.files[0]!,
+      status: 'ready',
+      navigationResult,
+      navigationBannerMessage: 'Evidence is document-scoped only. No precise page or text highlight is available.',
+      onDismissNavigationResult,
+    })
+
+    const statusPill = screen.getByTestId('pdf-evidence-status-pill')
+    expect(statusPill).toHaveAttribute('data-status-tone', 'warning')
+    expect(statusPill).toHaveTextContent(/^Document only$/)
+    expect(statusPill).not.toHaveTextContent('p.')
+    expect(screen.queryByText('Hover sync')).not.toBeInTheDocument()
+
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Evidence is document-scoped only. No precise page or text highlight is available.',
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(onDismissNavigationResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('wires curator PDF toolbar controls and search keyboard shortcuts to callbacks', () => {
     const onPreviousPage = vi.fn()
     const onNextPage = vi.fn()
     const onZoomOut = vi.fn()
@@ -175,14 +238,19 @@ describe('PdfViewerChrome', () => {
       onSearchPrevious,
     })
 
+    expect(screen.getByText('1 / 4')).toBeInTheDocument()
+
+    const searchInput = screen.getByRole('textbox', { name: 'Find in PDF' })
     fireEvent.click(screen.getByRole('button', { name: 'Previous PDF page' }))
     fireEvent.click(screen.getByRole('button', { name: 'Next PDF page' }))
     fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }))
     fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }))
     fireEvent.click(screen.getByRole('button', { name: 'Automatic zoom' }))
-    fireEvent.change(screen.getByRole('textbox', { name: 'Find in PDF' }), {
+    fireEvent.change(searchInput, {
       target: { value: 'variant' },
     })
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    fireEvent.keyDown(searchInput, { key: 'Enter', shiftKey: true })
     fireEvent.click(screen.getByRole('button', { name: 'Next PDF search match' }))
     fireEvent.click(screen.getByRole('button', { name: 'Previous PDF search match' }))
 
@@ -192,8 +260,8 @@ describe('PdfViewerChrome', () => {
     expect(onZoomIn).toHaveBeenCalledTimes(1)
     expect(onZoomAuto).toHaveBeenCalledTimes(1)
     expect(onSearchQueryChange).toHaveBeenCalledWith('variant')
-    expect(onSearchNext).toHaveBeenCalledTimes(1)
-    expect(onSearchPrevious).toHaveBeenCalledTimes(1)
+    expect(onSearchNext).toHaveBeenCalledTimes(2)
+    expect(onSearchPrevious).toHaveBeenCalledTimes(2)
   })
 
   it('renders the screen-reader file announcement at 1px x 1px rather than 100%', () => {
@@ -210,68 +278,45 @@ describe('PdfViewerChrome', () => {
     expect(computed.height).not.toBe('100%')
   })
 
-  it('uses theme-matched light surfaces for the curation variant in light mode', () => {
-    const lightTheme = createAppTheme('light')
-    const { container } = render(
-      <ThemeProvider theme={lightTheme}>
-        <PdfViewerChrome
-          activeDocument={paperDocument}
-          activeFile={paperDocument.files[0]!}
-          fileAnnouncement=""
-          idleNotice={null}
-          onSelectFile={vi.fn()}
-          textNavigation={null}
-          onTextNavigationResult={vi.fn()}
-          onDismissNavigationResult={vi.fn()}
-          status="ready"
-          error={null}
-          retryKey={0}
-          viewerSrc="/pdfjs/web/viewer.html?file=/documents/doc-1/viewer"
-          iframeRef={createRef<HTMLIFrameElement>()}
-          navigationResult={null}
-          navigationBannerMessage={null}
-          dragActive={false}
-          uploadInFlight={false}
-          dropError={null}
-          uploadDialog={defaultUploadDialog}
-          currentPage={1}
-          zoomLevel={100}
-          searchQuery=""
-          searchCurrent={null}
-          searchTotal={null}
-          searchNotFound={false}
-          variant="curation"
-          onDragEnter={vi.fn()}
-          onDragOver={vi.fn()}
-          onDragLeave={vi.fn()}
-          onDrop={vi.fn()}
-          onRetry={vi.fn()}
-          onCloseUploadDialog={vi.fn()}
-          onPreviousPage={vi.fn()}
-          onNextPage={vi.fn()}
-          onZoomOut={vi.fn()}
-          onZoomIn={vi.fn()}
-          onZoomAuto={vi.fn()}
-          onSearchQueryChange={vi.fn()}
-          onSearchNext={vi.fn()}
-          onSearchPrevious={vi.fn()}
-        />
-      </ThemeProvider>,
-    )
+  it.each([
+    {
+      mode: 'dark' as const,
+      expectedPaperBg: 'rgb(27, 33, 43)',
+      expectedCanvasBg: 'rgb(15, 18, 23)',
+    },
+    {
+      mode: 'light' as const,
+      expectedPaperBg: 'rgb(255, 255, 255)',
+      expectedCanvasBg: 'rgb(246, 249, 252)',
+    },
+  ])(
+    'uses canonical theme.palette surfaces in $mode mode without bespoke dark-navy hex colors',
+    ({ mode, expectedPaperBg, expectedCanvasBg }) => {
+      const appTheme = createAppTheme(mode)
+      const { container } = render(
+        <ThemeProvider theme={appTheme}>
+          <PdfViewerChrome
+            {...buildChromeProps({
+              activeDocument: paperDocument,
+              activeFile: paperDocument.files[0]!,
+              status: 'ready',
+              viewerSrc: '/pdfjs/web/viewer.html?file=/documents/doc-1/viewer',
+              variant: 'curation',
+            })}
+          />
+        </ThemeProvider>,
+      )
 
-    const rootPaper = container.firstElementChild as HTMLElement
-    const rootStyle = window.getComputedStyle(rootPaper)
-    expect(rootStyle.backgroundColor).not.toBe('rgb(7, 21, 36)')
-    expect(rootStyle.backgroundColor).toBe('rgb(255, 255, 255)')
+      const rootPaper = container.firstElementChild as HTMLElement
+      const rootStyle = window.getComputedStyle(rootPaper)
+      expect(rootStyle.backgroundColor).toBe(expectedPaperBg)
+      expect(rootStyle.backgroundColor).not.toBe('rgb(7, 21, 36)')
 
-    const heading = screen.getByText('Document viewer')
-    const headingStyle = window.getComputedStyle(heading)
-    expect(headingStyle.fontWeight).toBe('600')
-    expect(headingStyle.color).not.toBe('rgba(255, 255, 255, 0.92)')
-
-    const iframe = screen.getByTitle('PDF Viewer')
-    const iframeStyle = window.getComputedStyle(iframe)
-    expect(iframeStyle.backgroundColor).not.toBe('rgb(3, 10, 19)')
-    expect(iframeStyle.backgroundColor).toBe('rgb(238, 243, 248)')
-  })
+      const iframe = screen.getByTitle('PDF Viewer')
+      const iframeStyle = window.getComputedStyle(iframe)
+      expect(iframeStyle.backgroundColor).toBe(expectedCanvasBg)
+      expect(iframeStyle.backgroundColor).not.toBe('rgb(3, 10, 19)')
+      expect(iframeStyle.backgroundColor).not.toBe('rgb(238, 243, 248)')
+    },
+  )
 })
