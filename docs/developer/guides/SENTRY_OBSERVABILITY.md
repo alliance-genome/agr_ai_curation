@@ -714,6 +714,23 @@ companion log skips event promotion, and the generic tool failure result is
 unchanged when capture is unavailable. Routine validation results and tool-scope
 rejections do not report.
 
+Startup validation best-effort deactivation of agents referencing unavailable
+tools reports database write failures with component `agent_studio` and
+operation `startup_agent_deactivation_failed`, grouped by
+`["agent_studio", "startup_agent_deactivation_failed", exception_type]`, and
+session-close failures after a committed write under operation
+`startup_agent_deactivation_close_failed` at level `warning`.
+Reports use fixed, chain-free exceptions, carry only the bounded exception
+class (`type`) and `candidate_count` (on write failures) in runtime context so
+they survive strict content redaction, and set `include_request=False` so SQL
+statements, agent prompts, and raw exceptions are omitted. Companion logs and
+`agent_deactivation_failed` finding warnings skip event promotion without raw
+exception text or tracebacks, deactivation success logs emit only after
+`db.commit()`, the cached startup report counts only confirmed deactivations
+and distinguishes unconfirmed/failed writes (`disabled=False`,
+`disabled_agent_count`, `deactivation_failed_agent_count`), and capture
+failures preserve best-effort startup behavior.
+
 Agent Studio chat reports missing or blank OpenAI credentials through
 `raise_sanitized_http_exception()` before invoking the provider. The exception
 contains only a fixed configuration-failure message; request content and
