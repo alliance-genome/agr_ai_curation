@@ -13,11 +13,13 @@ import {
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 
+import { getTactileButtonSx } from '@/components/common/buttonStyles'
 import type {
   CurationCandidate,
   CurationReviewSession,
   CurationSubmissionRecord,
 } from '@/features/curation/types'
+import { MONO_FONT_FAMILY } from '@/theme'
 
 export function supportsDirectSubmission(
   session: CurationReviewSession,
@@ -329,7 +331,7 @@ export default function WorkspaceDirectSubmitControls({
                 <Box
                   component="span"
                   sx={{
-                    fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontFamily: MONO_FONT_FAMILY,
                     fontSize: '0.6875rem',
                     fontWeight: 600,
                   }}
@@ -363,29 +365,7 @@ export default function WorkspaceDirectSubmitControls({
             <SendRoundedIcon sx={{ fontSize: 14 }} />
           )
         }
-        sx={buttonVariant === 'outlined' ? {
-          height: 30,
-          px: 1.25,
-          borderRadius: '6px',
-          borderColor: theme.palette.divider,
-          backgroundColor: theme.palette.mode === 'dark'
-            ? alpha(theme.palette.common.white, 0.05)
-            : theme.palette.background.paper,
-          color: theme.palette.text.primary,
-          boxShadow: theme.palette.mode === 'dark'
-            ? '0 1px 2px rgba(0, 0, 0, 0.35)'
-            : '0 1px 2px rgba(15, 23, 42, 0.08)',
-          fontSize: '0.75rem',
-          fontWeight: 500,
-          letterSpacing: 0,
-          minWidth: 0,
-          textTransform: 'none',
-          whiteSpace: 'nowrap',
-          '&:hover': {
-            backgroundColor: theme.palette.action.hover,
-            borderColor: alpha(theme.palette.primary.main, 0.45),
-          },
-        } : {
+        sx={buttonVariant === 'outlined' ? getTactileButtonSx(theme) : {
           height: 30,
           px: 1.375,
           borderRadius: '6px',

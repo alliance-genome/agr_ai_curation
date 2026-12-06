@@ -58,9 +58,9 @@ export default function HistoryToolbar({
           bgcolor: 'background.paper',
           '& .MuiToggleButton-root': {
             textTransform: 'none',
-            fontSize: '13px',
-            px: '11px',
-            py: '4px',
+            fontSize: '0.8125rem',
+            px: 1.5,
+            py: 0.5,
             lineHeight: 1.5,
             color: 'text.secondary',
             '&.Mui-selected': { color: 'text.primary', fontWeight: 500, bgcolor: 'action.selected' },
@@ -83,7 +83,7 @@ export default function HistoryToolbar({
           flex: 1,
           minWidth: 180,
           maxWidth: 360,
-          '& .MuiInputBase-root': { height: 32, fontSize: '13px', bgcolor: 'background.paper' },
+          '& .MuiInputBase-root': { height: 32, fontSize: '0.8125rem', bgcolor: 'background.paper' },
         }}
         slotProps={{
           input: {
@@ -107,11 +107,12 @@ export default function HistoryToolbar({
       <Typography
         aria-live="polite"
         sx={{
-          color: "text.secondary",
+          color: 'text.secondary',
           ml: 'auto',
-          fontSize: '13px',
-          whiteSpace: 'nowrap'
-        }}>
+          fontSize: '0.8125rem',
+          whiteSpace: 'nowrap',
+        }}
+      >
         {isLoading ? 'Loading…' : `Showing ${visibleCount} of ${totalSessions}`}
       </Typography>
     </Box>

@@ -1,13 +1,12 @@
 import type { ComponentProps } from 'react'
-import { ThemeProvider, createTheme } from '@mui/material/styles'
+import { ThemeProvider } from '@mui/material/styles'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
+import { createAppTheme, type ThemeMode } from '@/theme'
 import type { CurationSessionStats } from '../types'
 import InventoryStatsCards from './InventoryStatsCards'
-
-const theme = createTheme()
 
 const stats: CurationSessionStats = {
   total_sessions: 124,
@@ -21,9 +20,12 @@ const stats: CurationSessionStats = {
   submitted_last_7_days: 11,
 }
 
-function renderCards(props: Partial<ComponentProps<typeof InventoryStatsCards>> = {}) {
+function renderCards(
+  props: Partial<ComponentProps<typeof InventoryStatsCards>> = {},
+  mode: ThemeMode = 'dark',
+) {
   return render(
-    <ThemeProvider theme={theme}>
+    <ThemeProvider theme={createAppTheme(mode)}>
       <InventoryStatsCards
         errorMessage={undefined}
         isPending={false}
@@ -95,5 +97,12 @@ describe('InventoryStatsCards', () => {
     await user.click(screen.getByRole('button', { name: 'Try again' }))
 
     expect(onRetry).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses dark ink text on light-mode cards instead of white text', () => {
+    renderCards({}, 'light')
+
+    const totalValue = screen.getByText('124')
+    expect(totalValue).toHaveStyle({ color: 'rgb(16, 32, 51)' })
   })
 })

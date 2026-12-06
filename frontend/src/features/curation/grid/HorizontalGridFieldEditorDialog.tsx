@@ -177,16 +177,16 @@ export default function HorizontalGridFieldEditorDialog({
           </Stack>
         ) : null}
       </DialogContent>
-      <DialogActions sx={{ gap: '8px', p: '0 20px 20px' }}>
+      <DialogActions sx={{ gap: 1, p: '0 20px 20px' }}>
         <Button
           disabled={isSaving}
           onClick={onClose}
           sx={(theme) => ({
-            borderColor: theme.palette.mode === 'dark' ? theme.palette.divider : '#bec8cb',
+            borderColor: theme.palette.divider,
             color: 'text.primary',
             '&:hover': {
-              borderColor: theme.palette.mode === 'dark' ? theme.palette.text.secondary : '#7f8d96',
-              backgroundColor: theme.palette.mode === 'dark' ? theme.palette.action.hover : '#f8f8f6',
+              borderColor: theme.palette.text.secondary,
+              backgroundColor: theme.palette.action.hover,
             },
           })}
           variant="outlined"
@@ -194,19 +194,11 @@ export default function HorizontalGridFieldEditorDialog({
           Cancel
         </Button>
         <Button
+          color="primary"
           disabled={isSaving || !field}
           onClick={() => {
             void (revertToSeed ? onRevert(hasUnresolvedAssessment) : onSave(draftValue, hasUnresolvedAssessment))
           }}
-          sx={(theme) => ({
-            border: `1px solid ${theme.palette.mode === 'dark' ? '#0b7d72' : '#076b65'}`,
-            backgroundColor: theme.palette.mode === 'dark' ? '#0b7d72' : '#076b65',
-            color: theme.palette.common.white,
-            '&:hover': {
-              borderColor: '#045a55',
-              backgroundColor: '#045f59',
-            },
-          })}
           variant="contained"
         >
           {hasUnresolvedAssessment ? 'Save and confirm' : 'Save value'}

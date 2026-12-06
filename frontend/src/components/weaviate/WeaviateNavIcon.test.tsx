@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render as rtlRender } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { ThemeProvider } from '@mui/material/styles';
 import { render, screen, fireEvent } from '../../test/test-utils';
+import { createAppTheme } from '../../theme';
 import WeaviateNavIcon from './WeaviateNavIcon';
 
 // Mock react-router-dom
@@ -86,5 +90,26 @@ describe('WeaviateNavIcon', () => {
     const icon = screen.getByTestId('StorageIcon');
     expect(text).toBeInTheDocument();
     expect(icon).toBeInTheDocument();
+  });
+
+  it('sets aria-current="page" on /weaviate routes and omits it elsewhere', () => {
+    const activeRender = rtlRender(
+      <ThemeProvider theme={createAppTheme('dark')}>
+        <MemoryRouter initialEntries={['/weaviate/documents']}>
+          <WeaviateNavIcon />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('button', { name: /documents/i })).toHaveAttribute('aria-current', 'page');
+    activeRender.unmount();
+
+    rtlRender(
+      <ThemeProvider theme={createAppTheme('dark')}>
+        <MemoryRouter initialEntries={['/curation']}>
+          <WeaviateNavIcon />
+        </MemoryRouter>
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('button', { name: /documents/i })).not.toHaveAttribute('aria-current');
   });
 });

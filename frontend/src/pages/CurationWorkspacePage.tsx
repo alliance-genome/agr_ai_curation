@@ -24,6 +24,9 @@ import {
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 
+import { tactileButtonSx, tactileIconButtonSx } from '@/components/common/buttonStyles'
+import { MONO_FONT_FAMILY } from '@/theme'
+
 import {
   buildCurationPDFViewerOwner,
   showPaperFilesInViewer,
@@ -1270,30 +1273,6 @@ function CurationWorkspacePageContent({
     || documentSourceQuery.isError,
   )
 
-  const tactileHeaderBtnSx = {
-    height: 30,
-    px: 1.25,
-    borderRadius: '6px',
-    borderColor: theme.palette.divider,
-    backgroundColor: theme.palette.mode === 'dark'
-      ? alpha(theme.palette.common.white, 0.05)
-      : theme.palette.background.paper,
-    color: theme.palette.text.primary,
-    boxShadow: theme.palette.mode === 'dark'
-      ? '0 1px 2px rgba(0, 0, 0, 0.35)'
-      : '0 1px 2px rgba(15, 23, 42, 0.08)',
-    fontSize: '0.75rem',
-    fontWeight: 500,
-    letterSpacing: 0,
-    minWidth: 0,
-    textTransform: 'none' as const,
-    whiteSpace: 'nowrap' as const,
-    '&:hover': {
-      backgroundColor: theme.palette.action.hover,
-      borderColor: alpha(theme.palette.primary.main, 0.45),
-    },
-  }
-
   return (
     <Box
       sx={{
@@ -1357,7 +1336,7 @@ function CurationWorkspacePageContent({
                   onClick={(event) => setExportMenuAnchorEl(event.currentTarget)}
                   size="small"
                   startIcon={<FileDownloadOutlinedIcon sx={{ fontSize: 15 }} />}
-                  sx={tactileHeaderBtnSx}
+                  sx={tactileButtonSx}
                   variant="outlined"
                 >
                   Export
@@ -1371,12 +1350,7 @@ function CurationWorkspacePageContent({
                     aria-label="Session actions"
                     onClick={(event) => setMoreMenuAnchorEl(event.currentTarget)}
                     size="small"
-                    sx={{
-                      ...tactileHeaderBtnSx,
-                      width: 30,
-                      px: 0,
-                      border: `1px solid ${theme.palette.divider}`,
-                    }}
+                    sx={tactileIconButtonSx}
                   >
                     <MoreHorizRoundedIcon sx={{ fontSize: 17 }} />
                   </IconButton>
@@ -1564,7 +1538,7 @@ function CurationWorkspacePageContent({
                     borderRadius: '4px',
                     border: `1px solid ${theme.palette.divider}`,
                     backgroundColor: theme.palette.background.paper,
-                    fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontFamily: MONO_FONT_FAMILY,
                     fontSize: '0.6875rem',
                     color: 'text.secondary',
                     '&:hover': {
@@ -1711,7 +1685,7 @@ function CurationWorkspacePageContent({
             component="span"
             sx={{
               color: 'text.secondary',
-              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontFamily: MONO_FONT_FAMILY,
               fontSize: '0.6875rem',
             }}
           >
@@ -1813,7 +1787,7 @@ function CurationWorkspacePageContent({
                     borderRadius: '4px',
                     border: `1px solid ${theme.palette.divider}`,
                     backgroundColor: theme.palette.background.default,
-                    fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                    fontFamily: MONO_FONT_FAMILY,
                     fontSize: '0.6875rem',
                     color: 'text.secondary',
                     whiteSpace: 'nowrap',
