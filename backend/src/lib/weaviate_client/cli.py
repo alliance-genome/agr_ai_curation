@@ -11,6 +11,7 @@ from uuid import UUID
 import click
 
 from ..observability import runtime
+from ..observability.sentry import initialize_sentry_if_configured
 from .connection import connect_to_weaviate, health_check, get_collection_info
 from .documents import (
     _delete_sql_row,
@@ -34,6 +35,11 @@ logger = logging.getLogger(__name__)
 @click.pass_context
 def cli(ctx, url: str, api_key: Optional[str]):
     """Weaviate client CLI for document and chunk operations."""
+    try:
+        initialize_sentry_if_configured()
+    except Exception:
+        logger.warning("Weaviate CLI Sentry initialization failed", extra={"sentry_skip_event": True})
+
     ctx.ensure_object(dict)
     try:
         connect_to_weaviate(url, api_key)

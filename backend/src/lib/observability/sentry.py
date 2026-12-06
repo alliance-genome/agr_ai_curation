@@ -1547,6 +1547,8 @@ def _redact_event(event: dict[str, Any]) -> dict[str, Any]:
                 scrubbed[key] = _REDACTED
 
     if isinstance(scrubbed.get("extra"), dict):
+        # The SDK's argv integration includes CLI credentials and raw identifiers.
+        scrubbed["extra"].pop("sys.argv", None)
         scrubbed["extra"] = _redact_untrusted_strings(scrubbed["extra"])
     if isinstance(raw_contexts, dict):
         scrubbed["contexts"] = _redact_contexts(raw_contexts)
