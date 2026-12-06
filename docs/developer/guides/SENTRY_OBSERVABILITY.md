@@ -937,6 +937,13 @@ fingerprint of `(operation, step, exception_type)`, and context holding only
 warning (`sentry_skip_event=True`, omitting raw document IDs and raw exception
 details), and answers the client with the same sanitized HTTP 500 response.
 
+If stored-file removal fails after the CLI deletes a paper's chunks, the CLI
+retains the index parent and SQL owner for retry. It reports
+`weaviate_client` / `paper_delete_stored_file_cleanup_failed` once with a
+fixed, chain-free error and the exception class. The event omits the request,
+and companion warnings skip event promotion. Index rejections use the existing
+index helper's report. The CLI displays its fixed message and error code.
+
 When upload intake (`upload_intake_service.py`) or identifier import
 (`identifier_import.py`) compensates after a pre-commit or post-commit failure
 (or cleans up a newly staged duplicate PDF) and staged PDF removal fails,

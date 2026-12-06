@@ -10,6 +10,7 @@ from uuid import UUID
 
 import click
 
+from ..observability import runtime
 from .connection import connect_to_weaviate, health_check, get_collection_info
 from .documents import (
     _delete_sql_row,
@@ -307,6 +308,25 @@ def _remove_cli_owned_paper_files(
             close_gen()
 
 
+def _report_stored_file_cleanup_failure(exception_type: str) -> None:
+    operation = "paper_delete_stored_file_cleanup_failed"
+    logger.warning(
+        "CLI delete failed to remove stored files (%s)", exception_type,
+        extra={"sentry_skip_event": True},
+    )
+    try:
+        runtime.report_runtime_exception(
+            runtime.sanitized_runtime_error("CLI delete failed to remove stored files"),
+            component="weaviate_client",
+            operation=operation,
+            context={"exception_type": exception_type},
+            fingerprint=[operation, exception_type],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Failed to report CLI stored-file cleanup failure", extra={"sentry_skip_event": True})
+
+
 async def _delete_document_for_cli(user_id: str, document_id: str) -> dict[str, Any]:
     """Delete a document via CLI under paper_operation_lock with ownership, active-job, and files-before-owner checks."""
     from src.lib.document_cleanup import (
@@ -374,14 +394,11 @@ async def _delete_document_for_cli(user_id: str, document_id: str) -> dict[str, 
                                 cancellable_before_start=False,
                             )
                         except Exception as file_err:
-                            logger.warning(
-                                "CLI delete failed to remove stored files (%s)",
-                                type(file_err).__name__,
-                                extra={"sentry_skip_event": True},
-                            )
+                            exception_type = type(file_err).__name__
+                            _report_stored_file_cleanup_failure(exception_type)
                             return {
                                 "success": False,
-                                "message": f"Failed to remove stored files ({type(file_err).__name__})",
+                                "message": f"Failed to remove stored files ({exception_type})",
                                 "documentId": canonical_document_id,
                                 "chunks_deleted": chunk_result.get("chunks_deleted", 0),
                                 "chunks_matched": chunk_result.get("chunks_matched", 0),
@@ -477,7 +494,8 @@ def delete_document_cmd(document_id: str, user_id: str):
         else:
             click.echo(f"✗ {result['message']}", err=True)
             if 'error' in result:
-                click.echo(f"  Error: {result['error']['details']}", err=True)
+                # Index failures now expose a stable code in place of legacy raw details.
+                click.echo(f"  Error: {result['error']['code']}", err=True)
             sys.exit(1)
 
     except Exception as e:
