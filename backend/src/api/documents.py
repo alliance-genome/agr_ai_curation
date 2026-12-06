@@ -1755,6 +1755,43 @@ async def update_document_endpoint(
         session.close()
 
 
+def _report_document_operation_failure(
+    *,
+    operation: str,
+    message: str,
+    document_id: str,
+    exc: Exception,
+    step: str | None = None,
+) -> None:
+    exc_type = type(exc).__name__
+    document_id_hash = hash_sentry_identifier(document_id)
+    context = {"document_id_hash": document_id_hash, "exception_type": exc_type}
+    fingerprint = [operation]
+    if step is not None:
+        context["step"] = step
+        fingerprint.append(step)
+        logger.warning(
+            "%s step=%s document_id_hash=%s exception_type=%s",
+            message, step, document_id_hash, exc_type, extra={"sentry_skip_event": True},
+        )
+    else:
+        logger.warning(
+            "%s document_id_hash=%s exception_type=%s",
+            message, document_id_hash, exc_type, extra={"sentry_skip_event": True},
+        )
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error(message),
+            component="documents",
+            operation=operation,
+            context=context,
+            fingerprint=[*fingerprint, exc_type],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Failed to report %s", operation, extra={"sentry_skip_event": True})
+
+
 @router.delete("/documents/{document_id}", response_model=OperationResult)
 async def delete_document_endpoint(
     document_id: str = Path(..., description="Document ID"),
@@ -1785,28 +1822,13 @@ async def delete_document_endpoint(
     canonical_document_id = document_id
 
     def report_delete_failure(operation: str, message: str, exc: Exception, *, step: str | None = None) -> None:
-        exc_type = type(exc).__name__
-        document_id_hash = hash_sentry_identifier(canonical_document_id)
-        context = {"document_id_hash": document_id_hash, "exception_type": exc_type}
-        fingerprint = [operation]
-        if step is not None:
-            context["step"] = step
-            fingerprint.append(step)
-        logger.warning(
-            "%s step=%s document_id_hash=%s exception_type=%s",
-            message, step, document_id_hash, exc_type, extra={"sentry_skip_event": True},
+        _report_document_operation_failure(
+            operation=operation,
+            message=message,
+            document_id=canonical_document_id,
+            exc=exc,
+            step=step,
         )
-        try:
-            report_runtime_exception(
-                sanitized_runtime_error(message),
-                component="documents",
-                operation=operation,
-                context=context,
-                fingerprint=[*fingerprint, exc_type],
-                include_request=False,
-            )
-        except Exception:
-            logger.warning("Failed to report paper delete failure", extra={"sentry_skip_event": True})
 
     try:
         # T031: Verify ownership from PostgreSQL FIRST (FR-014)
@@ -2815,8 +2837,13 @@ async def remove_paper_file_endpoint(
             status_code=409,
             detail="Another operation on this paper is in progress; try again in a moment.",
         ) from None
-    except PoolTimeoutError:
-        logger.warning("File removal refused: no database connection free", extra={"document_id": document_id})
+    except PoolTimeoutError as exc:
+        _report_document_operation_failure(
+            operation="file_removal_db_pool_exhausted",
+            message="File removal refused: no database connection free",
+            document_id=str(document_uuid),
+            exc=exc,
+        )
         raise HTTPException(
             status_code=503,
             detail="The server is busy right now; try removing the file again in a moment.",

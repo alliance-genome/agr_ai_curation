@@ -941,6 +941,155 @@ async def test_delete_pool_exhaustion_returns_503_with_one_redacted_report(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_raises", [False, True])
+async def test_remove_paper_file_pool_exhaustion_returns_503_with_one_redacted_report(
+    monkeypatch, caplog, reporter_raises
+):
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from src.lib.observability.sentry import hash_sentry_identifier
+
+    doc_id = str(uuid4())
+    file_id = str(uuid4())
+    private = "private-test-file-removal-pool-detail"
+    monkeypatch.setattr(documents, "provision_user_async", lambda _principal: _async_value(SimpleNamespace(id=42)))
+    monkeypatch.setattr(
+        "src.models.sql.database.engine",
+        SimpleNamespace(connect=MagicMock(side_effect=PoolTimeoutError(f"{private} {doc_id} {file_id}"))),
+        raising=False,
+    )
+    report = MagicMock(side_effect=RuntimeError(private) if reporter_raises else None)
+    monkeypatch.setattr(documents, "report_runtime_exception", report)
+    caplog.set_level(logging.WARNING, logger=documents.__name__)
+
+    with pytest.raises(HTTPException) as raised:
+        await documents.remove_paper_file_endpoint(doc_id, file_id, {"sub": "user-1"})
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "The server is busy right now; try removing the file again in a moment."
+    report.assert_called_once()
+    (error,) = report.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "File removal refused: no database connection free"
+    assert error.__cause__ is None and error.__context__ is None
+    assert report.call_args.kwargs == {
+        "component": "documents",
+        "operation": "file_removal_db_pool_exhausted",
+        "context": {"document_id_hash": hash_sentry_identifier(doc_id), "exception_type": "TimeoutError"},
+        "fingerprint": ["file_removal_db_pool_exhausted", "TimeoutError"],
+        "include_request": False,
+    }
+    assert caplog.records and all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+    for sensitive in (doc_id, file_id, private):
+        assert sensitive not in repr(report.call_args)
+        assert sensitive not in repr([vars(record) for record in caplog.records])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_redaction_enabled", "context_value_max_chars"),
+    [("false", None), ("true", None), ("true", "20")],
+)
+async def test_remove_paper_file_pool_exhaustion_preserves_hashed_context_through_before_send(
+    monkeypatch, caplog, content_redaction_enabled, context_value_max_chars
+):
+    import json
+
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from src.lib.observability.sentry import before_send, hash_sentry_identifier
+
+    doc_id = str(uuid4())
+    file_id = str(uuid4())
+    expected_doc_hash = hash_sentry_identifier(doc_id)
+    private = "private-test-file-removal-before-send-detail"
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", content_redaction_enabled)
+    if context_value_max_chars is not None:
+        monkeypatch.setenv("RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS", context_value_max_chars)
+    monkeypatch.setattr(documents, "provision_user_async", lambda _principal: _async_value(SimpleNamespace(id=42)))
+    monkeypatch.setattr(
+        "src.models.sql.database.engine",
+        SimpleNamespace(connect=MagicMock(side_effect=PoolTimeoutError(f"{private} {doc_id} {file_id}"))),
+        raising=False,
+    )
+    caplog.set_level(logging.WARNING, logger=documents.__name__)
+
+    events = []
+
+    class _MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(item.get_event() for item in envelope.items if item.headers["type"] == "event")
+
+    with sentry_sdk.Client(
+        dsn="http://public@localhost/1",
+        transport=_MemoryTransport,
+        before_send=before_send,
+        default_integrations=False,
+        include_local_variables=False,
+    ) as client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        with pytest.raises(HTTPException) as raised:
+            await documents.remove_paper_file_endpoint(doc_id, file_id, {"sub": "user-1"})
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail == "The server is busy right now; try removing the file again in a moment."
+    (event,) = events
+    assert "request" not in event
+    assert event["fingerprint"] == ["file_removal_db_pool_exhausted", "TimeoutError"]
+    assert event["tags"]["runtime_component"] == "documents"
+    assert event["tags"]["operation"] == "file_removal_db_pool_exhausted"
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "documents",
+        "operation": "file_removal_db_pool_exhausted",
+        "document_id_hash": expected_doc_hash,
+        "exception_type": "TimeoutError",
+    }
+    serialized_event = json.dumps(event)
+    assert caplog.records and all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+    assert any(f"document_id_hash={expected_doc_hash}" in record.getMessage() for record in caplog.records)
+    for sensitive in (doc_id, file_id, private):
+        assert sensitive not in serialized_event
+        assert sensitive not in repr([vars(record) for record in caplog.records])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contention_kind", ["paper_lock", "paper_rows"])
+async def test_remove_paper_file_lock_contention_returns_409_without_sentry_report(
+    monkeypatch, caplog, _paper_lock_database, contention_kind
+):
+    from src.lib.document_files.file_removal import PaperRowsBusy
+    from src.lib.document_files.paper_lock import paper_lock_key
+
+    doc_id = str(uuid4())
+    file_id = str(uuid4())
+    monkeypatch.setattr(documents, "provision_user_async", lambda _principal: _async_value(SimpleNamespace(id=42)))
+    monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda: SimpleNamespace())
+    report = MagicMock()
+    monkeypatch.setattr(documents, "report_runtime_exception", report)
+    caplog.set_level(logging.WARNING, logger=documents.__name__)
+
+    lock_key = paper_lock_key(doc_id)
+    if contention_kind == "paper_lock":
+        _paper_lock_database.held.add(lock_key)
+    else:
+        async def _busy(*_args, **_kwargs):
+            raise PaperRowsBusy(doc_id)
+
+        monkeypatch.setattr("src.lib.document_files.file_removal.remove_paper_file", _busy)
+
+    try:
+        with pytest.raises(HTTPException) as raised:
+            await documents.remove_paper_file_endpoint(doc_id, file_id, {"sub": "user-1"})
+    finally:
+        _paper_lock_database.held.discard(lock_key)
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == "Another operation on this paper is in progress; try again in a moment."
+    report.assert_not_called()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
 async def test_delete_document_endpoint_blocks_processing_documents(monkeypatch):
     doc_id = str(uuid4())
     verify_session = _FakeSession()

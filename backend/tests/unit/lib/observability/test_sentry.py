@@ -586,6 +586,52 @@ def test_before_send_preserves_safe_runtime_exception_context_without_raw_ids(mo
     assert scrubbed["exception"]["values"][0]["value"] == "[Filtered]"
 
 
+@pytest.mark.parametrize(
+    "operation",
+    ["paper_delete_db_pool_exhausted", "file_removal_db_pool_exhausted"],
+)
+def test_before_send_preserves_document_pool_exhaustion_context_under_redaction(monkeypatch, operation):
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+    valid_hash = sentry.hash_sentry_identifier("doc-pool-error")
+
+    preserved = sentry.before_send(
+        {
+            "contexts": {
+                "runtime_exception": {
+                    "component": "documents",
+                    "operation": operation,
+                    "document_id_hash": valid_hash,
+                    "exception_type": "TimeoutError",
+                    "unexpected": "private-detail",
+                }
+            }
+        }
+    )["contexts"]["runtime_exception"]
+    assert preserved == {
+        "component": "documents",
+        "operation": operation,
+        "document_id_hash": valid_hash,
+        "exception_type": "TimeoutError",
+    }
+
+    malformed = sentry.before_send(
+        {
+            "contexts": {
+                "runtime_exception": {
+                    "component": "documents",
+                    "operation": operation,
+                    "document_id_hash": "sha256:truncated",
+                    "exception_type": "raw detail with spaces",
+                }
+            }
+        }
+    )["contexts"]["runtime_exception"]
+    assert malformed == {
+        "component": "documents",
+        "operation": operation,
+    }
+
+
 def test_before_send_hashes_a_review_stops_artifact_and_episode_ids():
     """v0.11.6: a source integrity stop names its review by hashed identifiers, like every runtime ID."""
     event = {"contexts": {"runtime_exception": {

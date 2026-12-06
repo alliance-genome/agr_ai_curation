@@ -164,3 +164,33 @@ def test_supplement_refusal_capture_strips_unexpected_keys_and_values(monkeypatc
     assert context["omitted_count"] == 0
     assert private not in json.dumps(event)
     assert private not in caplog.text
+
+
+def test_runtime_document_id_hash_context_omits_malformed_values_before_truncation(monkeypatch):
+    from src.lib.observability.sentry import before_send, hash_sentry_identifier
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+    monkeypatch.setenv("RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS", "23")
+    valid_hash = hash_sentry_identifier("00000000-0000-4000-a000-000000000001")
+
+    valid_safe = runtime._safe_context(
+        {"document_id_hash": valid_hash, "exception_type": "TimeoutError"},
+        component="documents",
+        operation="file_removal_db_pool_exhausted",
+    )
+    valid_after = before_send(
+        {"contexts": {"runtime_exception": {"component": "documents", "operation": "file_removal_db_pool_exhausted", **valid_safe}}}
+    )["contexts"]["runtime_exception"]
+    assert valid_after["document_id_hash"] == valid_hash
+    assert valid_after["exception_type"] == "TimeoutError"
+
+    malformed_safe = runtime._safe_context(
+        {"document_id_hash": "sha256:1234567890abcdef-invalid", "exception_type": "TimeoutError"},
+        component="documents",
+        operation="file_removal_db_pool_exhausted",
+    )
+    malformed_after = before_send(
+        {"contexts": {"runtime_exception": {"component": "documents", "operation": "file_removal_db_pool_exhausted", **malformed_safe}}}
+    )["contexts"]["runtime_exception"]
+    assert "document_id_hash" not in malformed_safe
+    assert "document_id_hash" not in malformed_after
