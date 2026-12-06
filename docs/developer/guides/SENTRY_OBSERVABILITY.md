@@ -805,9 +805,10 @@ context. Companion warnings skip log-event promotion. Cleanup and reporting
 failures preserve the lookup result. Not-found and access-denied outcomes
 produce no lookup event.
 
-Both file-listing routes report unexpected listing errors under component
-`document_file_listing` and operation `file_listing_failed`. They return the
-same HTTP 500 error code even if reporting fails. An expired curator bearer
+Both file-listing routes report unexpected provider-acquisition and listing
+errors under component `document_file_listing` and operation
+`file_listing_failed`. They return the same HTTP 500 error code even if
+reporting fails. An expired curator bearer
 returns HTTP 409 `document_source_curator_token_unavailable` without emitting a
 Sentry event, while a rejected service-reader bearer reports once under
 `document_file_listing` and operation `file_listing_service_bearer_rejected` and

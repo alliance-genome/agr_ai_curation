@@ -2341,39 +2341,7 @@ async def _file_listing_response(
     )
     from ..lib.document_sources.registry import get_configured_document_source_provider
 
-    provider = get_configured_document_source_provider()
-    mapped_error: tuple[int, str] = (500, "file_listing_failed")
-    try:
-        return listing_to_payload(await list_call(provider))
-    except FileListingUnavailable as unavailable:
-        status_code = 400 if unavailable.code == "invalid_identifier" else 409
-        raise HTTPException(status_code=status_code, detail={"error": unavailable.code}) from None
-    except DocumentSourceReferenceNotFound:
-        raise HTTPException(status_code=404, detail={"error": "reference_not_found"}) from None
-    except DocumentSourceLoginExpired as exc:
-        if bearer_kind is ProviderBearerKind.CURATOR:
-            mapped_error = (409, "document_source_curator_token_unavailable")
-        else:
-            message = "Document-source file listing service bearer was rejected"
-            logger.error(message, extra={"sentry_skip_event": True})
-            try:
-                report_runtime_exception(
-                    sanitized_runtime_error(message),
-                    component="document_file_listing",
-                    operation="file_listing_service_bearer_rejected",
-                    context={
-                        "bearer_kind": bearer_kind.value,
-                        "exception_type": type(exc).__name__,
-                    },
-                    include_request=False,
-                )
-            except Exception:
-                # A reporting failure must preserve the public HTTP error.
-                pass
-            mapped_error = (503, "document_source_curator_token_unavailable")
-    except HTTPException:
-        raise
-    except Exception as exc:
+    def _report_unexpected_failure(exc: Exception) -> None:
         message = "Document-source file listing failed"
         logger.error(message, extra={"sentry_skip_event": True})
         try:
@@ -2387,24 +2355,64 @@ async def _file_listing_response(
         except Exception:
             # A reporting failure must preserve the public HTTP error.
             pass
-    finally:
+
+    mapped_error: tuple[int, str] = (500, "file_listing_failed")
+    try:
+        provider = get_configured_document_source_provider()
+    except Exception as exc:
+        _report_unexpected_failure(exc)
+    else:
         try:
-            await provider.aclose()
-        except Exception as cleanup_error:
-            message = "Document-source file listing provider cleanup failed"
-            logger.warning(message, extra={"sentry_skip_event": True})
-            try:
-                report_runtime_exception(
-                    sanitized_runtime_error(message),
-                    component="document_file_listing",
-                    operation="provider_cleanup_failed",
-                    level="warning",
-                    context={"exception_type": type(cleanup_error).__name__},
-                    include_request=False,
-                )
-            except Exception:
-                # Reporting must preserve the listing response or mapped HTTP error.
-                pass
+            return listing_to_payload(await list_call(provider))
+        except FileListingUnavailable as unavailable:
+            status_code = 400 if unavailable.code == "invalid_identifier" else 409
+            raise HTTPException(status_code=status_code, detail={"error": unavailable.code}) from None
+        except DocumentSourceReferenceNotFound:
+            raise HTTPException(status_code=404, detail={"error": "reference_not_found"}) from None
+        except DocumentSourceLoginExpired as exc:
+            if bearer_kind is ProviderBearerKind.CURATOR:
+                mapped_error = (409, "document_source_curator_token_unavailable")
+            else:
+                message = "Document-source file listing service bearer was rejected"
+                logger.error(message, extra={"sentry_skip_event": True})
+                try:
+                    report_runtime_exception(
+                        sanitized_runtime_error(message),
+                        component="document_file_listing",
+                        operation="file_listing_service_bearer_rejected",
+                        context={
+                            "bearer_kind": bearer_kind.value,
+                            "exception_type": type(exc).__name__,
+                        },
+                        include_request=False,
+                    )
+                except Exception:
+                    # A reporting failure must preserve the public HTTP error.
+                    pass
+                mapped_error = (503, "document_source_curator_token_unavailable")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _report_unexpected_failure(exc)
+        finally:
+            if provider is not None:
+                try:
+                    await provider.aclose()
+                except Exception as cleanup_error:
+                    message = "Document-source file listing provider cleanup failed"
+                    logger.warning(message, extra={"sentry_skip_event": True})
+                    try:
+                        report_runtime_exception(
+                            sanitized_runtime_error(message),
+                            component="document_file_listing",
+                            operation="provider_cleanup_failed",
+                            level="warning",
+                            context={"exception_type": type(cleanup_error).__name__},
+                            include_request=False,
+                        )
+                    except Exception:
+                        # Reporting must preserve the listing response or mapped HTTP error.
+                        pass
 
     # Raise outside the handler so the provider error cannot become __context__.
     status_code, error_code = mapped_error
