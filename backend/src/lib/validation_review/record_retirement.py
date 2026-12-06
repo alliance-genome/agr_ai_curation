@@ -15,7 +15,7 @@ from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_inputs
 from .audit import append_fact
 from .decisions import bounded_text
-from .record_scope import allowed_units
+from .record_scope import allowed_units, review_ready
 from .specialist_context import entry_coverage
 
 
@@ -280,27 +280,41 @@ def _record_targets(targets, root_id):
         covered = expanded
 
 
-def decide_in_transaction(db, context, *, operation_id, contribution_ref,
-                          retirement_decision, expected_source_sha, reason,
-                          source_envelope, rebuild_inputs, publish, groups=()):
-    """The model owns inclusion judgment; this boundary owns authority and history."""
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
-    artifact_id = ep.artifact_id
+def _saved_decide_response(db, ep, context, *, operation_id, contribution_ref,
+                           retirement_decision, expected_source_sha, reason):
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Retirement decision reason")
     if retirement_decision not in {"approve", "decline"}:
         raise ValueError("Retirement decision must be approve or decline")
+    op_key = ep.id + ":" + operation_id
     identity = {"actor": {"type": context.actor_type, "id": context.actor_id},
-                "contribution": contribution_ref, "decision": retirement_decision,
+                "episode_id": ep.id, "contribution": contribution_ref, "decision": retirement_decision,
                 "source_sha": expected_source_sha, "reason": reason}
     existing = db.scalar(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id,
-        ValidationFact.operation_id == "record-retirement-response:" + operation_id))
+        ValidationFact.artifact_id == ep.artifact_id,
+        ValidationFact.operation_id == "record-retirement-response:" + op_key))
     if existing is not None:
         body = store._content(db, existing)
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Retirement operation identity conflict")
-        return body["response"]
+        return op_key, identity, body["response"]
+    return op_key, identity, None
+
+
+def decide_in_transaction(db, context, *, operation_id, contribution_ref,
+                          retirement_decision, expected_source_sha, reason,
+                          source_envelope, rebuild_inputs, publish, groups=()):
+    """The model owns inclusion judgment; this boundary owns authority and history."""
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    artifact_id = ep.artifact_id
+    op_key, identity, saved_response = _saved_decide_response(
+        db, ep, context, operation_id=operation_id, contribution_ref=contribution_ref,
+        retirement_decision=retirement_decision, expected_source_sha=expected_source_sha, reason=reason)
+    if saved_response is not None:
+        return saved_response
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
+    if callable(source_envelope):
+        source_envelope = source_envelope()
     if selections.source_state_digest(db, artifact_id) != expected_source_sha:
         raise store.HistoryConflict("Retirement source version changed")
     contribution = store._fact(db, artifact_id, contribution_ref["fact_id"], kind="extraction_contribution")
@@ -346,7 +360,7 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
         family = _family_removal(
             db, context, artifact_id, episode, source_envelope, [root.id], groups=groups, origin="extractor_recommendation")
     before = rebuild_inputs(db, source_envelope) if family is not None else None
-    fact = append_fact(db, artifact_id, operation_id="record-retirement:" + operation_id,
+    fact = append_fact(db, artifact_id, operation_id="record-retirement:" + op_key,
         kind="record_retirement_decision", target_id=root.id, parent_id=contribution.id,
         body={"identity": identity, "origin": "extractor_recommendation", "proposal": contribution_ref,
               "evidence_record_ids": proposal.evidence_record_ids,
@@ -355,19 +369,22 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
     publication, changed = None, []
     if family is not None:
         store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
-            operation_id="record-retire:" + operation_id, actor=identity["actor"], entries=[{
+            operation_id="record-retire:" + op_key, actor=identity["actor"], entries=[{
                 "target_id": root.id, "expected_version": state["version"],
                 "action": "retire", "reason": reason}, *family.entries])
         after = rebuild_inputs(db, family.envelope)
-        changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
+        changed = source_inputs.update(db, artifact_id, operation_id=op_key,
             before=before, after=after, selection_id=fact.id)
         publication = publish(db, family.envelope, after, changed, fact.id)
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"decision_id": fact.id, "decision": retirement_decision,
                 "target_id": root.id, "retired": retirement_decision == "approve",
                 "supporting_records": family.supporting_records if family is not None else {},
                 "affected_bindings": changed, "publication": publication,
                 "source_state_sha256": selections.source_state_digest(db, artifact_id)}
-    append_fact(db, artifact_id, operation_id="record-retirement-response:" + operation_id,
+    append_fact(db, artifact_id, operation_id="record-retirement-response:" + op_key,
         kind="record_retirement_response", parent_id=fact.id,
         body={"identity": identity, "response": response})
     return response
@@ -410,6 +427,8 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Retirement operation identity conflict")
         return body["response"]
+    if callable(source_envelope):
+        source_envelope = source_envelope()
     if selections.source_state_digest(db, artifact_id) != expected_source_sha:
         raise store.HistoryConflict("Records changed after this packet was read; read a fresh packet")
     episode = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
@@ -479,12 +498,7 @@ def retire_in_transaction(db, context, *, operation_id, records, expected_source
     return response
 
 
-def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id,
-                                  expected_version, reason, source_envelope, rebuild_inputs, publish, groups):
-    """An authenticated curator retires an active whole record, preserving full history."""
-    from src.lib.validation_history.episodes import latest_effective_episode
-
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+def _saved_curator_retire_response(db, ep, context, *, operation_id, retire_target_id, expected_version, reason):
     artifact_id = ep.artifact_id
     if context.actor_type != "curator" or context.actor_id != context.history_scope.owner_id:
         raise store.HistoryAccessError("Retirement requires the authenticated curator")
@@ -503,7 +517,24 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
         saved = store._content(db, previous)
         if saved["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Retirement operation identity conflict")
-        return saved["response"]
+        return actor, identity, saved["response"]
+    return actor, identity, None
+
+
+def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id,
+                                  expected_version, reason, source_envelope, rebuild_inputs, publish, groups):
+    """An authenticated curator retires an active whole record, preserving full history."""
+    from src.lib.validation_history.episodes import latest_effective_episode
+
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    artifact_id = ep.artifact_id
+    actor, identity, saved_response = _saved_curator_retire_response(
+        db, ep, context, operation_id=operation_id, retire_target_id=retire_target_id,
+        expected_version=expected_version, reason=reason)
+    if saved_response is not None:
+        return saved_response
+    if callable(source_envelope):
+        source_envelope = source_envelope()
     latest = latest_effective_episode(db, artifact_id)
     if latest is None or latest.id != ep.id:
         raise store.HistoryConflict("Review round changed; refresh before removing this record")
@@ -547,6 +578,10 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
         before=before, after=after, selection_id=fact.id)
     publication = publish(db, family.envelope, after, changed, fact.id)
+    if ep.state == "open":
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"decision_id": fact.id, "decision": "retire", "target_id": root.id,
                 "supporting_records": family.supporting_records,
                 "retired": True, "affected_bindings": changed, "publication": publication,
@@ -557,6 +592,24 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
     return response
 
 
+def _saved_restore_response(db, ep, context, *, operation_id, restore_target_id, expected_version, reason):
+    if context.actor_type != "curator" or context.actor_id != context.history_scope.owner_id:
+        raise store.HistoryAccessError("Restoration requires the authenticated curator")
+    bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
+    bounded_text(reason, ep.policy["instruction_chars"], "Restoration reason")
+    identity = {"target_id": restore_target_id, "expected_version": expected_version,
+                "reason": reason, "actor": {"type": "curator", "id": context.actor_id}}
+    previous = db.scalar(select(ValidationFact).where(
+        ValidationFact.artifact_id == ep.artifact_id,
+        ValidationFact.operation_id == "record-restore-response:" + operation_id))
+    if previous is not None:
+        saved = store._content(db, previous)
+        if saved["identity"] != store.canonical(identity)[1]:
+            raise store.HistoryConflict("Restoration operation identity conflict")
+        return identity, saved["response"]
+    return identity, None
+
+
 def restore_in_transaction(db, context, *, operation_id, restore_target_id,
                            expected_version, reason, source_envelope, rebuild_inputs, publish):
     """An authenticated curator restores identity, never acceptance or an allowance."""
@@ -565,20 +618,13 @@ def restore_in_transaction(db, context, *, operation_id, restore_target_id,
     from src.schemas.domain_envelope import CuratableObjectEnvelope
     ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
     artifact_id = ep.artifact_id
-    if context.actor_type != "curator" or context.actor_id != context.history_scope.owner_id:
-        raise store.HistoryAccessError("Restoration requires the authenticated curator")
-    bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
-    bounded_text(reason, ep.policy["instruction_chars"], "Restoration reason")
-    identity = {"target_id": restore_target_id, "expected_version": expected_version,
-                "reason": reason, "actor": {"type": "curator", "id": context.actor_id}}
-    previous = db.scalar(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id,
-        ValidationFact.operation_id == "record-restore-response:" + operation_id))
-    if previous is not None:
-        saved = store._content(db, previous)
-        if saved["identity"] != store.canonical(identity)[1]:
-            raise store.HistoryConflict("Restoration operation identity conflict")
-        return saved["response"]
+    identity, saved_response = _saved_restore_response(
+        db, ep, context, operation_id=operation_id, restore_target_id=restore_target_id,
+        expected_version=expected_version, reason=reason)
+    if saved_response is not None:
+        return saved_response
+    if callable(source_envelope):
+        source_envelope = source_envelope()
     latest = latest_effective_episode(db, artifact_id)
     if latest is None or latest.id != ep.id:
         raise store.HistoryConflict("Review round changed; refresh before restoring")

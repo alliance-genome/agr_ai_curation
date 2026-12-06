@@ -117,6 +117,7 @@ def test_review_budget_counts_are_not_redacted_as_secrets():
 async def test_tool_conflicts_and_target_limits_are_recoverable(monkeypatch):
     import json
     from agents.tool_context import ToolContext
+    from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
     from src.lib.validation_review import reads, scheduling
     from src.lib.validation_review.admission import ReviewStopped
     from src.lib.validation_history import store
@@ -140,6 +141,29 @@ async def test_tool_conflicts_and_target_limits_are_recoverable(monkeypatch):
         json.dumps({"fact_id": "f", "sha256": "s", "offset": 0}),
     )
     assert result["state"] == "conflict" and not result["applied"]
+    monkeypatch.setattr(
+        reads,
+        "read",
+        Mock(
+            side_effect=StaleDomainEnvelopeRevisionError(
+                envelope_id="e", expected_revision=1, actual_revision=2
+            )
+        ),
+    )
+    result = await tools["read_validation_history"].on_invoke_tool(
+        ToolContext(
+            context=None,
+            tool_name="review_tool",
+            tool_call_id="test",
+            tool_arguments="{}",
+        ),
+        json.dumps({"fact_id": "f", "sha256": "s", "offset": 0}),
+    )
+    assert (
+        result["state"] == "conflict"
+        and result["code"] == "StaleDomainEnvelopeRevisionError"
+        and not result["applied"]
+    )
     monkeypatch.setattr(
         scheduling,
         "reconsider",

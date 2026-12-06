@@ -1436,3 +1436,216 @@ def test_envelope_level_blocker_does_not_list_records_as_removable(planned, monk
         "A required validation check could not run for these results. "
         "Refresh or re-run review before preparing for curation."
     ]
+
+
+@pytest.mark.asyncio
+async def test_decide_record_retirement_closes_episode_and_allows_idempotent_replay(planned):
+    """Approving retirement of the final pending record closes the episode while preserving exact operation replay."""
+    from src.lib.validation_review import admission
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    context, ref, target = proposal(item)
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "open"
+        digest = selections.source_state_digest(db, item.aid)
+
+    arguments = dict(
+        operation_id="retire-final-closes-episode",
+        contribution_ref=ref,
+        retirement_decision="approve",
+        expected_source_sha=digest,
+        reason="Outside requested task",
+    )
+    result = await item.adapter.select_source(context, checkpoint, **arguments)
+    assert result["retired"] is True
+    assert result["publication"]["ready"] is True
+
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+        assert store._current(db, item.aid, target)["active"] is False
+
+    # Exact replay of the closing operation returns the saved result idempotently.
+    assert await item.adapter.select_source(context, checkpoint, **arguments) == result
+
+    # A new non-matching operation sees the closed episode and is refused.
+    with pytest.raises(admission.ReviewStopped, match="complete"):
+        await item.adapter.select_source(
+            context,
+            checkpoint,
+            operation_id="retire-after-close",
+            contribution_ref=ref,
+            retirement_decision="decline",
+            expected_source_sha=result["source_state_sha256"],
+            reason="Should fail because episode is complete",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_state,expected_state", [("open", "complete"), ("cancelled", "cancelled")])
+async def test_curator_retire_closes_open_episode_and_preserves_terminal_state(
+    planned, initial_state, expected_state,
+):
+    """Curator retirement closes an open episode once obligations are satisfied, without overwriting other states."""
+    from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
+    from src.lib.validation_review import admission
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    context, ref, target = proposal(item)
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal.begin() as db:
+        write_domain_envelope_checkpoint(db, checkpoint())
+        db.get(ValidationReviewEpisode, item.ep).state = initial_state
+
+    curator = ReviewContext(item.scope, item.ep, item.scope.owner_id, actor_type="curator")
+    arguments = dict(
+        operation_id=f"curator-retire-{initial_state}",
+        retire_target_id=target,
+        expected_version=0,
+        reason="Curator removed final pending record",
+    )
+    result = await item.adapter.select_source(curator, checkpoint, **arguments)
+    assert result["retired"] is True
+    assert result["publication"]["ready"] is True
+
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == expected_state
+
+    # Exact curator replay remains idempotent after state transition.
+    assert await item.adapter.select_source(curator, checkpoint, **arguments) == result
+
+    # A subsequent non-matching agent operation properly observes the closed episode state.
+    with pytest.raises(admission.ReviewStopped, match=expected_state):
+        await item.adapter.select_source(
+            context,
+            checkpoint,
+            operation_id=f"agent-after-curator-retire-{initial_state}",
+            contribution_ref=ref,
+            retirement_decision="decline",
+            expected_source_sha=result["source_state_sha256"],
+            reason="Should observe closed episode",
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_replay_after_closing_save_skips_domain_pack_and_checkpoint_lookup(planned, monkeypatch):
+    """checkpoint_provider runs outside open DB transactions, and exact replay skips pack and checkpoint lookups."""
+    from sqlalchemy import event
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    context, ref, _ = proposal(item)
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal() as db:
+        digest = selections.source_state_digest(db, item.aid)
+
+    pool = store.SessionLocal.kw["bind"].pool
+    checked_out = 0
+
+    def on_checkout(*_args):
+        nonlocal checked_out
+        checked_out += 1
+
+    def on_checkin(*_args):
+        nonlocal checked_out
+        checked_out -= 1
+
+    checkpoint_calls = 0
+
+    def checked_checkpoint():
+        nonlocal checkpoint_calls
+        assert checked_out == 0, "checkpoint_provider must not be called while a DB connection is open"
+        checkpoint_calls += 1
+        return checkpoint()
+
+    arguments = dict(
+        operation_id="retire-before-pack-unavailable",
+        contribution_ref=ref,
+        retirement_decision="approve",
+        expected_source_sha=digest,
+        reason="Outside requested task",
+    )
+    event.listen(pool, "checkout", on_checkout)
+    event.listen(pool, "checkin", on_checkin)
+    try:
+        result = await item.adapter.select_source(context, checked_checkpoint, **arguments)
+    finally:
+        event.remove(pool, "checkout", on_checkout)
+        event.remove(pool, "checkin", on_checkin)
+    assert checkpoint_calls == 1
+    assert result["publication"]["ready"] is True
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+        lambda _pack_id: None,
+    )
+
+    def unexpected_checkpoint():
+        raise AssertionError("checkpoint_provider must not be called on exact replay")
+
+    assert await item.adapter.select_source(context, unexpected_checkpoint, **arguments) == result
+
+
+def test_decide_record_retirement_scopes_operation_id_per_episode(planned):
+    """Two episodes on the same artifact using the same operation_id never replay or collide across episodes."""
+    from uuid import uuid4
+    from src.lib.validation_review import admission
+
+    item = planned
+    context1, ref, _ = proposal(item)
+    with store.SessionLocal.begin() as db:
+        digest = selections.source_state_digest(db, item.aid)
+        first = decide_in_transaction(
+            db, context1, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        )
+
+    with store.SessionLocal() as db:
+        previous = selections.effective_episode(db, store._fact(db, item.aid, item.ep))
+    ep2 = selections.start_episode(item.scope, item.aid, episode={
+        "episode_id": str(uuid4()),
+        "reason": "Second review round on same artifact",
+        "obligations": previous["obligations"],
+    })
+    parent = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="workspace_operation", targets=2, episodes=1)
+    sid = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="document_run", targets=2, episodes=1, parent_id=parent)
+    admission.attach_episode(
+        item.scope, artifact_id=item.aid, episode_id=ep2, scope_id=sid,
+        predecessor_id=item.ep, renewal_actor_id=item.scope.owner_id,
+        renewal_reason="Second review round", curator_round=True,
+    )
+    context2 = ReviewContext(item.scope, ep2, "supervisor")
+
+    # Episode 2 with the exact same operation_id and arguments creates its own decision instead of replaying episode 1.
+    with store.SessionLocal.begin() as db:
+        second = decide_in_transaction(
+            db, context2, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        )
+    assert second["decision_id"] != first["decision_id"]
+
+    # Same-episode exact replays return each episode's own saved response.
+    with store.SessionLocal.begin() as db:
+        assert decide_in_transaction(
+            db, context1, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        ) == first
+        assert decide_in_transaction(
+            db, context2, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        ) == second

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from agr_ai_curation_runtime.function_tools import function_tool
 
 from src.lib.agent_studio.profile_conformance import ProfileConformanceError, ProfileIdentityError
+from src.lib.domain_envelopes.persistence import StaleDomainEnvelopeRevisionError
 from src.lib.openai_agents.config import get_generic_profile_max_issues
 from . import decisions, quick_check, reads, scheduling
 from .admission import ReviewStopped
@@ -94,7 +95,12 @@ def _recoverable_tool(function, *, lines):
             if exc.reason == "extraction_attempts_exhausted":
                 # Every requested record had no follow-up left; name them all.
                 result["exhausted"] = list(exc.exhausted)
-        except (store.HistoryConflict, store.HistoryAccessError, ValueError) as exc:
+        except (
+            store.HistoryConflict,
+            store.HistoryAccessError,
+            StaleDomainEnvelopeRevisionError,
+            ValueError,
+        ) as exc:
             result = {
                 "state": "conflict",
                 "code": type(exc).__name__,
@@ -334,7 +340,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
             )
         recorded = perf_counter()
         if advance_work is not None:
-            result = {**result, "dependent_work": await advance_work()}
+            dependent = [] if result.get("ready") else await advance_work()
+            result = {**result, "dependent_work": dependent}
         from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
 
         write_extraction_trace_event(

@@ -14,6 +14,7 @@ from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_projection, source_inputs
 from .audit import append_fact
 from .decisions import bounded_text
+from .record_scope import allowed_units, review_ready
 
 
 class StructuralRefusal(store.HistoryConflict):
@@ -37,32 +38,46 @@ def _overlap(left, right):
     return left[:len(right)] == right or right[:len(left)] == left
 
 
-def select_in_transaction(db, context, *, operation_id, contribution_ref, field_paths,
-                          evidence_ids, expected_source_sha, reason, source_envelope,
-                          rebuild_inputs, publish):
-    """Callbacks supply trusted code, not values/identities chosen by the supervisor."""
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
-    artifact_id = ep.artifact_id
+def _saved_selection_response(db, ep, context, *, operation_id, contribution_ref, field_paths,
+                              evidence_ids, expected_source_sha, reason):
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Selection reason")
+    op_key = ep.id + ":" + operation_id
     identity = {"actor": {"type": context.actor_type, "id": context.actor_id},
-                "contribution": contribution_ref, "fields": field_paths,
+                "episode_id": ep.id, "contribution": contribution_ref, "fields": field_paths,
                 "evidence": evidence_ids, "source_sha": expected_source_sha, "reason": reason}
     existing = db.scalar(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id,
-        ValidationFact.operation_id == "source-selection-response:" + operation_id))
+        ValidationFact.artifact_id == ep.artifact_id,
+        ValidationFact.operation_id == "source-selection-response:" + op_key))
     if existing is not None:
         body = store._content(db, existing)
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Source selection identity conflict")
-        return body["response"]
+        return op_key, identity, body["response"]
+    return op_key, identity, None
+
+
+def select_in_transaction(db, context, *, operation_id, contribution_ref, field_paths,
+                          evidence_ids, expected_source_sha, reason, source_envelope,
+                          rebuild_inputs, publish):
+    """Callbacks supply trusted code, not values/identities chosen by the supervisor."""
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    artifact_id = ep.artifact_id
+    op_key, identity, saved_response = _saved_selection_response(
+        db, ep, context, operation_id=operation_id, contribution_ref=contribution_ref,
+        field_paths=field_paths, evidence_ids=evidence_ids,
+        expected_source_sha=expected_source_sha, reason=reason)
+    if saved_response is not None:
+        return saved_response
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
+    if callable(source_envelope):
+        source_envelope = source_envelope()
     if selections.source_state_digest(db, artifact_id) != expected_source_sha:
         raise store.HistoryConflict("Source selection version changed")
     contribution = store._fact(db, artifact_id, contribution_ref["fact_id"], kind="extraction_contribution")
     if contribution.body_sha != contribution_ref["sha256"]:
         raise store.HistoryConflict("Contribution reference changed")
     store._require_active_target(db, artifact_id, contribution.target_id)
-    from .record_scope import allowed_units
     from .specialist_context import entry_coverage
     episode_body = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
     _, descendants = entry_coverage(db, artifact_id, [contribution.target_id])
@@ -125,7 +140,7 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
             kind="target", body=addition["body"], fact_id=addition["id"], parent_id=addition["parent_id"])
     if planned["retired_ids"]:
         store.apply_decisions_in_transaction(db, context.history_scope, artifact_id,
-            operation_id="source-retire:" + operation_id, actor=identity["actor"], entries=[{
+            operation_id="source-retire:" + op_key, actor=identity["actor"], entries=[{
                 "target_id": target, "expected_version": store._current(db, artifact_id, target)["version"],
                 "action": "retire", "reason": reason} for target in planned["retired_ids"]])
     selected = planned["entry"]
@@ -142,19 +157,23 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
             raise store.HistoryConflict("Selected evidence conflicts with existing immutable evidence")
         if evidence_id not in by_id:
             records.append(deepcopy(evidence[evidence_id]))
-    selection = append_fact(db, artifact_id, operation_id="source-selection:" + operation_id,
+    selection = append_fact(db, artifact_id, operation_id="source-selection:" + op_key,
         kind="extraction_source_selection", target_id=contribution.target_id, parent_id=contribution.id,
         body={"identity": identity, "entry": selected, "evidence": [evidence[key] for key in evidence_ids],
               "relationships": planned["relationships"], "retired_ids": planned["retired_ids"]})
     from src.lib.validation_history.runtime import reconcile_absent_binding_targets
     reconcile_absent_binding_targets(db, context.history_scope, artifact_id,
-        updated.extracted_objects, operation_id=operation_id, actor=identity["actor"], reason=reason)
+        updated.extracted_objects, operation_id=op_key, actor=identity["actor"], reason=reason)
     after_inputs = rebuild_inputs(db, updated)
-    changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
+    changed = source_inputs.update(db, artifact_id, operation_id=op_key,
                                    before=before_inputs, after=after_inputs, selection_id=selection.id)
     publication = publish(db, updated, after_inputs, changed, selection.id)
+    if ep.state == "open":
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"selection_id": selection.id, "affected_bindings": changed, "publication": publication}
-    append_fact(db, artifact_id, operation_id="source-selection-response:" + operation_id,
+    append_fact(db, artifact_id, operation_id="source-selection-response:" + op_key,
         kind="source_selection_response", parent_id=selection.id,
         body={"identity": identity, "response": response})
     return response
