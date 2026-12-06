@@ -1,14 +1,15 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { ThemeProvider, createTheme } from '@mui/material/styles'
+import { ThemeProvider } from '@mui/material/styles'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { createAppTheme } from '@/theme'
 import SavedViewSelector from './SavedViewSelector'
 import type { CurationSavedView } from '../types'
 
-const theme = createTheme()
+const theme = createAppTheme('dark')
 
 function buildSavedView(overrides: Partial<CurationSavedView> = {}): CurationSavedView {
   return {
@@ -136,6 +137,7 @@ describe('SavedViewSelector', () => {
     await user.selectOptions(selector, savedView.view_id)
 
     expect(onApplyView).toHaveBeenCalledWith(savedView)
+    expect(screen.queryByRole('button', { name: 'Delete saved view' })).not.toBeInTheDocument()
   })
 
   it('creates a saved view from the current inventory state', async () => {
@@ -192,7 +194,7 @@ describe('SavedViewSelector', () => {
       },
     })
 
-    await user.click(await screen.findByRole('button', { name: 'Save current' }))
+    await user.click(await screen.findByRole('button', { name: 'Save view' }))
     const dialog = await screen.findByRole('dialog')
     await user.type(within(dialog).getByRole('textbox', { name: 'View name' }), 'Team queue')
     await user.type(within(dialog).getByRole('textbox', { name: 'Description' }), 'Shared handoff view')
@@ -269,8 +271,8 @@ describe('SavedViewSelector', () => {
       selectedViewId: savedView.view_id,
     })
 
-    await screen.findByText('Only active sessions assigned to me.')
-    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    await screen.findByRole('option', { name: 'My pending sessions' })
+    await user.click(screen.getByRole('button', { name: 'Delete saved view' }))
     await screen.findByRole('dialog')
     expect(screen.getByText('Delete saved view?')).toBeInTheDocument()
     expect(screen.getByText(`Delete "${savedView.name}" permanently?`)).toBeInTheDocument()
@@ -298,8 +300,8 @@ describe('SavedViewSelector', () => {
       selectedViewId: savedView.view_id,
     })
 
-    await screen.findByText('Only active sessions assigned to me.')
-    await user.click(screen.getByRole('button', { name: 'Delete' }))
+    await screen.findByRole('option', { name: 'My pending sessions' })
+    await user.click(screen.getByRole('button', { name: 'Delete saved view' }))
     await screen.findByRole('dialog')
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
 

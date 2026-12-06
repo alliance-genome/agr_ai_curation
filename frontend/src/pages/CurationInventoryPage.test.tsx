@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { ThemeProvider, createTheme } from '@mui/material/styles'
+import { ThemeProvider } from '@mui/material/styles'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { createAppTheme, type ThemeMode } from '@/theme'
 import CurationInventoryPage from './CurationInventoryPage'
 import type {
   CurationFlowRunListResponse,
@@ -14,8 +15,6 @@ import type {
   CurationSessionStatsResponse,
 } from '../features/curation/types'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
-
-const theme = createTheme()
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -51,7 +50,7 @@ function SessionDestination() {
   )
 }
 
-function renderPage() {
+function renderPage(mode: ThemeMode = 'dark') {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -63,7 +62,7 @@ function renderPage() {
 
   return render(
     <QueryClientProvider client={queryClient}>
-      <ThemeProvider theme={theme}>
+      <ThemeProvider theme={createAppTheme(mode)}>
         <MemoryRouter initialEntries={['/curation']}>
           <Routes>
             <Route path="/curation" element={<CurationInventoryPage />} />
@@ -114,7 +113,8 @@ describe('CurationInventoryPage', () => {
             ambiguous: 1,
             not_found: 1,
             invalid_format: 0,
-            conflict: 0, unresolved: 0,
+            conflict: 0,
+            unresolved: 0,
             skipped: 1,
             overridden: 0,
           },
@@ -185,7 +185,7 @@ describe('CurationInventoryPage', () => {
       paused_sessions: 1,
       submitted_sessions: 1,
       rejected_sessions: 1,
-      submitted_last_7_days: 1,
+      submitted_last_7_days: 3,
     },
     applied_filters: listResponse.applied_filters,
   }
@@ -293,16 +293,18 @@ describe('CurationInventoryPage', () => {
     vi.restoreAllMocks()
   })
 
-  it('renders inventory data and navigates into a session workspace route', async () => {
+  it('renders the compact 2-bar queue layout and navigates into a session workspace route', async () => {
     const user = userEvent.setup()
     renderPage()
 
-    expect(await screen.findByText('Curation Inventory')).toBeInTheDocument()
-    expect(await screen.findByText('Total Sessions')).toBeInTheDocument()
-    expect(screen.getByText('across 2 adapters')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Curation Queue' })).toBeInTheDocument()
+    expect(await screen.findByText('12 sessions · 3 submitted this week')).toBeInTheDocument()
+    expect(screen.queryByText('Total Sessions')).not.toBeInTheDocument()
     expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
+    expect(screen.getByText('PMID:123456')).toBeInTheDocument()
     expect(screen.getAllByText('Gene Adapter').length).toBeGreaterThan(0)
     expect(screen.queryByText('Alex Curator')).not.toBeInTheDocument()
+    expect(screen.getByText('5 / 8')).toBeInTheDocument()
     expect(screen.getByText('8 / 10 resolved')).toBeInTheDocument()
 
     await user.click(screen.getByText('Alpha paper'))
@@ -312,12 +314,13 @@ describe('CurationInventoryPage', () => {
     expect(screen.getByTestId('location-state')).toHaveTextContent('"sort_by":"prepared_at"')
   }, 15000) // Initial inventory hydration plus route navigation can exceed the default timeout in the full suite.
 
-  it('re-queries the inventory when filters change', async () => {
-    renderPage()
+  it('re-queries the inventory when status tabs, adapter filter, sort headers, or search change', async () => {
+    const user = userEvent.setup()
+    renderPage('light')
 
     await screen.findByText('Alpha paper')
 
-    fireEvent.click(screen.getByRole('button', { name: /New 4/i }))
+    await user.click(screen.getByRole('button', { name: /New\s*4/i }))
     await waitFor(() => {
       const sessionListCalls = vi
         .mocked(global.fetch)
@@ -328,7 +331,18 @@ describe('CurationInventoryPage', () => {
       expect(sessionListCalls.some((url) => url.includes('status=new'))).toBe(true)
     })
 
-    fireEvent.click(screen.getByRole('button', { name: /Adapter \/ Profile/i }))
+    await user.selectOptions(screen.getByLabelText('Filter by adapter'), 'gene')
+    await waitFor(() => {
+      const sessionListCalls = vi
+        .mocked(global.fetch)
+        .mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.startsWith('/api/curation-workspace/sessions?'))
+
+      expect(sessionListCalls.some((url) => url.includes('adapter_key=gene'))).toBe(true)
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Adapter' }))
     await waitFor(() => {
       const sessionListCalls = vi
         .mocked(global.fetch)
@@ -351,8 +365,6 @@ describe('CurationInventoryPage', () => {
 
       expect(sessionListCalls.some((url) => url.includes('search=beta'))).toBe(true)
     })
-
-    expect(screen.getAllByText('All').length).toBeGreaterThanOrEqual(1)
   }, 25000) // Filter-driven refetches plus MUI interactions can exceed 15s under full-suite load on slower dev hosts.
 
   it('offers no scope toggle or curator filter, and never sends them', async () => {
@@ -407,13 +419,13 @@ describe('CurationInventoryPage', () => {
     })
   })
 
-  it('switches into flow-run mode and expands grouped sessions', async () => {
+  it('switches into flow-run mode from the top header bar and expands grouped sessions', async () => {
     const user = userEvent.setup()
     renderPage()
 
     await screen.findByText('Alpha paper')
 
-    await user.click(screen.getByRole('button', { name: 'By flow run' }))
+    await user.click(screen.getByRole('button', { name: 'Flow runs' }))
 
     expect(await screen.findByText('Flow run flow-1')).toBeInTheDocument()
     expect(
@@ -426,7 +438,49 @@ describe('CurationInventoryPage', () => {
     expect(await screen.findByText('Grouped alpha paper')).toBeInTheDocument()
   }, 15000) // Flow-run regrouping triggers multiple async inventory refetch/render passes that can exceed 5s in CI.
 
-  it('shows stats skeletons while a filtered stats refetch is pending', async () => {
+  it('surfaces a compact inline Retry stats control when stats fail while keeping the table usable', async () => {
+    const user = userEvent.setup()
+    let statsCallCount = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+
+        if (url.startsWith('/api/curation-workspace/sessions/stats')) {
+          statsCallCount += 1
+          if (statsCallCount === 1) {
+            return new Response(JSON.stringify({ detail: 'Stats offline' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          }
+          return jsonResponse(statsResponse)
+        }
+
+        if (url.startsWith('/api/curation-workspace/sessions')) {
+          return jsonResponse(listResponse)
+        }
+
+        if (url === '/api/curation-workspace/views') {
+          return jsonResponse(savedViewResponse)
+        }
+
+        throw new Error(`Unexpected request: ${url}`)
+      })
+    )
+
+    renderPage()
+
+    expect(await screen.findByText('Alpha paper')).toBeInTheDocument()
+    expect(await screen.findByText('Stats unavailable')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retry stats' }))
+
+    expect(await screen.findByText('12 sessions · 3 submitted this week')).toBeInTheDocument()
+  }, 15000)
+
+  it('shows a subtle refresh indicator while a filtered stats refetch is pending', async () => {
     const user = userEvent.setup()
     const pendingStatsResponse = deferredResponse(statsResponse)
     let statsRequestCount = 0
@@ -460,15 +514,17 @@ describe('CurationInventoryPage', () => {
 
     renderPage()
 
-    await screen.findByText('Total Sessions')
-    await user.click(screen.getByRole('button', { name: 'Gene Adapter' }))
+    await screen.findByText('12 sessions · 3 submitted this week')
+    await user.selectOptions(screen.getByLabelText('Filter by adapter'), 'gene')
 
     await waitFor(() => {
-      expect(screen.getAllByTestId('inventory-stats-card-skeleton')).toHaveLength(5)
+      expect(screen.getByLabelText('Refreshing queue')).toBeInTheDocument()
     })
 
     pendingStatsResponse.resolve()
 
-    expect(await screen.findByText('Total Sessions')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.queryByLabelText('Refreshing queue')).not.toBeInTheDocument()
+    })
   }, 15000) // Full-suite refetch timing on slower CI/dev hosts can exceed the default 5s despite the behavior being correct.
 })

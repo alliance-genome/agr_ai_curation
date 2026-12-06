@@ -1,33 +1,35 @@
-import type { ReactNode } from 'react'
-import SearchIcon from '@mui/icons-material/Search'
+import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
+import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
 import {
   Box,
   Button,
-  Chip,
+  ButtonBase,
   CircularProgress,
-  InputAdornment,
-  Paper,
+  FormControl,
+  IconButton,
+  InputBase,
+  Select,
   Stack,
-  TextField,
-  Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
-import type { Theme } from '@mui/material/styles'
 
+import { tactileButtonSx } from '@/components/common/buttonStyles'
 import type {
   CurationSessionStats,
   CurationSessionStatus,
 } from '../types'
 import {
-  getAdapterChipColor,
-  getStatusChipColor,
+  formatNumber,
   getStatusCount,
   getStatusLabel,
+  getStatusVisualTokens,
   STATUS_FILTER_ORDER,
   type InventoryFilterOption,
 } from './inventoryPresentation'
 
-interface CurationInventoryFilterBarProps {
+const MULTI_ADAPTER_SENTINEL = '__multiple_adapters__'
+
+export interface CurationInventoryFilterBarProps {
   statuses: CurationSessionStatus[]
   adapterKeys: string[]
   searchInput: string
@@ -36,114 +38,10 @@ interface CurationInventoryFilterBarProps {
   isRefreshing: boolean
   onToggleStatus: (status: CurationSessionStatus) => void
   onClearStatuses: () => void
-  onToggleAdapterKey: (adapterKey: string) => void
-  onClearAdapterKeys: () => void
+  onSelectAdapterKey: (adapterKey: string | null) => void
   onSearchChange: (value: string) => void
   onClearAllFilters: () => void
   hasActiveFilters: boolean
-  queueActions?: ReactNode
-}
-
-interface ChipGroupProps {
-  label: string
-  options: InventoryFilterOption[]
-  selectedKeys: string[]
-  onToggle: (key: string) => void
-  onClear: () => void
-}
-
-type StatusChipPaletteKey = 'primary' | 'info' | 'success' | 'warning' | 'error'
-
-const LIGHT_OUTLINED_STATUS_CHIP_COLORS: Partial<Record<CurationSessionStatus, StatusChipPaletteKey>> = {
-  new: 'primary',
-  in_progress: 'warning',
-  ready_for_submission: 'info',
-  submitted: 'success',
-  rejected: 'error',
-}
-
-const LIGHT_OUTLINED_STATUS_COLOR_OVERRIDES: Partial<Record<CurationSessionStatus, string>> = {
-  in_progress: '#92400e',
-}
-
-function getLightOutlinedStatusChipSx(
-  theme: Theme,
-  status: CurationSessionStatus,
-  selected: boolean
-) {
-  if (selected || theme.palette.mode !== 'light') {
-    return undefined
-  }
-
-  const paletteKey = LIGHT_OUTLINED_STATUS_CHIP_COLORS[status]
-  if (!paletteKey) {
-    return undefined
-  }
-
-  const color = LIGHT_OUTLINED_STATUS_COLOR_OVERRIDES[status] ?? theme.palette[paletteKey].dark
-  return {
-    color,
-    borderColor: alpha(color, 0.72),
-    '&:hover': {
-      backgroundColor: alpha(color, 0.08),
-      borderColor: color,
-    },
-  }
-}
-
-function FilterChipGroup({
-  label,
-  options,
-  selectedKeys,
-  onToggle,
-  onClear,
-}: ChipGroupProps) {
-  if (options.length === 0) {
-    return null
-  }
-
-  return (
-    <Stack spacing={1}>
-      <Stack
-        direction="row"
-        spacing={1}
-        sx={{
-          alignItems: "center",
-          flexWrap: "wrap"
-        }}>
-        <Typography
-          variant="body2"
-          sx={{
-            color: "text.secondary",
-            minWidth: 72
-          }}>
-          {label}
-        </Typography>
-        <Chip
-          clickable
-          color="default"
-          label="All"
-          onClick={onClear}
-          size="small"
-          variant={selectedKeys.length === 0 ? 'filled' : 'outlined'}
-        />
-        {options.map((option) => {
-          const selected = selectedKeys.includes(option.key)
-          return (
-            <Chip
-              key={option.key}
-              clickable
-              color={getAdapterChipColor({ color_token: option.colorToken, metadata: {} })}
-              label={option.label}
-              onClick={() => onToggle(option.key)}
-              size="small"
-              variant={selected ? 'filled' : 'outlined'}
-            />
-          )
-        })}
-      </Stack>
-    </Stack>
-  );
 }
 
 export default function CurationInventoryFilterBar({
@@ -155,142 +53,344 @@ export default function CurationInventoryFilterBar({
   isRefreshing,
   onToggleStatus,
   onClearStatuses,
-  onToggleAdapterKey,
-  onClearAdapterKeys,
+  onSelectAdapterKey,
   onSearchChange,
   onClearAllFilters,
   hasActiveFilters,
-  queueActions,
 }: CurationInventoryFilterBarProps) {
   const theme = useTheme()
+  const isDark = theme.palette.mode === 'dark'
+
+  const visibleStatuses = STATUS_FILTER_ORDER.filter(
+    (status) =>
+      status !== 'paused' ||
+      (stats?.paused_sessions ?? 0) > 0 ||
+      statuses.includes('paused')
+  )
+
+  const adapterSelectValue =
+    adapterKeys.length === 0
+      ? ''
+      : adapterKeys.length === 1
+        ? adapterKeys[0]
+        : MULTI_ADAPTER_SENTINEL
+
+  const allSelected = statuses.length === 0
+  const activeTabColor = isDark ? theme.palette.primary.light : theme.palette.primary.dark
 
   return (
-    <Paper variant="outlined" sx={{ p: 2.5 }}>
-      <Stack spacing={2}>
-        <Stack
-          direction={{ xs: 'column', xl: 'row' }}
-          spacing={2}
+    <Box
+      data-testid="curation-inventory-filter-bar"
+      sx={{
+        minHeight: 42,
+        px: 2,
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        columnGap: 2,
+        rowGap: 0.75,
+        borderBottom: '1px solid',
+        borderBottomColor: 'divider',
+        backgroundColor: isDark
+          ? alpha(theme.palette.common.white, 0.025)
+          : alpha(theme.palette.primary.main, 0.025),
+      }}
+    >
+      {/* Left: Interactive underlined status filter tabs carrying live counts */}
+      <Box
+        aria-label="Filter sessions by status"
+        role="group"
+        sx={{
+          display: 'flex',
+          alignItems: 'stretch',
+          alignSelf: 'stretch',
+          flexWrap: 'wrap',
+          columnGap: 1.5,
+          rowGap: 0.25,
+          minHeight: 42,
+        }}
+      >
+        <ButtonBase
+          aria-pressed={allSelected}
+          onClick={onClearStatuses}
           sx={{
-            alignItems: { xs: 'stretch', xl: 'flex-start' },
-            justifyContent: "space-between"
-          }}>
-          <Stack spacing={1.5} sx={{ flex: 1 }}>
-            <Stack spacing={1}>
-              <Stack
-                direction="row"
-                spacing={1}
-                sx={{
-                  alignItems: "center",
-                  flexWrap: "wrap"
-                }}>
-                <Typography
-                  variant="body2"
-                  sx={{
-                    color: "text.secondary",
-                    minWidth: 72
-                  }}>
-                  Status
-                </Typography>
-                <Chip
-                  clickable
-                  color="default"
-                  label={`All${typeof stats?.total_sessions === 'number' ? ` ${stats.total_sessions}` : ''}`}
-                  onClick={onClearStatuses}
-                  size="small"
-                  variant={statuses.length === 0 ? 'filled' : 'outlined'}
-                />
-                {STATUS_FILTER_ORDER.map((status) => {
-                  const selected = statuses.includes(status)
-                  const count = getStatusCount(status, stats)
-                  return (
-                    <Chip
-                      key={status}
-                      clickable
-                      color={getStatusChipColor(status)}
-                      label={`${getStatusLabel(status)}${typeof count === 'number' ? ` ${count}` : ''}`}
-                      onClick={() => onToggleStatus(status)}
-                      size="small"
-                      sx={getLightOutlinedStatusChipSx(theme, status, selected)}
-                      variant={selected ? 'filled' : 'outlined'}
-                    />
-                  )
-                })}
-                {statuses.length > 0 && (
-                  <Button color="inherit" onClick={onClearStatuses} size="small">
-                    Clear
-                  </Button>
-                )}
-              </Stack>
-            </Stack>
-
-            <FilterChipGroup
-              label="Adapters"
-              onClear={onClearAdapterKeys}
-              onToggle={onToggleAdapterKey}
-              options={adapterOptions}
-              selectedKeys={adapterKeys}
-            />
-          </Stack>
-
-          <Stack
-            direction={{ xs: 'column', sm: 'row' }}
-            spacing={1.5}
-            sx={{
-              alignItems: { xs: 'stretch', sm: 'center' },
-              minWidth: { xl: 340 }
-            }}>
-            <TextField
-              fullWidth
-              label="Search sessions"
-              onChange={(event) => onSearchChange(event.target.value)}
-              placeholder="Title, PMID, DOI, or notes"
-              size="small"
-              value={searchInput}
-              slotProps={{
-                input: {
-                  startAdornment: (
-                    <InputAdornment position="start">
-                      <SearchIcon fontSize="small" />
-                    </InputAdornment>
-                  ),
-                }
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 0.625,
+            minHeight: 42,
+            px: 0.25,
+            fontSize: '0.75rem',
+            fontWeight: allSelected ? 600 : 500,
+            color: allSelected ? activeTabColor : 'text.secondary',
+            borderBottom: '2px solid',
+            borderBottomColor: allSelected ? 'primary.main' : 'transparent',
+            whiteSpace: 'nowrap',
+            transition: 'color 150ms ease, border-color 150ms ease',
+            '&:hover': {
+              color: allSelected ? activeTabColor : 'text.primary',
+            },
+            '&:focus-visible': {
+              outline: `2px solid ${theme.palette.primary.main}`,
+              outlineOffset: -2,
+            },
+          }}
+        >
+          <span>All</span>
+          {typeof stats?.total_sessions === 'number' && (
+            <Box
+              component="span"
+              sx={{
+                fontFamily: theme.typography.monoFontFamily,
+                fontSize: '0.6875rem',
+                fontWeight: 500,
+                lineHeight: 1.3,
+                px: 0.625,
+                py: 0.125,
+                borderRadius: 999,
+                backgroundColor: allSelected
+                  ? alpha(theme.palette.primary.main, isDark ? 0.2 : 0.12)
+                  : alpha(theme.palette.text.primary, isDark ? 0.08 : 0.06),
+                color: allSelected
+                  ? (isDark ? theme.palette.primary.light : theme.palette.primary.dark)
+                  : 'text.secondary',
               }}
-            />
-            {hasActiveFilters && (
-              <Button onClick={onClearAllFilters} variant="outlined">
-                Clear filters
-              </Button>
-            )}
-          </Stack>
-        </Stack>
-
-        <Stack
-          direction={{ xs: 'column', sm: 'row' }}
-          spacing={1}
-          sx={{
-            alignItems: { xs: 'flex-start', sm: 'center' },
-            justifyContent: "space-between"
-          }}>
-          <Stack direction="row" spacing={1} sx={{
-            alignItems: "center"
-          }}>
-            {isRefreshing && <CircularProgress size={14} />}
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>
-              {isRefreshing
-                ? 'Refreshing inventory results...'
-                : 'Status counts stay in sync with the current non-status filters.'}
-            </Typography>
-          </Stack>
-          <Box sx={{ display: 'flex', gap: 1 }}>
-            <Box data-testid="curation-saved-views-slot" />
-            <Box data-testid="curation-queue-actions-slot">
-              {queueActions}
+            >
+              {formatNumber(stats.total_sessions)}
             </Box>
-          </Box>
-        </Stack>
+          )}
+        </ButtonBase>
+
+        {visibleStatuses.map((status) => {
+          const selected = statuses.includes(status)
+          const count = getStatusCount(status, stats)
+          const statusTokens = getStatusVisualTokens(theme, status)
+
+          return (
+            <ButtonBase
+              aria-pressed={selected}
+              key={status}
+              onClick={() => onToggleStatus(status)}
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 0.625,
+                minHeight: 42,
+                px: 0.25,
+                fontSize: '0.75rem',
+                fontWeight: selected ? 600 : 500,
+                color: selected ? activeTabColor : 'text.secondary',
+                borderBottom: '2px solid',
+                borderBottomColor: selected ? 'primary.main' : 'transparent',
+                whiteSpace: 'nowrap',
+                transition: 'color 150ms ease, border-color 150ms ease',
+                '&:hover': {
+                  color: selected ? activeTabColor : 'text.primary',
+                },
+                '&:focus-visible': {
+                  outline: `2px solid ${theme.palette.primary.main}`,
+                  outlineOffset: -2,
+                },
+              }}
+            >
+              <Box
+                aria-hidden
+                component="span"
+                sx={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  backgroundColor: statusTokens.dotColor,
+                  flexShrink: 0,
+                }}
+              />
+              <span>{getStatusLabel(status)}</span>
+              {typeof count === 'number' && (
+                <Box
+                  component="span"
+                  sx={{
+                    fontFamily: theme.typography.monoFontFamily,
+                    fontSize: '0.6875rem',
+                    fontWeight: 500,
+                    lineHeight: 1.3,
+                    px: 0.625,
+                    py: 0.125,
+                    borderRadius: 999,
+                    backgroundColor: selected
+                      ? alpha(theme.palette.primary.main, isDark ? 0.2 : 0.12)
+                      : alpha(theme.palette.text.primary, isDark ? 0.08 : 0.06),
+                    color: selected
+                      ? (isDark ? theme.palette.primary.light : theme.palette.primary.dark)
+                      : 'text.secondary',
+                  }}
+                >
+                  {formatNumber(count)}
+                </Box>
+              )}
+            </ButtonBase>
+          )
+        })}
+      </Box>
+
+      {/* Right: Adapter picker + compact search + Clear filters + subtle refresh spinner */}
+      <Stack
+        direction="row"
+        spacing={1}
+        useFlexGap
+        sx={{
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          py: 0.75,
+        }}
+      >
+        {isRefreshing && (
+          <CircularProgress
+            aria-label="Refreshing queue"
+            size={14}
+            sx={{ color: 'text.secondary', flexShrink: 0 }}
+          />
+        )}
+
+        <FormControl size="small" sx={{ minWidth: 136, maxWidth: 196 }}>
+          <Select
+            native
+            disabled={adapterOptions.length === 0 && adapterKeys.length === 0}
+            inputProps={{
+              'aria-label': 'Filter by adapter',
+              'data-testid': 'adapter-filter-select',
+            }}
+            onChange={(event) => {
+              const nextValue = event.target.value
+              if (!nextValue) {
+                onSelectAdapterKey(null)
+                return
+              }
+              if (nextValue !== MULTI_ADAPTER_SENTINEL) {
+                onSelectAdapterKey(nextValue)
+              }
+            }}
+            sx={{
+              height: 30,
+              borderRadius: '6px',
+              fontSize: '0.75rem',
+              fontWeight: 500,
+              backgroundColor: theme.palette.background.paper,
+              '& .MuiOutlinedInput-notchedOutline': {
+                borderColor: adapterKeys.length > 0
+                  ? alpha(theme.palette.primary.main, 0.5)
+                  : theme.palette.divider,
+              },
+              '&:hover .MuiOutlinedInput-notchedOutline': {
+                borderColor: alpha(theme.palette.primary.main, 0.55),
+              },
+              '&.Mui-focused .MuiOutlinedInput-notchedOutline': {
+                borderColor: theme.palette.primary.main,
+                borderWidth: 1,
+              },
+              '& .MuiNativeSelect-select': {
+                py: 0,
+                pl: 1.25,
+                pr: 3.25,
+                lineHeight: '28px',
+                fontSize: '0.75rem',
+                '&:focus-visible': {
+                  outline: `2px solid ${theme.palette.primary.main}`,
+                  outlineOffset: 2,
+                  borderRadius: '6px',
+                },
+              },
+            }}
+            value={adapterSelectValue}
+          >
+            <option value="">All adapters</option>
+            {adapterKeys.length > 1 && (
+              <option value={MULTI_ADAPTER_SENTINEL}>
+                {`${adapterKeys.length} adapters`}
+              </option>
+            )}
+            {adapterOptions.map((option) => (
+              <option key={option.key} value={option.key}>
+                {option.label}
+              </option>
+            ))}
+          </Select>
+        </FormControl>
+
+        <Box
+          sx={{
+            position: 'relative',
+            display: 'inline-flex',
+            alignItems: 'center',
+            width: { xs: '100%', sm: 224, md: 248 },
+            height: 30,
+            borderRadius: '6px',
+            border: '1px solid',
+            borderColor: searchInput.trim()
+              ? alpha(theme.palette.primary.main, 0.5)
+              : theme.palette.divider,
+            backgroundColor: theme.palette.background.paper,
+            px: 1,
+            gap: 0.75,
+            transition: 'border-color 150ms ease',
+            '&:hover': {
+              borderColor: alpha(theme.palette.primary.main, 0.5),
+            },
+            '&:focus-within': {
+              borderColor: theme.palette.primary.main,
+              outline: `2px solid ${alpha(theme.palette.primary.main, 0.25)}`,
+              outlineOffset: 0,
+            },
+          }}
+        >
+          <SearchRoundedIcon sx={{ fontSize: 16, color: 'text.secondary', flexShrink: 0 }} />
+          <InputBase
+            inputProps={{
+              'aria-label': 'Search sessions',
+            }}
+            onChange={(event) => onSearchChange(event.target.value)}
+            placeholder="Filter paper, PMID, AGRKB..."
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: '0.75rem',
+              '& input': {
+                p: 0,
+                lineHeight: '28px',
+              },
+            }}
+            value={searchInput}
+          />
+          {searchInput && (
+            <IconButton
+              aria-label="Clear search"
+              onClick={() => onSearchChange('')}
+              size="small"
+              sx={{
+                width: 24,
+                height: 24,
+                p: 0,
+                color: 'text.secondary',
+                '&:hover': {
+                  color: 'text.primary',
+                },
+              }}
+            >
+              <CloseRoundedIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+          )}
+        </Box>
+
+        {hasActiveFilters && (
+          <Button
+            onClick={onClearAllFilters}
+            size="small"
+            sx={tactileButtonSx}
+            variant="outlined"
+          >
+            Clear filters
+          </Button>
+        )}
       </Stack>
-    </Paper>
-  );
+    </Box>
+  )
 }

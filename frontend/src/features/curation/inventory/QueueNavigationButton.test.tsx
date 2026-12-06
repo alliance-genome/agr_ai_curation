@@ -1,16 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { ThemeProvider, createTheme } from '@mui/material/styles'
+import { ThemeProvider } from '@mui/material/styles'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { createAppTheme } from '@/theme'
 import type { CurationQueueNavigationRequest, CurationQueueNavigationState } from '../services/curationQueueNavigationService'
 import type { CurationNextSessionResponse, CurationSessionFilters, CurationSessionSummary } from '../types'
-import QueueNavigationButton from './QueueNavigationButton'
+import QueueNavigationButton, { type QueueNavigationNotice } from './QueueNavigationButton'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
-const theme = createTheme()
+const theme = createAppTheme('dark')
 
 const queueFilters: CurationSessionFilters = {
   statuses: ['in_progress'],
@@ -96,7 +97,7 @@ function WorkspaceDestination() {
   )
 }
 
-function renderButton() {
+function renderButton(onStatusNotice?: (notice: QueueNavigationNotice | null) => void) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -114,7 +115,15 @@ function renderButton() {
       <ThemeProvider theme={theme}>
         <MemoryRouter initialEntries={['/curation']}>
           <Routes>
-            <Route path="/curation" element={<QueueNavigationButton request={queueRequest} />} />
+            <Route
+              path="/curation"
+              element={
+                <QueueNavigationButton
+                  onStatusNotice={onStatusNotice}
+                  request={queueRequest}
+                />
+              }
+            />
             <Route path="/curation/:sessionId" element={<WorkspaceDestination />} />
           </Routes>
         </MemoryRouter>
@@ -151,7 +160,7 @@ describe('QueueNavigationButton', () => {
 
     renderButton()
 
-    await user.click(screen.getByRole('button', { name: /next unreviewed/i }))
+    await user.click(screen.getByRole('button', { name: /next in queue/i }))
 
     expect(await screen.findByText('Workspace route for session-2')).toBeInTheDocument()
     expect(screen.getByTestId('location-state')).toHaveTextContent('"position":1')
@@ -183,10 +192,40 @@ describe('QueueNavigationButton', () => {
 
     renderButton()
 
-    const button = screen.getByRole('button', { name: /next unreviewed/i })
+    const button = screen.getByRole('button', { name: /next in queue/i })
     await user.click(button)
 
     expect(await screen.findByText('No more sessions match the current queue.')).toBeInTheDocument()
+    expect(button).toBeDisabled()
+  })
+
+  it('delegates status notices to onStatusNotice when provided', async () => {
+    const user = userEvent.setup()
+    const onStatusNotice = vi.fn()
+    const response: CurationNextSessionResponse = {
+      session: null,
+      queue_context: {
+        filters: queueFilters,
+        sort_by: 'prepared_at',
+        sort_direction: 'desc',
+        total_sessions: 0,
+      },
+    }
+
+    vi.mocked(global.fetch).mockResolvedValue(jsonResponse(response))
+
+    renderButton(onStatusNotice)
+
+    const button = screen.getByRole('button', { name: /next in queue/i })
+    await user.click(button)
+
+    await waitFor(() => {
+      expect(onStatusNotice).toHaveBeenCalledWith({
+        severity: 'info',
+        message: 'No more sessions match the current queue.',
+      })
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(button).toBeDisabled()
   })
 })

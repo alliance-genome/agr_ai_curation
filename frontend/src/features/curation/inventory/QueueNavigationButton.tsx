@@ -9,26 +9,39 @@ import {
   useCurationNextSessionMutation,
 } from '../services/curationQueueNavigationService'
 
+export interface QueueNavigationNotice {
+  severity: 'info' | 'error'
+  message: string
+}
+
 interface QueueNavigationButtonProps {
   request: CurationQueueNavigationRequest
+  onStatusNotice?: (notice: QueueNavigationNotice | null) => void
 }
 
 export default function QueueNavigationButton({
   request,
+  onStatusNotice,
 }: QueueNavigationButtonProps) {
   const navigate = useNavigate()
   const nextSessionMutation = useCurationNextSessionMutation()
-  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [notice, setNotice] = useState<QueueNavigationNotice | null>(null)
   const [isQueueExhausted, setIsQueueExhausted] = useState(false)
   const requestKey = useMemo(() => JSON.stringify(request), [request])
 
   useEffect(() => {
-    setStatusMessage(null)
+    setNotice(null)
     setIsQueueExhausted(false)
-  }, [requestKey])
+    onStatusNotice?.(null)
+  }, [requestKey, onStatusNotice])
+
+  function updateNotice(nextNotice: QueueNavigationNotice | null) {
+    setNotice(nextNotice)
+    onStatusNotice?.(nextNotice)
+  }
 
   async function handleNavigateToNextSession() {
-    setStatusMessage(null)
+    updateNotice(null)
 
     try {
       const response = await nextSessionMutation.mutateAsync({
@@ -38,7 +51,10 @@ export default function QueueNavigationButton({
 
       if (!response.session) {
         setIsQueueExhausted(true)
-        setStatusMessage('No more sessions match the current queue.')
+        updateNotice({
+          severity: 'info',
+          message: 'No more sessions match the current queue.',
+        })
         return
       }
 
@@ -46,33 +62,55 @@ export default function QueueNavigationButton({
         state: buildCurationQueueNavigationStateFromContext(response.queue_context),
       })
     } catch (error) {
-      setStatusMessage(
-        error instanceof Error ? error.message : 'Unable to load the next session.',
-      )
+      updateNotice({
+        severity: 'error',
+        message: error instanceof Error ? error.message : 'Unable to load the next session.',
+      })
     }
   }
 
   const isLoading = nextSessionMutation.isPending
 
+  const button = (
+    <Button
+      color="primary"
+      disabled={isLoading || isQueueExhausted}
+      endIcon={
+        isLoading
+          ? <CircularProgress color="inherit" size={14} />
+          : <NavigateNextRoundedIcon sx={{ fontSize: 18 }} />
+      }
+      onClick={() => {
+        void handleNavigateToNextSession()
+      }}
+      size="small"
+      sx={{
+        height: 30,
+        minHeight: 30,
+        px: 1.5,
+        borderRadius: '6px',
+        fontSize: '0.75rem',
+        fontWeight: 500,
+        whiteSpace: 'nowrap',
+      }}
+      variant="contained"
+    >
+      Next in queue
+    </Button>
+  )
+
+  if (onStatusNotice) {
+    return button
+  }
+
   return (
-    <Stack spacing={1} sx={{
-      alignItems: { xs: 'stretch', sm: 'flex-end' }
-    }}>
-      <Button
-        disabled={isLoading || isQueueExhausted}
-        onClick={() => {
-          void handleNavigateToNextSession()
-        }}
-        startIcon={isLoading ? <CircularProgress color="inherit" size={16} /> : <NavigateNextRoundedIcon />}
-        variant="contained"
-      >
-        Next unreviewed
-      </Button>
-      {statusMessage ? (
-        <Alert severity={isQueueExhausted ? 'info' : 'error'} sx={{ py: 0 }}>
-          {statusMessage}
+    <Stack spacing={0.75} sx={{ alignItems: { xs: 'stretch', sm: 'flex-end' } }}>
+      {button}
+      {notice ? (
+        <Alert severity={notice.severity} sx={{ py: 0 }}>
+          {notice.message}
         </Alert>
       ) : null}
     </Stack>
-  );
+  )
 }

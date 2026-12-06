@@ -1,9 +1,9 @@
-import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
-import KeyboardArrowRightIcon from '@mui/icons-material/KeyboardArrowRight'
+import KeyboardArrowDownRoundedIcon from '@mui/icons-material/KeyboardArrowDownRounded'
+import KeyboardArrowRightRoundedIcon from '@mui/icons-material/KeyboardArrowRightRounded'
 import {
   Alert,
+  Box,
   Button,
-  Chip,
   CircularProgress,
   Pagination,
   Stack,
@@ -11,6 +11,7 @@ import {
   TableRow,
   Typography,
 } from '@mui/material'
+import { useTheme } from '@mui/material/styles'
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 
 import type {
@@ -19,7 +20,7 @@ import type {
   CurationSessionFilters,
   CurationSessionSummary,
 } from '../types'
-import { formatSessionDate } from './inventoryPresentation'
+import { formatNumber, formatSessionDate } from './inventoryPresentation'
 import {
   buildCurationFlowRunSessionsQueryParams,
   useCurationFlowRunSessions,
@@ -65,6 +66,7 @@ export default function BatchGroupRow({
   pageSize = 25,
   renderSessionRow,
 }: BatchGroupRowProps) {
+  const theme = useTheme()
   const [expanded, setExpanded] = useState(false)
   const [page, setPage] = useState(1)
   const pagingContextKey = buildFlowRunPagingContextKey(flowRun.flow_run_id, filters, pageSize)
@@ -107,6 +109,7 @@ export default function BatchGroupRow({
   return (
     <Fragment>
       <TableRow
+        aria-expanded={expanded}
         hover
         onClick={toggleExpanded}
         onKeyDown={(event) => {
@@ -121,6 +124,12 @@ export default function BatchGroupRow({
           cursor: 'pointer',
           '& td': {
             borderBottomColor: 'divider',
+            py: 1.125,
+            px: 1.75,
+          },
+          '&:focus-visible': {
+            outline: `2px solid ${theme.palette.primary.main}`,
+            outlineOffset: -2,
           },
         }}
         tabIndex={0}
@@ -128,34 +137,49 @@ export default function BatchGroupRow({
         <TableCell colSpan={colSpan}>
           <Stack
             direction={{ xs: 'column', md: 'row' }}
-            spacing={1.5}
+            spacing={1}
             sx={{
               alignItems: { xs: 'flex-start', md: 'center' },
-              justifyContent: "space-between"
-            }}>
+              justifyContent: 'space-between',
+            }}
+          >
             <Stack
               direction="row"
-              spacing={1.5}
+              spacing={1}
+              useFlexGap
               sx={{
-                alignItems: "center",
-                flexWrap: "wrap"
-              }}>
+                alignItems: 'center',
+                flexWrap: 'wrap',
+              }}
+            >
               {expanded ? (
-                <KeyboardArrowDownIcon color="action" />
+                <KeyboardArrowDownRoundedIcon sx={{ fontSize: 18, color: 'text.secondary' }} />
               ) : (
-                <KeyboardArrowRightIcon color="action" />
+                <KeyboardArrowRightRoundedIcon sx={{ fontSize: 18, color: 'text.secondary' }} />
               )}
-              <Typography sx={{ fontWeight: 600 }} variant="body2">
+              <Typography sx={{ fontSize: '0.8125rem', fontWeight: 600 }}>
                 {`Flow run ${flowRunLabel}`}
               </Typography>
-              <Chip label={`${flowRun.session_count} sessions`} size="small" variant="outlined" />
-              <Chip label={`${flowRun.reviewed_count} reviewed`} size="small" variant="outlined" />
-              <Chip label={`${flowRun.pending_count} pending`} size="small" variant="outlined" />
-              <Chip label={`${flowRun.submitted_count} submitted`} size="small" variant="outlined" />
+              <Stack
+                direction="row"
+                spacing={0.75}
+                sx={{
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  color: 'text.secondary',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <Box component="span">{`${formatNumber(flowRun.session_count)} sessions`}</Box>
+                <Box aria-hidden component="span">·</Box>
+                <Box component="span">{`${formatNumber(flowRun.reviewed_count)} reviewed`}</Box>
+                <Box aria-hidden component="span">·</Box>
+                <Box component="span">{`${formatNumber(flowRun.pending_count)} pending`}</Box>
+                <Box aria-hidden component="span">·</Box>
+                <Box component="span">{`${formatNumber(flowRun.submitted_count)} submitted`}</Box>
+              </Stack>
             </Stack>
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>
+            <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
               {flowRun.last_activity_at
                 ? `Last activity ${formatSessionDate(flowRun.last_activity_at)}`
                 : 'No activity yet'}
@@ -188,13 +212,12 @@ export default function BatchGroupRow({
               direction="row"
               spacing={1.5}
               sx={{
-                alignItems: "center",
-                justifyContent: "center"
-              }}>
-              <CircularProgress size={18} />
-              <Typography variant="body2" sx={{
-                color: "text.secondary"
-              }}>
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <CircularProgress size={16} />
+              <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                 Loading flow-run sessions...
               </Typography>
             </Stack>
@@ -210,9 +233,7 @@ export default function BatchGroupRow({
       {expanded && !errorMessage && !sessionsQuery.isLoading && sessions.length === 0 && (
         <TableRow>
           <TableCell colSpan={colSpan} sx={{ py: 3 }}>
-            <Typography variant="body2" sx={{
-              color: "text.secondary"
-            }}>
+            <Typography variant="body2" sx={{ color: 'text.secondary' }}>
               No sessions matched this flow run.
             </Typography>
           </TableCell>
@@ -227,11 +248,10 @@ export default function BatchGroupRow({
               spacing={1.5}
               sx={{
                 alignItems: { xs: 'stretch', md: 'center' },
-                justifyContent: "space-between"
-              }}>
-              <Typography variant="caption" sx={{
-                color: "text.secondary"
-              }}>
+                justifyContent: 'space-between',
+              }}
+            >
+              <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                 {renderRangeLabel(pageInfo)}
               </Typography>
               <Pagination
@@ -246,5 +266,5 @@ export default function BatchGroupRow({
         </TableRow>
       )}
     </Fragment>
-  );
+  )
 }

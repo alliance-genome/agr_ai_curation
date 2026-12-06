@@ -1,12 +1,11 @@
+import ChevronRightRoundedIcon from '@mui/icons-material/ChevronRightRounded'
 import {
   Alert,
   Box,
   Button,
-  Chip,
   FormControl,
   MenuItem,
   Pagination,
-  Paper,
   Select,
   Stack,
   Table,
@@ -16,13 +15,12 @@ import {
   TableHead,
   TableRow,
   TableSortLabel,
-  ToggleButton,
-  ToggleButtonGroup,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
-import { useState } from 'react'
 
+import { tactileButtonSx } from '@/components/common/buttonStyles'
 import type {
   CurationPageInfo,
   CurationSessionFilters,
@@ -33,35 +31,24 @@ import type {
 import BatchGroupRow from './BatchGroupRow'
 import { useCurationFlowRunList } from './curationInventoryService'
 import {
-  formatLastWorkedAt,
-  formatSessionDate,
-  getAdapterChipColor,
+  formatNumber,
+  formatRelativeTimestamp,
+  formatSessionTimestamp,
   getAdapterLabel,
+  getAdapterTagTokens,
+  getDocumentIdentifierLine,
   getEvidenceLabel,
   getEvidenceTone,
-  getStatusChipColor,
   getStatusLabel,
+  getStatusVisualTokens,
+  getValidationBuckets,
   getValidationLabel,
   getValidationSegmentStyles,
 } from './inventoryPresentation'
 
-const COLUMN_COUNT = 8
+const COLUMN_COUNT = 6
 
-type InventoryViewMode = 'sessions' | 'flow_runs'
-
-const COLUMN_HEADERS: Array<{
-  field: CurationSessionSortField
-  label: string
-}> = [
-  { field: 'status', label: 'Status' },
-  { field: 'document_title', label: 'Paper' },
-  { field: 'adapter', label: 'Adapter / Profile' },
-  { field: 'candidate_count', label: 'Objects' },
-  { field: 'validation', label: 'Validation' },
-  { field: 'evidence', label: 'Evidence' },
-  { field: 'prepared_at', label: 'Prepared' },
-  { field: 'last_worked_at', label: 'Last Worked' },
-]
+export type InventoryViewMode = 'sessions' | 'flow_runs'
 
 interface CurationInventoryTableProps {
   filters: CurationSessionFilters
@@ -69,6 +56,7 @@ interface CurationInventoryTableProps {
   pageInfo?: CurationPageInfo
   sortBy: CurationSessionSortField
   sortDirection: CurationSortDirection
+  viewMode?: InventoryViewMode
   hasActiveFilters: boolean
   isLoading: boolean
   isRefreshing: boolean
@@ -83,10 +71,13 @@ interface CurationInventoryTableProps {
 
 interface SortableHeaderProps {
   active: boolean
+  align?: 'left' | 'right'
+  defaultDirection?: CurationSortDirection
   direction: CurationSortDirection
   field: CurationSessionSortField
   label: string
   onSortChange: (field: CurationSessionSortField) => void
+  width?: number
 }
 
 interface SessionTableRowProps {
@@ -97,28 +88,29 @@ interface SessionTableRowProps {
 
 function SortableHeader({
   active,
+  align = 'left',
+  defaultDirection = 'asc',
   direction,
   field,
   label,
   onSortChange,
+  width,
 }: SortableHeaderProps) {
   return (
-    <TableCell sortDirection={active ? direction : false}>
+    <TableCell
+      align={align}
+      sortDirection={active ? direction : false}
+      sx={{ width }}
+    >
       <TableSortLabel
         active={active}
-        direction={active ? direction : 'asc'}
+        direction={active ? direction : defaultDirection}
         onClick={() => onSortChange(field)}
       >
         {label}
       </TableSortLabel>
     </TableCell>
   )
-}
-
-function renderObjectReviewSummary(session: CurationSessionSummary): string {
-  const hiddenCount = session.progress.hidden_candidates ?? 0
-  const reviewedLabel = `${session.progress.reviewed_candidates} reviewed`
-  return hiddenCount > 0 ? `${reviewedLabel} · ${hiddenCount} hidden` : reviewedLabel
 }
 
 function renderRangeLabel(pageInfo?: CurationPageInfo): string {
@@ -129,16 +121,53 @@ function renderRangeLabel(pageInfo?: CurationPageInfo): string {
   const start = (pageInfo.page - 1) * pageInfo.page_size + 1
   const end = Math.min(pageInfo.page * pageInfo.page_size, pageInfo.total_items)
 
-  return `Showing ${start}-${end} of ${pageInfo.total_items} sessions`
+  return `Showing ${formatNumber(start)}-${formatNumber(end)} of ${formatNumber(pageInfo.total_items)} sessions`
 }
 
 function renderFlowRunRangeLabel(flowRunCount: number): string {
-  return `Showing ${flowRunCount} flow runs`
+  return `Showing ${formatNumber(flowRunCount)} ${flowRunCount === 1 ? 'flow run' : 'flow runs'}`
+}
+
+function buildChecksEvidenceTooltip(session: CurationSessionSummary): string {
+  const buckets = getValidationBuckets(session.validation)
+  const checksSummary = session.validation
+    ? session.validation.state === 'completed' || session.validation.state === 'stale'
+      ? `${buckets.success} valid, ${buckets.warning} warnings, ${buckets.error} errors${buckets.neutral > 0 ? `, ${buckets.neutral} skipped` : ''}`
+      : getValidationLabel(session.validation)
+    : 'Not checked'
+
+  const evidenceSummary = session.evidence
+    ? `${session.evidence.resolved_anchor_count} of ${session.evidence.total_anchor_count} anchors resolved (${session.evidence.viewer_highlightable_anchor_count} highlightable)`
+    : 'No evidence anchors'
+
+  return `Checks: ${checksSummary} · Evidence: ${evidenceSummary}`
 }
 
 function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRowProps) {
   const theme = useTheme()
+  const isDark = theme.palette.mode === 'dark'
+  const statusTokens = getStatusVisualTokens(theme, session.status)
+  const adapterTokens = getAdapterTagTokens(theme, session.adapter)
   const validationSegments = getValidationSegmentStyles(theme, session.validation)
+
+  const reviewedCount = session.progress.reviewed_candidates
+  const totalCount = session.progress.total_candidates
+  const hiddenCount = session.progress.hidden_candidates ?? 0
+  const progressPercent = totalCount > 0
+    ? Math.min(100, Math.round((reviewedCount / totalCount) * 100))
+    : 0
+  const progressTooltip = `${reviewedCount} of ${totalCount} reviewed${hiddenCount > 0 ? ` · ${hiddenCount} hidden` : ''}`
+
+  const identifierLine = getDocumentIdentifierLine(session, { nested })
+  const relativeUpdated = formatRelativeTimestamp(session.last_worked_at)
+  const updatedTooltip = (
+    <Stack spacing={0.25}>
+      <Box component="span">{`Prepared: ${formatSessionTimestamp(session.prepared_at)}`}</Box>
+      <Box component="span">
+        {`Last worked: ${session.last_worked_at ? formatSessionTimestamp(session.last_worked_at) : 'Not started'}`}
+      </Box>
+    </Stack>
+  )
 
   return (
     <TableRow
@@ -153,112 +182,257 @@ function SessionTableRow({ nested = false, onRowClick, session }: SessionTableRo
       }}
       role="button"
       sx={{
-        backgroundColor: nested ? alpha(theme.palette.info.main, 0.04) : undefined,
+        backgroundColor: nested ? alpha(theme.palette.info.main, isDark ? 0.06 : 0.04) : undefined,
         cursor: 'pointer',
         '& td': {
           borderBottomColor: 'divider',
+          py: 1.125,
+          px: 1.75,
+          verticalAlign: 'middle',
+        },
+        '&:hover .row-chevron, &:focus-visible .row-chevron': {
+          opacity: 1,
+          transform: 'translateX(2px)',
+          color: theme.palette.text.primary,
+        },
+        '&:focus-visible': {
+          outline: `2px solid ${theme.palette.primary.main}`,
+          outlineOffset: -2,
         },
       }}
       tabIndex={0}
     >
+      {/* 1. Status (Role 2 static pill: 999px radius, 24px height, 6px dot + soft alpha tint) */}
       <TableCell>
-        <Chip
-          color={getStatusChipColor(session.status)}
-          label={getStatusLabel(session.status)}
-          size="small"
-          variant={session.status === 'paused' ? 'outlined' : 'filled'}
-        />
+        <Box
+          component="span"
+          data-testid={`session-status-pill-${session.status}`}
+          sx={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 0.75,
+            height: 24,
+            px: 1.125,
+            borderRadius: 999,
+            border: '1px solid',
+            borderColor: statusTokens.borderColor,
+            backgroundColor: statusTokens.backgroundColor,
+            color: statusTokens.textColor,
+            fontSize: '0.75rem',
+            fontWeight: 500,
+            lineHeight: 1,
+            whiteSpace: 'nowrap',
+            cursor: 'default',
+          }}
+        >
+          <Box
+            aria-hidden
+            component="span"
+            sx={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              backgroundColor: statusTokens.dotColor,
+              flexShrink: 0,
+            }}
+          />
+          {getStatusLabel(session.status)}
+        </Box>
       </TableCell>
-      <TableCell sx={{ maxWidth: 340, pl: nested ? 4 : 2 }}>
-        <Stack spacing={0.5}>
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+
+      {/* 2. Paper (Bold title + quiet monospace identifier line) */}
+      <TableCell sx={{ maxWidth: 420, pl: nested ? 4 : 1.75 }}>
+        <Stack spacing={0.25} sx={{ minWidth: 0 }}>
+          <Typography
+            sx={{
+              fontSize: '0.875rem',
+              fontWeight: 600,
+              lineHeight: 1.35,
+              color: 'text.primary',
+            }}
+          >
             {session.document.title}
           </Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            {nested && session.flow_run_id ? `Flow run ${session.flow_run_id} • ` : ''}
-            {session.document.pmid
-              ? `PMID ${session.document.pmid}`
-              : session.document.doi
-                ? `DOI ${session.document.doi}`
-                : session.document.document_id}
+          <Typography
+            sx={{
+              fontFamily: theme.typography.monoFontFamily,
+              fontSize: '0.75rem',
+              lineHeight: 1.3,
+              color: 'text.secondary',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {identifierLine}
           </Typography>
         </Stack>
       </TableCell>
+
+      {/* 3. Adapter (Compact 6px-radius metadata tag) */}
       <TableCell>
-        <Chip
-          color={getAdapterChipColor(session.adapter)}
-          label={getAdapterLabel(session.adapter)}
-          size="small"
+        <Box
+          component="span"
           sx={{
-            backgroundColor: alpha(theme.palette[getAdapterChipColor(session.adapter)].main, 0.14),
-            borderColor: alpha(theme.palette[getAdapterChipColor(session.adapter)].main, 0.28),
-            color: theme.palette[getAdapterChipColor(session.adapter)].light,
-          }}
-          variant="outlined"
-        />
-      </TableCell>
-      <TableCell>
-        <Stack spacing={0.35}>
-          <Typography variant="body2">{session.progress.total_candidates} total</Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            {renderObjectReviewSummary(session)}
-          </Typography>
-        </Stack>
-      </TableCell>
-      <TableCell>
-        <Stack spacing={0.75}>
-          <Box sx={{ display: 'flex', gap: 0.5, width: 108 }}>
-            {validationSegments.map((segment, index) => (
-              <Box
-                key={`${session.session_id}-validation-${index}`}
-                sx={{
-                  backgroundColor: segment.color,
-                  borderRadius: 999,
-                  flex: segment.flex,
-                  height: 8,
-                }}
-              />
-            ))}
-          </Box>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            {getValidationLabel(session.validation)}
-          </Typography>
-        </Stack>
-      </TableCell>
-      <TableCell>
-        <Typography
-          sx={{
-            color: getEvidenceTone(theme, session.evidence),
+            display: 'inline-flex',
+            alignItems: 'center',
+            height: 22,
+            px: 1,
+            borderRadius: '6px',
+            border: '1px solid',
+            borderColor: adapterTokens.borderColor,
+            backgroundColor: adapterTokens.backgroundColor,
+            color: adapterTokens.textColor,
+            fontSize: '0.75rem',
             fontWeight: 500,
+            lineHeight: 1,
+            whiteSpace: 'nowrap',
           }}
-          variant="body2"
         >
-          {getEvidenceLabel(session.evidence)}
-        </Typography>
+          {getAdapterLabel(session.adapter)}
+        </Box>
       </TableCell>
+
+      {/* 4. Progress (Mini progress bar + tabular-nums reviewed / total + hidden count) */}
       <TableCell>
-        <Typography variant="body2">{formatSessionDate(session.prepared_at)}</Typography>
+        <Tooltip placement="top-start" title={progressTooltip}>
+          <Stack spacing={0.375} sx={{ display: 'inline-flex', minWidth: 112 }}>
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <Box
+                aria-hidden
+                sx={{
+                  width: 64,
+                  height: 5,
+                  borderRadius: 999,
+                  overflow: 'hidden',
+                  backgroundColor: alpha(theme.palette.text.primary, isDark ? 0.14 : 0.1),
+                  flexShrink: 0,
+                }}
+              >
+                <Box
+                  sx={{
+                    width: `${progressPercent}%`,
+                    height: '100%',
+                    borderRadius: 999,
+                    backgroundColor: progressPercent === 100 && totalCount > 0
+                      ? theme.palette.success.main
+                      : theme.palette.primary.main,
+                  }}
+                />
+              </Box>
+              <Typography
+                component="span"
+                sx={{
+                  fontFamily: theme.typography.monoFontFamily,
+                  fontSize: '0.75rem',
+                  fontWeight: 500,
+                  color: 'text.primary',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {`${reviewedCount} / ${totalCount}`}
+              </Typography>
+            </Stack>
+            {hiddenCount > 0 && (
+              <Typography
+                component="span"
+                sx={{
+                  fontSize: '0.6875rem',
+                  lineHeight: 1.2,
+                  color: 'text.secondary',
+                }}
+              >
+                {`${hiddenCount} hidden`}
+              </Typography>
+            )}
+          </Stack>
+        </Tooltip>
       </TableCell>
+
+      {/* 5. Checks & Evidence (Merged concise readout + tooltip) */}
       <TableCell>
-        <Stack spacing={0.35}>
-          <Typography variant="body2">{formatLastWorkedAt(session.last_worked_at)}</Typography>
-          {session.last_worked_at && (
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>
-              {formatSessionDate(session.last_worked_at)}
+        <Tooltip placement="top-start" title={buildChecksEvidenceTooltip(session)}>
+          <Stack spacing={0.375} sx={{ display: 'inline-flex' }}>
+            <Stack direction="row" spacing={0.875} sx={{ alignItems: 'center' }}>
+              <Box
+                aria-hidden
+                sx={{ display: 'flex', gap: 0.375, width: 64, flexShrink: 0 }}
+              >
+                {validationSegments.map((segment, index) => (
+                  <Box
+                    key={`${session.session_id}-validation-${index}`}
+                    sx={{
+                      backgroundColor: segment.color,
+                      borderRadius: 999,
+                      flex: segment.flex,
+                      height: 5,
+                    }}
+                  />
+                ))}
+              </Box>
+              <Typography
+                component="span"
+                sx={{
+                  fontSize: '0.75rem',
+                  color: 'text.secondary',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {getValidationLabel(session.validation)}
+              </Typography>
+            </Stack>
+            <Typography
+              component="span"
+              sx={{
+                fontSize: '0.75rem',
+                fontWeight: 500,
+                lineHeight: 1.25,
+                color: getEvidenceTone(theme, session.evidence),
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {getEvidenceLabel(session.evidence)}
             </Typography>
-          )}
-        </Stack>
+          </Stack>
+        </Tooltip>
+      </TableCell>
+
+      {/* 6. Updated (Relative timestamp + full Prepared/Last Worked tooltip + hover chevron) */}
+      <TableCell align="right">
+        <Tooltip placement="top-end" title={updatedTooltip}>
+          <Stack
+            direction="row"
+            spacing={0.5}
+            sx={{
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <Typography
+              component="span"
+              sx={{
+                fontSize: '0.75rem',
+                color: 'text.secondary',
+              }}
+            >
+              {relativeUpdated}
+            </Typography>
+            <ChevronRightRoundedIcon
+              aria-hidden
+              className="row-chevron"
+              sx={{
+                fontSize: 16,
+                color: 'text.secondary',
+                opacity: 0.35,
+                transition: 'opacity 150ms ease, transform 150ms ease, color 150ms ease',
+              }}
+            />
+          </Stack>
+        </Tooltip>
       </TableCell>
     </TableRow>
-  );
+  )
 }
 
 export default function CurationInventoryTable({
@@ -267,6 +441,7 @@ export default function CurationInventoryTable({
   pageInfo,
   sortBy,
   sortDirection,
+  viewMode = 'sessions',
   hasActiveFilters,
   isLoading,
   isRefreshing,
@@ -278,7 +453,9 @@ export default function CurationInventoryTable({
   onRetry,
   onClearFilters,
 }: CurationInventoryTableProps) {
-  const [viewMode, setViewMode] = useState<InventoryViewMode>('sessions')
+  const theme = useTheme()
+  const isDark = theme.palette.mode === 'dark'
+
   const flowRunListQuery = useCurationFlowRunList(
     {
       filters,
@@ -308,62 +485,114 @@ export default function CurationInventoryTable({
     />
   )
 
-  return (
-    <Paper variant="outlined" sx={{ overflow: 'hidden' }}>
-      <Stack
-        direction={{ xs: 'column', md: 'row' }}
-        spacing={1.5}
-        sx={{
-          alignItems: { xs: 'stretch', md: 'center' },
-          justifyContent: "space-between",
-          borderBottom: '1px solid',
-          borderBottomColor: 'divider',
-          px: 2,
-          py: 1.5
-        }}>
-        <Stack spacing={0.25}>
-          <Typography variant="body2" sx={{ fontWeight: 600 }}>
-            Inventory view
-          </Typography>
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
-            Keep the flat list as the default, or browse sessions by shared flow run.
-          </Typography>
-        </Stack>
-        <ToggleButtonGroup
-          exclusive
-          onChange={(_event, nextMode: InventoryViewMode | null) => {
-            if (nextMode) {
-              setViewMode(nextMode)
-            }
-          }}
-          size="small"
-          value={viewMode}
-        >
-          <ToggleButton value="sessions">Sessions</ToggleButton>
-          <ToggleButton value="flow_runs">By flow run</ToggleButton>
-        </ToggleButtonGroup>
-      </Stack>
+  const headerRowSx = {
+    backgroundColor: isDark
+      ? alpha(theme.palette.common.white, 0.02)
+      : alpha(theme.palette.text.primary, 0.02),
+    '& th': {
+      fontSize: '0.75rem',
+      fontWeight: 600,
+      color: 'text.secondary',
+      py: 1,
+      px: 1.75,
+      borderBottomColor: 'divider',
+      whiteSpace: 'nowrap',
+    },
+    '& .MuiTableSortLabel-root:focus-visible': {
+      outline: `2px solid ${theme.palette.primary.main}`,
+      outlineOffset: 2,
+      borderRadius: '4px',
+    },
+  }
 
+  return (
+    <Box>
       <TableContainer sx={{ overflowX: 'auto' }}>
-        <Table size="small" sx={{ minWidth: 1220 }}>
+        <Table size="small" sx={{ minWidth: 880 }}>
           <TableHead>
-            <TableRow>
-              {viewMode === 'sessions'
-                ? COLUMN_HEADERS.map((column) => (
-                    <SortableHeader
-                      active={sortBy === column.field}
-                      direction={sortDirection}
-                      field={column.field}
-                      key={column.field}
-                      label={column.label}
-                      onSortChange={onSortChange}
-                    />
-                  ))
-                : COLUMN_HEADERS.map((column) => (
-                    <TableCell key={column.field}>{column.label}</TableCell>
-                  ))}
+            <TableRow sx={headerRowSx}>
+              {viewMode === 'sessions' ? (
+                <>
+                  <SortableHeader
+                    active={sortBy === 'status'}
+                    direction={sortDirection}
+                    field="status"
+                    label="Status"
+                    onSortChange={onSortChange}
+                    width={136}
+                  />
+                  <SortableHeader
+                    active={sortBy === 'document_title'}
+                    direction={sortDirection}
+                    field="document_title"
+                    label="Paper"
+                    onSortChange={onSortChange}
+                  />
+                  <SortableHeader
+                    active={sortBy === 'adapter'}
+                    direction={sortDirection}
+                    field="adapter"
+                    label="Adapter"
+                    onSortChange={onSortChange}
+                    width={148}
+                  />
+                  <SortableHeader
+                    active={sortBy === 'candidate_count'}
+                    direction={sortDirection}
+                    field="candidate_count"
+                    label="Progress"
+                    onSortChange={onSortChange}
+                    width={152}
+                  />
+                  <TableCell
+                    sortDirection={
+                      sortBy === 'validation' || sortBy === 'evidence'
+                        ? sortDirection
+                        : false
+                    }
+                    sx={{ width: 204 }}
+                  >
+                    <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+                      <TableSortLabel
+                        active={sortBy === 'validation'}
+                        direction={sortBy === 'validation' ? sortDirection : 'desc'}
+                        onClick={() => onSortChange('validation')}
+                      >
+                        Checks
+                      </TableSortLabel>
+                      <Box aria-hidden component="span" sx={{ color: 'text.disabled' }}>
+                        /
+                      </Box>
+                      <TableSortLabel
+                        active={sortBy === 'evidence'}
+                        direction={sortBy === 'evidence' ? sortDirection : 'desc'}
+                        onClick={() => onSortChange('evidence')}
+                      >
+                        Evidence
+                      </TableSortLabel>
+                    </Stack>
+                  </TableCell>
+                  <SortableHeader
+                    active={sortBy === 'last_worked_at'}
+                    align="right"
+                    defaultDirection="desc"
+                    direction={sortDirection}
+                    field="last_worked_at"
+                    label="Updated"
+                    onSortChange={onSortChange}
+                    width={152}
+                  />
+                </>
+              ) : (
+                <>
+                  <TableCell sx={{ width: 136 }}>Status</TableCell>
+                  <TableCell>Paper</TableCell>
+                  <TableCell sx={{ width: 148 }}>Adapter</TableCell>
+                  <TableCell sx={{ width: 152 }}>Progress</TableCell>
+                  <TableCell sx={{ width: 204 }}>Checks / Evidence</TableCell>
+                  <TableCell align="right" sx={{ width: 152 }}>Updated</TableCell>
+                </>
+              )}
             </TableRow>
           </TableHead>
           <TableBody>
@@ -396,23 +625,24 @@ export default function CurationInventoryTable({
               flowRuns.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={COLUMN_COUNT} sx={{ py: 6 }}>
-                    <Stack spacing={1.5} sx={{
-                      alignItems: "center"
-                    }}>
-                      <Typography variant="h6">
+                    <Stack spacing={1.25} sx={{ alignItems: 'center' }}>
+                      <Typography sx={{ fontSize: '0.9375rem', fontWeight: 600 }}>
                         {tableIsLoading
                           ? 'Loading flow runs...'
                           : 'No batch flow runs match these filters.'}
                       </Typography>
-                      <Typography variant="body2" sx={{
-                        color: "text.secondary"
-                      }}>
+                      <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                         {hasActiveFilters
                           ? 'Try clearing one or more filters to broaden the queue.'
                           : 'Grouped flow runs will appear here when multiple sessions share a batch identifier.'}
                       </Typography>
                       {hasActiveFilters && !tableIsLoading && (
-                        <Button onClick={onClearFilters} variant="outlined">
+                        <Button
+                          onClick={onClearFilters}
+                          size="small"
+                          sx={tactileButtonSx}
+                          variant="outlined"
+                        >
                           Clear filters
                         </Button>
                       )}
@@ -434,21 +664,22 @@ export default function CurationInventoryTable({
             ) : sessions.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={COLUMN_COUNT} sx={{ py: 6 }}>
-                  <Stack spacing={1.5} sx={{
-                    alignItems: "center"
-                  }}>
-                    <Typography variant="h6">
-                      {tableIsLoading ? 'Loading inventory...' : 'No curation sessions match these filters.'}
+                  <Stack spacing={1.25} sx={{ alignItems: 'center' }}>
+                    <Typography sx={{ fontSize: '0.9375rem', fontWeight: 600 }}>
+                      {tableIsLoading ? 'Loading queue...' : 'No curation sessions match these filters.'}
                     </Typography>
-                    <Typography variant="body2" sx={{
-                      color: "text.secondary"
-                    }}>
+                    <Typography variant="body2" sx={{ color: 'text.secondary' }}>
                       {hasActiveFilters
                         ? 'Try clearing one or more filters to broaden the queue.'
                         : 'Prepared object review sessions will appear here once they are ready for review.'}
                     </Typography>
                     {hasActiveFilters && !tableIsLoading && (
-                      <Button onClick={onClearFilters} variant="outlined">
+                      <Button
+                        onClick={onClearFilters}
+                        size="small"
+                        sx={tactileButtonSx}
+                        variant="outlined"
+                      >
                         Clear filters
                       </Button>
                     )}
@@ -464,33 +695,31 @@ export default function CurationInventoryTable({
 
       <Stack
         direction={{ xs: 'column', md: 'row' }}
-        spacing={2}
+        spacing={1.5}
         sx={{
           alignItems: { xs: 'stretch', md: 'center' },
-          justifyContent: "space-between",
+          justifyContent: 'space-between',
           borderTop: '1px solid',
           borderTopColor: 'divider',
           px: 2,
-          py: 1.5
-        }}>
+          py: 1.25,
+        }}
+      >
         <Stack
           direction="row"
           spacing={1.5}
           sx={{
-            alignItems: "center",
-            flexWrap: "wrap"
-          }}>
-          <Typography variant="body2" sx={{
-            color: "text.secondary"
-          }}>
+            alignItems: 'center',
+            flexWrap: 'wrap',
+          }}
+        >
+          <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
             {viewMode === 'flow_runs'
               ? renderFlowRunRangeLabel(flowRuns.length)
               : renderRangeLabel(pageInfo)}
           </Typography>
           {tableIsRefreshing && !tableIsLoading && (
-            <Typography variant="caption" sx={{
-              color: "text.secondary"
-            }}>
+            <Typography variant="caption" sx={{ color: 'text.secondary' }}>
               Updating...
             </Typography>
           )}
@@ -500,22 +729,22 @@ export default function CurationInventoryTable({
           <Stack
             direction={{ xs: 'column', sm: 'row' }}
             spacing={1.5}
-            sx={{
-              alignItems: { xs: 'stretch', sm: 'center' }
-            }}
+            sx={{ alignItems: { xs: 'stretch', sm: 'center' } }}
           >
-            <Stack direction="row" spacing={1} sx={{
-              alignItems: "center"
-            }}>
-              <Typography variant="caption" sx={{
-                color: "text.secondary"
-              }}>
+            <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <Typography variant="caption" sx={{ color: 'text.secondary' }}>
                 Rows
               </Typography>
               <FormControl size="small">
                 <Select
-                  value={String(pageInfo?.page_size ?? 25)}
+                  inputProps={{ 'aria-label': 'Rows per page' }}
                   onChange={(event) => onPageSizeChange(Number(event.target.value))}
+                  sx={{
+                    height: 30,
+                    fontSize: '0.75rem',
+                    borderRadius: '6px',
+                  }}
+                  value={String(pageInfo?.page_size ?? 25)}
                 >
                   {[10, 25, 50, 100].map((pageSizeOption) => (
                     <MenuItem key={pageSizeOption} value={String(pageSizeOption)}>
@@ -535,13 +764,11 @@ export default function CurationInventoryTable({
             />
           </Stack>
         ) : (
-          <Typography variant="caption" sx={{
-            color: "text.secondary"
-          }}>
+          <Typography variant="caption" sx={{ color: 'text.secondary' }}>
             Flow runs are ordered by latest activity. Expand a flow run to load its sessions.
           </Typography>
         )}
       </Stack>
-    </Paper>
-  );
+    </Box>
+  )
 }
