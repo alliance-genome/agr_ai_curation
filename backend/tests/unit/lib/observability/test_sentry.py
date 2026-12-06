@@ -539,8 +539,6 @@ def test_before_send_preserves_safe_runtime_exception_context_without_raw_ids(mo
                 "flow_id": "fb6a3770-ec3b-49ac-9d85-d38ea43cb4f8",
                 "flow_run_id": "flow-run-123",
                 "document_id": None,
-                "document_id_hash": sentry.hash_sentry_identifier("doc-flow-error"),
-                "exception_type": "TimeoutError",
                 "stages_completed": ["parsing", "chunking"],
                 "stages_completed_count": 2,
                 "validate_first": False,
@@ -576,10 +574,6 @@ def test_before_send_preserves_safe_runtime_exception_context_without_raw_ids(mo
         "sha256:" + hashlib.sha256(b"flow-run-123").hexdigest()[:16]
     )
     assert "document_id" not in runtime_context
-    assert runtime_context["document_id_hash"] == (
-        "sha256:" + hashlib.sha256(b"doc-flow-error").hexdigest()[:16]
-    )
-    assert runtime_context["exception_type"] == "TimeoutError"
     assert runtime_context["stages_completed"] == ["parsing", "chunking"]
     assert runtime_context["stages_completed_count"] == 2
     assert runtime_context["validate_first"] is False
@@ -591,20 +585,51 @@ def test_before_send_preserves_safe_runtime_exception_context_without_raw_ids(mo
     assert runtime_context["notes"]["raw_text"] == "[Filtered]"
     assert scrubbed["exception"]["values"][0]["value"] == "[Filtered]"
 
+
+@pytest.mark.parametrize(
+    "operation",
+    ["paper_delete_db_pool_exhausted", "file_removal_db_pool_exhausted"],
+)
+def test_before_send_preserves_document_pool_exhaustion_context_under_redaction(monkeypatch, operation):
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+    valid_hash = sentry.hash_sentry_identifier("doc-pool-error")
+
+    preserved = sentry.before_send(
+        {
+            "contexts": {
+                "runtime_exception": {
+                    "component": "documents",
+                    "operation": operation,
+                    "document_id_hash": valid_hash,
+                    "exception_type": "TimeoutError",
+                    "unexpected": "private-detail",
+                }
+            }
+        }
+    )["contexts"]["runtime_exception"]
+    assert preserved == {
+        "component": "documents",
+        "operation": operation,
+        "document_id_hash": valid_hash,
+        "exception_type": "TimeoutError",
+    }
+
     malformed = sentry.before_send(
         {
             "contexts": {
                 "runtime_exception": {
                     "component": "documents",
-                    "operation": "file_removal_db_pool_exhausted",
+                    "operation": operation,
                     "document_id_hash": "sha256:truncated",
                     "exception_type": "raw detail with spaces",
                 }
             }
         }
     )["contexts"]["runtime_exception"]
-    assert "document_id_hash" not in malformed
-    assert "exception_type" not in malformed
+    assert malformed == {
+        "component": "documents",
+        "operation": operation,
+    }
 
 
 def test_before_send_hashes_a_review_stops_artifact_and_episode_ids():

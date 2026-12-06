@@ -142,12 +142,8 @@ _RUNTIME_IDENTIFIER_CONTEXT_KEYS = {
     "trace_id",
     "turn_id",
 }
-_RUNTIME_HASHED_IDENTIFIER_CONTEXT_KEYS = {
-    "document_id_hash",
-}
 _RUNTIME_TEXT_CONTEXT_KEYS = {
     "component",
-    "exception_type",
     "extraction_strategy",
     "level_name",
     "logger_name",
@@ -1318,11 +1314,15 @@ def gen_ai_workflow_transaction(
 def _redact_runtime_exception_context(context: Mapping[str, Any]) -> dict[str, Any]:
     """Preserve bounded runtime diagnostics without exposing raw identifiers."""
 
-    from src.lib.observability.runtime import supplement_refusal_context
+    from src.lib.observability.runtime import document_pool_exhaustion_context, supplement_refusal_context
 
     refusals = supplement_refusal_context(context.get("component"), context.get("operation"), context)
     if refusals is not None:
         return refusals
+
+    pool_exhaustion = document_pool_exhaustion_context(context.get("component"), context.get("operation"), context)
+    if pool_exhaustion is not None:
+        return pool_exhaustion
 
     redacted: dict[str, Any] = {}
     for child_key, child_value in context.items():
@@ -1332,11 +1332,6 @@ def _redact_runtime_exception_context(context: Mapping[str, Any]) -> dict[str, A
             hashed = _hash_identifier(child_value)
             if hashed is not None:
                 redacted[key] = hashed
-            continue
-
-        if key in _RUNTIME_HASHED_IDENTIFIER_CONTEXT_KEYS:
-            if isinstance(child_value, str) and SENTRY_IDENTIFIER_HASH_PATTERN.fullmatch(child_value.strip()):
-                redacted[key] = child_value.strip()
             continue
 
         if key in _RUNTIME_TEXT_CONTEXT_KEYS:

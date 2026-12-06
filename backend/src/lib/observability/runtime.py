@@ -98,6 +98,33 @@ def supplement_refusal_context(
     return safe
 
 
+_DOCUMENT_POOL_EXHAUSTION_OPERATIONS = frozenset({
+    "paper_delete_db_pool_exhausted",
+    "file_removal_db_pool_exhausted",
+})
+
+
+def document_pool_exhaustion_context(
+    component: object, operation: object, context: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Project document DB pool-exhaustion reports onto one closed schema at capture and before_send."""
+    if component != "documents" or operation not in _DOCUMENT_POOL_EXHAUSTION_OPERATIONS:
+        return None
+
+    from src.lib.observability.sentry import SENTRY_IDENTIFIER_HASH_PATTERN
+
+    safe: dict[str, Any] = {
+        "component": component,
+        "operation": operation,
+    }
+    doc_hash = context.get("document_id_hash")
+    if isinstance(doc_hash, str) and SENTRY_IDENTIFIER_HASH_PATTERN.fullmatch(doc_hash.strip()):
+        safe["document_id_hash"] = doc_hash.strip()
+    if context.get("exception_type") == "TimeoutError":
+        safe["exception_type"] = "TimeoutError"
+    return safe
+
+
 def _safe_context(
     context: Mapping[str, Any] | None, *, component: str, operation: str,
 ) -> dict[str, Any]:
@@ -105,20 +132,17 @@ def _safe_context(
     if refusals is not None:
         return refusals
 
-    from src.lib.observability.sentry import SENTRY_IDENTIFIER_HASH_PATTERN
+    pool_exhaustion = document_pool_exhaustion_context(component, operation, context or {})
+    if pool_exhaustion is not None:
+        return pool_exhaustion
 
     context_value_max_chars = get_runtime_observability_context_value_max_chars()
     safe: dict[str, Any] = {}
     for key, value in (context or {}).items():
-        key_str = str(key)
-        if key_str == "document_id_hash":
-            if isinstance(value, str) and SENTRY_IDENTIFIER_HASH_PATTERN.fullmatch(value.strip()):
-                safe[key_str] = value.strip()
-            continue
         if value is None or isinstance(value, (bool, int, float)):
-            safe[key_str] = value
+            safe[str(key)] = value
         else:
-            safe[key_str] = _safe_text(value, max_chars=context_value_max_chars)
+            safe[str(key)] = _safe_text(value, max_chars=context_value_max_chars)
     return safe
 
 
