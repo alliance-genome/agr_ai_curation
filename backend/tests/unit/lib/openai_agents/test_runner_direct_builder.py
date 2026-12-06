@@ -406,12 +406,17 @@ async def test_actual_builder_tools_reach_benchmark_adapter(runtime, monkeypatch
             if False:
                 yield None
 
+    from src.lib.config.models_loader import get_default_model
+
+    default_model = get_default_model()
+    assert default_model is not None
+
     async def dispatch(payload, **kwargs):
         assert kwargs["source_agent_key"] == "gene_extractor"
         assert kwargs["tool_name"] == "gene_extractor"
         # The adapter's frozen plan survives into post-stream validation.
         route = active_benchmark_route("agent:gene_extractor")
-        assert route is not None and route.model == "gpt-5.6-sol"
+        assert route is not None and route.model == default_model.model_id
         captured["dispatch"] = json.loads(payload)
         if outcome == "validator_failed":
             raise streaming_tools.SpecialistOutputError("Synthetic gene extractor", "builder_finalization")
@@ -445,7 +450,7 @@ async def test_actual_builder_tools_reach_benchmark_adapter(runtime, monkeypatch
         "cell_id": "cell", "case_id": "case", "configuration_id": "config", "repetition": 1,
         "target": {"kind": "agent", "id": "gene_extractor"},
         "input": {"resolver": "fixture", "reference": "paper", "version": "1", "digest": "sha256:" + "0" * 64},
-        "routes": {"agent:gene_extractor": {"provider": "openai", "model": "gpt-5.6-sol"}},
+        "routes": {"agent:gene_extractor": {"provider": default_model.provider, "model": default_model.model_id}},
     })
     call = adapter.execute_resolved_agent_cell(cell, {
         "messages": [{"role": "user", "content": "Extract"}], "user_id": "synthetic-owner",

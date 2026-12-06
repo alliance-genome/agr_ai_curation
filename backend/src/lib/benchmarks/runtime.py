@@ -36,6 +36,7 @@ from .models import (
     ProviderUsage,
     ResolvedBenchmarkCell,
 )
+from .suites import require_current_routes
 
 
 def _stable_invocations(records: list[Any]) -> list[ProviderUsage]:
@@ -61,6 +62,7 @@ async def execute_resolved_agent_cell(
 
     if cell.target.kind != "agent":
         raise ValueError("resolved agent execution requires an agent target")
+    require_current_routes(cell.routes)
     from .dependencies import require_current_dependencies
     require_current_dependencies(cell.dependencies)
     slot = f"agent:{cell.target.id}"
@@ -197,11 +199,11 @@ async def execute_resolved_flow_cell(
     run_id: str,
 ) -> BenchmarkCellExecutionResult:
     """Execute a flow with independent supervisor, agent, and validator routes."""
-    from .dependencies import require_current_dependencies
-    require_current_dependencies(cell.dependencies)
-
     if cell.target.kind != "flow":
         raise ValueError("resolved flow execution requires a flow target")
+    require_current_routes(cell.routes)
+    from .dependencies import require_current_dependencies
+    require_current_dependencies(cell.dependencies)
     if "supervisor" not in cell.routes:
         raise ValueError("Frozen benchmark route plan has no slot 'supervisor'")
     flow = (

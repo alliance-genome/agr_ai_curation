@@ -1107,3 +1107,190 @@ async def test_budget_exhaustion_terminalizes_cell_and_reports_once(monkeypatch)
     assert repository.finish_cell.call_args.kwargs['failure']['category'] == 'invocation_budget_exhausted'
     assert len(reports) == 1
     assert reports[0][1]['component'] == 'benchmark_worker'
+
+
+def test_stale_route_failure_has_actionable_content_free_detail():
+    from src.lib.benchmarks.errors import StaleBenchmarkRouteError
+    from src.lib.benchmarks.worker import _bounded_failure
+
+    replaced = _bounded_failure(
+        "configuration_error",
+        StaleBenchmarkRouteError(
+            "raw detail",
+            slot="agent:extractor",
+            provider="provider-a",
+            model="model-a",
+            replacement_model="model-a-v2",
+        ),
+    )
+    assert replaced == {
+        "category": "configuration_error",
+        "retryable": False,
+        "requires_fresh_plan": True,
+        "detail": (
+            "Frozen route slot 'agent:extractor' asks for model 'model-a', "
+            "which the model catalog replaced with 'model-a-v2'; "
+            "prepare a new benchmark plan."
+        ),
+        "slot": "agent:extractor",
+        "provider": "provider-a",
+        "model": "model-a",
+        "replacement_model": "model-a-v2",
+    }
+
+    remapped = _bounded_failure(
+        "configuration_error",
+        StaleBenchmarkRouteError(
+            "raw detail",
+            slot="supervisor",
+            provider="provider-a",
+            model="model-a",
+            reasoning_effort="low",
+        ),
+    )
+    assert remapped["category"] == "configuration_error"
+    assert remapped["reasoning_effort"] == "low"
+    assert "reasoning effort 'low'" in remapped["detail"]
+    assert "prepare a new benchmark plan." in remapped["detail"]
+
+    removed = _bounded_failure(
+        "configuration_error",
+        StaleBenchmarkRouteError(
+            "raw detail",
+            slot="supervisor",
+            provider="provider-a",
+            model="model-gone",
+        ),
+    )
+    assert removed["category"] == "configuration_error"
+    assert "provider-a/model-gone" in removed["detail"]
+    assert "prepare a new benchmark plan." in removed["detail"]
+
+
+def test_stale_route_failure_bounds_long_slot_while_preserving_models_and_advice(monkeypatch):
+    from src.lib.benchmarks.errors import StaleBenchmarkRouteError
+    from src.lib.benchmarks.worker import _bounded_failure
+
+    monkeypatch.setenv("BENCHMARK_MAX_FAILURE_DETAIL_CHARS", "240")
+    long_slot = "validator:" + "b" * 10_000
+    receipt = _bounded_failure(
+        "configuration_error",
+        StaleBenchmarkRouteError(
+            "ignored",
+            slot=long_slot,
+            provider="provider-a",
+            model="model-a",
+            replacement_model="model-a-v2",
+        ),
+    )
+    assert len(receipt["detail"]) <= 240
+    assert len(receipt["slot"]) <= 240
+    assert receipt["slot"].startswith("validator:bbb")
+    assert receipt["slot"].endswith("...")
+    assert "'model-a'" in receipt["detail"]
+    assert "'model-a-v2'" in receipt["detail"]
+    assert "prepare a new benchmark plan." in receipt["detail"]
+    assert receipt["model"] == "model-a"
+    assert receipt["replacement_model"] == "model-a-v2"
+    assert receipt["requires_fresh_plan"] is True
+
+    monkeypatch.setenv("BENCHMARK_MAX_FAILURE_DETAIL_CHARS", "64")
+    small = _bounded_failure(
+        "configuration_error",
+        StaleBenchmarkRouteError(
+            "ignored",
+            slot=long_slot,
+            provider="provider-a",
+            model="model-a",
+            replacement_model="model-a-v2",
+        ),
+    )
+    assert len(small["detail"]) <= 64
+    assert len(small["slot"]) == 64
+    assert small["slot"].startswith("validator:bbb")
+    assert small["slot"].endswith("...")
+    assert small["model"] == "model-a"
+    assert small["replacement_model"] == "model-a-v2"
+    assert small["requires_fresh_plan"] is True
+
+
+@pytest.mark.asyncio
+async def test_stale_route_terminalizes_cell_with_replacement_detail_and_zero_dispatches(
+    monkeypatch, tmp_path, request,
+):
+    from src.lib.benchmarks import runtime, worker
+    from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
+    from src.lib.benchmarks.models import BenchmarkSuiteRoute
+    from src.lib.config import models_loader
+    from tests.unit.lib.benchmarks.test_runtime import _resolved_cell
+
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "models:\n"
+        "  - model_id: model-a-v2\n"
+        "    provider: provider-a\n"
+        "    supports_reasoning: true\n"
+        "    reasoning_options: [low, high]\n"
+        "    replaces: [model-a]\n",
+        encoding="utf-8",
+    )
+    request.addfinalizer(models_loader.reset_cache)
+    models_loader.load_models(path, packages_dir=tmp_path / "no-packages", force_reload=True)
+
+    curator = BenchmarkCuratorContext(
+        subject="curator-1", auth_provider="oidc", db_user_id=7, active_groups=(),
+    )
+    monkeypatch.setattr(
+        worker, "prepare_job_document",
+        AsyncMock(return_value=(SimpleNamespace(document_id=uuid4()), curator)),
+    )
+    monkeypatch.setattr(worker, "authorize_benchmark_curator", AsyncMock(return_value=curator))
+    dispatch_agent = MagicMock(side_effect=AssertionError("No agent construction for replaced model"))
+    dispatch_stream = MagicMock(side_effect=AssertionError("No agent dispatch for replaced model"))
+    monkeypatch.setattr(runtime, "get_agent_by_id", dispatch_agent)
+    monkeypatch.setattr(runtime, "run_agent_streamed", dispatch_stream)
+
+    repository = MagicMock()
+    monkeypatch.setattr(worker, "BenchmarkRepository", lambda db: repository)
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)),
+    )
+
+    resolved = _resolved_cell(
+        "agent",
+        "extractor",
+        {"agent:extractor": BenchmarkSuiteRoute(provider="provider-a", model="model-a", reasoning_effort="high")},
+    ).model_copy(update={"user_query": "Extract records."})
+    cell = SimpleNamespace(
+        id=uuid4(),
+        job_id=uuid4(),
+        target_kind="agent",
+        attempt_count=1,
+        input_snapshot_id=uuid4(),
+        input_digest=resolved.input.digest,
+    )
+    instance = BenchmarkWorker(session_factory=MagicMock())
+    instance._load_cell = MagicMock(return_value=(cell, resolved))
+    instance._finish_successful_cell = MagicMock()
+
+    await instance._execute_cell(cell.id)
+
+    instance._finish_successful_cell.assert_not_called()
+    dispatch_agent.assert_not_called()
+    dispatch_stream.assert_not_called()
+    repository.finish_cell.assert_called_once()
+    kwargs = repository.finish_cell.call_args.kwargs
+    assert kwargs["status"].value == "failed"
+    assert kwargs["failure"]["category"] == "configuration_error"
+    assert kwargs["failure"]["retryable"] is False
+    assert kwargs["failure"]["slot"] == "agent:extractor"
+    assert kwargs["failure"]["model"] == "model-a"
+    assert kwargs["failure"]["replacement_model"] == "model-a-v2"
+    assert "model-a-v2" in kwargs["failure"]["detail"]
+    assert "prepare a new benchmark plan" in kwargs["failure"]["detail"]
+    assert len(reports) == 1
+    assert reports[0][1]["component"] == "benchmark_worker"
+    assert "StaleBenchmarkRouteError" in str(reports[0][0])
+    assert "model-a" not in str(reports[0][0])

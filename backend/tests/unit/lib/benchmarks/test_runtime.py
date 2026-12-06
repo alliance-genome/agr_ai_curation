@@ -11,8 +11,38 @@ from src.lib.benchmarks.models import (
     BenchmarkSuiteRoute,
     ResolvedBenchmarkCell,
 )
+from src.lib.config import models_loader
 from src.lib.openai_agents.provider_usage import ProviderUsageRecord, emit_provider_usage
 from src.lib.openai_agents.benchmark_routing import benchmark_route_plan
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_runtime_model_catalog(monkeypatch):
+    entries = {
+        "extractor-model": models_loader.ModelDefinition(
+            model_id="extractor-model",
+            name="Extractor Model",
+            provider="openrouter",
+            supports_reasoning=True,
+            reasoning_options=["low", "high"],
+        ),
+        "supervisor-model": models_loader.ModelDefinition(
+            model_id="supervisor-model",
+            name="Supervisor Model",
+            provider="openai",
+            supports_reasoning=True,
+            reasoning_options=["high"],
+        ),
+        "validator-model": models_loader.ModelDefinition(
+            model_id="validator-model",
+            name="Validator Model",
+            provider="openai",
+            supports_reasoning=True,
+            reasoning_options=["medium"],
+        ),
+    }
+    monkeypatch.setattr(models_loader, "_model_registry", entries)
+    monkeypatch.setattr(models_loader, "_initialized", True)
 
 def test_flow_supervisor_applies_route_to_supervisor_and_specialists(monkeypatch):
     monkeypatch.setattr("src.lib.prompts.assembly.build_agent_prompt_layers", lambda *a, **kw: SimpleNamespace(layers=[]))
@@ -194,7 +224,7 @@ async def test_resolved_agent_uses_same_document_context_for_tools_and_runner(mo
     monkeypatch.setattr(DocumentContext, "fetch", fetch)
     monkeypatch.setattr(benchmark_runtime, "get_agent_by_id", agent)
     monkeypatch.setattr(benchmark_runtime, "run_agent_streamed", stream)
-    route = BenchmarkSuiteRoute(provider="openai", model="extractor-model")
+    route = BenchmarkSuiteRoute(provider="openrouter", model="extractor-model")
     cell = _resolved_cell("agent", "extractor", {"agent:extractor": route})
     messages = [{"role": "user", "content": "Extract the requested records."}]
 
@@ -226,7 +256,7 @@ async def test_resolved_agent_uses_same_document_context_for_tools_and_runner(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [None, "completion text", ["not an envelope"]])
 async def test_resolved_agent_rejects_missing_or_non_object_structured_output(monkeypatch, result):
-    route = BenchmarkSuiteRoute(provider="openai", model="extractor-model")
+    route = BenchmarkSuiteRoute(provider="openrouter", model="extractor-model")
     cell = _resolved_cell("agent", "extractor", {"agent:extractor": route})
     monkeypatch.setattr(
         benchmark_runtime, "get_agent_by_id", lambda *_args, **_kwargs: SimpleNamespace(model=SimpleNamespace())
@@ -315,7 +345,7 @@ async def test_resolved_flow_cell_passes_complete_routes_and_stable_invocations(
 async def test_swallowed_budget_failure_marks_direct_stage_failed(monkeypatch):
     from src.lib.openai_agents.provider_usage import begin_provider_invocation, BenchmarkInvocationBudgetExceeded
     from src.lib.benchmarks.stage_measurements import observe_stages, measure_stage, StageIdentity
-    route = BenchmarkSuiteRoute(provider='openai', model='extractor-model')
+    route = BenchmarkSuiteRoute(provider='openrouter', model='extractor-model')
     cell = _resolved_cell('agent', 'extractor', {'agent:extractor': route})
     monkeypatch.setattr(benchmark_runtime, 'get_benchmark_max_invocations_per_cell', lambda: 1)
     monkeypatch.setattr(benchmark_runtime, 'get_agent_by_id', lambda *a, **k: SimpleNamespace(model=SimpleNamespace()))

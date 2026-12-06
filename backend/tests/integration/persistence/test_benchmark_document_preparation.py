@@ -165,6 +165,18 @@ async def test_frozen_copy_uses_normal_owned_ingestion_and_preserves_source(
     monkeypatch.setattr(preparation_service, "get_connection", lambda: connection)
     owner = f"service:preparation-{uuid4()}"
     lease_owner = uuid4()
+    from src.lib.config import models_loader
+    monkeypatch.setattr(models_loader, "_model_registry", {
+        "model-a": models_loader.ModelDefinition(
+            model_id="model-a", name="Model A", provider="provider-a",
+            supports_reasoning=True, reasoning_options=["low", "high"],
+        ),
+        "model-b": models_loader.ModelDefinition(
+            model_id="model-b", name="Model B", provider="provider-a",
+            supports_reasoning=False, reasoning_options=[],
+        ),
+    })
+    monkeypatch.setattr(models_loader, "_initialized", True)
     suite, plan = _plan_with_input_digest(content)
     target = BenchmarkExecutionTarget(kind="agent", id="extractor")
     query = "Extract records from the frozen paper."
