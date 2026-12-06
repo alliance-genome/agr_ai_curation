@@ -832,6 +832,14 @@ mapped HTTP error. These operations send a fixed, chain-free exception and the
 bounded exception class. They omit the request because the URL can identify a
 document. Companion logs use fixed messages and skip log-event promotion.
 
+Identifier import and resolve report unexpected provider failures under
+`identifier_import` with operation `source_normalization_failed`,
+`source_import_failed`, or `source_resolve_failed`. Each event uses a fixed,
+chain-free error, carries only the provider exception class in runtime context,
+and omits the request. Rejected service bearers have a separate report that
+also records the bearer kind. Companion warnings use fixed text and skip log-event
+promotion. A reporting failure preserves the per-item response.
+
 Identifier import and resolve close every acquired document-source provider
 inside a `finally` block. Close failures report once under component
 `identifier_import` at level `warning` with operation

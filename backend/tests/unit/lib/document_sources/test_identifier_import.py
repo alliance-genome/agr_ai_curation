@@ -1167,7 +1167,7 @@ async def test_identifier_import_reports_source_pdf_download_access_denied(tmp_p
     sessions = []
     provider = _FakeProvider()
     provider.download_error = (DocumentSourceError if operational else DocumentSourceAccessDenied)(
-        "Document-source artifact access was denied"
+        "private-download-error"
     )
     dispatch_recorder = _DispatchRecorder()
 
@@ -1205,9 +1205,137 @@ async def test_identifier_import_reports_source_pdf_download_access_denied(tmp_p
     source_warnings = [record for record in caplog.records if record.name == module.logger.name]
     assert source_warnings
     assert all(getattr(record, "sentry_skip_event", False) for record in source_warnings)
+    assert "private-download-error" not in caplog.text
+    assert "PMID:123" not in caplog.text
     assert dispatch_recorder.provider_markdown_calls == []
     assert dispatch_recorder.provider_conversion_calls == []
     assert dispatch_recorder.upload_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["import", "resolve"])
+@pytest.mark.parametrize("phase", ["normalization", "lookup"])
+@pytest.mark.parametrize("reporter_broken", [False, True], ids=["capture", "capture_fails"])
+async def test_source_failure_preserves_item_and_redacts_telemetry(
+    monkeypatch, caplog, step, phase, reporter_broken,
+):
+    import logging
+
+    import sentry_sdk
+    from sentry_sdk.integrations.logging import LoggingIntegration
+    from sentry_sdk.transport import Transport
+    from src.lib.document_sources import identifier_import as module
+    from src.lib.document_sources.models import DocumentSourceError
+    from src.lib.observability.sentry import before_send
+
+    identifier = "PMID:987654321"
+    outer_detail = "fake-private-provider-message"
+    cause_detail = "fake-private-provider-url"
+    reporter_detail = "fake-private-capture-error"
+
+    def fail(*args, **kwargs):
+        try:
+            raise OSError(cause_detail)
+        except OSError as cause:
+            raise DocumentSourceError(outer_detail) from cause
+
+    provider = _FakeProvider()
+    provider.resolve_reference = AsyncMock(side_effect=fail)
+    service = IdentifierImportService(
+        provider_factory=fail if phase == "normalization" else lambda: provider,
+        upload_execution_service=_DispatchRecorder(),
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+    )
+    kwargs = dict(
+        identifiers=identifier, user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR, provider_groups=(),
+            authorized_group_ids=(), curator_token="curator-token",
+        ),
+    )
+    events = []
+
+    class MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            for item in envelope.items:
+                if item.headers["type"] == "event":
+                    events.append(item.get_event())
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "false")
+    report = Mock(wraps=module.report_runtime_exception)
+    if reporter_broken:
+        report.side_effect = RuntimeError(reporter_detail)
+    monkeypatch.setattr(module, "report_runtime_exception", report)
+
+    with sentry_sdk.Client(
+        dsn="https://public@example.invalid/1", transport=MemoryTransport, before_send=before_send,
+        default_integrations=False, integrations=[LoggingIntegration(event_level=logging.WARNING)],
+        include_local_variables=False,
+    ) as client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        scope.add_event_processor(lambda event, hint: {**event, "request": {"url": f"/source/{identifier}"}})
+        if step == "import":
+            result = await service.import_identifiers(background_tasks=BackgroundTasks(), **kwargs)
+        else:
+            result = await service.resolve_identifiers(**kwargs)
+
+    assert result.requested_count == result.error_count == 1
+    item, = result.results
+    assert item.identifier == identifier
+    assert item.normalized_identifier == (None if phase == "normalization" else identifier)
+    assert (item.status, item.error_code, item.message) == (
+        "error", "document_source_unavailable", "Document-source lookup is unavailable.",
+    )
+    operation = "source_normalization_failed" if phase == "normalization" else f"source_{step}_failed"
+    report.assert_called_once()
+    error, = report.call_args.args
+    assert type(error) is RuntimeError
+    assert error.__traceback__ is not None
+    assert error.__cause__ is error.__context__ is None
+    assert report.call_args.kwargs["include_request"] is False
+    warnings = [r for r in caplog.records if r.name == module.__name__]
+    assert warnings and all(getattr(r, "sentry_skip_event", False) for r in warnings)
+    for private in (identifier, outer_detail, cause_detail, reporter_detail):
+        assert private not in caplog.text
+        assert private not in repr(events)
+    if reporter_broken:
+        assert events == []
+    else:
+        event, = events
+        assert "request" not in event
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "identifier_import", "operation": operation, "exception_type": "DocumentSourceError",
+        }
+        exception, = event["exception"]["values"]
+        assert exception["type"] == "RuntimeError"
+        assert exception["value"] == "Document-source identifier lookup failed"
+
+
+def test_source_failure_skips_previously_reported_cause(monkeypatch):
+    from src.lib.document_sources import identifier_import as module
+    from src.lib.document_sources.models import DocumentSourceError
+
+    cause = OSError("already captured")
+    monkeypatch.setattr(cause, "_ai_curation_sentry_captured", True, raising=False)
+    error = DocumentSourceError("provider unavailable")
+    error.__cause__ = cause
+    report = Mock()
+    monkeypatch.setattr(module, "report_runtime_exception", report)
+
+    module._report_source_failure(error, "source_resolve_failed")
+    report.assert_not_called()
+
+
+def test_source_failure_propagates_cancellation(monkeypatch):
+    import asyncio
+
+    from src.lib.document_sources import identifier_import as module
+    from src.lib.document_sources.models import DocumentSourceError
+
+    monkeypatch.setattr(module, "report_runtime_exception", Mock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        module._report_source_failure(DocumentSourceError("provider unavailable"), "source_import_failed")
 
 
 @pytest.mark.asyncio
