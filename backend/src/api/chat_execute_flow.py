@@ -18,6 +18,7 @@ from .chat_common import (
     _claim_active_stream_lifecycle,
     _generate_title_from_turn,
     _get_chat_history_repository,
+    _history_curation_handoff,
     _require_user_sub,
     _resolve_session_create_active_document,
     _rollback_and_raise,
@@ -486,10 +487,10 @@ def _build_execute_flow_summary_row(
         if created_at is not None:
             break
 
-    curation_handoff = payload_json.get("curation_handoff")
+    curation_handoff = _history_curation_handoff(terminal_events)
     curation_handoff_session_count = (
-        len(curation_handoff.get("review_session_ids") or [])
-        if isinstance(curation_handoff, dict)
+        len(curation_handoff["review_session_ids"])
+        if curation_handoff is not None
         else 0
     )
 

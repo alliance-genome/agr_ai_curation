@@ -225,10 +225,10 @@ describe('TranscriptMessage', () => {
     expect(screen.queryAllByRole('button')).toHaveLength(0)
   })
 
-  it('renders a curation handoff card and suppresses the legacy empty flow summary placeholder', () => {
+  it('renders a curation handoff card alongside flow summary text', () => {
     renderTranscriptMessage({
       role: 'flow',
-      content: 'No final user-visible output was emitted.',
+      content: 'Prepared 1 curation review session.',
       curationHandoff: {
         reviewSessionIds: ['review-transcript-1'],
         adapterKeys: ['gene'],
@@ -236,13 +236,13 @@ describe('TranscriptMessage', () => {
       },
     })
 
+    expect(screen.getByText('Prepared 1 curation review session.')).toBeInTheDocument()
     expect(screen.getByTestId('transcript-curation-handoff-card')).toBeInTheDocument()
     expect(screen.getByText('Ready in Curation Review')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
       'href',
       '/curation/review-transcript-1',
     )
-    expect(screen.queryByText('No final user-visible output was emitted.')).not.toBeInTheDocument()
   })
 
   it('throws for unsupported transcript message roles', () => {

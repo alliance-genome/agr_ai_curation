@@ -16,7 +16,6 @@ import { buildAssistantNoticeStyle } from './chatStyles'
 import {
   formatReadingChangedNoticeDisplay,
   getAssistantStatusNotice,
-  isLegacyEmptyFlowSummaryPlaceholder,
 } from './chatMessageUtils'
 import type { FlowRunProgress } from './flowRunProgress'
 import type { ChatCssVariables, Message } from './types'
@@ -121,7 +120,6 @@ function ChatMessageList({
             || (message.role === 'flow' && (message.setAsideNotices?.length || message.curationHandoff))
           ) {
             const hasVisibleText = Boolean(message.content.trim())
-              && !(message.curationHandoff && isLegacyEmptyFlowSummaryPlaceholder(message.content))
             return (
               <div
                 key={message.id || index}

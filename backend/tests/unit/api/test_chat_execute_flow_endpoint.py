@@ -2013,18 +2013,14 @@ def test_execute_flow_endpoint_replays_completed_turn_without_rerunning(
     )
     assert [message.role for message in stored_turn_messages] == ["user", "flow"]
     assert stored_turn_messages[1].message_type == chat.FLOW_SUMMARY_MESSAGE_TYPE
+    assert "curation_handoff" not in stored_turn_messages[1].payload_json
     serialized = chat._serialize_message(stored_turn_messages[1])
     if review_session_ids:
-        assert stored_turn_messages[1].payload_json["curation_handoff"] == {
-            "review_session_ids": review_session_ids,
-            "adapter_keys": adapter_keys,
-        }
         assert serialized.payload_json["curation_handoff"] == {
             "review_session_ids": review_session_ids,
             "adapter_keys": adapter_keys,
         }
     else:
-        assert "curation_handoff" not in stored_turn_messages[1].payload_json
         assert "curation_handoff" not in serialized.payload_json
     assert stored_turn_messages[1].payload_json[chat.FLOW_TRANSCRIPT_ASSISTANT_MESSAGE_KEY].startswith(
         "Flow execution summary for follow-up questions"
@@ -3816,47 +3812,31 @@ def test_flow_summary_row_persists_and_serializes_handoff_only_completion():
     )
 
     assert row.content == "Prepared 1 curation review session."
-    assert row.payload_json["curation_handoff"] == {
-        "review_session_ids": ["review-session-1"],
-        "adapter_keys": ["gene"],
-        "document_id": "doc-1",
-    }
+    assert "curation_handoff" not in row.payload_json
 
-    legacy_record = SimpleNamespace(
-        message_id="msg-legacy-handoff",
+    persisted_record = SimpleNamespace(
+        message_id="msg-handoff",
         session_id="session-handoff",
         chat_kind=chat.ASSISTANT_CHAT_KIND,
         turn_id="turn-handoff",
         role="flow",
         message_type=chat.FLOW_SUMMARY_MESSAGE_TYPE,
-        content="No final user-visible output was emitted.",
-        payload_json={
-            "flow_id": "flow-handoff",
-            chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY: [
-                {
-                    "type": "CURATION_HANDOFF_READY",
-                    "details": {
-                        "review_session_ids": ["review-legacy-1", "review-legacy-2"],
-                        "adapter_keys": ["gene", "allele"],
-                        "document_id": "doc-1",
-                    },
-                },
-            ],
-        },
+        content=row.content,
+        payload_json=row.payload_json,
         trace_id="trace-handoff",
         created_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
     )
 
-    serialized = chat._serialize_message(legacy_record)
+    serialized = chat._serialize_message(persisted_record)
     assert serialized.payload_json["curation_handoff"] == {
-        "review_session_ids": ["review-legacy-1", "review-legacy-2"],
-        "adapter_keys": ["gene", "allele"],
+        "review_session_ids": ["review-session-1"],
+        "adapter_keys": ["gene"],
         "document_id": "doc-1",
     }
     assert chat._FLOW_TRANSCRIPT_REPLAY_TERMINAL_EVENTS_KEY not in serialized.payload_json
 
 
-def test_flow_summary_row_omits_curation_handoff_when_review_session_ids_empty():
+def test_flow_summary_row_omits_curation_handoff_when_review_session_ids_empty_or_missing_details():
     row = chat._build_execute_flow_summary_row(
         flow_id="flow-empty-handoff",
         flow_name="Empty Handoff Flow",
@@ -3888,3 +3868,6 @@ def test_flow_summary_row_omits_curation_handoff_when_review_session_ids_empty()
 
     assert "curation_handoff" not in row.payload_json
     assert row.content == "No final user-visible output was emitted."
+    assert chat._history_curation_handoff(
+        [{"type": "CURATION_HANDOFF_READY", "review_session_ids": ["top-level-only"]}]
+    ) is None

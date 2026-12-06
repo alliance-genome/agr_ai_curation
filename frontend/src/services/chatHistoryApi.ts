@@ -2,7 +2,7 @@ import { isEvidenceRecord } from '@/features/curation/evidenceRecordGuard'
 import { readCurationApiError } from '@/features/curation/services/api'
 import { normalizeChatHistoryValue } from '@/lib/chatHistoryNormalization'
 import {
-  extractCurationHandoff,
+  extractCurationHandoffFromHistoryPayload,
   type CurationHandoffInfo,
 } from '@/components/Chat/CurationHandoffCard'
 import type { FileInfo } from '@/components/Chat/FileDownloadCard'
@@ -409,7 +409,7 @@ function toRestorableChatMessage(
 
   const evidenceRecords = extractEvidenceRecords(payload?.evidence_records)
   const curationSupport = extractEvidenceCurationSupport(payload)
-  const curationHandoff = extractCurationHandoff(payload)
+  const curationHandoff = extractCurationHandoffFromHistoryPayload(payload)
 
   const notices: OutputSetAsideNotice[] = []
   if (Array.isArray(payload?.set_aside_notices)) {

@@ -102,7 +102,7 @@ import type {
   SerializedMessage,
   StoredChatData,
 } from './types'
-import { extractCurationHandoff } from './CurationHandoffCard'
+import { extractCurationHandoffFromEvent } from './CurationHandoffCard'
 import type { FileInfo } from './FileDownloadCard'
 import { readChatSetAsideNotice, readOutputSetAside } from '@/features/curation/setAside/setAsideSummary'
 
@@ -1241,7 +1241,7 @@ export function useChatController({
 
       // CURATION_HANDOFF_READY - attach prepared curation review session link(s) to the turn
       if (parsed.type === 'CURATION_HANDOFF_READY') {
-        const curationHandoff = extractCurationHandoff(parsed)
+        const curationHandoff = extractCurationHandoffFromEvent(parsed)
         if (!curationHandoff) {
           return
         }

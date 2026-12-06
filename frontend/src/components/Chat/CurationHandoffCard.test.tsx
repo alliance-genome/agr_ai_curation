@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import { render, screen } from '@testing-library/react'
 
-import CurationHandoffCard, { extractCurationHandoff } from './CurationHandoffCard'
+import CurationHandoffCard, {
+  extractCurationHandoffFromEvent,
+  extractCurationHandoffFromHistoryPayload,
+} from './CurationHandoffCard'
 
-describe('extractCurationHandoff', () => {
-  it('extracts review session ids and adapter keys from nested SSE details', () => {
+describe('curation handoff extractors', () => {
+  it('extracts review session ids and adapter keys from SSE details', () => {
     expect(
-      extractCurationHandoff({
+      extractCurationHandoffFromEvent({
         type: 'CURATION_HANDOFF_READY',
         details: {
           review_session_ids: ['session-1', 'session-1', ' session-2 '],
@@ -24,7 +27,7 @@ describe('extractCurationHandoff', () => {
 
   it('extracts curation_handoff metadata from persisted history payloads', () => {
     expect(
-      extractCurationHandoff({
+      extractCurationHandoffFromHistoryPayload({
         flow_id: 'flow-1',
         curation_handoff: {
           review_session_ids: ['review-abc'],
@@ -37,15 +40,32 @@ describe('extractCurationHandoff', () => {
     })
   })
 
-  it('returns null when review_session_ids is empty or missing', () => {
+  it('returns null when review_session_ids is empty, missing, or outside the exact contract shape', () => {
     expect(
-      extractCurationHandoff({
+      extractCurationHandoffFromEvent({
         type: 'CURATION_HANDOFF_READY',
         details: { review_session_ids: [], adapter_keys: ['gene'] },
       }),
     ).toBeNull()
-    expect(extractCurationHandoff({ type: 'CURATION_HANDOFF_READY', details: {} })).toBeNull()
-    expect(extractCurationHandoff(null)).toBeNull()
+    expect(
+      extractCurationHandoffFromEvent({
+        type: 'CURATION_HANDOFF_READY',
+        review_session_ids: ['top-level-session'],
+      }),
+    ).toBeNull()
+    expect(
+      extractCurationHandoffFromEvent({
+        type: 'CURATION_HANDOFF_READY',
+        details: { reviewSessionIds: ['camel-case-session'] },
+      }),
+    ).toBeNull()
+    expect(
+      extractCurationHandoffFromHistoryPayload({
+        data: { review_session_ids: ['wrong-container'] },
+      }),
+    ).toBeNull()
+    expect(extractCurationHandoffFromEvent(null)).toBeNull()
+    expect(extractCurationHandoffFromHistoryPayload(null)).toBeNull()
   })
 })
 

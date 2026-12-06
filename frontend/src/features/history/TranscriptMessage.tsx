@@ -5,10 +5,7 @@ import type { Theme } from '@mui/material/styles'
 import type { OutputSetAsideNotice } from '@/features/curation/setAside/setAsideSummary'
 import ChatTableOutputs from '@/components/Chat/ChatTableOutputs'
 import CurationHandoffCard, { type CurationHandoffInfo } from '@/components/Chat/CurationHandoffCard'
-import {
-  formatReadingChangedNoticeDisplay,
-  isLegacyEmptyFlowSummaryPlaceholder,
-} from '@/components/Chat/chatMessageUtils'
+import { formatReadingChangedNoticeDisplay } from '@/components/Chat/chatMessageUtils'
 import EvidenceCard from '@/components/Chat/EvidenceCard'
 import FileDownloadCard, { type FileInfo } from '@/components/Chat/FileDownloadCard'
 import FlowStepEvidenceCard from '@/components/Chat/FlowStepEvidenceCard'
@@ -223,7 +220,7 @@ export default function TranscriptMessage({ message }: TranscriptMessageProps) {
             />
           ) : message.setAsideNotices?.length ? (
             <ChatTableOutputs content={message.content} notices={message.setAsideNotices} />
-          ) : message.content.trim() && !(message.curationHandoff && isLegacyEmptyFlowSummaryPlaceholder(message.content)) ? (
+          ) : message.content.trim() ? (
             message.content
           ) : null}
           {message.curationHandoff ? (

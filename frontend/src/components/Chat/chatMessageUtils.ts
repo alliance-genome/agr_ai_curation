@@ -326,10 +326,6 @@ export function addAssistantSetAsideNotice(
   return next
 }
 
-export function isLegacyEmptyFlowSummaryPlaceholder(content: string): boolean {
-  return content.trim() === 'No final user-visible output was emitted.'
-}
-
 function sameSessionIds(left?: string[], right?: string[]): boolean {
   if (!left || !right || left.length !== right.length) {
     return false

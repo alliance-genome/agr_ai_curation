@@ -60,45 +60,42 @@ function formatAdapterLabel(adapterKey: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase())
 }
 
-export function extractCurationHandoff(value: unknown): CurationHandoffInfo | null {
-  if (!isRecord(value)) {
+function parseCurationHandoffRecord(record: unknown): CurationHandoffInfo | null {
+  if (!isRecord(record)) {
     return null
   }
 
-  const candidates: Array<Record<string, unknown>> = []
-  if (isRecord(value.curation_handoff)) {
-    candidates.push(value.curation_handoff)
-  }
-  if (isRecord(value.curationHandoff)) {
-    candidates.push(value.curationHandoff)
-  }
-  if (isRecord(value.details)) {
-    candidates.push(value.details)
-  }
-  if (isRecord(value.data)) {
-    candidates.push(value.data)
-  }
-  candidates.push(value)
-
-  for (const candidate of candidates) {
-    const rawSessionIds = candidate.review_session_ids ?? candidate.reviewSessionIds
-    const reviewSessionIds = readNonEmptyStringArray(rawSessionIds, true)
-    if (reviewSessionIds.length === 0) {
-      continue
-    }
-
-    const rawAdapterKeys = candidate.adapter_keys ?? candidate.adapterKeys
-    const adapterKeys = readNonEmptyStringArray(rawAdapterKeys, false)
-    const documentId = readString(candidate.document_id ?? candidate.documentId)
-
-    return {
-      reviewSessionIds,
-      adapterKeys,
-      ...(documentId ? { documentId } : {}),
-    }
+  const reviewSessionIds = readNonEmptyStringArray(record.review_session_ids, true)
+  if (reviewSessionIds.length === 0) {
+    return null
   }
 
-  return null
+  const adapterKeys = readNonEmptyStringArray(record.adapter_keys, false)
+  const documentId = readString(record.document_id)
+
+  return {
+    reviewSessionIds,
+    adapterKeys,
+    ...(documentId ? { documentId } : {}),
+  }
+}
+
+export function extractCurationHandoffFromEvent(event: unknown): CurationHandoffInfo | null {
+  if (!isRecord(event)) {
+    return null
+  }
+
+  return parseCurationHandoffRecord(event.details)
+}
+
+export function extractCurationHandoffFromHistoryPayload(
+  payload: unknown,
+): CurationHandoffInfo | null {
+  if (!isRecord(payload)) {
+    return null
+  }
+
+  return parseCurationHandoffRecord(payload.curation_handoff)
 }
 
 function getSessionLinkLabel(adapterKey: string | undefined, index: number): string {

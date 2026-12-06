@@ -3071,7 +3071,7 @@ describe('Chat local container auto-scroll', () => {
     expect(screen.queryByTestId('curation-handoff-card')).not.toBeInTheDocument()
   })
 
-  it('restores a curation handoff card from server flow_summary history and suppresses legacy placeholder text', async () => {
+  it('restores a curation handoff card from server flow_summary history', async () => {
     const messages = buildRestorableChatMessages([
       {
         message_id: 'summary-handoff-1',
@@ -3081,7 +3081,7 @@ describe('Chat local container auto-scroll', () => {
         message_type: 'flow_summary',
         turn_id: 'turn-restore',
         created_at: '2026-12-06T00:00:00Z',
-        content: 'No final user-visible output was emitted.',
+        content: 'Prepared 1 curation review session.',
         payload_json: {
           curation_handoff: {
             review_session_ids: ['review-restored-1'],
@@ -3097,12 +3097,12 @@ describe('Chat local container auto-scroll', () => {
       restoredTranscript: { sessionId: 'session-restore-handoff', messages },
     })
 
-    expect(await screen.findByText('Ready in Curation Review')).toBeInTheDocument()
+    expect(await screen.findByText('Prepared 1 curation review session.')).toBeInTheDocument()
+    expect(screen.getByText('Ready in Curation Review')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Open in Curation Review' })).toHaveAttribute(
       'href',
       '/curation/review-restored-1',
     )
-    expect(screen.queryByText('No final user-visible output was emitted.')).not.toBeInTheDocument()
   })
 
   it('preserves curation handoff when CURATION_HANDOFF_READY arrives before TEXT_MESSAGE_CONTENT on the same turn', async () => {
