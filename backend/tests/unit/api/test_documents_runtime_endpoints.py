@@ -3792,7 +3792,7 @@ async def test_delete_document_endpoint_translates_post_lock_storage_refusal_to_
     monkeypatch.setattr(documents, "get_pdf_storage_path", lambda: str(tmp_path))
     monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
     monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
-    monkeypatch.setattr(documents, "delete_paper_chunks", lambda *_args, **_kwargs: _async_value({"success": True, "chunks_deleted": 0}))
+    monkeypatch.setattr(documents, "delete_paper_chunks", lambda *_args, **_kwargs: _async_value({"success": True, "chunks_deleted": 3}))
     monkeypatch.setattr(
         documents,
         "delete_paper_object",
@@ -3808,8 +3808,9 @@ async def test_delete_document_endpoint_translates_post_lock_storage_refusal_to_
 
     assert exc.value.status_code == 403
     assert exc.value.detail == (
-        "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
+        "This paper could not be deleted: one of its stored files needs an administrator."
     )
+    assert "Nothing was changed." not in exc.value.detail
     assert file_session.executed_statements[0]._for_update_arg is not None
     assert file_session.rollbacks == 1
     assert file_session.commits == 0
@@ -3817,3 +3818,78 @@ async def test_delete_document_endpoint_translates_post_lock_storage_refusal_to_
     report.assert_not_called()
     assert doc_id not in caplog.text
     assert "other-user" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delete_document_endpoint_reports_cleanup_failure_on_mid_removal_storage_refusal(
+    monkeypatch, tmp_path, caplog,
+):
+    from src.lib.document_files.storage_paths import StoredPathOutsideOwnerStorage
+    from src.lib.observability.sentry import hash_sentry_identifier
+
+    doc_id = str(uuid4())
+    pdf_dir = tmp_path / "user-1" / doc_id
+    pdf_dir.mkdir(parents=True)
+    (pdf_dir / "paper.pdf").write_bytes(b"%PDF-1.7\n")
+    source_dir = tmp_path / "user-1" / "source_markdown"
+    source_dir.mkdir(parents=True)
+    (source_dir / f"{doc_id}.md").write_text("# Markdown\n", encoding="utf-8")
+
+    verify_session = _FakeSession()
+    paper = _doc(
+        id=doc_id,
+        user_id=42,
+        file_path=f"user-1/{doc_id}/paper.pdf",
+        pdfx_json_path=None,
+        processed_json_path=None,
+        source_markdown_path=f"user-1/source_markdown/{doc_id}.md",
+    )
+    snapshot_session = _FakeSession(execute_doc=paper)
+    file_session = _FakeSession(execute_doc=paper)
+    _patch_session_factory(monkeypatch, [verify_session, snapshot_session, file_session])
+
+    def _refuse_mid_removal(paths, *, owner_subject, storage_root=None):
+        assert not pdf_dir.exists()
+        assert list(paths) == [f"user-1/source_markdown/{doc_id}.md"]
+        raise StoredPathOutsideOwnerStorage("late symlink escape")
+
+    report = MagicMock()
+    monkeypatch.setattr(documents, "report_runtime_exception", report)
+    monkeypatch.setattr(documents, "get_pdf_storage_path", lambda: str(tmp_path))
+    monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
+    monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
+    monkeypatch.setattr(documents, "delete_paper_chunks", lambda *_args, **_kwargs: _async_value({"success": True, "chunks_deleted": 2}))
+    monkeypatch.setattr(
+        documents,
+        "delete_paper_object",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("parent delete must not run after mid-removal failure")),
+    )
+    monkeypatch.setattr("src.lib.document_files.service.remove_stored_files", _refuse_mid_removal)
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_paper_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pipeline_tracker, "get_pipeline_status", lambda *_args, **_kwargs: _async_value(None))
+    caplog.set_level(logging.WARNING, logger=documents.logger.name)
+
+    with pytest.raises(HTTPException) as exc:
+        await documents.delete_document_endpoint(doc_id, {"sub": "user-1"})
+
+    assert exc.value.status_code == 500
+    assert exc.value.detail == "The paper could not be deleted. Please try again."
+    assert file_session.executed_statements[0]._for_update_arg is not None
+    assert file_session.rollbacks == 1
+    assert file_session.commits == 0
+    assert file_session.deleted == []
+    report.assert_called_once()
+    assert report.call_args.kwargs == {
+        "component": "documents",
+        "operation": "paper_delete_cleanup_failed",
+        "context": {
+            "document_id_hash": hash_sentry_identifier(doc_id),
+            "step": "stored_files",
+            "exception_type": "StoredPathOutsideOwnerStorage",
+        },
+        "fingerprint": ["paper_delete_cleanup_failed", "stored_files", "StoredPathOutsideOwnerStorage"],
+        "include_request": False,
+    }
+    assert doc_id not in caplog.text
+    assert "late symlink escape" not in caplog.text

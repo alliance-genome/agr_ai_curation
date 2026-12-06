@@ -780,6 +780,9 @@ async def _update_owned_document_metadata(
 _PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL = (
     "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
 )
+_PAPER_DELETE_POST_WIPE_STORED_FILE_REFUSAL_DETAIL = (
+    "This paper could not be deleted: one of its stored files needs an administrator."
+)
 
 
 def _pipeline_payload_from_job(job: Any) -> dict[str, Any] | None:
@@ -1710,7 +1713,7 @@ async def delete_document_endpoint(
             step=step,
         )
 
-    def raise_storage_refusal(exc: StoredPathOutsideOwnerStorage) -> NoReturn:
+    def raise_storage_refusal(exc: StoredPathOutsideOwnerStorage, *, detail: str) -> NoReturn:
         logger.warning(
             "Stored file path validation refused paper delete (document_id_hash=%s)",
             hash_sentry_identifier(canonical_document_id),
@@ -1718,7 +1721,7 @@ async def delete_document_endpoint(
         )
         raise HTTPException(
             status_code=403,
-            detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL,
+            detail=detail,
         ) from exc
 
     try:
@@ -1862,7 +1865,7 @@ async def delete_document_endpoint(
                     str(user["sub"]),
                 )
             except StoredPathOutsideOwnerStorage as exc:
-                raise_storage_refusal(exc)
+                raise_storage_refusal(exc, detail=_PAPER_DELETE_STORED_FILE_REFUSAL_DETAIL)
 
             failure_step = "chunk_wipe"
             failure_already_reported = False
@@ -1880,15 +1883,21 @@ async def delete_document_endpoint(
                             file_session, pg_doc.id, pg_doc.user_id, for_update=True,
                         )
                         cleanup_values = paper_cleanup_snapshot(doc_to_clean)
+                        base_storage = FilePath(get_pdf_storage_path())
+                        user_sub = str(user["sub"])
                         try:
-                            remove_paper_stored_files(
-                                cleanup_values,
-                                base_storage=FilePath(get_pdf_storage_path()),
-                                user_sub=str(user["sub"]),
-                                document_id=canonical_document_id,
-                            )
+                            require_removable_paper_paths(cleanup_values, base_storage, user_sub)
                         except StoredPathOutsideOwnerStorage as exc:
-                            raise_storage_refusal(exc)
+                            raise_storage_refusal(
+                                exc,
+                                detail=_PAPER_DELETE_POST_WIPE_STORED_FILE_REFUSAL_DETAIL,
+                            )
+                        remove_paper_stored_files(
+                            cleanup_values,
+                            base_storage=base_storage,
+                            user_sub=user_sub,
+                            document_id=canonical_document_id,
+                        )
                     except Exception:
                         file_session.rollback()
                         raise
