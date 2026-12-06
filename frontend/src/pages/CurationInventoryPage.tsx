@@ -1,20 +1,53 @@
-import { useMemo } from 'react'
-import { Box, LinearProgress, Stack, Typography } from '@mui/material'
+import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded'
+import {
+  Alert,
+  Box,
+  Button,
+  LinearProgress,
+  Paper,
+  Skeleton,
+  Stack,
+  ToggleButton,
+  ToggleButtonGroup,
+  Typography,
+} from '@mui/material'
+import { alpha, useTheme } from '@mui/material/styles'
+import { useCallback, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { tactileButtonSx } from '@/components/common/buttonStyles'
 import {
   CurationInventoryFilterBar,
   CurationInventoryTable,
-  InventoryStatsCards,
   QueueNavigationButton,
   SavedViewSelector,
   useCurationInventory,
+  type InventoryViewMode,
 } from '../features/curation/inventory'
+import { formatNumber } from '../features/curation/inventory/inventoryPresentation'
+import type { QueueNavigationNotice } from '../features/curation/inventory/QueueNavigationButton'
 import { buildCurationQueueNavigationState } from '../features/curation/services/curationQueueNavigationService'
 
 export default function CurationInventoryPage() {
+  const theme = useTheme()
+  const isDark = theme.palette.mode === 'dark'
   const navigate = useNavigate()
   const inventory = useCurationInventory()
+  const [viewMode, setViewMode] = useState<InventoryViewMode>('sessions')
+  const [queueNotice, setQueueNotice] = useState<QueueNavigationNotice | null>(null)
+  const [savedViewError, setSavedViewError] = useState<string | null>(null)
+
+  const handleSelectAdapterKey = useCallback(
+    (adapterKey: string | null) => {
+      if (!adapterKey) {
+        inventory.clearAdapterKeys()
+        return
+      }
+      inventory.setAdapterKeys([adapterKey])
+    },
+    [inventory],
+  )
+
   const queueRequest = useMemo(
     () => ({
       filters: inventory.filters,
@@ -23,6 +56,7 @@ export default function CurationInventoryPage() {
     }),
     [inventory.filters, inventory.sortBy, inventory.sortDirection],
   )
+
   const sessionErrorMessage = inventory.listQuery.error instanceof Error
     ? inventory.listQuery.error.message
     : undefined
@@ -30,73 +64,247 @@ export default function CurationInventoryPage() {
     ? inventory.statsQuery.error.message
     : undefined
 
+  const stats = inventory.statsQuery.data?.stats
+  const activeNotice = queueNotice
+    ?? (savedViewError ? { severity: 'warning' as const, message: savedViewError } : null)
+
   return (
     <Box
       sx={{
         flex: 1,
         minHeight: 0,
         overflow: 'auto',
-        px: { xs: 2, md: 3 },
-        py: 3,
+        px: { xs: 1.5, md: 2.5 },
+        py: 2,
       }}
     >
-      <Stack spacing={3}>
-        <Stack spacing={0.75}>
-          <Typography variant="h4">Curation Inventory</Typography>
-          <Typography variant="body1" sx={{
-            color: "text.secondary"
-          }}>
-            Browse prepared object review sessions, refine the queue, and open a workspace where curation left off.
-          </Typography>
-        </Stack>
-
-        <Box data-testid="curation-inventory-stats-slot">
-          <InventoryStatsCards
-            errorMessage={statsErrorMessage}
-            isPending={inventory.statsQuery.isFetching}
-            onRetry={() => {
-              void inventory.statsQuery.refetch()
+      <Paper
+        variant="outlined"
+        sx={{
+          overflow: 'hidden',
+          borderRadius: 2,
+          backgroundColor: 'background.paper',
+        }}
+      >
+        {/* Row 1: Compact 54px Top Header Bar */}
+        <Box
+          component="header"
+          data-testid="curation-inventory-header"
+          sx={{
+            minHeight: 54,
+            px: 2,
+            py: 1,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            columnGap: 2,
+            rowGap: 1,
+            borderBottom: '1px solid',
+            borderBottomColor: 'divider',
+            backgroundColor: 'background.paper',
+          }}
+        >
+          {/* Left: Compact page title + quiet borderless metadata summary */}
+          <Stack
+            direction="row"
+            spacing={1.5}
+            useFlexGap
+            sx={{
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              minWidth: 0,
             }}
-            stats={inventory.statsQuery.data?.stats}
-          />
+          >
+            <Typography
+              component="h1"
+              sx={{
+                fontSize: '1.0625rem',
+                fontWeight: 700,
+                lineHeight: 1.25,
+                color: 'text.primary',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              Curation Queue
+            </Typography>
+
+            <Box
+              data-testid="curation-inventory-summary"
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 0.75,
+                flexWrap: 'wrap',
+              }}
+            >
+              {statsErrorMessage ? (
+                <>
+                  <Typography
+                    component="span"
+                    sx={{
+                      fontSize: '0.75rem',
+                      color: isDark ? 'warning.light' : 'warning.dark',
+                    }}
+                  >
+                    Stats unavailable
+                  </Typography>
+                  <Button
+                    onClick={() => {
+                      void inventory.statsQuery.refetch()
+                    }}
+                    size="small"
+                    startIcon={<RefreshRoundedIcon sx={{ fontSize: 16 }} />}
+                    sx={tactileButtonSx}
+                    variant="outlined"
+                  >
+                    Retry stats
+                  </Button>
+                </>
+              ) : stats ? (
+                <Typography
+                  component="span"
+                  sx={{
+                    fontSize: '0.75rem',
+                    color: 'text.secondary',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {`${formatNumber(stats.total_sessions)} ${stats.total_sessions === 1 ? 'session' : 'sessions'} · ${formatNumber(stats.submitted_last_7_days)} submitted this week`}
+                </Typography>
+              ) : inventory.statsQuery.isFetching ? (
+                <Skeleton
+                  data-testid="curation-inventory-summary-skeleton"
+                  height={18}
+                  variant="text"
+                  width={168}
+                />
+              ) : null}
+            </Box>
+          </Stack>
+
+          {/* Right: Inline Saved Views + Sessions/Flow runs switch + 1 Primary CTA */}
+          <Stack
+            direction="row"
+            spacing={1}
+            useFlexGap
+            sx={{
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              justifyContent: 'flex-end',
+            }}
+          >
+            <SavedViewSelector
+              filters={inventory.filters}
+              onApplyView={inventory.applySavedView}
+              onClearSelection={inventory.clearSavedViewSelection}
+              onErrorChange={setSavedViewError}
+              selectedViewId={inventory.savedViewId}
+              sortBy={inventory.sortBy}
+              sortDirection={inventory.sortDirection}
+            />
+
+            <ToggleButtonGroup
+              aria-label="Queue view mode"
+              exclusive
+              onChange={(_event, nextMode: InventoryViewMode | null) => {
+                if (nextMode) {
+                  setViewMode(nextMode)
+                }
+              }}
+              size="small"
+              sx={{
+                height: 30,
+                backgroundColor: isDark
+                  ? alpha(theme.palette.common.white, 0.04)
+                  : alpha(theme.palette.text.primary, 0.03),
+                borderRadius: '6px',
+                '& .MuiToggleButton-root': {
+                  height: 30,
+                  px: 1.25,
+                  py: 0,
+                  fontSize: '0.75rem',
+                  fontWeight: 500,
+                  textTransform: 'none',
+                  borderColor: theme.palette.divider,
+                  color: theme.palette.text.secondary,
+                  whiteSpace: 'nowrap',
+                  '&.Mui-selected': {
+                    backgroundColor: alpha(theme.palette.primary.main, isDark ? 0.2 : 0.12),
+                    color: isDark ? theme.palette.primary.light : theme.palette.primary.dark,
+                    fontWeight: 600,
+                    '&:hover': {
+                      backgroundColor: alpha(theme.palette.primary.main, isDark ? 0.26 : 0.16),
+                    },
+                  },
+                  '&:focus-visible': {
+                    outline: `2px solid ${theme.palette.primary.main}`,
+                    outlineOffset: -2,
+                    zIndex: 1,
+                  },
+                },
+              }}
+              value={viewMode}
+            >
+              <ToggleButton value="sessions">Sessions</ToggleButton>
+              <ToggleButton value="flow_runs">Flow runs</ToggleButton>
+            </ToggleButtonGroup>
+
+            <QueueNavigationButton
+              onStatusNotice={setQueueNotice}
+              request={queueRequest}
+            />
+          </Stack>
         </Box>
 
-        <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <SavedViewSelector
-            filters={inventory.filters}
-            onApplyView={inventory.applySavedView}
-            onClearSelection={inventory.clearSavedViewSelection}
-            selectedViewId={inventory.savedViewId}
-            sortBy={inventory.sortBy}
-            sortDirection={inventory.sortDirection}
-          />
-        </Box>
-
+        {/* Row 2: Compact 42px Unified Filter Bar */}
         <CurationInventoryFilterBar
           adapterKeys={inventory.adapterKeys}
           adapterOptions={inventory.adapterOptions}
           hasActiveFilters={inventory.hasActiveFilters}
           isRefreshing={inventory.listQuery.isFetching || inventory.statsQuery.isFetching}
-          onClearAdapterKeys={inventory.clearAdapterKeys}
           onClearAllFilters={inventory.clearAllFilters}
           onClearStatuses={inventory.clearStatuses}
           onSearchChange={inventory.handleSearchChange}
-          onToggleAdapterKey={inventory.toggleAdapterKey}
+          onSelectAdapterKey={handleSelectAdapterKey}
           onToggleStatus={inventory.toggleStatus}
-          queueActions={<QueueNavigationButton request={queueRequest} />}
           searchInput={inventory.searchInput}
-          stats={inventory.statsQuery.data?.stats}
+          stats={stats}
           statuses={inventory.statuses}
         />
 
+        {/* Unified auto-hidden notice strip for queue navigation / saved view notices */}
+        {activeNotice && (
+          <Alert
+            onClose={() => {
+              if (queueNotice) {
+                setQueueNotice(null)
+              } else {
+                setSavedViewError(null)
+              }
+            }}
+            severity={activeNotice.severity}
+            sx={{
+              borderRadius: 0,
+              borderBottom: '1px solid',
+              borderBottomColor: 'divider',
+              py: 0.25,
+            }}
+          >
+            {activeNotice.message}
+          </Alert>
+        )}
+
+        {/* Streamlined 6-column table */}
         <Box sx={{ position: 'relative' }}>
           {inventory.listQuery.isLoading && (
             <LinearProgress
               sx={{
                 position: 'absolute',
-                top: -1,
+                top: 0,
                 left: 0,
                 right: 0,
+                height: 2,
                 zIndex: 1,
               }}
             />
@@ -124,9 +332,10 @@ export default function CurationInventoryPage() {
             sessions={inventory.listQuery.data?.sessions ?? []}
             sortBy={inventory.sortBy}
             sortDirection={inventory.sortDirection}
+            viewMode={viewMode}
           />
         </Box>
-      </Stack>
+      </Paper>
     </Box>
-  );
+  )
 }

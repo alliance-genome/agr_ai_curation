@@ -201,10 +201,10 @@ export function useCurationInventory() {
     }))
   }
 
-  function toggleAdapterKey(adapterKey: string) {
+  function setAdapterKeys(nextAdapterKeys: string[]) {
     applyManualFilterChange((currentFilters) => ({
       ...currentFilters,
-      adapter_keys: toggleValue(currentFilters.adapter_keys ?? [], adapterKey),
+      adapter_keys: [...nextAdapterKeys],
     }))
   }
 
@@ -285,7 +285,7 @@ export function useCurationInventory() {
     hasActiveFilters: hasActiveFilters(baseFilters, searchInput),
     toggleStatus,
     clearStatuses,
-    toggleAdapterKey,
+    setAdapterKeys,
     clearAdapterKeys,
     clearAllFilters,
     clearSavedViewSelection,

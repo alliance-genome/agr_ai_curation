@@ -1,4 +1,4 @@
-import type { ChipProps, Theme } from '@mui/material'
+import type { Theme } from '@mui/material/styles'
 import { alpha } from '@mui/material/styles'
 import { format, formatDistanceToNow } from 'date-fns'
 
@@ -7,6 +7,7 @@ import type {
   CurationEvidenceSummary,
   CurationSessionStats,
   CurationSessionStatus,
+  CurationSessionSummary,
   CurationValidationSummary,
 } from '../types'
 
@@ -14,6 +15,19 @@ export interface InventoryFilterOption {
   key: string
   label: string
   colorToken?: string | null
+}
+
+export interface StatusVisualTokens {
+  dotColor: string
+  textColor: string
+  backgroundColor: string
+  borderColor: string
+}
+
+export interface AdapterTagTokens {
+  textColor: string
+  backgroundColor: string
+  borderColor: string
 }
 
 interface ValidationBuckets {
@@ -72,21 +86,43 @@ export function getStatusCount(
   }
 }
 
-export function getStatusChipColor(status: CurationSessionStatus): NonNullable<ChipProps['color']> {
+export function getStatusVisualTokens(
+  theme: Theme,
+  status: CurationSessionStatus
+): StatusVisualTokens {
+  const isDark = theme.palette.mode === 'dark'
+
+  const resolvePaletteTone = (
+    paletteKey: 'primary' | 'warning' | 'info' | 'success' | 'error'
+  ): StatusVisualTokens => {
+    const tone = theme.palette[paletteKey]
+    return {
+      dotColor: tone.main,
+      textColor: isDark ? tone.light : tone.dark,
+      backgroundColor: alpha(tone.main, isDark ? 0.16 : 0.1),
+      borderColor: alpha(tone.main, isDark ? 0.34 : 0.3),
+    }
+  }
+
   switch (status) {
     case 'new':
-      return 'primary'
+      return resolvePaletteTone('primary')
     case 'in_progress':
-      return 'warning'
+      return resolvePaletteTone('warning')
     case 'ready_for_submission':
-      return 'info'
+      return resolvePaletteTone('info')
     case 'submitted':
-      return 'success'
+      return resolvePaletteTone('success')
     case 'rejected':
-      return 'error'
+      return resolvePaletteTone('error')
     case 'paused':
     default:
-      return 'default'
+      return {
+        dotColor: theme.palette.text.secondary,
+        textColor: theme.palette.text.secondary,
+        backgroundColor: alpha(theme.palette.text.primary, isDark ? 0.1 : 0.06),
+        borderColor: alpha(theme.palette.text.primary, isDark ? 0.24 : 0.2),
+      }
   }
 }
 
@@ -128,20 +164,90 @@ export function getAdapterChipColor(
   }
 }
 
-export function formatSessionDate(value?: string | null): string {
+export function getAdapterTagTokens(
+  theme: Theme,
+  adapter: Pick<CurationAdapterRef, 'color_token' | 'metadata'>
+): AdapterTagTokens {
+  const isDark = theme.palette.mode === 'dark'
+  const paletteKey = getAdapterChipColor(adapter)
+  const tone = theme.palette[paletteKey]
+
+  return {
+    textColor: isDark ? tone.light : tone.dark,
+    backgroundColor: alpha(tone.main, isDark ? 0.14 : 0.09),
+    borderColor: alpha(tone.main, isDark ? 0.3 : 0.26),
+  }
+}
+
+export function getDocumentIdentifierLine(
+  session: Pick<CurationSessionSummary, 'document' | 'flow_run_id'>,
+  options?: { nested?: boolean }
+): string {
+  const docParts: string[] = []
+
+  if (session.document.pmid) {
+    docParts.push(`PMID:${session.document.pmid}`)
+  }
+
+  if (session.document.reference_curie) {
+    docParts.push(session.document.reference_curie)
+  } else if (session.document.doi && !session.document.pmid) {
+    docParts.push(`DOI:${session.document.doi}`)
+  }
+
+  if (docParts.length === 0 && session.document.filename) {
+    docParts.push(session.document.filename)
+  }
+
+  if (docParts.length === 0) {
+    docParts.push(session.document.document_id)
+  }
+
+  if (options?.nested && session.flow_run_id) {
+    return [`Flow ${session.flow_run_id}`, ...docParts].join(' · ')
+  }
+
+  return docParts.join(' · ')
+}
+
+export function formatNumber(value: number): string {
+  return new Intl.NumberFormat('en-US').format(value)
+}
+
+function parseValidDate(value?: string | null): Date | null {
   if (!value) {
+    return null
+  }
+
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
+
+export function formatSessionDate(value?: string | null): string {
+  const parsed = parseValidDate(value)
+  if (!parsed) {
     return 'Not available'
   }
 
-  return format(new Date(value), 'MMM d, yyyy')
+  return format(parsed, 'MMM d, yyyy')
 }
 
-export function formatLastWorkedAt(value?: string | null): string {
-  if (!value) {
+export function formatSessionTimestamp(value?: string | null): string {
+  const parsed = parseValidDate(value)
+  if (!parsed) {
+    return 'Not available'
+  }
+
+  return format(parsed, 'MMM d, yyyy, h:mm a')
+}
+
+export function formatRelativeTimestamp(value?: string | null): string {
+  const parsed = parseValidDate(value)
+  if (!parsed) {
     return 'Not started'
   }
 
-  return formatDistanceToNow(new Date(value), { addSuffix: true })
+  return formatDistanceToNow(parsed, { addSuffix: true })
 }
 
 export function getValidationBuckets(
@@ -173,7 +279,7 @@ export function getValidationBuckets(
 
 export function getValidationLabel(validation?: CurationValidationSummary | null): string {
   if (!validation) {
-    return 'Not requested'
+    return 'Not checked'
   }
 
   if (validation.state === 'pending') {
@@ -181,7 +287,7 @@ export function getValidationLabel(validation?: CurationValidationSummary | null
   }
 
   if (validation.state === 'failed') {
-    return 'Failed'
+    return 'Check failed'
   }
 
   const buckets = getValidationBuckets(validation)
@@ -200,7 +306,7 @@ export function getValidationLabel(validation?: CurationValidationSummary | null
     parts.push(`${buckets.neutral} skipped`)
   }
 
-  return parts.join(' ') || 'No results'
+  return parts.join(' · ') || 'No checks'
 }
 
 export function getEvidenceLabel(evidence?: CurationEvidenceSummary | null): string {
@@ -215,6 +321,8 @@ export function getEvidenceTone(
   theme: Theme,
   evidence?: CurationEvidenceSummary | null
 ): string {
+  const isDark = theme.palette.mode === 'dark'
+
   if (!evidence || evidence.total_anchor_count === 0) {
     return theme.palette.text.secondary
   }
@@ -222,14 +330,16 @@ export function getEvidenceTone(
   const resolvedRatio = evidence.resolved_anchor_count / evidence.total_anchor_count
 
   if (resolvedRatio >= 0.75) {
-    return theme.palette.success.main
+    return isDark ? theme.palette.success.light : theme.palette.success.dark
   }
 
   if (resolvedRatio > 0) {
-    return theme.palette.warning.main
+    return isDark ? theme.palette.warning.light : theme.palette.warning.dark
   }
 
-  return evidence.degraded ? theme.palette.error.main : theme.palette.text.secondary
+  return evidence.degraded
+    ? (isDark ? theme.palette.error.light : theme.palette.error.dark)
+    : theme.palette.text.secondary
 }
 
 export function getValidationSegmentStyles(
