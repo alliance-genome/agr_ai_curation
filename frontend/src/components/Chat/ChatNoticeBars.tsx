@@ -1,6 +1,8 @@
-import { useTheme } from '@mui/material/styles'
+import { Alert, Button, Stack, TextField, Typography } from '@mui/material'
+import { alpha, type SxProps, type Theme } from '@mui/material/styles'
 
-import { buildNoticeStyle } from './chatStyles'
+import { tactileButtonSx } from '@/components/common/buttonStyles'
+
 import type { PrepStatus } from './types'
 
 interface ChatNoticeBarsProps {
@@ -19,6 +21,47 @@ interface ChatNoticeBarsProps {
   onDismissRefinePrompt: () => void
 }
 
+const compactAlertSx: SxProps<Theme> = (theme) => ({
+  py: 0.5,
+  px: 1.25,
+  borderRadius: '6px',
+  fontSize: '0.8125rem',
+  lineHeight: 1.4,
+  alignItems: 'flex-start',
+  border: `1px solid ${theme.palette.divider}`,
+  '& .MuiAlert-icon': {
+    fontSize: 18,
+    py: 0.25,
+    mr: 1,
+  },
+  '& .MuiAlert-message': {
+    py: 0.25,
+    width: '100%',
+    minWidth: 0,
+  },
+})
+
+function buildToneAlertSx(tone: 'success' | 'info' | 'warning' | 'error'): SxProps<Theme> {
+  return (theme) => {
+    const paletteColor = theme.palette[tone].main
+    const textColor = theme.palette.mode === 'dark'
+      ? theme.palette[tone].light
+      : theme.palette[tone].dark
+    return {
+      ...((typeof compactAlertSx === 'function' ? compactAlertSx(theme) : compactAlertSx) as Record<string, unknown>),
+      borderColor: alpha(paletteColor, 0.35),
+      backgroundColor: alpha(paletteColor, theme.palette.mode === 'dark' ? 0.12 : 0.08),
+      color: textColor,
+      '& .MuiAlert-icon': {
+        fontSize: 18,
+        py: 0.25,
+        mr: 1,
+        color: paletteColor,
+      },
+    }
+  }
+}
+
 function ChatNoticeBars({
   prepStatus,
   limitNotices,
@@ -34,155 +77,154 @@ function ChatNoticeBars({
   onSendQuickMessage,
   onDismissRefinePrompt,
 }: ChatNoticeBarsProps) {
-  const theme = useTheme()
-  const prepStatusStyle = prepStatus ? buildNoticeStyle(theme, prepStatus.kind) : undefined
   const quickSendDisabled = isLoading || isReadingSelectionEmpty || isReadingBlocked
+  const hasAnyNotice = Boolean(
+    prepStatus
+    || limitNotices.length > 0
+    || refinePrompt
+    || !weaviateConnected
+    || showCurationDbWarning,
+  )
+
+  if (!hasAnyNotice) {
+    return null
+  }
 
   return (
-    <>
+    <Stack
+      data-testid="chat-notice-bars"
+      spacing={0.75}
+      sx={(theme) => ({
+        px: 1.5,
+        py: 0.75,
+        borderBottom: `1px solid ${theme.palette.divider}`,
+        backgroundColor: theme.palette.background.paper,
+        flexShrink: 0,
+      })}
+    >
       {prepStatus && (
-        <div
+        <Alert
+          severity={prepStatus.kind}
           role={prepStatus.kind === 'error' ? 'alert' : 'status'}
-          style={{
-            margin: '8px 0',
-            padding: '8px 12px',
-            borderRadius: '6px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '4px',
-            ...prepStatusStyle,
-          }}
+          sx={buildToneAlertSx(prepStatus.kind)}
         >
-          <span>{prepStatus.message}</span>
-        </div>
+          <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'inherit' }}>
+            {prepStatus.message}
+          </Typography>
+        </Alert>
       )}
 
       {limitNotices.length > 0 && (
-        <div
-          style={{
-            margin: '8px 0',
-            padding: '8px 12px',
-            borderRadius: '6px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '4px',
-            ...buildNoticeStyle(theme, 'info'),
-          }}
-        >
-          {limitNotices.map((notice, index) => (
-            <span key={index}>{notice}</span>
-          ))}
-        </div>
+        <Alert severity="info" role="note" sx={buildToneAlertSx('info')}>
+          <Stack spacing={0.25}>
+            {limitNotices.map((notice, index) => (
+              <Typography key={index} variant="body2" sx={{ fontSize: '0.8125rem', color: 'inherit' }}>
+                {notice}
+              </Typography>
+            ))}
+          </Stack>
+        </Alert>
       )}
 
       {refinePrompt && (
-        <div
-          style={{
-            margin: '8px 0',
-            padding: '8px 12px',
-            borderRadius: '6px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '8px',
-            ...buildNoticeStyle(theme, 'error'),
-          }}
-        >
-          <span>{refinePrompt}</span>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
-              type="text"
-              value={refineText}
-              onChange={(event) => onRefineTextChange(event.target.value)}
-              placeholder="e.g., Use limit 50 for mouse (MGI)"
-              style={{
-                padding: '6px 8px',
-                borderRadius: '4px',
-                border: `1px solid ${theme.palette.divider}`,
-                background: theme.palette.background.paper,
-                color: theme.palette.text.primary,
-                minWidth: '260px',
-              }}
-            />
-            <button
-              onClick={onRefineSubmit}
-              disabled={quickSendDisabled || !refineText.trim()}
-              style={{
-                padding: '6px 12px',
-                borderRadius: '4px',
-                border: `1px solid ${theme.palette.error.main}`,
-                background: theme.palette.error.main,
-                color: theme.palette.error.contrastText,
-                cursor: quickSendDisabled || !refineText.trim() ? 'not-allowed' : 'pointer',
-                opacity: quickSendDisabled || !refineText.trim() ? 0.6 : 1,
-              }}
+        <Alert severity="error" role="alert" sx={buildToneAlertSx('error')}>
+          <Stack spacing={1}>
+            <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'inherit' }}>
+              {refinePrompt}
+            </Typography>
+            <Stack
+              direction="row"
+              spacing={0.75}
+              useFlexGap
+              sx={{ flexWrap: 'wrap', alignItems: 'center' }}
             >
-              Send
-            </button>
-            <button
-              onClick={() => onSendQuickMessage('Use limit 50 and add a species/provider filter.')}
-              disabled={quickSendDisabled}
-              style={{
-                padding: '4px 10px',
-                borderRadius: '4px',
-                border: `1px solid ${theme.palette.error.main}`,
-                background: theme.palette.error.main,
-                color: theme.palette.error.contrastText,
-                cursor: quickSendDisabled ? 'not-allowed' : 'pointer',
-                opacity: quickSendDisabled ? 0.6 : 1,
-              }}
-            >
-              Proceed with limit 50
-            </button>
-            <button
-              onClick={() => onSendQuickMessage('Use limit 100 and add a species/provider filter.')}
-              disabled={quickSendDisabled}
-              style={{
-                padding: '4px 10px',
-                borderRadius: '4px',
-                border: `1px solid ${theme.palette.error.main}`,
-                background: 'transparent',
-                color: theme.palette.error.main,
-                cursor: quickSendDisabled ? 'not-allowed' : 'pointer',
-                opacity: quickSendDisabled ? 0.6 : 1,
-              }}
-            >
-              Proceed with limit 100
-            </button>
-            <button
-              onClick={onDismissRefinePrompt}
-              style={{
-                padding: '4px 10px',
-                borderRadius: '4px',
-                border: `1px solid ${theme.palette.divider}`,
-                background: 'transparent',
-                color: theme.palette.text.secondary,
-                cursor: 'pointer',
-              }}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
+              <TextField
+                size="small"
+                value={refineText}
+                onChange={(event) => onRefineTextChange(event.target.value)}
+                placeholder="e.g., Use limit 50 for mouse (MGI)"
+                slotProps={{
+                  htmlInput: {
+                    'aria-label': 'Refine query instructions',
+                  },
+                }}
+                sx={{
+                  minWidth: 240,
+                  flex: '1 1 240px',
+                  maxWidth: 360,
+                  '& .MuiInputBase-root': {
+                    minHeight: 30,
+                    fontSize: '0.8125rem',
+                    backgroundColor: 'background.paper',
+                  },
+                  '& .MuiInputBase-input': {
+                    py: 0.5,
+                    px: 1,
+                  },
+                }}
+              />
+              <Button
+                type="button"
+                variant="contained"
+                color="primary"
+                size="small"
+                disableElevation
+                onClick={onRefineSubmit}
+                disabled={quickSendDisabled || !refineText.trim()}
+              >
+                Send
+              </Button>
+              <Button
+                type="button"
+                variant="outlined"
+                size="small"
+                onClick={() => onSendQuickMessage('Use limit 50 and add a species/provider filter.')}
+                disabled={quickSendDisabled}
+                sx={tactileButtonSx}
+              >
+                Proceed with limit 50
+              </Button>
+              <Button
+                type="button"
+                variant="outlined"
+                size="small"
+                onClick={() => onSendQuickMessage('Use limit 100 and add a species/provider filter.')}
+                disabled={quickSendDisabled}
+                sx={tactileButtonSx}
+              >
+                Proceed with limit 100
+              </Button>
+              <Button
+                type="button"
+                variant="text"
+                color="inherit"
+                size="small"
+                onClick={onDismissRefinePrompt}
+                sx={{ color: 'text.secondary' }}
+              >
+                Dismiss
+              </Button>
+            </Stack>
+          </Stack>
+        </Alert>
       )}
 
       {!weaviateConnected && (
-        <div className="weaviate-warning">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style={{ marginRight: '8px' }}>
-            <path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>
-          </svg>
-          Weaviate database connection lost - PDF search unavailable
-        </div>
+        <Alert severity="warning" role="alert" sx={buildToneAlertSx('warning')}>
+          <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'inherit', fontWeight: 500 }}>
+            Weaviate database connection lost - PDF search unavailable
+          </Typography>
+        </Alert>
       )}
 
       {showCurationDbWarning && (
-        <div className="weaviate-warning">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style={{ marginRight: '8px' }}>
-            <path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>
-          </svg>
-          Curation database connection lost - all database queries unavailable
-        </div>
+        <Alert severity="warning" role="alert" sx={buildToneAlertSx('warning')}>
+          <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'inherit', fontWeight: 500 }}>
+            Curation database connection lost - all database queries unavailable
+          </Typography>
+        </Alert>
       )}
-    </>
+    </Stack>
   )
 }
 

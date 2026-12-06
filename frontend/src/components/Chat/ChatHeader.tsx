@@ -1,12 +1,28 @@
-import { useId } from 'react'
+import { useId, useState } from 'react'
 
-import ContentCopyIcon from '@mui/icons-material/ContentCopy'
-import { useTheme } from '@mui/material/styles'
+import CheckRoundedIcon from '@mui/icons-material/CheckRounded'
+import CloseRoundedIcon from '@mui/icons-material/CloseRounded'
+import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
+import FactCheckOutlinedIcon from '@mui/icons-material/FactCheckOutlined'
+import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
+import RefreshRoundedIcon from '@mui/icons-material/RefreshRounded'
+import {
+  Alert,
+  Box,
+  Button,
+  Divider,
+  IconButton,
+  Popover,
+  Stack,
+  Tooltip,
+  Typography,
+} from '@mui/material'
+import { alpha, type SxProps, type Theme } from '@mui/material/styles'
 
 import FileReadingMenu from '@/components/documents/FileReadingMenu'
 import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
+import { MONO_FONT_FAMILY } from '@/theme'
 
-import { buildSolidButtonStyle } from './chatStyles'
 import type { ActiveDocument, ConversationStatus } from './types'
 
 export interface ChatHeaderReadingControl {
@@ -37,13 +53,48 @@ interface ChatHeaderProps {
   onOpenPrepDialog: () => void
 }
 
-function formatSessionPreview(sessionId: string) {
-  if (sessionId.length <= 20) {
-    return sessionId
-  }
+const quietHeaderIconButtonSx: SxProps<Theme> = (theme) => ({
+  width: 30,
+  height: 30,
+  borderRadius: '6px',
+  color: theme.palette.text.secondary,
+  flexShrink: 0,
+  '&:hover': {
+    color: theme.palette.text.primary,
+    backgroundColor: theme.palette.action.hover,
+  },
+  '&:focus-visible': {
+    outline: `2px solid ${theme.palette.primary.main}`,
+    outlineOffset: 2,
+  },
+  '@media (hover: none)': {
+    width: 44,
+    height: 44,
+  },
+})
 
-  return `${sessionId.slice(0, 8)}...${sessionId.slice(-6)}`
-}
+const resetHeaderIconButtonSx: SxProps<Theme> = (theme) => ({
+  width: 30,
+  height: 30,
+  borderRadius: '6px',
+  color: theme.palette.text.secondary,
+  flexShrink: 0,
+  '&:hover': {
+    color: theme.palette.error.main,
+    backgroundColor: alpha(
+      theme.palette.error.main,
+      theme.palette.mode === 'dark' ? 0.14 : 0.08,
+    ),
+  },
+  '&:focus-visible': {
+    outline: `2px solid ${theme.palette.primary.main}`,
+    outlineOffset: 2,
+  },
+  '@media (hover: none)': {
+    width: 44,
+    height: 44,
+  },
+})
 
 function ChatHeader({
   activeDocument,
@@ -60,201 +111,423 @@ function ChatHeader({
   onUnloadPDF,
   onOpenPrepDialog,
 }: ChatHeaderProps) {
-  const theme = useTheme()
-  const sessionDescriptionId = useId()
-  const resetButtonStyle = buildSolidButtonStyle(theme, theme.palette.error.main, isResetting)
-  const unloadButtonStyle = buildSolidButtonStyle(
-    theme,
-    theme.palette.mode === 'dark' ? theme.palette.grey[700] : theme.palette.grey[600],
-    isUnloadingPDF,
-  )
-  const prepButtonStyle = buildSolidButtonStyle(
-    theme,
-    theme.palette.success.main,
-    prepButtonDisabled,
-  )
-  const activeDocumentLabel = activeDocument
-    ? `Active paper: ${activeDocument.filename ?? activeDocument.id}`
+  const sessionPopoverId = useId()
+  const [sessionPopoverAnchor, setSessionPopoverAnchor] = useState<HTMLElement | null>(null)
+  const sessionPopoverOpen = Boolean(sessionPopoverAnchor)
+
+  const activeDocumentName = activeDocument
+    ? (activeDocument.filename?.trim() || activeDocument.id)
     : 'No paper loaded'
   const memoryFileCount =
     conversationStatus?.memory_stats?.memory_sizes?.short_term?.file_count ?? 0
-  const memoryLabel = `${memoryFileCount} memory ${memoryFileCount === 1 ? 'item' : 'items'}`
+  const memoryLabel = `${memoryFileCount} ${memoryFileCount === 1 ? 'item' : 'items'}`
 
   return (
-    <div className="chat-header">
-      <div className="chat-header__main">
-        <div className="chat-header__summary">
-          <h2>AI Assistant Chat</h2>
-          <div className="chat-status" aria-label="Chat context">
-            <div className="chat-header__paper-row">
-              <span
-                className="chat-header__document"
-                title={activeDocumentLabel}
+    <Box
+      component="header"
+      data-testid="chat-header"
+      sx={(theme) => ({
+        flexShrink: 0,
+        borderBottom: `1px solid ${theme.palette.divider}`,
+        backgroundColor: theme.palette.background.paper,
+      })}
+    >
+      <Box
+        sx={{
+          minHeight: 44,
+          px: 1.5,
+          py: 0.5,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 1,
+          flexWrap: 'wrap',
+        }}
+      >
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 1,
+            minWidth: 0,
+            flex: '1 1 auto',
+          }}
+        >
+          <Typography
+            component="h2"
+            variant="subtitle2"
+            sx={{
+              fontWeight: 600,
+              color: 'text.primary',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
+            }}
+          >
+            Chat
+          </Typography>
+
+          {activeDocument && reading && (
+            <>
+              <Divider
+                orientation="vertical"
+                flexItem
+                sx={{ height: 18, alignSelf: 'center', flexShrink: 0 }}
+              />
+              <Box
+                sx={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 0.75,
+                  minWidth: 0,
+                  maxWidth: '100%',
+                }}
               >
-                {activeDocumentLabel}
-              </span>
+                <Typography
+                  component="span"
+                  variant="caption"
+                  sx={{
+                    color: 'text.secondary',
+                    whiteSpace: 'nowrap',
+                    flexShrink: 0,
+                  }}
+                >
+                  Reading
+                </Typography>
 
-              {activeDocument && reading && (
-                <span className="chat-header__reading">
-                  <span className="chat-header__reading-label">Reading:</span>
-                  {reading.isLoadingFiles ? (
-                    <span className="chat-header__reading-status">Loading files…</span>
-                  ) : reading.filesError ? (
-                    <span className="chat-header__reading-error" role="alert">
-                      <span>{reading.filesError}</span>
-                      <button
-                        type="button"
-                        onClick={reading.onRetryLoadFiles}
-                        className="chat-header__reading-retry"
-                        style={{ color: theme.palette.primary.main }}
-                      >
-                        Retry
-                      </button>
-                    </span>
-                  ) : (
-                    <FileReadingMenu
-                      files={reading.readyFiles}
-                      selectedFileIds={reading.selectedFileIds}
-                      onChange={reading.onChange}
-                      disabled={reading.disabled}
-                      disabledReason={reading.disabledReason}
-                      ariaLabel="Reading"
-                    />
-                  )}
-                </span>
-              )}
-            </div>
-
-            {activeDocument && reading?.saveError && (
-              <div className="chat-header__reading-error" role="alert">
-                {reading.saveError}
-              </div>
-            )}
-
-            {(conversationStatus || normalizedSessionId) && (
-              <span className="chat-header__meta" aria-label="Conversation metadata">
-                {conversationStatus && (
-                  <span title={`Short-term memory: ${memoryLabel}`}>
-                    {memoryLabel}
-                  </span>
-                )}
-
-                {normalizedSessionId && (
-                  <span className="chat-header__session">
-                    <span
-                      className="chat-header__session-preview"
-                      title={`Full session ID: ${normalizedSessionId}`}
+                {reading.isLoadingFiles ? (
+                  <Typography
+                    component="span"
+                    variant="caption"
+                    sx={{
+                      color: 'text.secondary',
+                      fontStyle: 'italic',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    Loading files…
+                  </Typography>
+                ) : reading.filesError ? (
+                  <Stack
+                    direction="row"
+                    spacing={0.5}
+                    role="alert"
+                    sx={{ alignItems: 'center', minWidth: 0 }}
+                  >
+                    <Typography
+                      component="span"
+                      variant="caption"
+                      sx={(theme) => ({
+                        color: theme.palette.mode === 'dark'
+                          ? theme.palette.warning.light
+                          : theme.palette.warning.dark,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      })}
                     >
-                      Session: {formatSessionPreview(normalizedSessionId)}
-                    </span>
-                    <span
-                      id={sessionDescriptionId}
-                      className="chat-header__sr-only"
-                    >
-                      Full session ID: {normalizedSessionId}
-                    </span>
-                    <button
+                      {reading.filesError}
+                    </Typography>
+                    <Button
                       type="button"
-                      onClick={onCopySessionId}
-                      aria-label="Copy session ID"
-                      aria-describedby={sessionDescriptionId}
-                      title={`Copy session ID: ${normalizedSessionId}`}
-                      className="chat-header__icon-button"
-                      style={{
-                        color: theme.palette.text.secondary,
+                      size="small"
+                      variant="text"
+                      onClick={reading.onRetryLoadFiles}
+                      sx={{
+                        minWidth: 0,
+                        minHeight: 28,
+                        px: 0.75,
+                        py: 0,
+                        fontSize: '0.75rem',
+                        fontWeight: 500,
+                        flexShrink: 0,
+                        '@media (hover: none)': {
+                          minHeight: 44,
+                        },
                       }}
                     >
-                      <ContentCopyIcon fontSize="inherit" />
-                    </button>
-                    {sessionIdCopied && (
-                      <span role="status" aria-live="polite">
-                        Copied!
-                      </span>
-                    )}
-                  </span>
+                      Retry
+                    </Button>
+                  </Stack>
+                ) : (
+                  <FileReadingMenu
+                    files={reading.readyFiles}
+                    selectedFileIds={reading.selectedFileIds}
+                    onChange={reading.onChange}
+                    disabled={reading.disabled}
+                    disabledReason={reading.disabledReason}
+                    ariaLabel="Reading"
+                  />
                 )}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="chat-header__actions">
-          <button
-            onClick={onResetConversation}
-            disabled={isResetting}
-            style={{
-              padding: '4px 12px',
-              backgroundColor: resetButtonStyle.backgroundColor,
-              color: resetButtonStyle.color,
-              border: 'none',
-              borderRadius: '4px',
-              cursor: resetButtonStyle.cursor,
-              fontSize: '0.9em',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
-              whiteSpace: 'nowrap',
-            }}
-            title="Reset chat and clear all messages"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
-            </svg>
-            {isResetting ? 'Resetting...' : 'Reset Chat'}
-          </button>
-
-          {activeDocument && (
-            <button
-              onClick={onUnloadPDF}
-              disabled={isUnloadingPDF}
-              style={{
-                padding: '4px 12px',
-                backgroundColor: unloadButtonStyle.backgroundColor,
-                color: unloadButtonStyle.color,
-                border: 'none',
-                borderRadius: '4px',
-                cursor: unloadButtonStyle.cursor,
-                fontSize: '0.9em',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                whiteSpace: 'nowrap',
-              }}
-              title="Unload the active paper"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>
-              </svg>
-              {isUnloadingPDF ? 'Unloading...' : 'Unload paper'}
-            </button>
+              </Box>
+            </>
           )}
+        </Box>
 
-          <button
-            onClick={onOpenPrepDialog}
-            disabled={prepButtonDisabled}
-            style={{
-              padding: '4px 12px',
-              backgroundColor: prepButtonStyle.backgroundColor,
-              color: prepButtonStyle.color,
-              border: 'none',
-              borderRadius: '4px',
-              cursor: prepButtonStyle.cursor,
-              fontSize: '0.9em',
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 0.75,
+            flexShrink: 0,
+          }}
+        >
+          <Tooltip title="Prepare the current chat scope for curation review">
+            <Box component="span" sx={{ display: 'inline-flex' }}>
+              <Button
+                type="button"
+                variant="contained"
+                color="primary"
+                size="small"
+                disableElevation
+                disabled={prepButtonDisabled}
+                onClick={onOpenPrepDialog}
+                startIcon={<FactCheckOutlinedIcon sx={{ fontSize: 16 }} />}
+                sx={{
+                  minHeight: 30,
+                  px: 1.25,
+                  fontSize: '0.8125rem',
+                  fontWeight: 500,
+                  whiteSpace: 'nowrap',
+                  '@media (hover: none)': {
+                    minHeight: 44,
+                  },
+                }}
+              >
+                {prepButtonLabel}
+              </Button>
+            </Box>
+          </Tooltip>
+
+          <Divider
+            orientation="vertical"
+            flexItem
+            sx={{ height: 18, alignSelf: 'center', flexShrink: 0 }}
+          />
+
+          <Stack direction="row" spacing={0.25} sx={{ alignItems: 'center' }}>
+            {activeDocument && (
+              <Tooltip title={isUnloadingPDF ? 'Unloading active paper...' : 'Unload active paper'}>
+                <Box component="span" sx={{ display: 'inline-flex' }}>
+                  <IconButton
+                    type="button"
+                    size="small"
+                    aria-label={isUnloadingPDF ? 'Unloading...' : 'Unload paper'}
+                    disabled={isUnloadingPDF}
+                    onClick={onUnloadPDF}
+                    sx={quietHeaderIconButtonSx}
+                  >
+                    <CloseRoundedIcon sx={{ fontSize: 18 }} />
+                  </IconButton>
+                </Box>
+              </Tooltip>
+            )}
+
+            <Tooltip title="Reset chat and clear all messages">
+              <Box component="span" sx={{ display: 'inline-flex' }}>
+                <IconButton
+                  type="button"
+                  size="small"
+                  aria-label={isResetting ? 'Resetting...' : 'Reset Chat'}
+                  disabled={isResetting}
+                  onClick={onResetConversation}
+                  sx={resetHeaderIconButtonSx}
+                >
+                  <RefreshRoundedIcon sx={{ fontSize: 18 }} />
+                </IconButton>
+              </Box>
+            </Tooltip>
+
+            <Tooltip title="Session details">
+              <IconButton
+                type="button"
+                size="small"
+                aria-label="Session details"
+                aria-haspopup="dialog"
+                aria-expanded={sessionPopoverOpen ? 'true' : undefined}
+                aria-controls={sessionPopoverOpen ? sessionPopoverId : undefined}
+                onClick={(event) => setSessionPopoverAnchor(event.currentTarget)}
+                sx={quietHeaderIconButtonSx}
+              >
+                <InfoOutlinedIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+            </Tooltip>
+          </Stack>
+        </Box>
+      </Box>
+
+      {activeDocument && reading?.saveError && (
+        <Alert
+          severity="warning"
+          sx={{
+            borderRadius: 0,
+            py: 0.25,
+            px: 1.5,
+            borderTop: 1,
+            borderColor: 'divider',
+            fontSize: '0.75rem',
+            '& .MuiAlert-icon': {
+              fontSize: 16,
+              py: 0.5,
+              mr: 1,
+            },
+            '& .MuiAlert-message': {
+              py: 0.5,
+            },
+          }}
+        >
+          {reading.saveError}
+        </Alert>
+      )}
+
+      <Popover
+        id={sessionPopoverId}
+        open={sessionPopoverOpen}
+        anchorEl={sessionPopoverAnchor}
+        onClose={() => setSessionPopoverAnchor(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+        slotProps={{
+          paper: {
+            role: 'dialog',
+            'aria-label': 'Session details',
+            sx: (theme) => ({
+              mt: 0.75,
+              width: 340,
+              maxWidth: '92vw',
+              p: 1.5,
+              borderRadius: '8px',
+              border: `1px solid ${theme.palette.divider}`,
               display: 'flex',
-              alignItems: 'center',
-              gap: '4px',
-              whiteSpace: 'nowrap',
-            }}
-            title="Prepare the current chat scope for curation review"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-8 14l-5-5 1.41-1.41L11 14.17l5.59-5.58L18 10l-7 7z"/>
-            </svg>
-            {prepButtonLabel}
-          </button>
-        </div>
-      </div>
-    </div>
+              flexDirection: 'column',
+              gap: 1.25,
+            }),
+          },
+        }}
+      >
+        <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+          Session details
+        </Typography>
+
+        <Stack spacing={1}>
+          <Box>
+            <Typography
+              variant="caption"
+              sx={{ display: 'block', color: 'text.secondary', fontWeight: 500 }}
+            >
+              Active paper
+            </Typography>
+            <Typography
+              variant="body2"
+              sx={{
+                fontSize: '0.8125rem',
+                color: 'text.primary',
+                overflowWrap: 'anywhere',
+                wordBreak: 'break-word',
+              }}
+            >
+              {activeDocumentName}
+            </Typography>
+          </Box>
+
+          <Box>
+            <Typography
+              variant="caption"
+              sx={{ display: 'block', color: 'text.secondary', fontWeight: 500 }}
+            >
+              Session ID
+            </Typography>
+            {normalizedSessionId ? (
+              <Stack
+                direction="row"
+                spacing={0.5}
+                sx={{ alignItems: 'center', mt: 0.25, minWidth: 0 }}
+              >
+                <Typography
+                  component="span"
+                  sx={{
+                    fontFamily: MONO_FONT_FAMILY,
+                    fontSize: '0.75rem',
+                    color: 'text.primary',
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {normalizedSessionId}
+                </Typography>
+                <Tooltip title="Copy session ID">
+                  <IconButton
+                    type="button"
+                    size="small"
+                    aria-label="Copy session ID"
+                    onClick={onCopySessionId}
+                    sx={(theme) => ({
+                      width: 28,
+                      height: 28,
+                      borderRadius: '6px',
+                      flexShrink: 0,
+                      color: sessionIdCopied
+                        ? theme.palette.success.main
+                        : theme.palette.text.secondary,
+                      '&:hover': {
+                        color: sessionIdCopied
+                          ? theme.palette.success.main
+                          : theme.palette.text.primary,
+                        backgroundColor: theme.palette.action.hover,
+                      },
+                      '@media (hover: none)': {
+                        width: 44,
+                        height: 44,
+                      },
+                    })}
+                  >
+                    {sessionIdCopied ? (
+                      <CheckRoundedIcon sx={{ fontSize: 16 }} />
+                    ) : (
+                      <ContentCopyRoundedIcon sx={{ fontSize: 16 }} />
+                    )}
+                  </IconButton>
+                </Tooltip>
+                <Typography
+                  component="span"
+                  role="status"
+                  aria-live="polite"
+                  variant="caption"
+                  sx={(theme) => ({
+                    color: theme.palette.mode === 'dark'
+                      ? theme.palette.success.light
+                      : theme.palette.success.dark,
+                    fontWeight: 500,
+                    minWidth: sessionIdCopied ? 'auto' : 0,
+                    whiteSpace: 'nowrap',
+                  })}
+                >
+                  {sessionIdCopied ? 'Copied!' : ''}
+                </Typography>
+              </Stack>
+            ) : (
+              <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'text.secondary' }}>
+                No active session
+              </Typography>
+            )}
+          </Box>
+
+          <Box>
+            <Typography
+              variant="caption"
+              sx={{ display: 'block', color: 'text.secondary', fontWeight: 500 }}
+            >
+              Short-term memory
+            </Typography>
+            <Typography variant="body2" sx={{ fontSize: '0.8125rem', color: 'text.primary' }}>
+              {memoryLabel}
+            </Typography>
+          </Box>
+        </Stack>
+      </Popover>
+    </Box>
   )
 }
 

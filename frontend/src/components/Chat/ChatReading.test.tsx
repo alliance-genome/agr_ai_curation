@@ -266,7 +266,7 @@ describe('Chat Reading menu integration', () => {
     })
 
     const readingButton = await screen.findByRole('button', { name: /Reading: Both files/i })
-    expect(screen.getByText(`Active paper: ${MAIN_FILE.display_name}`)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Unload paper' })).toBeInTheDocument()
 
     // Open Reading menu and untick both files all the way to 0.
     await user.click(readingButton)

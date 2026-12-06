@@ -30,6 +30,7 @@ describe('chat review readiness', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Review status at the time of this response: Pending.')
     expect(screen.getByRole('status')).not.toHaveTextContent('are unavailable')
   })
+
   it('preserves the user role and exact copied message in a separate action row', () => {
     const onCopyMessage = vi.fn()
     const content = 'A long question\nwith a second line'
@@ -46,6 +47,66 @@ describe('chat review readiness', () => {
     expect(button.closest('.message-content')).toBeNull()
     fireEvent.click(button)
     expect(onCopyMessage).toHaveBeenCalledWith(content)
+  })
+
+  it('places the quiet inline MessageActions footer below assistant bubbles and marks only the latest turn as latest', () => {
+    render(<MemoryRouter><ChatMessageList
+      messages={[
+        { id: 'a-1', role: 'assistant', content: 'First answer', timestamp: new Date('2026-12-04T12:00:00Z') },
+        { id: 'u-2', role: 'user', content: 'Follow up', timestamp: new Date('2026-12-04T12:01:00Z') },
+        { id: 'a-2', role: 'assistant', content: 'Latest answer', timestamp: new Date('2026-12-04T12:02:00Z') },
+      ]}
+      isLoading={false}
+      progressMessage=""
+      flowProgress={null}
+      messagesContainerRef={createRef<HTMLDivElement>()}
+      chatCssVariables={{} as ChatCssVariables}
+      sessionId="session"
+      onCopyMessage={vi.fn()}
+      onFeedbackClick={vi.fn()}
+      onOpenCurationWorkspace={vi.fn()}
+      onReviewAndCurateOpened={vi.fn()}
+      onUnsupportedEvidenceReview={vi.fn()}
+    /></MemoryRouter>)
+
+    const actionGroups = screen.getAllByRole('group', { name: 'Message actions' })
+    expect(actionGroups).toHaveLength(2)
+    expect(actionGroups[0]).toHaveAttribute('data-latest', 'false')
+    expect(actionGroups[1]).toHaveAttribute('data-latest', 'true')
+    expect(actionGroups[0].closest('.assistant-message')).toBeNull()
+    expect(actionGroups[1].closest('.assistant-message')).toBeNull()
+  })
+
+  it('suppresses duplicate Review & Curate in MessageActions when CurationHandoffCard is present', () => {
+    render(<MemoryRouter><ChatMessageList
+      messages={[
+        {
+          id: 'handoff-1',
+          role: 'assistant',
+          content: 'Flow finished.',
+          timestamp: new Date('2026-12-04T12:00:00Z'),
+          reviewAndCurateTarget: { sessionId: 'curation-1' },
+          curationHandoff: {
+            reviewSessionIds: ['curation-1'],
+            adapterKeys: ['gene'],
+          },
+        },
+      ]}
+      isLoading={false}
+      progressMessage=""
+      flowProgress={null}
+      messagesContainerRef={createRef<HTMLDivElement>()}
+      chatCssVariables={{} as ChatCssVariables}
+      sessionId="session"
+      onCopyMessage={vi.fn()}
+      onFeedbackClick={vi.fn()}
+      onOpenCurationWorkspace={vi.fn()}
+      onReviewAndCurateOpened={vi.fn()}
+      onUnsupportedEvidenceReview={vi.fn()}
+    /></MemoryRouter>)
+
+    expect(screen.getByTestId('curation-handoff-card')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Review & Curate' })).not.toBeInTheDocument()
   })
 
   it('renders reading_changed notices as subtle centered dividers instead of assistant bubbles', () => {
@@ -89,5 +150,4 @@ describe('chat review readiness', () => {
     expect(divider).toHaveAttribute('title', 'Now reading: main.pdf (main paper)')
     expect(screen.queryByText('AI Assistant')).not.toBeInTheDocument()
   })
-
 })

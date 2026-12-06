@@ -41,18 +41,7 @@ export type ChatCssVariables = CSSProperties & {
   '--chat-action-solid-bg': string
   '--chat-action-border': string
   '--chat-action-hover-bg': string
-  '--chat-input-border': string
   '--chat-input-focus-border': string
-  '--chat-input-placeholder': string
-  '--chat-send-bg': string
-  '--chat-send-hover-bg': string
-  '--chat-send-color': string
-  '--chat-send-shadow': string
-  '--chat-send-hover-shadow': string
-  '--chat-send-disabled-bg': string
-  '--chat-warning-bg': string
-  '--chat-warning-color': string
-  '--chat-warning-border': string
   '--chat-empty-color': string
   '--chat-scrollbar-track': string
   '--chat-scrollbar-thumb': string
