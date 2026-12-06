@@ -39,11 +39,13 @@ Start here for new developers:
 11. **[BATCH_CRASH_RECOVERY.md](guides/BATCH_CRASH_RECOVERY.md)** -- Durable worker leases, startup recovery, and idempotent document resume policy
 12. **[BENCHMARK_PERSISTENCE.md](guides/BENCHMARK_PERSISTENCE.md)** -- Durable benchmark jobs, lineage, lifecycle constraints, result storage, pagination, and replay
 13. **[BENCHMARK_CATALOG.md](guides/BENCHMARK_CATALOG.md)** -- Curator-consistent read-only catalog discovery, suite pagination and normalized plan preview
+14. **[UI_UX_STANDARD.md](guides/UI_UX_STANDARD.md)** -- Frontend theme tokens, 3-role chip/badge/metadata taxonomy, chrome budgets, action hierarchy, and dark/light accessibility rules
 
 ### Developer Guides
 
 | Guide | Description |
 |-------|-------------|
+| [UI_UX_STANDARD.md](guides/UI_UX_STANDARD.md) | Canonical frontend UI/UX standard: theme tokens, 3-role chip/metadata taxonomy, pane chrome budgets, CTA hierarchy, and dark/light parity |
 | [VALIDATION_REVIEW_ENGINE.md](guides/VALIDATION_REVIEW_ENGINE.md) | Shared explicit-review protocol, durable budgets, recovery and runtime adapter contract |
 | [ADMIN_COST_SITE.md](guides/ADMIN_COST_SITE.md) | Admin-only cost explorer, shared versioned valuation, bounded reports and Docker setup |
 | [DEVELOPMENT_DOCTRINE.md](guides/DEVELOPMENT_DOCTRINE.md) | Forward-only development policy: remove fallbacks, avoid compatibility shims, prefer explicit migrations |

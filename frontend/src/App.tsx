@@ -17,6 +17,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { AgentMetadataProvider } from './contexts/AgentMetadataContext'
 import { ThemeModeProvider } from './contexts/ThemeModeContext'
+import { getAppBarNavItemSx, isAppBarRouteActive } from './components/common/buttonStyles'
 import LogoutDialog from './components/LogoutDialog'
 import ThemeModeToggle from './components/ThemeModeToggle'
 import WeaviateNavIcon from './components/weaviate/WeaviateNavIcon'
@@ -552,6 +553,12 @@ export function AppContent() {
   const batchCounts = useGlobalPolling(isAuthenticated && user?.uid ? user.uid : null, location.pathname,
     notification => setGlobalSnackbar({ open: true, ...notification }));
 
+  const isHomeActive = isAppBarRouteActive(location.pathname, '/');
+  const isAgentStudioActive = isAppBarRouteActive(location.pathname, '/agent-studio');
+  const isCurationActive = isAppBarRouteActive(location.pathname, '/curation');
+  const isHistoryActive = isAppBarRouteActive(location.pathname, '/history');
+  const isChangelogActive = isAppBarRouteActive(location.pathname, '/changelog');
+
   return (
     <BatchCountsContext.Provider value={batchCounts}>
     <Box
@@ -626,17 +633,8 @@ export function AppContent() {
           <Box
             component={Link}
             to="/"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            aria-current={isHomeActive ? 'page' : undefined}
+            sx={getAppBarNavItemSx(isHomeActive)}
           >
             <HomeIcon fontSize="small" />
             <Typography variant="body2">Home</Typography>
@@ -644,17 +642,8 @@ export function AppContent() {
           <Box
             component={Link}
             to="/agent-studio"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            aria-current={isAgentStudioActive ? 'page' : undefined}
+            sx={getAppBarNavItemSx(isAgentStudioActive)}
           >
             <AgentStudioIcon fontSize="small" />
             <Typography variant="body2">Agent Studio</Typography>
@@ -664,17 +653,8 @@ export function AppContent() {
           <Box
             component={Link}
             to="/curation"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            aria-current={isCurationActive ? 'page' : undefined}
+            sx={getAppBarNavItemSx(isCurationActive)}
           >
             <CurationIcon fontSize="small" />
             <Typography variant="body2">Curation</Typography>
@@ -686,17 +666,7 @@ export function AppContent() {
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Benchmark (opens in a new tab)"
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 0.5,
-                textDecoration: 'none',
-                color: 'inherit',
-                marginRight: 2,
-                '&:hover': {
-                  opacity: 0.8
-                }
-              }}
+              sx={getAppBarNavItemSx(false)}
             >
               <BenchmarkIcon fontSize="small" />
               <Typography variant="body2">Benchmark</Typography>
@@ -705,17 +675,8 @@ export function AppContent() {
           <Box
             component={Link}
             to="/history"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            aria-current={isHistoryActive ? 'page' : undefined}
+            sx={getAppBarNavItemSx(isHistoryActive)}
           >
             <HistoryIcon fontSize="small" />
             <Typography variant="body2">Chat History</Typography>
@@ -723,17 +684,8 @@ export function AppContent() {
           <Box
             component={Link}
             to="/changelog"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            aria-current={isChangelogActive ? 'page' : undefined}
+            sx={getAppBarNavItemSx(isChangelogActive)}
           >
             <ChangelogIcon fontSize="small" />
             <Typography variant="body2">Changelog</Typography>
@@ -743,17 +695,7 @@ export function AppContent() {
             href="https://github.com/alliance-genome/agr_ai_curation/blob/main/docs/curator/README.md"
             target="_blank"
             rel="noopener noreferrer"
-            sx={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 0.5,
-              textDecoration: 'none',
-              color: 'inherit',
-              marginRight: 2,
-              '&:hover': {
-                opacity: 0.8
-              }
-            }}
+            sx={getAppBarNavItemSx(false)}
           >
             <HelpIcon fontSize="small" />
             <Typography variant="body2">Help</Typography>

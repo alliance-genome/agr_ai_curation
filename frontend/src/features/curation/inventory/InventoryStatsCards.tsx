@@ -17,12 +17,14 @@ interface InventoryStatsCardsProps {
   onRetry?: () => void
 }
 
+type StatCardTone = 'neutral' | 'primary' | 'warning' | 'success' | 'error'
+
 interface StatCardDefinition {
   id: string
   label: string
   value: (stats: CurationSessionStats) => number
   subtitle: (stats: CurationSessionStats) => string
-  accent: string
+  tone: StatCardTone
 }
 
 const CARD_DEFINITIONS: StatCardDefinition[] = [
@@ -31,35 +33,35 @@ const CARD_DEFINITIONS: StatCardDefinition[] = [
     label: 'Total Sessions',
     value: (stats) => stats.total_sessions,
     subtitle: (stats) => `across ${formatNumber(stats.adapter_count)} ${pluralize(stats.adapter_count, 'adapter')}`,
-    accent: '#f8fafc',
+    tone: 'neutral',
   },
   {
     id: 'new',
     label: 'New / Unreviewed',
     value: (stats) => stats.new_sessions,
     subtitle: () => 'ready for curator review',
-    accent: '#a855f7',
+    tone: 'primary',
   },
   {
     id: 'in-progress',
     label: 'In Progress',
     value: (stats) => stats.in_progress_sessions,
     subtitle: () => 'being worked on now',
-    accent: '#f59e0b',
+    tone: 'warning',
   },
   {
     id: 'submitted',
     label: 'Submitted',
     value: (stats) => stats.submitted_sessions,
     subtitle: (stats) => `last 7 days: ${formatNumber(stats.submitted_last_7_days)}`,
-    accent: '#22c55e',
+    tone: 'success',
   },
   {
     id: 'rejected',
     label: 'Rejected',
     value: (stats) => stats.rejected_sessions,
     subtitle: () => 'low quality extractions',
-    accent: '#ef4444',
+    tone: 'error',
   },
 ]
 
@@ -72,17 +74,25 @@ function pluralize(value: number, singular: string, plural = `${singular}s`): st
 }
 
 function InventoryStatsCard({
-  accent,
+  tone,
   label,
   subtitle,
   value,
 }: {
-  accent: string
+  tone: StatCardTone
   label: string
   subtitle: string
   value: number
 }) {
   const theme = useTheme()
+  const isDark = theme.palette.mode === 'dark'
+  const isNeutral = tone === 'neutral'
+  const accentColor = isNeutral ? theme.palette.text.secondary : theme.palette[tone].main
+  const labelColor = isNeutral
+    ? theme.palette.text.secondary
+    : isDark
+      ? theme.palette[tone].light
+      : theme.palette[tone].dark
 
   return (
     <Paper
@@ -92,10 +102,18 @@ function InventoryStatsCard({
         overflow: 'hidden',
         minHeight: 168,
         p: 2.5,
-        borderColor: alpha(accent, accent === '#f8fafc' ? 0.14 : 0.34),
-        backgroundColor: alpha(accent, accent === '#f8fafc' ? 0.04 : 0.12),
-        backgroundImage: `linear-gradient(135deg, ${alpha(accent, accent === '#f8fafc' ? 0.14 : 0.24)} 0%, ${alpha(accent, 0.04)} 100%)`,
-        boxShadow: `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.05)}`,
+        borderColor: isNeutral
+          ? theme.palette.divider
+          : alpha(accentColor, isDark ? 0.34 : 0.28),
+        backgroundColor: isNeutral
+          ? theme.palette.background.paper
+          : alpha(accentColor, isDark ? 0.12 : 0.06),
+        backgroundImage: isNeutral
+          ? `linear-gradient(135deg, ${alpha(theme.palette.text.primary, isDark ? 0.08 : 0.03)} 0%, ${alpha(theme.palette.text.primary, 0.01)} 100%)`
+          : `linear-gradient(135deg, ${alpha(accentColor, isDark ? 0.22 : 0.12)} 0%, ${alpha(accentColor, isDark ? 0.04 : 0.02)} 100%)`,
+        boxShadow: isDark
+          ? `inset 0 1px 0 ${alpha(theme.palette.common.white, 0.05)}`
+          : 'none',
         '&::after': {
           content: '""',
           position: 'absolute',
@@ -104,7 +122,7 @@ function InventoryStatsCard({
           width: 104,
           height: 104,
           borderRadius: '50%',
-          backgroundColor: alpha(accent, 0.14),
+          backgroundColor: alpha(accentColor, isDark ? 0.14 : 0.08),
           filter: 'blur(6px)',
         },
       }}
@@ -115,13 +133,13 @@ function InventoryStatsCard({
             width: 36,
             height: 4,
             borderRadius: 999,
-            backgroundColor: accent,
+            backgroundColor: isNeutral ? theme.palette.text.secondary : accentColor,
           }}
         />
         <Typography
           variant="overline"
           sx={{
-            color: accent === '#f8fafc' ? alpha(theme.palette.common.white, 0.72) : accent,
+            color: labelColor,
             fontSize: '0.72rem',
             fontWeight: 700,
             letterSpacing: '0.08em',
@@ -133,7 +151,7 @@ function InventoryStatsCard({
         <Typography
           variant="h3"
           sx={{
-            color: theme.palette.common.white,
+            color: theme.palette.text.primary,
             fontSize: { xs: '2rem', md: '2.25rem' },
             fontWeight: 700,
             lineHeight: 1,
@@ -246,7 +264,7 @@ export default function InventoryStatsCards({
       {CARD_DEFINITIONS.map((card) => (
         <InventoryStatsCard
           key={card.id}
-          accent={card.accent}
+          tone={card.tone}
           label={card.label}
           subtitle={card.subtitle(stats)}
           value={card.value(stats)}

@@ -13,14 +13,15 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
-import { alpha } from '@mui/material/styles'
 import { Link as RouterLink } from 'react-router-dom'
 
+import { tactileIconButtonSx } from '@/components/common/buttonStyles'
 import {
   getAdapterLabel,
   getStatusLabel,
 } from '@/features/curation/inventory/inventoryPresentation'
 import type { CurationReviewSession } from '@/features/curation/types'
+import { MONO_FONT_FAMILY } from '@/theme'
 
 export interface WorkspaceHeaderProps {
   session: CurationReviewSession
@@ -134,24 +135,7 @@ export default function WorkspaceHeader({
             component={RouterLink}
             size="small"
             to={backHref}
-            sx={(theme) => ({
-              width: 30,
-              height: 30,
-              flexShrink: 0,
-              borderRadius: '6px',
-              border: `1px solid ${theme.palette.divider}`,
-              backgroundColor: theme.palette.mode === 'dark'
-                ? alpha(theme.palette.common.white, 0.05)
-                : theme.palette.background.paper,
-              color: theme.palette.text.primary,
-              boxShadow: theme.palette.mode === 'dark'
-                ? '0 1px 2px rgba(0, 0, 0, 0.35)'
-                : '0 1px 2px rgba(15, 23, 42, 0.08)',
-              '&:hover': {
-                backgroundColor: theme.palette.action.hover,
-                borderColor: alpha(theme.palette.primary.main, 0.45),
-              },
-            })}
+            sx={tactileIconButtonSx}
           >
             <ArrowBackRoundedIcon sx={{ fontSize: 16 }} />
           </IconButton>
@@ -239,7 +223,7 @@ export default function WorkspaceHeader({
             <Typography
               component="span"
               sx={{
-                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: MONO_FONT_FAMILY,
                 fontSize: '0.6875rem',
                 color: 'text.secondary',
                 whiteSpace: 'nowrap',
@@ -413,7 +397,7 @@ export default function WorkspaceHeader({
           <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>PMID</Typography>
           <Typography
             sx={{
-              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontFamily: MONO_FONT_FAMILY,
               fontSize: '0.75rem',
             }}
           >
@@ -423,7 +407,7 @@ export default function WorkspaceHeader({
           <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>DOI</Typography>
           <Typography
             sx={{
-              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontFamily: MONO_FONT_FAMILY,
               fontSize: '0.75rem',
               overflowWrap: 'anywhere',
             }}
@@ -440,7 +424,7 @@ export default function WorkspaceHeader({
           <Typography sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Session</Typography>
           <Typography
             sx={{
-              fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontFamily: MONO_FONT_FAMILY,
               fontSize: '0.75rem',
               overflowWrap: 'anywhere',
             }}

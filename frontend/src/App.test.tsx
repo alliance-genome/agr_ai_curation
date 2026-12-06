@@ -11,6 +11,7 @@ import App, {
   queryClient,
 } from './App';
 import { ThemeModeProvider, THEME_MODE_STORAGE_KEY } from './contexts/ThemeModeContext';
+import { isAppBarRouteActive } from './components/common/buttonStyles';
 import { GLOBAL_TOAST_EVENT } from './lib/globalNotifications';
 import { CHAT_RUN_TERMINAL_EVENT } from './hooks/useChatStream';
 import { POPUP_CHANGELOG_ENTRY } from './content/changelog';
@@ -634,6 +635,50 @@ describe('AppContent global notifications', () => {
 
     expect(await screen.findByText('History Page')).toBeInTheDocument();
     expect(screen.getByText('Chat History')).toBeInTheDocument();
+  });
+
+  it.each([
+    { path: '/', activeLinkName: 'Home', inactiveLinkName: 'Curation' },
+    { path: '/agent-studio', activeLinkName: 'Agent Studio', inactiveLinkName: 'Home' },
+    { path: '/curation', activeLinkName: 'Curation', inactiveLinkName: 'Home' },
+    { path: '/curation/session-1', activeLinkName: 'Curation', inactiveLinkName: 'Home' },
+    { path: '/history', activeLinkName: 'Chat History', inactiveLinkName: 'Curation' },
+    { path: '/changelog', activeLinkName: 'Changelog', inactiveLinkName: 'Home' },
+  ])(
+    'marks the active AppBar navigation link with aria-current="page" on $path',
+    async ({ path, activeLinkName, inactiveLinkName }) => {
+      vi.mocked(global.fetch).mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return jsonResponse({ jobs: [] });
+        }
+        if (url.includes('/api/batches')) {
+          return jsonResponse({
+            batches: [],
+            next_cursor: null,
+            coverage: 'recent_window',
+            window_start: '2026-10-17T00:00:00Z',
+            window_end: '2026-10-17T01:00:00Z',
+          });
+        }
+        return jsonResponse({});
+      });
+
+      renderAppContent(path);
+
+      const activeLink = await screen.findByRole('link', { name: activeLinkName });
+      const inactiveLink = screen.getByRole('link', { name: inactiveLinkName });
+      expect(activeLink).toHaveAttribute('aria-current', 'page');
+      expect(inactiveLink).not.toHaveAttribute('aria-current');
+    },
+  );
+
+  it('matches exact and nested AppBar routes without matching sibling path prefixes', () => {
+    expect(isAppBarRouteActive('/batch', '/batch')).toBe(true);
+    expect(isAppBarRouteActive('/batch/run-123', '/batch')).toBe(true);
+    expect(isAppBarRouteActive('/curation/session-1', '/curation')).toBe(true);
+    expect(isAppBarRouteActive('/curation-other', '/curation')).toBe(false);
+    expect(isAppBarRouteActive('/batch-other', '/batch')).toBe(false);
   });
 
   describe('Benchmark nav link', () => {

@@ -20,7 +20,9 @@ import {
 } from '@mui/material'
 import { alpha, useTheme } from '@mui/material/styles'
 
+import { tactileButtonSx } from '@/components/common/buttonStyles'
 import type { HorizontalGridDensity } from '@/features/curation/grid/HorizontalCurationGrid'
+import { MONO_FONT_FAMILY } from '@/theme'
 
 export type WorkPaneStatusFilter =
   | 'all'
@@ -90,30 +92,6 @@ export default function WorkPaneToolbar({
   const theme = useTheme()
   const [viewAnchorEl, setViewAnchorEl] = useState<HTMLElement | null>(null)
   const viewMenuOpen = Boolean(viewAnchorEl)
-
-  const tactileButtonSx = {
-    height: 30,
-    px: 1.25,
-    borderRadius: '6px',
-    borderColor: theme.palette.divider,
-    backgroundColor: theme.palette.mode === 'dark'
-      ? alpha(theme.palette.common.white, 0.05)
-      : theme.palette.background.paper,
-    color: theme.palette.text.primary,
-    boxShadow: theme.palette.mode === 'dark'
-      ? '0 1px 2px rgba(0, 0, 0, 0.35)'
-      : '0 1px 2px rgba(15, 23, 42, 0.08)',
-    fontSize: '0.75rem',
-    fontWeight: 500,
-    letterSpacing: 0,
-    minWidth: 0,
-    textTransform: 'none' as const,
-    whiteSpace: 'nowrap' as const,
-    '&:hover': {
-      backgroundColor: theme.palette.action.hover,
-      borderColor: alpha(theme.palette.primary.main, 0.45),
-    },
-  }
 
   return (
     <Box
@@ -271,7 +249,7 @@ export default function WorkPaneToolbar({
               aria-hidden
               component="span"
               sx={{
-                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: MONO_FONT_FAMILY,
                 fontSize: '0.6875rem',
                 color: 'text.secondary',
                 opacity: 0.7,
@@ -405,7 +383,7 @@ export default function WorkPaneToolbar({
             <Box
               component="span"
               sx={{
-                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: MONO_FONT_FAMILY,
                 fontSize: '0.6875rem',
                 color: 'text.secondary',
               }}
@@ -427,7 +405,7 @@ export default function WorkPaneToolbar({
                 px: 0.5,
                 borderRadius: '3px',
                 border: `1px solid ${theme.palette.divider}`,
-                fontFamily: '"Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+                fontFamily: MONO_FONT_FAMILY,
                 fontSize: '0.6875rem',
                 color: 'text.secondary',
               }}
