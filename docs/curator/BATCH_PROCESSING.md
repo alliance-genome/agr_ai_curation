@@ -14,18 +14,18 @@ Configure output columns and instructions in the flow before starting. CSV, TSV,
 
 1. Open **Documents** and select the papers using their checkboxes. Wait for processing to finish for papers you have just uploaded.
 2. Choose **Start Batch** in the selection bar.
-3. Choose which ready files to read for each paper using its **Reading** menu (all ready files are selected by default). You can also apply one of the **Set for all papers** shortcuts:
+3. Choose which ready files to read for each paper using its **Reading** menu (all ready files are selected by default). You can also apply one of the **Reading scope** shortcuts:
    - **All files** ticks every ready file on each paper.
-   - **Main paper only** ticks only each paper's main PDF.
-   - **Supplements only** ticks only ready supplement files. Papers with no ready supplements are cleared to **Nothing selected** and will be skipped rather than falling back to the main paper.
+   - **Main only** ticks only each paper's main PDF.
+   - **Supplements** ticks only ready supplement files. Papers with no ready supplements are cleared to **Nothing selected** and will be skipped rather than falling back to the main paper.
 4. Select your saved flow in batch setup and review the compatibility result.
-5. Use **Change** if you need to select different documents.
-6. Check the run count beside **Start Batch** (for example, `Running 2 of 3 (1 skipped)`). **Start Batch** stays disabled while paper files are loading, if a paper's files fail to load, or if every paper has **Nothing selected**.
-7. Choose **Start Batch** to begin processing.
+5. Use **Change papers** if you need to select different documents.
+6. Check the run count in the setup summary (for example, `Running 2 of 3 (1 skipped)`). **Run batch** stays disabled while paper files are loading, if a paper's files fail to load, or if every paper has **Nothing selected**.
+7. Choose **Run batch** to begin processing.
 
 ## Follow progress
 
-The progress view shows the number processed, each document's status, and an audit panel with activity. Updates arrive automatically while the connection is active.
+The progress view shows the number processed, each document's status, and a collapsible **Audit Log** drawer with live activity. Updates arrive automatically while the connection is active.
 
 | Status | Meaning |
 |--------|---------|
@@ -35,7 +35,7 @@ The progress view shows the number processed, each document's status, and an aud
 | Skipped | Not run because no files were selected for this paper |
 | Failed | Processing encountered an error; read the message for that paper |
 
-Choose **Cancel Batch** to stop processing. The current document is marked **Interrupted**. On its next cancellation check, the worker stops the active extraction or review, including any validator or extractor follow-up. Remaining documents stay pending. Completed results and any extraction or review history already saved remain available.
+Choose **Cancel batch** to stop processing. The current document is marked **Interrupted**. On its next cancellation check, the worker stops the active extraction or review, including any validator or extractor follow-up. Remaining documents stay pending. Completed results and any extraction or review history already saved remain available.
 
 ## Review and download results
 
@@ -47,7 +47,7 @@ A completed extraction can report **zero objects**. Its empty outcome is saved, 
 
 Review missing values, evidence associations, and unresolved validation findings before using the files. The output format follows your flow's formatter settings. A spreadsheet export does not establish that the records meet a database's submission requirements.
 
-**Recent Batches** lets you reopen prior work and available results. Returning while a batch is running can resume its progress display. **Start New Batch** returns to setup for another batch.
+**Recent Batches** lets you reopen prior work and available results. Returning while a batch is running can resume its progress display. **New batch** returns to setup for another batch.
 
 ## Report a problem
 

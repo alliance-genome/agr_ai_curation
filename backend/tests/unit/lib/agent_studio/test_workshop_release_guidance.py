@@ -295,6 +295,7 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         "main-paper conversion wait lasts up to 1 hour (polling every 30 s)",
         "supplement conversion wait lasts up to 3 hours (polling every 60 s after the main paper becomes ready)",
         "DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT",
+        "Source & Files column",
         "View Details -> Files",
         "Upload file in View Details -> Files",
         '"Also save to ABC"',
@@ -302,11 +303,14 @@ def test_paper_files_and_supplements_guide_is_alliance_scoped_and_on_demand():
         '"Upload locally only"',
         "later background conversion failures are reported on the job in the PDF Jobs panel",
         "Manually uploaded PDFs still cannot pull existing supplements from ABC, even after linking to an ABC reference",
+        "guarded direct submission to ABC where supported",
         '"Delete this paper?"',
         "Reading scope, batches, and benchmarks",
+        "header Reading menu",
         "Now reading: (reading_changed)",
-        '"Set for all papers"',
-        "Start is disabled and batch creation is rejected if every paper has no selected files",
+        '"Reading scope" shortcuts (All files, Main only, Supplements)',
+        "collapsible Audit Log drawer",
+        "Run batch is disabled and batch creation is rejected if every paper has no selected files",
         "BATCH_MAX_PARALLEL_PAPERS",
         "MAX_PARALLEL_VALIDATORS",
         "Benchmark snapshots still refuse supplement evidence.",
@@ -348,11 +352,22 @@ def test_v0130_studio_prompts_and_docs_parity():
     for phrase in (
         "Gene expression topic tag:",
         "ATP:0000041",
+        "displayed as Positive or Negative in review and Chat Output",
         "disease-model-only",
         "splicing-only",
-        "nothing is written to ABC in v0.13.0",
+        "The extraction agent itself never writes to ABC.",
+        "ABC_TOPIC_TAG_SUBMISSION_ENABLED",
+        "durable receipt pill",
     ):
         assert phrase in domain_workflows
+    assert "nothing is written to ABC in v0.13.0" not in domain_workflows
+
+    flow_design = _alliance_guide("flow_design")
+    assert "strict_skip auto-accepts" in flow_design
+    assert "Accepted earlier: ... | Set aside later: ..." in flow_design
+    assert "when nothing on the record stands accepted (revoked or unreviewed)" not in flow_design
+    assert "read-only Hidden records dialog opened from the Curation window footer" in flow_design
+    assert "collapsed read-only list in the Curation window" not in flow_design
 
     for topic_id in ("trace_investigation", "trace_and_log_tools"):
         topic_text = _alliance_guide(topic_id)
@@ -373,10 +388,13 @@ def test_v0130_studio_prompts_and_docs_parity():
         (ROOT / "packages/alliance/agents/gene_expression_topic_tag/docs.yaml").read_text(encoding="utf-8")
     )
     assert "ATP:0000041" in topic_docs["summary"]
+    assert "submitted directly to ABC when enabled" in topic_docs["summary"]
     limitations_text = "\n".join(topic_docs["limitations"])
     assert "disease-model-only" in limitations_text
     assert "splicing-only" in limitations_text
     assert "Documents -> Library -> View Details -> Source" in limitations_text
+    assert "eligible for direct submission to ABC" in limitations_text
+    assert "Nothing is written to ABC by this agent." in limitations_text
     assert "cannot be submitted to ABC until then" not in limitations_text
 
 

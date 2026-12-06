@@ -437,4 +437,7 @@ def test_agent_studio_prompt_and_docs_describe_topic_tag_and_downloads():
         REPO_PACKAGES_DIR / "alliance" / "agents" / "gene_expression_topic_tag" / "docs.yaml"
     )
     docs = yaml.safe_load(docs_path.read_text(encoding="utf-8"))
-    assert "Accepted topic tags can be downloaded from the review workspace as plain JSON or TSV." in docs["summary"]
+    assert (
+        "From the Curation Review screen, accepted topic tags can be downloaded as plain JSON or TSV or submitted directly to ABC when enabled."
+        in docs["summary"]
+    )
