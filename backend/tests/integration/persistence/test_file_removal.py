@@ -533,15 +533,24 @@ async def test_a_removed_row_never_counts_against_the_paper_file_limit(owner_id,
 
 
 @pytest.mark.asyncio
-async def test_with_a_one_connection_pool_a_removal_never_blocks_the_loop_and_a_timeout_is_a_503(owner_id, index, monkeypatch):
+async def test_with_a_one_connection_pool_a_removal_never_blocks_the_loop_and_a_timeout_is_a_503(
+    owner_id, index, monkeypatch, caplog
+):
+    import logging
+    from unittest.mock import MagicMock
+
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
+    from src.lib.observability.sentry import hash_sentry_identifier
     from src.models.sql import database
 
     paper = await _paper_with_supplements(owner_id, index, 20)
     (_, supplement) = _rows(paper)
     _wire(monkeypatch, owner_id)
+    reporter = MagicMock()
+    monkeypatch.setattr(documents_api, "report_runtime_exception", reporter)
+    caplog.set_level(logging.WARNING, logger=documents_api.__name__)
     small = create_engine(database.engine.url, pool_size=1, max_overflow=0, pool_timeout=1)
     monkeypatch.setattr(database, "engine", small)
     monkeypatch.setattr(database, "SessionLocal", sessionmaker(bind=small))
@@ -561,6 +570,25 @@ async def test_with_a_one_connection_pool_a_removal_never_blocks_the_loop_and_a_
         small.dispose()
     assert isinstance(outcome, HTTPException) and outcome.status_code == 503
     assert outcome.detail == "The server is busy right now; try removing the file again in a moment."
+    reporter.assert_called_once()
+    (error,) = reporter.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert error.__cause__ is None and error.__context__ is None
+    assert reporter.call_args.kwargs == {
+        "component": "documents",
+        "operation": "file_removal_db_pool_exhausted",
+        "context": {
+            "document_id_hash": hash_sentry_identifier(str(paper)),
+            "exception_type": "TimeoutError",
+        },
+        "fingerprint": ["file_removal_db_pool_exhausted", "TimeoutError"],
+        "include_request": False,
+    }
+    doc_records = [record for record in caplog.records if record.name == documents_api.__name__]
+    assert doc_records and all(getattr(record, "sentry_skip_event", False) for record in doc_records)
+    for sensitive in (str(paper), str(supplement.id)):
+        assert sensitive not in repr(reporter.call_args)
+        assert sensitive not in repr([vars(record) for record in doc_records])
     assert ticks == 30
     assert len(_rows(paper)) == 2
 

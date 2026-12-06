@@ -105,13 +105,20 @@ def _safe_context(
     if refusals is not None:
         return refusals
 
+    from src.lib.observability.sentry import SENTRY_IDENTIFIER_HASH_PATTERN
+
     context_value_max_chars = get_runtime_observability_context_value_max_chars()
     safe: dict[str, Any] = {}
     for key, value in (context or {}).items():
+        key_str = str(key)
+        if key_str == "document_id_hash":
+            if isinstance(value, str) and SENTRY_IDENTIFIER_HASH_PATTERN.fullmatch(value.strip()):
+                safe[key_str] = value.strip()
+            continue
         if value is None or isinstance(value, (bool, int, float)):
-            safe[str(key)] = value
+            safe[key_str] = value
         else:
-            safe[str(key)] = _safe_text(value, max_chars=context_value_max_chars)
+            safe[key_str] = _safe_text(value, max_chars=context_value_max_chars)
     return safe
 
 

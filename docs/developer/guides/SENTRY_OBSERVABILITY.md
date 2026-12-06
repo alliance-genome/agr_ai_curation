@@ -902,11 +902,14 @@ uses the usual `paper_lock_release_failed` operation. Both warnings omit HTTP
 request metadata (`include_request=False`), carry only the exception type as
 failure detail, and preserve the request's cancellation.
 
-When a paper delete (`DELETE /weaviate/documents/{document_id}`) exhausts the
-database connection pool, `documents` reports `paper_delete_db_pool_exhausted`
-and returns HTTP 503. The context contains only `document_id_hash` and
+When a paper delete (`DELETE /weaviate/documents/{document_id}`) or single-file
+removal (`DELETE /weaviate/documents/{document_id}/files/{file_id}`) exhausts
+the database connection pool, `documents` reports
+`paper_delete_db_pool_exhausted` or `file_removal_db_pool_exhausted` and
+returns HTTP 503. The context contains only `document_id_hash` and
 `exception_type`. The fingerprint groups by operation and exception type.
-Ordinary contention for the paper lock returns HTTP 409 without an event.
+Ordinary contention for the paper lock or busy paper rows returns HTTP 409
+without an event.
 
 The Weaviate delete helpers own `weaviate_client` / `paper_delete_index_failed`
 for exceptions during index deletion, including initial connection and session

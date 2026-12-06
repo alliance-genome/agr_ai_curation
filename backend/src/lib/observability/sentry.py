@@ -142,8 +142,12 @@ _RUNTIME_IDENTIFIER_CONTEXT_KEYS = {
     "trace_id",
     "turn_id",
 }
+_RUNTIME_HASHED_IDENTIFIER_CONTEXT_KEYS = {
+    "document_id_hash",
+}
 _RUNTIME_TEXT_CONTEXT_KEYS = {
     "component",
+    "exception_type",
     "extraction_strategy",
     "level_name",
     "logger_name",
@@ -1328,6 +1332,11 @@ def _redact_runtime_exception_context(context: Mapping[str, Any]) -> dict[str, A
             hashed = _hash_identifier(child_value)
             if hashed is not None:
                 redacted[key] = hashed
+            continue
+
+        if key in _RUNTIME_HASHED_IDENTIFIER_CONTEXT_KEYS:
+            if isinstance(child_value, str) and SENTRY_IDENTIFIER_HASH_PATTERN.fullmatch(child_value.strip()):
+                redacted[key] = child_value.strip()
             continue
 
         if key in _RUNTIME_TEXT_CONTEXT_KEYS:
