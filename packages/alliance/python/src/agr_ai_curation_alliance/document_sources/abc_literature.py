@@ -201,6 +201,10 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                 raise DocumentSourceReferenceNotFound(
                     _REFERENCE_NOT_FOUND_MESSAGE
                 ) from exc
+            if exc.status_code in _UNAVAILABLE_HTTP_STATUSES or 500 <= exc.status_code < 600:
+                raise DocumentSourceUnavailable(
+                    "ABC Literature reference lookup failed"
+                ) from exc
             raise DocumentSourceError("ABC Literature reference lookup failed") from exc
         except ABCLiteratureClientError as exc:
             raise DocumentSourceError("ABC Literature reference lookup failed") from exc

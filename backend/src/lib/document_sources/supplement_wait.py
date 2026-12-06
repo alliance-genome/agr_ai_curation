@@ -22,7 +22,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID
@@ -34,6 +34,7 @@ from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
+    DocumentSourceUnavailable,
     SourceAccessScope,
     SourceArtifact,
     SourceConversionFileStatus,
@@ -126,7 +127,7 @@ SUPPLEMENT_STAGE_FAILED_MESSAGE = "The main paper is ready, but its supplements 
 class StageOutcomes(Protocol):
     """How the stage ends the import's job (the execution service implements it)."""
 
-    async def completed(self) -> None: ...
+    async def completed(self) -> bool: ...
 
     async def cancelled(self) -> None: ...
 
@@ -138,6 +139,114 @@ class _JobNoLongerActive(Exception):
 
 
 _FINAL_STATES = frozenset({SupplementState.ADDED, SupplementState.LEFT_OUT})
+
+_LISTING_OUTAGE_OPERATION = "supplement_stage_listing_unavailable"
+_LISTING_OUTAGE_MESSAGE = "Document source unavailable while listing supplements"
+_OUTAGE_PHASE_INITIAL_LISTING = "initial_listing"
+_OUTAGE_PHASE_POLL_EXHAUSTED = "poll_exhausted"
+_OUTAGE_PHASE_PRE_ADD_REVALIDATION = "pre_add_revalidation"
+
+
+@dataclass(slots=True)
+class _ListingOutage:
+    """Terminal listing outage evidence accumulated during one supplement stage."""
+
+    phase: str | None = None
+    left_out_ids: set[str] = field(default_factory=set)
+    failed_reads_by_phase: dict[str, int] = field(default_factory=dict)
+
+    def record(
+        self,
+        *,
+        phase: str,
+        left_out_ids: Iterable[str],
+        failed_reads: int,
+    ) -> None:
+        ids = tuple(left_out_ids)
+        if not ids:
+            return
+        if self.phase is None:
+            self.phase = phase
+        self.left_out_ids.update(ids)
+        self.failed_reads_by_phase[phase] = max(
+            self.failed_reads_by_phase.get(phase, 0),
+            failed_reads,
+        )
+
+    @property
+    def unavailable_count(self) -> int:
+        return len(self.left_out_ids)
+
+    @property
+    def failed_read_count(self) -> int:
+        return sum(self.failed_reads_by_phase.values())
+
+
+def _report_listing_outage(
+    *,
+    phase: str,
+    provider_id: str | None,
+    chosen_count: int,
+    added_count: int,
+    unavailable_count: int,
+    failed_read_count: int,
+) -> None:
+    """Best-effort sanitized Sentry warning when a terminal listing outage leaves files out."""
+    logger.warning(
+        "Supplement stage listing outage left %d of %d chosen file(s) out (phase=%s, failed_reads=%d)",
+        unavailable_count,
+        chosen_count,
+        phase,
+        failed_read_count,
+        extra={"sentry_skip_event": True},
+    )
+    tags: dict[str, str] = {
+        "failure_category": "dependency_outage",
+        "failure_type": DocumentSourceUnavailable.__name__,
+        "phase": phase,
+    }
+    resolved_provider = provider_id.strip() if isinstance(provider_id, str) else ""
+    if resolved_provider:
+        tags["provider"] = resolved_provider
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error(_LISTING_OUTAGE_MESSAGE),
+            component="document_sources",
+            operation=_LISTING_OUTAGE_OPERATION,
+            level="warning",
+            tags=tags,
+            context={
+                "chosen_count": chosen_count,
+                "added_count": added_count,
+                "unavailable_count": unavailable_count,
+                "failed_read_count": failed_read_count,
+            },
+            fingerprint=[_LISTING_OUTAGE_OPERATION, phase],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Supplement listing outage reporting unavailable",
+            extra={"sentry_skip_event": True},
+        )
+
+
+def _maybe_report_listing_outage(
+    *,
+    stage: _Stage,
+    provider: DocumentSourceProvider,
+    outage: _ListingOutage,
+) -> None:
+    if outage.phase is None or outage.unavailable_count <= 0:
+        return
+    _report_listing_outage(
+        phase=outage.phase,
+        provider_id=getattr(provider, "provider_id", None),
+        chosen_count=len(stage.entries),
+        added_count=len(stage.ids_in(SupplementState.ADDED)),
+        unavailable_count=outage.unavailable_count,
+        failed_read_count=outage.failed_read_count,
+    )
 
 
 @dataclass(slots=True)
@@ -336,6 +445,9 @@ async def run_supplement_stage(
             return
 
         add_allowed = True
+        outage = _ListingOutage()
+        initial_listing_unavailable = False
+        revalidation_unavailable = False
         try:
             listing = await list_files(
                 UUID(document_id),
@@ -349,6 +461,9 @@ async def run_supplement_stage(
             listing = None
             stage.end_unfinished(FileReason.LOGIN_EXPIRED)
             add_allowed = False
+        except DocumentSourceUnavailable:
+            listing = None
+            initial_listing_unavailable = True
         except DocumentSourceError:
             listing = None
         if listing is not None:
@@ -372,15 +487,36 @@ async def run_supplement_stage(
             if listing is not None:
                 stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
             elif add_allowed:
-                for provider_file_id in stage.ids_in(SupplementState.QUEUED):
+                queued = stage.ids_in(SupplementState.QUEUED)
+                if initial_listing_unavailable:
+                    outage.record(
+                        phase=_OUTAGE_PHASE_INITIAL_LISTING,
+                        left_out_ids=queued,
+                        failed_reads=1,
+                    )
+                for provider_file_id in queued:
                     stage.leave_out(provider_file_id, FileReason.SOURCE_UNAVAILABLE)
-            for provider_file_id in stage.ids_in(SupplementState.WAITING):
+            waiting = stage.ids_in(SupplementState.WAITING)
+            if initial_listing_unavailable:
+                outage.record(
+                    phase=_OUTAGE_PHASE_INITIAL_LISTING,
+                    left_out_ids=waiting,
+                    failed_reads=1,
+                )
+            for provider_file_id in waiting:
                 stage.leave_out(provider_file_id, FileReason.WAIT_LIMIT_REACHED)
         elif stage.ids_in(SupplementState.WAITING):
             if not conversion_requested or last_answer is None or listing is None:
                 # Nothing asked the provider to convert them in this import, or the
                 # paper's files cannot be listed: they are not converted.
-                for provider_file_id in stage.ids_in(SupplementState.WAITING):
+                waiting = stage.ids_in(SupplementState.WAITING)
+                if initial_listing_unavailable and conversion_requested and last_answer is not None:
+                    outage.record(
+                        phase=_OUTAGE_PHASE_INITIAL_LISTING,
+                        left_out_ids=waiting,
+                        failed_reads=1,
+                    )
+                for provider_file_id in waiting:
                     stage.leave_out(
                         provider_file_id,
                         FileReason.NOT_CONVERTED_IN_TIME
@@ -401,12 +537,13 @@ async def run_supplement_stage(
                 else:
                     stage.apply(classified, listing)
             else:
-                add_allowed, listing = await _poll_until_done(
+                add_allowed, listing, revalidation_unavailable = await _poll_until_done(
                     stage=stage, provider=provider,
                     document_id=document_id, owner_user_id=owner_user_id,
                     listing=listing, sleep=sleep,
                     list_files_from_artifacts=list_files_from_artifacts,
                     last_answer=last_answer,
+                    outage=outage,
                 )
 
         to_add = [stage.entries[key] for key in stage.ids_in(SupplementState.QUEUED)]
@@ -414,6 +551,18 @@ async def run_supplement_stage(
             stage.end_unfinished(FileReason.LOGIN_EXPIRED)
             to_add = []
         if to_add and listing is None:
+            if initial_listing_unavailable:
+                outage.record(
+                    phase=_OUTAGE_PHASE_INITIAL_LISTING,
+                    left_out_ids=(entry.provider_file_id for entry in to_add),
+                    failed_reads=1,
+                )
+            elif revalidation_unavailable:
+                outage.record(
+                    phase=_OUTAGE_PHASE_PRE_ADD_REVALIDATION,
+                    left_out_ids=(entry.provider_file_id for entry in to_add),
+                    failed_reads=1,
+                )
             stage.end_unfinished(FileReason.SOURCE_UNAVAILABLE)
             to_add = []
         if to_add:
@@ -457,7 +606,8 @@ async def run_supplement_stage(
                     "Supplements finished",
                     error_code=refused.code,
                 )
-                await outcomes.completed()
+                if await outcomes.completed():
+                    _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
                 return
             except DocumentSourceLoginExpired:
                 for outcome in settled_outcomes.values():
@@ -500,7 +650,8 @@ async def run_supplement_stage(
                         )
         await stage.checkpoint()
         await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Supplements finished")
-        await outcomes.completed()
+        if await outcomes.completed():
+            _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
     except _JobNoLongerActive:
         logger.info("Supplement stage of job %s ended: the job was finalized elsewhere", job_id)
     except PDFCancellationError:
@@ -530,7 +681,8 @@ async def _poll_until_done(
     sleep: Callable[[float], Awaitable[None]],
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
     last_answer: SourceConversionResult | None = None,
-) -> tuple[bool, FileListing | None]:
+    outage: _ListingOutage | None = None,
+) -> tuple[bool, FileListing | None, bool]:
     """Watch the provider's read-only file listing until every chosen file is converted.
 
     Never sends the conversion request. Each poll is one listing read using the
@@ -549,9 +701,11 @@ async def _poll_until_done(
     ``DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS`` in a row (only a fully
     successful poll resets the count); a refused login ends the wait at once.
 
-    Returns ``(add_allowed, listing)``: whether the converted files may still be
-    added (False once the curator's login was refused) and the stage's latest
-    full listing for the add to reuse (or ``None`` if final revalidation failed).
+    Returns ``(add_allowed, listing, revalidation_unavailable)``: whether the
+    converted files may still be added (False once the curator's login was
+    refused), the stage's latest full listing for the add to reuse (or ``None``
+    if final revalidation failed), and whether final revalidation failed with
+    ``DocumentSourceUnavailable``.
     """
 
     resolved_reference = listing.reference
@@ -560,6 +714,8 @@ async def _poll_until_done(
     poll_seconds = get_document_supplement_listing_poll_seconds()
     max_failed_reads = get_document_source_listing_max_failed_reads()
     failed_reads = 0
+    unavailable_reads = 0
+    poll_exhausted_unavailable = False
     waited = False
     latest_artifacts: list[SourceArtifact] | None = None
     token = stage.plan.request_context.curator_token
@@ -583,12 +739,22 @@ async def _poll_until_done(
         except DocumentSourceLoginExpired:
             for provider_file_id in stage.ids_in(SupplementState.WAITING):
                 stage.leave_out(provider_file_id, FileReason.LOGIN_EXPIRED)
-            return False, listing
+            return False, listing, False
+        except DocumentSourceUnavailable:
+            # A pure read: tried again at the next interval, up to the tolerated
+            # number in a row; then the wait ends and converted files still join.
+            failed_reads += 1
+            unavailable_reads += 1
+            if failed_reads >= max_failed_reads:
+                poll_exhausted_unavailable = True
+                break
+            continue
         except DocumentSourceError:
             # A pure read: tried again at the next interval, up to the tolerated
             # number in a row; then the wait ends and converted files still join.
             failed_reads += 1
             if failed_reads >= max_failed_reads:
+                poll_exhausted_unavailable = unavailable_reads > 0
                 break
             continue
         latest_artifacts = artifacts
@@ -602,6 +768,7 @@ async def _poll_until_done(
         }
         if not new_texts:
             failed_reads = 0
+            unavailable_reads = 0
             continue
         try:
             listing = await list_files_from_artifacts(
@@ -617,18 +784,35 @@ async def _poll_until_done(
         except DocumentSourceLoginExpired:
             for provider_file_id in stage.ids_in(SupplementState.WAITING):
                 stage.leave_out(provider_file_id, FileReason.LOGIN_EXPIRED)
-            return False, listing
+            return False, listing, False
+        except DocumentSourceUnavailable:
+            # Counted as a failed read; the new texts are looked at again next time.
+            failed_reads += 1
+            unavailable_reads += 1
+            if failed_reads >= max_failed_reads:
+                poll_exhausted_unavailable = True
+                break
+            continue
         except DocumentSourceError:
             # Counted as a failed read; the new texts are looked at again next time.
             failed_reads += 1
             if failed_reads >= max_failed_reads:
+                poll_exhausted_unavailable = unavailable_reads > 0
                 break
             continue
         failed_reads = 0
+        unavailable_reads = 0
         latest_artifacts = None
         seen_texts |= new_texts
         stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
-    for provider_file_id in stage.ids_in(SupplementState.WAITING):
+    waiting_left_out = stage.ids_in(SupplementState.WAITING)
+    if poll_exhausted_unavailable and outage is not None:
+        outage.record(
+            phase=_OUTAGE_PHASE_POLL_EXHAUSTED,
+            left_out_ids=waiting_left_out,
+            failed_reads=failed_reads,
+        )
+    for provider_file_id in waiting_left_out:
         stage.leave_out(provider_file_id, FileReason.NOT_CONVERTED_IN_TIME)
     queued_ids = set(stage.ids_in(SupplementState.QUEUED))
     if queued_ids and not stage.login_gone():
@@ -652,13 +836,15 @@ async def _poll_until_done(
             if needs_global_ref_check:
                 lookup = (resolved_reference.reference_curie or resolved_reference.reference_id or "").strip()
                 if not lookup:
-                    return True, None
+                    return True, None, False
                 try:
                     fresh_ref = await provider.resolve_reference(lookup, request_bearer_token=token)
                 except DocumentSourceLoginExpired:
-                    return False, listing
+                    return False, listing, False
+                except DocumentSourceUnavailable:
+                    return True, None, True
                 except DocumentSourceError:
-                    return True, None
+                    return True, None, False
                 if fresh_ref != resolved_reference:
                     resolved_reference = fresh_ref
                     try:
@@ -666,9 +852,11 @@ async def _poll_until_done(
                             resolved_reference, request_bearer_token=token,
                         )
                     except DocumentSourceLoginExpired:
-                        return False, listing
+                        return False, listing, False
+                    except DocumentSourceUnavailable:
+                        return True, None, True
                     except DocumentSourceError:
-                        return True, None
+                        return True, None, False
             if latest_artifacts is not None:
                 try:
                     listing = await list_files_from_artifacts(
@@ -683,10 +871,12 @@ async def _poll_until_done(
                         caller_reports_download_outages=True,
                     )
                 except DocumentSourceLoginExpired:
-                    return False, listing
+                    return False, listing, False
+                except DocumentSourceUnavailable:
+                    return True, None, True
                 except DocumentSourceError:
-                    return True, None
-    return True, listing
+                    return True, None, False
+    return True, listing, False
 
 
 def _converted_in(listing: FileListing, provider_file_ids: Iterable[str]) -> dict[str, str]:

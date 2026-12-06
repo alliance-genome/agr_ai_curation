@@ -206,11 +206,13 @@ class _Add:
 
 
 class _Outcomes:
-    def __init__(self):
+    def __init__(self, *, complete_persisted: bool = True):
         self.ended: list[str] = []
+        self.complete_persisted = complete_persisted
 
-    async def completed(self):
+    async def completed(self) -> bool:
         self.ended.append("completed")
+        return self.complete_persisted
 
     async def cancelled(self):
         self.ended.append("cancelled")
@@ -2663,3 +2665,569 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
     }
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (1, 1, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_redaction", ["false", "true"])
+@pytest.mark.parametrize(
+    ("scenario", "expected_phase", "expected_counts", "expected_entries"),
+    [
+        (
+            "initial_show_all_503",
+            "initial_listing",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 1},
+            {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
+        ),
+        (
+            "initial_reference_502",
+            "initial_listing",
+            {"chosen_count": 1, "added_count": 0, "unavailable_count": 1, "failed_read_count": 1},
+            {"20": ("left_out", "source_unavailable")},
+        ),
+        (
+            "poll_exhausted_502",
+            "poll_exhausted",
+            {"chosen_count": 2, "added_count": 1, "unavailable_count": 1, "failed_read_count": 3},
+            {"20": ("added", None), "30": ("left_out", IN_TIME)},
+        ),
+        (
+            "pre_add_revalidation_503",
+            "pre_add_revalidation",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 1, "failed_read_count": 1},
+            {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
+        ),
+        (
+            "poll_exhausted_and_revalidation_503",
+            "poll_exhausted",
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 4},
+            {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
+        ),
+    ],
+)
+async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixed_tags_and_counts(
+    job,
+    monkeypatch,
+    tmp_path,
+    caplog,
+    content_redaction,
+    scenario,
+    expected_phase,
+    expected_counts,
+    expected_entries,
+):
+    """ALL-1787: terminal listing outages emit one serialized Sentry warning with fixed tags/counts and zero leakage."""
+    import json
+
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+
+    from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
+    from src.lib.document_sources import file_listing_service
+    from src.lib.logging_config import JsonFormatter
+    from src.lib.observability.sentry import before_send
+    from tests.unit.lib.document_sources.test_file_listing import _Store
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", content_redaction)
+    secret_token = "curator-secret-token-777"
+    secret_filename = "Confidential_Table_S99.xlsx"
+    secret_curie = "AGRKB:101"
+    events = []
+
+    class _MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(
+                item.get_event() for item in envelope.items if item.headers["type"] == "event"
+            )
+
+    _install_fake_add_storage(monkeypatch, _Store(), tmp_path)
+    clock = _Clock()
+    context = DocumentSourceRequestContext(
+        provider_groups=("WBStaff",),
+        authorized_group_ids=("WB",),
+        bearer_kind=ProviderBearerKind.CURATOR,
+        curator_token=secret_token,
+    )
+
+    if scenario == "initial_show_all_503":
+        client = _HttpAbc(
+            ids=[],
+            extension="xlsx",
+            converts_at=lambda _n: None,
+            fails=lambda kind, _n, _in_listing: 503 if kind == "show_all" else False,
+        )
+        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
+        conversion_requested = True
+        login_expires_in = 86400
+    elif scenario == "initial_reference_502":
+        client = _HttpAbc(
+            ids=[],
+            extension="xlsx",
+            converts_at=lambda _n: None,
+            fails=lambda kind, _n, _in_listing: 502 if kind == "reference" else False,
+        )
+        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename),)
+        last_answer = None
+        conversion_requested = False
+        login_expires_in = 86400
+    elif scenario == "poll_exhausted_502":
+        client = _HttpAbc(
+            ids=[],
+            extension="xlsx",
+            converts_at=lambda _n: None,
+            fails=lambda kind, n, _in_listing: 502 if kind == "show_all" and n >= 2 else False,
+        )
+        client._rows = lambda: [  # type: ignore[method-assign]
+            _abc_show_all_main_pdf(10, "WB"),
+            *_pair(20, "WB", content=GOOD_TABLE),
+            _unconverted(30, "pdf"),
+        ]
+        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
+        conversion_requested = True
+        login_expires_in = 86400
+    elif scenario == "pre_add_revalidation_503":
+        client = _HttpAbc(
+            ids=[],
+            extension="xlsx",
+            converts_at=lambda _n: None,
+            fails=lambda kind, n, _in_listing: 503 if kind == "reference" and n >= 2 else False,
+        )
+        client.show_reference_payload = _abc_reference_record(
+            copyright_license_open_access=True,
+            copyright_license_name="CC BY 4.0",
+        )
+        client._rows = lambda: [  # type: ignore[method-assign]
+            _abc_show_all_main_pdf(10, "WB"),
+            *_pair(20, "WB", content=GOOD_TABLE),
+            _unconverted(30, "pdf"),
+        ]
+        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
+        conversion_requested = True
+        # End the wait after 1 normal poll so only pre-add global reference revalidation fails.
+        login_expires_in = 900 + 90
+    else:
+        # Poll retries exhaust with 3x 502 AND pre-add global reference revalidation also gets 503.
+        client = _HttpAbc(
+            ids=[],
+            extension="xlsx",
+            converts_at=lambda _n: None,
+            fails=lambda kind, n, _in_listing: (
+                502 if kind == "show_all" and n >= 2
+                else (503 if kind == "reference" and n >= 2 else False)
+            ),
+        )
+        client.show_reference_payload = _abc_reference_record(
+            copyright_license_open_access=True,
+            copyright_license_name="CC BY 4.0",
+        )
+        client._rows = lambda: [  # type: ignore[method-assign]
+            _abc_show_all_main_pdf(10, "WB"),
+            *_pair(20, "WB", content=GOOD_TABLE),
+            _unconverted(30, "pdf"),
+        ]
+        chosen = (_chosen("20", converted_md5=GOOD_TABLE_MD5, display_name=secret_filename), _chosen("30"))
+        last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
+        conversion_requested = True
+        login_expires_in = 86400
+
+    provider = client.provider()
+    outcomes = _Outcomes()
+    add = _Add()
+
+    with caplog.at_level("WARNING"), sentry_sdk.Client(
+        dsn="http://public@localhost/1",
+        transport=_MemoryTransport,
+        before_send=before_send,
+        default_integrations=False,
+        include_local_variables=False,
+    ) as sentry_client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(sentry_client)
+        try:
+            await stage.run_supplement_stage(
+                job_id=JOB_ID,
+                document_id=DOCUMENT_ID,
+                owner_user_id=7,
+                plan=SupplementPlan(
+                    chosen=chosen,
+                    request_context=context,
+                    login_expires_at=clock() + login_expires_in,
+                    owner_user_id=7,
+                ),
+                conversion_requested=conversion_requested,
+                last_answer=last_answer,
+                main_ready_at=clock(),
+                provider=provider,
+                weaviate_client=object(),
+                outcomes=outcomes,
+                list_files=client.track_listing(file_listing_service.list_files_for_paper),
+                list_files_from_artifacts=client.track_listing(
+                    file_listing_service.list_files_for_paper_from_artifacts
+                ),
+                add_files=add,
+                clock=clock,
+                sleep=clock.sleep,
+            )
+        finally:
+            await provider.aclose()
+
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == expected_entries
+    assert len(events) == 1
+    event = events[0]
+    assert event["level"] == "warning"
+    assert "request" not in event
+    assert event["fingerprint"] == ["supplement_stage_listing_unavailable", expected_phase]
+    assert event["tags"]["runtime_component"] == "document_sources"
+    assert event["tags"]["operation"] == "supplement_stage_listing_unavailable"
+    assert event["tags"]["failure_category"] == "dependency_outage"
+    assert event["tags"]["failure_type"] == "DocumentSourceUnavailable"
+    assert event["tags"]["phase"] == expected_phase
+    assert event["tags"]["provider"] == "abc_literature"
+    runtime_ctx = event["contexts"]["runtime_exception"]
+    assert runtime_ctx == {
+        "component": "document_sources",
+        "operation": "supplement_stage_listing_unavailable",
+        **expected_counts,
+    }
+    assert len(event["exception"]["values"]) == 1
+    if content_redaction == "false":
+        assert (
+            event["exception"]["values"][0]["value"]
+            == "Document source unavailable while listing supplements"
+        )
+
+    serialized = json.dumps(events)
+    formatter = JsonFormatter()
+    formatted_logs = "\n".join(formatter.format(rec) for rec in caplog.records)
+    for private_value in (DOCUMENT_ID, JOB_ID, secret_token, secret_filename, secret_curie):
+        assert private_value not in serialized
+        assert private_value not in formatted_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "recovered_retry_then_converted",
+        "recovered_retry_then_wait_timeout",
+        "expected_non_conversion_final_answer",
+        "expected_non_conversion_wait_limit",
+        "expired_login_initial_listing",
+        "expired_login_after_transient_502",
+        "non_outage_400_listing_error",
+        "cancelled_after_initial_outage",
+    ],
+)
+async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcomes_and_expired_login(
+    job, monkeypatch, case,
+):
+    """ALL-1787: recovered retries, ordinary non-conversion, expired login, 4xx, and cancels emit no outage report."""
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+    clock = _Clock()
+
+    if case == "recovered_retry_then_converted":
+        paper = _Paper(
+            [_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "xlsx")],
+            payloads={"31": GOOD_TABLE},
+        )
+        client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=paper,
+            last_answer_payload=RUNNING,
+            clock=clock,
+            read_error=_http(502),
+            failing_reads={1, 2},
+            on_read={3: lambda: setattr(paper, "rows", [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB")])},
+        )
+        assert client.reads == 3
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("added", None)}
+    elif case == "recovered_retry_then_wait_timeout":
+        paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+        client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=paper,
+            last_answer_payload=RUNNING,
+            clock=clock,
+            read_error=_http(502),
+            failing_reads={1, 2},
+            login_expires_in=900 + 240,  # 3 polls total: 2 failed + 1 recovered, then wait ends normally
+        )
+        assert client.reads == 3
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
+    elif case == "expected_non_conversion_final_answer":
+        paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+        _client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=paper,
+            last_answer_payload=_answer_payload("converted", []),
+            clock=clock,
+        )
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", "provider_not_converted")}
+    elif case == "expected_non_conversion_wait_limit":
+        paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+        _client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=paper,
+            last_answer_payload=RUNNING,
+            clock=clock,
+            login_expires_in=900 + 180,
+        )
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
+    elif case == "expired_login_initial_listing":
+        client, provider = _plain_provider()
+
+        class _ExpiredPaper(_Paper):
+            async def list_files(self, *args, **kwargs):
+                raise DocumentSourceLoginExpired("token expired")
+
+        _add, outcomes = await _stage(
+            job,
+            chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5)],
+            paper=_ExpiredPaper([]),
+            main_ready_at=clock(),
+            clock=clock,
+            provider=provider,
+        )
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"20": ("left_out", "login_expired")}
+    elif case == "expired_login_after_transient_502":
+        paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+
+        class _FlakyThenExpiredClient(_AbcClient):
+            async def show_referencefiles(self, reference, *, request_bearer_token=None):
+                self.reads += 1
+                if self.reads == 1:
+                    raise _http(502)
+                raise _http(401)
+
+        from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
+
+        client = _FlakyThenExpiredClient(paper=paper)
+        provider = provider_from_fake(client)
+        outcomes = _Outcomes()
+        await stage.run_supplement_stage(
+            job_id=JOB_ID,
+            document_id=DOCUMENT_ID,
+            owner_user_id=7,
+            plan=SupplementPlan(
+                chosen=(_chosen("30"),),
+                request_context=_context(),
+                login_expires_at=clock() + 86400,
+                owner_user_id=7,
+            ),
+            conversion_requested=True,
+            last_answer=_map_conversion_result(RUNNING, provider="abc_literature"),
+            main_ready_at=clock(),
+            provider=provider,
+            weaviate_client=object(),
+            outcomes=outcomes,
+            list_files=paper.list_files,
+            list_files_from_artifacts=paper.list_files_from_artifacts,
+            add_files=_Add(),
+            clock=clock,
+            sleep=clock.sleep,
+        )
+        assert client.reads == 2
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", "login_expired")}
+    elif case == "non_outage_400_listing_error":
+        paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+        client, _add, outcomes = await _run(
+            chosen=[_chosen("30")],
+            paper=paper,
+            last_answer_payload=RUNNING,
+            clock=clock,
+            read_error=_http(400),
+        )
+        assert client.reads == 3
+        assert outcomes.ended == ["completed"]
+        assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
+    else:
+        # Initial listing hits 503, but the curator cancelled before completion.
+        _client, provider = _plain_provider()
+
+        class _UnavailableThenCancelledPaper(_Paper):
+            async def list_files(self, *args, **kwargs):
+                job.cancel_requested = True
+                raise DocumentSourceUnavailable("provider unavailable")
+
+        _add, outcomes = await _stage(
+            job,
+            chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5)],
+            paper=_UnavailableThenCancelledPaper([]),
+            main_ready_at=clock(),
+            clock=clock,
+            provider=provider,
+        )
+        assert outcomes.ended == ["cancelled"]
+
+    assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_listing_outage_reporting_failure_preserves_completed_job_outcome(
+    job, monkeypatch, caplog,
+):
+    """ALL-1787: a Sentry delivery exception never breaks the completed supplement stage outcome."""
+    secret_reporter_detail = "private-sentry-transport-secret-42"
+
+    def _broken_reporter(*_args, **_kwargs):
+        raise RuntimeError(secret_reporter_detail)
+
+    monkeypatch.setattr(stage, "report_runtime_exception", _broken_reporter)
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],
+        payloads={"21": GOOD_TABLE},
+    )
+
+    with caplog.at_level("WARNING"):
+        client, add, outcomes = await _run(
+            chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")],
+            paper=paper,
+            last_answer_payload=RUNNING,
+            clock=clock,
+            read_error=_http(502),
+        )
+
+    assert client.reads == 3
+    assert [file.provider_file_id for file in add.calls[0]] == ["20"]
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
+    assert secret_reporter_detail not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["normal_completion", "file_removal_unfinished"])
+async def test_listing_outage_stays_quiet_when_job_finalized_after_last_checkpoint(
+    job, monkeypatch, path,
+):
+    """ALL-1787: if a paper delete finalizes the job between the last checkpoint and mark_completed, emit no outage."""
+    from uuid import UUID
+
+    from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
+    from src.lib.document_sources.supplement_add import FileRemovalUnfinished
+
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],
+        payloads={"21": GOOD_TABLE},
+    )
+    client = _AbcClient(paper=paper, read_error=_http(502))
+    provider = provider_from_fake(client)
+    outcomes = _Outcomes(complete_persisted=False)
+
+    class _RefusingAdd(_Add):
+        async def __call__(self, *args, **kwargs):
+            raise FileRemovalUnfinished(UUID(DOCUMENT_ID))
+
+    add = _RefusingAdd() if path == "file_removal_unfinished" else _Add()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID,
+        document_id=DOCUMENT_ID,
+        owner_user_id=7,
+        plan=SupplementPlan(
+            chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")),
+            request_context=_context(),
+            login_expires_at=clock() + 86400,
+            owner_user_id=7,
+        ),
+        conversion_requested=True,
+        last_answer=_map_conversion_result(RUNNING, provider="abc_literature"),
+        main_ready_at=clock(),
+        provider=provider,
+        weaviate_client=object(),
+        outcomes=outcomes,
+        list_files=paper.list_files,
+        list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=add,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert client.reads == 3
+    assert outcomes.ended == ["completed"]
+    assert reported == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persisted_job", "expected_reported"),
+    [
+        (SimpleNamespace(status="completed"), True),
+        (SimpleNamespace(status="cancelled"), False),
+        (None, False),
+    ],
+    ids=["completed", "cancelled_by_delete", "deleted_row"],
+)
+async def test_production_outcomes_completed_gates_listing_outage_on_persisted_status(
+    monkeypatch, persisted_job, expected_reported,
+):
+    """ALL-1787: upload_execution_service._Outcomes.completed returns True only when mark_completed persists completed."""
+    from uuid import UUID
+
+    from src.lib.pdf_jobs import upload_execution_service as exec_module
+    from src.lib.pdf_jobs.upload_execution_service import UploadExecutionService
+
+    captured_outcomes = []
+
+    def _capture_start(*, job_id, run, outcomes):
+        captured_outcomes.append(outcomes)
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(stage, "start_supplement_stage", _capture_start)
+    monkeypatch.setattr(
+        exec_module.pdf_job_service,
+        "complete_import_and_start_supplement_wait",
+        lambda **_kwargs: (
+            SimpleNamespace(status="completed", message="ready"),
+            SimpleNamespace(job_id=JOB_ID),
+        ),
+    )
+    monkeypatch.setattr(
+        exec_module.pdf_job_service,
+        "mark_completed",
+        lambda **_kwargs: persisted_job,
+    )
+
+    service = UploadExecutionService(
+        pipeline_tracker=SimpleNamespace(),
+        document_source_provider_factory=lambda: _plain_provider()[1],
+    )
+    monkeypatch.setattr(service, "_sync_tracker_from_terminal_job", lambda *_a, **_k: asyncio.sleep(0))
+    request = SimpleNamespace(
+        job_id=UUID(JOB_ID),
+        document_id=UUID(DOCUMENT_ID),
+        supplements=SupplementPlan(
+            chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5),),
+            request_context=_context(),
+            login_expires_at=None,
+            owner_user_id=7,
+        ),
+    )
+
+    await service._complete_main_paper(
+        request,
+        message="Paper ready",
+        conversion_requested=False,
+        last_answer=None,
+        observability_receipt=None,
+    )
+
+    assert len(captured_outcomes) == 1
+    assert await captured_outcomes[0].completed() is expected_reported

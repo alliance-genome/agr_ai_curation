@@ -3503,3 +3503,57 @@ async def test_upload_supplement_artifact_maps_201_and_errors() -> None:
             group_id="FB",
             request_bearer_token="curator-jwt",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [500, 502, 503, 504])
+@pytest.mark.parametrize(
+    ("identifier", "method"),
+    [
+        ("AGRKB:101", "show_reference"),
+        ("PMID:12345", "lookup_external_curie"),
+        ("FBrf0123456", "lookup_cross_reference"),
+    ],
+)
+async def test_resolve_reference_classifies_5xx_as_document_source_unavailable(
+    status_code: int,
+    identifier: str,
+    method: str,
+) -> None:
+    from src.lib.document_sources.models import DocumentSourceUnavailable
+
+    fake_client = FakeABCLiteratureClient()
+
+    async def _fail_lookup(*_args, **_kwargs):
+        raise ABCLiteratureHTTPError(
+            f"ABC Literature returned HTTP {status_code}",
+            status_code=status_code,
+            endpoint=f"/reference/{identifier}",
+        )
+
+    setattr(fake_client, method, _fail_lookup)
+    provider = provider_from_fake(fake_client)
+
+    with pytest.raises(DocumentSourceUnavailable, match="ABC Literature reference lookup failed"):
+        await provider.resolve_reference(identifier)
+
+
+@pytest.mark.asyncio
+async def test_resolve_reference_keeps_4xx_as_generic_document_source_error() -> None:
+    from src.lib.document_sources.models import DocumentSourceUnavailable
+
+    fake_client = FakeABCLiteratureClient()
+
+    async def _fail_400(*_args, **_kwargs):
+        raise ABCLiteratureHTTPError(
+            "ABC Literature returned HTTP 400",
+            status_code=400,
+            endpoint="/reference/AGRKB:101",
+        )
+
+    fake_client.show_reference = _fail_400  # type: ignore[method-assign]
+    provider = provider_from_fake(fake_client)
+
+    with pytest.raises(DocumentSourceError, match="ABC Literature reference lookup failed") as caught:
+        await provider.resolve_reference("AGRKB:101")
+    assert not isinstance(caught.value, DocumentSourceUnavailable)
