@@ -4,13 +4,14 @@ import asyncio
 import importlib
 import json
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID
 from unittest.mock import MagicMock, patch
 
 import pytest
+from click.testing import CliRunner
 
 
 class _DocumentsModuleProxy:
@@ -1309,8 +1310,104 @@ async def test_cli_delete_refuses_orphan_weaviate_delete_when_tenant_dir_has_art
     assert held == set()
 
 
+@pytest.fixture
+def cli_delete_storage(monkeypatch):
+    """Run the CLI delete workflow with an owned paper and isolated storage."""
+    from src.lib.weaviate_client import cli as weaviate_cli
+
+    monkeypatch.setattr("src.lib.document_files.paper_lock.paper_operation_lock", lambda _: nullcontext(object()))
+    monkeypatch.setattr(weaviate_cli, "_inspect_cli_sql_owner", lambda *args, **kwargs: (None, True))
+    monkeypatch.setattr("src.lib.pdf_jobs.service.get_active_job_for_document", lambda **kwargs: None)
+    chunks, papers = MagicMock(), MagicMock()
+    chunks.data.delete_many.return_value = SimpleNamespace(successful=2, matches=2, failed=0)
+    monkeypatch.setattr(documents, "get_connection", lambda **kwargs: _connection_with_client(MagicMock()))
+    monkeypatch.setattr(documents, "get_user_collections", lambda *_: (chunks, papers))
+    remove_files, delete_sql, report = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(weaviate_cli, "_remove_cli_owned_paper_files", remove_files)
+    monkeypatch.setattr(weaviate_cli, "_delete_sql_row", delete_sql)
+    monkeypatch.setattr(documents.runtime, "report_runtime_exception", report)
+    return SimpleNamespace(
+        chunks=chunks, papers=papers, remove_files=remove_files, delete_sql=delete_sql, report=report,
+    )
+
+
+@pytest.mark.parametrize("reporter_fails", [False, True])
+def test_cli_delete_cmd_stored_file_failure(cli_delete_storage, reporter_fails, caplog):
+    from src.lib.weaviate_client import cli as weaviate_cli
+
+    storage = cli_delete_storage
+    doc_id = "dddddddd-1111-2222-3333-444444444444"
+    user_id = "fake-private-curator"
+    path = f"/private/{user_id}/{doc_id}/secret.pdf"
+    storage.remove_files.side_effect = PermissionError(path)
+    if reporter_fails:
+        storage.report.side_effect = RuntimeError("fake-private-reporter-detail")
+
+    result = CliRunner().invoke(weaviate_cli.delete_document_cmd, [doc_id, "--user-id", user_id, "--yes"])
+
+    assert result.exit_code == 1
+    assert result.output.splitlines() == ["✗ Failed to remove stored files (PermissionError)"]
+    storage.chunks.data.delete_many.assert_called_once()
+    storage.remove_files.assert_called_once()
+    storage.papers.data.delete_by_id.assert_not_called()
+    storage.delete_sql.assert_not_called()
+    storage.report.assert_called_once()
+    (error,) = storage.report.call_args.args
+    assert str(error) == "CLI delete failed to remove stored files"
+    assert error.__cause__ is None and error.__context__ is None
+    assert storage.report.call_args.kwargs == {
+        "component": "weaviate_client",
+        "operation": "paper_delete_stored_file_cleanup_failed",
+        "context": {"exception_type": "PermissionError"},
+        "fingerprint": ["paper_delete_stored_file_cleanup_failed", "PermissionError"],
+        "include_request": False,
+    }
+    warnings = [record for record in caplog.records if record.name == weaviate_cli.__name__]
+    assert warnings and all(record.sentry_skip_event for record in warnings)
+    for private in (path, user_id, doc_id, "fake-private-reporter-detail"):
+        assert private not in repr(storage.report.call_args)
+        assert private not in repr([vars(record) for record in warnings])
+
+
+@pytest.mark.asyncio
+async def test_cli_delete_cancel_during_stored_file_failure(cli_delete_storage):
+    from src.lib.weaviate_client.cli import _delete_document_for_cli
+
+    storage = cli_delete_storage
+    loop = asyncio.get_running_loop()
+
+    def cancel_then_fail(*args, **kwargs):
+        loop.call_soon_threadsafe(task.cancel, "cancel during unlink")
+        raise PermissionError("fake-private-path")
+
+    storage.remove_files.side_effect = cancel_then_fail
+    storage.report.side_effect = RuntimeError("fake-private-reporter-detail")
+    task = asyncio.create_task(_delete_document_for_cli("user-1", "dddddddd-1111-2222-3333-444444444444"))
+    with pytest.raises(asyncio.CancelledError, match="cancel during unlink"):
+        await task
+    storage.report.assert_called_once()
+    storage.papers.data.delete_by_id.assert_not_called()
+    storage.delete_sql.assert_not_called()
+
+
+def test_cli_delete_cmd_index_rejection(cli_delete_storage):
+    from src.lib.weaviate_client.cli import delete_document_cmd
+
+    storage = cli_delete_storage
+    storage.chunks.data.delete_many.side_effect = RuntimeError("fake-private-index-detail")
+    result = CliRunner().invoke(
+        delete_document_cmd, ["dddddddd-1111-2222-3333-444444444444", "--user-id", "user-1", "--yes"],
+    )
+    assert result.exit_code == 1
+    assert result.output.splitlines() == [f"✗ {documents.PAPER_DELETE_FAILURE_DETAIL}", "  Error: DELETE_FAILED"]
+    storage.report.assert_called_once()
+    assert storage.report.call_args.kwargs["operation"] == "paper_delete_index_failed"
+    storage.remove_files.assert_not_called()
+    storage.papers.data.delete_by_id.assert_not_called()
+    storage.delete_sql.assert_not_called()
+
+
 def test_cli_delete_cmd_exits_nonzero_when_sql_owner_delete_fails(monkeypatch, tmp_path):
-    from click.testing import CliRunner
     from uuid import uuid4
     from src.lib.weaviate_client import cli as weaviate_cli
 
