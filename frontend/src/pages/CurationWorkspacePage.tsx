@@ -374,6 +374,8 @@ function CurationWorkspacePageContent({
   const [retryingSubmission, setRetryingSubmission] = useState(false)
   const [decisionPending, setDecisionPending] = useState(false)
   const decisionInFlightRef = useRef(false)
+  const headerRetryInFlightRef = useRef(false)
+  const activeSessionIdRef = useRef(workspace.session.session_id)
   const mountedRef = useRef(true)
   useEffect(() => {
     mountedRef.current = true
@@ -381,6 +383,9 @@ function CurationWorkspacePageContent({
       mountedRef.current = false
     }
   }, [])
+  useEffect(() => {
+    activeSessionIdRef.current = workspace.session.session_id
+  }, [workspace.session.session_id])
   const [statusFilter, setStatusFilter] = useState<WorkPaneStatusFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [density, setDensity] = useState<HorizontalGridDensity>('comfortable')
@@ -607,8 +612,9 @@ function CurationWorkspacePageContent({
       )
     }
 
+    const requestSessionId = workspace.session.session_id
     const response = await executeCurationSubmission({
-      session_id: workspace.session.session_id,
+      session_id: requestSessionId,
       idempotency_key: previewResponse.submission.submission_id,
       target_key: previewResponse.submission.target_key,
       candidate_ids: submissionPayload.candidate_ids,
@@ -616,18 +622,23 @@ function CurationWorkspacePageContent({
       expected_envelope_revisions: expectedEnvelopeRevisions,
     })
 
-    setSubmissionError(null)
-    setWorkspace((currentWorkspace) =>
-      mergeSubmissionExecutionIntoWorkspace(currentWorkspace, response)
-    )
+    if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
+      setSubmissionError(null)
+    }
+    setWorkspace((currentWorkspace) => (
+      currentWorkspace.session.session_id === requestSessionId
+        ? mergeSubmissionExecutionIntoWorkspace(currentWorkspace, response)
+        : currentWorkspace
+    ))
     return response.submission
   }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
 
   const handleRetrySubmission = useCallback(async (
     submission: CurationSubmissionRecord,
   ): Promise<CurationSubmissionRecord> => {
+    const requestSessionId = workspace.session.session_id
     const response = await retryCurationSubmission(
-      workspace.session.session_id,
+      requestSessionId,
       {
         submission_id: submission.submission_id,
         ...(Object.keys(expectedEnvelopeRevisions).length > 0
@@ -636,23 +647,27 @@ function CurationWorkspacePageContent({
       },
     )
 
-    setWorkspace((currentWorkspace) =>
-      mergeSubmissionRetryIntoWorkspace(currentWorkspace, response)
-    )
+    setWorkspace((currentWorkspace) => (
+      currentWorkspace.session.session_id === requestSessionId
+        ? mergeSubmissionRetryIntoWorkspace(currentWorkspace, response)
+        : currentWorkspace
+    ))
     return response.submission
   }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
 
   const handleHeaderRetrySubmission = useCallback(async (
     submission: CurationSubmissionRecord,
   ) => {
-    if (retryingSubmission) {
+    if (headerRetryInFlightRef.current) {
       return
     }
+    const requestSessionId = workspace.session.session_id
+    headerRetryInFlightRef.current = true
     setSubmissionError(null)
     setRetryingSubmission(true)
     try {
       const nextSubmission = await handleRetrySubmission(submission)
-      if (!mountedRef.current) {
+      if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
         return
       }
       if (nextSubmission.status === 'accepted' || nextSubmission.status === 'queued') {
@@ -663,17 +678,18 @@ function CurationWorkspacePageContent({
         setSubmissionError(nextSubmission.validation_errors[0])
       }
     } catch (error) {
-      if (mountedRef.current) {
+      if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
         setSubmissionError(
           error instanceof Error ? error.message : 'Unable to retry this submission.',
         )
       }
     } finally {
-      if (mountedRef.current) {
+      headerRetryInFlightRef.current = false
+      if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
         setRetryingSubmission(false)
       }
     }
-  }, [handleRetrySubmission, retryingSubmission])
+  }, [handleRetrySubmission, workspace.session.session_id])
 
   const handleOpenDirectSubmit = useCallback(async () => {
     setSubmissionError(null)
@@ -1320,7 +1336,7 @@ function CurationWorkspacePageContent({
                   <WorkspaceDirectSubmitControls
                     candidates={candidates}
                     disabled={decisionPending}
-                    hasUnsavedChanges={hasUnsavedEnvelopeChanges}
+                    hasUnsavedChanges={autosave.hasPendingEdits}
                     onOpenSubmit={() => {
                       void handleOpenDirectSubmit()
                     }}

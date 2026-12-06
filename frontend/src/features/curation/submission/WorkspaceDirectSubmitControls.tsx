@@ -326,6 +326,10 @@ export default function WorkspaceDirectSubmitControls({
               whiteSpace: 'nowrap',
               cursor: 'default',
               flexShrink: 0,
+              '&:focus-visible': {
+                outline: `2px solid ${theme.palette.primary.main}`,
+                outlineOffset: 2,
+              },
             }}
             tabIndex={0}
           >
@@ -410,8 +414,8 @@ export default function WorkspaceDirectSubmitControls({
           textTransform: 'none',
           whiteSpace: 'nowrap',
           boxShadow: theme.palette.mode === 'dark'
-            ? '0 1px 3px rgba(37, 99, 235, 0.4)'
-            : '0 1px 2px rgba(21, 101, 192, 0.25)',
+            ? `0 1px 3px ${alpha(theme.palette[buttonColor].main, 0.4)}`
+            : `0 1px 2px ${alpha(theme.palette[buttonColor].main, 0.25)}`,
         }}
         variant={buttonVariant}
       >

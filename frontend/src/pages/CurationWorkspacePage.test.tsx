@@ -2886,7 +2886,7 @@ describe('CurationWorkspacePage', () => {
 
     const previewPayload = {
       schema_version: 1,
-      bundle_type: 'abc_topic_entity_tag_validate',
+      bundle_type: 'alliance_topic_entity_tag_abc_validate',
       adapter_key: 'topic_entity_tag',
       target_key: 'abc_topic_entity_tag_validate',
       session_id: 'session-1',

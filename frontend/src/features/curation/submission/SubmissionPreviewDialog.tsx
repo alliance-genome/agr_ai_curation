@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import CheckCircleOutlineRoundedIcon from '@mui/icons-material/CheckCircleOutlineRounded'
 import DownloadRoundedIcon from '@mui/icons-material/DownloadRounded'
@@ -48,7 +48,6 @@ import type {
 } from '@/features/curation/types'
 
 const EMPTY_EXPECTED_ENVELOPE_REVISIONS: Record<string, number> = {}
-const TOPIC_TAG_DIRECT_BUNDLE_TYPE = 'abc_topic_entity_tag_validate'
 
 const MODE_COPY: Record<
   SubmissionMode,
@@ -102,7 +101,6 @@ interface DirectSubmitTopicTagSummary {
   referenceCurie: string | null
   tags: DirectSubmitTopicTagItem[]
   inCorpus: boolean | null
-  isAllianceTarget: boolean
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -128,10 +126,8 @@ function extractDirectSubmitTopicTagSummary(
   }
 
   const rawTags = payloadJson.tags
-  const bundleType = optionalTrimmedString(payloadJson.bundle_type)
   const isTopicTagPayload =
-    Array.isArray(rawTags)
-    && ('reference_curie' in payloadJson || bundleType === TOPIC_TAG_DIRECT_BUNDLE_TYPE)
+    Array.isArray(rawTags) && 'reference_curie' in payloadJson
   if (!isTopicTagPayload) {
     return null
   }
@@ -152,15 +148,11 @@ function extractDirectSubmitTopicTagSummary(
 
   const rawInCorpus = submission.submission_state?.in_corpus
   const inCorpus = typeof rawInCorpus === 'boolean' ? rawInCorpus : null
-  const isAllianceTarget =
-    bundleType === TOPIC_TAG_DIRECT_BUNDLE_TYPE
-    || submission.target_key.startsWith('abc_')
 
   return {
     referenceCurie,
     tags,
     inCorpus,
-    isAllianceTarget,
   }
 }
 
@@ -582,9 +574,9 @@ function DirectSubmitSummaryCard({
         <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', color: 'text.secondary' }}>
           <VerifiedUserOutlinedIcon sx={{ fontSize: 16, flexShrink: 0 }} />
           <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-            {summary.isAllianceTarget
-              ? 'Submitted under your Alliance login.'
-              : 'Submitted under your current login.'}
+            {destinationLabel
+              ? `Submitted under your authenticated ${destinationLabel} login.`
+              : 'Submitted under your authenticated login.'}
           </Typography>
         </Stack>
       </Stack>
@@ -677,7 +669,15 @@ export default function SubmissionPreviewDialog({
   onSubmit,
   onRetry,
 }: SubmissionPreviewDialogProps) {
-  const [mode, setMode] = useState<SubmissionMode>(initialMode)
+  const dialogContextKey = `${session.session_id}:${initialMode}`
+  const [modeOverride, setModeOverride] = useState<{
+    key: string
+    mode: SubmissionMode
+  } | null>(null)
+  const mode: SubmissionMode =
+    modeOverride && modeOverride.key === dialogContextKey
+      ? modeOverride.mode
+      : initialMode
   const [response, setResponse] = useState<CurationSubmissionPreviewResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -687,16 +687,40 @@ export default function SubmissionPreviewDialog({
   const [retrying, setRetrying] = useState(false)
   const [submissionResult, setSubmissionResult] = useState<CurationSubmissionRecord | null>(null)
   const [showRawPayload, setShowRawPayload] = useState(false)
+  const mountedRef = useRef(true)
+  const activeSessionIdRef = useRef(session.session_id)
+  const submitInFlightRef = useRef(false)
+  const retryInFlightRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    activeSessionIdRef.current = session.session_id
+  }, [session.session_id])
 
   const isFocusedDirectSubmit = initialMode === 'direct_submit' && mode === 'direct_submit'
   const isBusy = loading || submitting || retrying
 
   useEffect(() => {
     if (!open) {
+      setModeOverride(null)
+      setResponse(null)
+      setError(null)
+      setErrorValidationItems([])
+      setRefreshNonce(0)
+      setSubmitting(false)
+      setRetrying(false)
+      setSubmissionResult(null)
+      setShowRawPayload(false)
       return
     }
 
-    setMode(initialMode)
+    setModeOverride(null)
     setResponse(null)
     setError(null)
     setErrorValidationItems([])
@@ -715,6 +739,7 @@ export default function SubmissionPreviewDialog({
     let cancelled = false
 
     setLoading(true)
+    setResponse(null)
     setError(null)
     setErrorValidationItems([])
 
@@ -825,6 +850,8 @@ export default function SubmissionPreviewDialog({
   const canSubmit = Boolean(
     mode === 'direct_submit'
       && !loading
+      && !submitting
+      && !retrying
       && !submissionResult
       && hasPreviewResolvedSubmitTarget
       && onSubmit
@@ -844,8 +871,17 @@ export default function SubmissionPreviewDialog({
       && (submissionResult.status === 'pending' || submissionResult.status === 'failed'),
   )
 
+  function handleSelectMode(nextMode: SubmissionMode) {
+    setSubmissionResult(null)
+    setResponse(null)
+    setError(null)
+    setErrorValidationItems([])
+    setModeOverride({ key: dialogContextKey, mode: nextMode })
+  }
+
   async function handlePrimaryAction() {
     if (mode === 'preview') {
+      setResponse(null)
       setRefreshNonce((current) => current + 1)
       return
     }
@@ -861,51 +897,74 @@ export default function SubmissionPreviewDialog({
       return
     }
 
-    if (!response || !onSubmit || !canSubmit) {
+    if (!response || !onSubmit || !canSubmit || submitInFlightRef.current) {
       return
     }
 
+    const requestSessionId = session.session_id
+    submitInFlightRef.current = true
     setSubmitting(true)
     setError(null)
     setErrorValidationItems([])
     try {
       const nextSubmission = await onSubmit(response)
+      if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
+        return
+      }
       if (nextSubmission) {
         setSubmissionResult(nextSubmission)
       }
     } catch (submitError) {
+      if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
+        return
+      }
       const parsed = parseSubmitError(submitError)
       setError(parsed.message)
       setErrorValidationItems(parsed.validationErrors)
     } finally {
-      setSubmitting(false)
+      submitInFlightRef.current = false
+      if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
+        setSubmitting(false)
+      }
     }
   }
 
   async function handleRetryAction() {
-    if (!submissionResult || !onRetry || retrying) {
+    if (!submissionResult || !onRetry || retrying || retryInFlightRef.current) {
       return
     }
 
+    const requestSessionId = session.session_id
+    retryInFlightRef.current = true
     setRetrying(true)
     setError(null)
     setErrorValidationItems([])
     try {
       const nextSubmission = await onRetry(submissionResult)
+      if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
+        return
+      }
       if (nextSubmission) {
         setSubmissionResult(nextSubmission)
       }
     } catch (retryError) {
+      if (!mountedRef.current || activeSessionIdRef.current !== requestSessionId) {
+        return
+      }
       const parsed = parseSubmitError(retryError)
       setError(parsed.message)
       setErrorValidationItems(parsed.validationErrors)
     } finally {
-      setRetrying(false)
+      retryInFlightRef.current = false
+      if (mountedRef.current && activeSessionIdRef.current === requestSessionId) {
+        setRetrying(false)
+      }
     }
   }
 
   function handleRecheck() {
     setSubmissionResult(null)
+    setResponse(null)
     setError(null)
     setErrorValidationItems([])
     setRefreshNonce((current) => current + 1)
@@ -967,30 +1026,21 @@ export default function SubmissionPreviewDialog({
             {!isFocusedDirectSubmit ? (
               <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
                 <Button
-                  onClick={() => {
-                    setSubmissionResult(null)
-                    setMode('preview')
-                  }}
+                  onClick={() => handleSelectMode('preview')}
                   startIcon={<PreviewRoundedIcon />}
                   variant={mode === 'preview' ? 'contained' : 'outlined'}
                 >
                   Preview mode
                 </Button>
                 <Button
-                  onClick={() => {
-                    setSubmissionResult(null)
-                    setMode('export')
-                  }}
+                  onClick={() => handleSelectMode('export')}
                   startIcon={<DownloadRoundedIcon />}
                   variant={mode === 'export' ? 'contained' : 'outlined'}
                 >
                   Export mode
                 </Button>
                 <Button
-                  onClick={() => {
-                    setSubmissionResult(null)
-                    setMode('direct_submit')
-                  }}
+                  onClick={() => handleSelectMode('direct_submit')}
                   startIcon={<SendRoundedIcon />}
                   variant={mode === 'direct_submit' ? 'contained' : 'outlined'}
                 >
@@ -1058,8 +1108,8 @@ export default function SubmissionPreviewDialog({
             </Alert>
           ) : null}
 
-          {loading && !response ? (
-            <Paper variant="outlined" sx={{ p: 2 }}>
+          {loading ? (
+            <Paper data-testid="submission-preview-loading" variant="outlined" sx={{ p: 2 }}>
               <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
                 <CircularProgress size={18} />
                 <Typography variant="body2" sx={{ color: 'text.secondary' }}>
@@ -1080,7 +1130,7 @@ export default function SubmissionPreviewDialog({
             />
           ) : null}
 
-          {!isFocusedDirectSubmit || !topicTagSummary ? (
+          {(!isFocusedDirectSubmit || (!topicTagSummary && !loading)) ? (
             <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
               <Chip
                 color="success"
@@ -1104,7 +1154,7 @@ export default function SubmissionPreviewDialog({
             </Stack>
           ) : null}
 
-          {showObjectReadinessCard && !(loading && !response) ? (
+          {showObjectReadinessCard && !loading ? (
             <Paper variant="outlined" sx={{ p: 2 }}>
               <Stack spacing={1.5}>
                 <Typography variant="subtitle1">Object readiness</Typography>
@@ -1203,7 +1253,7 @@ export default function SubmissionPreviewDialog({
                 </Box>
               </Collapse>
             </Paper>
-          ) : (
+          ) : !(isFocusedDirectSubmit && loading) ? (
             <Paper variant="outlined" sx={{ p: 2 }}>
               <Stack spacing={1}>
                 <Typography variant="subtitle1">Assembled payload</Typography>
@@ -1224,7 +1274,7 @@ export default function SubmissionPreviewDialog({
                 </Box>
               </Stack>
             </Paper>
-          )}
+          ) : null}
         </Stack>
       </DialogContent>
       <DialogActions>

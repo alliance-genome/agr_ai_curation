@@ -75,4 +75,41 @@ describe('curation API errors', () => {
       validationErrors: ['Reference must be linked before submission.'],
     })
   })
+
+  it('extracts message and blocker details from domain-envelope blocker 400 responses', async () => {
+    const response = Response.json(
+      {
+        detail: {
+          message: 'Domain-envelope readiness blockers prevent direct submission',
+          blockers: [
+            {
+              envelope_id: 'env-1',
+              severity: 'blocker',
+              status: 'open',
+              message: 'Required blocking field is missing: topic.',
+            },
+            {
+              envelope_id: 'env-1',
+              severity: 'blocker',
+              status: 'stale_revision',
+              message: 'Domain envelope env-1 is at revision 4, not expected revision 3.',
+            },
+          ],
+        },
+      },
+      { status: 400 },
+    )
+
+    expect(await readCurationApiError(response.clone())).toBe(
+      'Domain-envelope readiness blockers prevent direct submission',
+    )
+    expect(await readCurationApiErrorDetails(response)).toEqual({
+      code: null,
+      message: 'Domain-envelope readiness blockers prevent direct submission',
+      validationErrors: [
+        'Required blocking field is missing: topic.',
+        'Domain envelope env-1 is at revision 4, not expected revision 3.',
+      ],
+    })
+  })
 })

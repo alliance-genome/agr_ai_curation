@@ -18,6 +18,28 @@ function extractValidationErrors(detail: Record<string, unknown>): string[] {
     .map((item) => item.trim())
 }
 
+function extractBlockerMessages(detail: Record<string, unknown>): string[] {
+  const { blockers: rawBlockers } = detail
+  if (!Array.isArray(rawBlockers)) {
+    return []
+  }
+
+  const messages: string[] = []
+  for (const item of rawBlockers) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      messages.push(item.trim())
+      continue
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const blockerMessage = (item as Record<string, unknown>).message
+      if (typeof blockerMessage === 'string' && blockerMessage.trim().length > 0) {
+        messages.push(blockerMessage.trim())
+      }
+    }
+  }
+  return messages
+}
+
 function extractCurationApiErrorFromPayload(payload: unknown): string {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return 'Request failed'
@@ -39,6 +61,15 @@ function extractCurationApiErrorFromPayload(payload: unknown): string {
       const validationErrors = extractValidationErrors(refusal)
       if (validationErrors.length > 0) {
         return validationErrors[0]
+      }
+    }
+    if (Array.isArray(refusal.blockers)) {
+      if (typeof refusal.message === 'string' && refusal.message.trim()) {
+        return refusal.message.trim()
+      }
+      const blockerMessages = extractBlockerMessages(refusal)
+      if (blockerMessages.length > 0) {
+        return blockerMessages[0]
       }
     }
     const { findings } = refusal
@@ -74,7 +105,12 @@ function extractCurationApiValidationErrorsFromPayload(payload: unknown): string
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
     return []
   }
-  return extractValidationErrors(detail as Record<string, unknown>)
+  const detailRecord = detail as Record<string, unknown>
+  const validationErrors = extractValidationErrors(detailRecord)
+  if (validationErrors.length > 0) {
+    return validationErrors
+  }
+  return extractBlockerMessages(detailRecord)
 }
 
 function extractCurationApiErrorCodeFromPayload(payload: unknown): string | null {
