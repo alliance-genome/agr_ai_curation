@@ -206,11 +206,13 @@ class _Add:
 
 
 class _Outcomes:
-    def __init__(self):
+    def __init__(self, *, complete_persisted: bool = True):
         self.ended: list[str] = []
+        self.complete_persisted = complete_persisted
 
-    async def completed(self):
+    async def completed(self) -> bool:
         self.ended.append("completed")
+        return self.complete_persisted
 
     async def cancelled(self):
         self.ended.append("cancelled")
@@ -3103,3 +3105,129 @@ async def test_listing_outage_reporting_failure_preserves_completed_job_outcome(
     assert outcomes.ended == ["completed"]
     assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
     assert secret_reporter_detail not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["normal_completion", "file_removal_unfinished"])
+async def test_listing_outage_stays_quiet_when_job_finalized_after_last_checkpoint(
+    job, monkeypatch, path,
+):
+    """ALL-1787: if a paper delete finalizes the job between the last checkpoint and mark_completed, emit no outage."""
+    from uuid import UUID
+
+    from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
+    from src.lib.document_sources.supplement_add import FileRemovalUnfinished
+
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],
+        payloads={"21": GOOD_TABLE},
+    )
+    client = _AbcClient(paper=paper, read_error=_http(502))
+    provider = provider_from_fake(client)
+    outcomes = _Outcomes(complete_persisted=False)
+
+    class _RefusingAdd(_Add):
+        async def __call__(self, *args, **kwargs):
+            raise FileRemovalUnfinished(UUID(DOCUMENT_ID))
+
+    add = _RefusingAdd() if path == "file_removal_unfinished" else _Add()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID,
+        document_id=DOCUMENT_ID,
+        owner_user_id=7,
+        plan=SupplementPlan(
+            chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")),
+            request_context=_context(),
+            login_expires_at=clock() + 86400,
+            owner_user_id=7,
+        ),
+        conversion_requested=True,
+        last_answer=_map_conversion_result(RUNNING, provider="abc_literature"),
+        main_ready_at=clock(),
+        provider=provider,
+        weaviate_client=object(),
+        outcomes=outcomes,
+        list_files=paper.list_files,
+        list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=add,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert client.reads == 3
+    assert outcomes.ended == ["completed"]
+    assert reported == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persisted_job", "expected_reported"),
+    [
+        (SimpleNamespace(status="completed"), True),
+        (SimpleNamespace(status="cancelled"), False),
+        (None, False),
+    ],
+    ids=["completed", "cancelled_by_delete", "deleted_row"],
+)
+async def test_production_outcomes_completed_gates_listing_outage_on_persisted_status(
+    monkeypatch, persisted_job, expected_reported,
+):
+    """ALL-1787: upload_execution_service._Outcomes.completed returns True only when mark_completed persists completed."""
+    from uuid import UUID
+
+    from src.lib.pdf_jobs import upload_execution_service as exec_module
+    from src.lib.pdf_jobs.upload_execution_service import UploadExecutionService
+
+    captured_outcomes = []
+
+    def _capture_start(*, job_id, run, outcomes):
+        captured_outcomes.append(outcomes)
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(stage, "start_supplement_stage", _capture_start)
+    monkeypatch.setattr(
+        exec_module.pdf_job_service,
+        "complete_import_and_start_supplement_wait",
+        lambda **_kwargs: (
+            SimpleNamespace(status="completed", message="ready"),
+            SimpleNamespace(job_id=JOB_ID),
+        ),
+    )
+    monkeypatch.setattr(
+        exec_module.pdf_job_service,
+        "mark_completed",
+        lambda **_kwargs: persisted_job,
+    )
+
+    service = UploadExecutionService(
+        pipeline_tracker=SimpleNamespace(),
+        document_source_provider_factory=lambda: _plain_provider()[1],
+    )
+    monkeypatch.setattr(service, "_sync_tracker_from_terminal_job", lambda *_a, **_k: asyncio.sleep(0))
+    request = SimpleNamespace(
+        job_id=UUID(JOB_ID),
+        document_id=UUID(DOCUMENT_ID),
+        supplements=SupplementPlan(
+            chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5),),
+            request_context=_context(),
+            login_expires_at=None,
+            owner_user_id=7,
+        ),
+    )
+
+    await service._complete_main_paper(
+        request,
+        message="Paper ready",
+        conversion_requested=False,
+        last_answer=None,
+        observability_receipt=None,
+    )
+
+    assert len(captured_outcomes) == 1
+    assert await captured_outcomes[0].completed() is expected_reported

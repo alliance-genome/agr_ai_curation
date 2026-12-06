@@ -1556,10 +1556,14 @@ class UploadExecutionService:
             stage_job_id = str(stage_job.job_id)
 
             class _Outcomes:
-                async def completed(self) -> None:
-                    await asyncio.to_thread(
+                async def completed(self) -> bool:
+                    completed_job = await asyncio.to_thread(
                         pdf_job_service.mark_completed, job_id=stage_job_id,
                         message="Supplements finished",
+                    )
+                    return (
+                        completed_job is not None
+                        and completed_job.status == PdfJobStatus.COMPLETED.value
                     )
 
                 async def cancelled(self) -> None:

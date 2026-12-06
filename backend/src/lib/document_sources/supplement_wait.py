@@ -127,7 +127,7 @@ SUPPLEMENT_STAGE_FAILED_MESSAGE = "The main paper is ready, but its supplements 
 class StageOutcomes(Protocol):
     """How the stage ends the import's job (the execution service implements it)."""
 
-    async def completed(self) -> None: ...
+    async def completed(self) -> bool: ...
 
     async def cancelled(self) -> None: ...
 
@@ -606,8 +606,8 @@ async def run_supplement_stage(
                     "Supplements finished",
                     error_code=refused.code,
                 )
-                await outcomes.completed()
-                _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
+                if await outcomes.completed():
+                    _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
                 return
             except DocumentSourceLoginExpired:
                 for outcome in settled_outcomes.values():
@@ -650,8 +650,8 @@ async def run_supplement_stage(
                         )
         await stage.checkpoint()
         await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Supplements finished")
-        await outcomes.completed()
-        _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
+        if await outcomes.completed():
+            _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
     except _JobNoLongerActive:
         logger.info("Supplement stage of job %s ended: the job was finalized elsewhere", job_id)
     except PDFCancellationError:
