@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import logging
@@ -31,9 +32,7 @@ class _InMemoryBatchStore:
         self.docs: dict[UUID, Any] = {}
         self.flows: dict[UUID, Any] = {}
         self.users: dict[int, Any] = {}
-        self.active_sessions = 0
-        self.sessions_by_thread: dict[int, list[int]] = {}
-        self.total_sessions_opened = 0
+        self.active_sessions_by_thread: Counter[int] = Counter()
 
     def add_batch(
         self,
@@ -136,10 +135,11 @@ class _InMemoryBatchStore:
                     return None
 
         class _Session:
-            def __init__(self, session_num: int):
-                self.session_num = session_num
+            def __init__(self):
                 self.closed = False
                 self.owner_thread = threading.get_ident()
+                with store.lock:
+                    store.active_sessions_by_thread[self.owner_thread] += 1
 
             def query(self, model: Any):
                 return _Query(model)
@@ -165,17 +165,11 @@ class _InMemoryBatchStore:
                 if not self.closed:
                     self.closed = True
                     with store.lock:
-                        store.active_sessions -= 1
+                        store.active_sessions_by_thread[self.owner_thread] -= 1
 
         @contextmanager
         def _cm():
-            with store.lock:
-                store.total_sessions_opened += 1
-                num = store.total_sessions_opened
-                store.active_sessions += 1
-                tid = threading.get_ident()
-                store.sessions_by_thread.setdefault(tid, []).append(num)
-            session = _Session(num)
+            session = _Session()
             try:
                 yield session
             finally:
@@ -329,7 +323,8 @@ def test_single_batch_runs_papers_in_parallel_and_logs_peak_threads(
 ) -> None:
     monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "3")
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.05")
-    batch = in_memory_batch_env.store.add_batch(doc_count=3)
+    store = in_memory_batch_env.store
+    batch = store.add_batch(doc_count=3)
 
     barrier = threading.Barrier(3)
     lock = threading.Lock()
@@ -344,7 +339,10 @@ def test_single_batch_runs_papers_in_parallel_and_logs_peak_threads(
             active += 1
             peak_active = max(peak_active, active)
             worker_threads.add(threading.current_thread().name)
-        active_db_sessions_during_flow.append(in_memory_batch_env.store.active_sessions)
+        with store.lock:
+            active_db_sessions_during_flow.append(
+                store.active_sessions_by_thread[threading.get_ident()]
+            )
         try:
             await asyncio.to_thread(barrier.wait, 5.0)
             return _ok_result(document_id)
@@ -360,8 +358,9 @@ def test_single_batch_runs_papers_in_parallel_and_logs_peak_threads(
     assert peak_active == 3
     assert len(worker_threads) == 3
     assert all(name.startswith("batch-paper") for name in worker_threads)
-    # Zero DB sessions were held open by the batch processor during asyncio.run().
+    # Each paper must release its own checkpoint sessions before running its flow.
     assert active_db_sessions_during_flow == [0, 0, 0]
+    assert not any(store.active_sessions_by_thread.values())
     assert batch.status == BatchStatus.COMPLETED
     assert batch.completed_documents == 3
     assert batch.failed_documents == 0

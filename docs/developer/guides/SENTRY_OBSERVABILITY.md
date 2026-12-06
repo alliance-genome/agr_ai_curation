@@ -1010,7 +1010,9 @@ warnings use fixed messages and `sentry_skip_event=True`.
 
 - A file listing reports `file_listing_download_unavailable` under
   `document_source`. `checked_count` counts checks attempted in this listing
-  and `unavailable_count` counts those that ended in a download outage.
+  and `unavailable_count` counts those that ended in a download outage. If a
+  sibling check fails, the listing reports completed outages before propagating
+  the error, even when the caller normally reports outages from the returned listing.
 - A supplement add reports `supplement_add_download_unavailable` under
   `document_files` after ready files commit if a converted-text or original-PDF
   download outage left out at least one chosen file. An identifier import also

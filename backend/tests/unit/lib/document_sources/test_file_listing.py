@@ -34,8 +34,13 @@ from src.lib.document_sources.file_listing import (
     list_reference_files,
     listing_to_payload,
 )
-from src.lib.document_sources.models import SupplementFileCategory
-from src.lib.document_sources.models import ProviderBearerKind, SourceArtifactRole
+from src.lib.document_sources.models import (
+    DocumentSourceError,
+    DocumentSourceLoginExpired,
+    ProviderBearerKind,
+    SourceArtifactRole,
+    SupplementFileCategory,
+)
 from agr_ai_curation_alliance.literature.client import ABCLiteratureHTTPError
 from tests.unit.lib.document_sources.test_abc_literature_provider import (
     FakeABCLiteratureClient,
@@ -677,10 +682,15 @@ async def test_too_large_is_stored_so_a_second_listing_does_not_download_it_agai
 
 
 @pytest.mark.asyncio
-async def test_an_unavailable_text_is_tried_once_per_listing():
-    listing, client = await _listing(_pair(20, "WB"), payloads={"21": _http_error(502)})
+async def test_returned_listing_leaves_unavailable_text_for_caller_to_report(monkeypatch):
+    report = Mock()
+    monkeypatch.setattr(file_listing, "report_download_outage", report)
+    listing, client = await _listing(
+        _pair(20, "WB"), payloads={"21": _http_error(502)}, caller_reports_download_outages=True,
+    )
     assert _by_id(listing)["20"].check.status is ListedFileCheckStatus.TEXT_UNAVAILABLE
     assert len([name for name, _ in client.calls if name == "download_referencefile"]) == 1
+    report.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -720,6 +730,34 @@ async def test_listing_aggregates_download_outages(monkeypatch, caplog, reporter
             "component": "document_source", "operation": "file_listing_download_unavailable",
             "unavailable_count": 2, "checked_count": 3,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected_error", "checked_count"),
+    [(401, DocumentSourceLoginExpired, 2), (500, DocumentSourceError, 3)],
+)
+@pytest.mark.parametrize("reporter_fails", [False, True])
+async def test_listing_reports_completed_outage_before_raising_sibling_error(
+    monkeypatch, status, expected_error, checked_count, reporter_fails,
+):
+    report = Mock(side_effect=RuntimeError("private reporter detail") if reporter_fails else None)
+    monkeypatch.setattr(file_listing, "report_download_outage", report)
+    sibling_error = _http_error(status)
+    rows = [row for file_id in (20, 30, 40) for row in _pair(file_id, "WB")]
+    with pytest.raises(expected_error) as raised:
+        await _listing(
+            rows, payloads={"21": _http_error(503), "31": sibling_error, "41": GOOD_TABLE},
+            caller_reports_download_outages=True,
+        )
+
+    assert raised.value.__cause__ is sibling_error
+    report.assert_called_once_with(
+        component="document_source",
+        operation="file_listing_download_unavailable",
+        message="Document source unavailable during file listing checks",
+        counts={"unavailable_count": 1, "checked_count": checked_count},
+    )
 
 
 @pytest.mark.asyncio
@@ -1053,10 +1091,11 @@ async def test_401_during_check_downloads_stops_queued_downloads_immediately(mon
     import weakref
 
     from src.lib.document_sources import file_listing
-    from src.lib.document_sources.models import DocumentSourceLoginExpired
 
     monkeypatch.setenv("DOCUMENT_FILE_DOWNLOAD_CONCURRENCY", "1")
     monkeypatch.setattr(file_listing, "_download_limiters", weakref.WeakKeyDictionary())
+    report = Mock()
+    monkeypatch.setattr(file_listing, "report_download_outage", report)
 
     rows = [
         _abc_show_all_main_pdf(10, "WB"),
@@ -1084,6 +1123,7 @@ async def test_401_during_check_downloads_stops_queued_downloads_immediately(mon
         )
 
     assert [kwargs["artifact_id"] for name, kwargs in client.calls if name == "download_referencefile"] == ["21"]
+    report.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1094,7 +1134,6 @@ async def test_401_during_check_downloads_reports_drained_sibling_failure_once_a
     import weakref
 
     from src.lib.document_sources import file_listing
-    from src.lib.document_sources.models import DocumentSourceLoginExpired
 
     monkeypatch.setenv("DOCUMENT_FILE_DOWNLOAD_CONCURRENCY", "2")
     monkeypatch.setattr(file_listing, "_download_limiters", weakref.WeakKeyDictionary())
@@ -1177,7 +1216,6 @@ async def test_non_401_provider_error_reports_drained_sibling_store_failure_once
     import weakref
 
     from src.lib.document_sources import file_listing
-    from src.lib.document_sources.models import DocumentSourceError
 
     monkeypatch.setenv("DOCUMENT_FILE_DOWNLOAD_CONCURRENCY", "2")
     monkeypatch.setattr(file_listing, "_download_limiters", weakref.WeakKeyDictionary())

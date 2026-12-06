@@ -648,6 +648,15 @@ async def list_reference_files(
             checks[candidate.original.artifact_id] = ListedFileCheck(ListedFileCheckStatus.CHECK_LIMIT_REACHED)
 
         login_expired: DocumentSourceLoginExpired | None = None
+        checked_count = 0
+
+        def abort_or_count_download() -> bool:
+            # Called inside the download slot, so queued checks skipped after a 401 do not count.
+            nonlocal checked_count
+            if login_expired is not None:
+                return True
+            checked_count += 1
+            return False
 
         async def check_candidate(candidate: _Candidate) -> ListedFileCheck:
             nonlocal login_expired
@@ -667,7 +676,7 @@ async def list_reference_files(
                 outcome = await download_provider_file(
                     provider, text.artifact_id, request_bearer_token=request_bearer_token,
                     max_bytes=limits.max_bytes, use=assess,
-                    abort=lambda: login_expired is not None,
+                    abort=abort_or_count_download,
                 )
             except DocumentSourceLoginExpired as exc:
                 if login_expired is None:
@@ -690,14 +699,25 @@ async def list_reference_files(
         raw_results = await asyncio.gather(
             *(check_candidate(candidate) for candidate in to_check), return_exceptions=True,
         )
-        if login_expired is not None:
-            for item in raw_results:
-                if isinstance(item, Exception) and not isinstance(item, DocumentSourceError):
-                    _report_drained_check_failure(item)
-            raise login_expired
-        propagated = next((item for item in raw_results if isinstance(item, BaseException)), None)
+        results = [item for item in raw_results if not isinstance(item, BaseException)]
+        errors = [item for item in raw_results if isinstance(item, BaseException)]
+        propagated = login_expired if login_expired is not None else next(iter(errors), None)
+        # A caller can report these outages only if it receives a listing.
+        if propagated is not None or not caller_reports_download_outages:
+            unavailable = sum(check.status is ListedFileCheckStatus.TEXT_UNAVAILABLE for check in results)
+            if unavailable:
+                try:
+                    report_download_outage(
+                        component="document_source",
+                        operation="file_listing_download_unavailable",
+                        message="Document source unavailable during file listing checks",
+                        counts={"unavailable_count": unavailable, "checked_count": checked_count},
+                    )
+                except Exception:
+                    if propagated is None:
+                        raise
         if propagated is not None:
-            for item in raw_results:
+            for item in errors:
                 if (
                     item is not propagated
                     and isinstance(item, Exception)
@@ -705,20 +725,7 @@ async def list_reference_files(
                 ):
                     _report_drained_check_failure(item)
             raise propagated
-        results: list[ListedFileCheck] = []
-        for item in raw_results:
-            assert not isinstance(item, BaseException)
-            results.append(item)
         checks.update(zip((candidate.original.artifact_id for candidate in to_check), results))
-        if not caller_reports_download_outages:
-            unavailable = sum(check.status is ListedFileCheckStatus.TEXT_UNAVAILABLE for check in results)
-            if unavailable:
-                report_download_outage(
-                    component="document_source",
-                    operation="file_listing_download_unavailable",
-                    message="Document source unavailable during file listing checks",
-                    counts={"unavailable_count": unavailable, "checked_count": len(results)},
-                )
 
     for candidate in unique:
         original = candidate.original

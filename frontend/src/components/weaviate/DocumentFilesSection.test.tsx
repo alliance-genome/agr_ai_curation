@@ -429,6 +429,10 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
 
   it('shows N34 and renders NO tickboxes when an active job exists on mount, follows SupplementFilesList, and refreshes when terminal', async () => {
     let activeJobPhase: 'active' | 'done' = 'active'
+    let finishJob!: () => void
+    const jobFinished = new Promise<void>((resolve) => {
+      finishJob = resolve
+    })
     let listingCalls = 0
     let paperFilesCalls = 0
 
@@ -455,7 +459,8 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
         listingCalls += 1
         return jsonResponse(fileListingFixture)
       },
-      onFetchJob: () => {
+      onFetchJob: async () => {
+        await jobFinished
         activeJobPhase = 'done'
         return jsonResponse(
           makeJob({
@@ -482,6 +487,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     expect(await screen.findByText('Waiting for ABC')).toBeInTheDocument()
 
     // Once the active job finishes, both lists refresh and tickboxes appear.
+    finishJob()
     expect(await screen.findByRole('checkbox', { name: 'Made_up_S20' })).toBeInTheDocument()
     await waitFor(() => {
       expect(paperFilesCalls).toBe(2)
