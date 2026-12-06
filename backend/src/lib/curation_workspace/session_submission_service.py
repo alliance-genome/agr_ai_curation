@@ -1831,6 +1831,19 @@ def _export_adapter_supports_direct_submit(adapter_key: str, target_key: str) ->
     )
 
 
+def _effective_submission_auth_context(
+    auth_context: SubmissionAuthContext | None,
+    actor_claims: Mapping[str, Any],
+) -> SubmissionAuthContext:
+    if auth_context is not None and auth_context.authorized_group_ids:
+        return auth_context
+    resolved_groups = tuple(active_groups_from_actor_claims(actor_claims))
+    return SubmissionAuthContext(
+        bearer_token=auth_context.bearer_token if auth_context is not None else None,
+        authorized_group_ids=resolved_groups,
+    )
+
+
 def _base_submission_payload_context(
     *,
     db: Session,
@@ -2796,9 +2809,12 @@ def submission_preview(
             and transport_adapter is not None
             and hasattr(transport_adapter, "check_readiness")
         ):
+            effective_auth_context = _effective_submission_auth_context(
+                auth_context, actor_claims
+            )
             transport_readiness = transport_adapter.check_readiness(
                 payload=direct_payload,
-                auth_context=auth_context,
+                auth_context=effective_auth_context,
             )
         payload = direct_payload if request.include_payload else None
     else:
@@ -2983,6 +2999,7 @@ def execute_submission(
         ready_candidates=ready_candidates,
         domain_context=domain_context,
     )
+    effective_auth_context = _effective_submission_auth_context(auth_context, actor_claims)
     response_submission, action_log_entry = _execute_direct_submission_attempt(
         db=db,
         session_row=session_row,
@@ -2996,7 +3013,7 @@ def execute_submission(
         action_type=CurationActionType.SUBMISSION_EXECUTED,
         idempotency_key=request.idempotency_key,
         intent_fingerprint=intent_fingerprint,
-        auth_context=auth_context,
+        auth_context=effective_auth_context,
     )
     db.expire_all()
 
@@ -3129,6 +3146,7 @@ def retry_submission(
         readiness=readiness,
     )
     retry_reason = _normalized_optional_string(request.reason, field_name="reason")
+    effective_auth_context = _effective_submission_auth_context(auth_context, actor_claims)
     response_submission, action_log_entry = _execute_direct_submission_attempt(
         db=db,
         session_row=session_row,
@@ -3149,7 +3167,7 @@ def retry_submission(
             "original_submission_id": str(original_submission.id),
             "retry_reason": retry_reason,
         },
-        auth_context=auth_context,
+        auth_context=effective_auth_context,
     )
     db.expire_all()
 

@@ -1311,7 +1311,12 @@ def _submission_auth_context(
     user: dict[str, Any],
 ) -> SubmissionAuthContext:
     return SubmissionAuthContext(
-        bearer_token=extract_curator_token(http_request, user),
+        bearer_token=extract_curator_token(
+            http_request,
+            user,
+            require_verified_issuer=True,
+        ),
+        authorized_group_ids=tuple(_authenticated_active_groups(user)),
     )
 
 

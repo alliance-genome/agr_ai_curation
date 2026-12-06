@@ -195,18 +195,26 @@ def test_submission_adapter_rejects_unsupported_target_key():
 
 def test_submission_auth_context_never_exposes_bearer_token_in_repr_or_str():
     secret = "eyJhbGciOiJSUzI1NiJ9.super-secret-token-value.sig"
-    ctx = SubmissionAuthContext(bearer_token=f"  {secret}  ")
+    ctx = SubmissionAuthContext(
+        bearer_token=f"  {secret}  ",
+        authorized_group_ids=(" wb ", "WB", "", "fb"),
+    )
 
     assert ctx.has_bearer_token is True
     assert ctx.bearer_token == secret
+    assert ctx.authorized_group_ids == ("WB", "FB")
     assert secret not in repr(ctx)
     assert secret not in str(ctx)
-    assert repr(ctx) == "SubmissionAuthContext(bearer_token='[REDACTED]')"
+    assert (
+        repr(ctx)
+        == "SubmissionAuthContext(bearer_token='[REDACTED]', authorized_group_ids=('WB', 'FB'))"
+    )
 
     empty = SubmissionAuthContext(bearer_token="   ")
     assert empty.has_bearer_token is False
     assert empty.bearer_token is None
-    assert repr(empty) == "SubmissionAuthContext(bearer_token=None)"
+    assert empty.authorized_group_ids == ()
+    assert repr(empty) == "SubmissionAuthContext(bearer_token=None, authorized_group_ids=())"
 
 
 def test_submission_adapter_default_check_readiness_and_normalization():

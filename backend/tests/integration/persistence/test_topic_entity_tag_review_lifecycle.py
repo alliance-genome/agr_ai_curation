@@ -348,7 +348,11 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
             lambda: SubmissionAdapterRegistry(adapters=(abc_adapter,)),
         )
 
-        auth_ctx = SubmissionAuthContext(bearer_token="curator-lifecycle-token")
+        auth_ctx = SubmissionAuthContext(
+            bearer_token="curator-lifecycle-token",
+            authorized_group_ids=("WB",),
+        )
+        wb_claims = {"sub": scope.owner_id, "cognito:groups": ["WormBaseCurator"]}
         direct_preview = submission_preview(
             db,
             session_id,
@@ -357,7 +361,7 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
                 mode=SubmissionMode.DIRECT_SUBMIT,
                 candidate_ids=[decision.candidate.candidate_id],
             ),
-            actor_claims={"sub": scope.owner_id},
+            actor_claims=wb_claims,
             auth_context=auth_ctx,
         )
         assert direct_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
@@ -373,7 +377,7 @@ async def test_negated_proposal_can_be_reviewed_accepted_and_downloaded(
                 target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
                 candidate_ids=[decision.candidate.candidate_id],
             ),
-            actor_claims={"sub": scope.owner_id},
+            actor_claims=wb_claims,
             auth_context=auth_ctx,
         )
         assert executed.submission.status is CurationSubmissionStatus.ACCEPTED

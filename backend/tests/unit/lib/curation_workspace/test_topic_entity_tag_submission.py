@@ -70,9 +70,17 @@ ABC_BASE_URL = "https://stage-literature-rest.alliancegenome.org"
 REFERENCE_CURIE = "AGRKB:101000000055784"
 ACTOR_CLAIMS = {
     "sub": seeds.SESSION_OWNER,
+    "iss": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example",
     "email": "curator@alliancegenome.org",
-    "cognito:groups": ["WB"],
+    "cognito:groups": ["WormBaseCurator"],
 }
+
+
+def _wb_auth_context(token: str | None = SECRET_TOKEN) -> SubmissionAuthContext:
+    return SubmissionAuthContext(
+        bearer_token=token,
+        authorized_group_ids=("WB",),
+    )
 
 
 def _canonical_payload(
@@ -297,7 +305,7 @@ def test_preflight_blocks_when_kill_switch_disabled_without_http_calls(monkeypat
     adapter = _mock_adapter(handler)
     readiness = adapter.check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert readiness.ready is False
@@ -313,17 +321,22 @@ def test_preflight_blocks_when_base_url_missing_or_invalid(monkeypatch):
     adapter = _mock_adapter(lambda _req: (_ for _ in ()).throw(AssertionError("unexpected HTTP")))
     readiness = adapter.check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
     assert readiness.ready is False
     assert any("base url" in err.lower() for err in readiness.validation_errors)
 
-    # Non-HTTP schemes and query-bearing base URLs are also rejected.
-    for invalid_url in ("ftp://example.org", "https://example.org?bad=1"):
+    # Non-HTTP schemes, query/fragment, and whitespace base URLs are also rejected.
+    for invalid_url in (
+        "ftp://example.org",
+        "https://example.org?bad=1",
+        "https://example.org#frag",
+        "https://example.org/has space",
+    ):
         monkeypatch.setenv("ABC_TOPIC_TAG_SUBMISSION_BASE_URL", invalid_url)
         invalid_readiness = adapter.check_readiness(
             payload=_canonical_payload(),
-            auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+            auth_context=_wb_auth_context(),
         )
         assert invalid_readiness.ready is False
         assert any("base url" in err.lower() for err in invalid_readiness.validation_errors)
@@ -335,7 +348,7 @@ def test_preflight_blocks_when_curator_token_missing(monkeypatch):
 
     readiness = adapter.check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=None),
+        auth_context=_wb_auth_context(token=None),
     )
 
     assert readiness.ready is False
@@ -359,7 +372,7 @@ def test_preflight_blocks_missing_or_invalid_reference_curie(
 
     readiness = adapter.check_readiness(
         payload=_canonical_payload(reference_curie=reference_curie),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert readiness.ready is False
@@ -379,6 +392,10 @@ def test_preflight_blocks_missing_or_invalid_reference_curie(
         ),
         ([{"topic": "", "mod_abbreviation": "WB", "negated": False}], "topic curie"),
         ([{"topic": "ATP:0000041", "mod_abbreviation": "", "negated": False}], "mod abbreviation"),
+        (
+            [{"topic": "ATP:0000041", "mod_abbreviation": "UNKNOWN_MOD", "negated": False}],
+            "not a supported alliance data provider",
+        ),
         ([{"topic": "ATP:0000041", "mod_abbreviation": "WB", "negated": "false"}], "boolean negated"),
         ([{"topic": "ATP:0000041", "mod_abbreviation": "WB", "negated": 1}], "boolean negated"),
     ],
@@ -391,7 +408,7 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
 
     readiness = adapter.check_readiness(
         payload=_canonical_payload(tags=tags),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert readiness.ready is False
@@ -412,6 +429,26 @@ def test_preflight_blocks_invalid_tag_cardinality_and_fields(
         (
             200,
             {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": None}]},
+            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+        ),
+        (
+            200,
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": "true"}]},
+            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+        ),
+        (
+            200,
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": 1}]},
+            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+        ),
+        (
+            200,
+            {"mod_corpus_associations": [{"mod_abbreviation": "WB"}]},
+            "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
+        ),
+        (
+            200,
+            {"mod_corpus_associations": [{"mod_abbreviation": 123, "corpus": True}]},
             "This paper is not yet in the WB corpus in ABC. Add it to the WB corpus in ABC before submitting a topic tag.",
         ),
         (
@@ -439,7 +476,7 @@ def test_preflight_corpus_check_blocks_and_fails_closed(
     adapter = _mock_adapter(handler)
     readiness = adapter.check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert readiness.ready is False
@@ -458,7 +495,7 @@ def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch):
 
     timeout_readiness = _mock_adapter(timeout_handler).check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
     assert timeout_readiness.ready is False
     assert "timed out" in timeout_readiness.validation_errors[0].lower()
@@ -468,7 +505,7 @@ def test_preflight_corpus_check_fails_closed_on_network_errors(monkeypatch):
 
     connect_readiness = _mock_adapter(connect_handler).check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
     assert connect_readiness.ready is False
     assert "could not reach abc" in connect_readiness.validation_errors[0].lower()
@@ -493,7 +530,7 @@ def test_preflight_passes_when_reference_is_in_mod_corpus(monkeypatch):
 
     readiness = _mock_adapter(handler).check_readiness(
         payload=_canonical_payload(),
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert readiness.ready is True
@@ -521,7 +558,7 @@ def test_direct_submit_bypasses_no_preflight_guard_when_called_directly(monkeypa
     result = _mock_adapter(handler).submit(
         payload=_canonical_payload(),
         idempotency_key="direct-disabled-1",
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
@@ -574,7 +611,7 @@ def test_submit_sends_canonical_payload_and_maps_accepted_outcomes(
     result = _mock_adapter(handler).submit(
         payload=_canonical_payload(tags=[tag]),
         idempotency_key="idem-accept-1",
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert len(captured_posts) == 1
@@ -666,7 +703,7 @@ def test_submit_maps_abc_error_statuses_cleanly(
     result = _mock_adapter(handler).submit(
         payload=_canonical_payload(),
         idempotency_key=f"idem-err-{http_status}",
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert result.status is expected_status
@@ -688,7 +725,7 @@ def test_submit_scrubs_secret_token_even_if_abc_echoes_it_in_error_detail(monkey
     result = _mock_adapter(handler).submit(
         payload=_canonical_payload(),
         idempotency_key="idem-scrub-1",
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert result.status is CurationSubmissionStatus.VALIDATION_ERRORS
@@ -731,7 +768,7 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
             mode=SubmissionMode.DIRECT_SUBMIT,
         ),
         actor_claims=ACTOR_CLAIMS,
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
 
     assert blocked_preview.submission.target_key == TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY
@@ -760,7 +797,7 @@ def test_submission_preview_runs_abc_readiness_and_auto_selects_target(
             mode=SubmissionMode.DIRECT_SUBMIT,
         ),
         actor_claims=ACTOR_CLAIMS,
-        auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+        auth_context=_wb_auth_context(),
     )
     assert ready_preview.submission.status is CurationSubmissionStatus.PREVIEW_READY
     assert ready_preview.submission.validation_errors == []
@@ -790,7 +827,7 @@ def test_execute_submission_blocks_before_persisting_when_preflight_fails(
                 target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
             ),
             actor_claims=ACTOR_CLAIMS,
-            auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+            auth_context=_wb_auth_context(),
         )
 
     assert exc.value.status_code == 400
@@ -857,7 +894,7 @@ def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leak
                 target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
             ),
             actor_claims=ACTOR_CLAIMS,
-            auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+            auth_context=_wb_auth_context(),
         )
 
     assert len(post_attempts) == 1
@@ -876,7 +913,7 @@ def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leak
                 reason="Reconcile timed-out ABC write",
             ),
             actor_claims=ACTOR_CLAIMS,
-            auth_context=SubmissionAuthContext(bearer_token=SECRET_TOKEN),
+            auth_context=_wb_auth_context(),
         )
 
     assert reconcile_calls == 1
@@ -920,3 +957,275 @@ def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leak
         assert SECRET_TOKEN not in serialized
     for record in caplog.records:
         assert SECRET_TOKEN not in record.getMessage()
+
+
+def test_preflight_evaluation_repr_and_str_never_expose_raw_bearer_token(monkeypatch):
+    _enable_abc_env(monkeypatch)
+    adapter = _mock_adapter(
+        lambda _req: httpx.Response(
+            200,
+            json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+        )
+    )
+
+    evaluation = adapter._evaluate_preflight(
+        payload=_canonical_payload(),
+        auth_context=_wb_auth_context(),
+    )
+
+    assert evaluation.readiness.ready is True
+    assert SECRET_TOKEN not in repr(evaluation)
+    assert SECRET_TOKEN not in str(evaluation)
+
+
+def test_preflight_and_execute_reject_cross_mod_curator_before_any_abc_http_call(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    http_calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(request)
+        raise AssertionError("No ABC HTTP call should occur for unauthorized MOD")
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    zfin_claims = {
+        "sub": seeds.SESSION_OWNER,
+        "iss": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example",
+        "email": "zfin-curator@alliancegenome.org",
+        "cognito:groups": ["ZFINCurator"],
+    }
+    zfin_auth = SubmissionAuthContext(
+        bearer_token=SECRET_TOKEN,
+        authorized_group_ids=("ZFIN",),
+    )
+
+    preview = submission_module.submission_preview(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionPreviewRequest(
+            session_id=seeded["session_id"],
+            mode=SubmissionMode.DIRECT_SUBMIT,
+        ),
+        actor_claims=zfin_claims,
+        auth_context=zfin_auth,
+    )
+    assert preview.submission.status is CurationSubmissionStatus.VALIDATION_ERRORS
+    assert any("not authorized to submit wb" in err.lower() for err in preview.submission.validation_errors)
+
+    with pytest.raises(HTTPException) as exc:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            CurationSubmissionExecuteRequest(
+                session_id=seeded["session_id"],
+                idempotency_key=str(uuid4()),
+                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+            ),
+            actor_claims=zfin_claims,
+            auth_context=zfin_auth,
+        )
+    assert exc.value.status_code == 400
+    assert "not authorized to submit wb" in exc.value.detail["message"].lower()
+    assert db_session.scalars(select(SubmissionModel)).all() == []
+    assert http_calls == []
+
+
+def test_reconcile_preserves_pending_unknown_across_503_timeout_401_then_accepts(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    post_step = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_step
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+            )
+        post_step += 1
+        if post_step == 1:
+            raise httpx.ReadTimeout("initial timeout", request=request)
+        if post_step == 2:
+            return httpx.Response(503, json={"detail": "ABC temporarily unavailable"})
+        if post_step == 3:
+            raise httpx.ReadTimeout("reconcile timeout", request=request)
+        if post_step == 4:
+            return httpx.Response(401, json={"detail": "Session expired"})
+        return httpx.Response(
+            200,
+            json=_abc_validate_response_body(tag_id=5234602, outcome="unchanged"),
+        )
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    first = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionExecuteRequest(
+            session_id=seeded["session_id"],
+            idempotency_key=str(uuid4()),
+            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert first.submission.status is CurationSubmissionStatus.PENDING
+    assert first.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
+
+    # Reconcile attempts encountering 503, timeout, and 401 must stay PENDING/UNKNOWN
+    # so the idempotency key is never permanently finalized as FAILED.
+    for reason in ("retry 503", "retry timeout", "retry 401"):
+        attempt = submission_module.retry_submission(
+            db_session,
+            seeded["session_id"],
+            first.submission.submission_id,
+            CurationSubmissionRetryRequest(
+                submission_id=first.submission.submission_id,
+                reason=reason,
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+        assert attempt.submission.status is CurationSubmissionStatus.PENDING
+        assert attempt.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
+
+    # Final reconcile recovers cleanly with ACCEPTED / SUCCEEDED.
+    final = submission_module.retry_submission(
+        db_session,
+        seeded["session_id"],
+        first.submission.submission_id,
+        CurationSubmissionRetryRequest(
+            submission_id=first.submission.submission_id,
+            reason="retry after re-auth",
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert final.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert final.submission.attempt_state is CurationSubmissionAttemptState.SUCCEEDED
+    assert final.submission.external_reference == "5234602"
+    assert final.submission.submission_state["outcome"] == "unchanged"
+
+
+def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
+    db_session, monkeypatch
+):
+    _enable_abc_env(monkeypatch)
+    seeded = _seed_topic_tag_session(
+        db_session,
+        reference_curie=REFERENCE_CURIE,
+        note="Initial note",
+        negated=False,
+    )
+    posted_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        posted_bodies.append(body)
+        outcome = "created" if len(posted_bodies) == 1 else "updated"
+        return httpx.Response(
+            201 if outcome == "created" else 200,
+            json=_abc_validate_response_body(
+                tag_id=5234602,
+                outcome=outcome,
+                note=body.get("note"),
+                negated=body["negated"],
+            ),
+        )
+
+    adapter = _mock_adapter(handler)
+    monkeypatch.setattr(
+        submission_module,
+        "_submission_adapter_registry",
+        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
+    )
+
+    first_key = str(uuid4())
+    first = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionExecuteRequest(
+            session_id=seeded["session_id"],
+            idempotency_key=first_key,
+            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert first.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert first.submission.submission_state["outcome"] == "created"
+
+    # Curator edits negated and note after initial submission.
+    candidate = db_session.get(CurationCandidate, UUID(seeded["first_candidate_id"]))
+    assert candidate is not None
+    updated_fields = []
+    for field in candidate.draft.fields:
+        copied = dict(field)
+        if copied["field_key"] == "negated":
+            copied["value"] = True
+        elif copied["field_key"] == "note":
+            copied["value"] = "Updated after second read."
+        updated_fields.append(copied)
+    candidate.draft.fields = updated_fields
+    candidate.draft.version += 1
+    db_session.add(candidate.draft)
+    db_session.commit()
+
+    # Reusing the first idempotency key with edited content must conflict (409).
+    with pytest.raises(HTTPException) as exc:
+        submission_module.execute_submission(
+            db_session,
+            seeded["session_id"],
+            CurationSubmissionExecuteRequest(
+                session_id=seeded["session_id"],
+                idempotency_key=first_key,
+                target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+            ),
+            actor_claims=ACTOR_CLAIMS,
+            auth_context=_wb_auth_context(),
+        )
+    assert exc.value.status_code == 409
+    assert len(posted_bodies) == 1
+
+    # Submitting with a fresh idempotency key sends the updated fields -> outcome "updated".
+    second = submission_module.execute_submission(
+        db_session,
+        seeded["session_id"],
+        CurationSubmissionExecuteRequest(
+            session_id=seeded["session_id"],
+            idempotency_key=str(uuid4()),
+            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
+        ),
+        actor_claims=ACTOR_CLAIMS,
+        auth_context=_wb_auth_context(),
+    )
+    assert second.submission.status is CurationSubmissionStatus.ACCEPTED
+    assert second.submission.external_reference == "5234602"
+    assert second.submission.submission_state["outcome"] == "updated"
+    assert posted_bodies[1] == {
+        "reference_curie": REFERENCE_CURIE,
+        "topic": "ATP:0000041",
+        "mod_abbreviation": "WB",
+        "negated": True,
+        "note": "Updated after second read.",
+    }

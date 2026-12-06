@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Request
 
+from src.config import is_dev_mode
 from src.lib.config.groups_loader import (
     get_group_claim_key,
     get_groups_for_provider_groups,
@@ -88,10 +89,14 @@ def _coerce_group_values(value: object) -> tuple[str, ...]:
 def extract_curator_token(
     request: Request | None,
     user_claims: Mapping[str, Any],
+    *,
+    require_verified_issuer: bool = False,
 ) -> str | None:
     """Return the validated browser curator token for the current request, if any."""
 
     if request is None:
+        return None
+    if require_verified_issuer and not _claims_have_verified_issuer(user_claims):
         return None
     if _claims_allow_cookie_token(user_claims):
         token = (
@@ -105,6 +110,13 @@ def extract_curator_token(
 
 
 _extract_curator_token = extract_curator_token
+
+
+def _claims_have_verified_issuer(user_claims: Mapping[str, Any]) -> bool:
+    if is_dev_mode():
+        return False
+    issuer = user_claims.get("iss")
+    return isinstance(issuer, str) and bool(issuer.strip())
 
 
 def _claims_allow_cookie_token(user_claims: Mapping[str, Any]) -> bool:

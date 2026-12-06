@@ -36,10 +36,19 @@ class SubmissionAuthContext:
     """
 
     bearer_token: str | None = field(default=None, repr=False)
+    authorized_group_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        normalized = (self.bearer_token or "").strip() or None
-        object.__setattr__(self, "bearer_token", normalized)
+        normalized_token = (self.bearer_token or "").strip() or None
+        normalized_groups = tuple(
+            dict.fromkeys(
+                str(group).strip().upper()
+                for group in self.authorized_group_ids
+                if str(group).strip()
+            )
+        )
+        object.__setattr__(self, "bearer_token", normalized_token)
+        object.__setattr__(self, "authorized_group_ids", normalized_groups)
 
     @property
     def has_bearer_token(self) -> bool:
@@ -48,9 +57,11 @@ class SubmissionAuthContext:
         return self.bearer_token is not None
 
     def __repr__(self) -> str:
-        if self.has_bearer_token:
-            return "SubmissionAuthContext(bearer_token='[REDACTED]')"
-        return "SubmissionAuthContext(bearer_token=None)"
+        token_repr = "'[REDACTED]'" if self.has_bearer_token else "None"
+        return (
+            f"SubmissionAuthContext(bearer_token={token_repr}, "
+            f"authorized_group_ids={self.authorized_group_ids!r})"
+        )
 
     def __str__(self) -> str:
         return self.__repr__()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cache
 import logging
 import math
 import os
@@ -27,17 +28,28 @@ from src.schemas.curation_workspace import (
 )
 from src.schemas.domain_envelope import DefinitionState
 
+from ..loader import get_alliance_domain_pack
 from .constants import (
     TOPIC_ENTITY_TAG_ABC_BUNDLE_TYPE,
     TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
     TOPIC_ENTITY_TAG_ABC_TRANSPORT_KEY,
     TOPIC_ENTITY_TAG_ADAPTER_KEY,
+    TOPIC_ENTITY_TAG_DOMAIN_PACK_ID,
 )
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _AGRKB_CURIE_RE = re.compile(r"^AGRKB:[A-Za-z0-9._-]+$")
+_RECONCILE_UNCERTAIN_PREFLIGHT_KINDS = frozenset(
+    {
+        "disabled",
+        "missing_base_url",
+        "missing_token",
+        "auth_rejected",
+        "upstream_unavailable",
+    }
+)
 _TAG_METADATA_SCALAR_KEYS = (
     "reference_curie",
     "topic",
@@ -50,6 +62,15 @@ _TAG_METADATA_SCALAR_KEYS = (
     "date_created",
     "date_updated",
 )
+
+
+@cache
+def _valid_topic_tag_mods() -> frozenset[str]:
+    pack = get_alliance_domain_pack(TOPIC_ENTITY_TAG_DOMAIN_PACK_ID)
+    enum = next(
+        item for item in pack.metadata.enum_definitions if item.enum_id == "TopicEntityTagMod"
+    )
+    return frozenset(item.value.strip().upper() for item in enum.values)
 
 
 def abc_topic_tag_submission_enabled() -> bool:
@@ -125,7 +146,7 @@ class _PreflightEvaluation:
     readiness: SubmissionReadinessResult
     base_url: str | None = None
     timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS
-    bearer_token: str | None = None
+    auth_context: SubmissionAuthContext | None = None
     submission: _CanonicalTopicTagSubmission | None = None
     failure_kind: str | None = None
 
@@ -172,20 +193,71 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
+        return self._deliver(
+            payload=payload,
+            idempotency_key=idempotency_key,
+            auth_context=auth_context,
+            is_reconcile=False,
+        )
+
+    def _reconcile(
+        self,
+        *,
+        payload: SubmissionPayloadContract,
+        idempotency_key: str,
+        auth_context: SubmissionAuthContext | None = None,
+    ) -> SubmissionTransportResult:
+        """Re-submit the exact canonical payload for idempotent ABC reconciliation.
+
+        ABC ``POST /topic_entity_tag/validate`` acquires a per-paper lock and
+        performs an atomic in-place upsert, returning ``outcome: "unchanged"``
+        with the same ``topic_entity_tag_id`` if the prior attempt already landed.
+        Transient or auth failures during reconciliation keep the attempt in
+        ``PENDING`` / ``UNKNOWN`` so it is not permanently downgraded to ``FAILED``.
+        """
+
+        return self._deliver(
+            payload=payload,
+            idempotency_key=idempotency_key,
+            auth_context=auth_context,
+            is_reconcile=True,
+        )
+
+    def _deliver(
+        self,
+        *,
+        payload: SubmissionPayloadContract,
+        idempotency_key: str,
+        auth_context: SubmissionAuthContext | None,
+        is_reconcile: bool,
+    ) -> SubmissionTransportResult:
         evaluation = self._evaluate_preflight(
             payload=payload,
             auth_context=auth_context,
         )
         if not evaluation.readiness.ready or evaluation.submission is None:
-            status_value = (
-                CurationSubmissionStatus.FAILED
-                if evaluation.failure_kind in {"auth_rejected", "upstream_unavailable"}
-                else CurationSubmissionStatus.VALIDATION_ERRORS
-            )
             errors = evaluation.readiness.validation_errors
             response_message = (
                 evaluation.readiness.response_message
                 or (errors[0] if errors else "Topic entity tag pre-flight checks failed.")
+            )
+            if (
+                is_reconcile
+                and evaluation.failure_kind in _RECONCILE_UNCERTAIN_PREFLIGHT_KINDS
+            ):
+                return _pending_uncertain_result(
+                    payload=payload,
+                    transport_key=self.transport_key,
+                    idempotency_key=idempotency_key,
+                    canonical=evaluation.submission,
+                    message=response_message,
+                    reason=f"reconcile_{evaluation.failure_kind}",
+                    extra_state=evaluation.readiness.submission_state,
+                )
+            status_value = (
+                CurationSubmissionStatus.FAILED
+                if evaluation.failure_kind in {"auth_rejected", "upstream_unavailable"}
+                else CurationSubmissionStatus.VALIDATION_ERRORS
             )
             return normalize_submission_transport_result(
                 status=status_value,
@@ -210,12 +282,14 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         assert evaluation.base_url is not None
-        assert evaluation.bearer_token is not None
+        assert evaluation.auth_context is not None
+        assert evaluation.auth_context.bearer_token is not None
+        bearer_token = evaluation.auth_context.bearer_token
         canonical = evaluation.submission
         request_body = canonical.to_abc_request_body()
         endpoint = f"{evaluation.base_url}/topic_entity_tag/validate"
         headers = {
-            "Authorization": f"Bearer {evaluation.bearer_token}",
+            "Authorization": f"Bearer {bearer_token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
@@ -260,27 +334,8 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             payload=payload,
             idempotency_key=idempotency_key,
             canonical=canonical,
-            secret_token=evaluation.bearer_token,
-        )
-
-    def _reconcile(
-        self,
-        *,
-        payload: SubmissionPayloadContract,
-        idempotency_key: str,
-        auth_context: SubmissionAuthContext | None = None,
-    ) -> SubmissionTransportResult:
-        """Re-submit the exact canonical payload for idempotent ABC reconciliation.
-
-        ABC ``POST /topic_entity_tag/validate`` acquires a per-paper lock and
-        performs an atomic in-place upsert, returning ``outcome: "unchanged"``
-        with the same ``topic_entity_tag_id`` if the prior attempt already landed.
-        """
-
-        return self._submit(
-            payload=payload,
-            idempotency_key=idempotency_key,
-            auth_context=auth_context,
+            secret_token=bearer_token,
+            is_reconcile=is_reconcile,
         )
 
     def _evaluate_preflight(
@@ -329,7 +384,30 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         canonical, payload_errors = _extract_canonical_submission(payload)
         local_errors.extend(payload_errors)
 
+        authorized_groups = (
+            frozenset(auth_context.authorized_group_ids)
+            if auth_context is not None
+            else frozenset()
+        )
+        unauthorized_mod = False
+        if canonical is not None and canonical.mod_abbreviation not in authorized_groups:
+            unauthorized_mod = True
+            local_errors.append(
+                f"You are not authorized to submit {canonical.mod_abbreviation} topic "
+                "entity tags with your current Alliance group membership."
+            )
+
         if local_errors or base_url is None or bearer_token is None or canonical is None:
+            if payload_errors:
+                failure_kind = "local_validation"
+            elif unauthorized_mod:
+                failure_kind = "unauthorized_mod"
+            elif base_url is None:
+                failure_kind = "missing_base_url"
+            elif bearer_token is None:
+                failure_kind = "missing_token"
+            else:
+                failure_kind = "local_validation"
             return _PreflightEvaluation(
                 readiness=normalize_submission_readiness_result(
                     ready=False,
@@ -345,7 +423,8 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         ),
                     },
                 ),
-                failure_kind="local_validation",
+                submission=canonical,
+                failure_kind=failure_kind,
             )
 
         timeout_seconds = abc_topic_tag_submission_timeout_seconds()
@@ -371,6 +450,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         **corpus_state,
                     },
                 ),
+                submission=canonical,
                 failure_kind=failure_kind,
             )
 
@@ -392,7 +472,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             ),
             base_url=base_url,
             timeout_seconds=timeout_seconds,
-            bearer_token=bearer_token,
+            auth_context=auth_context,
             submission=canonical,
         )
 
@@ -494,7 +574,10 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             for entry in associations:
                 if not isinstance(entry, Mapping):
                     continue
-                entry_mod = str(entry.get("mod_abbreviation") or "").strip().upper()
+                raw_entry_mod = entry.get("mod_abbreviation")
+                if not isinstance(raw_entry_mod, str):
+                    continue
+                entry_mod = raw_entry_mod.strip().upper()
                 if entry_mod == target_mod:
                     found_entry = True
                     matched_corpus = entry.get("corpus")
@@ -530,6 +613,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         idempotency_key: str,
         canonical: _CanonicalTopicTagSubmission,
         secret_token: str,
+        is_reconcile: bool = False,
     ) -> SubmissionTransportResult:
         status_code = response.status_code
 
@@ -616,6 +700,19 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         if status_code == 401:
+            if is_reconcile:
+                return _pending_uncertain_result(
+                    payload=payload,
+                    transport_key=self.transport_key,
+                    idempotency_key=idempotency_key,
+                    canonical=canonical,
+                    message=(
+                        "ABC rejected your Alliance login session while reconciling this "
+                        "submission. Please sign in again and retry to reconcile safely."
+                    ),
+                    reason="reconcile_auth_rejected",
+                    http_status=status_code,
+                )
             message = "ABC rejected your Alliance login session. Please sign in again and retry."
             return normalize_submission_transport_result(
                 status=CurationSubmissionStatus.FAILED,
@@ -693,7 +790,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 ),
             )
 
-        if status_code >= 500 or status_code == 429 or 300 <= status_code < 400:
+        if status_code >= 500 or status_code in {408, 429} or 300 <= status_code < 400 or is_reconcile:
             return _pending_uncertain_result(
                 payload=payload,
                 transport_key=self.transport_key,
@@ -732,6 +829,8 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
 
 def _validated_base_url(raw_url: str) -> str | None:
     if not raw_url:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw_url):
         return None
     parsed = urlparse(raw_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -809,10 +908,18 @@ def _extract_canonical_submission(
 
     raw_mod = raw_tag.get("mod_abbreviation")
     mod_abbreviation = (
-        raw_mod.strip() if isinstance(raw_mod, str) and raw_mod.strip() else None
+        raw_mod.strip().upper()
+        if isinstance(raw_mod, str) and raw_mod.strip()
+        else None
     )
     if mod_abbreviation is None:
         errors.append("Topic entity tag is missing a valid MOD abbreviation.")
+    elif mod_abbreviation not in _valid_topic_tag_mods():
+        errors.append(
+            f"Topic entity tag MOD abbreviation '{mod_abbreviation}' is not a "
+            "supported Alliance data provider."
+        )
+        mod_abbreviation = None
 
     raw_negated = raw_tag.get("negated")
     if not isinstance(raw_negated, bool):
@@ -849,21 +956,24 @@ def _pending_uncertain_result(
     payload: SubmissionPayloadContract,
     transport_key: str,
     idempotency_key: str,
-    canonical: _CanonicalTopicTagSubmission,
+    canonical: _CanonicalTopicTagSubmission | None,
     message: str,
     reason: str,
     http_status: int | None = None,
+    extra_state: Mapping[str, Any] | None = None,
 ) -> SubmissionTransportResult:
     state: dict[str, Any] = {
+        **dict(extra_state or {}),
         "idempotency_key": idempotency_key,
         "target_key": payload.target_key,
         "target_transport": transport_key,
         "target_status": CurationSubmissionStatus.PENDING.value,
         "reconcile_reason": reason,
-        "reference_curie": canonical.reference_curie,
-        "topic": canonical.topic,
-        "mod_abbreviation": canonical.mod_abbreviation,
     }
+    if canonical is not None:
+        state["reference_curie"] = canonical.reference_curie
+        state["topic"] = canonical.topic
+        state["mod_abbreviation"] = canonical.mod_abbreviation
     history_entry: dict[str, Any] = {
         "status": CurationSubmissionStatus.PENDING.value,
         "target_key": payload.target_key,
