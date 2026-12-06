@@ -1048,6 +1048,31 @@ def test_strict_skip_structural_guards_block_ineligible_records(item, expected_r
     assert handles == [] and reason == expected_reason
 
 
+def test_strict_skip_structural_guards_block_prior_version_and_duplicate_decision_unit():
+    prior_item = {"record": "R1", "role": "curatable_unit", "review": [{"review": "record", "handle": "D1"}]}
+    handles, reason = quick_check._strict_skip_handles(
+        prior_item, {"D1": {"decision_unit_id": "u1", "expected_version": 1}}
+    )
+    assert handles == [] and reason == "prior_decision_version"
+
+    dup_item = {
+        "record": "R1",
+        "role": "curatable_unit",
+        "review": [
+            {"review": "validator_answer", "handle": "D1", "status": "resolved"},
+            {"review": "validator_answer", "handle": "D2", "status": "resolved"},
+        ],
+    }
+    handles, reason = quick_check._strict_skip_handles(
+        dup_item,
+        {
+            "D1": {"decision_unit_id": "u1", "expected_version": 0},
+            "D2": {"decision_unit_id": "u1", "expected_version": 0},
+        },
+    )
+    assert handles == [] and reason == "duplicate_decision_unit"
+
+
 def test_strict_skip_structural_guards_allow_clean_record_and_completed_validators():
     item = {
         "record": "R1",
@@ -1057,7 +1082,13 @@ def test_strict_skip_structural_guards_allow_clean_record_and_completed_validato
             {"review": "validator_answer", "handle": "D2", "status": "resolved"},
         ],
     }
-    handles, reason = quick_check._strict_skip_handles(item, {"D1": {}, "D2": {}})
+    handles, reason = quick_check._strict_skip_handles(
+        item,
+        {
+            "D1": {"decision_unit_id": "u1", "expected_version": 0},
+            "D2": {"decision_unit_id": "u2", "expected_version": 0},
+        },
+    )
     assert handles == ["D1", "D2"] and reason is None
 
 
@@ -1302,3 +1333,106 @@ async def test_chat_review_skips_reviewer_phase_when_strict_skip_completes_episo
     assert await review.review_result(record) == expected
     create_phase.assert_not_called()
     run_reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_does_not_swallow_post_commit_advance_work_error(decisions, captured, monkeypatch):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(
+        review_decisions,
+        "record_packet_decisions",
+        lambda *a, **kw: {"decision_id": "dec-committed", "ready": False, "applied": []},
+    )
+    advance = AsyncMock(side_effect=TimeoutError("wave-2 deadline"))
+
+    with pytest.raises(TimeoutError, match="wave-2 deadline"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(return_value="ckpt"),
+            advance_work=advance,
+        )
+
+    assert captured.reports == []
+    [event] = captured.events
+    assert event["event_type"] == "review_quick_check.strict_skip"
+    assert event["output_summary"]["decision_id"] == "dec-committed"
+    assert event["output_summary"]["skipped_reviewer"] is False
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_is_bypassed_when_benchmark_route_plan_is_active(decisions, captured, monkeypatch):
+    from src.lib.validation_review import reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    monkeypatch.setattr("src.lib.openai_agents.benchmark_routing.benchmark_route_plan_active", lambda: True)
+    pin = Mock(side_effect=AssertionError("pin_review_packet must not run during benchmark route"))
+    monkeypatch.setattr(reads, "pin_review_packet", pin)
+
+    assert await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    ) is None
+    pin.assert_not_called()
+    assert decisions.requests == [] and captured.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", [2.0, True, -0.1, float("nan"), float("inf")])
+@pytest.mark.parametrize("kind", ["predicate", "choice"])
+async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilities(
+    bad_value, kind, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    record_spy = Mock(side_effect=AssertionError("must not auto-accept with invalid probabilities"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    class _BadProbClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, path, *, cast_to, body):
+            answers = _answers(body["questions"])
+            for answer in answers:
+                if kind == "predicate" and answer["type"] == "predicate" and answer["name"].startswith("scope_lenient__"):
+                    answer["probability"] = bad_value
+                    break
+                if kind == "choice" and answer["type"] == "choice":
+                    answer["probabilities"][0]["probability"] = bad_value
+                    break
+            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _BadProbClient)
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    record_spy.assert_not_called()
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["error"] == {"type": "QuickCheckResponseError"}
+    assert payload["routes"]["strict"]["skip"] == 0
+    assert all(row["applied_route"] == "sol" for row in payload["records"])
+    assert len(captured.reports) == 1

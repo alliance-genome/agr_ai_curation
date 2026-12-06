@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -593,6 +594,16 @@ async def run_check(prepared, client, *, cache_key):
     return outcomes
 
 
+def _valid_probability(value) -> float | None:
+    """Return finite probability in [0, 1], rejecting bools, NaN, inf, and out-of-range numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        return None
+    return number
+
+
 def _parse_answers(call, payloads):
     returned = {}
     for payload in payloads:
@@ -612,17 +623,25 @@ def _parse_answers(call, payloads):
             continue
         slot = answers.setdefault(label, {})
         if question["type"] == "choice":
-            probabilities = {item.get("value"): item.get("probability") for item in answer.get("probabilities") or []}
-            if not all(isinstance(probabilities.get(choice["value"]), (int, float)) for choice in question["choices"]):
-                raise QuickCheckResponseError("Decisions choice answer has no probability for every choice")
-            slot[key] = {choice["value"]: float(probabilities[choice["value"]]) for choice in question["choices"]}
-        elif isinstance(answer.get("probability"), (int, float)):
-            if index is None:
-                slot[key] = float(answer["probability"])
-            else:
-                slot.setdefault(key, {})[index] = float(answer["probability"])
+            raw_probs = answer.get("probabilities")
+            if not isinstance(raw_probs, list):
+                raise QuickCheckResponseError("Decisions choice answer has invalid probabilities list")
+            probabilities = {
+                item.get("value"): _valid_probability(item.get("probability"))
+                for item in raw_probs
+                if isinstance(item, dict)
+            }
+            if not all(probabilities.get(choice["value"]) is not None for choice in question["choices"]):
+                raise QuickCheckResponseError("Decisions choice answer has invalid or missing probability")
+            slot[key] = {choice["value"]: probabilities[choice["value"]] for choice in question["choices"]}
         else:
-            raise QuickCheckResponseError("Decisions predicate answer has no probability")
+            probability = _valid_probability(answer.get("probability"))
+            if probability is None:
+                raise QuickCheckResponseError("Decisions predicate answer has invalid or missing probability")
+            if index is None:
+                slot[key] = probability
+            else:
+                slot.setdefault(key, {})[index] = probability
     return answers, refused, missing
 
 
@@ -806,6 +825,7 @@ def _strict_skip_handles(item, packet_handles):
     if not review_entries:
         return [], "no_review_items"
     handles = []
+    seen_units: set[str] = set()
     for entry in review_entries:
         kind = entry.get("review")
         if kind not in {"record", "validator_answer"}:
@@ -822,6 +842,18 @@ def _strict_skip_handles(item, packet_handles):
         handle = entry["handle"]
         if not isinstance(handle, str) or handle not in packet_handles:
             return [], "unknown_handle"
+        spec = packet_handles[handle]
+        if not isinstance(spec, dict):
+            return [], "unknown_handle"
+        # A prior defer/revoke/acknowledge_failure leaves review="pending" (so
+        # earlier_decision is omitted), but bumps the unit's pinned version > 0.
+        if spec.get("expected_version", 0) != 0:
+            return [], "prior_decision_version"
+        unit_id = spec.get("decision_unit_id")
+        if unit_id is not None:
+            if unit_id in seen_units:
+                return [], "duplicate_decision_unit"
+            seen_units.add(unit_id)
         handles.append(handle)
     return handles, None
 
@@ -833,17 +865,19 @@ async def apply_strict_skip(
     record,
     checkpoint_provider,
     advance_work,
-    check_followup=None,
 ) -> dict | None:
     """Run the synchronous pre-reviewer strict_skip gate when enabled.
 
     Auto-accepts only structurally eligible top-level records routed to
     ``strict == "skip"`` (never auto-removes). Returns the completed review
     outcome when every obligation becomes ready (0 reviewer turns); otherwise
-    returns ``None`` so supervisor review runs on whatever remains. Any
-    operational failure (except cancellation, paper-run budget exhaustion, or
-    an expected review stop) fails open to supervisor review.
+    returns ``None`` so supervisor review runs on whatever remains. Operational
+    failures before/during the quick-check commit (except cancellation,
+    paper-run budget exhaustion, or an expected review stop) fail open to
+    supervisor review; post-commit dependent-validator advancement errors
+    propagate untouched.
     """
+    from src.lib.openai_agents.benchmark_routing import benchmark_route_plan_active
     from src.lib.openai_agents.config import get_validation_review_quick_check_mode
     from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
     from . import admission, decisions, reads
@@ -855,7 +889,7 @@ async def apply_strict_skip(
     except Exception as error:
         _report_failure(type(error).__name__)
         return None
-    if mode != "strict_skip":
+    if mode != "strict_skip" or benchmark_route_plan_active():
         return None
 
     started = perf_counter()
@@ -870,12 +904,12 @@ async def apply_strict_skip(
         "skipped_reviewer": False,
         "decision_id": None,
     }
+    committed = False
     try:
         pinned = await asyncio.to_thread(
             reads.pin_review_packet,
             context.history_scope,
             context.episode_id,
-            check_followup=check_followup,
         )
         if pinned is None:
             return None
@@ -931,58 +965,43 @@ async def apply_strict_skip(
                 row["applied_route"] = "sol"
 
         payload.update(summary)
-        status = None
-        if accepted_handles:
-            quick_context = ReviewContext(
-                context.history_scope,
-                context.episode_id,
-                actor_id=STRICT_SKIP_ACTOR_ID,
-                actor_type="agent",
-            )
-            packet_decisions = [
-                {
-                    "handle": handle,
-                    "action": "accept",
-                    "reason": None,
-                    "absence_assessment": None,
-                    "unresolved_fields": None,
-                }
-                for handle in accepted_handles
-            ]
-            checkpoint_request = await asyncio.to_thread(checkpoint_provider)
-            saved = await asyncio.to_thread(
-                decisions.record_packet_decisions,
-                quick_context,
-                checkpoint_request=checkpoint_request,
-                operation_id=f"quick-check-strict-skip:{packet_id}",
-                packet_id=packet_id,
-                packet_decisions=packet_decisions,
-            )
-            payload.update(
-                auto_accepted_record_count=accepted_records,
-                auto_accepted_handle_count=len(accepted_handles),
-                decision_id=saved["decision_id"],
-            )
-            await advance_work()
-            status = await asyncio.to_thread(
-                admission.status, context.history_scope, context.episode_id
-            )
-            payload["skipped_reviewer"] = bool(status["ready"])
-
-        payload["latency_ms"] = round((perf_counter() - started) * 1000)
-        await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
-        if payload["skipped_reviewer"]:
-            return {"output": None, "review": status}
-        return None
-    except (asyncio.CancelledError, PaperRunBudgetExceededError):
-        raise
-    except ReviewStopped:
-        if payload["decision_id"] is not None:
+        if not accepted_handles:
             payload["latency_ms"] = round((perf_counter() - started) * 1000)
-            try:
-                await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
-            except Exception:
-                pass
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+            return None
+
+        quick_context = ReviewContext(
+            context.history_scope,
+            context.episode_id,
+            actor_id=STRICT_SKIP_ACTOR_ID,
+            actor_type="agent",
+        )
+        packet_decisions = [
+            {
+                "handle": handle,
+                "action": "accept",
+                "reason": None,
+                "absence_assessment": None,
+                "unresolved_fields": None,
+            }
+            for handle in accepted_handles
+        ]
+        checkpoint_request = await asyncio.to_thread(checkpoint_provider)
+        saved = await asyncio.to_thread(
+            decisions.record_packet_decisions,
+            quick_context,
+            checkpoint_request=checkpoint_request,
+            operation_id=f"quick-check-strict-skip:{packet_id}",
+            packet_id=packet_id,
+            packet_decisions=packet_decisions,
+        )
+        payload.update(
+            auto_accepted_record_count=accepted_records,
+            auto_accepted_handle_count=len(accepted_handles),
+            decision_id=saved["decision_id"],
+        )
+        committed = True
+    except (asyncio.CancelledError, PaperRunBudgetExceededError, ReviewStopped):
         raise
     except Exception as error:
         _report_failure(type(error).__name__)
@@ -991,7 +1010,7 @@ async def apply_strict_skip(
             error=_error_summary(error),
             latency_ms=round((perf_counter() - started) * 1000),
         )
-        if "records" in payload and payload["decision_id"] is None:
+        if "records" in payload:
             for row in payload["records"]:
                 row["applied_route"] = "sol"
         try:
@@ -999,6 +1018,26 @@ async def apply_strict_skip(
         except Exception:
             pass
         return None
+
+    # Post-commit advancement and status run outside the Luna fail-open block so
+    # dependent-validator failures or review stops propagate untouched.
+    assert committed
+    status = None
+    try:
+        await advance_work()
+        status = await asyncio.to_thread(
+            admission.status, context.history_scope, context.episode_id
+        )
+        payload["skipped_reviewer"] = bool(status["ready"])
+    finally:
+        payload["latency_ms"] = round((perf_counter() - started) * 1000)
+        try:
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+        except Exception:
+            pass
+    if payload["skipped_reviewer"]:
+        return {"output": None, "review": status}
+    return None
 
 
 def _log_cancelled(packet_id):

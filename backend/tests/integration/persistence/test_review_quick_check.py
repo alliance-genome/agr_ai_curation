@@ -732,6 +732,7 @@ async def test_non_trivial_actions_and_applicability_accept_still_require_non_em
 async def test_earlier_clean_accept_with_empty_reason_never_emits_dangling_prefix_when_set_aside(
     planned, monkeypatch
 ):
+    from src.lib.flows import output_projection
     from src.lib.validation_history import projection, selections
 
     item = planned
@@ -740,37 +741,164 @@ async def test_earlier_clean_accept_with_empty_reason_never_emits_dangling_prefi
     packet = reads.review_packet(item.scope, item.ep)
     first_handle, second_handle = [entry["handle"] for entry in packet["records"][0]["review"]]
     ctx = ReviewContext(item.scope, item.ep, "supervisor.validation_review")
+    checkpoint = checkpoint_provider(item)
 
-    # Clean accept both fields with empty reason -> standing reasons are absent (None in export).
+    # Clean accept first field with empty reason and defer second so the episode stays open.
     decisions.record_packet_decisions(
         ctx,
-        checkpoint_request=checkpoint_provider(item)(),
-        operation_id="clean-accept-both",
+        checkpoint_request=checkpoint(),
+        operation_id="clean-accept-first",
         packet_id=packet["packet_id"],
         packet_decisions=[
             {"handle": first_handle, "action": "accept", "reason": None},
-            {"handle": second_handle, "action": "accept", "reason": ""},
+            {"handle": second_handle, "action": "defer", "reason": "Checking second code."},
         ],
     )
     with store.SessionLocal() as db:
         manifest = selections.manifest_in_transaction(db, item.scope, item.aid, episode_id=item.ep)
-        envelope = checkpoint_provider(item)().envelope
+        envelope = checkpoint().envelope
         records_map = {
             obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
             for obj in envelope.extracted_objects
         }
         assert projection.standing_decision_reasons_in_transaction(db, item.aid, manifest, records_map) == {}
-        # Even if a unit with an earlier empty-reason accept is later treated as set-aside,
-        # no dangling "Accepted earlier: " entry is produced.
         first_unit = manifest["units"][0]["target_id"]
-        # Simulate set-aside check with an explicit current reason on a deferred unit.
-        assert all(
-            role is None and text.strip()
-            for entries in projection.standing_decision_reasons_in_transaction(
-                db, item.aid, manifest, records_map, set_aside_units={first_unit}
-            ).values()
-            for _, role, text in entries
+        record_target_id = next(iter(records_map))
+        attempt_id = manifest["units"][0]["attempt_id"]
+
+    # Now defer the previously clean-accepted unit (it keeps its standing accepted value
+    # with empty reason AND gets a current defer reason).
+    decisions.record_decisions(
+        ctx,
+        checkpoint_request=checkpoint(),
+        operation_id="defer-after-clean-accept",
+        entries=[
+            {
+                "target_id": first_unit,
+                "decision_unit_id": first_unit,
+                "expected_version": 1,
+                "action": "defer",
+                "reason": "Needs curator confirmation.",
+                "logical_attempt_id": attempt_id,
+            }
+        ],
+    )
+    with store.SessionLocal() as db:
+        manifest = selections.manifest_in_transaction(db, item.scope, item.aid, episode_id=item.ep)
+        envelope = checkpoint().envelope
+        records_map = {
+            obj.metadata["validation_history"]["target_id"]: obj.metadata["validation_history"]
+            for obj in envelope.extracted_objects
+        }
+        standing = projection.standing_decision_reasons_in_transaction(
+            db, item.aid, manifest, records_map, set_aside_units={first_unit}
         )
+        assert standing == {record_target_id: [("evidence_code_curies[0]", None, "Needs curator confirmation.")]}
+
+    # Verify the exported cell carries only the set-aside reason and no "Accepted earlier" prefix.
+    obj_item = envelope.extracted_objects[0].model_dump(mode="json")
+    obj_row = {"object.pending_ref_id": obj_item.get("pending_ref_id")}
+    output_projection._attach_review_fields([obj_row], [obj_item], [], standing, {})
+    assert obj_row["object.review_reason"] == "evidence_code_curies[0]: Needs curator confirmation."
+    assert "Accepted earlier" not in obj_row["object.review_reason"]
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_does_not_overwrite_prior_deferred_extraction_only_record(scope, monkeypatch):
+    from src.lib.validation_history import selections
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    requests = _install_fake_luna(monkeypatch)
+    events, reports = _capture_trace_and_sentry(monkeypatch)
+
+    envelope, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
+    page = reads.review_packet(scope, episode)
+    handle = page["records"][0]["review"][0]["handle"]
+    ctx = ReviewContext(scope, episode, "supervisor.validation_review")
+
+    # Defer the extraction-only record (leaves review="pending", bumps version to 1).
+    with store.SessionLocal.begin() as db:
+        manifest = selections.manifest_in_transaction(db, scope, artifact, episode_id=episode)
+        unit_id = manifest["units"][0]["target_id"]
+        store.apply_decisions_in_transaction(
+            db,
+            scope,
+            artifact,
+            operation_id="defer-first:" + uuid4().hex,
+            actor={"type": "agent", "id": "supervisor.validation_review"},
+            entries=[
+                {
+                    "target_id": unit_id,
+                    "expected_version": 0,
+                    "action": "defer",
+                    "reason": "Needs targeted follow-up before acceptance.",
+                    "subject": "baseline",
+                }
+            ],
+        )
+
+    # Fresh packet omits earlier_decision (because review=="pending"), but expected_version == 1.
+    pinned = reads.pin_review_packet(scope, episode)
+    assert pinned is not None
+    _, pinned_body = pinned
+    pinned_entry = pinned_body["records"][0]["review"][0]
+    assert "earlier_decision" not in pinned_entry
+    assert pinned_body["handles"][pinned_entry["handle"]]["expected_version"] == 1
+
+    record_spy = Mock(side_effect=AssertionError("strict_skip must not overwrite a deferred record"))
+    monkeypatch.setattr(decisions, "record_packet_decisions", record_spy)
+
+    outcome = await quick_check.apply_strict_skip(
+        ctx,
+        curator_request="List the reagents.",
+        record=SimpleNamespace(metadata={"execution_context": {"source_kind": "chat"}}),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    assert len(requests) == 2
+    assert reports == []
+    record_spy.assert_not_called()
+    strict_events = [e for e in events if e["event_type"] == "review_quick_check.strict_skip"]
+    assert len(strict_events) == 1
+    payload = strict_events[0]["output_summary"]
+    assert payload["auto_accepted_record_count"] == 0
+    assert payload["skipped_reviewer"] is False
+    assert payload["records"][0]["applied_route"] == "sol"
+    assert payload["records"][0]["skip_blocked_reason"] == "prior_decision_version"
+    # Confirm the deferred state is still intact in the DB.
+    with store.SessionLocal() as db:
+        state = store._current(db, artifact, unit_id)
+        assert state["action"] == "defer" and state["review"] == "pending" and state["version"] == 1
+
+
+def test_pin_review_packet_checks_live_admission_and_writes_no_unused_packet_facts(scope, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.setenv("VALIDATION_REVIEW_DEADLINE_SECONDS", "10")
+    _, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
+    # Mark started_at on the admitted episode via a reservation, then expire the clock.
+    with store.SessionLocal.begin() as db:
+        ep = db.get(ValidationReviewEpisode, episode)
+        assert ep is not None
+        ep.started_at = admission.now() - timedelta(seconds=60)
+    before = _fact_count(artifact)
+
+    # Expired episode returns None without persisting any packet fact.
+    assert reads.pin_review_packet(scope, episode) is None
+    assert _fact_count(artifact) == before
+
+    # Advance clock back inside deadline; document retirement also returns None without writing a packet fact.
+    from uuid import UUID
+
+    real_now = admission.now
+    monkeypatch.setattr(admission, "now", lambda: real_now() - timedelta(seconds=55))
+    with store.SessionLocal.begin() as db:
+        store.retire_document_history(db, UUID(scope.document_id))
+    before_retire = _fact_count(artifact)
+    assert reads.pin_review_packet(scope, episode) is None
+    assert _fact_count(artifact) == before_retire
 
 
 @pytest.mark.asyncio

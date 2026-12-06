@@ -82,9 +82,10 @@ os.environ.setdefault("DEFAULT_AGENT_REASONING", "medium")
 os.environ.setdefault("EMBEDDING_MODEL", "text-embedding-3-small")
 os.environ.setdefault("HIERARCHY_LLM_MODEL", "gpt-6.1-sol")
 os.environ.setdefault("HIERARCHY_LLM_REASONING", "low")
-# Default quick-check mode to off in tests so unrelated suites never attempt live
-# Decisions API calls; tests covering strict_skip or the unset default override via monkeypatch.
-os.environ.setdefault("VALIDATION_REVIEW_QUICK_CHECK_MODE", "off")
+# Force quick-check mode to off in tests (even when running inside a dev container
+# that inherits VALIDATION_REVIEW_QUICK_CHECK_MODE=strict_skip from docker-compose.yml);
+# tests covering strict_skip or the unset default override explicitly via monkeypatch.
+os.environ["VALIDATION_REVIEW_QUICK_CHECK_MODE"] = "off"
 
 
 @pytest.fixture(autouse=True)
@@ -103,10 +104,10 @@ def _ensure_required_model_env(monkeypatch):
         ("EMBEDDING_MODEL", "text-embedding-3-small"),
         ("HIERARCHY_LLM_MODEL", "gpt-6.1-sol"),
         ("HIERARCHY_LLM_REASONING", "low"),
-        ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "off"),
     ):
         if key not in os.environ:
             monkeypatch.setenv(key, value)
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "off")
     yield
 
 

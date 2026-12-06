@@ -493,7 +493,6 @@ class ChatReview:
                     record=record,
                     checkpoint_provider=checkpoint,
                     advance_work=lambda: adapter.advance(checkpoint),
-                    check_followup=extractor.check_followup,
                 )
                 if quick_outcome is not None:
                     progress["outcome"] = quick_outcome

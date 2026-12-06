@@ -77,7 +77,9 @@ def resolve_profile_validation(
     profile = resolve_receipt_profile(db, receipt) if db is not None else load_receipt_profile(receipt)
     if profile is None:
         raise ProfileIdentityError("The pinned validation profile is unavailable")
-    return compile_profile_validation(receipt, profile, generic_pack, active_group_ids=active_group_ids, user_id=user_id)
+    return compile_profile_validation(
+        receipt, profile, generic_pack, active_group_ids=active_group_ids, user_id=user_id, db=db,
+    )
 
 
 def _envelope_profile_marked(envelope: DomainEnvelope) -> bool:
@@ -142,6 +144,7 @@ def compile_profile_validation(
     active_group_ids: Iterable[str] | None = (),
     capabilities: Iterable[ReusableCapability] | None = None,
     user_id: int | str | None = None,
+    db: Session | None = None,
 ) -> ProfileValidationContext:
     """Compile approved paths and retain every unavailable pinned mapping.
 
@@ -162,8 +165,8 @@ def compile_profile_validation(
     groups = tuple(active_group_ids) if active_group_ids is not None else ()
     from src.lib.agent_studio.custom_profile_validators import runtime_validator_user_id
     catalog = list(capabilities) if capabilities is not None else capability_catalog(
-        active_group_ids=groups, user_id=runtime_validator_user_id(user_id),
-        references=[m.capability_ref for m in contract.validator_mappings])
+        active_group_ids=groups, user_id=runtime_validator_user_id(user_id, db=db),
+        references=[m.capability_ref for m in contract.validator_mappings], db=db)
     problems: list[dict[str, str]] = []
     try:
         validate_profile_mappings(contract, active_group_ids=groups, capabilities=catalog)

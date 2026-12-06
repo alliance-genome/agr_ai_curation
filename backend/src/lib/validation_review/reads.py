@@ -770,9 +770,8 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
     }
 
 
-def _pin_packet(db, scope, ep, episode_id, check_followup):
-    """The same live state pins the same packet; any change pins a new one."""
-    body = _build_packet(db, scope, ep, episode_id, check_followup)
+def _store_packet(db, ep, body):
+    """Persist an immutable decision packet fact for ``body``, reusing an identical pin."""
     operation_id = "review-decision-packet:" + ep.id + ":" + store.canonical(body)[0]
     existing = db.scalar(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.operation_id == operation_id))
@@ -784,26 +783,43 @@ def _pin_packet(db, scope, ep, episode_id, check_followup):
                        parent_id=ep.id, body=body)
 
 
-def pin_review_packet(scope, episode_id, *, check_followup=None) -> tuple[str, dict] | None:
-    """Pin an open, unready review packet without recording a reviewer read.
+def _pin_packet(db, scope, ep, episode_id, check_followup):
+    """The same live state pins the same packet; any change pins a new one."""
+    return _store_packet(db, ep, _build_packet(db, scope, ep, episode_id, check_followup))
 
-    Returns ``(packet_id, body)``, or ``None`` when the episode is not open,
-    already ready, has no decidable handles, or belongs to a curator-requested
-    workspace round (``review_target_ids is not None``).
+
+def pin_review_packet(scope, episode_id) -> tuple[str, dict] | None:
+    """Pin an open, live, unready review packet without recording a reviewer read.
+
+    Returns ``(packet_id, body)``, or ``None`` (without persisting a packet fact)
+    when the episode is not open, is retired/superseded/expired, is already
+    ready, has no decidable handles, or belongs to a curator-requested workspace
+    round (``review_target_ids is not None``).
     """
+    from datetime import timedelta
+    from src.lib.validation_history.episodes import latest_effective_episode
     from src.lib.validation_history.selections import effective_episode
+    from .admission import now
 
     with store.SessionLocal.begin() as db:
         ep, _ = lock_episode(db, scope, episode_id, require_open=False)
         if ep.state != "open":
             return None
+        if store._document_retirement(db, ep.artifact_id) is not None:
+            return None
+        latest = latest_effective_episode(db, ep.artifact_id)
+        if latest is None or latest.id != ep.id:
+            return None
+        deadline = ep.policy.get("deadline_seconds")
+        if deadline is not None and ep.started_at and now() >= ep.started_at + timedelta(seconds=deadline):
+            return None
         episode = store._fact(db, ep.artifact_id, episode_id, kind="review_episode")
         if effective_episode(db, episode).get("review_target_ids") is not None:
             return None
-        fact = _pin_packet(db, scope, ep, episode_id, check_followup)
-        body = store._content(db, fact)
+        body = _build_packet(db, scope, ep, episode_id, None)
         if body["ready"] or not body["handles"]:
             return None
+        fact = _store_packet(db, ep, body)
         return fact.id, body
 
 
