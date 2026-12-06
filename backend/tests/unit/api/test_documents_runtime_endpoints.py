@@ -1561,11 +1561,11 @@ async def test_delete_document_endpoint_raises_when_cleanup_fails(monkeypatch, t
     monkeypatch.setattr(documents.pdf_job_service, "get_latest_paper_job_for_document", lambda **_kwargs: None)
     monkeypatch.setattr(documents.pipeline_tracker, "get_pipeline_status", lambda *_args, **_kwargs: _async_value(None))
 
-    def _raise_cleanup(paths, *, owner_subject):
+    def _raise_cleanup(paths, *, owner_subject, storage_root=None):
         if list(paths):
             raise RuntimeError("source cleanup failed")
 
-    monkeypatch.setattr(documents, "remove_stored_files", _raise_cleanup)
+    monkeypatch.setattr("src.lib.document_files.service.remove_stored_files", _raise_cleanup)
     caplog.set_level(logging.WARNING, logger=documents.logger.name)
 
     with pytest.raises(HTTPException) as exc:
@@ -1908,7 +1908,7 @@ async def test_delete_document_endpoint_cancel_during_file_unlink_failure_retain
         await resume_wipe.wait()
         return {"success": True, "chunks_deleted": 2}
 
-    def _fail_unlink(paths, *, owner_subject):
+    def _fail_unlink(paths, *, owner_subject, storage_root=None):
         nonlocal unlink_saw_lock
         unlink_saw_lock = lock_key in _FakeLockConnection.held
         if list(paths):
@@ -1921,7 +1921,7 @@ async def test_delete_document_endpoint_cancel_during_file_unlink_failure_retain
     monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
     monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
     monkeypatch.setattr(documents, "delete_paper_chunks", _wipe_chunks)
-    monkeypatch.setattr(documents, "remove_stored_files", _fail_unlink)
+    monkeypatch.setattr("src.lib.document_files.service.remove_stored_files", _fail_unlink)
     monkeypatch.setattr(
         documents,
         "delete_paper_object",
@@ -2157,7 +2157,7 @@ async def test_delete_document_endpoint_cancel_preserves_cancellation_when_repor
         await resume_wipe.wait()
         return {"success": True, "chunks_deleted": 1}
 
-    def _fail_unlink(paths, *, owner_subject):
+    def _fail_unlink(paths, *, owner_subject, storage_root=None):
         if list(paths):
             raise PermissionError("fake-unlink-error")
 
@@ -2171,7 +2171,7 @@ async def test_delete_document_endpoint_cancel_preserves_cancellation_when_repor
     monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
     monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
     monkeypatch.setattr(documents, "delete_paper_chunks", _wipe_chunks)
-    monkeypatch.setattr(documents, "remove_stored_files", _fail_unlink)
+    monkeypatch.setattr("src.lib.document_files.service.remove_stored_files", _fail_unlink)
     monkeypatch.setattr(documents.pdf_job_service, "get_latest_job_for_document", lambda **_kwargs: None)
     monkeypatch.setattr(documents.pdf_job_service, "get_latest_paper_job_for_document", lambda **_kwargs: None)
     monkeypatch.setattr(documents.pipeline_tracker, "get_pipeline_status", lambda *_args, **_kwargs: _async_value(None))
@@ -2368,7 +2368,7 @@ def test_cancelled_delete_worker_failures_emit_one_sanitized_sentry_event_withou
         import weaviate
 
         from src.api import documents
-        from src.lib.document_files import paper_lock
+        from src.lib.document_files import paper_lock, service as document_files_service
         from src.lib.observability.sentry import before_send, hash_sentry_identifier
         from src.lib.weaviate_client.connection import WeaviateConnection
         from src.lib.weaviate_client import documents as weaviate_docs
@@ -2455,7 +2455,7 @@ def test_cancelled_delete_worker_failures_emit_one_sanitized_sentry_event_withou
         if {failure_mode!r} == "stored_files_cancel_before_on_cancel":
             def _boom_files(*_a, **_kw):
                 raise RuntimeError(f"{{secret_detail}} {{doc_id}}")
-            documents.remove_stored_files = _boom_files
+            document_files_service.remove_stored_files = _boom_files
 
         wipe_entered = threading.Event()
         resume_wipe = threading.Event()
@@ -2648,7 +2648,7 @@ def test_ordinary_delete_cleanup_failures_emit_one_sanitized_sentry_event_withou
         from fastapi import HTTPException
 
         from src.api import documents
-        from src.lib.document_files import paper_lock
+        from src.lib.document_files import paper_lock, service as document_files_service
         from src.lib.observability.sentry import before_send, hash_sentry_identifier
         from src.lib.weaviate_client import documents as weaviate_docs
         import src.models.sql.database as sql_db
@@ -2739,7 +2739,7 @@ def test_ordinary_delete_cleanup_failures_emit_one_sanitized_sentry_event_withou
         if {failure_step!r} == "stored_files":
             def _boom_files(*_a, **_kw):
                 raise RuntimeError(f"{{secret_detail}} {{doc_id}}")
-            documents.remove_stored_files = _boom_files
+            document_files_service.remove_stored_files = _boom_files
 
         @contextmanager
         def _weaviate_session(*, caller_reports_failure):
@@ -3427,7 +3427,7 @@ async def test_listing_never_reconciles_incomplete_inventory(monkeypatch, scenar
     remove_tree = MagicMock()
     unlink = MagicMock()
     monkeypatch.setattr(documents, "cleanup_document_curation_dependencies", cleanup)
-    monkeypatch.setattr(documents.shutil, "rmtree", remove_tree)
+    monkeypatch.setattr("shutil.rmtree", remove_tree)
     monkeypatch.setattr(documents.FilePath, "unlink", unlink)
 
     kwargs: dict[str, Any] = dict(
@@ -3701,3 +3701,119 @@ async def test_a_delete_while_the_stage_writes_files_is_refused(monkeypatch):
 
     assert exc.value.status_code == 409
     assert ended == []
+
+
+@pytest.mark.asyncio
+async def test_delete_document_endpoint_refuses_symlinked_owner_dir_with_no_removable_paths(
+    monkeypatch, tmp_path, caplog,
+):
+    doc_id = str(uuid4())
+    base_storage = tmp_path / "storage"
+    base_storage.mkdir()
+    outside = tmp_path / "outside"
+    outside_supp = outside / doc_id / "supplement_pdf"
+    outside_supp.mkdir(parents=True)
+    (base_storage / "user-1").symlink_to(outside, target_is_directory=True)
+
+    verify_session = _FakeSession()
+    paper = _doc(
+        id=doc_id,
+        user_id=42,
+        file_path=f"document_sources/abc_literature/{doc_id}.md",
+        pdfx_json_path=None,
+        processed_json_path=None,
+        source_markdown_path=None,
+        display_mode="text",
+    )
+    snapshot_session = _FakeSession(execute_doc=paper)
+    _patch_session_factory(monkeypatch, [verify_session, snapshot_session])
+
+    report = MagicMock()
+    monkeypatch.setattr(documents, "report_runtime_exception", report)
+    monkeypatch.setattr(documents, "get_pdf_storage_path", lambda: str(base_storage))
+    monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
+    monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
+    monkeypatch.setattr(
+        documents,
+        "delete_paper_chunks",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("chunk wipe must not run after preflight refusal")),
+    )
+    monkeypatch.setattr(
+        documents,
+        "delete_paper_object",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("parent delete must not run after preflight refusal")),
+    )
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_paper_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pipeline_tracker, "get_pipeline_status", lambda *_args, **_kwargs: _async_value(None))
+    caplog.set_level(logging.WARNING, logger=documents.logger.name)
+
+    with pytest.raises(HTTPException) as exc:
+        await documents.delete_document_endpoint(doc_id, {"sub": "user-1"})
+
+    assert exc.value.status_code == 403
+    assert exc.value.detail == (
+        "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
+    )
+    assert outside_supp.is_dir()
+    report.assert_not_called()
+    assert doc_id not in caplog.text
+    assert "user-1" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_delete_document_endpoint_translates_post_lock_storage_refusal_to_403(
+    monkeypatch, tmp_path, caplog,
+):
+    doc_id = str(uuid4())
+    verify_session = _FakeSession()
+    safe_paper = _doc(
+        id=doc_id,
+        user_id=42,
+        file_path=f"user-1/{doc_id}/paper.pdf",
+        pdfx_json_path=None,
+        processed_json_path=None,
+        source_markdown_path=None,
+    )
+    corrupted_paper = _doc(
+        id=doc_id,
+        user_id=42,
+        file_path="user-1/../other-user/secret.pdf",
+        pdfx_json_path=None,
+        processed_json_path=None,
+        source_markdown_path=None,
+    )
+    snapshot_session = _FakeSession(execute_doc=safe_paper)
+    file_session = _FakeSession(execute_doc=corrupted_paper)
+    _patch_session_factory(monkeypatch, [verify_session, snapshot_session, file_session])
+
+    report = MagicMock()
+    monkeypatch.setattr(documents, "report_runtime_exception", report)
+    monkeypatch.setattr(documents, "get_pdf_storage_path", lambda: str(tmp_path))
+    monkeypatch.setattr(documents, "verify_document_ownership", lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, user_id=42))
+    monkeypatch.setattr(documents, "get_paper_status_for_delete", lambda *_args, **_kwargs: _async_value({"processingStatus": "completed"}))
+    monkeypatch.setattr(documents, "delete_paper_chunks", lambda *_args, **_kwargs: _async_value({"success": True, "chunks_deleted": 0}))
+    monkeypatch.setattr(
+        documents,
+        "delete_paper_object",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("parent delete must not run after storage refusal")),
+    )
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pdf_job_service, "get_latest_paper_job_for_document", lambda **_kwargs: None)
+    monkeypatch.setattr(documents.pipeline_tracker, "get_pipeline_status", lambda *_args, **_kwargs: _async_value(None))
+    caplog.set_level(logging.WARNING, logger=documents.logger.name)
+
+    with pytest.raises(HTTPException) as exc:
+        await documents.delete_document_endpoint(doc_id, {"sub": "user-1"})
+
+    assert exc.value.status_code == 403
+    assert exc.value.detail == (
+        "This paper could not be deleted: one of its stored files needs an administrator. Nothing was changed."
+    )
+    assert file_session.executed_statements[0]._for_update_arg is not None
+    assert file_session.rollbacks == 1
+    assert file_session.commits == 0
+    assert file_session.deleted == []
+    report.assert_not_called()
+    assert doc_id not in caplog.text
+    assert "other-user" not in caplog.text
