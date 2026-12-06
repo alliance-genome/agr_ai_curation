@@ -2488,7 +2488,11 @@ def get_document_source_import_timeout_seconds() -> float:
 
 
 def _finite_seconds(name: str, default: float) -> float:
-    value = _get_env_float_with_fallback(name, default)
+    # Defaulting on a parse error would hide a misconfigured supplement wait at startup.
+    try:
+        value = float(_get_env(name, str(default)))
+    except ValueError:
+        raise ValueError(f"{name} must be a finite number of seconds") from None
     if not math.isfinite(value):
         raise ValueError(f"{name} is {value}; it must be a finite number of seconds")
     return value
@@ -2539,20 +2543,12 @@ def get_document_source_listing_max_failed_reads() -> int:
     count, and a refused login still ends the wait at once. 1 ends a wait at the
     first failed read.
     """
-    name = "DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS"
-    value = _get_env_int_with_fallback(name, 3)
-    if value < 1:
-        raise ValueError(f"{name} is {value}; it must be at least 1")
-    return value
+    return _get_positive_env_int("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", 3)
 
 
 def get_document_supplement_max_concurrent_waits() -> int:
     """Most supplement waits running at once in one backend process; the rest queue."""
-    name = "DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS"
-    value = _get_env_int_with_fallback(name, 10)
-    if value < 1:
-        raise ValueError(f"{name} is {value}; it must be at least 1")
-    return value
+    return _get_positive_env_int("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", 10)
 
 
 def get_document_source_max_polls_per_wait() -> int:
