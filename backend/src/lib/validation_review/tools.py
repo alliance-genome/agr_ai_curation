@@ -283,7 +283,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         validator answers whose inputs include it; read a fresh packet after the
         retirement. If the result lists affected_bindings, assess them with
         validate_selected_extraction_source and the returned selection_id.
-        Give a reason specific to each record. If any decision conflicts, nothing
+        Omit reason (null) on a clean accept unless noting a caveat or applicability
+        assessment; give a reason specific to each record for every other decision. If any decision conflicts, nothing
         in the call applies. From read_review_packet, send its packet_id and one
         packet_decisions item per D handle, with entries null; the server fills in
         the exact target, answer and the version pinned when the packet was read.

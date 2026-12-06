@@ -1,23 +1,31 @@
-"""Shadow Decisions quick check beside supervisor review.
+"""Decisions quick check for supervisor review (strict_skip gate and shadow observer).
 
-When a supervisor review pins a fresh review packet, the Decisions model answers
-fixed questions about each record: is it within the request, is an identity
-value missing from or contradicted by its quotes, is it outside this study's own
-work, what should happen to it, and does each validator answer name the same
-entity and species. The packet is asked twice at the same time, with records in
-forward and in reversed order, because order shifts the answers. Code averages
-the two orders, applies each calibrated rule to say which route every record
-would take (skip review, remove, or supervisor review) and logs everything for
-later calibration.
+Each open review packet is sent to the Decisions model with fixed questions about
+every top-level record: is it within the request, is an identity value missing
+from or contradicted by its quotes, is it outside this study's own work, what
+should happen to it, and does each validator answer name the same entity and
+species. The packet is asked twice at the same time, with records in forward and
+in reversed order, because order shifts the answers. Code averages the two orders
+and applies each calibrated rule to compute candidate routes (skip review,
+remove, or supervisor review).
 
-This is an observer. It changes no review state, packet content, reviewer
-prompt or curator-visible result, and review never waits for it or depends on
-it. Operational failures are reported to Sentry. Refusals stay in diagnostics.
+In ``strict_skip`` mode (default), the check runs synchronously before the
+supervisor reviewer starts and auto-accepts only structurally eligible top-level
+records routed to ``strict == "skip"`` (never auto-removing records). If every
+obligation is ready after advancing dependent validators, the supervisor reviewer
+is skipped (0 turns). Any pre-commit operational failure fails open to the full
+supervisor review; once auto-accepts have committed, post-commit errors (such as
+wave-2 advancement stops or status-read failures) propagate through the normal
+review-stop handler with those committed accepts retained.
+
+In ``shadow`` mode, the check runs asynchronously alongside supervisor review as
+a pure observer that changes no review state, packet content, reviewer prompt or
+curator-visible result.
 
 The model owns every judgment of meaning. Code only builds the input from the
 pinned packet, averages and compares returned probabilities with fixed
-thresholds, and decides from declared record type and role which records a rule
-may remove.
+thresholds, and checks declared record structure and eligibility before applying
+any skip decision.
 """
 
 from __future__ import annotations
@@ -25,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -34,7 +43,9 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 EVENT_TYPE = "review_quick_check.shadow"
+STRICT_SKIP_EVENT_TYPE = "review_quick_check.strict_skip"
 MODEL = "gpt-6-luna"
+STRICT_SKIP_ACTOR_ID = f"validation_review.quick_check:{MODEL}"
 DECISIONS_PATH = "/decisions"
 # Provider request contract: one Decisions request carries 1 to 400 questions.
 MAX_QUESTIONS_PER_REQUEST = 400
@@ -573,12 +584,26 @@ async def _ask_order(client, call, cache_key):
 
 async def run_check(prepared, client, *, cache_key):
     """Send every order's call at the same time; each outcome is its result or its failure."""
+    from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
+
     outcomes = await asyncio.gather(*(_ask_order(client, call, cache_key) for call in prepared.calls),
                                     return_exceptions=True)
     for outcome in outcomes:
+        if isinstance(outcome, PaperRunBudgetExceededError):
+            raise outcome
         if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
             raise outcome
     return outcomes
+
+
+def _valid_probability(value) -> float | None:
+    """Return finite probability in [0, 1], rejecting bools, NaN, inf, and out-of-range numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        return None
+    return number
 
 
 def _parse_answers(call, payloads):
@@ -587,7 +612,10 @@ def _parse_answers(call, payloads):
         for answer in payload["answers"]:
             if not isinstance(answer, dict) or not isinstance(answer.get("name"), str):
                 raise QuickCheckResponseError("Decisions answer has no name")
-            returned[answer["name"]] = answer
+            name = answer["name"]
+            if name in returned:
+                raise QuickCheckResponseError("Decisions response has duplicate answer name")
+            returned[name] = answer
     answers, refused, missing = {}, [], []
     for question, label, key, index in call.asked:
         answer = returned.get(question["name"])
@@ -600,17 +628,28 @@ def _parse_answers(call, payloads):
             continue
         slot = answers.setdefault(label, {})
         if question["type"] == "choice":
-            probabilities = {item.get("value"): item.get("probability") for item in answer.get("probabilities") or []}
-            if not all(isinstance(probabilities.get(choice["value"]), (int, float)) for choice in question["choices"]):
-                raise QuickCheckResponseError("Decisions choice answer has no probability for every choice")
-            slot[key] = {choice["value"]: float(probabilities[choice["value"]]) for choice in question["choices"]}
-        elif isinstance(answer.get("probability"), (int, float)):
-            if index is None:
-                slot[key] = float(answer["probability"])
-            else:
-                slot.setdefault(key, {})[index] = float(answer["probability"])
+            raw_probs = answer.get("probabilities")
+            if not isinstance(raw_probs, list):
+                raise QuickCheckResponseError("Decisions choice answer has invalid probabilities list")
+            probabilities = {}
+            for item in raw_probs:
+                if not isinstance(item, dict) or not isinstance(item.get("value"), str):
+                    raise QuickCheckResponseError("Decisions choice entry has no value")
+                choice_value = item["value"]
+                if choice_value in probabilities:
+                    raise QuickCheckResponseError("Decisions choice answer has duplicate choice value")
+                probabilities[choice_value] = _valid_probability(item.get("probability"))
+            if not all(probabilities.get(choice["value"]) is not None for choice in question["choices"]):
+                raise QuickCheckResponseError("Decisions choice answer has invalid or missing probability")
+            slot[key] = {choice["value"]: probabilities[choice["value"]] for choice in question["choices"]}
         else:
-            raise QuickCheckResponseError("Decisions predicate answer has no probability")
+            probability = _valid_probability(answer.get("probability"))
+            if probability is None:
+                raise QuickCheckResponseError("Decisions predicate answer has invalid or missing probability")
+            if index is None:
+                slot[key] = probability
+            else:
+                slot.setdefault(key, {})[index] = probability
     return answers, refused, missing
 
 
@@ -746,10 +785,10 @@ def _report_failure(error_type):
         pass  # Reporting a shadow observer's failure must never reach review.
 
 
-_LOG_RECORD_FIELDS = ("record", "kind", "routes", "route_reasons", "average")
+_LOG_RECORD_FIELDS = ("record", "kind", "routes", "route_reasons", "average", "applied_route", "skip_blocked_reason")
 
 
-def _emit(payload):
+def _emit(payload, *, event_type=EVENT_TYPE):
     """One trace event (durable file and Langfuse) and one structured log line.
 
     The trace event keeps both orders' answers. The log line keeps each
@@ -758,7 +797,7 @@ def _emit(payload):
     """
     from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
 
-    write_extraction_trace_event(event_type=EVENT_TYPE, output_summary=payload)
+    write_extraction_trace_event(event_type=event_type, output_summary=payload)
     line = {**payload}
     if "records" in payload:
         line["records"] = [{key: row[key] for key in _LOG_RECORD_FIELDS if key in row} for row in payload["records"]]
@@ -773,6 +812,257 @@ def _prepare(context, packet_id, scope):
     request, source = review_request(scope.curator_request, scope.record.metadata.get("execution_context"))
     prepared = prepare_check(body, request=request)
     return source, prepared, _decisions_client() if prepared.calls else None
+
+
+def _prepare_strict_skip(body, curator_request, record):
+    """Off the event loop: build every order's call and the Decisions client for strict_skip."""
+    request, source = review_request(curator_request, record.metadata.get("execution_context"))
+    prepared = prepare_check(body, request=request)
+    return source, prepared, _decisions_client() if prepared.calls else None
+
+
+def _strict_skip_handles(item, packet_handles):
+    """Return (handles, None) if a strict-skip record is structurally eligible, else ([], reason)."""
+    if item is None or item.get("record") is None:
+        return [], "not_top_level"
+    if "source_unavailable" in item:
+        return [], "source_unavailable"
+    if item.get("role") in SUB_RECORD_ROLES:
+        return [], "sub_record"
+    review_entries = item.get("review") or []
+    if not review_entries:
+        return [], "no_review_items"
+    handles = []
+    seen_units: set[str] = set()
+    for entry in review_entries:
+        kind = entry.get("review")
+        if kind not in {"record", "validator_answer"}:
+            return [], str(kind or "ineligible_review_item")
+        if "handle" not in entry:
+            return [], "multi_component_handles" if "handles" in entry else "missing_handle"
+        if "earlier_decision" in entry or "earlier_decisions" in entry:
+            return [], "earlier_decision"
+        if kind == "validator_answer":
+            if entry.get("outcome") is not None:
+                return [], "incomplete_validator_outcome"
+            if entry.get("status") in UNANSWERED_VALIDATOR_STATES:
+                return [], "unanswered_validator"
+        handle = entry["handle"]
+        if not isinstance(handle, str) or handle not in packet_handles:
+            return [], "unknown_handle"
+        spec = packet_handles[handle]
+        if not isinstance(spec, dict):
+            return [], "unknown_handle"
+        # A prior defer/revoke/acknowledge_failure leaves review="pending" (so
+        # earlier_decision is omitted), but bumps the unit's pinned version > 0.
+        if spec.get("expected_version", 0) != 0:
+            return [], "prior_decision_version"
+        unit_id = spec.get("decision_unit_id")
+        if unit_id is not None:
+            if unit_id in seen_units:
+                return [], "duplicate_decision_unit"
+            seen_units.add(unit_id)
+        handles.append(handle)
+    return handles, None
+
+
+async def apply_strict_skip(
+    context,
+    *,
+    curator_request,
+    record,
+    checkpoint_provider,
+    advance_work,
+) -> dict | None:
+    """Run the synchronous pre-reviewer strict_skip gate when enabled.
+
+    Auto-accepts only structurally eligible top-level records routed to
+    ``strict == "skip"`` (never auto-removes). Returns the completed review
+    outcome when every obligation becomes ready (0 reviewer turns); otherwise
+    returns ``None`` so supervisor review runs on whatever remains. Operational
+    failures before/during the quick-check commit (except cancellation,
+    paper-run budget exhaustion, or an expected review stop) fail open to
+    supervisor review; post-commit dependent-validator advancement errors
+    propagate untouched.
+    """
+    from src.lib.openai_agents.benchmark_routing import benchmark_route_plan_active
+    from src.lib.openai_agents.config import get_validation_review_quick_check_mode
+    from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
+    from . import admission, decisions, reads
+    from .admission import ReviewStopped
+    from .decisions import ReviewContext
+
+    try:
+        mode = get_validation_review_quick_check_mode()
+    except Exception as error:
+        _report_failure(type(error).__name__)
+        return None
+    if mode != "strict_skip" or benchmark_route_plan_active():
+        return None
+
+    started = perf_counter()
+    payload = {
+        "packet_id": None,
+        "episode_id": context.episode_id,
+        "wording_id": DEFINITION.wording_id,
+        "model": MODEL,
+        "mode": "strict_skip",
+        "auto_accepted_record_count": 0,
+        "auto_accepted_handle_count": 0,
+        "skipped_reviewer": False,
+        "decision_id": None,
+    }
+    committed = False
+    try:
+        pinned = await asyncio.to_thread(
+            reads.pin_review_packet,
+            context.history_scope,
+            context.episode_id,
+            with_deadline=True,
+        )
+        if pinned is None:
+            return None
+        packet_id, body, deadline_at = pinned
+        payload["packet_id"] = packet_id
+        source, prepared, client = await asyncio.to_thread(
+            _prepare_strict_skip, body, curator_request, record
+        )
+        payload["request_source"] = source
+        if client is None:
+            payload.update(
+                status="no_questions",
+                record_count=len(prepared.records),
+                asked_record_count=0,
+                calls=[],
+                latency_ms=round((perf_counter() - started) * 1000),
+            )
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+            return None
+        if deadline_at is not None:
+            remaining = (deadline_at - admission.now()).total_seconds()
+            if remaining <= 0:
+                raise ReviewStopped("expired")
+        async with client:
+            if deadline_at is not None:
+                remaining = (deadline_at - admission.now()).total_seconds()
+                if remaining <= 0:
+                    raise ReviewStopped("expired")
+                try:
+                    outcomes = await asyncio.wait_for(
+                        run_check(prepared, client, cache_key=packet_id),
+                        timeout=remaining,
+                    )
+                except TimeoutError as error:
+                    raise ReviewStopped("expired") from error
+            else:
+                outcomes = await run_check(prepared, client, cache_key=packet_id)
+        summary = await asyncio.to_thread(summarize, prepared, outcomes)
+        if summary["status"] == "failed":
+            for row in summary["records"]:
+                row["applied_route"] = "sol"
+            payload.update(summary)
+            _report_failure(summary["error"]["type"])
+            payload["latency_ms"] = round((perf_counter() - started) * 1000)
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+            return None
+
+        items_by_label = {
+            item["record"]: item
+            for item in body["records"]
+            if item.get("record") is not None
+        }
+        packet_handles = body.get("handles") or {}
+        accepted_records = 0
+        accepted_handles: list[str] = []
+        for row in summary["records"]:
+            if row["routes"].get("strict") == "skip":
+                handles, blocked_reason = _strict_skip_handles(
+                    items_by_label.get(row["record"]), packet_handles
+                )
+                if blocked_reason is None:
+                    row["applied_route"] = "skip"
+                    accepted_records += 1
+                    accepted_handles.extend(handles)
+                else:
+                    row["applied_route"] = "sol"
+                    row["skip_blocked_reason"] = blocked_reason
+            else:
+                row["applied_route"] = "sol"
+
+        payload.update(summary)
+        if not accepted_handles:
+            payload["latency_ms"] = round((perf_counter() - started) * 1000)
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+            return None
+
+        quick_context = ReviewContext(
+            context.history_scope,
+            context.episode_id,
+            actor_id=STRICT_SKIP_ACTOR_ID,
+            actor_type="agent",
+        )
+        packet_decisions = [
+            {
+                "handle": handle,
+                "action": "accept",
+                "reason": None,
+                "absence_assessment": None,
+                "unresolved_fields": None,
+            }
+            for handle in accepted_handles
+        ]
+        checkpoint_request = await asyncio.to_thread(checkpoint_provider)
+        saved = await asyncio.to_thread(
+            decisions.record_packet_decisions,
+            quick_context,
+            checkpoint_request=checkpoint_request,
+            operation_id=f"quick-check-strict-skip:{packet_id}",
+            packet_id=packet_id,
+            packet_decisions=packet_decisions,
+        )
+        payload.update(
+            auto_accepted_record_count=accepted_records,
+            auto_accepted_handle_count=len(accepted_handles),
+            decision_id=saved["decision_id"],
+        )
+        committed = True
+    except (asyncio.CancelledError, PaperRunBudgetExceededError, ReviewStopped):
+        raise
+    except Exception as error:
+        _report_failure(type(error).__name__)
+        payload.update(
+            status="failed",
+            error=_error_summary(error),
+            latency_ms=round((perf_counter() - started) * 1000),
+        )
+        if "records" in payload:
+            for row in payload["records"]:
+                row["applied_route"] = "sol"
+        try:
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+        except Exception:
+            pass
+        return None
+
+    # Post-commit advancement and status run outside the Luna fail-open block so
+    # dependent-validator failures or review stops propagate untouched.
+    assert committed
+    status = None
+    try:
+        await advance_work()
+        status = await asyncio.to_thread(
+            admission.status, context.history_scope, context.episode_id
+        )
+        payload["skipped_reviewer"] = bool(status["ready"])
+    finally:
+        payload["latency_ms"] = round((perf_counter() - started) * 1000)
+        try:
+            await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
+        except Exception:
+            pass
+    if payload["skipped_reviewer"]:
+        return {"output": None, "review": status}
+    return None
 
 
 def _log_cancelled(packet_id):

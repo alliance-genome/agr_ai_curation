@@ -4,6 +4,7 @@ A custom prompt is not a schema declaration. Only saved validators derived from
 an opted-in packaged validator, retaining its result schema, can reuse its slots.
 The capability identity includes the immutable executable revision, never a head.
 """
+from contextlib import nullcontext
 from dataclasses import replace
 from uuid import UUID
 
@@ -12,7 +13,7 @@ from sqlalchemy import select
 CUSTOM_BINDING_SEPARATOR = "--custom--"
 
 
-def custom_validator_capabilities(packaged, *, user_id, active_group_ids, references=()):
+def custom_validator_capabilities(packaged, *, user_id, active_group_ids, references=(), db=None):
     from src.lib.agent_studio.custom_agent_service import list_custom_agents_visible_to_user
     from src.lib.agent_studio.execution_revision_service import get_execution_revision, ExecutionRevisionNotFoundError
     from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
@@ -26,8 +27,8 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
         return []
     by_binding = {cap.key(): cap for cap in packaged}
     result = []
-    with SessionLocal() as db:
-        candidates = {(agent.id, agent.execution_revision_id) for agent in list_custom_agents_visible_to_user(db, user_id)
+    with (nullcontext(db) if db is not None else SessionLocal()) as session:
+        candidates = {(agent.id, agent.execution_revision_id) for agent in list_custom_agents_visible_to_user(session, user_id)
                       if agent.execution_revision_id is not None}
         # Previously saved pins stay exact even after the custom head advances.
         for ref in references:
@@ -37,12 +38,12 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                 revision_id = UUID(ref.binding_id.rsplit(CUSTOM_BINDING_SEPARATOR, 1)[1])
             except ValueError:
                 continue
-            revision = db.get(AgentExecutionRevision, revision_id)
+            revision = session.get(AgentExecutionRevision, revision_id)
             if revision is not None:
                 candidates.add((revision.agent_id, revision.id))
         for agent_id, revision_id in candidates:
             try:
-                revision, saved = get_execution_revision(db, agent_id, revision_id, user_id,
+                revision, saved = get_execution_revision(session, agent_id, revision_id, user_id,
                                                         active_group_ids=list(active_group_ids))
             except (ExecutionRevisionNotFoundError, ValueError):
                 continue
@@ -51,7 +52,7 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                 continue
             if not is_domain_validator_result_schema(resolve_output_schema(schema_key)):
                 continue
-            agent = db.get(Agent, agent_id)
+            agent = session.get(Agent, agent_id)
             for capability in by_binding.values():
                 source = capability.binding
                 ref = source.validator_agent
@@ -70,7 +71,7 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
     return result
 
 
-def runtime_validator_user_id(identity=None):
+def runtime_validator_user_id(identity=None, *, db=None):
     """Resolve the request's authenticated identity; never use the profile owner."""
     from src.lib.context import get_current_user_id
     from src.models.sql.database import SessionLocal
@@ -81,8 +82,8 @@ def runtime_validator_user_id(identity=None):
         return None
     if str(identity).isdigit():
         return int(identity)
-    with SessionLocal() as db:
-        return db.execute(select(User.id).where(User.auth_sub == identity)).scalar_one_or_none()
+    with (nullcontext(db) if db is not None else SessionLocal()) as session:
+        return session.execute(select(User.id).where(User.auth_sub == identity)).scalar_one_or_none()
 
 
 def build_custom_validator_agent(pin, runtime_context, *, benchmark_slot: str | None = None):

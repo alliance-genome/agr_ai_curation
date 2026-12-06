@@ -487,6 +487,16 @@ class ChatReview:
                 await adapter.initial()
                 await adapter.advance(checkpoint)
                 extractor = self.extractor_adapter(context, ref["artifact_id"], checkpoint)
+                quick_outcome = await quick_check.apply_strict_skip(
+                    context,
+                    curator_request=question,
+                    record=record,
+                    checkpoint_provider=checkpoint,
+                    advance_work=lambda: adapter.advance(checkpoint),
+                )
+                if quick_outcome is not None:
+                    progress["outcome"] = quick_outcome
+                    return progress["outcome"]
                 agent = reviewer.create_supervisor_phase(
                     context,
                     supervisor=self.supervisor,

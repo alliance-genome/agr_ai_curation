@@ -34,16 +34,19 @@ with each record. None of them is added unless you choose it.
   tells you how many were left out. You can always read them, with the
   reviewer's reason, from the run's set-aside records view. If a set-aside
   answer added another record, the batch row counts both records.
-- **Review reason**: why the reviewer, or you, accepted the record, in their own
-  words. When a validator checked some of the record's values, the reviewer
-  accepts each checked value on its own, and each reason is shown after the name
-  of its column, for example "Gene: The figure legend names this gene." If
-  something was decided again later, only the later reason is shown. For a record
-  that was set aside, it shows the reason the reviewer gave for setting it aside.
-  If the value in the file is one the reviewer accepted before setting the record
-  aside, both reasons are shown: "Accepted earlier: ... | Set aside later: ...".
-  A value whose acceptance was withdrawn adds nothing; the cell is blank when
-  nothing on the record has been accepted or set aside.
+- **Review reason**: any explanation the reviewer, or you, recorded for the
+  record, in plain words. Cleanly accepted records may leave this cell blank
+  unless a caveat or applicability note was recorded. When a validator checked
+  some of the record's values and a reason was recorded for a checked value, it
+  is shown after the name of its column, for example "Gene: The figure legend
+  names this gene." If something was decided again later, only the later reason
+  is shown. For a record that was set aside, it shows the reason the reviewer
+  gave for setting it aside. If the value in the file is one the reviewer
+  accepted with a reason before setting the record aside, both reasons are
+  shown: "Accepted earlier: ... | Set aside later: ..." (if the earlier
+  acceptance had no reason, only the set-aside reason is shown). A value whose
+  acceptance was withdrawn adds nothing; the cell is blank when no reason was
+  recorded or when nothing on the record has been accepted or set aside.
 - **Review uncertainty**: the fields the reviewer accepted but still had doubts
   about, each with the reviewer's explanation, for example
   "Organ: The table does not show which column this belongs to." An item in a

@@ -770,9 +770,8 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
     }
 
 
-def _pin_packet(db, scope, ep, episode_id, check_followup):
-    """The same live state pins the same packet; any change pins a new one."""
-    body = _build_packet(db, scope, ep, episode_id, check_followup)
+def _store_packet(db, ep, body):
+    """Persist an immutable decision packet fact for ``body``, reusing an identical pin."""
     operation_id = "review-decision-packet:" + ep.id + ":" + store.canonical(body)[0]
     existing = db.scalar(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.operation_id == operation_id))
@@ -782,6 +781,61 @@ def _pin_packet(db, scope, ep, episode_id, check_followup):
         return existing
     return append_fact(db, ep.artifact_id, operation_id=operation_id, kind=PACKET_KIND,
                        parent_id=ep.id, body=body)
+
+
+def _pin_packet(db, scope, ep, episode_id, check_followup):
+    """The same live state pins the same packet; any change pins a new one."""
+    return _store_packet(db, ep, _build_packet(db, scope, ep, episode_id, check_followup))
+
+
+def pin_review_packet(scope, episode_id, *, with_deadline: bool = False):
+    """Pin an open, live, unready review packet without recording a reviewer read.
+
+    Returns ``(packet_id, body)`` (or ``(packet_id, body, deadline_at)``
+    when ``with_deadline=True``, where ``deadline_at`` is the absolute UTC expiry
+    timestamp or ``None`` when uncapped), or ``None`` (without persisting a packet
+    fact) when the episode is not open, is retired/superseded/expired, is already
+    ready, has no decidable handles, or belongs to a curator-requested workspace
+    round (``review_target_ids is not None``). When an active packet is pinned
+    on an episode with ``deadline_seconds`` configured and ``started_at`` unset,
+    the episode clock starts here so the quick check is bounded by the same
+    deadline as review execution.
+    """
+    from datetime import timedelta
+    from src.lib.validation_history.episodes import latest_effective_episode
+    from src.lib.validation_history.selections import effective_episode
+    from .admission import now
+
+    with store.SessionLocal.begin() as db:
+        ep, _ = lock_episode(db, scope, episode_id, require_open=False)
+        if ep.state != "open":
+            return None
+        if store._document_retirement(db, ep.artifact_id) is not None:
+            return None
+        latest = latest_effective_episode(db, ep.artifact_id)
+        if latest is None or latest.id != ep.id:
+            return None
+        deadline = ep.policy.get("deadline_seconds")
+        current_time = now()
+        if deadline is not None and ep.started_at and current_time >= ep.started_at + timedelta(seconds=deadline):
+            return None
+        episode = store._fact(db, ep.artifact_id, episode_id, kind="review_episode")
+        if effective_episode(db, episode).get("review_target_ids") is not None:
+            return None
+        body = _build_packet(db, scope, ep, episode_id, None)
+        if body["ready"] or not body["handles"]:
+            return None
+        deadline_at = None
+        if deadline is not None:
+            if ep.started_at is None:
+                ep.started_at = current_time
+            deadline_at = ep.started_at + timedelta(seconds=deadline)
+            if now() >= deadline_at:
+                return None
+        fact = _store_packet(db, ep, body)
+        if with_deadline:
+            return fact.id, body, deadline_at
+        return fact.id, body
 
 
 def _packet_pages(body, packet_id, limit):

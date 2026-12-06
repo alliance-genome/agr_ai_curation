@@ -5123,16 +5123,16 @@ def get_validation_review_reasoning() -> str:
 
 
 def get_validation_review_quick_check_mode() -> str:
-    """Decisions quick check beside supervisor review: off, or shadow (log answers only)."""
+    """Decisions quick check beside supervisor review: off, shadow, or strict_skip."""
     name = "VALIDATION_REVIEW_QUICK_CHECK_MODE"
-    value = _get_env(name, "off").strip()
-    if value not in {"off", "shadow"}:
-        raise ValueError(f"{name} must be off or shadow")
+    value = _get_env(name, "strict_skip").strip()
+    if value not in {"off", "shadow", "strict_skip"}:
+        raise ValueError(f"{name} must be off, shadow, or strict_skip")
     return value
 
 
 def get_validation_review_quick_check_timeout_seconds() -> float:
-    """Seconds one shadow quick-check request may take before it is logged as failed."""
+    """Seconds one quick-check request may take before it is logged as failed."""
     import math
 
     name = "VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"
@@ -5143,7 +5143,7 @@ def get_validation_review_quick_check_timeout_seconds() -> float:
 
 
 def get_validation_review_quick_check_max_retries() -> int:
-    """Provider retries for one shadow quick-check request after a retryable failure."""
+    """Provider retries for one quick-check request after a retryable failure."""
     name = "VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"
     value = int(_get_env(name, "2"))
     if value < 0:

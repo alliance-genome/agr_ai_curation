@@ -1045,6 +1045,30 @@ class ExtractionTimelineAnalyzer:
         ]
         quick_check_events = [item for item in timeline
                               if str(item.get("event_type", "")).startswith("review_quick_check.")]
+        quick_check_types = {str(item.get("event_type", "")) for item in quick_check_events}
+        if "review_quick_check.strict_skip" in quick_check_types and "review_quick_check.shadow" in quick_check_types:
+            quick_check_note = (
+                "Decisions quick check of review packets. review_quick_check.strict_skip events actively "
+                "auto-accepted structurally eligible top-level records that satisfied the calibrated strict "
+                "skip rule before supervisor review (never auto-removing records; skipped_reviewer=true when "
+                "all obligations became ready). review_quick_check.shadow events were logged for calibration "
+                "only without changing review results."
+            )
+        elif "review_quick_check.strict_skip" in quick_check_types:
+            quick_check_note = (
+                "Active strict_skip Decisions check before supervisor review: structurally eligible top-level "
+                "records that satisfied the calibrated strict skip rule were auto-accepted with actor "
+                "validation_review.quick_check:gpt-6-luna; records routed to remove or sol (and any blocked "
+                "record) stayed for the supervisor reviewer. When every obligation was ready after advancing "
+                "dependent validators, the supervisor reviewer was skipped (skipped_reviewer=true)."
+            )
+        else:
+            quick_check_note = (
+                "Shadow Decisions check of each fresh review packet: the model's probabilities per record "
+                "and the route the calibrated thresholds would give (skip, remove or supervisor review). "
+                "Logged for calibration only; the supervisor still reviewed every record and nothing "
+                "here changed review results."
+            )
         return {
             "schema_version": ANALYZER_SCHEMA_VERSION,
             "trace_id": trace_id,
@@ -1090,10 +1114,7 @@ class ExtractionTimelineAnalyzer:
             }} if dropped_evidence_events else {}),
             **({"review_quick_check": {
                 "events": quick_check_events,
-                "note": "Shadow Decisions check of each fresh review packet: the model's probabilities per record "
-                        "and the route the calibrated thresholds would give (skip, remove or supervisor review). "
-                        "Logged for calibration only; the supervisor still reviewed every record and nothing "
-                        "here changed review results.",
+                "note": quick_check_note,
             }} if quick_check_events else {}),
             "workspace_validation_review": {
                 "events": [item for item in timeline if str(item.get("event_type", "")) in {

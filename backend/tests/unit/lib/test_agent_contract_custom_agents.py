@@ -216,7 +216,7 @@ def custom(example, monkeypatch):  # noqa: F811 - pytest injects the imported fi
     )
     monkeypatch.setattr(
         "src.lib.agent_studio.custom_profile_validators.runtime_validator_user_id",
-        lambda identity=None: None,
+        lambda identity=None, **_kw: None,
     )
     return SimpleNamespace(
         db=db,
@@ -630,7 +630,7 @@ def visibility(custom, monkeypatch):
     )
     monkeypatch.setattr(
         "src.lib.agent_studio.custom_profile_validators.runtime_validator_user_id",
-        lambda identity=None: 7,
+        lambda identity=None, **_kw: 7,
     )
     return calls
 

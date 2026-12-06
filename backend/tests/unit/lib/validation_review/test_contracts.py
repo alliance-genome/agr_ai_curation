@@ -461,9 +461,13 @@ def test_reasons_and_field_doubts_are_worded_for_the_curator():
         fields = definitions[model]["properties"]
         reason = fields["reason"]["description"]
         assert reason.startswith("Curators read this: in plain words"), model
+        assert "omit (null) on a clean accept" in reason, model
         assert "what remains open or did not finish" in reason and "in this text" in reason, model
+        assert any(variant.get("type") == "null" for variant in fields["reason"].get("anyOf", ())), model
         doubts = " ".join(item.get("description", "") for item in [fields["unresolved_fields"]])
         assert "what the paper does not show or confirm and what to check in it" in doubts, model
+    assert "On a clean accept, omit reason (null)" in protocol
+    assert "Omit reason (null) on a clean accept" in " ".join(save["description"].split())
 
 
 @pytest.mark.asyncio
@@ -632,6 +636,14 @@ def test_packet_retire_names_the_whole_record_and_keeps_cited_quotes():
         _expand(packet, [validated[0], PacketDecision(handle="D3", action="accept", reason="Shown.")])
     with pytest.raises(ValueError, match="D4: this item belongs to no record"):
         _expand(packet, [PacketDecision(handle="D4", action="retire", reason="Outside the question.")])
+    for empty_reason in (None, "", "   "):
+        with pytest.raises(ValueError, match="D1: Retire requires a non-empty review reason"):
+            _expand(packet, [PacketDecision(handle="D1", action="retire", reason=empty_reason)])
+    clean = PacketDecision(handle="D1", action="accept")
+    assert clean.reason is None
+    _, expanded_clean, clean_retirements = _expand(packet, [clean])
+    assert clean_retirements == []
+    assert expanded_clean[0]["action"] == "accept" and expanded_clean[0]["reason"] is None
 
 
 @pytest.mark.asyncio

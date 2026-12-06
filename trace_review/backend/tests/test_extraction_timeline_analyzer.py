@@ -731,6 +731,37 @@ def test_review_quick_check_shadow_answers_are_visible_in_timeline_and_diagnosti
     assert brief['review_quick_check']['events'][0]['output'] == 'status: completed'
 
 
+def test_review_quick_check_strict_skip_events_use_active_gating_note(tmp_path, monkeypatch):
+    monkeypatch.setenv('EXTRACTION_TRACE_EVENT_DIR', str(tmp_path))
+    summary = {
+        'packet_id': 'packet-1', 'wording_id': 'v6-shadow', 'model': 'gpt-6-luna', 'mode': 'strict_skip',
+        'status': 'completed', 'latency_ms': 280, 'auto_accepted_record_count': 2,
+        'auto_accepted_handle_count': 2, 'skipped_reviewer': True, 'decision_id': 'dec-1',
+        'routes': {'strict': {'skip': 2, 'remove': 0, 'sol': 0}},
+        'records': [
+            {'record': 'R1', 'kind': 'object', 'routes': {'strict': 'skip'}, 'applied_route': 'skip'},
+            {'record': 'R2', 'kind': 'object', 'routes': {'strict': 'skip'}, 'applied_route': 'skip'},
+        ],
+    }
+    stored = {'preview': summary, 'preview_length': len(json.dumps(summary, sort_keys=True)),
+              'size': {'kind': 'mapping', 'json_chars': 512, 'json_bytes': 512, 'estimated_tokens': 128,
+                       'top_level_keys': len(summary)},
+              'bounded': True}
+    _write_event(tmp_path, 'active', _event('active', 1, 'review_quick_check.strict_skip', output_summary=stored))
+
+    result = ExtractionTimelineAnalyzer.analyze(trace_id='active', raw_trace={}, observations=[], include_raw_outputs=True)
+
+    events = result['review_quick_check']['events']
+    assert [item['event_type'] for item in events] == ['review_quick_check.strict_skip']
+    note = result['review_quick_check']['note']
+    assert 'Active strict_skip' in note and 'auto-accepted' in note
+    assert 'calibration only' not in note
+    report = ExtractionTimelineAnalyzer.diagnostic_report(result)
+    assert report['review_quick_check']['events'][0]['output']['preview']['skipped_reviewer'] is True
+    brief = ExtractionTimelineAnalyzer.analyze(trace_id='active', raw_trace={}, observations=[])
+    assert brief['review_quick_check']['events'][0]['output'] == 'status: completed'
+
+
 def test_review_quick_check_section_is_absent_when_no_check_ran(tmp_path, monkeypatch):
     monkeypatch.setenv('EXTRACTION_TRACE_EVENT_DIR', str(tmp_path))
     _write_event(tmp_path, 'plain', _event('plain', 1, 'extraction_builder.candidate_mutation'))

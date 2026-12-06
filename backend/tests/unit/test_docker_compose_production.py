@@ -1740,7 +1740,7 @@ def test_workspace_review_concurrency_deployment_parity(monkeypatch):
 
 
 QUICK_CHECK_CONTRACT = [
-    ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "get_validation_review_quick_check_mode", "off", "shadow", "shadow"),
+    ("VALIDATION_REVIEW_QUICK_CHECK_MODE", "get_validation_review_quick_check_mode", "strict_skip", "shadow", "shadow"),
     ("VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS", "get_validation_review_quick_check_timeout_seconds",
      "30", "12.5", 12.5),
     ("VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES", "get_validation_review_quick_check_max_retries", "2", "0", 0),

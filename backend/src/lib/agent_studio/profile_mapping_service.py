@@ -50,7 +50,7 @@ class ReusableCapability:
 
 def capability_catalog(
     registries: Iterable[DomainPackValidationRegistry] | None = None,
-    *, active_group_ids: Iterable[str] = (), user_id: int | None = None, references=(),
+    *, active_group_ids: Iterable[str] = (), user_id: int | None = None, references=(), db=None,
 ) -> list[ReusableCapability]:
     """Inspect opted-in declarations, reusing package identity and authorization."""
     from src.lib.config.agent_loader import get_agent_definition_for_package
@@ -91,7 +91,7 @@ def capability_catalog(
             results.append(capability)
     from src.lib.agent_studio.custom_profile_validators import custom_validator_capabilities
     results.extend(custom_validator_capabilities(results, user_id=user_id,
-                   active_group_ids=groups, references=references))
+                   active_group_ids=groups, references=references, db=db))
     counts: dict[str, int] = {}
     for capability in results:
         counts[capability.key()] = counts.get(capability.key(), 0) + 1

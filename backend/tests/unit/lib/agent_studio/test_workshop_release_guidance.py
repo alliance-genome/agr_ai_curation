@@ -208,21 +208,26 @@ def test_review_guidance_explains_rechecks_and_how_review_ends():
     assert "a time or spending limit" not in guide
 
 
-def test_review_guidance_says_the_quick_check_only_logs():
+def test_review_guidance_describes_strict_skip_and_shadow_quick_check_modes():
     guide = _alliance_guide("review_history")
     for phrase in (
-        "Quick check beside review: when the server setting is shadow",
+        "Quick check beside review: the server setting VALIDATION_REVIEW_QUICK_CHECK_MODE supports strict_skip (default), shadow, and off",
         "with the records in forward and in reversed order",
         "question set v6-shadow",
-        "under three candidate rules as the trace event review_quick_check.shadow",
-        "TraceReview groups under review_quick_check",
-        "It is logging only: the supervisor still reviews every record",
-        "Never present its probabilities or would-be routes as review decisions",
+        "TraceReview groups these events under review_quick_check",
+        "In strict_skip mode (trace event review_quick_check.strict_skip)",
+        "actor validation_review.quick_check:gpt-6-luna",
+        "never auto-removed and stay for the supervisor reviewer",
+        "In shadow mode (trace event review_quick_check.shadow), it is logging only: the supervisor still reviews every record",
+        "never present shadow probabilities or would-be routes as review decisions",
         "With the setting off there is no such event",
     ):
         assert phrase in guide
     workflow = _alliance_guide("trace_investigation")
-    assert "A `review_quick_check.shadow` event is logging only; read studio guide topic `review_history`" in workflow
+    assert (
+        "A `review_quick_check.shadow` event is logging only, while `review_quick_check.strict_skip` "
+        "actively auto-accepts eligible records before supervisor review; read studio guide topic `review_history` before mentioning either."
+    ) in workflow
 
 
 def test_review_guidance_attributes_each_retirement_from_the_stored_origin():

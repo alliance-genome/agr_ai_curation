@@ -518,8 +518,11 @@ async def test_mode_off_makes_no_call(decisions, captured, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_default_mode_is_off(decisions, captured, monkeypatch):
+async def test_default_mode_is_strict_skip_and_does_not_fire_shadow_observer(decisions, captured, monkeypatch):
+    from src.lib.openai_agents.config import get_validation_review_quick_check_mode
+
     monkeypatch.delenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", raising=False)
+    assert get_validation_review_quick_check_mode() == "strict_skip"
     with quick_check.review_scope(QUESTION, _source()):
         quick_check.packet_pinned(_context(), PAGE)
         await _drain()
@@ -977,3 +980,596 @@ def test_an_evidence_line_names_only_the_page_and_section_it_has(page, section, 
 
     assert line == f"  evidence {shown}"
     assert "None" not in line
+
+
+def _strict_skip_packet(validators=False):
+    packet = _packet(validators=validators)
+    handles = {}
+    for record in packet["records"]:
+        for entry in record.get("review") or []:
+            if "handle" in entry:
+                handles[entry["handle"]] = {
+                    "record": record["record"],
+                    "target_id": record.get("target_id"),
+                    "decision_unit_id": record.get("target_id"),
+                    "expected_version": 0,
+                    "extraction_ref": "baseline-sha",
+                }
+    packet["handles"] = handles
+    packet["ready"] = False
+    return packet
+
+
+@pytest.mark.parametrize(
+    "item,expected_reason",
+    [
+        ({"record": None, "review": [{"review": "record", "handle": "D1"}]}, "not_top_level"),
+        ({"record": "R1", "source_unavailable": "conflict", "review": [{"review": "record", "handle": "D1"}]},
+         "source_unavailable"),
+        ({"record": "R1", "role": "supporting_reference", "review": [{"review": "record", "handle": "D1"}]},
+         "sub_record"),
+        ({"record": "R1", "role": "curatable_unit", "review": []}, "no_review_items"),
+        ({"record": "R1", "role": "curatable_unit", "review": [{"review": "waiting", "codes": ["execution_pending"]}]},
+         "waiting"),
+        ({"record": "R1", "role": "curatable_unit", "review": [{"review": "uncertain_outcome", "handle": "D1"}]},
+         "uncertain_outcome"),
+        ({"record": "R1", "role": "curatable_unit", "review": [{"review": "optional_input_absent", "handle": "D1"}]},
+         "optional_input_absent"),
+        ({"record": "R1", "role": "curatable_unit", "review": [{"review": "lookup_not_supported", "handle": "D1"}]},
+         "lookup_not_supported"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "status": "resolved", "handles": {"a": "D1", "b": "D2"}}]},
+         "multi_component_handles"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "record", "handle": "D1", "earlier_decision": "accept"}]},
+         "earlier_decision"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "record", "handle": "D1", "earlier_decisions": {"a": "accept"}}]},
+         "earlier_decision"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "handle": "D1", "status": "resolved", "outcome": "failed"}]},
+         "incomplete_validator_outcome"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "handle": "D1", "status": "failed"}]},
+         "unanswered_validator"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "handle": "D1", "status": None}]},
+         "unanswered_validator"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "handle": "D1", "status": "not_validated"}]},
+         "unanswered_validator"),
+        ({"record": "R1", "role": "curatable_unit",
+          "review": [{"review": "validator_answer", "handle": "D1", "status": "no_completion"}]},
+         "unanswered_validator"),
+    ],
+)
+def test_strict_skip_structural_guards_block_ineligible_records(item, expected_reason):
+    handles, reason = quick_check._strict_skip_handles(item, {"D1": {}, "D2": {}})
+    assert handles == [] and reason == expected_reason
+
+
+def test_strict_skip_structural_guards_block_prior_version_and_duplicate_decision_unit():
+    prior_item = {"record": "R1", "role": "curatable_unit", "review": [{"review": "record", "handle": "D1"}]}
+    handles, reason = quick_check._strict_skip_handles(
+        prior_item, {"D1": {"decision_unit_id": "u1", "expected_version": 1}}
+    )
+    assert handles == [] and reason == "prior_decision_version"
+
+    dup_item = {
+        "record": "R1",
+        "role": "curatable_unit",
+        "review": [
+            {"review": "validator_answer", "handle": "D1", "status": "resolved"},
+            {"review": "validator_answer", "handle": "D2", "status": "resolved"},
+        ],
+    }
+    handles, reason = quick_check._strict_skip_handles(
+        dup_item,
+        {
+            "D1": {"decision_unit_id": "u1", "expected_version": 0},
+            "D2": {"decision_unit_id": "u1", "expected_version": 0},
+        },
+    )
+    assert handles == [] and reason == "duplicate_decision_unit"
+
+
+def test_strict_skip_structural_guards_allow_clean_record_and_completed_validators():
+    item = {
+        "record": "R1",
+        "role": "curatable_unit",
+        "review": [
+            {"review": "record", "handle": "D1"},
+            {"review": "validator_answer", "handle": "D2", "status": "resolved"},
+        ],
+    }
+    handles, reason = quick_check._strict_skip_handles(
+        item,
+        {
+            "D1": {"decision_unit_id": "u1", "expected_version": 0},
+            "D2": {"decision_unit_id": "u2", "expected_version": 0},
+        },
+    )
+    assert handles == ["D1", "D2"] and reason is None
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_auto_accepts_all_eligible_records_and_skips_reviewer(
+    decisions, captured, monkeypatch, caplog
+):
+    from src.lib.validation_review import admission, decisions as review_decisions, reads
+
+    caplog.set_level(logging.INFO, logger=quick_check.__name__)
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+    recorded = []
+
+    def fake_record(context, *, checkpoint_request, operation_id, packet_id, packet_decisions):
+        recorded.append((context, checkpoint_request, operation_id, packet_id, packet_decisions))
+        return {"decision_id": "dec-strict-1", "ready": True, "applied": []}
+
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", fake_record)
+    ready_status = {"episode_id": "episode-1", "state": "complete", "ready": True}
+    monkeypatch.setattr(admission, "status", lambda *a: ready_status)
+    advance = AsyncMock()
+    checkpoint = Mock(return_value="checkpoint-req")
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=checkpoint,
+        advance_work=advance,
+    )
+
+    assert outcome == {"output": None, "review": ready_status}
+    advance.assert_awaited_once()
+    checkpoint.assert_called_once()
+    assert len(recorded) == 1
+    actor_ctx, ckpt_req, op_id, pkt_id, pkt_decisions = recorded[0]
+    assert actor_ctx.actor_id == f"validation_review.quick_check:{quick_check.MODEL}"
+    assert actor_ctx.actor_type == "agent"
+    assert ckpt_req == "checkpoint-req"
+    assert op_id == "quick-check-strict-skip:packet-1"
+    assert pkt_id == "packet-1"
+    assert pkt_decisions == [
+        {"handle": f"D{i}", "action": "accept", "reason": None, "absence_assessment": None, "unresolved_fields": None}
+        for i in range(1, 7)
+    ]
+    [event] = captured.events
+    assert event["event_type"] == "review_quick_check.strict_skip"
+    payload = event["output_summary"]
+    assert payload["mode"] == "strict_skip"
+    assert payload["status"] == "completed"
+    assert payload["auto_accepted_record_count"] == 6
+    assert payload["auto_accepted_handle_count"] == 6
+    assert payload["skipped_reviewer"] is True
+    assert payload["decision_id"] == "dec-strict-1"
+    assert all(row["applied_route"] == "skip" for row in payload["records"])
+    assert captured.reports == []
+    [line] = [rec for rec in caplog.records if getattr(rec, "event", None) == "review_quick_check"]
+    logged = json.dumps(event, default=str) + json.dumps(line.quick_check, default=str)
+    for secret in [QUESTION, *[item["verified_quote"] for item in packet["evidence"].values() if "verified_quote" in item]]:
+        assert secret not in logged
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_never_auto_removes_and_respects_structural_blocks(decisions, captured, monkeypatch):
+    from src.lib.validation_review import admission, decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    # R4 has an optional_input_absent entry -> blocked even when Luna says skip.
+    packet["records"][3]["review"].append({"review": "optional_input_absent", "handle": "D9"})
+    packet["handles"]["D9"] = {"record": "R4", "target_id": "t4", "decision_unit_id": "t4", "expected_version": 0}
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+
+    # R1: skip; R2: remove (must NOT auto-remove -> stays for sol); R3: sol; R4: skip (blocked); R5, R6: skip.
+    def custom_answers(body):
+        is_forward = body["prompt_cache_key"].endswith(":forward")
+        # Forward labels R1..R6 map to R1..R6; reversed labels R1..R6 map to R6..R1.
+        r2_label = "R2" if is_forward else "R5"
+        r3_label = "R3" if is_forward else "R4"
+        overrides = {
+            f"scope_lenient__{r2_label}": 0.05,
+            f"choice3__{r2_label}": 0.05,
+            f"scope_lenient__{r3_label}": 0.6,
+            f"choice3__{r3_label}": 0.4,
+        }
+        return {"answers": _answers(body["questions"], overrides=overrides),
+                "usage": {"input_tokens": 1000, "output_tokens": 0}}
+
+    decisions.respond = custom_answers
+    recorded = []
+    monkeypatch.setattr(review_decisions, "record_packet_decisions",
+                        lambda *a, **kw: recorded.append(kw["packet_decisions"]) or {"decision_id": "dec-part"})
+    monkeypatch.setattr(admission, "status", lambda *a: {"episode_id": "episode-1", "state": "pending", "ready": False})
+    advance = AsyncMock()
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(return_value="ckpt"),
+        advance_work=advance,
+    )
+
+    assert outcome is None
+    advance.assert_awaited_once()
+    assert [item["handle"] for item in recorded[0]] == ["D1", "D5", "D6"]
+    assert all(item["action"] == "accept" and item["reason"] is None for item in recorded[0])
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["auto_accepted_record_count"] == 3
+    assert payload["auto_accepted_handle_count"] == 3
+    assert payload["skipped_reviewer"] is False
+    assert payload["decision_id"] == "dec-part"
+    rows = {row["record"]: row for row in payload["records"]}
+    assert rows["R1"]["applied_route"] == "skip"
+    assert rows["R2"]["routes"]["strict"] == "remove" and rows["R2"]["applied_route"] == "sol"
+    assert rows["R3"]["routes"]["strict"] == "sol" and rows["R3"]["applied_route"] == "sol"
+    assert rows["R4"]["routes"]["strict"] == "skip" and rows["R4"]["applied_route"] == "sol"
+    assert rows["R4"]["skip_blocked_reason"] == "optional_input_absent"
+    assert rows["R5"]["applied_route"] == "skip" and rows["R6"]["applied_route"] == "skip"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["provider_error", "commit_error", "missing_credentials"])
+async def test_strict_skip_fails_open_on_operational_errors(failure_mode, decisions, captured, monkeypatch):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+    if failure_mode == "provider_error":
+        decisions.respond = lambda body: httpx2.Response(503, json={"error": {"message": "down"}})
+    elif failure_mode == "commit_error":
+        monkeypatch.setattr(review_decisions, "record_packet_decisions", Mock(side_effect=RuntimeError("db conflict")))
+    else:
+        monkeypatch.setattr(quick_check, "_decisions_client", Mock(side_effect=quick_check.QuickCheckUnavailable("no key")))
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(return_value="ckpt"),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    [event] = captured.events
+    assert event["event_type"] == "review_quick_check.strict_skip"
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["skipped_reviewer"] is False
+    assert payload["decision_id"] is None
+    if "records" in payload:
+        assert all(row["applied_route"] == "sol" for row in payload["records"])
+    assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_factory", [
+    lambda: asyncio.CancelledError(),
+    lambda: __import__(
+        "src.lib.openai_agents.paper_run_budget", fromlist=["PaperRunBudgetExceededError"]
+    ).PaperRunBudgetExceededError(limit_type="wall_clock", limit=60.0, observed=61.0, run_kind="flow"),
+])
+async def test_strict_skip_propagates_cancellation_and_paper_run_budget_without_sentry_report(
+    exc_factory, captured, monkeypatch
+):
+    from src.lib.validation_review import reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+
+    class _FailingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise exc_factory()
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _FailingClient)
+
+    with pytest.raises(type(exc_factory())):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(),
+            advance_work=AsyncMock(),
+        )
+    assert captured.reports == [] and captured.events == []
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_noops_when_pin_returns_none_or_mode_not_strict_skip(decisions, captured, monkeypatch):
+    from src.lib.validation_review import reads
+
+    pin = Mock(return_value=None)
+    monkeypatch.setattr(reads, "pin_review_packet", pin)
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "off")
+    assert await quick_check.apply_strict_skip(
+        _context(), curator_request=QUESTION, record=_source(), checkpoint_provider=Mock(), advance_work=AsyncMock()
+    ) is None
+    pin.assert_not_called()
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    assert await quick_check.apply_strict_skip(
+        _context(), curator_request=QUESTION, record=_source(), checkpoint_provider=Mock(), advance_work=AsyncMock()
+    ) is None
+    pin.assert_called_once()
+    assert decisions.requests == [] and captured.events == []
+
+
+@pytest.mark.asyncio
+async def test_chat_review_skips_reviewer_phase_when_strict_skip_completes_episode(monkeypatch):
+    from src.lib.validation_review import chat
+    from src.lib.validation_review.chat import ChatReview
+
+    review = ChatReview("owner", "document", "session", "turn", None, (), QUESTION)
+    record = SimpleNamespace(extraction_result_id="source", metadata={"execution_context": {"source_kind": "chat"}})
+    context = SimpleNamespace(episode_id="episode", history_scope=SCOPE, actor_id="supervisor")
+    monkeypatch.setattr(review, "context", lambda _: context)
+    monkeypatch.setattr(review, "saved_review_outcome", lambda _: None)
+    monkeypatch.setattr(review, "reference", lambda _: dict(artifact_id="artifact", episode_id="episode", plan_ref="plan"))
+    monkeypatch.setattr(review, "review_request", lambda _: QUESTION)
+    adapter = SimpleNamespace(initial=AsyncMock(), advance=AsyncMock())
+    monkeypatch.setattr(chat, "ValidatorAdapter", lambda *a, **kw: adapter)
+    monkeypatch.setattr(review, "extractor_adapter",
+                        lambda *a: SimpleNamespace(request=None, check_followup=None, receipt={"agent_key": "saved", "contract": None}))
+    create_phase = Mock(side_effect=AssertionError("reviewer phase must not be created when strict_skip completes review"))
+    run_reviewer = AsyncMock(side_effect=AssertionError("reviewer must not run when strict_skip completes review"))
+    monkeypatch.setattr(chat.reviewer, "create_supervisor_phase", create_phase)
+    monkeypatch.setattr(chat.reviewer, "run", run_reviewer)
+    expected = {"output": None, "review": {"episode_id": "episode", "state": "complete", "ready": True}}
+    monkeypatch.setattr(quick_check, "apply_strict_skip", AsyncMock(return_value=expected))
+
+    assert await review.review_result(record) == expected
+    create_phase.assert_not_called()
+    run_reviewer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_does_not_swallow_post_commit_advance_work_error(decisions, captured, monkeypatch):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+    monkeypatch.setattr(
+        review_decisions,
+        "record_packet_decisions",
+        lambda *a, **kw: {"decision_id": "dec-committed", "ready": False, "applied": []},
+    )
+    advance = AsyncMock(side_effect=TimeoutError("wave-2 deadline"))
+
+    with pytest.raises(TimeoutError, match="wave-2 deadline"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(return_value="ckpt"),
+            advance_work=advance,
+        )
+
+    assert captured.reports == []
+    [event] = captured.events
+    assert event["event_type"] == "review_quick_check.strict_skip"
+    assert event["output_summary"]["decision_id"] == "dec-committed"
+    assert event["output_summary"]["skipped_reviewer"] is False
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_is_bypassed_when_benchmark_route_plan_is_active(decisions, captured, monkeypatch):
+    from src.lib.validation_review import reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    monkeypatch.setattr("src.lib.openai_agents.benchmark_routing.benchmark_route_plan_active", lambda: True)
+    pin = Mock(side_effect=AssertionError("pin_review_packet must not run during benchmark route"))
+    monkeypatch.setattr(reads, "pin_review_packet", pin)
+
+    assert await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    ) is None
+    pin.assert_not_called()
+    assert decisions.requests == [] and captured.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", [2.0, True, -0.1, float("nan"), float("inf")])
+@pytest.mark.parametrize("kind", ["predicate", "choice"])
+async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilities(
+    bad_value, kind, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+    record_spy = Mock(side_effect=AssertionError("must not auto-accept with invalid probabilities"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    class _BadProbClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, path, *, cast_to, body):
+            answers = _answers(body["questions"])
+            for answer in answers:
+                if kind == "predicate" and answer["type"] == "predicate" and answer["name"].startswith("scope_lenient__"):
+                    answer["probability"] = bad_value
+                    break
+                if kind == "choice" and answer["type"] == "choice":
+                    answer["probabilities"][0]["probability"] = bad_value
+                    break
+            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _BadProbClient)
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    record_spy.assert_not_called()
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["error"] == {"type": "QuickCheckResponseError"}
+    assert payload["routes"]["strict"]["skip"] == 0
+    assert all(row["applied_route"] == "sol" for row in payload["records"])
+    assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dup_kind", ["question_name", "choice_value"])
+async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
+    dup_kind, captured, monkeypatch
+):
+    from src.lib.validation_review import decisions as review_decisions, reads
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
+    record_spy = Mock(side_effect=AssertionError("must not auto-accept with duplicate entries"))
+    monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
+
+    class _DupClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, path, *, cast_to, body):
+            answers = _answers(body["questions"])
+            if dup_kind == "question_name":
+                # A refusal followed by a favorable answer for the same question name must fail.
+                target_name = next(a["name"] for a in answers if a["name"].startswith("scope_lenient__"))
+                answers.insert(0, {"type": "refusal", "name": target_name})
+            else:
+                # Duplicate "accept" probability entry within one choice answer must fail.
+                choice_answer = next(a for a in answers if a["type"] == "choice")
+                choice_answer["probabilities"].insert(0, {"value": "accept", "probability": 0.05})
+            return {"answers": answers, "usage": {"input_tokens": 500, "output_tokens": 0}}
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _DupClient)
+
+    outcome = await quick_check.apply_strict_skip(
+        _context(),
+        curator_request=QUESTION,
+        record=_source(),
+        checkpoint_provider=Mock(),
+        advance_work=AsyncMock(),
+    )
+
+    assert outcome is None
+    record_spy.assert_not_called()
+    [event] = captured.events
+    payload = event["output_summary"]
+    assert payload["status"] == "failed"
+    assert payload["error"] == {"type": "QuickCheckResponseError"}
+    assert payload["routes"]["strict"]["skip"] == 0
+    assert len(captured.reports) == 1
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_propagates_episode_deadline_expiry_as_review_stopped(captured, monkeypatch):
+    from datetime import timedelta
+    from src.lib.validation_review import admission, reads
+    from src.lib.validation_review.admission import ReviewStopped
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    # 0.02s remaining episode deadline.
+    monkeypatch.setattr(
+        reads,
+        "pin_review_packet",
+        lambda *a, **kw: ("packet-1", copy.deepcopy(packet), admission.now() + timedelta(seconds=0.02)),
+    )
+
+    class _SlowClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _SlowClient)
+
+    with pytest.raises(ReviewStopped, match="expired"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(),
+            advance_work=AsyncMock(),
+        )
+
+    assert captured.reports == []
+    assert captured.events == []
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_expired_before_dispatch_makes_zero_provider_calls(captured, monkeypatch):
+    from datetime import timedelta
+    from src.lib.validation_review import admission, reads
+    from src.lib.validation_review.admission import ReviewStopped
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    # Episode deadline already elapsed before dispatch (e.g., slow packet preparation).
+    monkeypatch.setattr(
+        reads,
+        "pin_review_packet",
+        lambda *a, **kw: ("packet-1", copy.deepcopy(packet), admission.now() - timedelta(seconds=2)),
+    )
+
+    post_calls = []
+
+    class _NoCallClient:
+        async def __aenter__(self):
+            post_calls.append("enter")
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            post_calls.append("post")
+            raise AssertionError("Luna provider must not be called after episode expiry")
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _NoCallClient)
+
+    with pytest.raises(ReviewStopped, match="expired"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(),
+            advance_work=AsyncMock(),
+        )
+
+    assert post_calls == []
+    assert captured.reports == []
+    assert captured.events == []
