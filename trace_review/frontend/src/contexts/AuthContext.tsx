@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useCallback, useContext, useState, useEffect, ReactNode } from 'react';
 
 /**
  * User data from Cognito token
@@ -75,7 +75,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
    *
    * In DEV MODE: Skips API call and maintains mock user state
    */
-  const checkAuthStatus = async (): Promise<void> => {
+  const checkAuthStatus = useCallback(async (): Promise<void> => {
     // DEV MODE BYPASS: Don't call backend, just keep mock user
     if (devMode) {
       console.log('[AuthContext] DEV MODE: Skipping auth check, using mock user');
@@ -118,7 +118,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [devMode]);
 
   /**
    * Token refresh logic: Periodically check authentication status
@@ -138,14 +138,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     return () => {
       clearInterval(refreshInterval);
     };
-  }, [isAuthenticated, devMode]);
+  }, [isAuthenticated, devMode, checkAuthStatus]);
 
   /**
    * Initialize auth state on mount
    */
   useEffect(() => {
     checkAuthStatus();
-  }, []);
+  }, [checkAuthStatus]);
 
   /**
    * Login: Redirect to backend auth endpoint

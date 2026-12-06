@@ -32,13 +32,13 @@ interface ToolCallsViewProps {
 // Component for displaying formatted arguments
 function FormattedArguments({ args }: { args: any }) {
   if (!args || typeof args !== 'object') {
-    return <Typography variant="body2" color="text.secondary" fontStyle="italic">No arguments</Typography>;
+    return <Typography variant="body2" color="textSecondary" sx={{ fontStyle: 'italic' }}>No arguments</Typography>;
   }
 
   const entries = Object.entries(args).filter(([key]) => key !== 'raw');
 
   if (entries.length === 0) {
-    return <Typography variant="body2" color="text.secondary" fontStyle="italic">No arguments</Typography>;
+    return <Typography variant="body2" color="textSecondary" sx={{ fontStyle: 'italic' }}>No arguments</Typography>;
   }
 
   return (
@@ -289,7 +289,7 @@ function FormattedToolResult({ result, resultLength }: { result: ToolResultParse
   const [showRaw, setShowRaw] = useState(false);
 
   if (!result) {
-    return <Typography variant="body2" color="text.secondary" fontStyle="italic">No result captured</Typography>;
+    return <Typography variant="body2" color="textSecondary" sx={{ fontStyle: 'italic' }}>No result captured</Typography>;
   }
 
   const { summary, parsed, raw, parse_status } = result;
@@ -348,7 +348,7 @@ function FormattedToolResult({ result, resultLength }: { result: ToolResultParse
             </Tooltip>
           )}
         </Box>
-        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+        <Typography variant="caption" color="textSecondary" sx={{ display: 'block', mt: 0.5 }}>
           {resultLength.toLocaleString()} chars total
         </Typography>
       </Box>
@@ -500,7 +500,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
       {/* Unique tools summary */}
       {data.unique_tools.length > 0 && (
         <Box sx={{ mb: 3, display: 'flex', gap: 1, flexWrap: 'wrap' }}>
-          <Typography variant="body2" color="text.secondary" sx={{ mr: 1 }}>
+          <Typography variant="body2" color="textSecondary" sx={{ mr: 1 }}>
             Tools used:
           </Typography>
           {data.unique_tools.map(tool => (
@@ -511,7 +511,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
 
       {domainEnvelopeCalls.length > 0 && (
         <Box sx={{ mb: 3, display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Typography variant="body2" color="text.secondary" sx={{ mr: 1 }}>
+          <Typography variant="body2" color="textSecondary" sx={{ mr: 1 }}>
             Domain-envelope calls:
           </Typography>
           <Chip label={`${domainEnvelopeCalls.length} calls`} size="small" color="info" />
@@ -523,7 +523,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
 
       {data.tool_calls.length === 0 ? (
         <Paper sx={{ p: 3 }}>
-          <Typography color="text.secondary" fontStyle="italic">
+          <Typography color="textSecondary" sx={{ fontStyle: 'italic' }}>
             No tool calls found in this trace
           </Typography>
         </Paper>
@@ -536,11 +536,12 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
               onChange={handlePanelChange(call.id)}
             >
               <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1, flexWrap: 'wrap' }}>
-                  <Typography variant="body2" color="text.secondary" sx={{ minWidth: '30px' }}>
+                <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 2, flex: 1, flexWrap: 'wrap' }}>
+                  <Typography component="span" variant="body2" color="textSecondary" sx={{ minWidth: '30px' }}>
                     #{index + 1}
                   </Typography>
                   <Chip
+                    component="span"
                     label={call.name}
                     size="small"
                     color="primary"
@@ -548,6 +549,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
                   />
                   {call.model && call.model !== 'N/A' && (
                     <Chip
+                      component="span"
                       label={call.model}
                       size="small"
                       variant="outlined"
@@ -557,6 +559,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
                   )}
                   {call.duration && call.duration !== 'N/A' && (
                     <Chip
+                      component="span"
                       label={call.duration}
                       size="small"
                       variant="outlined"
@@ -565,6 +568,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
                   )}
                   {call.status && call.status !== 'N/A' && (
                     <Chip
+                      component="span"
                       label={call.status}
                       size="small"
                       color={getStatusColor(call.status)}
@@ -572,6 +576,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
                   )}
                   {hasDomainEnvelopeSignals(call.domain_envelope) && (
                     <Chip
+                      component="span"
                       label="Domain envelope"
                       size="small"
                       color="info"
@@ -591,32 +596,32 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
 
                   {/* Metadata row */}
                   <Grid container spacing={3}>
-                    <Grid item xs={12} sm={6} md={3}>
-                      <Typography variant="caption" color="text.secondary">Timestamp</Typography>
+                    <Grid size={{ xs: 12, sm: 6, md: 3 }}>
+                      <Typography variant="caption" color="textSecondary">Timestamp</Typography>
                       <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                         {call.time ? new Date(call.time).toLocaleString() : 'N/A'}
                       </Typography>
                     </Grid>
                     {call.duration && call.duration !== 'N/A' && (
-                      <Grid item xs={6} sm={3} md={2}>
-                        <Typography variant="caption" color="text.secondary">Duration</Typography>
+                      <Grid size={{ xs: 6, sm: 3, md: 2 }}>
+                        <Typography variant="caption" color="textSecondary">Duration</Typography>
                         <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 600 }}>
                           {call.duration}
                         </Typography>
                       </Grid>
                     )}
                     {call.model && call.model !== 'N/A' && (
-                      <Grid item xs={6} sm={3} md={2}>
-                        <Typography variant="caption" color="text.secondary">Model</Typography>
+                      <Grid size={{ xs: 6, sm: 3, md: 2 }}>
+                        <Typography variant="caption" color="textSecondary">Model</Typography>
                         <Typography variant="body2" sx={{ fontFamily: 'monospace', color: 'secondary.main' }}>
                           {call.model}
                         </Typography>
                       </Grid>
                     )}
                     {call.status && call.status !== 'N/A' && (
-                      <Grid item xs={6} sm={3} md={2}>
+                      <Grid size={{ xs: 6, sm: 3, md: 2 }}>
                         <Box>
-                          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                          <Typography variant="caption" color="textSecondary" sx={{ display: 'block', mb: 0.5 }}>
                             Status
                           </Typography>
                           <Chip
@@ -629,16 +634,16 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
                     )}
                     {/* Only show URL/status_code if there are external calls */}
                     {hasExternalCalls && call.url && call.url !== 'N/A' && (
-                      <Grid item xs={12}>
-                        <Typography variant="caption" color="text.secondary">URL</Typography>
+                      <Grid size={12}>
+                        <Typography variant="caption" color="textSecondary">URL</Typography>
                         <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
                           {call.url}
                         </Typography>
                       </Grid>
                     )}
                     {hasExternalCalls && call.status_code && call.status_code !== 'N/A' && (
-                      <Grid item xs={6} sm={3} md={2}>
-                        <Typography variant="caption" color="text.secondary">HTTP Status</Typography>
+                      <Grid size={{ xs: 6, sm: 3, md: 2 }}>
+                        <Typography variant="caption" color="textSecondary">HTTP Status</Typography>
                         <Typography variant="body2">{call.status_code}</Typography>
                       </Grid>
                     )}
@@ -700,7 +705,7 @@ export function ToolCallsView({ data }: ToolCallsViewProps) {
 
                   {/* Observation ID */}
                   <Box sx={{ mt: 1 }}>
-                    <Typography variant="caption" color="text.secondary">
+                    <Typography variant="caption" color="textSecondary">
                       Observation ID: <code style={{ fontSize: '0.75rem' }}>{call.id}</code>
                     </Typography>
                   </Box>

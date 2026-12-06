@@ -109,7 +109,7 @@ class TraceReviewAppErrorBoundary extends Component<
               <Typography variant="body2" sx={{ mb: 1 }}>
                 An unexpected startup error occurred.
               </Typography>
-              <Typography variant="body2" color="text.secondary">
+              <Typography variant="body2" color="textSecondary">
                 {this.state.error.message}
               </Typography>
             </Alert>
@@ -418,10 +418,12 @@ function ProtectedContent({ themeMode, onThemeModeChange }: ProtectedContentProp
                 >
                   <ListItemText
                     primary={view.label}
-                    primaryTypographyProps={{
-                      sx: {
-                        color: isDisabled ? 'text.secondary' : isSelected ? 'primary.main' : 'text.secondary',
-                        fontWeight: isSelected ? 600 : 400,
+                    slotProps={{
+                      primary: {
+                        sx: {
+                          color: isDisabled || !isSelected ? 'text.secondary' : 'primary.main',
+                          fontWeight: isSelected ? 600 : 400,
+                        },
                       },
                     }}
                   />

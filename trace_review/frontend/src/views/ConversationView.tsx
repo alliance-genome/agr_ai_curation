@@ -156,25 +156,25 @@ export function ConversationView({ data }: ConversationViewProps) {
 
       {/* Metadata */}
       <Box sx={{ mt: 3 }}>
-        <Typography variant="subtitle2" color="text.secondary" gutterBottom>
+        <Typography variant="subtitle2" color="textSecondary" gutterBottom>
           Trace Metadata
         </Typography>
         <Paper sx={{ p: 2 }}>
           <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
             <Box>
-              <Typography variant="caption" color="text.secondary">Trace Name</Typography>
+              <Typography variant="caption" color="textSecondary">Trace Name</Typography>
               <Typography variant="body2" sx={{ fontWeight: 500 }}>
                 {data.trace_name || 'N/A'}
               </Typography>
             </Box>
             <Box>
-              <Typography variant="caption" color="text.secondary">Session ID</Typography>
+              <Typography variant="caption" color="textSecondary">Session ID</Typography>
               <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                 {data.session_id || 'N/A'}
               </Typography>
             </Box>
             <Box>
-              <Typography variant="caption" color="text.secondary">Timestamp</Typography>
+              <Typography variant="caption" color="textSecondary">Timestamp</Typography>
               <Typography variant="body2">
                 {data.timestamp ? new Date(data.timestamp).toLocaleString() : 'N/A'}
               </Typography>

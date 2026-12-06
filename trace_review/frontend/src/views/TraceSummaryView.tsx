@@ -37,7 +37,7 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
       {/* Errors Alert */}
       {data.has_errors && data.errors.length > 0 && (
         <Alert severity="error" sx={{ mb: 3 }}>
-          <Typography variant="subtitle2" fontWeight="bold" gutterBottom>
+          <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }} gutterBottom>
             {data.errors.length} Error(s) Detected
           </Typography>
           {data.errors.map((error, index) => (
@@ -57,7 +57,7 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
           <Typography variant="h6">Query & Response</Typography>
         </Box>
         <Box sx={{ mb: 2 }}>
-          <Typography color="text.secondary" variant="body2" gutterBottom>Query</Typography>
+          <Typography color="textSecondary" variant="body2" gutterBottom>Query</Typography>
           <Paper
             sx={(theme) => ({
               p: 2,
@@ -72,7 +72,7 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
         {(data.response_preview) && (
           <Box>
             <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 1 }}>
-              <Typography color="text.secondary" variant="body2">Response Preview</Typography>
+              <Typography color="textSecondary" variant="body2">Response Preview</Typography>
               {data.response_length && data.response_length > 0 && (
                 <Chip
                   label={`${data.response_length.toLocaleString()} chars`}
@@ -102,7 +102,7 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
       {/* Stats Grid */}
       <Grid container spacing={2} sx={{ mb: 3 }}>
         {/* Timing Card */}
-        <Grid item xs={12} md={4}>
+        <Grid size={{ xs: 12, md: 4 }}>
           <Card>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
@@ -111,11 +111,11 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
               </Box>
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <Box>
-                  <Typography color="text.secondary" variant="body2">Total Latency</Typography>
+                  <Typography color="textSecondary" variant="body2">Total Latency</Typography>
                   <Typography variant="h6">{data.timing.total_latency_seconds?.toFixed(2) || 0}s</Typography>
                 </Box>
                 <Box>
-                  <Typography color="text.secondary" variant="body2">Started</Typography>
+                  <Typography color="textSecondary" variant="body2">Started</Typography>
                   <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                     {new Date(data.timing.created_at).toLocaleString()}
                   </Typography>
@@ -126,17 +126,17 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
         </Grid>
 
         {/* Cost Card */}
-        <Grid item xs={12} md={4}>
+        <Grid size={{ xs: 12, md: 4 }}>
           <Card>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
                 <AttachMoneyIcon color="success" />
                 <Typography variant="h6">Cost</Typography>
               </Box>
-              <Typography variant="h4" color="success.main">
+              <Typography variant="h4" color="success">
                 {formatCost(data.cost.total_cost)}
               </Typography>
-              <Typography color="text.secondary" variant="body2">
+              <Typography color="textSecondary" variant="body2">
                 {data.cost.currency}
               </Typography>
             </CardContent>
@@ -144,25 +144,25 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
         </Grid>
 
         {/* Generations Card */}
-        <Grid item xs={12} md={4}>
+        <Grid size={{ xs: 12, md: 4 }}>
           <Card>
             <CardContent>
               <Typography variant="h6" gutterBottom>Generation Stats</Typography>
               <Grid container spacing={1}>
-                <Grid item xs={6}>
-                  <Typography color="text.secondary" variant="body2">Generations</Typography>
+                <Grid size={6}>
+                  <Typography color="textSecondary" variant="body2">Generations</Typography>
                   <Typography variant="h6">{data.generation_stats.total_generations}</Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography color="text.secondary" variant="body2">Total Tokens</Typography>
+                <Grid size={6}>
+                  <Typography color="textSecondary" variant="body2">Total Tokens</Typography>
                   <Typography variant="h6">{formatTokens(data.generation_stats.total_tokens)}</Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography color="text.secondary" variant="body2">Prompt</Typography>
+                <Grid size={6}>
+                  <Typography color="textSecondary" variant="body2">Prompt</Typography>
                   <Typography variant="body1">{formatTokens(data.generation_stats.total_prompt_tokens)}</Typography>
                 </Grid>
-                <Grid item xs={6}>
-                  <Typography color="text.secondary" variant="body2">Completion</Typography>
+                <Grid size={6}>
+                  <Typography color="textSecondary" variant="body2">Completion</Typography>
                   <Typography variant="body1">{formatTokens(data.generation_stats.total_completion_tokens)}</Typography>
                 </Grid>
               </Grid>
@@ -223,33 +223,33 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
       <Paper sx={{ p: 2, mb: 3 }}>
         <Typography variant="h6" gutterBottom>Trace Info</Typography>
         <Grid container spacing={2}>
-          <Grid item xs={12} md={6}>
-            <Typography color="text.secondary" variant="body2">Trace ID</Typography>
+          <Grid size={{ xs: 12, md: 6 }}>
+            <Typography color="textSecondary" variant="body2">Trace ID</Typography>
             <Typography variant="body1" sx={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
               {data.trace_info.trace_id}
             </Typography>
           </Grid>
-          <Grid item xs={12} md={6}>
-            <Typography color="text.secondary" variant="body2">Name</Typography>
+          <Grid size={{ xs: 12, md: 6 }}>
+            <Typography color="textSecondary" variant="body2">Name</Typography>
             <Typography variant="body1">{data.trace_info.name || 'N/A'}</Typography>
           </Grid>
           {data.trace_info.session_id && (
-            <Grid item xs={12} md={6}>
-              <Typography color="text.secondary" variant="body2">Session ID</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography color="textSecondary" variant="body2">Session ID</Typography>
               <Typography variant="body1" sx={{ fontFamily: 'monospace' }}>
                 {data.trace_info.session_id}
               </Typography>
             </Grid>
           )}
           {data.trace_info.user_id && (
-            <Grid item xs={12} md={6}>
-              <Typography color="text.secondary" variant="body2">User ID</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography color="textSecondary" variant="body2">User ID</Typography>
               <Typography variant="body1">{data.trace_info.user_id}</Typography>
             </Grid>
           )}
           {data.trace_info.tags.length > 0 && (
-            <Grid item xs={12}>
-              <Typography color="text.secondary" variant="body2" gutterBottom>Tags</Typography>
+            <Grid size={12}>
+              <Typography color="textSecondary" variant="body2" gutterBottom>Tags</Typography>
               <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
                 {data.trace_info.tags.map((tag) => (
                   <Chip key={tag} label={tag} size="small" />
@@ -265,16 +265,16 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
         <Paper sx={{ p: 2, mb: 3 }}>
           <Typography variant="h6" gutterBottom>Agent Info</Typography>
           <Grid container spacing={2}>
-            <Grid item xs={12} md={4}>
-              <Typography color="text.secondary" variant="body2">Supervisor Agent</Typography>
+            <Grid size={{ xs: 12, md: 4 }}>
+              <Typography color="textSecondary" variant="body2">Supervisor Agent</Typography>
               <Typography variant="body1">{data.agent_info.supervisor_agent || 'N/A'}</Typography>
             </Grid>
-            <Grid item xs={12} md={4}>
-              <Typography color="text.secondary" variant="body2">Supervisor Model</Typography>
+            <Grid size={{ xs: 12, md: 4 }}>
+              <Typography color="textSecondary" variant="body2">Supervisor Model</Typography>
               <Typography variant="body1">{data.agent_info.supervisor_model || 'N/A'}</Typography>
             </Grid>
-            <Grid item xs={12} md={4}>
-              <Typography color="text.secondary" variant="body2">Has Document</Typography>
+            <Grid size={{ xs: 12, md: 4 }}>
+              <Typography color="textSecondary" variant="body2">Has Document</Typography>
               <Typography variant="body1">{data.agent_info.has_document ? 'Yes' : 'No'}</Typography>
             </Grid>
           </Grid>
@@ -293,7 +293,7 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
               color="success"
             />
           </Box>
-          <Typography color="text.secondary" variant="body2" gutterBottom>
+          <Typography color="textSecondary" variant="body2" gutterBottom>
             Group-specific rules applied to this session
           </Typography>
           <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1 }}>
@@ -315,14 +315,14 @@ export function TraceSummaryView({ data }: TraceSummaryViewProps) {
         <Paper sx={{ p: 2, mb: 3 }}>
           <Typography variant="h6" gutterBottom>Document</Typography>
           <Grid container spacing={2}>
-            <Grid item xs={12} md={6}>
-              <Typography color="text.secondary" variant="body2">Document ID</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography color="textSecondary" variant="body2">Document ID</Typography>
               <Typography variant="body1" sx={{ fontFamily: 'monospace' }}>
                 {data.document.id}
               </Typography>
             </Grid>
-            <Grid item xs={12} md={6}>
-              <Typography color="text.secondary" variant="body2">Document Name</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography color="textSecondary" variant="body2">Document Name</Typography>
               <Typography variant="body1">{data.document.name}</Typography>
             </Grid>
           </Grid>

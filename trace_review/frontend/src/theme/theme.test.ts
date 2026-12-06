@@ -97,6 +97,7 @@ describe('createTraceReviewTheme', () => {
     expect(theme.palette.mode).toBe('dark');
     expect(theme.palette.primary.main).toBe('#90caf9');
     expect(theme.palette.background.default).toBe('#121212');
+    expect(theme.palette.background.paper).toBe('#1e1e1e');
     expect(theme.palette.text.primary).toBe('#ffffff');
   });
 
@@ -106,6 +107,7 @@ describe('createTraceReviewTheme', () => {
     expect(theme.palette.mode).toBe('light');
     expect(theme.palette.primary.main).toBe('#1565c0');
     expect(theme.palette.background.default).toBe('#f6f8fb');
+    expect(theme.palette.background.paper).toBe('#ffffff');
     expect(theme.palette.text.primary).toBe('#17212b');
   });
 });

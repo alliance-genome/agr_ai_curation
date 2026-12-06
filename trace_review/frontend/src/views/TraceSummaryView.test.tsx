@@ -1,6 +1,10 @@
-import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import { chipClasses } from '@mui/material/Chip';
+import { ThemeProvider } from '@mui/material/styles';
+import { cleanup, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
 
+import { createTraceReviewTheme } from '../theme/theme';
 import { TraceSummaryData } from '../types';
 import { TraceSummaryView } from './TraceSummaryView';
 
@@ -34,12 +38,14 @@ const summary: TraceSummaryData = {
   links: {},
 };
 
+afterEach(cleanup);
+
 describe('TraceSummaryView group context', () => {
   it.each([
     { groups: ['group-alpha'], countLabel: '1 Group Active' },
     { groups: ['group-alpha', 'FB'], countLabel: '2 Groups Active' },
   ])('renders opaque group chips with $countLabel', ({ groups, countLabel }) => {
-    const markup = renderToStaticMarkup(
+    const { container } = render(
       <TraceSummaryView data={{
         ...summary,
         group_context: {
@@ -50,16 +56,14 @@ describe('TraceSummaryView group context', () => {
       }} />,
     );
 
-    expect(markup).toContain('Group Context');
-    expect(markup).toContain(countLabel);
-    const outlinedChipLabels = [...markup.matchAll(
-      /<div class="[^"]*MuiChip-outlined[^"]*">.*?<span class="[^"]*MuiChip-label[^"]*">([^<]*)<\/span><\/div>/g,
-    )].map((match) => match[1]);
-    expect(outlinedChipLabels).toEqual(groups);
+    expect(screen.getByText('Group Context')).toBeDefined();
+    expect(screen.getByText(countLabel)).toBeDefined();
+    const outlinedChips = container.querySelectorAll(`.${chipClasses.outlined}`);
+    expect(Array.from(outlinedChips, (chip) => chip.textContent)).toEqual(groups);
   });
 
   it('hides group context when injection is inactive', () => {
-    const markup = renderToStaticMarkup(
+    render(
       <TraceSummaryView data={{
         ...summary,
         group_context: {
@@ -70,14 +74,26 @@ describe('TraceSummaryView group context', () => {
       }} />,
     );
 
-    expect(markup).not.toContain('Group Context');
-    expect(markup).not.toContain('group-alpha');
-    expect(markup).not.toContain('1 Group Active');
+    expect(screen.queryByText('Group Context')).toBeNull();
+    expect(screen.queryByText('group-alpha')).toBeNull();
+    expect(screen.queryByText('1 Group Active')).toBeNull();
   });
 
   it('hides group context when the optional context is absent', () => {
-    const markup = renderToStaticMarkup(<TraceSummaryView data={summary} />);
+    render(<TraceSummaryView data={summary} />);
 
-    expect(markup).not.toContain('Group Context');
+    expect(screen.queryByText('Group Context')).toBeNull();
   });
+});
+
+it.each(['light', 'dark'] as const)('uses the %s palette for cost and caption text', (mode) => {
+  const theme = createTraceReviewTheme(mode);
+  render(<ThemeProvider theme={theme}><TraceSummaryView data={summary} /></ThemeProvider>);
+
+  expect(getComputedStyle(screen.getByText('Query')).color).toBe(
+    mode === 'dark' ? 'rgb(176, 176, 176)' : 'rgb(81, 96, 111)',
+  );
+  expect(getComputedStyle(screen.getByText('$0.000000')).color).toBe(
+    mode === 'dark' ? 'rgb(102, 187, 106)' : 'rgb(46, 125, 50)',
+  );
 });

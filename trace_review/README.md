@@ -19,7 +19,7 @@ A Docker-based, web-accessible developer tool for comprehensive analysis of Lang
 ### Frontend
 - React 18 + TypeScript
 - Vite (build tool)
-- Material-UI v5
+- Material UI v9
 - Axios (HTTP client)
 
 ### Backend

@@ -62,7 +62,7 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
       {/* Unresolved Warning */}
       {data.structure_type === 'unresolved' && (
         <Alert severity="warning" sx={{ mb: 3 }}>
-          <Typography variant="body2" fontWeight="bold">Hierarchy Resolution Failed</Typography>
+          <Typography variant="body2" sx={{ fontWeight: 'bold' }}>Hierarchy Resolution Failed</Typography>
           <Typography variant="body2">
             The PDF's table of contents could not be extracted. All content is grouped under "Unknown" section.
             This typically happens when the PDF lacks a structured table of contents.
@@ -76,21 +76,21 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
 
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
           <Box>
-            <Typography variant="caption" color="text.secondary">Document Name</Typography>
+            <Typography variant="caption" color="textSecondary">Document Name</Typography>
             <Typography variant="body1" sx={{ fontWeight: 500 }}>
               {data.document_name || 'N/A'}
             </Typography>
           </Box>
 
           <Box>
-            <Typography variant="caption" color="text.secondary">Total Chunks</Typography>
+            <Typography variant="caption" color="textSecondary">Total Chunks</Typography>
             <Typography variant="body1" sx={{ fontWeight: 500 }}>
               {data.chunk_count_total}
             </Typography>
           </Box>
 
           <Box>
-            <Typography variant="caption" color="text.secondary">Top-Level Sections</Typography>
+            <Typography variant="caption" color="textSecondary">Top-Level Sections</Typography>
             <Typography variant="body1" sx={{ fontWeight: 500 }}>
               {data.top_level_sections.length}
             </Typography>
@@ -126,7 +126,7 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
                 File {file.number}: {file.name} ({file.role}, {file.kind}, {file.chunk_count} chunks,
                 chunks {file.chunk_index_start} to {file.chunk_index_end})
               </Typography>
-              <Typography variant="body2" color="text.secondary">
+              <Typography variant="body2" color="textSecondary">
                 {file.sections.map((section) => section.name).join(', ') || 'No sections'}
               </Typography>
             </Box>
@@ -145,16 +145,16 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
           {data.sections.map((section: HierarchySection, idx) => (
             <Accordion key={idx} defaultExpanded={idx === 0}>
               <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                <Box sx={{ display: 'flex', alignItems: 'center', width: '100%', justifyContent: 'space-between', pr: 2 }}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Box component="span" sx={{ display: 'flex', alignItems: 'center', width: '100%', justifyContent: 'space-between', pr: 2 }}>
+                  <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                     <FolderIcon color="primary" fontSize="small" />
-                    <Typography fontWeight={600}>{section.name}</Typography>
+                    <Typography component="span" sx={{ fontWeight: 600 }}>{section.name}</Typography>
                   </Box>
-                  <Box sx={{ display: 'flex', gap: 1 }}>
+                  <Box component="span" sx={{ display: 'flex', gap: 1 }}>
                     {section.page_range && (
-                      <Chip label={`p.${section.page_range}`} size="small" color="info" variant="outlined" />
+                      <Chip component="span" label={`p.${section.page_range}`} size="small" color="info" variant="outlined" />
                     )}
-                    <Chip label={`${section.chunk_count} chunks`} size="small" color="secondary" />
+                    <Chip component="span" label={`${section.chunk_count} chunks`} size="small" color="secondary" />
                   </Box>
                 </Box>
               </AccordionSummary>
@@ -165,7 +165,7 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
                     {section.subsections.map((sub, subIdx) => (
                       <ListItem key={subIdx} sx={{ pl: 4 }}>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mr: 2 }}>
-                          <Typography color="text.secondary">|_</Typography>
+                          <Typography color="textSecondary">|_</Typography>
                           <DescriptionIcon color="action" fontSize="small" />
                         </Box>
                         <ListItemText
@@ -187,7 +187,7 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
 
               {section.subsections.length === 0 && (
                 <AccordionDetails>
-                  <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic' }}>
+                  <Typography variant="body2" color="textSecondary" sx={{ fontStyle: 'italic' }}>
                     No subsections
                   </Typography>
                 </AccordionDetails>
@@ -209,7 +209,7 @@ export function DocumentHierarchyView({ data }: DocumentHierarchyViewProps) {
               <Box key={idx} sx={{ mb: 2 }}>
                 <Box sx={{ display: 'flex', justifyContent: 'space-between', mb: 0.5 }}>
                   <Typography variant="body2">{section.name}</Typography>
-                  <Typography variant="body2" color="text.secondary">
+                  <Typography variant="body2" color="textSecondary">
                     {section.chunk_count} ({percentage.toFixed(1)}%)
                   </Typography>
                 </Box>

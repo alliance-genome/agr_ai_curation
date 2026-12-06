@@ -42,7 +42,7 @@ export function PayloadSizesView({ data }: PayloadSizesViewProps) {
   if (!summary) {
     return (
       <Paper sx={{ p: 3 }}>
-        <Typography color="text.secondary" fontStyle="italic">
+        <Typography color="textSecondary" sx={{ fontStyle: 'italic' }}>
           No payload size data found for this trace
         </Typography>
       </Paper>
@@ -69,7 +69,7 @@ export function PayloadSizesView({ data }: PayloadSizesViewProps) {
 
       {millionPlusCount > 0 && (
         <Alert severity="error" sx={{ mb: 3 }}>
-          <Typography variant="subtitle2" fontWeight="bold">
+          <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
             Very large payloads detected
           </Typography>
           <Typography variant="body2">
@@ -79,34 +79,34 @@ export function PayloadSizesView({ data }: PayloadSizesViewProps) {
       )}
 
       <Grid container spacing={2} sx={{ mb: 3 }}>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Input JSON</Typography>
+              <Typography color="textSecondary" variant="body2">Input JSON</Typography>
               <Typography variant="h6">{formatCount(summary.input_json_chars)} chars</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Output JSON</Typography>
+              <Typography color="textSecondary" variant="body2">Output JSON</Typography>
               <Typography variant="h6">{formatCount(summary.output_json_chars)} chars</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Exchange Estimate</Typography>
+              <Typography color="textSecondary" variant="body2">Exchange Estimate</Typography>
               <Typography variant="h6">{formatApproxTokens(summary.estimated_exchange_tokens)}</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Persisted Event JSON</Typography>
+              <Typography color="textSecondary" variant="body2">Persisted Event JSON</Typography>
               <Typography variant="h6">{formatCount(summary.event_json_chars)} chars</Typography>
             </CardContent>
           </Card>
@@ -146,7 +146,7 @@ export function PayloadSizesView({ data }: PayloadSizesViewProps) {
                     <TableCell>{formatDirection(event.direction)}</TableCell>
                     <TableCell>
                       <Typography variant="body2">{event.event_type || 'unknown'}</Typography>
-                      <Typography variant="caption" color="text.secondary">
+                      <Typography variant="caption" color="textSecondary">
                         Seq {event.sequence || 'n/a'} / Trace {event.event_trace_id || 'n/a'}
                       </Typography>
                     </TableCell>
