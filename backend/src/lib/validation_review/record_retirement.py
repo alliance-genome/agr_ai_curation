@@ -15,7 +15,7 @@ from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_inputs
 from .audit import append_fact
 from .decisions import bounded_text
-from .record_scope import allowed_units
+from .record_scope import allowed_units, review_ready
 from .specialist_context import entry_coverage
 
 
@@ -284,7 +284,7 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
                           retirement_decision, expected_source_sha, reason,
                           source_envelope, rebuild_inputs, publish, groups=()):
     """The model owns inclusion judgment; this boundary owns authority and history."""
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
     artifact_id = ep.artifact_id
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Retirement decision reason")
@@ -301,6 +301,7 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Retirement operation identity conflict")
         return body["response"]
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
     if selections.source_state_digest(db, artifact_id) != expected_source_sha:
         raise store.HistoryConflict("Retirement source version changed")
     contribution = store._fact(db, artifact_id, contribution_ref["fact_id"], kind="extraction_contribution")
@@ -362,6 +363,9 @@ def decide_in_transaction(db, context, *, operation_id, contribution_ref,
         changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
             before=before, after=after, selection_id=fact.id)
         publication = publish(db, family.envelope, after, changed, fact.id)
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"decision_id": fact.id, "decision": retirement_decision,
                 "target_id": root.id, "retired": retirement_decision == "approve",
                 "supporting_records": family.supporting_records if family is not None else {},
@@ -547,6 +551,10 @@ def curator_retire_in_transaction(db, context, *, operation_id, retire_target_id
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
         before=before, after=after, selection_id=fact.id)
     publication = publish(db, family.envelope, after, changed, fact.id)
+    if ep.state == "open":
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"decision_id": fact.id, "decision": "retire", "target_id": root.id,
                 "supporting_records": family.supporting_records,
                 "retired": True, "affected_bindings": changed, "publication": publication,

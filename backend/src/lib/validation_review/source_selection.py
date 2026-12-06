@@ -14,6 +14,7 @@ from src.schemas.validation_followup import FollowupEntryResult
 from . import admission, source_projection, source_inputs
 from .audit import append_fact
 from .decisions import bounded_text
+from .record_scope import allowed_units, review_ready
 
 
 class StructuralRefusal(store.HistoryConflict):
@@ -41,7 +42,7 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                           evidence_ids, expected_source_sha, reason, source_envelope,
                           rebuild_inputs, publish):
     """Callbacks supply trusted code, not values/identities chosen by the supervisor."""
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
     artifact_id = ep.artifact_id
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Selection reason")
@@ -56,13 +57,13 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Source selection identity conflict")
         return body["response"]
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
     if selections.source_state_digest(db, artifact_id) != expected_source_sha:
         raise store.HistoryConflict("Source selection version changed")
     contribution = store._fact(db, artifact_id, contribution_ref["fact_id"], kind="extraction_contribution")
     if contribution.body_sha != contribution_ref["sha256"]:
         raise store.HistoryConflict("Contribution reference changed")
     store._require_active_target(db, artifact_id, contribution.target_id)
-    from .record_scope import allowed_units
     from .specialist_context import entry_coverage
     episode_body = selections.effective_episode(db, store._fact(db, artifact_id, ep.id))
     _, descendants = entry_coverage(db, artifact_id, [contribution.target_id])
@@ -153,6 +154,10 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
     changed = source_inputs.update(db, artifact_id, operation_id=operation_id,
                                    before=before_inputs, after=after_inputs, selection_id=selection.id)
     publication = publish(db, updated, after_inputs, changed, selection.id)
+    if ep.state == "open":
+        manifest = selections.manifest_in_transaction(db, context.history_scope, artifact_id, episode_id=ep.id)
+        if review_ready(manifest):
+            ep.state = "complete"
     response = {"selection_id": selection.id, "affected_bindings": changed, "publication": publication}
     append_fact(db, artifact_id, operation_id="source-selection-response:" + operation_id,
         kind="source_selection_response", parent_id=selection.id,

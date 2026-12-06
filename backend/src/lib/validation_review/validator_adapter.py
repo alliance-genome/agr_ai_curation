@@ -429,10 +429,9 @@ class ValidatorAdapter:
             return {"revision": written.revision, "ready": manifest["ready"], "blockers": manifest["blockers"]}
 
         with store.SessionLocal.begin() as db:
-            # Curator lifecycle actions run in a closed round; a packet save checks its own
+            # Curator lifecycle actions run in a closed round; agent saves check their own
             # exact retry before requiring an open round.
-            admission.lock_episode(db, self.scope, self.episode_id,
-                                   require_open=not {"restore_target_id", "retire_target_id", "packet_decisions"} & set(arguments))
+            admission.lock_episode(db, self.scope, self.episode_id, require_open=False)
             source = projection.source_envelope_in_transaction(db, self.scope, self.artifact_id, current[0].envelope)
             # One check where the source is built: every save below starts from it.
             require_source_integrity(lambda: DomainEnvelope.model_validate(source.model_dump(mode="json")),

@@ -654,3 +654,94 @@ def test_null_on_a_may_be_absent_field_is_selectable_and_applies_as_removal(plan
     # Left out when the structure says the field may be absent; a plain null otherwise.
     assert ("note" not in payload) if absent else (payload["note"] is None)
     assert payload["evidence_code_curies"] == ["eco:1", "eco:2"]
+
+
+@pytest.mark.asyncio
+async def test_source_selection_retiring_final_pending_element_closes_episode_and_allows_replay(planned, monkeypatch):
+    """Selecting a correction that retires the last pending obligation closes the episode and preserves exact replay."""
+    from src.lib.validation_review import decisions
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider, entries_for
+    from tests.unit.lib.domain_packs.test_validator_dispatch import _result_payload
+
+    item = planned
+    monkeypatch.setattr(
+        "src.lib.validation_review.validator_adapter._default_package_scoped_validator_runner",
+        lambda: lambda request, binding, **kw: {
+            **_result_payload(request, resolved_values={"curie": "ECO:resolved"}),
+            "resolved_objects": [],
+        },
+    )
+    monkeypatch.setattr(
+        "src.lib.validation_review.validator_adapter._default_package_scoped_validator_batch_runner",
+        lambda: lambda *args, **kwargs: pytest.fail("Unexpected batch"),
+    )
+    await item.adapter.initial()
+
+    checkpoint = checkpoint_provider(item)
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    # Accept only the first element's binding, leaving the second element pending.
+    all_entries = entries_for(item, "accept")
+    assert len(all_entries) == 2
+    decisions.record_decisions(
+        context,
+        checkpoint_request=checkpoint(),
+        operation_id="accept-first-element-only",
+        entries=all_entries[:1],
+    )
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "open"
+
+    # Follow-up retains the already-accepted first element and retires the pending second element.
+    args = request_args(item)
+    entry = item.plan.envelope.extracted_objects[0]
+    refs = entry.metadata["validation_history"]
+    ids = refs["elements"]["evidence_code_curies"]
+    wid = extraction_scheduling.request(context, **args)
+    claim = work.claim(item.scope, wid)
+    assert claim is not None
+    work.mark_submitted(item.scope, wid, claim["lease_token"])
+    proposal = {"entries": [{"entry_id": refs["target_id"], "outcome": "proposed_correction",
+        "assessment": "Second evidence code is unsupported", "remaining_uncertainty": "", "evidence_record_ids": [],
+        "proposed_values": [{"field_path": "evidence_code_curies", "value": ["eco:1"], "evidence_record_ids": [],
+            "collection_mappings": [{"collection_path": "evidence_code_curies",
+                "source_collection_id": refs["fields"]["evidence_code_curies"],
+                "items": [{"item_key": "kept", "predecessor_ids": ids[:1], "relationship": "retain", "reason": "Supported"}],
+                "retired_item_ids": ids[1:], "retirement_reason": "Unsupported in paper"}]}]}]}
+    retained = extraction_results.retain(item.scope, wid, claim["lease_token"], proposal, evidence_records=[])
+    work.finish(item.scope, wid, claim["lease_token"], outcome=retained)
+    contribution = retained["contributions"][0]
+
+    with store.SessionLocal() as db:
+        digest = selections.source_state_digest(db, item.aid)
+    arguments = dict(
+        operation_id="select-drops-last-pending",
+        contribution_ref=contribution,
+        field_paths=["evidence_code_curies"],
+        evidence_ids=[],
+        expected_source_sha=digest,
+        reason="Drop the unsupported pending evidence code",
+    )
+    result = await item.adapter.select_source(context, checkpoint, **arguments)
+    assert result["publication"]["ready"] is True
+
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+
+    # Exact replay of the closing source selection succeeds idempotently.
+    assert await item.adapter.select_source(context, checkpoint, **arguments) == result
+
+    # A subsequent non-matching operation sees the closed episode.
+    with store.SessionLocal() as db:
+        new_digest = selections.source_state_digest(db, item.aid)
+    with pytest.raises(admission.ReviewStopped, match="complete"):
+        await item.adapter.select_source(
+            context,
+            checkpoint,
+            operation_id="select-after-close",
+            contribution_ref=contribution,
+            field_paths=["evidence_code_curies"],
+            evidence_ids=[],
+            expected_source_sha=new_digest,
+            reason="Should fail on closed episode",
+        )
