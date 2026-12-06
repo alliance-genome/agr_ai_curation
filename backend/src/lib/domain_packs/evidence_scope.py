@@ -51,6 +51,11 @@ def reads_record_evidence(input_fields: Mapping[str, DomainPackInputSelector]) -
     )
 
 
+def evidence_record_id(record: Mapping[str, Any]) -> str | None:
+    value = record.get("evidence_record_id")
+    return value if isinstance(value, str) and value else None
+
+
 def evidence_record_field_paths(record: Mapping[str, Any]) -> tuple[str, ...]:
     """Every field tag stored on one evidence record, in first-seen order."""
 

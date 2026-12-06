@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from src.lib.validation_history import store, selections
 from src.lib.validation_history.curator_authority import active_overlays, anchored_path
+from src.lib.validation_history.evidence_labels import bind_evidence_labels
 from src.models.sql.validation_history import ValidationFact
 from src.schemas.domain_envelope import parse_field_path
 from src.schemas.validation_followup import FollowupEntryResult
@@ -144,6 +145,8 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                 "target_id": target, "expected_version": store._current(db, artifact_id, target)["version"],
                 "action": "retire", "reason": reason} for target in planned["retired_ids"]])
     selected = planned["entry"]
+    bind_evidence_labels(selected["metadata"]["validation_history"],
+                         (evidence[key] for key in evidence_ids if key not in original["evidence_record_ids"]))
     selected["evidence_record_ids"] = list(dict.fromkeys([*selected["evidence_record_ids"], *evidence_ids]))
     selected["metadata"]["selected_extractor_contribution"] = contribution_ref
     updated = source_envelope.model_copy(deep=True)

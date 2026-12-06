@@ -73,6 +73,13 @@ BINDINGS = "".join([
     _lookup("conditions", "relations.conditions", """          summary:
             source: payload
             path: relations.conditions.summary
+          quotes:
+            source: evidence_record
+            field_path: relations.conditions
+            output: quote_bundle
+            allow_multiple: true
+            required: false
+            context_only: true
           relation:
             source: payload
             path: relations.relation_type.mention
@@ -290,6 +297,55 @@ def test_composite_condition_binding_reads_its_element_and_its_relation_context(
     assert delivered["conditions:relations[0].conditions[1]"] == ["ev-cold", "ev-all-conditions"]
     # The relation type is declared context of each condition in that relation only.
     assert delivered["conditions:relations[1].conditions[0]"] == ["ev-relation-1", "ev-all-conditions"]
+
+
+def test_nested_reorder_and_retirement_project_only_live_quote_labels(tmp_path):
+    from src.lib.validation_history.evidence_labels import bind_evidence_labels
+
+    old = "relations[0].conditions[1]"
+    current = "relations[1].conditions[0]"
+    retired = "relations[0].conditions[0]"
+    records = [
+        _record("moved", old, targets=(old,)),
+        _record("mixed", retired, "stage"),
+        _record("gone", retired),
+        _record("unindexed", "relations.conditions"),
+    ]
+    records[0]["envelope_target"] = {"field_path": old + ".summary", "pending_ref_id": "record"}
+    envelope = _envelope(records)
+    obj = envelope.extracted_objects[0]
+    refs = {"target_id": "record-id", "fields": {}, "elements": {
+        "relations": ["first", "second"], "relations[0].conditions": ["heat", "cold"],
+        "relations[1].conditions": ["drug"],
+    }}
+    obj.metadata["validation_history"] = refs
+    bind_evidence_labels(refs, records)
+    obj.payload["relations"].reverse()
+    obj.payload["relations"][1]["conditions"].pop(0)
+    refs["elements"] = {"relations": ["second", "first"], "relations[0].conditions": ["drug"],
+                        "relations[1].conditions": ["cold"]}
+
+    registry = DomainPackValidationRegistry.from_domain_pack(_pack(tmp_path))
+    requests = {}
+    for match in registry.match_bindings(envelope, states=[ValidationBindingState.ACTIVE]):
+        request = build_domain_validation_request(match).request
+        assert request is not None
+        requests[match.binding.binding_id, match.field_path] = request
+    request = requests["conditions", current]
+    assert [r["evidence_record_id"] for r in request.evidence] == ["moved", "unindexed"]
+    moved = request.evidence[0]
+    assert moved["field_path"] == moved["field_paths"][0] == moved["envelope_targets"][0]["field_path"] == current
+    assert moved["envelope_target"]["field_path"] == current + ".summary"
+    assert [(q["evidence_record_id"], q["field_path"]) for q in request.selected_inputs["quotes"]] == [
+        ("moved", current)]
+    other = requests["conditions", "relations[0].conditions[0]"]
+    assert [r["evidence_record_id"] for r in other.evidence] == ["unindexed"]
+    assert "quotes" not in other.selected_inputs
+    assert [r["evidence_record_id"] for r in requests["stage", "stage"].evidence] == ["mixed"]
+    whole = requests["whole_record", None]
+    assert [r["evidence_record_id"] for r in whole.evidence] == [r["evidence_record_id"] for r in records]
+    assert "field_path" not in whole.selected_inputs["evidence_quotes"][2]
+    assert envelope.metadata["evidence_records"] == records
 
 
 def test_record_wide_evidence_selector_keeps_the_whole_record(tmp_path):

@@ -114,6 +114,12 @@ reads quote text. The rule lives in `backend/src/lib/domain_packs/evidence_scope
   both match `site.anatomy`; `site.component` and `site.anat` do not). A list
   index matters only where both paths give one for the same segment, so an
   unindexed tag reaches every element and `terms[0]` reaches only element 0.
+- On attachment, indexed tags bind to the innermost list item's stable ID.
+  Validator requests resolve that ID against the current object. For example,
+  moving the second condition to the first position moves its quote with it.
+  A merge, split or retirement retires the predecessor's label along with its
+  ID. Other labels on the same quote still apply, and whole-record checks can
+  still read the quote. Saved evidence keeps the labels recorded at attachment.
 - Untagged evidence goes to every binding on the record.
 - Evidence whose tags match no declared path of any active validator binding on
   the record (for example a free-text statement field that no validator reads)

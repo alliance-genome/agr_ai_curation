@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from src.lib.domain_packs.evidence_scope import (
     binding_evidence,
     evidence_record_field_paths,
+    evidence_record_id,
     reads_record_evidence,
     selector_field_path,
 )
@@ -363,10 +364,12 @@ def _resolve_evidence_record_selector(
             input_name, selector, "evidence_record selectors require an object target"
         )
 
-    records = _candidate_evidence_records(match.envelope, match.object_envelope)
+    records = _projected_evidence_records(
+        match.envelope, match.object_envelope, whole_record=selector.field_path is None
+    )
     if selector.record_id is not None:
         records = tuple(
-            record for record in records if _record_id(record) == selector.record_id
+            record for record in records if evidence_record_id(record) == selector.record_id
         )
     resolved_field_path = None
     if selector.field_path is not None:
@@ -394,7 +397,7 @@ def _resolve_evidence_record_selector(
             selector,
             "Evidence selector matched multiple records.",
             details={
-                "record_ids": [_record_id(record) for record in records],
+                "record_ids": [evidence_record_id(record) for record in records],
                 "field_path": resolved_field_path,
             },
             field_path=resolved_field_path,
@@ -452,7 +455,7 @@ def _quote_bundle_for_evidence_record(
     *,
     selected_field_path: str | None,
 ) -> dict[str, Any] | None:
-    record_id = _record_id(record)
+    record_id = evidence_record_id(record)
     verified_quote = record.get("verified_quote")
     if record_id is None or not isinstance(verified_quote, str) or not verified_quote:
         return None
@@ -504,7 +507,7 @@ def _dedupe_records_by_id(
     deduped: list[Mapping[str, Any]] = []
     seen: set[str] = set()
     for record in records:
-        record_id = _record_id(record)
+        record_id = evidence_record_id(record)
         if record_id is not None:
             if record_id in seen:
                 continue
@@ -854,8 +857,9 @@ def _evidence_records_for_target(match: ValidatorBindingMatch) -> list[dict[str,
 
     if match.object_envelope is None:
         return []
-    records = _candidate_evidence_records(match.envelope, match.object_envelope)
-    if not reads_record_evidence(match.binding.input_fields):
+    whole_record = reads_record_evidence(match.binding.input_fields)
+    records = _projected_evidence_records(match.envelope, match.object_envelope, whole_record=whole_record)
+    if not whole_record:
         records = binding_evidence(
             records,
             own_paths=_binding_own_field_paths(match),
@@ -882,7 +886,22 @@ def _binding_own_field_paths(match: ValidatorBindingMatch) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
-def _candidate_evidence_records(
+def _projected_evidence_records(
+    envelope: DomainEnvelope, obj: CuratableObjectEnvelope, *, whole_record: bool
+) -> tuple[Mapping[str, Any], ...]:
+    records = candidate_evidence_records(envelope, obj)
+    refs = obj.metadata.get("validation_history", {})
+    if not refs.get("evidence_label_anchors"):
+        return records
+    from src.lib.validation_history.evidence_labels import projected_evidence_record
+
+    return tuple(
+        view for record in records
+        if (view := projected_evidence_record(record, refs, whole_record=whole_record)) is not None
+    )
+
+
+def candidate_evidence_records(
     envelope: DomainEnvelope,
     domain_object: CuratableObjectEnvelope,
 ) -> tuple[Mapping[str, Any], ...]:
@@ -904,7 +923,7 @@ def _candidate_evidence_records(
     by_id = {
         record_id: record
         for record in deduped_records
-        if (record_id := _record_id(record)) is not None
+        if (record_id := evidence_record_id(record)) is not None
     }
     return tuple(
         by_id[record_id]
@@ -918,11 +937,6 @@ def _records_from_mapping(container: Mapping[str, Any]) -> list[Mapping[str, Any
     if not isinstance(raw_records, list):
         return []
     return [record for record in raw_records if isinstance(record, Mapping)]
-
-
-def _record_id(record: Mapping[str, Any]) -> str | None:
-    value = record.get("evidence_record_id")
-    return value if isinstance(value, str) and value else None
 
 
 def _value_at_path(container: Mapping[str, Any], field_path: str) -> tuple[Any, bool]:

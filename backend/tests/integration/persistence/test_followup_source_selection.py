@@ -15,7 +15,6 @@ from tests.integration.persistence.test_extraction_followup_admission import req
 
 
 def retained_proposal(item, *, merge=False, transport=False):
-    args = request_args(item)
     entry = item.plan.envelope.extracted_objects[0]
     refs = entry.metadata["validation_history"]
     ids = refs["elements"]["evidence_code_curies"]
@@ -23,6 +22,12 @@ def retained_proposal(item, *, merge=False, transport=False):
     relationships = ([{"item_key": "merged", "predecessor_ids": ids, "relationship": "merge", "reason": "Same reported assertion"}]
         if merge else [{"item_key": "revised", "predecessor_ids": ids[:1], "relationship": "revise", "reason": "New evidence"},
             {"item_key": "unchanged", "predecessor_ids": ids[1:], "relationship": "retain", "reason": "Still supported"}])
+    return retain_list_proposal(item, values, relationships, transport=transport)
+
+
+def retain_list_proposal(item, values, relationships, *, retired=(), new_evidence=(), transport=False):
+    args = request_args(item)
+    refs = item.plan.envelope.extracted_objects[0].metadata["validation_history"]
     context = ReviewContext(item.scope, item.ep, "supervisor")
     wid = extraction_scheduling.request(context, **args)
     claim = work.claim(item.scope, wid)
@@ -30,18 +35,83 @@ def retained_proposal(item, *, merge=False, transport=False):
     work.mark_submitted(item.scope, wid, claim["lease_token"])
     result = {"entries": [{"entry_id": refs["target_id"], "outcome": "proposed_correction",
         "assessment": "The Methods clarify the entry", "remaining_uncertainty": "", "evidence_record_ids": [],
-        "proposed_values": [{"field_path": "evidence_code_curies", "value": values, "evidence_record_ids": [],
+        "proposed_values": [{"field_path": "evidence_code_curies", "value": values, "evidence_record_ids": [e["evidence_record_id"] for e in new_evidence],
             "collection_mappings": [{"collection_path": "evidence_code_curies",
                 "source_collection_id": refs["fields"]["evidence_code_curies"], "items": relationships,
-                "retired_item_ids": [], "retirement_reason": ""}]}]}]}
+                "retired_item_ids": retired, "retirement_reason": "Removed by correction" if retired else ""}]}]}]}
     if transport:
         from src.schemas.validation_followup import TargetedFollowupTransport
         proposed = result["entries"][0]["proposed_values"][0]
         proposed["value_json"] = json.dumps(proposed.pop("value"))
         result = TargetedFollowupTransport.model_validate(result).decode()
-    result = extraction_results.retain(item.scope, wid, claim["lease_token"], result, evidence_records=[])
+    result = extraction_results.retain(item.scope, wid, claim["lease_token"], result, evidence_records=new_evidence)
     work.finish(item.scope, wid, claim["lease_token"], outcome=result)
     return context, result["contributions"][0]
+
+
+_INDEXED_RECORDS = [
+    {"evidence_record_id": "first", "field_path": "evidence_code_curies[0]", "verified_quote": "Quote A"},
+    {"evidence_record_id": "second", "field_paths": ["evidence_code_curies[1]"], "verified_quote": "Quote B"},
+    {"evidence_record_id": "list", "field_path": "evidence_code_curies", "verified_quote": "Quote C"},
+]
+
+
+@pytest.mark.parametrize("planned", [{"evidence_records": _INDEXED_RECORDS}], indirect=True)
+@pytest.mark.parametrize(("mapping", "retired", "expected"), [
+    ([("retain", [1]), ("retain", [0])], [], ["second", "first"]),
+    ([("merge", [0, 1])], [], [None]),
+    ([("split", [0]), ("retain", [1]), ("split", [0])], [], [None, "second", None]),
+    ([("add", []), ("retain", [0]), ("retain", [1])], [], [None, "first", "second"]),
+    ([("retain", [1])], [0], ["second"]),
+], ids=["reorder", "merge", "split", "add", "retire"])
+@pytest.mark.asyncio
+async def test_selected_quote_labels_follow_stable_items_after_reload(planned, mapping, retired, expected):
+    from src.lib.domain_packs.input_selectors import build_domain_validation_request
+    from src.lib.validation_history.projection import read_dispatch_source
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    envelope = item.plan.envelope
+    obj = envelope.extracted_objects[0]
+    path = "evidence_code_curies"
+    ids = obj.metadata["validation_history"]["elements"][path]
+    values, relationships = [], []
+    for index, (kind, predecessors) in enumerate(mapping):
+        values.append(obj.payload[path][predecessors[0]] if kind == "retain" else f"eco:new{index}")
+        relationships.append({"relationship": kind, "predecessor_ids": [ids[i] for i in predecessors],
+                              "item_key": str(index), "reason": "Extractor correction"})
+    new_quote = {"evidence_record_id": "corrected", "field_path": path + "[0]",
+                 "verified_quote": "New quote", "document_id": item.scope.document_id}
+    context, ref = retain_list_proposal(item, values, relationships, retired=[ids[i] for i in retired],
+                                        new_evidence=[new_quote])
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal() as db:
+        digest = selections.source_state_digest(db, item.aid)
+    await item.adapter.select_source(context, checkpoint, operation_id="select-quote-order",
+        contribution_ref=ref, field_paths=[path], evidence_ids=["corrected"],
+        expected_source_sha=digest, reason="Select correction")
+
+    projected = read_dispatch_source(item.plan.history_binding, checkpoint().envelope)
+    refs = projected.extracted_objects[0].metadata["validation_history"]
+    # A newly attached label starts in the selected order, even if an original
+    # record used the same label for a different item.
+    assert refs["evidence_label_anchors"]["corrected"][path + "[0]"] == {
+        "target_id": refs["elements"][path][0], "suffix": [],
+    }
+    matches = item.plan.registry.match_bindings(projected)
+    assert [m.field_path for m in matches] == [f"{path}[{i}]" for i in range(len(expected))]
+    for index, match in enumerate(matches):
+        request = build_domain_validation_request(match).request
+        assert request is not None
+        records = request.evidence
+        wanted = {"list"}
+        if expected[index] is not None:
+            wanted.add(expected[index])
+        if index == 0:
+            wanted.add("corrected")
+        assert {r["evidence_record_id"] for r in records} == wanted
+    assert projected.metadata["evidence_records"] == [*_INDEXED_RECORDS, new_quote]
+    assert store.read_baseline(item.scope, item.aid)["normalized"]["metadata"]["evidence_records"] == _INDEXED_RECORDS
 
 
 @pytest.mark.parametrize("transport", [False, True])
