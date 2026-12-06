@@ -371,6 +371,7 @@ ALLOWED_ALLIANCE_TEST_PATHS = {
     Path("backend/tests/unit/lib/pdf_jobs/test_upload_intake_service.py"),
     Path("backend/tests/unit/models/sql/test_pdf_document.py"),
     Path("backend/tests/unit/scripts/test_abc_literature_ready_upload_smoke.py"),
+    Path("backend/tests/unit/scripts/test_abc_topic_entity_tag_write_smoke.py"),
     Path("backend/tests/unit/test_weaviate_client.py"),
     Path("backend/tests/unit/models/sql/test_agent_prompt_override_columns.py"),
     Path("backend/tests/unit/schemas/models/test_allele_extraction_envelope.py"),
