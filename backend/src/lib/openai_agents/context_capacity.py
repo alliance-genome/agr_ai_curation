@@ -411,18 +411,19 @@ class NativeCapacityRequest:
 
     def __init__(self, model, settings, *, instructions, tools, output_schema, handoffs,
                  previous_response_id=None, conversation_id=None, prompt=None, compact_call=None,
-                 run_developer_context=None):
+                 run_developer_context=None, context_at_latest_turn=False):
         from .model_context_view import ContextRecoveryError
         from src.lib.config.models_loader import get_model
         from .config import get_agent_context_capacity_headroom_tokens, get_agent_model_capacity_overrides
         self.model = model
         self.client = model._get_client()
         self.run_developer_context = run_developer_context
+        self.context_at_latest_turn = context_at_latest_turn
         self.kwargs = dict(system_instructions=instructions, model_settings=settings,
             tools=tools, output_schema=output_schema, handoffs=handoffs,
             previous_response_id=previous_response_id, conversation_id=conversation_id, prompt=prompt)
         # Capacity and counting must see the same effective request as HTTP/WS.
-        wire = self._wire([])
+        wire = self._wire([], include_developer_context=False)
         self.effective_model = wire["model"]
         self.effective_instructions = wire.get("instructions")
         definition = get_model(self.effective_model)
@@ -465,7 +466,9 @@ class NativeCapacityRequest:
         if include_developer_context and self.run_developer_context:
             from .stable_prompts import inject_run_developer_context
 
-            wire_items = inject_run_developer_context(wire_items, self.run_developer_context)
+            wire_items = inject_run_developer_context(
+                wire_items, self.run_developer_context, latest_turn=self.context_at_latest_turn
+            )
         wire = self.model._build_response_create_kwargs(input=wire_items, **self.kwargs)
         extra = wire.get("extra_body") or {}
         if not isinstance(extra, dict):

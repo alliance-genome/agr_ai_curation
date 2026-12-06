@@ -837,7 +837,8 @@ async def test_measured_model_layout_u_injection_single_multi_fanout_and_compact
 
 
 @pytest.mark.asyncio
-async def test_measured_model_merges_context_into_instructions_for_non_openai_chat_completions():
+@pytest.mark.parametrize("latest_turn", [False, True])
+async def test_measured_model_merges_context_into_instructions_for_non_openai_chat_completions(latest_turn):
     client = AsyncOpenAI(api_key="test-key")
     chat_model = OpenAIChatCompletionsModel(model="llama-3.3-70b-versatile", openai_client=client)
     setattr(chat_model, "_agr_provider_id", "groq")
@@ -853,6 +854,7 @@ async def test_measured_model_merges_context_into_instructions_for_non_openai_ch
     agent = StablePromptAgent(
         name="GroqExtractor",
         instructions="Static instructions.",
+        context_at_latest_turn=latest_turn,
         run_developer_context='You are helping the user with the document: "paper.pdf"',
     )
     wrapped = MeasuredModel(chat_model, agent=agent, provider_hint="groq")
@@ -885,13 +887,17 @@ async def test_measured_model_merges_context_into_instructions_for_non_openai_ch
     [
         {"previous_response_id": "resp-prev"},
         {"conversation_id": "conv-123"},
+        {"previous_response_id": ""},
+        {"conversation_id": ""},
     ],
 )
-async def test_measured_model_fails_closed_on_server_managed_chaining(chaining_kwargs):
+@pytest.mark.parametrize("latest_turn", [False, True])
+async def test_measured_model_fails_closed_on_server_managed_chaining(chaining_kwargs, latest_turn):
     inner = _RecordingModel()
     agent = StablePromptAgent(
         name="Extractor",
         instructions="Static.",
+        context_at_latest_turn=latest_turn,
         run_developer_context="Per-run document context.",
     )
     wrapped = MeasuredModel(inner, agent=agent)
@@ -928,12 +934,14 @@ async def test_measured_model_fails_closed_on_server_managed_chaining(chaining_k
 
 
 @pytest.mark.asyncio
-async def test_agent_fails_closed_when_measurement_wrapper_is_not_installed(monkeypatch):
+@pytest.mark.parametrize("latest_turn", [False, True])
+async def test_agent_fails_closed_when_measurement_wrapper_is_not_installed(monkeypatch, latest_turn):
     from agents.run_internal import run_loop, turn_preparation
 
     agent = StablePromptAgent(
         name="Extractor",
         instructions="Static.",
+        context_at_latest_turn=latest_turn,
         run_developer_context="Per-run document context.",
         model=_RecordingModel(),
     )
@@ -973,8 +981,9 @@ def test_append_and_get_run_developer_context_helpers():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("latest_turn", [False, True])
 async def test_native_capacity_request_accounts_for_run_developer_context_without_compacting_it(
-    monkeypatch,
+    monkeypatch, latest_turn,
 ):
     from agents.models.openai_responses import OpenAIResponsesModel
     from src.lib.openai_agents.context_capacity import ContextCapacityPolicy, NativeCapacityRequest
@@ -1069,14 +1078,22 @@ async def test_native_capacity_request_accounts_for_run_developer_context_withou
         name="Extractor",
         instructions="Static instructions.",
         run_developer_context=large_doc_context,
+        context_at_latest_turn=latest_turn,
     )
     policy = ContextCapacityPolicy()
     wrapped = MeasuredModel(responses_model, agent=agent, provider_hint="openai", context_policy=policy)
 
+    current_turn = [
+        {"role": "user", "content": "First request"},
+        {"role": "assistant", "content": "First reply"},
+        {"role": "user", "content": "Current request"},
+    ]
+    developer = {"role": "developer", "content": large_doc_context}
+    expected = [*current_turn, developer] if latest_turn else [current_turn[0], developer, *current_turn[1:]]
     count_bodies.clear()
     await wrapped.get_response(
         "Static instructions.",
-        "Extract genes.",
+        current_turn,
         ModelSettings(),
         [],
         None,
@@ -1085,17 +1102,11 @@ async def test_native_capacity_request_accounts_for_run_developer_context_withou
     )
 
     assert len(count_bodies) == 1
-    assert count_bodies[0]["input"] == [
-        {"role": "user", "content": "Extract genes."},
-        {"role": "developer", "content": large_doc_context},
-    ]
-    assert policy.last_input == [{"role": "user", "content": "Extract genes."}]
+    assert count_bodies[0]["input"] == expected
+    assert policy.last_input == current_turn
     assert len(outbound_calls) == 1
     assert outbound_calls[0]["instructions"] == "Static instructions."
-    assert outbound_calls[0]["input"] == [
-        {"role": "user", "content": "Extract genes."},
-        {"role": "developer", "content": large_doc_context},
-    ]
+    assert outbound_calls[0]["input"] == expected
 
 
 @pytest.mark.asyncio
@@ -1368,3 +1379,18 @@ def test_log_agent_config_records_run_developer_context_for_trace_review(monkeyp
     assert captured_log["instructions"] == built.instructions
     assert captured_log["run_developer_context"] == built.run_developer_context
     assert 'LoggedPaper.pdf' in captured_log["run_developer_context"]
+
+
+@pytest.mark.parametrize("opener", [
+    {"role": "user", "content": "current turn"},
+    {"role": "developer", "content": "application event"},
+    {"type": "compaction", "encrypted_content": "opaque"},
+])
+def test_latest_turn_context_precedes_in_flight_tools(opener):
+    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
+    calls = [{"type": "function_call", "call_id": "c1"}, {"type": "function_call_output", "call_id": "c1"}]
+    items = [*history, opener, *calls]
+    assert inject_run_developer_context(items, "live", latest_turn=True) == [
+        *history, opener, {"role": "developer", "content": "live"}, *calls,
+    ]
+    assert items == [*history, opener, *calls]

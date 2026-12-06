@@ -630,31 +630,32 @@ class TestAgentWorkshopSystemPrompt:
             ),
         )
 
-        system_prompt = api_module._build_opus_system_prompt(context)
+        prompt = api_module._build_opus_system_prompt(context)
+        assert prompt.run_developer_context is not None
 
-        assert "<agent_workshop_context>" in system_prompt
-        assert "Current Context: Agent Workshop" in system_prompt
-        assert '"template_name":"Gene Validation"' in system_prompt
-        assert '"custom_agent_name":"Gene Custom v3"' in system_prompt
-        assert '"selected_group_id":"WB"' in system_prompt
-        assert '"getting_started_mode":"clone"' in system_prompt
-        assert '"draft_name":"Exact draft name"' in system_prompt
-        assert '"draft_description":"Exact draft description"' in system_prompt
-        assert '"draft_icon":"science"' in system_prompt
-        assert '"draft_visibility":"project"' in system_prompt
-        assert '"draft_allowed_group_ids":["FB","WB"]' in system_prompt
-        assert '"inherited_allowed_group_ids":["MGI"]' in system_prompt
-        assert '"group_prompt_override_ids":["FB","WB"]' in system_prompt
-        assert '"draft_output_schema_key":"gene"' in system_prompt
-        assert '"draft_is_dirty":true' in system_prompt
-        assert f'"draft_fingerprint":"sha256:{"a" * 64}"' in system_prompt
-        assert "every ID listed in `group_prompt_override_ids` is callable" in system_prompt
-        assert '"draft_tool_ids":["search_document","read_section","read_subsection","agr_curation_query"]' in system_prompt
-        assert "proactively identify concrete prompt improvements during normal conversation" in system_prompt
-        assert "requires no preliminary permission" in system_prompt
+        assert "<agent_workshop_context>" in prompt.instructions
+        assert "Current Context: Agent Workshop" in prompt.instructions
+        assert '"template_name":"Gene Validation"' in prompt.run_developer_context
+        assert '"custom_agent_name":"Gene Custom v3"' in prompt.run_developer_context
+        assert '"selected_group_id":"WB"' in prompt.run_developer_context
+        assert '"getting_started_mode":"clone"' in prompt.run_developer_context
+        assert '"draft_name":"Exact draft name"' in prompt.run_developer_context
+        assert '"draft_description":"Exact draft description"' in prompt.run_developer_context
+        assert '"draft_icon":"science"' in prompt.run_developer_context
+        assert '"draft_visibility":"project"' in prompt.run_developer_context
+        assert '"draft_allowed_group_ids":["FB","WB"]' in prompt.run_developer_context
+        assert '"inherited_allowed_group_ids":["MGI"]' in prompt.run_developer_context
+        assert '"group_prompt_override_ids":["FB","WB"]' in prompt.run_developer_context
+        assert '"draft_output_schema_key":"gene"' in prompt.run_developer_context
+        assert '"draft_is_dirty":true' in prompt.run_developer_context
+        assert f'"draft_fingerprint":"sha256:{"a" * 64}"' in prompt.run_developer_context
+        assert "every ID listed in `group_prompt_override_ids` is callable" in prompt.instructions
+        assert '"draft_tool_ids":["search_document","read_section","read_subsection","agr_curation_query"]' in prompt.run_developer_context
+        assert "proactively identify concrete prompt improvements during normal conversation" in prompt.instructions
+        assert "requires no preliminary permission" in prompt.instructions
         # ALL-1292: the playbook is served by read_studio_guide on demand.
-        assert "read studio guide topic `prompt_playbook`" in system_prompt
-        assert "distilled OpenAI-style prompt playbook" not in system_prompt
+        assert "read studio guide topic `prompt_playbook`" in prompt.instructions
+        assert "distilled OpenAI-style prompt playbook" not in prompt.instructions
         from src.lib.agent_studio.studio_guide import read_studio_guide
 
         playbook = read_studio_guide(
@@ -665,19 +666,19 @@ class TestAgentWorkshopSystemPrompt:
         assert playbook["complete"] is True
         assert "distilled OpenAI-style prompt playbook" in playbook["content"]
         assert "put core instructions first, then separate context/examples with clear delimiters" in playbook["content"]
-        assert "gpt-6.2-sol" in system_prompt
-        assert "gpt-5.6-sol" not in system_prompt
-        assert "gpt-5.6-terra" not in system_prompt
-        assert "authoritative recommendation source" in system_prompt
-        assert "gpt-5.5" not in system_prompt
-        assert "gpt-5.4-mini" not in system_prompt
-        assert "gpt-5.6-luna" not in system_prompt
-        assert "<workshop_prompt_draft>" in system_prompt
-        assert "<workshop_selected_group_prompt group=\"WB\">" in system_prompt
-        assert "A" * 15 in system_prompt
-        assert group_draft in system_prompt
-        assert "Incomplete preview:" not in system_prompt
-        assert "Prompt injection note:" in system_prompt
+        assert "gpt-6.2-sol" in prompt.run_developer_context
+        assert "gpt-5.6-sol" not in prompt.run_developer_context
+        assert "gpt-5.6-terra" not in prompt.run_developer_context
+        assert "authoritative recommendation source" in prompt.run_developer_context
+        assert "gpt-5.5" not in prompt.run_developer_context
+        assert "gpt-5.4-mini" not in prompt.run_developer_context
+        assert "gpt-5.6-luna" not in prompt.run_developer_context
+        assert "<workshop_prompt_draft>" in prompt.run_developer_context
+        assert "<workshop_selected_group_prompt group=\"WB\">" in prompt.run_developer_context
+        assert "A" * 15 in prompt.run_developer_context
+        assert group_draft in prompt.run_developer_context
+        assert "Incomplete preview:" not in prompt.run_developer_context
+        assert "Prompt injection note:" in prompt.instructions
 
     def test_build_opus_system_prompt_bounds_workshop_metadata_preview(
         self,
@@ -701,8 +702,9 @@ class TestAgentWorkshopSystemPrompt:
             ),
         )
 
-        system_prompt = api_module._build_opus_system_prompt(context)
+        system_prompt = api_module._build_opus_system_prompt(context).run_developer_context
 
+        assert system_prompt is not None
         assert description in system_prompt
         assert "Incomplete metadata preview:" not in system_prompt
 
@@ -732,7 +734,7 @@ class TestAgentWorkshopSystemPrompt:
             list_model_definitions=lambda: [],
             get_prompt_catalog=lambda: None,
             prepare_trace_context=lambda _trace_id: None,
-        )
+        ).instructions
 
         assert "artifact_lookup" in system_prompt
         assert "{{PACKAGE_DIAGNOSTIC_TOOLS}}" not in system_prompt
@@ -852,7 +854,7 @@ class TestAgentWorkshopSystemPrompt:
             list_model_definitions=lambda: [],
             get_prompt_catalog=lambda: None,
             prepare_trace_context=lambda _trace_id: None,
-        )
+        ).instructions
 
         assert "use `refresh_workshop_prompt` before judging" in system_prompt
         assert "inspect runtime tool schemas only when the requested change depends on their arguments" in system_prompt

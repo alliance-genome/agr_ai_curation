@@ -6,7 +6,7 @@ contracts, flow supervisor document/inspection context) travels on the agent's
 ``run_developer_context`` dataclass field so ``Agent.clone()``, Sentry's
 ``dataclasses.replace()``, and fan-out writer cloning preserve it, and
 ``MeasuredModel`` injects it as a developer message right after leading user
-message(s) on every request.
+message(s), or at the latest turn boundary for session-backed authoring.
 """
 
 from __future__ import annotations
@@ -81,26 +81,22 @@ def _is_compaction_item(item: Any) -> bool:
     return getattr(item, "type", None) == "compaction"
 
 
-def _is_user_message_item(item: Any) -> bool:
+def _is_message_item(item: Any, roles: tuple[str, ...]) -> bool:
     if isinstance(item, Mapping):
         role = item.get("role")
         item_type = item.get("type", "message")
     else:
         role = getattr(item, "role", None)
         item_type = getattr(item, "type", "message")
-    return role == "user" and item_type in (None, "message")
+    return role in roles and item_type in (None, "message")
 
 
-def inject_run_developer_context(input_value: Any, context: str) -> list[Any]:
-    """Return a new input list with ``context`` injected as a Layout U developer message.
+def inject_run_developer_context(input_value: Any, context: str, *, latest_turn: bool = False) -> list[Any]:
+    """Add context to a model-only copy, leaving SDK session and retry inputs intact.
 
-    Placement rule:
-    1. Normalize string input to ``[{"role": "user", "content": input_value}]``.
-    2. Preserve any leading ``compaction`` items at index 0..c-1.
-    3. Skip any leading ``user`` message items immediately following them.
-    4. Insert ``{"role": "developer", "content": context}`` at that position.
-
-    Never mutates the caller's list, so SDK history and retries remain clean.
+    Layout U follows leading compaction and user items. Studio follows the most
+    recent turn opener (user message or developer application event), before
+    that turn's tool calls. A compaction item can replace the opener.
     """
     if isinstance(input_value, str):
         items: list[Any] = [{"role": "user", "content": input_value}]
@@ -113,10 +109,19 @@ def inject_run_developer_context(input_value: Any, context: str) -> list[Any]:
         )
 
     index = 0
-    while index < len(items) and _is_compaction_item(items[index]):
-        index += 1
-    while index < len(items) and _is_user_message_item(items[index]):
-        index += 1
+    if latest_turn:
+        for position in range(len(items) - 1, -1, -1):
+            item = items[position]
+            if _is_message_item(item, ("user", "developer")) or _is_compaction_item(item):
+                index = position + 1
+                break
+        else:
+            raise StablePromptContextError("Cannot locate the latest turn in the model input.")
+    else:
+        while index < len(items) and _is_compaction_item(items[index]):
+            index += 1
+        while index < len(items) and _is_message_item(items[index], ("user",)):
+            index += 1
 
     developer_item = {"role": "developer", "content": context}
     return [*items[:index], developer_item, *items[index:]]
@@ -127,6 +132,7 @@ class StablePromptAgent(Agent):
     """SDK Agent that preserves ``run_developer_context`` across clones and fails closed."""
 
     run_developer_context: str | None = None
+    context_at_latest_turn: bool = False
 
     async def get_system_prompt(self, run_context: Any) -> str | None:
         require_measurement_wrapper_installed(self)

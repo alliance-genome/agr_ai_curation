@@ -3969,7 +3969,7 @@ async def chat_with_opus(
     else:
         clear_current_flow_context()
 
-    system_prompt = _build_opus_system_prompt(
+    studio_prompt = _build_opus_system_prompt(
         context=request.context,
         user_name=user_name,
         user_email=user_email,
@@ -4185,7 +4185,8 @@ async def chat_with_opus(
                 provider="openai",
                 model=AGENT_STUDIO_OPENAI_MODEL,
                 payload={
-                    "instructions": system_prompt,
+                    "instructions": studio_prompt.instructions,
+                    "run_developer_context": studio_prompt.run_developer_context,
                     "input": current_input_items,
                     "initially_visible_tools": initially_visible_definitions,
                     "tool_search": {
@@ -4234,7 +4235,8 @@ async def chat_with_opus(
                 ),
             )
             async for runtime_event in stream_agent_studio_run(
-                instructions=system_prompt,
+                instructions=studio_prompt.instructions,
+                run_developer_context=studio_prompt.run_developer_context,
                 input_items=current_input_items,
                 tools=tools,
                 state=run_state,
@@ -4570,7 +4572,7 @@ def _send_error_notification_sns(user_email: str, error_message: str, context: O
 
 async def _process_suggestion_background(
     messages: List[Dict[str, str]],
-    system_prompt: str,
+    studio_prompt: prompt_builder.AgentStudioPrompt,
     context: Optional[ChatContext],
     user_email: str,
     user_auth_sub: str,
@@ -4606,7 +4608,8 @@ async def _process_suggestion_background(
 
     try:
         execution = await run_forced_agent_studio_tool(
-            instructions=system_prompt,
+            instructions=studio_prompt.instructions,
+            run_developer_context=studio_prompt.run_developer_context,
             static_prompt=_load_agent_studio_system_prompt_template(),
             input_items=messages,
             tool_definition=SUGGESTION_TOOL,
@@ -4741,7 +4744,7 @@ async def submit_suggestion_direct(
                     )
 
         # Build the system prompt
-        system_prompt = _build_opus_system_prompt(request.context)
+        studio_prompt = _build_opus_system_prompt(request.context)
 
         # Create a forced message that instructs the authoring assistant to submit.
         context_description = []
@@ -4791,7 +4794,7 @@ Please review our conversation history above and submit a general suggestion usi
             background_tasks,
             _process_suggestion_background,
             messages=messages,
-            system_prompt=system_prompt,
+            studio_prompt=studio_prompt,
             context=request.context,
             user_email=user_email,
             user_auth_sub=user_auth_sub,
@@ -4822,8 +4825,8 @@ def _build_opus_system_prompt(
     context: Optional[ChatContext],
     user_name: Optional[str] = None,
     user_email: Optional[str] = None,
-) -> str:
-    """Build the AI Chat system prompt from UI context and user identity."""
+) -> prompt_builder.AgentStudioPrompt:
+    """Build the AI Chat instructions and current turn context."""
     from src.lib.agent_studio.context import prepare_trace_context
 
     return prompt_builder.build_opus_system_prompt(

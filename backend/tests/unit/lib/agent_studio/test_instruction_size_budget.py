@@ -121,7 +121,7 @@ def build_prompt(monkeypatch):
     monkeypatch.setattr(prompt_builder, "is_model_selectable", lambda _model: True)
     template = _alliance_template()
 
-    def _build(context: ChatContext | None) -> str:
+    def _build(context: ChatContext | None) -> prompt_builder.AgentStudioPrompt:
         return prompt_builder.build_opus_system_prompt(
             context,
             user_name="Curator Example",
@@ -136,7 +136,9 @@ def build_prompt(monkeypatch):
 
 @pytest.mark.parametrize("tab", sorted(STUDIO_BUDGETS))
 def test_studio_always_sent_instructions_stay_within_budget(build_prompt, tab):
-    prompt = build_prompt(_contexts()[tab])
+    parts = build_prompt(_contexts()[tab])
+    assert parts.run_developer_context is not None
+    prompt = parts.instructions + parts.run_developer_context
 
     assert len(prompt) <= STUDIO_BUDGETS[tab], (
         f"Agent Studio {tab} instructions grew to {len(prompt)} chars "
@@ -147,7 +149,7 @@ def test_studio_always_sent_instructions_stay_within_budget(build_prompt, tab):
 
 def test_every_referenced_guide_topic_exists_and_is_indexed(build_prompt):
     topics = {topic.topic_id for topic in studio_guide.studio_guide_topics(_alliance_template())}
-    prompts = [build_prompt(context) for context in _contexts().values()]
+    prompts = [build_prompt(context).instructions for context in _contexts().values()]
 
     referenced = set()
     for prompt in prompts:
@@ -195,13 +197,21 @@ def test_moved_reference_material_is_reachable_through_the_guide():
 def test_static_instructions_precede_per_user_and_per_run_context(build_prompt):
     workshop = build_prompt(_contexts()["agent_workshop"])
     flows = build_prompt(_contexts()["flows"])
+    empty_workshop = build_prompt(ChatContext(active_tab="agent_workshop"))
 
-    assert workshop.index("## Studio Guide") < workshop.index("</agent_workshop_context>")
-    assert workshop.index("</agent_workshop_context>") < workshop.index("<current_user>")
-    assert workshop.index("<current_user>") < workshop.index("<agent_workshop_current_draft>")
-    assert "Curator Example" not in workshop[: workshop.index("<current_user>")]
-    assert flows.index("</flow_context>") < flows.index("<current_user>")
-    assert "{{USER_GREETING}}" not in workshop
+    assert empty_workshop.instructions.encode() == workshop.instructions.encode()
+    assert empty_workshop.run_developer_context is not None
+    assert "<agent_workshop_current_draft>" not in empty_workshop.run_developer_context
+    assert workshop.run_developer_context is not None
+    assert flows.run_developer_context is not None
+    assert workshop.instructions.index("## Studio Guide") < workshop.instructions.index("</agent_workshop_context>")
+    assert "<current_user>" not in workshop.instructions
+    assert "<agent_workshop_current_draft>" not in workshop.instructions
+    assert workshop.run_developer_context.index("<current_user>") < workshop.run_developer_context.index("<agent_workshop_current_draft>")
+    assert "</flow_context>" in flows.instructions
+    assert "Curator Example" not in flows.instructions
+    assert "Curator Example" in flows.run_developer_context
+    assert "{{USER_GREETING}}" not in workshop.instructions
 
 
 def test_template_with_user_greeting_placeholder_fails_explicitly(monkeypatch):
@@ -355,7 +365,7 @@ def test_verification_pass_gate_and_credential_rule_survive_off_the_flows_tab(bu
     assert "NEVER report PASS when a required detail is incomplete" in verification
     assert "`output_key` is HIGH" in verification
 
-    agents_tab = build_prompt(ChatContext(active_tab="agents"))
+    agents_tab = build_prompt(ChatContext(active_tab="agents")).instructions
     assert "Ask for another person's credentials or bypass an access denial" in agents_tab
 
 
@@ -374,4 +384,4 @@ def test_core_template_references_resolve_to_core_guide_topics():
         list_model_definitions=list,
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _trace_id: None,
-    )
+    ).instructions

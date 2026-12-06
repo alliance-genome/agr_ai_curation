@@ -262,7 +262,7 @@ def _flow_reachable_guidance(relative_path: str) -> tuple[str, str]:
             list_model_definitions=lambda: [],
             get_prompt_catalog=lambda: SimpleNamespace(get_agent=lambda _agent_id: None),
             prepare_trace_context=lambda _trace_id: None,
-        )
+        ).instructions
     finally:
         prompt_builder.build_package_diagnostic_tools_prompt = original
     guide = "\n".join(topic.content for topic in studio_guide_topics(template))

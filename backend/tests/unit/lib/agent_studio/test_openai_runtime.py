@@ -851,3 +851,56 @@ def test_preparing_studio_history_preserves_deferred_namespaces_and_adds_runtime
     assert callable(disabled.call_model_input_filter)
     assert not {"read_run_history", "search_run_history", "read_pending_context"}.intersection(t.name for t in agent.tools if isinstance(t, FunctionTool))
     assert agent.tool_surface.deferred_names == before.deferred_names
+
+
+@pytest.mark.asyncio
+async def test_studio_latest_turn_context_stays_out_of_durable_history(monkeypatch, isolated_agent_history):
+    import json
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+    from agents import RunConfig
+    from src.lib.agent_studio.models import AgentWorkshopContext, ChatContext
+    from src.lib.agent_studio.prompt_builder import build_opus_system_prompt
+    from src.lib.openai_agents.chat_compaction_session import DurableChatHistorySession
+    from tests.unit.lib.openai_agents.test_model_request_measurement import FakeResponsesHTTPModel, _final
+
+    # Exercise the real Runner and durable session interface with in-memory storage.
+    stored = []
+    monkeypatch.setattr(DurableChatHistorySession, "_acquire_run_sync", lambda self: None)
+    monkeypatch.setattr(DurableChatHistorySession, "_get_items_sync", lambda self, limit: deepcopy(stored))
+    monkeypatch.setattr(DurableChatHistorySession, "_add_items_sync", lambda self, items: stored.extend(deepcopy(items)))
+    model = FakeResponsesHTTPModel([_final(f"reply {n}", f"resp_{n}") for n in range(3)])
+    provider = SimpleNamespace(get_model=lambda name: model)
+    monkeypatch.setattr(runtime, "build_owned_openai_responses_resources", lambda: SimpleNamespace(provider=provider))
+    monkeypatch.setattr(runtime, "_run_config", lambda **kw: RunConfig(model_provider=provider, tracing_disabled=True))
+    monkeypatch.setattr(runtime, "close_owned_openai_resources", AsyncMock())
+
+    for n, role in enumerate(("user", "developer", "user")):
+        prompt = build_opus_system_prompt(
+            ChatContext(session_id="studio", trace_id=f"trace-{n}", active_tab="agent_workshop",
+                        agent_workshop=AgentWorkshopContext(prompt_draft=f"draft-{n}")),
+            user_name=f"Curator {n}", load_template=lambda: "Studio instructions",
+            list_model_definitions=list, get_prompt_catalog=lambda: None,
+            prepare_trace_context=lambda trace_id: f"Inspect {trace_id}",
+        )
+        assert prompt.run_developer_context is not None
+        for value in (f"Curator {n}", f"draft-{n}", f"trace-{n}"):
+            assert value in prompt.run_developer_context
+            assert value not in prompt.instructions
+
+        opener = {"role": role, "content": f"turn {n}"}
+        history_before = json.dumps(stored).encode()
+        async for _ in runtime.stream_agent_studio_run(
+            instructions=prompt.instructions, run_developer_context=prompt.run_developer_context,
+            input_items=[opener], tools=[], state=runtime.AgentStudioRunState(trace_id=f"run-{n}"),
+            session_id="studio", user_id="owner", current_turn_id=f"turn-{n}", max_turns=1,
+            model_settings=runtime.build_agent_studio_model_settings(max_output_tokens=100, prompt_cache=_STUDIO_CACHE),
+        ):
+            pass
+        wire = model.calls[n]
+        assert wire["instructions"].encode() == model.calls[0]["instructions"].encode()
+        assert json.dumps(wire["input"][:-2]).encode() == history_before
+        assert wire["input"][-2:] == [opener, {"role": "developer", "content": prompt.run_developer_context}]
+        assert stored[-2] == opener
+        assert stored[-1]["role"] == "assistant"
+        assert "agent_workshop_current_draft" not in json.dumps(stored)
