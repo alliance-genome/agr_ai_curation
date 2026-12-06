@@ -88,6 +88,9 @@ def _attach_object_targets(updated, scope, artifact_id, root_target, *, origin):
 
 def attach_object_targets_in_transaction(db, updated, artifact_id, root_target, *, origin):
     """Attach immutable targets within the caller's locked publication transaction."""
+    from src.lib.domain_packs.input_selectors import candidate_evidence_records
+    from .evidence_labels import bind_evidence_labels
+
     def register(identity, original, parent):
         return store.register_target_in_transaction(
             db,
@@ -152,6 +155,8 @@ def attach_object_targets_in_transaction(db, updated, artifact_id, root_target, 
             "fields": fields,
             "elements": elements,
         }
+        if elements:
+            bind_evidence_labels(obj.metadata["validation_history"], candidate_evidence_records(updated, obj))
     return updated
 
 

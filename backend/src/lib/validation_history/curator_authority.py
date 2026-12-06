@@ -46,7 +46,20 @@ def anchor_for_path(refs, path):
     return {"target_id": refs["target_id"], "suffix": list(parts)}
 
 
-def anchored_path(refs, anchor):
+def list_item_anchor_for_path(refs, path):
+    """Bind a label's suffix to its deepest existing list item."""
+    parts = _parts(path)
+    for length in range(len(parts), 0, -1):
+        if isinstance(parts[length - 1], int):
+            anchor = anchor_for_path(refs, _path(parts[:length]))
+            if anchor["suffix"]:
+                continue  # An outer list item can still carry the missing suffix.
+            return {"target_id": anchor["target_id"], "suffix": list(parts[length:])}
+    return None
+
+
+def path_for_active_anchor(refs, anchor):
+    """Current address of a stable target, or None when it has left the projection."""
     if anchor["target_id"] == refs["target_id"]:
         return _path(anchor["suffix"])
     for path, target in refs["fields"].items():
@@ -55,7 +68,14 @@ def anchored_path(refs, anchor):
     for path, targets in refs["elements"].items():
         if anchor["target_id"] in targets:
             return _path([*parse_field_path(path), targets.index(anchor["target_id"]), *anchor["suffix"]])
-    raise store.HistoryConflict("Curator value anchor is no longer in this projection")
+    return None
+
+
+def anchored_path(refs, anchor):
+    path = path_for_active_anchor(refs, anchor)
+    if path is None:
+        raise store.HistoryConflict("Curator value anchor is no longer in this projection")
+    return path
 
 
 

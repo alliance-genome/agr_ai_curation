@@ -188,6 +188,10 @@ def planned(scope, tmp_path, monkeypatch, request):
     if fixture_shape == "three":
         env.extracted_objects = [CuratableObjectEnvelope(object_type="Annotation", pending_ref_id=name,
             payload={"evidence_code_curies": ["eco:" + name]}) for name in "ABC"]
+    if isinstance(fixture_options, dict) and "evidence_records" in fixture_options:
+        records = fixture_options["evidence_records"]
+        env.extracted_objects[0].evidence_record_ids = [r["evidence_record_id"] for r in records]
+        env.metadata["evidence_records"] = records
     if fixture_shape == "evidence":
         env.extracted_objects[0].evidence_record_ids = ["original-evidence"]
         env.metadata["evidence_records"] = [{"evidence_record_id": "original-evidence",

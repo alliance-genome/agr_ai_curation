@@ -71,7 +71,8 @@ def plan(source_entry, proposals, *, contribution_id, structure=None):
     for proposal in proposals:
         mappings.update(validate(source_entry, proposal))
         apply_value(result["payload"], proposal, structure)
-    refs = {"target_id": old_refs["target_id"], "fields": {}, "elements": {}}
+    refs = result["metadata"]["validation_history"]
+    refs.update(fields={}, elements={})
     additions = []
     relationships = []
 
@@ -125,6 +126,5 @@ def plan(source_entry, proposals, *, contribution_id, structure=None):
     walk(result["payload"], "", refs["target_id"])
     old_ids = set(old_refs["fields"].values()) | {tid for ids in old_refs["elements"].values() for tid in ids}
     new_ids = set(refs["fields"].values()) | {tid for ids in refs["elements"].values() for tid in ids}
-    result["metadata"]["validation_history"] = refs
     return {"entry": result, "additions": additions, "retired_ids": sorted(old_ids - new_ids),
             "relationships": relationships}
