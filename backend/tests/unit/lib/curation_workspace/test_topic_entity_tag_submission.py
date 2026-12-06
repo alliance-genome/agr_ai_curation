@@ -43,9 +43,8 @@ from src.schemas.curation_workspace import (
     SubmissionPayloadContract,
 )
 from tests.unit.lib.curation_workspace import test_session_service as seeds
-from tests.unit.lib.curation_workspace.test_session_service import (  # noqa: F401
-    db_session,
-)
+
+pytest_plugins = ("tests.unit.lib.curation_workspace.test_session_service",)
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 ALLIANCE_PYTHON_SRC = REPO_ROOT / "packages" / "alliance" / "python" / "src"
