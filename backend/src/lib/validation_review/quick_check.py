@@ -13,8 +13,10 @@ In ``strict_skip`` mode (default), the check runs synchronously before the
 supervisor reviewer starts and auto-accepts only structurally eligible top-level
 records routed to ``strict == "skip"`` (never auto-removing records). If every
 obligation is ready after advancing dependent validators, the supervisor reviewer
-is skipped (0 turns). Any operational failure fails open to the full supervisor
-review.
+is skipped (0 turns). Any pre-commit operational failure fails open to the full
+supervisor review; once auto-accepts have committed, post-commit errors (such as
+wave-2 advancement stops or status-read failures) propagate through the normal
+review-stop handler with those committed accepts retained.
 
 In ``shadow`` mode, the check runs asynchronously alongside supervisor review as
 a pure observer that changes no review state, packet content, reviewer prompt or
@@ -920,12 +922,7 @@ async def apply_strict_skip(
         )
         if pinned is None:
             return None
-        if len(pinned) == 3:
-            packet_id, body, remaining_deadline = pinned
-        else:
-            packet_id, body = pinned
-            remaining_deadline = None
-        deadline_at = None if remaining_deadline is None else (perf_counter() + remaining_deadline)
+        packet_id, body, deadline_at = pinned
         payload["packet_id"] = packet_id
         source, prepared, client = await asyncio.to_thread(
             _prepare_strict_skip, body, curator_request, record
@@ -941,9 +938,13 @@ async def apply_strict_skip(
             )
             await asyncio.to_thread(_emit, payload, event_type=STRICT_SKIP_EVENT_TYPE)
             return None
+        if deadline_at is not None:
+            remaining = (deadline_at - admission.now()).total_seconds()
+            if remaining <= 0:
+                raise ReviewStopped("expired")
         async with client:
             if deadline_at is not None:
-                remaining = deadline_at - perf_counter()
+                remaining = (deadline_at - admission.now()).total_seconds()
                 if remaining <= 0:
                     raise ReviewStopped("expired")
                 try:

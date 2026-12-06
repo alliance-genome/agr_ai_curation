@@ -879,14 +879,14 @@ def test_pin_review_packet_checks_live_admission_and_writes_no_unused_packet_fac
     monkeypatch.setenv("VALIDATION_REVIEW_DEADLINE_SECONDS", "10")
     _, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
     # On an extraction-only episode with deadline_seconds configured and started_at unset,
-    # pinning an active packet starts the episode clock and returns remaining deadline seconds.
+    # pinning an active packet starts the episode clock and returns the absolute expiry timestamp.
     pinned = reads.pin_review_packet(scope, episode, with_deadline=True)
     assert pinned is not None
-    _, _, remaining = pinned
-    assert remaining is not None and 0 < remaining <= 10.0
+    _, _, deadline_at = pinned
     with store.SessionLocal() as db:
         ep = db.get(ValidationReviewEpisode, episode)
         assert ep is not None and ep.started_at is not None
+        assert deadline_at == ep.started_at + timedelta(seconds=10)
 
     # Expire the episode clock: returns None without persisting any new packet fact.
     real_now = admission.now

@@ -1101,7 +1101,7 @@ async def test_strict_skip_auto_accepts_all_eligible_records_and_skips_reviewer(
     caplog.set_level(logging.INFO, logger=quick_check.__name__)
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
     recorded = []
 
     def fake_record(context, *, checkpoint_request, operation_id, packet_id, packet_decisions):
@@ -1162,7 +1162,7 @@ async def test_strict_skip_never_auto_removes_and_respects_structural_blocks(dec
     # R4 has an optional_input_absent entry -> blocked even when Luna says skip.
     packet["records"][3]["review"].append({"review": "optional_input_absent", "handle": "D9"})
     packet["handles"]["D9"] = {"record": "R4", "target_id": "t4", "decision_unit_id": "t4", "expected_version": 0}
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
 
     # R1: skip; R2: remove (must NOT auto-remove -> stays for sol); R3: sol; R4: skip (blocked); R5, R6: skip.
     def custom_answers(body):
@@ -1220,7 +1220,7 @@ async def test_strict_skip_fails_open_on_operational_errors(failure_mode, decisi
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
     if failure_mode == "provider_error":
         decisions.respond = lambda body: httpx2.Response(503, json={"error": {"message": "down"}})
     elif failure_mode == "commit_error":
@@ -1262,7 +1262,7 @@ async def test_strict_skip_propagates_cancellation_and_paper_run_budget_without_
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
 
     class _FailingClient:
         async def __aenter__(self):
@@ -1341,7 +1341,7 @@ async def test_strict_skip_does_not_swallow_post_commit_advance_work_error(decis
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
     monkeypatch.setattr(
         review_decisions,
         "record_packet_decisions",
@@ -1395,7 +1395,7 @@ async def test_strict_skip_rejects_invalid_or_out_of_range_provider_probabilitie
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
     record_spy = Mock(side_effect=AssertionError("must not auto-accept with invalid probabilities"))
     monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
 
@@ -1447,7 +1447,7 @@ async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
-    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet)))
+    monkeypatch.setattr(reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), None))
     record_spy = Mock(side_effect=AssertionError("must not auto-accept with duplicate entries"))
     monkeypatch.setattr(review_decisions, "record_packet_decisions", record_spy)
 
@@ -1492,14 +1492,17 @@ async def test_strict_skip_rejects_duplicate_question_names_and_choice_values(
 
 @pytest.mark.asyncio
 async def test_strict_skip_propagates_episode_deadline_expiry_as_review_stopped(captured, monkeypatch):
-    from src.lib.validation_review import reads
+    from datetime import timedelta
+    from src.lib.validation_review import admission, reads
     from src.lib.validation_review.admission import ReviewStopped
 
     monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
     packet = _strict_skip_packet(validators=False)
     # 0.02s remaining episode deadline.
     monkeypatch.setattr(
-        reads, "pin_review_packet", lambda *a, **kw: ("packet-1", copy.deepcopy(packet), 0.02)
+        reads,
+        "pin_review_packet",
+        lambda *a, **kw: ("packet-1", copy.deepcopy(packet), admission.now() + timedelta(seconds=0.02)),
     )
 
     class _SlowClient:
@@ -1523,5 +1526,50 @@ async def test_strict_skip_propagates_episode_deadline_expiry_as_review_stopped(
             advance_work=AsyncMock(),
         )
 
+    assert captured.reports == []
+    assert captured.events == []
+
+
+@pytest.mark.asyncio
+async def test_strict_skip_expired_before_dispatch_makes_zero_provider_calls(captured, monkeypatch):
+    from datetime import timedelta
+    from src.lib.validation_review import admission, reads
+    from src.lib.validation_review.admission import ReviewStopped
+
+    monkeypatch.setenv("VALIDATION_REVIEW_QUICK_CHECK_MODE", "strict_skip")
+    packet = _strict_skip_packet(validators=False)
+    # Episode deadline already elapsed before dispatch (e.g., slow packet preparation).
+    monkeypatch.setattr(
+        reads,
+        "pin_review_packet",
+        lambda *a, **kw: ("packet-1", copy.deepcopy(packet), admission.now() - timedelta(seconds=2)),
+    )
+
+    post_calls = []
+
+    class _NoCallClient:
+        async def __aenter__(self):
+            post_calls.append("enter")
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            post_calls.append("post")
+            raise AssertionError("Luna provider must not be called after episode expiry")
+
+    monkeypatch.setattr(quick_check, "_decisions_client", _NoCallClient)
+
+    with pytest.raises(ReviewStopped, match="expired"):
+        await quick_check.apply_strict_skip(
+            _context(),
+            curator_request=QUESTION,
+            record=_source(),
+            checkpoint_provider=Mock(),
+            advance_work=AsyncMock(),
+        )
+
+    assert post_calls == []
     assert captured.reports == []
     assert captured.events == []

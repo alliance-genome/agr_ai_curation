@@ -791,9 +791,10 @@ def _pin_packet(db, scope, ep, episode_id, check_followup):
 def pin_review_packet(scope, episode_id, *, with_deadline: bool = False):
     """Pin an open, live, unready review packet without recording a reviewer read.
 
-    Returns ``(packet_id, body)`` (or ``(packet_id, body, remaining_deadline)``
-    when ``with_deadline=True``), or ``None`` (without persisting a packet fact)
-    when the episode is not open, is retired/superseded/expired, is already
+    Returns ``(packet_id, body)`` (or ``(packet_id, body, deadline_at)``
+    when ``with_deadline=True``, where ``deadline_at`` is the absolute UTC expiry
+    timestamp or ``None`` when uncapped), or ``None`` (without persisting a packet
+    fact) when the episode is not open, is retired/superseded/expired, is already
     ready, has no decidable handles, or belongs to a curator-requested workspace
     round (``review_target_ids is not None``). When an active packet is pinned
     on an episode with ``deadline_seconds`` configured and ``started_at`` unset,
@@ -824,18 +825,16 @@ def pin_review_packet(scope, episode_id, *, with_deadline: bool = False):
         body = _build_packet(db, scope, ep, episode_id, None)
         if body["ready"] or not body["handles"]:
             return None
-        remaining_deadline = None
+        deadline_at = None
         if deadline is not None:
             if ep.started_at is None:
                 ep.started_at = current_time
-                remaining_deadline = float(deadline)
-            else:
-                remaining_deadline = (ep.started_at + timedelta(seconds=deadline) - now()).total_seconds()
-                if remaining_deadline <= 0:
-                    return None
+            deadline_at = ep.started_at + timedelta(seconds=deadline)
+            if now() >= deadline_at:
+                return None
         fact = _store_packet(db, ep, body)
         if with_deadline:
-            return fact.id, body, remaining_deadline
+            return fact.id, body, deadline_at
         return fact.id, body
 
 
