@@ -22,6 +22,7 @@ _ALLOWED_TAG_KEYS = {
     "budget_limit_type",
     "flow_failure_type",
     "failure_category",
+    "failure_type",
     "phase",
     "provider",
     "run_kind",

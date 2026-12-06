@@ -1087,18 +1087,32 @@ detail. The caller receives the original cancellation after cleanup.
 
 The supplement stage of an import (`supplement_wait.py`) sends no event for a
 supplement left out for the provider's reasons or for time (not converted,
-conversion failed, not converted in time), and none for a curator login that
-expired (`DocumentSourceLoginExpired`, the curator's own condition; the import
-fails by name). When the stage itself fails unexpectedly, it reports once under
-component `document_sources` and operation `supplement_stage`, with only the tag
-`failure_type` (the exception's type name). The exception is the fixed,
-chain-free "Supplement stage failed" (or "Supplement stage launch failed" with
-`include_request=False` if launching the worker task fails after the main paper
-commits); paper, file names, the reference, the
-curator and any text are omitted. The job then ends failed with a named message;
-the main paper stays usable. An error after the stage's job was made terminal
-elsewhere (the curator deleted the paper, which can make a listing fail, or a
-dead-wait cancel) is not a stage failure: no event, nothing more written.
+conversion failed, not converted in time), none for ordinary curator or shutdown
+cancellations, and none for a curator login that expired
+(`DocumentSourceLoginExpired`, the curator's own condition; the import fails by
+name). Slot acquisition (including queued database reads, heartbeats, and queued
+cancellation writes) and stage execution share one failure boundary in
+`_run_guarded`. When the stage fails unexpectedly while queued or running, it
+reports once under component `document_sources` and operation `supplement_stage`
+with `include_request=False` and only the allowlisted tag `failure_type` (the
+exception's type name, preserved through `report_runtime_exception` and
+`before_send`). The exception is the fixed, chain-free "Supplement stage failed"
+(or "Supplement stage launch failed" if launching the worker task fails after
+the main paper commits); paper, file names, the reference, the curator and any
+text are omitted. Reporting is best effort: if Sentry delivery raises, its
+companion warning skips log-event promotion and the worker still attempts the
+named terminal failure write (`outcomes.failed`) and releases only a slot it
+actually acquired. If that terminal failure write itself raises, the worker logs a fixed message
+and exception class with `sentry_skip_event=True` (no raw traceback or SQL
+parameters) and reports a sanitized "Supplement stage terminal write failed"
+event under the same `document_sources` / `supplement_stage` contract with
+`phase="terminal_write"` so it stays distinguishable from the primary failure
+even when content redaction is enabled, rather than letting raw database errors
+escape the detached task. The companion primary-failure log likewise uses a
+fixed message and exception class with `sentry_skip_event=True`. The main paper
+stays usable. An error after the stage's job was made terminal elsewhere (the
+curator deleted the paper, which can make a listing fail, or a dead-wait
+cancel) is not a stage failure: no event, nothing more written.
 
 ### Topic-tag curator group refusal
 

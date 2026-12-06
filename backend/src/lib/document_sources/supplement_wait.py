@@ -762,39 +762,80 @@ def start_supplement_stage(
     return task
 
 
+def _report_stage_failure(
+    exc: BaseException,
+    *,
+    message: str = "Supplement stage failed",
+    phase: str | None = None,
+) -> None:
+    """Best-effort sanitized Sentry report for unexpected supplement-stage failures."""
+    tags: dict[str, str] = {"failure_type": type(exc).__name__}
+    if phase is not None:
+        tags["phase"] = phase
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error(message),
+            component="document_sources",
+            operation="supplement_stage",
+            tags=tags,
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to report supplement stage failure (%s)",
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
+
+
 async def _run_guarded(
     *, job_id: str, run: Callable[[], Awaitable[None]], outcomes: StageOutcomes,
 ) -> None:
-    slots = _slots()
+    slots: asyncio.Semaphore | None = None
+    slot_acquired = False
     try:
-        await _wait_for_slot(slots, job_id=job_id, outcomes=outcomes)
-    except _JobNoLongerActive:
-        return
-    except PDFCancellationError:
-        await outcomes.cancelled()
-        return
-    try:
+        slots = _slots()
+        try:
+            await _wait_for_slot(slots, job_id=job_id)
+        except _JobNoLongerActive:
+            return
+        except PDFCancellationError:
+            await outcomes.cancelled()
+            return
+        slot_acquired = True
         await run()
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        # A failure of the stage itself ends the job by name; never a silent task death.
-        logger.exception(
-            "Supplement stage of job %s failed", job_id, extra={"sentry_skip_event": True},
+        # A failure while queued or running ends the job by name; never a silent task death.
+        logger.error(
+            "Supplement stage of job %s failed (%s)",
+            job_id,
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
         )
-        report_runtime_exception(
-            sanitized_runtime_error("Supplement stage failed"),
-            component="document_sources",
-            operation="supplement_stage",
-            tags={"failure_type": type(exc).__name__},
-        )
-        await outcomes.failed(SUPPLEMENT_STAGE_FAILED_MESSAGE)
+        _report_stage_failure(exc)
+        try:
+            await outcomes.failed(SUPPLEMENT_STAGE_FAILED_MESSAGE)
+        except Exception as mark_exc:
+            logger.error(
+                "Failed to mark supplement stage job %s failed (%s)",
+                job_id,
+                type(mark_exc).__name__,
+                extra={"sentry_skip_event": True},
+            )
+            _report_stage_failure(
+                mark_exc,
+                message="Supplement stage terminal write failed",
+                phase="terminal_write",
+            )
     finally:
-        slots.release()
+        if slot_acquired and slots is not None:
+            slots.release()
 
 
 async def _wait_for_slot(
-    slots: asyncio.Semaphore, *, job_id: str, outcomes: StageOutcomes,
+    slots: asyncio.Semaphore, *, job_id: str,
 ) -> None:
     """Wait for a running slot, in order, recording activity at the poll interval meanwhile.
 

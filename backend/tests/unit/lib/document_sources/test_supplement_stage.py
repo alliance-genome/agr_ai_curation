@@ -687,8 +687,435 @@ async def test_the_stage_failure_report_carries_no_paper_or_curator_content(job,
     assert str(exc) == "Supplement stage failed"
     assert exc.__cause__ is None and exc.__context__ is None
     assert kwargs["tags"] == {"failure_type": "RuntimeError"}
+    assert kwargs["include_request"] is False
     flattened = repr((str(exc), kwargs))
     assert secret_title not in flattened and secret_token not in flattened
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_redaction", ["false", "true"])
+async def test_stage_failure_report_preserves_failure_type_through_sentry_serialization(
+    job, monkeypatch, caplog, content_redaction,
+):
+    """End-to-end check through report_runtime_exception + before_send and JSON log formatter."""
+    import json
+
+    import sentry_sdk
+    from sentry_sdk.transport import Transport
+
+    from src.lib.logging_config import JsonFormatter
+    from src.lib.observability.sentry import before_send
+
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", content_redaction)
+    secret_title = "Private paper title about made-up-gene-2"
+    secret_token = "curator-token-" + "9876543210"
+    secret_filename = "Confidential_supplement_table_9.xlsx"
+    events = []
+
+    class _MemoryTransport(Transport):
+        def capture_envelope(self, envelope):
+            events.extend(
+                item.get_event() for item in envelope.items if item.headers["type"] == "event"
+            )
+
+    class _FailingOutcomes(_Outcomes):
+        async def failed(self, message):
+            raise KeyError(f"db params with {secret_filename}")
+
+    async def _boom():
+        raise KeyError(f"{secret_title} {secret_token}")
+
+    with caplog.at_level("ERROR"), sentry_sdk.Client(
+        dsn="http://public@localhost/1",
+        transport=_MemoryTransport,
+        before_send=before_send,
+        default_integrations=False,
+        include_local_variables=False,
+    ) as client, sentry_sdk.isolation_scope() as scope:
+        scope.set_client(client)
+        await stage.start_supplement_stage(job_id=JOB_ID, run=_boom, outcomes=_FailingOutcomes())
+
+    primary_event, terminal_event = events
+    for event in (primary_event, terminal_event):
+        assert event["tags"]["runtime_component"] == "document_sources"
+        assert event["tags"]["operation"] == "supplement_stage"
+        assert event["tags"]["failure_type"] == "KeyError"
+        assert "request" not in event
+        assert len(event["exception"]["values"]) == 1
+
+    assert "phase" not in primary_event["tags"]
+    assert terminal_event["tags"]["phase"] == "terminal_write"
+    if content_redaction == "false":
+        assert primary_event["exception"]["values"][0]["value"] == "Supplement stage failed"
+        assert (
+            terminal_event["exception"]["values"][0]["value"]
+            == "Supplement stage terminal write failed"
+        )
+
+    serialized = json.dumps(events)
+    assert secret_title not in serialized
+    assert secret_token not in serialized
+    assert secret_filename not in serialized
+
+    formatter = JsonFormatter()
+    formatted_logs = "\n".join(formatter.format(rec) for rec in caplog.records)
+    assert secret_title not in formatted_logs
+    assert secret_token not in formatted_logs
+    assert secret_filename not in formatted_logs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["read", "write"])
+async def test_queued_sql_failure_ends_job_reports_once_and_preserves_slot_accounting(
+    job, monkeypatch, failure_point,
+):
+    """A DB read or heartbeat write failure while queued ends the job by name without
+    over-releasing the concurrency semaphore."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    monkeypatch.setattr(stage, "get_document_supplement_listing_poll_seconds", lambda: 0.01)
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    if failure_point == "read":
+        orig_get = stage.pdf_job_service.get_job_by_id
+
+        def _failing_get(**kwargs):
+            if kwargs["job_id"] == "job-queued":
+                raise RuntimeError("db read failed")
+            return orig_get(**kwargs)
+
+        monkeypatch.setattr(stage.pdf_job_service, "get_job_by_id", _failing_get)
+    else:
+        orig_update = stage.pdf_job_service.update_progress
+
+        def _failing_update(**kwargs):
+            if kwargs["job_id"] == "job-queued":
+                raise ValueError("db write failed")
+            return orig_update(**kwargs)
+
+        monkeypatch.setattr(stage.pdf_job_service, "update_progress", _failing_update)
+
+    holder_started = asyncio.Event()
+    release_holder = asyncio.Event()
+    third_started = asyncio.Event()
+    ran: list[str] = []
+
+    async def _holder():
+        holder_started.set()
+        await release_holder.wait()
+
+    async def _queued():
+        ran.append("queued")
+
+    async def _third():
+        ran.append("third")
+        third_started.set()
+
+    holder_task = stage.start_supplement_stage(job_id="job-holder", run=_holder, outcomes=_Outcomes())
+    await holder_started.wait()
+
+    queued_outcomes = _Outcomes()
+    queued_task = stage.start_supplement_stage(job_id="job-queued", run=_queued, outcomes=queued_outcomes)
+    await asyncio.wait_for(queued_task, timeout=5)
+
+    expected_type = "RuntimeError" if failure_point == "read" else "ValueError"
+    assert queued_outcomes.ended == [f"failed: {stage.SUPPLEMENT_STAGE_FAILED_MESSAGE}"]
+    assert len(reported) == 1
+    assert str(reported[0][0]) == "Supplement stage failed"
+    assert reported[0][1]["component"] == "document_sources"
+    assert reported[0][1]["operation"] == "supplement_stage"
+    assert reported[0][1]["tags"] == {"failure_type": expected_type}
+    assert reported[0][1]["include_request"] is False
+    assert "queued" not in ran
+
+    # Slot accounting must remain 1-in-use (0 available) while holder still runs.
+    third_task = stage.start_supplement_stage(job_id="job-third", run=_third, outcomes=_Outcomes())
+    await asyncio.sleep(0.05)
+    assert not third_started.is_set()
+
+    release_holder.set()
+    await asyncio.wait_for(asyncio.gather(holder_task, third_task), timeout=5)
+    assert third_started.is_set()
+    assert stage._slots()._value == 1
+
+
+@pytest.mark.asyncio
+async def test_queued_sql_failure_when_slot_granted_simultaneously_releases_slot_once(
+    job, monkeypatch,
+):
+    """If the active holder releases the slot while the queued worker's SQL call is in flight
+    and that SQL call raises, the worker releases the just-granted slot once (not zero or twice)."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    monkeypatch.setattr(stage, "get_document_supplement_listing_poll_seconds", lambda: 0.01)
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    import threading
+
+    loop = asyncio.get_running_loop()
+    in_sql = asyncio.Event()
+    unblock_sql = threading.Event()
+    orig_get = stage.pdf_job_service.get_job_by_id
+
+    def _blocking_failing_get(**kwargs):
+        if kwargs["job_id"] == "job-queued":
+            loop.call_soon_threadsafe(in_sql.set)
+            unblock_sql.wait(timeout=5)
+            raise RuntimeError("db read failed right after slot grant")
+        return orig_get(**kwargs)
+
+    monkeypatch.setattr(stage.pdf_job_service, "get_job_by_id", _blocking_failing_get)
+
+    holder_started = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _holder():
+        holder_started.set()
+        await release_holder.wait()
+
+    holder_task = stage.start_supplement_stage(job_id="job-holder", run=_holder, outcomes=_Outcomes())
+    await holder_started.wait()
+
+    queued_outcomes = _Outcomes()
+    queued_task = stage.start_supplement_stage(
+        job_id="job-queued", run=lambda: asyncio.sleep(0), outcomes=queued_outcomes,
+    )
+    await asyncio.wait_for(in_sql.wait(), timeout=5)
+    assert in_sql.is_set()
+
+    # Holder releases the slot while queued task is blocked inside get_job_by_id;
+    # let the event loop grant the semaphore to queued task's acquiring future.
+    release_holder.set()
+    await asyncio.wait_for(holder_task, timeout=5)
+    await asyncio.sleep(0.02)
+
+    unblock_sql.set()
+    await asyncio.wait_for(queued_task, timeout=5)
+
+    assert queued_outcomes.ended == [f"failed: {stage.SUPPLEMENT_STAGE_FAILED_MESSAGE}"]
+    assert len(reported) == 1
+    assert stage._slots()._value == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancellation_during_queued_sql_cleanup_is_not_swallowed(job, monkeypatch):
+    """If shutdown cancels a queued worker right as a queued SQL read raises,
+    semaphore cleanup must not suspend and swallow CancelledError."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    monkeypatch.setattr(stage, "get_document_supplement_listing_poll_seconds", lambda: 0.01)
+    monkeypatch.setattr(stage, "report_runtime_exception", lambda _exc, **_kwargs: True)
+
+    holder_started = asyncio.Event()
+    release_holder = asyncio.Event()
+
+    async def _holder():
+        holder_started.set()
+        await release_holder.wait()
+
+    holder_task = stage.start_supplement_stage(job_id="job-holder", run=_holder, outcomes=_Outcomes())
+    await holder_started.wait()
+
+    class _YieldingOutcomes(_Outcomes):
+        async def failed(self, message):
+            await asyncio.sleep(0)
+            await super().failed(message)
+
+    queued_outcomes = _YieldingOutcomes()
+    queued_task_ref: list[asyncio.Task] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def _to_thread_cancel_then_fail(func, *args, **kwargs):
+        if func is stage.pdf_job_service.get_job_by_id and kwargs.get("job_id") == "job-queued":
+            asyncio.get_running_loop().call_soon(queued_task_ref[0].cancel)
+            raise RuntimeError("db read failed during shutdown")
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(stage.asyncio, "to_thread", _to_thread_cancel_then_fail)
+
+    queued_task = stage.start_supplement_stage(
+        job_id="job-queued", run=lambda: asyncio.sleep(0), outcomes=queued_outcomes,
+    )
+    queued_task_ref.append(queued_task)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(queued_task, timeout=5)
+
+    assert queued_task.cancelled()
+    assert queued_outcomes.ended == []
+    await asyncio.sleep(0)
+    assert stage._slots()._value == 0
+
+    release_holder.set()
+    await asyncio.wait_for(holder_task, timeout=5)
+    assert stage._slots()._value == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["running", "queued"])
+async def test_reporter_failure_does_not_skip_terminal_failed_write_or_break_slots(
+    job, monkeypatch, caplog, phase,
+):
+    """Best-effort Sentry delivery raising must never skip outcomes.failed or corrupt slots."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    monkeypatch.setattr(stage, "get_document_supplement_listing_poll_seconds", lambda: 0.01)
+
+    def _broken_reporter(_exc, **_kwargs):
+        raise RuntimeError("sentry transport down")
+
+    monkeypatch.setattr(stage, "report_runtime_exception", _broken_reporter)
+
+    if phase == "running":
+        outcomes = _Outcomes()
+
+        async def _boom():
+            raise KeyError("stage bug")
+
+        with caplog.at_level("WARNING"):
+            await stage.start_supplement_stage(job_id=JOB_ID, run=_boom, outcomes=outcomes)
+
+        assert outcomes.ended == [f"failed: {stage.SUPPLEMENT_STAGE_FAILED_MESSAGE}"]
+        assert stage._slots()._value == 1
+    else:
+        orig_get = stage.pdf_job_service.get_job_by_id
+
+        def _failing_get(**kwargs):
+            if kwargs["job_id"] == "job-queued":
+                raise RuntimeError("db read failed")
+            return orig_get(**kwargs)
+
+        monkeypatch.setattr(stage.pdf_job_service, "get_job_by_id", _failing_get)
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def _holder():
+            holder_started.set()
+            await release_holder.wait()
+
+        holder_task = stage.start_supplement_stage(job_id="job-holder", run=_holder, outcomes=_Outcomes())
+        await holder_started.wait()
+        outcomes = _Outcomes()
+        with caplog.at_level("WARNING"):
+            queued_task = stage.start_supplement_stage(
+                job_id="job-queued", run=lambda: asyncio.sleep(0), outcomes=outcomes,
+            )
+            await asyncio.wait_for(queued_task, timeout=5)
+
+        assert outcomes.ended == [f"failed: {stage.SUPPLEMENT_STAGE_FAILED_MESSAGE}"]
+        assert stage._slots()._value == 0
+        release_holder.set()
+        await asyncio.wait_for(holder_task, timeout=5)
+        assert stage._slots()._value == 1
+
+    reporter_warnings = [
+        rec for rec in caplog.records
+        if "Failed to report supplement stage failure" in rec.getMessage()
+    ]
+    assert reporter_warnings and all(getattr(rec, "sentry_skip_event", False) for rec in reporter_warnings)
+
+
+@pytest.mark.asyncio
+async def test_terminal_failed_write_error_reports_sanitized_without_crashing_task(job, monkeypatch):
+    """If outcomes.failed raises after a stage crash, both failures report sanitized and
+    the acquired slot is still released cleanly."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    class _FailingOutcomes(_Outcomes):
+        async def failed(self, message):
+            raise ConnectionError("db unavailable during mark_failed")
+
+    async def _boom():
+        raise KeyError("stage bug")
+
+    await stage.start_supplement_stage(job_id=JOB_ID, run=_boom, outcomes=_FailingOutcomes())
+
+    assert len(reported) == 2
+    assert str(reported[0][0]) == "Supplement stage failed"
+    assert reported[0][1]["tags"] == {"failure_type": "KeyError"}
+    assert str(reported[1][0]) == "Supplement stage terminal write failed"
+    assert reported[1][1]["tags"] == {"failure_type": "ConnectionError", "phase": "terminal_write"}
+    assert all(
+        item[1]["component"] == "document_sources"
+        and item[1]["operation"] == "supplement_stage"
+        and item[1]["include_request"] is False
+        for item in reported
+    )
+    assert stage._slots()._value == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["cancel_requested", "terminal_elsewhere", "shutdown_cancel"])
+async def test_queued_ordinary_and_shutdown_cancellations_stay_quiet_and_preserve_slots(
+    job, monkeypatch, exit_kind,
+):
+    """Curator cancel, external terminalization, and shutdown cancellation while queued do
+    not emit Sentry events or over-release slots."""
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS", "1")
+    monkeypatch.setattr(stage, "get_document_supplement_listing_poll_seconds", lambda: 0.01)
+    reported = []
+    monkeypatch.setattr(
+        stage, "report_runtime_exception",
+        lambda exc, **kwargs: reported.append((exc, kwargs)),
+    )
+
+    orig_get = stage.pdf_job_service.get_job_by_id
+
+    def _queued_state_get(**kwargs):
+        if kwargs["job_id"] == "job-queued":
+            if exit_kind == "cancel_requested":
+                return SimpleNamespace(status="cancel_requested", cancel_requested=True)
+            if exit_kind == "terminal_elsewhere":
+                return SimpleNamespace(status="cancelled", cancel_requested=False)
+        return orig_get(**kwargs)
+
+    monkeypatch.setattr(stage.pdf_job_service, "get_job_by_id", _queued_state_get)
+
+    holder_started = asyncio.Event()
+    release_holder = asyncio.Event()
+    queued_ran = False
+
+    async def _holder():
+        holder_started.set()
+        await release_holder.wait()
+
+    async def _queued():
+        nonlocal queued_ran
+        queued_ran = True
+
+    holder_task = stage.start_supplement_stage(job_id="job-holder", run=_holder, outcomes=_Outcomes())
+    await holder_started.wait()
+
+    queued_outcomes = _Outcomes()
+    queued_task = stage.start_supplement_stage(job_id="job-queued", run=_queued, outcomes=queued_outcomes)
+
+    if exit_kind == "shutdown_cancel":
+        await asyncio.sleep(0.03)
+        queued_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued_task
+        assert queued_outcomes.ended == []
+    else:
+        await asyncio.wait_for(queued_task, timeout=5)
+        expected = ["cancelled"] if exit_kind == "cancel_requested" else []
+        assert queued_outcomes.ended == expected
+
+    assert reported == []
+    assert queued_ran is False
+    assert stage._slots()._value == 0
+
+    release_holder.set()
+    await asyncio.wait_for(holder_task, timeout=5)
+    assert stage._slots()._value == 1
 
 
 
