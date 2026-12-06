@@ -19,25 +19,12 @@ import type {
   CurationSubmissionRecord,
 } from '@/features/curation/types'
 
-export const TOPIC_ENTITY_TAG_ADAPTER_KEY = 'topic_entity_tag'
-
 export function supportsDirectSubmission(
   session: CurationReviewSession,
   submissionHistory?: CurationSubmissionRecord[],
 ): boolean {
-  if (session.adapter.adapter_key === TOPIC_ENTITY_TAG_ADAPTER_KEY) {
+  if (session.adapter.direct_submit_supported === true) {
     return true
-  }
-
-  const metadata = session.adapter.metadata
-  if (metadata && typeof metadata === 'object') {
-    if (metadata.direct_submit_enabled === true) {
-      return true
-    }
-    const targetKeys = metadata.direct_submit_target_keys
-    if (Array.isArray(targetKeys) && targetKeys.length > 0) {
-      return true
-    }
   }
 
   return getLatestDirectSubmission(session, submissionHistory) !== null
@@ -83,10 +70,7 @@ export function formatSubmissionExternalReference(
   if (!ref) {
     return null
   }
-  const isTopicTag =
-    submission.adapter_key === TOPIC_ENTITY_TAG_ADAPTER_KEY
-    || submission.submission_state?.topic_entity_tag_id !== undefined
-  return isTopicTag ? `Tag #${ref}` : ref
+  return ref.startsWith('#') ? ref : `#${ref}`
 }
 
 export function formatSubmissionTimestamp(isoValue?: string | null): string | null {
@@ -265,9 +249,7 @@ export default function WorkspaceDirectSubmitControls({
       ? 'Retry submission'
       : isAccepted
         ? 'Update submission'
-        : session.adapter.adapter_key === TOPIC_ENTITY_TAG_ADAPTER_KEY
-          ? 'Submit tag'
-          : 'Submit'
+        : 'Submit'
 
   const buttonVariant: 'contained' | 'outlined' =
     isAccepted && !editedAfterSubmit ? 'outlined' : 'contained'

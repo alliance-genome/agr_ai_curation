@@ -2860,12 +2860,13 @@ describe('CurationWorkspacePage', () => {
     expect(screen.queryByTestId('workspace-submission-receipt')).not.toBeInTheDocument()
   })
 
-  it('surfaces Submit tag for topic_entity_tag sessions, opens direct-submit dialog, and renders durable accepted receipt', async () => {
+  it('surfaces Submit for direct-submit-capable sessions, opens direct-submit dialog, and renders durable accepted receipt', async () => {
     const user = userEvent.setup()
     const workspace = buildWorkspace()
     workspace.session.adapter = {
       adapter_key: 'topic_entity_tag',
       display_label: 'Topic Entity Tag',
+      direct_submit_supported: true,
       metadata: {},
     }
     workspace.session.document = {
@@ -2992,7 +2993,7 @@ describe('CurationWorkspacePage', () => {
 
     renderPage('/curation/session-1')
 
-    const submitBtn = await screen.findByRole('button', { name: 'Submit tag' })
+    const submitBtn = await screen.findByRole('button', { name: 'Submit' })
     expect(screen.getByRole('button', { name: 'Export' })).toBeInTheDocument()
     await user.click(submitBtn)
 
@@ -3009,7 +3010,7 @@ describe('CurationWorkspacePage', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Submit' }))
 
     expect(await within(dialog).findByTestId('direct-submit-receipt-alert')).toHaveTextContent(
-      'Tag #5234602',
+      '#5234602',
     )
     expect(serviceMocks.executeCurationSubmission).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -3028,7 +3029,7 @@ describe('CurationWorkspacePage', () => {
 
     const receipt = await screen.findByTestId('workspace-submission-receipt')
     expect(receipt).toHaveTextContent('Submitted')
-    expect(receipt).toHaveTextContent('Tag #5234602')
+    expect(receipt).toHaveTextContent('#5234602')
     expect(await screen.findByRole('button', { name: 'Update submission' })).toBeInTheDocument()
   })
 
@@ -3038,6 +3039,7 @@ describe('CurationWorkspacePage', () => {
     workspace.session.adapter = {
       adapter_key: 'topic_entity_tag',
       display_label: 'Topic Entity Tag',
+      direct_submit_supported: true,
       metadata: {},
     }
     const pendingSubmission = {
@@ -3102,6 +3104,6 @@ describe('CurationWorkspacePage', () => {
 
     const acceptedReceipt = await screen.findByTestId('workspace-submission-receipt')
     expect(acceptedReceipt).toHaveTextContent('Submitted')
-    expect(acceptedReceipt).toHaveTextContent('Tag #778899')
+    expect(acceptedReceipt).toHaveTextContent('#778899')
   })
 })

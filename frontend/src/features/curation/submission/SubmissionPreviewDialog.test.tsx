@@ -770,7 +770,7 @@ describe('SubmissionPreviewDialog', () => {
     expect(onSubmit).toHaveBeenCalledWith(previewResponse)
     const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
     expect(receiptAlert).toHaveTextContent('Created topic entity tag 5234602 in ABC.')
-    expect(receiptAlert).toHaveTextContent('Tag #5234602')
+    expect(receiptAlert).toHaveTextContent('#5234602')
     expect(receiptAlert).toHaveTextContent('Created')
     expect(screen.queryByRole('button', { name: 'Submit' })).not.toBeInTheDocument()
   })
@@ -907,7 +907,7 @@ describe('SubmissionPreviewDialog', () => {
 
     expect(onRetry).toHaveBeenCalledWith(pendingRecord)
     const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
-    expect(receiptAlert).toHaveTextContent('Tag #991122')
+    expect(receiptAlert).toHaveTextContent('#991122')
     expect(receiptAlert).toHaveTextContent('Unchanged')
   })
 

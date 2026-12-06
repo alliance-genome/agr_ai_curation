@@ -23,6 +23,7 @@ function buildSession(
       adapter_key: 'topic_entity_tag',
       display_label: 'Topic Entity Tag',
       color_token: 'teal',
+      direct_submit_supported: true,
       metadata: {},
     },
     document: {
@@ -136,6 +137,7 @@ describe('WorkspaceDirectSubmitControls', () => {
         adapter: {
           adapter_key: 'gene',
           display_label: 'Gene',
+          direct_submit_supported: false,
           metadata: {},
         },
       }),
@@ -144,13 +146,28 @@ describe('WorkspaceDirectSubmitControls', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('renders a primary Submit tag button for topic_entity_tag before submission', async () => {
+  it('does not infer direct submission from adapter_key alone when direct_submit_supported is false', () => {
+    const { container } = renderControls({
+      session: buildSession({
+        adapter: {
+          adapter_key: 'topic_entity_tag',
+          display_label: 'Topic Entity Tag',
+          direct_submit_supported: false,
+          metadata: {},
+        },
+      }),
+    })
+
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('renders a primary Submit button when direct_submit_supported is true before submission', async () => {
     const user = userEvent.setup()
     const onOpenSubmit = vi.fn()
     renderControls({ onOpenSubmit })
 
     expect(screen.queryByTestId('workspace-submission-receipt')).not.toBeInTheDocument()
-    const submitBtn = screen.getByRole('button', { name: 'Submit tag' })
+    const submitBtn = screen.getByRole('button', { name: 'Submit' })
     expect(submitBtn).toBeEnabled()
 
     await user.click(submitBtn)
@@ -174,7 +191,7 @@ describe('WorkspaceDirectSubmitControls', () => {
     expect(receipt).toHaveAttribute('role', 'status')
     expect(receipt.tagName).not.toBe('BUTTON')
     expect(receipt).toHaveTextContent('Submitted')
-    expect(receipt).toHaveTextContent('Tag #5234602')
+    expect(receipt).toHaveTextContent('#5234602')
     expect(receipt).toHaveAttribute('data-submission-status', 'accepted')
 
     const updateBtn = screen.getByRole('button', { name: 'Update submission' })

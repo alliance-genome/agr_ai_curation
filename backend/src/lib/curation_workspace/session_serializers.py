@@ -73,6 +73,7 @@ from src.schemas.curation_workspace import (
     EvidenceAnchor,
     FieldValidationResult,
     FieldValidationStatus,
+    SubmissionMode,
     SubmissionPayloadContract,
 )
 from src.schemas.domain_envelope import DomainEnvelope
@@ -113,6 +114,41 @@ def _actor_ref(user_map: dict[str, User], actor_id: str | None) -> CurationActor
     )
 
 
+def _adapter_supports_direct_submit(adapter_key: str) -> bool:
+    """Return True iff the adapter declares direct-submit targets backed by a transport."""
+
+    from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
+
+    registry = load_curation_adapter_registry()
+    export_adapter = registry.get_export_adapter(adapter_key)
+    if export_adapter is None:
+        return False
+
+    supported_modes = getattr(export_adapter, "supported_submission_modes", ())
+    if SubmissionMode.DIRECT_SUBMIT not in supported_modes:
+        return False
+
+    raw_targets = getattr(export_adapter, "direct_submit_target_keys", None)
+    if not raw_targets or isinstance(raw_targets, (str, bytes)):
+        return False
+
+    declared_targets = {
+        target.strip()
+        for target in raw_targets
+        if isinstance(target, str) and target.strip()
+    }
+    if not declared_targets:
+        return False
+
+    transport_targets = {
+        target.strip()
+        for transport_adapter in registry.submission_transport_adapters()
+        for target in getattr(transport_adapter, "supported_target_keys", ())
+        if isinstance(target, str) and target.strip()
+    }
+    return bool(declared_targets & transport_targets)
+
+
 def _adapter_ref(
     session: ReviewSessionModel,
     *,
@@ -122,6 +158,7 @@ def _adapter_ref(
     return CurationAdapterRef(
         adapter_key=session.adapter_key,
         display_label=display_label,
+        direct_submit_supported=_adapter_supports_direct_submit(session.adapter_key),
         metadata=dict(metadata or {}),
     )
 
