@@ -38,11 +38,10 @@ export function resolveValueLabelsFromMetadata(
     return null
   }
   const nested = metadata.field_metadata
-  const nestedDisplay =
-    nested && typeof nested === 'object' && !Array.isArray(nested)
-      ? (nested as Record<string, unknown>).display
-      : undefined
-  const rawDisplay = nestedDisplay ?? metadata.display
+  if (!nested || typeof nested !== 'object' || Array.isArray(nested)) {
+    return null
+  }
+  const rawDisplay = (nested as Record<string, unknown>).display
   if (!rawDisplay || typeof rawDisplay !== 'object' || Array.isArray(rawDisplay)) {
     return null
   }

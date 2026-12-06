@@ -708,21 +708,10 @@ function resolutionsByFieldPath(
   return resolutions
 }
 
-function reviewRowFieldsByPath(
-  reviewRow: DomainEnvelopeReviewRow | null,
-): Map<string, DomainEnvelopeReviewRowSummaryField> {
-  const fieldsByPath = new Map<string, DomainEnvelopeReviewRowSummaryField>()
-  for (const field of reviewRow ? reviewRowFields(reviewRow) : []) {
-    fieldsByPath.set(field.field_path, field)
-  }
-  return fieldsByPath
-}
-
 function cellDisplayText(
   field: CurationDraftField | null,
   resolution: DomainEnvelopeReviewFieldResolution | null,
   comparison: HorizontalGridExtractorComparison | null,
-  reviewRowField: DomainEnvelopeReviewRowSummaryField | null = null,
 ): string | null {
   if (!field) {
     return null
@@ -735,10 +724,7 @@ function cellDisplayText(
   if (comparison?.outcome === 'unresolved') {
     return HORIZONTAL_GRID_UNRESOLVED_TEXT
   }
-  const valueLabels =
-    resolveValueLabelsFromMetadata(field.metadata)
-    ?? resolveValueLabelsFromMetadata(reviewRowField?.metadata)
-  return formatHorizontalGridValue(field.value, valueLabels)
+  return formatHorizontalGridValue(field.value, resolveValueLabelsFromMetadata(field.metadata))
 }
 
 function overriddenValues(
@@ -817,7 +803,6 @@ function projectRow(
   const projectedFieldsByPath = new Map(
     [...fieldsByPath.entries()].filter(([, field]) => isGridCellField(row, field)),
   )
-  const reviewRowFieldsMap = reviewRowFieldsByPath(row.reviewRow)
   const evidence = [...row.evidenceAnchors].sort(compareEvidence)
   const validationSummaries = [...row.validationSummaries].sort(compareValidationSummaries)
   const columnFieldPaths = new Set(
@@ -932,12 +917,7 @@ function projectRow(
       fieldPath,
       hasField: field !== null,
       value: field?.value ?? null,
-      displayText: cellDisplayText(
-        field,
-        resolution,
-        comparison,
-        reviewRowFieldsMap.get(fieldPath) ?? null,
-      ),
+      displayText: cellDisplayText(field, resolution, comparison),
       resolution,
       resolutionDetails: [],
       resolutionLinesId: null,

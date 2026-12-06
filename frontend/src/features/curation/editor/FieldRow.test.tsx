@@ -296,7 +296,7 @@ describe('FieldRow', () => {
     expect(onChange).toHaveBeenCalledWith(true)
   })
 
-  it('renders read-only boolean fields using direct display.value_labels metadata', () => {
+  it('renders read-only boolean fields using field_metadata.display.value_labels', () => {
     renderFieldRow({
       field: createField({
         field_key: 'status_flag',
@@ -307,10 +307,12 @@ describe('FieldRow', () => {
         value: true,
         seed_value: true,
         metadata: {
-          display: {
-            value_labels: {
-              false: 'Has data (Positive)',
-              true: 'No data (Negative)',
+          field_metadata: {
+            display: {
+              value_labels: {
+                false: 'Has data (Positive)',
+                true: 'No data (Negative)',
+              },
             },
           },
         },

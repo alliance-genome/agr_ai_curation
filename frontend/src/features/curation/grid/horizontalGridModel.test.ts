@@ -2528,6 +2528,9 @@ describe('buildHorizontalGridModel', () => {
             field_type: 'boolean',
             metadata: {
               source_field_path: 'status_flag',
+              field_metadata: {
+                display: { value_labels: valueLabels },
+              },
             },
           },
         ],
@@ -2535,10 +2538,6 @@ describe('buildHorizontalGridModel', () => {
 
       const positiveRow = reviewRowWithFields('obj-pos', [{ path: 'status_flag', resolution: null }])
       const negativeRow = reviewRowWithFields('obj-neg', [{ path: 'status_flag', resolution: null }])
-      // Simulate an older persisted draft whose reviewRow carries the fresh pack display metadata.
-      ;(negativeRow.metadata.workspace_fields as Array<Record<string, unknown>>)[0]!.metadata = {
-        display: { value_labels: valueLabels },
-      }
 
       const model = buildHorizontalGridModel({
         candidates: [positiveCandidate, negativeCandidate],
