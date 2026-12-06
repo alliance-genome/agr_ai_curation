@@ -154,6 +154,18 @@ class CanaryProvider:
 
         for module in (benchmark_catalog, runtime_catalog, selected_catalog):
             monkeypatch.setattr(module, "build_curator_route_catalog", build_catalog)
+        from src.lib.config import models_loader
+        monkeypatch.setattr(models_loader, "_model_registry", {
+            entry.model: models_loader.ModelDefinition(
+                model_id=entry.model,
+                name=entry.model,
+                provider=entry.provider,
+                supports_reasoning=bool(entry.reasoning_efforts),
+                reasoning_options=list(entry.reasoning_efforts),
+            )
+            for entry in _catalog().models
+        })
+        monkeypatch.setattr(models_loader, "_initialized", True)
 
         def agent(key, **kwargs):
             assert key == "extractor"

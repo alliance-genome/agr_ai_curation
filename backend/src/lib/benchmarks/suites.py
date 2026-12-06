@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
-from src.lib.config.models_loader import resolve_model_id
+from src.lib.config.models_loader import list_models, resolve_model_id
 
-from .errors import BenchmarkCatalogError
+from .errors import BenchmarkCatalogError, StaleBenchmarkRouteError
 from .models import (
     BenchmarkConfiguration,
+    BenchmarkModelCatalogEntry,
     BenchmarkRouteCatalog,
     BenchmarkSuite,
     BenchmarkSuiteRoute,
@@ -77,38 +79,96 @@ def load_checked_in_suites(root: Path) -> tuple[BenchmarkSuite, ...]:
     return suites
 
 
+def current_model_catalog_entries() -> tuple[BenchmarkModelCatalogEntry, ...]:
+    """Project the currently loaded model catalog into benchmark route entries."""
+    return tuple(
+        BenchmarkModelCatalogEntry.model_validate(
+            {
+                "provider": model.provider,
+                "model": model.model_id,
+                "reasoning_efforts": (
+                    tuple(model.reasoning_options) if model.supports_reasoning else ()
+                ),
+            }
+        )
+        for model in list_models()
+    )
+
+
 def _validate_route(
     route: BenchmarkSuiteRoute,
     *,
-    catalog: BenchmarkRouteCatalog,
+    models: Sequence[BenchmarkModelCatalogEntry],
     context: str,
+    stale_slot: str | None = None,
 ) -> None:
     matches = [
         item
-        for item in catalog.models
+        for item in models
         if item.provider == route.provider and item.model == route.model
     ]
     if not matches:
         resolved_id = resolve_model_id(route.model)
         if resolved_id != route.model:
-            raise BenchmarkCatalogError(
+            fresh_plan = " Prepare a new benchmark plan." if stale_slot is not None else ""
+            message = (
                 f"{context} asks for model '{route.model}', which the model catalog "
                 f"has replaced with '{resolved_id}'; a replaced version cannot be "
                 f"benchmarked. Route to '{resolved_id}', or benchmark a new version "
-                "before it replaces the current one (as a hidden catalog entry)."
+                f"before it replaces the current one (as a hidden catalog entry).{fresh_plan}"
             )
-        raise BenchmarkCatalogError(
+            if stale_slot is not None:
+                raise StaleBenchmarkRouteError(
+                    message,
+                    slot=stale_slot,
+                    provider=route.provider,
+                    model=route.model,
+                    replacement_model=resolved_id,
+                )
+            raise BenchmarkCatalogError(message)
+        fresh_plan = "; prepare a new benchmark plan." if stale_slot is not None else ""
+        message = (
             f"{context} uses unknown provider/model route "
-            f"'{route.provider}/{route.model}'"
+            f"'{route.provider}/{route.model}'{fresh_plan}"
         )
+        if stale_slot is not None:
+            raise StaleBenchmarkRouteError(
+                message,
+                slot=stale_slot,
+                provider=route.provider,
+                model=route.model,
+            )
+        raise BenchmarkCatalogError(message)
     model = matches[0]
     if route.reasoning_effort is not None and route.reasoning_effort not in set(
         model.reasoning_efforts
     ):
         allowed = ", ".join(model.reasoning_efforts) or "none"
-        raise BenchmarkCatalogError(
+        fresh_plan = ". Prepare a new benchmark plan." if stale_slot is not None else ""
+        message = (
             f"{context} reasoning effort '{route.reasoning_effort}' is not supported "
-            f"by '{route.model}'; allowed values: {allowed}"
+            f"by '{route.model}'; allowed values: {allowed}{fresh_plan}"
+        )
+        if stale_slot is not None:
+            raise StaleBenchmarkRouteError(
+                message,
+                slot=stale_slot,
+                provider=route.provider,
+                model=route.model,
+                reasoning_effort=route.reasoning_effort,
+            )
+        raise BenchmarkCatalogError(message)
+
+
+def require_current_routes(routes: Mapping[str, BenchmarkSuiteRoute]) -> None:
+    """Validate frozen cell routes against the current model catalog before dispatch."""
+    current_models = current_model_catalog_entries()
+    for slot, route in sorted(routes.items()):
+        _validate_route(
+            route,
+            models=current_models,
+            context=f"frozen route slot '{slot}'",
+            stale_slot=slot,
         )
 
 
@@ -173,7 +233,7 @@ def resolve_suite(
         for slot, route in configuration.routes.items():
             _validate_route(
                 route,
-                catalog=catalog,
+                models=catalog.models,
                 context=f"configuration '{configuration.configuration_id}' slot '{slot}'",
             )
 
@@ -186,7 +246,7 @@ def resolve_suite(
         for slot, route in resolved_routes.items():
             _validate_route(
                 route,
-                catalog=catalog,
+                models=catalog.models,
                 context=f"resolved slot '{slot}'",
             )
         resolved_configurations.append(

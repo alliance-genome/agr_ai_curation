@@ -16,6 +16,7 @@ from src.lib.benchmarks.models import (
 from src.lib.benchmarks.suites import (
     load_checked_in_suites,
     load_suite,
+    require_current_routes,
     resolve_suite,
     validate_suite,
 )
@@ -340,6 +341,81 @@ def test_plan_rejects_unavailable_model(model, message, tmp_path, request):
         _resolve(payload)
 
     assert str(exc.value) == f"configuration 'low-extractor' slot 'agent:extractor' {message}"
+
+
+def test_require_current_routes_accepts_current_and_hidden_models(tmp_path, request):
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "models:\n"
+        "  - model_id: model-a\n"
+        "    provider: provider-a\n"
+        "    supports_reasoning: true\n"
+        "    reasoning_options: [low, high]\n"
+        "  - model_id: model-hidden\n"
+        "    provider: provider-a\n"
+        "    curator_visible: false\n"
+        "    supports_reasoning: false\n",
+        encoding="utf-8",
+    )
+    request.addfinalizer(models_loader.reset_cache)
+    models_loader.load_models(path, packages_dir=tmp_path / "no-packages", force_reload=True)
+
+    require_current_routes(
+        {
+            "supervisor": _route(model="model-a", effort="high"),
+            "agent:extractor": _route(model="model-hidden", effort=None),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        (
+            BenchmarkSuiteRoute(provider="provider-a", model="model-old", reasoning_effort="high"),
+            "frozen route slot 'agent:extractor' asks for model 'model-old', which the model catalog "
+            "has replaced with 'model-a'; a replaced version cannot be benchmarked. Route to 'model-a', "
+            "or benchmark a new version before it replaces the current one (as a hidden catalog entry). "
+            "Prepare a new benchmark plan.",
+        ),
+        (
+            BenchmarkSuiteRoute(provider="provider-a", model="model-unknown"),
+            "frozen route slot 'agent:extractor' uses unknown provider/model route "
+            "'provider-a/model-unknown'; prepare a new benchmark plan.",
+        ),
+        (
+            BenchmarkSuiteRoute(provider="provider-b", model="model-a", reasoning_effort="high"),
+            "frozen route slot 'agent:extractor' uses unknown provider/model route "
+            "'provider-b/model-a'; prepare a new benchmark plan.",
+        ),
+        (
+            BenchmarkSuiteRoute(provider="provider-a", model="model-a", reasoning_effort="low"),
+            "frozen route slot 'agent:extractor' reasoning effort 'low' is not supported by 'model-a'; "
+            "allowed values: high. Prepare a new benchmark plan.",
+        ),
+    ],
+    ids=["replaced", "unknown", "provider-changed", "reasoning-remapped"],
+)
+def test_require_current_routes_rejects_stale_frozen_routes(route, expected, tmp_path, request):
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        "models:\n"
+        "  - model_id: model-a\n"
+        "    provider: provider-a\n"
+        "    supports_reasoning: true\n"
+        "    reasoning_options: [high]\n"
+        "    reasoning_map:\n"
+        "      low: high\n"
+        "    replaces: [model-old]\n",
+        encoding="utf-8",
+    )
+    request.addfinalizer(models_loader.reset_cache)
+    models_loader.load_models(path, packages_dir=tmp_path / "no-packages", force_reload=True)
+
+    with pytest.raises(BenchmarkCatalogError) as exc:
+        require_current_routes({"agent:extractor": route})
+
+    assert str(exc.value) == expected
 
 
 def test_plan_enforces_all_approved_limits():

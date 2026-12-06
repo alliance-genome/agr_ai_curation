@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Any, Callable
 from uuid import UUID, uuid4
 
+from src.lib.benchmarks.errors import StaleBenchmarkRouteError
 from src.lib.benchmarks.models import ResolvedBenchmarkCell, ResolvedBenchmarkPlan
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
 from src.lib.benchmarks.curator_authorization import authorize_benchmark_curator
@@ -31,6 +32,7 @@ from src.lib.observability.langfuse import report_langfuse_failure
 from src.lib.openai_agents.config import (
     get_benchmark_cell_timeout_seconds,
     get_benchmark_execution_enabled,
+    get_benchmark_max_failure_detail_chars,
     get_benchmark_worker_concurrency,
     get_benchmark_worker_enabled,
     get_benchmark_worker_heartbeat_seconds,
@@ -100,6 +102,24 @@ def _bounded_failure(category: str, exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, BenchmarkInvocationBudgetExceeded):
         return {"category": "invocation_budget_exhausted", "retryable": False,
                 "detail": str(exc), "limit": exc.limit, "admitted": exc.admitted}
+    if isinstance(exc, StaleBenchmarkRouteError):
+        bounded_slot, detail = exc.bounded_slot_and_detail(
+            get_benchmark_max_failure_detail_chars()
+        )
+        failure: dict[str, Any] = {
+            "category": category,
+            "retryable": False,
+            "requires_fresh_plan": True,
+            "detail": detail,
+            "slot": bounded_slot,
+            "provider": exc.provider,
+            "model": exc.model,
+        }
+        if exc.replacement_model is not None:
+            failure["replacement_model"] = exc.replacement_model
+        if exc.reasoning_effort is not None:
+            failure["reasoning_effort"] = exc.reasoning_effort
+        return failure
     return {
         "category": category,
         "retryable": False,

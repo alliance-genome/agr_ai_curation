@@ -95,6 +95,10 @@ async def test_result_resolution_enforces_all_execution_scope_filters(monkeypatc
             "origin_session_id": run_id,
             "extraction_result_refs": [{"extraction_result_id": str(records[0].id)}],
         }
+        from src.lib.config.models_loader import get_default_model
+
+        default_model = get_default_model()
+        assert default_model is not None
         scope = {"document_id": str(documents[0].id), "user_id": owner, "run_id": run_id}
         cell = ResolvedBenchmarkCell.model_validate({
             "cell_id": "sha256:" + "1" * 64,
@@ -106,7 +110,7 @@ async def test_result_resolution_enforces_all_execution_scope_filters(monkeypatc
                 "resolver": "fixture", "reference": "paper-1", "version": "1",
                 "digest": "sha256:" + "2" * 64,
             },
-            "routes": {"supervisor": {"provider": "openai", "model": "synthetic-model"}},
+            "routes": {"supervisor": {"provider": default_model.provider, "model": default_model.model_id}},
         })
 
         async def completed_flow(**kwargs):
