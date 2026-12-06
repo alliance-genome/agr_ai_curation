@@ -1,7 +1,7 @@
 """Object-local routing labels for immutable evidence records."""
 from collections.abc import Mapping
 
-from src.lib.domain_packs.evidence_scope import evidence_record_field_paths, evidence_record_id
+from src.lib.domain_packs.evidence_scope import EvidenceRecordView, evidence_record_field_paths, evidence_record_id
 from .curator_authority import list_item_anchor_for_path, path_for_active_anchor
 
 
@@ -23,48 +23,56 @@ def bind_evidence_labels(refs, records):
             labels.setdefault(path, anchor)
 
 
-def projected_evidence_record(record, refs, *, whole_record):
-    """Return a validator view, omitting retired labels while preserving every live tag."""
-    anchors = refs.get("evidence_label_anchors", {}).get(evidence_record_id(record) or "")
-    if not anchors:
-        return record
-    changes = {}
-    for label in evidence_record_field_paths(record):
-        if label in anchors:
-            current = path_for_active_anchor(refs, anchors[label])
-            if current != label:
-                changes[label] = current
-    if not changes:
-        return record
+def projected_evidence_record(view: EvidenceRecordView, refs, refs_by_owner, *, whole_record):
+    """Route in object-local coordinates and display each attachment in its owner's coordinates."""
+    record = view.record
+    record_id = evidence_record_id(record) or ""
 
-    def project_one(mapping):
+    def resolve(label, owner_refs):
+        if isinstance(label, str):
+            anchor = owner_refs.get("evidence_label_anchors", {}).get(record_id, {}).get(label)
+            if anchor is not None:
+                return path_for_active_anchor(owner_refs, anchor)
+        return label
+
+    local = {label: resolve(label, refs) for label in view.field_paths}
+    field_paths = tuple(dict.fromkeys(path for path in local.values() if path is not None))
+    if not whole_record and view.field_paths and not field_paths:
+        # Retired labels must not turn into untagged evidence for every check.
+        return None
+
+    def project_one(mapping, owner_refs):
         label = mapping.get("field_path")
-        if not isinstance(label, str) or label not in changes:
+        current = resolve(label, owner_refs)
+        if current == label:
             return mapping
         result = dict(mapping)
-        if changes[label] is None:
+        if current is None:
             del result["field_path"]
         else:
-            result["field_path"] = changes[label]
+            result["field_path"] = current
         return result
 
-    result = dict(project_one(record))
+    def project_target(target):
+        if not isinstance(target, Mapping):
+            return target
+        for key in ("object_id", "pending_ref_id"):
+            if isinstance(target.get(key), str):
+                return project_one(target, refs_by_owner.get((key, target[key]), {}))
+        return project_one(target, refs)
+
+    result = dict(project_one(record, refs))
     if isinstance(record.get("field_paths"), (list, tuple)):
-        labels = []
+        paths = []
         for label in record["field_paths"]:
-            if isinstance(label, str) and label in changes:
-                if changes[label] is None:
+            if isinstance(label, str):
+                label = local.get(label, label)
+                if label is None:
                     continue
-                label = changes[label]
-            labels.append(label)
-        result["field_paths"] = labels
+            paths.append(label)
+        result["field_paths"] = paths
     if isinstance(record.get("envelope_target"), Mapping):
-        result["envelope_target"] = project_one(record["envelope_target"])
+        result["envelope_target"] = project_target(record["envelope_target"])
     if isinstance(record.get("envelope_targets"), (list, tuple)):
-        result["envelope_targets"] = [project_one(target) if isinstance(target, Mapping) else target
-                                      for target in record["envelope_targets"]]
-    if not whole_record and not evidence_record_field_paths(result):
-        # A formerly indexed quote has no surviving destination. It must not
-        # become untagged evidence, which would send it to every field check.
-        return None
-    return result
+        result["envelope_targets"] = [project_target(target) for target in record["envelope_targets"]]
+    return EvidenceRecordView(result, field_paths)

@@ -348,6 +348,88 @@ def test_nested_reorder_and_retirement_project_only_live_quote_labels(tmp_path):
     assert envelope.metadata["evidence_records"] == records
 
 
+def test_missing_nested_item_keeps_its_parent_after_reorder(tmp_path):
+    from src.lib.validation_history.evidence_labels import bind_evidence_labels
+
+    missing = "relations[1].conditions[1]"
+    records = [_record("missing", missing)]
+    envelope = _envelope(records)
+    obj = envelope.extracted_objects[0]
+    refs = {"target_id": "record", "fields": {"relations[1].conditions": "second-conditions"},
+            "elements": {"relations": ["first", "second"], "relations[0].conditions": ["heat", "cold"],
+                         "relations[1].conditions": ["drug"]}}
+    obj.metadata["validation_history"] = refs
+    bind_evidence_labels(refs, records)
+    obj.payload["relations"].reverse()
+    refs["fields"] = {"relations[0].conditions": "second-conditions"}
+    refs["elements"] = {"relations": ["second", "first"], "relations[0].conditions": ["drug"],
+                        "relations[1].conditions": ["heat", "cold"]}
+
+    registry = DomainPackValidationRegistry.from_domain_pack(_pack(tmp_path))
+    for match in registry.match_bindings(envelope, states=[ValidationBindingState.ACTIVE]):
+        request = build_domain_validation_request(match).request
+        assert request is not None
+        # The missing element claims no check, so every check still gets the quote.
+        assert [r["field_path"] for r in request.evidence] == ["relations[0].conditions[1]"]
+        if match.binding.binding_id == "conditions":
+            assert "quotes" not in request.selected_inputs
+    assert envelope.metadata["evidence_records"] == records
+
+
+@pytest.mark.parametrize("retire", [False, True], ids=["reorder", "retire"])
+def test_shared_quote_attachment_paths_follow_their_owners(tmp_path, retire):
+    from src.lib.validation_history.evidence_labels import bind_evidence_labels
+
+    original = "relations[0].conditions[0]"
+    moved = "relations[0].conditions[1]"
+    record = _record("shared", original, targets=(original,))
+    first_target = record["envelope_targets"][0]
+    second_target = {"object_id": "second-record", "field_path": original}
+    record["envelope_targets"].append(second_target)
+    record["envelope_target"] = second_target.copy()
+    envelope = _envelope([record])
+    first = envelope.extracted_objects[0]
+    second = first.model_copy(deep=True, update={"object_id": "second-record", "pending_ref_id": None})
+    envelope.extracted_objects.append(second)
+    for obj, owner in [(first, "first"), (second, "second")]:
+        refs = {"target_id": owner, "fields": {},
+                "elements": {"relations[0].conditions": [owner + "-heat", owner + "-cold"]}}
+        obj.metadata["validation_history"] = refs
+        bind_evidence_labels(refs, [record])
+    conditions = first.payload["relations"][0]["conditions"]
+    ids = first.metadata["validation_history"]["elements"]["relations[0].conditions"]
+    if retire:
+        conditions.pop(0)
+        ids.pop(0)
+        expected_first = {"pending_ref_id": "record"}
+    else:
+        conditions.reverse()
+        ids.reverse()
+        expected_first = {**first_target, "field_path": moved}
+
+    registry = DomainPackValidationRegistry.from_domain_pack(_pack(tmp_path))
+    for match in registry.match_bindings(envelope, states=[ValidationBindingState.ACTIVE]):
+        request = build_domain_validation_request(match).request
+        assert request is not None
+        assert match.object_envelope is not None
+        local_path = original
+        if match.object_envelope.pending_ref_id == "record":
+            local_path = None if retire else moved
+        if match.binding.binding_id == "conditions":
+            claimed = match.field_path == local_path
+            assert bool(request.evidence) == claimed
+            assert bool(request.selected_inputs.get("quotes")) == claimed
+            if claimed:
+                assert request.selected_inputs["quotes"][0]["field_path"] == local_path
+        if match.binding.binding_id == "whole_record":
+            quote = request.selected_inputs["evidence_quotes"][0]
+            assert quote.get("field_path") == local_path
+        for view in request.evidence:
+            assert view["envelope_targets"] == [expected_first, second_target]
+            assert view["envelope_target"] == second_target
+    assert envelope.metadata["evidence_records"] == [record]
+
+
 def test_record_wide_evidence_selector_keeps_the_whole_record(tmp_path):
     records = [_record("ev-anatomy", "site.anatomy"), _record("ev-untagged"), _record("ev-stage", "stage")]
     delivered = _evidence_by_target(tmp_path, records)

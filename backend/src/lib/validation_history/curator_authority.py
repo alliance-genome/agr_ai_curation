@@ -47,13 +47,13 @@ def anchor_for_path(refs, path):
 
 
 def list_item_anchor_for_path(refs, path):
-    """Bind a label's suffix to its innermost list item, if that item exists."""
+    """Bind a label's suffix to its deepest existing list item."""
     parts = _parts(path)
     for length in range(len(parts), 0, -1):
         if isinstance(parts[length - 1], int):
             anchor = anchor_for_path(refs, _path(parts[:length]))
             if anchor["suffix"]:
-                break  # The closest target is an ancestor of the missing item.
+                continue  # An outer list item can still carry the missing suffix.
             return {"target_id": anchor["target_id"], "suffix": list(parts[length:])}
     return None
 

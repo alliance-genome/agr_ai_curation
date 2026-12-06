@@ -20,6 +20,7 @@ evidence text or decides whether a quote supports a value.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -111,13 +112,21 @@ def field_paths_overlap(left: str, right: str, *, compare_indexes: bool) -> bool
     return True
 
 
+@dataclass(frozen=True)
+class EvidenceRecordView:
+    """Validator-facing evidence and the field labels in the current object's coordinates."""
+
+    record: Mapping[str, Any]
+    field_paths: tuple[str, ...]
+
+
 def binding_evidence(
-    records: Sequence[Mapping[str, Any]],
+    records: Sequence[EvidenceRecordView],
     *,
     own_paths: Iterable[str],
     record_binding_paths: Iterable[str],
     payload: Any,
-) -> tuple[Mapping[str, Any], ...]:
+) -> tuple[EvidenceRecordView, ...]:
     """The records one binding receives, in the record's order.
 
     ``own_paths`` are the binding's own field paths, already resolved to the
@@ -131,7 +140,7 @@ def binding_evidence(
     claimed = tuple(record_binding_paths)
     selected = []
     for record in records:
-        tags = evidence_record_field_paths(record)
+        tags = record.field_paths
         if not any(
             not names_missing_element(payload, tag)
             and any(field_paths_overlap(tag, path, compare_indexes=False) for path in claimed)
