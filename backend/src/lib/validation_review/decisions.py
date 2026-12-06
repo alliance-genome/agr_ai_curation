@@ -258,16 +258,9 @@ def record_packet_decisions(context, *, checkpoint_request, operation_id, packet
         for applied, handle, entry in zip(response["applied"], handles, entries, strict=True)]}
 
 
-def record_packet_review_in_transaction(db, context, *, checkpoint, retire, operation_id, packet_id,
-                                        packet_decisions):
-    """Retire records and save every other decision of one packet save atomically.
-
-    The runtime binds retire to the source publication of this same transaction;
-    checkpoint returns the envelope request at the revision each publication left.
-    """
+def _saved_packet_review_response(db, episode, context, *, operation_id, packet_id, packet_decisions):
     decided = [PacketDecision.model_validate(item) for item in packet_decisions]
     key = context.episode_id + ":" + operation_id
-    episode, _ = lock_episode(db, context.history_scope, context.episode_id, require_open=False)
     identity = {"packet_id": packet_id, "packet_decisions": [item.model_dump(mode="json") for item in decided],
                 "actor": {"type": context.actor_type, "id": context.actor_id}, "episode_id": episode.id}
     previous = db.scalar(select(ValidationFact).where(
@@ -277,7 +270,22 @@ def record_packet_review_in_transaction(db, context, *, checkpoint, retire, oper
         saved = store._content(db, previous)
         if saved["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Review operation identity conflict")
-        return saved["response"]
+        return decided, key, identity, saved["response"]
+    return decided, key, identity, None
+
+
+def record_packet_review_in_transaction(db, context, *, checkpoint, retire, operation_id, packet_id,
+                                        packet_decisions):
+    """Retire records and save every other decision of one packet save atomically.
+
+    The runtime binds retire to the source publication of this same transaction;
+    checkpoint returns the envelope request at the revision each publication left.
+    """
+    episode, _ = lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    decided, key, identity, saved_response = _saved_packet_review_response(
+        db, episode, context, operation_id=operation_id, packet_id=packet_id, packet_decisions=packet_decisions)
+    if saved_response is not None:
+        return saved_response
     lock_episode(db, context.history_scope, context.episode_id)
     packet = _pinned_packet(db, context, packet_id)
     handles, entries, retirements = _expand(packet, decided)

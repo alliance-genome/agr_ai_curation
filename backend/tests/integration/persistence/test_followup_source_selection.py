@@ -808,6 +808,92 @@ async def test_advance_returns_empty_and_tool_replay_succeeds_after_closing_acce
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("planned", ["absence-dependent-optional"], indirect=True)
+async def test_closing_save_replay_after_curator_restore_returns_saved_response_without_advance_failure(planned):
+    """After a closing save and a later curator restore (manifest pending, episode still complete), replay succeeds."""
+    from agents.tool_context import ToolContext
+    from src.lib.validation_history import runtime
+    from src.lib.validation_review import decisions
+    from src.lib.validation_review.tools import create_tools
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import absence_entry, checkpoint_provider
+
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    checkpoint = checkpoint_provider(item)
+    root = item.plan.envelope.extracted_objects[0].metadata["validation_history"]["target_id"]
+    matches = {match.binding.binding_id: match for match in item.plan.matches}
+    parent = runtime.binding_target(item.plan.history_binding, matches["fixture.evidence_lookup"])
+    child = runtime.binding_target(item.plan.history_binding, matches["fixture.dependent"])
+
+    decisions.record_decisions(
+        context,
+        checkpoint_request=checkpoint(),
+        operation_id="accept-parent-before-close",
+        entries=[absence_entry(item, target_id=parent)],
+    )
+    advanced = await item.adapter.advance(checkpoint)
+    assert advanced[0]["reason"] == "applicability_review_required"
+
+    advance_calls = 0
+
+    async def tracked_advance():
+        nonlocal advance_calls
+        advance_calls += 1
+        return await item.adapter.advance(checkpoint)
+
+    tools = create_tools(
+        context,
+        checkpoint_provider=checkpoint,
+        advance_work=tracked_advance,
+    )
+    save_tool = next(tool for tool in tools if tool.name == "record_validation_review")
+    payload = json.dumps({
+        "operation_id": "close-before-curator-restore",
+        "packet_id": None,
+        "packet_decisions": None,
+        "entries": [absence_entry(item, target_id=child)],
+    })
+    first = await save_tool.on_invoke_tool(
+        ToolContext(context=None, tool_name=save_tool.name, tool_call_id="call-1", tool_arguments=payload),
+        payload,
+    )
+    assert first["ready"] is True
+    assert first["dependent_work"] == []
+    assert advance_calls == 0
+
+    # Curator retires and restores the record, making the live manifest pending while the episode stays complete.
+    curator = ReviewContext(item.scope, item.ep, item.scope.owner_id, actor_type="curator")
+    retired = await item.adapter.select_source(
+        curator, checkpoint, operation_id="curator-retire-closed",
+        retire_target_id=root, expected_version=0, reason="Temporarily remove",
+    )
+    assert retired["retired"] is True
+    with store.SessionLocal() as db:
+        retired_version = store._current(db, item.aid, root)["version"]
+    restored = await item.adapter.select_source(
+        curator, checkpoint, operation_id="curator-restore-closed",
+        restore_target_id=root, expected_version=retired_version, reason="Bring back for review",
+    )
+    assert restored["publication"]["ready"] is False
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+        assert selections.manifest_in_transaction(db, item.scope, item.aid, episode_id=item.ep)["ready"] is False
+
+    # Direct advance() on the closed episode returns [] cleanly without ReviewStopped("complete").
+    assert await item.adapter.advance(checkpoint) == []
+
+    # Exact replay of the closing save via the public tool returns the saved response cleanly with dependent_work == [].
+    replayed = await save_tool.on_invoke_tool(
+        ToolContext(context=None, tool_name=save_tool.name, tool_call_id="call-2", tool_arguments=payload),
+        payload,
+    )
+    assert replayed == first
+    assert replayed["dependent_work"] == []
+    assert advance_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_source_selection_scopes_operation_id_per_episode(planned):
     """Two episodes on the same artifact using the same operation_id never replay or collide across episodes."""
     from dataclasses import replace

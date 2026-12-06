@@ -38,12 +38,8 @@ def _overlap(left, right):
     return left[:len(right)] == right or right[:len(left)] == left
 
 
-def select_in_transaction(db, context, *, operation_id, contribution_ref, field_paths,
-                          evidence_ids, expected_source_sha, reason, source_envelope,
-                          rebuild_inputs, publish):
-    """Callbacks supply trusted code, not values/identities chosen by the supervisor."""
-    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
-    artifact_id = ep.artifact_id
+def _saved_selection_response(db, ep, context, *, operation_id, contribution_ref, field_paths,
+                              evidence_ids, expected_source_sha, reason):
     bounded_text(operation_id, ep.policy["instruction_chars"], "Operation ID")
     bounded_text(reason, ep.policy["instruction_chars"], "Selection reason")
     op_key = ep.id + ":" + operation_id
@@ -51,13 +47,28 @@ def select_in_transaction(db, context, *, operation_id, contribution_ref, field_
                 "episode_id": ep.id, "contribution": contribution_ref, "fields": field_paths,
                 "evidence": evidence_ids, "source_sha": expected_source_sha, "reason": reason}
     existing = db.scalar(select(ValidationFact).where(
-        ValidationFact.artifact_id == artifact_id,
+        ValidationFact.artifact_id == ep.artifact_id,
         ValidationFact.operation_id == "source-selection-response:" + op_key))
     if existing is not None:
         body = store._content(db, existing)
         if body["identity"] != store.canonical(identity)[1]:
             raise store.HistoryConflict("Source selection identity conflict")
-        return body["response"]
+        return op_key, identity, body["response"]
+    return op_key, identity, None
+
+
+def select_in_transaction(db, context, *, operation_id, contribution_ref, field_paths,
+                          evidence_ids, expected_source_sha, reason, source_envelope,
+                          rebuild_inputs, publish):
+    """Callbacks supply trusted code, not values/identities chosen by the supervisor."""
+    ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id, require_open=False)
+    artifact_id = ep.artifact_id
+    op_key, identity, saved_response = _saved_selection_response(
+        db, ep, context, operation_id=operation_id, contribution_ref=contribution_ref,
+        field_paths=field_paths, evidence_ids=evidence_ids,
+        expected_source_sha=expected_source_sha, reason=reason)
+    if saved_response is not None:
+        return saved_response
     ep, _ = admission.lock_episode(db, context.history_scope, context.episode_id)
     if callable(source_envelope):
         source_envelope = source_envelope()

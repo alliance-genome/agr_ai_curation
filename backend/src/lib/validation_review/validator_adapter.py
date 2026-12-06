@@ -288,6 +288,50 @@ class ValidatorAdapter:
         await asyncio.to_thread(self.refresh_source_plan)
         return result
 
+    def _saved_select_source_response(self, context, arguments):
+        """Check for an already-committed exact replay in a short read-only session.
+
+        Runs before checkpoint_provider() (which opens its own DB session) and
+        before live domain-pack resolution, so exact retries neither nest
+        SessionLocal connections nor fail if the live pack changed.
+        """
+        from src.models.sql.validation_review import ValidationReviewEpisode, ValidationReviewScope
+
+        if context.episode_id != self.episode_id or context.history_scope != self.scope:
+            return None
+        with store.SessionLocal() as db:
+            ep = db.get(ValidationReviewEpisode, self.episode_id)
+            if ep is None or ep.artifact_id != self.artifact_id:
+                return None
+            cursor = ep.scope_id
+            seen = set()
+            while cursor:
+                if cursor in seen:
+                    return None
+                seen.add(cursor)
+                scope_row = db.get(ValidationReviewScope, cursor)
+                if scope_row is None or scope_row.owner_id != self.scope.owner_id:
+                    return None
+                cursor = scope_row.parent_id
+            try:
+                store._artifact(db, ep.artifact_id, self.scope)
+            except store.HistoryAccessError:
+                return None
+            if "packet_decisions" in arguments:
+                from . import decisions
+                return decisions._saved_packet_review_response(db, ep, context, **arguments)[3]
+            if "restore_target_id" in arguments:
+                from .record_retirement import _saved_restore_response
+                return _saved_restore_response(db, ep, context, **arguments)[1]
+            if "retire_target_id" in arguments:
+                from .record_retirement import _saved_curator_retire_response
+                return _saved_curator_retire_response(db, ep, context, **arguments)[2]
+            if "retirement_decision" in arguments:
+                from .record_retirement import _saved_decide_response
+                return _saved_decide_response(db, ep, context, **arguments)[2]
+            from . import source_selection
+            return source_selection._saved_selection_response(db, ep, context, **arguments)[2]
+
     def _select_source(self, context, checkpoint_provider, arguments):
         from dataclasses import replace
         from src.lib.domain_packs.input_selectors import build_domain_validation_request
@@ -296,32 +340,24 @@ class ValidatorAdapter:
         from src.lib.domain_envelopes.persistence import write_domain_envelope_checkpoint
         from . import source_selection
 
+        replay = self._saved_select_source_response(context, arguments)
+        if replay is not None:
+            return replay
+
         # A combined review save publishes retirements and then decisions in one
         # transaction; each publication advances this request to its own revision.
-        # Checkpoint loading, domain-pack resolution, and source reconstruction
-        # are deferred until after exact operation_id replay checks.
-        current = []
-        pack_state = []
+        # Load the checkpoint and live domain pack outside any DB transaction so
+        # checkpoint_provider() never opens a nested SessionLocal under a lock.
+        current = [checkpoint_provider()]
+        registry = REGISTRY.validate_python(self.plan["registry"])
+        from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
+        domain_pack = resolve_curation_domain_pack_by_id(registry.domain_pack.pack_id)
+        if domain_pack is None:
+            raise admission.ReviewStopped("configured_validator_changed")
         resolved_matches = {}
-
-        def get_checkpoint():
-            if not current:
-                current.append(checkpoint_provider())
-            return current[0]
-
-        def get_pack():
-            if not pack_state:
-                registry = REGISTRY.validate_python(self.plan["registry"])
-                from src.lib.curation_workspace.adapter_registry import resolve_curation_domain_pack_by_id
-                domain_pack = resolve_curation_domain_pack_by_id(registry.domain_pack.pack_id)
-                if domain_pack is None:
-                    raise admission.ReviewStopped("configured_validator_changed")
-                pack_state.append((registry, domain_pack))
-            return pack_state[0]
 
         def rebuild(db, envelope):
             from . import source_inputs
-            registry, domain_pack = get_pack()
             resolved_matches.clear()
             selected_envelope = None
             jobs = []
@@ -388,8 +424,6 @@ class ValidatorAdapter:
             return requests
 
         def publish(db, envelope, requests, changed, selection_id):
-            registry, domain_pack = get_pack()
-            checkpoint = get_checkpoint()
             require_source_integrity(lambda: DomainEnvelope.model_validate(envelope.model_dump(mode="json")),
                                      artifact_id=self.artifact_id, episode_id=self.episode_id,
                                      stage="published_source")
@@ -431,12 +465,12 @@ class ValidatorAdapter:
                 db=db, user_id=self.scope.owner_id, active_group_ids=self.context.authenticated_groups)
             projected = projection.rebuild_selected_envelope(db, self.scope, self.artifact_id,
                 envelope=envelope, manifest=manifest, domain_pack=domain_pack, profile_context=profile,
-                history=checkpoint.envelope.history)
+                history=current[0].envelope.history)
             projected = projection.pin_publication_in_transaction(db, self.scope, self.artifact_id,
                 operation_id="source:" + selection_id, manifest=manifest, envelope=projected,
-                envelope_revision=checkpoint.expected_revision + 1)
-            written = write_domain_envelope_checkpoint(db, replace(checkpoint, envelope=projected))
-            current[0] = replace(checkpoint, envelope=projected, expected_revision=written.revision)
+                envelope_revision=current[0].expected_revision + 1)
+            written = write_domain_envelope_checkpoint(db, replace(current[0], envelope=projected))
+            current[0] = replace(current[0], envelope=projected, expected_revision=written.revision)
             if source_fact.kind == "record_restoration":
                 from src.lib.curation_workspace.record_retirement_service import materialize_restored_candidate
                 materialize_restored_candidate(db, projected, written.revision, source_fact.target_id,
@@ -450,9 +484,8 @@ class ValidatorAdapter:
             admission.lock_episode(db, self.scope, self.episode_id, require_open=False)
 
             def load_source():
-                get_pack()
                 source = projection.source_envelope_in_transaction(
-                    db, self.scope, self.artifact_id, get_checkpoint().envelope)
+                    db, self.scope, self.artifact_id, current[0].envelope)
                 # One check where the source is built: every save below starts from it.
                 require_source_integrity(lambda: DomainEnvelope.model_validate(source.model_dump(mode="json")),
                                          artifact_id=self.artifact_id, episode_id=self.episode_id,
@@ -468,7 +501,7 @@ class ValidatorAdapter:
                         expected_source_sha=expected_source_sha, source_envelope=load_source,
                         rebuild_inputs=rebuild, publish=publish, groups=self.context.authenticated_groups)
                 return decisions.record_packet_review_in_transaction(db, context,
-                    checkpoint=get_checkpoint, retire=retire, **arguments)
+                    checkpoint=lambda: current[0], retire=retire, **arguments)
             if "restore_target_id" in arguments:
                 from .record_retirement import restore_in_transaction
                 return restore_in_transaction(db, context, source_envelope=load_source,
@@ -1046,10 +1079,12 @@ class ValidatorAdapter:
         """Snapshot current selected inputs outside the queue transaction."""
         from src.lib.validation_history import selections
         from src.models.sql.validation_history import ValidationFact
+        from src.models.sql.validation_review import ValidationReviewEpisode
         from sqlalchemy import select
 
         checkpoint = checkpoint_provider()
         with store.SessionLocal.begin() as db:
+            episode_row = db.get(ValidationReviewEpisode, self.episode_id)
             manifest = selections.manifest_in_transaction(
                 db, self.scope, self.artifact_id, episode_id=self.episode_id
             )
@@ -1099,6 +1134,7 @@ class ValidatorAdapter:
                     )
                 )
             }
+        self.episode_state = episode_row.state if episode_row is not None else None
         self.target_parents = parents
         self.selected_envelope = selected_envelope
         self.selected_manifest = manifest
@@ -1168,7 +1204,7 @@ class ValidatorAdapter:
     async def advance(self, checkpoint_provider):
         """Only configured dependent initial work may follow explicit selections."""
         from . import waves
-        from .record_scope import review_ready
+        from .record_scope import review_blockers, review_ready
 
         # Database reads and match building block, so they run off the event
         # loop: the server has one worker, and a blocked loop stalls every user.
@@ -1177,8 +1213,17 @@ class ValidatorAdapter:
         if not any(match.binding.runs_after for match in matches.values()):
             return []
         await asyncio.to_thread(self.prepare_inputs, checkpoint_provider)
-        if getattr(self, "selected_manifest", None) is not None and review_ready(self.selected_manifest):
+        manifest = getattr(self, "selected_manifest", None)
+        episode_state = getattr(self, "episode_state", None)
+        if manifest is not None and review_ready(manifest):
             return []
+        if episode_state is not None and episode_state != "open":
+            if not (
+                episode_state == "complete"
+                and manifest is not None
+                and any(item["code"] == "answer_review_pending" for item in review_blockers(manifest))
+            ):
+                return []
         matches = await asyncio.to_thread(self.current_matches)
         outcomes = []
         for tid, match in matches.items():

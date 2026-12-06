@@ -1533,7 +1533,8 @@ async def test_curator_retire_closes_open_episode_and_preserves_terminal_state(
 
 @pytest.mark.asyncio
 async def test_exact_replay_after_closing_save_skips_domain_pack_and_checkpoint_lookup(planned, monkeypatch):
-    """Retrying an already-committed save returns its stored response even if the domain pack is unavailable."""
+    """checkpoint_provider runs outside open DB transactions, and exact replay skips pack and checkpoint lookups."""
+    from sqlalchemy import event
     from src.models.sql.validation_review import ValidationReviewEpisode
     from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
 
@@ -1543,6 +1544,25 @@ async def test_exact_replay_after_closing_save_skips_domain_pack_and_checkpoint_
     with store.SessionLocal() as db:
         digest = selections.source_state_digest(db, item.aid)
 
+    pool = store.SessionLocal.kw["bind"].pool
+    checked_out = 0
+
+    def on_checkout(*_args):
+        nonlocal checked_out
+        checked_out += 1
+
+    def on_checkin(*_args):
+        nonlocal checked_out
+        checked_out -= 1
+
+    checkpoint_calls = 0
+
+    def checked_checkpoint():
+        nonlocal checkpoint_calls
+        assert checked_out == 0, "checkpoint_provider must not be called while a DB connection is open"
+        checkpoint_calls += 1
+        return checkpoint()
+
     arguments = dict(
         operation_id="retire-before-pack-unavailable",
         contribution_ref=ref,
@@ -1550,7 +1570,14 @@ async def test_exact_replay_after_closing_save_skips_domain_pack_and_checkpoint_
         expected_source_sha=digest,
         reason="Outside requested task",
     )
-    result = await item.adapter.select_source(context, checkpoint, **arguments)
+    event.listen(pool, "checkout", on_checkout)
+    event.listen(pool, "checkin", on_checkin)
+    try:
+        result = await item.adapter.select_source(context, checked_checkpoint, **arguments)
+    finally:
+        event.remove(pool, "checkout", on_checkout)
+        event.remove(pool, "checkin", on_checkin)
+    assert checkpoint_calls == 1
     assert result["publication"]["ready"] is True
     with store.SessionLocal() as db:
         assert db.get(ValidationReviewEpisode, item.ep).state == "complete"

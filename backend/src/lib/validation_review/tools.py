@@ -334,7 +334,8 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
             )
         recorded = perf_counter()
         if advance_work is not None:
-            result = {**result, "dependent_work": await advance_work()}
+            dependent = [] if result.get("ready") else await advance_work()
+            result = {**result, "dependent_work": dependent}
         from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
 
         write_extraction_trace_event(
