@@ -321,7 +321,7 @@ def test_decision_conflicts_name_the_record_at_fault(scope):
     wrong_baseline = {**good, "target_id": targets[1], "decision_unit_id": targets[1], "extraction_ref": "not-the-baseline"}
     with pytest.raises(store.HistoryConflict, match=targets[1]):
         decisions.record_decisions(context, checkpoint_request=checkpoint(), operation_id="bad-ref", entries=[good, wrong_baseline])
-    missing_reason = {**good, "reason": " "}
+    missing_reason = {**good, "action": "defer", "reason": " "}
     with pytest.raises(ValueError, match=targets[0]):
         decisions.record_decisions(context, checkpoint_request=checkpoint(), operation_id="bad-reason", entries=[missing_reason])
     assert {unit["version"] for unit in selections.read_manifest(scope, artifact, episode_id=episode)["units"]} == {0}
