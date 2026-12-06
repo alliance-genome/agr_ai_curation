@@ -43,8 +43,6 @@ const DOCUMENTS_SEARCH_DEBOUNCE_MS = Number.isFinite(configuredDocumentsSearchDe
 const sortFieldForApi = (field: string | undefined): string => {
   switch (field) {
     case 'filename':
-    case 'fileSize':
-    case 'vectorCount':
       return field;
     case 'creationDate':
     default:
@@ -116,16 +114,12 @@ const DocumentsPage: React.FC = () => {
       embeddingStatus: filters.embeddingStatus,
       dateFrom: filters.dateFrom,
       dateTo: filters.dateTo,
-      minVectorCount: filters.minVectorCount,
-      maxVectorCount: filters.maxVectorCount,
     }),
     [
       debouncedSearchTerm,
       filters.dateFrom,
       filters.dateTo,
       filters.embeddingStatus,
-      filters.maxVectorCount,
-      filters.minVectorCount,
     ],
   );
 
@@ -159,8 +153,6 @@ const DocumentsPage: React.FC = () => {
         embeddingStatus: currentFilters.embeddingStatus,
         dateFrom: currentFilters.dateFrom,
         dateTo: currentFilters.dateTo,
-        minVectorCount: currentFilters.minVectorCount,
-        maxVectorCount: currentFilters.maxVectorCount,
       }, {
         signal: requestController.signal,
       });

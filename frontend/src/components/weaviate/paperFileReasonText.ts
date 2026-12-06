@@ -638,15 +638,10 @@ export function fileRemovalHttpErrorText(options: {
 }
 
 // ---------------------------------------------------------------------------
-// Library Files column (N46–N47)
+// Library Files screen-reader label (N47)
 // ---------------------------------------------------------------------------
 
-export const LIBRARY_FILES_COLUMN_TEXT = {
-  /** N46 */
-  header: 'Files',
-} as const
-
-/** N47: screen-reader text for the Library Files column cell. */
+/** N47: screen-reader text for the Library Source & Files column cell. */
 export function filesCountAriaLabel(count: number): string {
   return count === 1 ? '1 file' : `${count.toLocaleString('en-US')} files`
 }
