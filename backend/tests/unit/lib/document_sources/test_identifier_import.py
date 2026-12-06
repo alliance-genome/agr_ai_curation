@@ -22,6 +22,7 @@ from src.lib.document_sources.identifier_import import (
 from src.lib.document_sources.models import (
     DocumentSourceAccessDenied,
     DocumentSourceHealth,
+    NormalizedSourceIdentifier,
     SourceAccessPolicy,
     SourceAccessScope,
     SourceArtifact,
@@ -31,9 +32,6 @@ from src.lib.document_sources.models import (
     SourceConversionResult,
     SourceConversionStatus,
     SourceReference,
-)
-from agr_ai_curation_alliance.document_sources.abc_literature import (
-    ABCLiteratureDocumentSourceProvider,
 )
 from src.lib.pdf_jobs.upload_execution_service import (
     ProviderConversionExecutionRequest,
@@ -179,6 +177,26 @@ class _FakeProvider:
 
     async def aclose(self):
         self.closed = True
+
+    def normalize_identifier(self, identifier: str) -> NormalizedSourceIdentifier:
+        original = (identifier or "").strip()
+        if not original:
+            return NormalizedSourceIdentifier(
+                original=identifier,
+                normalized=None,
+                error="Identifier is empty",
+            )
+        if original.isdigit():
+            return NormalizedSourceIdentifier(original=original, normalized=f"PMID:{original}")
+        if original.upper().startswith("PMID:"):
+            value = original.split(":", 1)[1].strip()
+            if value.isdigit():
+                return NormalizedSourceIdentifier(original=original, normalized=f"PMID:{value}")
+        return NormalizedSourceIdentifier(
+            original=original,
+            normalized=None,
+            error="Unsupported fake provider identifier",
+        )
 
     async def resolve_reference(
         self,
@@ -485,25 +503,128 @@ def _provider_metadata_artifact(*, artifact_id="figure-meta-1"):
     )
 
 
-def test_normalize_source_identifier_accepts_generic_supported_forms():
-    assert normalize_source_identifier("123").normalized == "PMID:123"
-    assert normalize_source_identifier("PMID:123").normalized == "PMID:123"
-    assert normalize_source_identifier("PubMed ID 123").normalized == "PMID:123"
+def test_normalize_source_identifier_delegates_to_provider():
+    seen: list[str] = []
+
+    class _CustomProvider:
+        def normalize_identifier(self, identifier: str) -> NormalizedSourceIdentifier:
+            seen.append(identifier)
+            if identifier.isdigit():
+                return NormalizedSourceIdentifier(original=identifier, normalized=f"CUSTOM:{identifier}")
+            return NormalizedSourceIdentifier(
+                original=identifier,
+                normalized=None,
+                error="Unsupported custom identifier",
+            )
+
+    provider = _CustomProvider()
+
+    accepted = normalize_source_identifier("  123  ", provider=provider)
+    rejected = normalize_source_identifier("doi:10.123/example", provider=provider)
+
+    assert accepted == NormalizedSourceIdentifier(original="123", normalized="CUSTOM:123")
+    assert rejected.normalized is None
+    assert rejected.error == "Unsupported custom identifier"
+    assert seen == ["123", "doi:10.123/example"]
 
 
-def test_abc_provider_normalizes_abc_specific_identifier_forms():
-    provider = object.__new__(ABCLiteratureDocumentSourceProvider)
+def test_normalize_source_identifier_rejects_empty_input_with_conforming_provider():
+    provider = _FakeProvider()
+    provider.normalize_identifier = Mock(side_effect=AssertionError("should not be called"))
 
-    assert normalize_source_identifier("agrkb:101", provider=provider).normalized == "AGRKB:101"
-    assert normalize_source_identifier("abc:ABC-1", provider=provider).normalized == "ABC:ABC-1"
-    assert normalize_source_identifier("FBrf0223182", provider=provider).normalized == "FBrf0223182"
+    for raw in ("", "   "):
+        result = normalize_source_identifier(raw, provider=provider)
+        assert result == NormalizedSourceIdentifier(
+            original=raw,
+            normalized=None,
+            error="Identifier is empty",
+        )
 
 
-def test_normalize_source_identifier_rejects_unproven_forms():
-    result = normalize_source_identifier("doi:10.123/example")
+def test_normalize_source_identifier_requires_provider_normalizer():
+    class _MissingNormalizerProvider:
+        provider_id = "misconfigured"
 
-    assert result.normalized is None
-    assert result.error
+    class _NonCallableNormalizerProvider:
+        provider_id = "misconfigured"
+        normalize_identifier = None
+
+    with pytest.raises(TypeError):
+        normalize_source_identifier("123")  # type: ignore[call-arg]
+
+    for raw in ("123", ""):
+        with pytest.raises(AttributeError):
+            normalize_source_identifier(raw, provider=_MissingNormalizerProvider())  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="callable normalize_identifier"):
+            normalize_source_identifier(raw, provider=_NonCallableNormalizerProvider())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["import", "resolve"])
+@pytest.mark.parametrize("misconfiguration", ["missing", "non_callable"])
+async def test_identifier_import_and_resolve_fail_when_provider_lacks_normalizer(
+    monkeypatch, step, misconfiguration,
+):
+    from src.lib.document_sources import identifier_import as module
+
+    class _MissingNormalizerProvider:
+        provider_id = "misconfigured"
+
+        def __init__(self):
+            self.closed = False
+            self.resolve_reference = AsyncMock(
+                side_effect=AssertionError("must not fall back to PMID or call resolve_reference")
+            )
+
+        async def aclose(self):
+            self.closed = True
+
+    class _NonCallableNormalizerProvider(_MissingNormalizerProvider):
+        normalize_identifier = None
+
+    provider = (
+        _MissingNormalizerProvider()
+        if misconfiguration == "missing"
+        else _NonCallableNormalizerProvider()
+    )
+    capture = Mock()
+    monkeypatch.setattr(module, "report_runtime_exception", capture)
+    service = IdentifierImportService(
+        upload_execution_service=_DispatchRecorder(),
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        provider_factory=lambda: provider,  # type: ignore[arg-type,return-value]
+    )
+    context = DocumentSourceRequestContext(
+        bearer_kind=ProviderBearerKind.CURATOR,
+        provider_groups=(),
+        authorized_group_ids=(),
+        curator_token="curator-token",
+    )
+
+    expected_exc = AttributeError if misconfiguration == "missing" else TypeError
+    with pytest.raises(expected_exc) as exc_info:
+        if step == "import":
+            await service.import_identifiers(
+                background_tasks=BackgroundTasks(),
+                identifiers="123,456,789",
+                user={"sub": "user-1"},
+                document_source_context=context,
+            )
+        else:
+            await service.resolve_identifiers(
+                identifiers="123,456,789",
+                user={"sub": "user-1"},
+                document_source_context=context,
+            )
+
+    if misconfiguration == "missing":
+        assert exc_info.value.name == "normalize_identifier"
+    else:
+        assert "callable normalize_identifier" in str(exc_info.value)
+    assert provider.closed is True
+    provider.resolve_reference.assert_not_called()
+    capture.assert_not_called()
 
 
 def test_parse_source_identifier_batch_enforces_limit():
