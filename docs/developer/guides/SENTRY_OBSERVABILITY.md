@@ -1100,10 +1100,25 @@ detail. The caller receives the original cancellation after cleanup.
 
 The supplement stage of an import (`supplement_wait.py`) sends no event for a
 supplement left out for the provider's reasons or for time (not converted,
-conversion failed, not converted in time), none for ordinary curator or shutdown
+conversion failed, not converted in time), none for transient listing retries
+that recover, none for ordinary curator or shutdown
 cancellations, and none for a curator login that expired
 (`DocumentSourceLoginExpired`, the curator's own condition; the import fails by
-name). Slot acquisition (including queued database reads, heartbeats, and queued
+name). When a terminal provider listing outage (`DocumentSourceUnavailable`,
+such as HTTP 5xx, transport failure, or timeout on reference lookup or artifact
+listing) during the initial listing, exhausted polling retries, or pre-add
+revalidation actually leaves one or more chosen files out and the stage
+completes normally, it reports once at level `warning` under component
+`document_sources` and operation `supplement_stage_listing_unavailable` with
+`include_request=False`, fingerprint `[operation, phase]`, fixed tags
+(`failure_category="dependency_outage"`,
+`failure_type="DocumentSourceUnavailable"`, `phase` in
+`initial_listing` / `poll_exhausted` / `pre_add_revalidation`, and `provider`
+when set), and counts-only context (`chosen_count`, `added_count`,
+`unavailable_count`, `failed_read_count`). The exception is the fixed,
+chain-free "Document source unavailable while listing supplements"; companion
+warnings carry only counts and `phase` with `sentry_skip_event=True`, and
+reporting failures preserve the completed job outcome. Slot acquisition (including queued database reads, heartbeats, and queued
 cancellation writes) and stage execution share one failure boundary in
 `_run_guarded`. When the stage fails unexpectedly while queued or running, it
 reports once under component `document_sources` and operation `supplement_stage`
