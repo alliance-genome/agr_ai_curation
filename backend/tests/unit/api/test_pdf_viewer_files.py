@@ -172,6 +172,10 @@ def _files_url(document_id=DOCUMENT_ID):
     return f"/api/pdf-viewer/documents/{document_id}/files"
 
 
+def _document_content_url(document_id=DOCUMENT_ID):
+    return f"/api/pdf-viewer/documents/{document_id}/content"
+
+
 def _content_url(file_id, document_id=DOCUMENT_ID):
     return f"/api/pdf-viewer/documents/{document_id}/files/{file_id}/content"
 
@@ -213,8 +217,8 @@ def assert_artifact_report(reporter, request, caplog, storage):
         assert all(r.sentry_skip_event and r.exc_info is None for r in records)
         diagnostics = repr((reporter.call_args, [vars(r) for r in records]))
         for private in (
-            str(storage), OWNER_SUB, str(DOCUMENT_ID), str(PDF_SUPPLEMENT_ID), str(TEXT_ID),
-            "Table_S1.xlsx", "Figure_S2.pdf", "private document text", "private element type",
+            str(storage), OWNER_SUB, str(DOCUMENT_ID), str(MAIN_ID), str(PDF_SUPPLEMENT_ID), str(TEXT_ID),
+            "made-up-paper.pdf", "Table_S1.xlsx", "Figure_S2.pdf", "private document text", "private element type",
             "private reporter error", "Stored hierarchy metadata holds a section of an unknown shape",
         ):
             assert private not in diagnostics
@@ -225,6 +229,7 @@ def assert_artifact_report(reporter, request, caplog, storage):
 def test_ready_artifact_event_redacts_request(storage):
     files = _four_files()
     files[1].hierarchy_metadata = {"sections": [{"header": "private document text"}]}
+    (storage / files[0].file_path).unlink()
     (storage / files[2].file_path).unlink()
     events = []
 
@@ -247,6 +252,8 @@ def test_ready_artifact_event_redacts_request(storage):
     ) as sdk, sentry_sdk.isolation_scope() as scope:
         scope.set_client(sdk)
         with _client(_paper(files=files)) as client:
+            assert client.get(_document_content_url()).status_code == 404
+            assert client.head(_document_content_url()).status_code == 404
             assert client.get(_content_url(PDF_SUPPLEMENT_ID)).status_code == 404
             assert client.get(_download_url(PDF_SUPPLEMENT_ID)).status_code == 404
             assert client.get(_text_url(TEXT_ID)).status_code == 500
@@ -256,6 +263,8 @@ def test_ready_artifact_event_redacts_request(storage):
 
     assert [event["tags"]["operation"] for event in events] == [
         "pdf_viewer_ready_file_bytes_missing",
+        "pdf_viewer_ready_file_bytes_missing",
+        "pdf_viewer_ready_file_bytes_missing",
         "paper_download_artifact_missing",
         "pdf_viewer_stored_display_data_invalid",
         "pdf_viewer_ready_file_elements_missing",
@@ -263,8 +272,8 @@ def test_ready_artifact_event_redacts_request(storage):
     serialized = json.dumps(events)
     assert all("request" not in event for event in events)
     for private in (
-        str(DOCUMENT_ID), str(PDF_SUPPLEMENT_ID), str(TEXT_ID),
-        OWNER_SUB, str(storage), "private document text",
+        str(DOCUMENT_ID), str(MAIN_ID), str(PDF_SUPPLEMENT_ID), str(TEXT_ID),
+        OWNER_SUB, str(storage), "made-up-paper.pdf", "private document text",
     ):
         assert private not in serialized
 
@@ -723,23 +732,64 @@ def test_text_outside_the_owners_folder_is_forbidden(storage):
 # --- the old single-file routes are unchanged --------------------------------------
 
 
-def test_the_per_paper_routes_still_answer_as_before(storage):
+def test_the_per_paper_routes_still_answer_as_before(storage, reporter):
     client = _client(_paper())
 
     url = client.get(f"/api/pdf-viewer/documents/{DOCUMENT_ID}/url")
-    content = client.get(f"/api/pdf-viewer/documents/{DOCUMENT_ID}/content")
+    content = client.get(_document_content_url())
+    head = client.head(_document_content_url())
 
     assert url.json() == {
-        "viewer_url": f"/api/pdf-viewer/documents/{DOCUMENT_ID}/content",
+        "viewer_url": _document_content_url(),
         "viewer_mode": "local_pdf",
         "has_main_file": True,
     }
     assert content.status_code == 200
     assert content.content == _PDF_BYTES
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["content-length"] == str(len(_PDF_BYTES))
+    assert head.headers["content-type"] == "application/pdf"
+    reporter.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["get", "head"])
+def test_document_content_with_missing_ready_bytes_reports_and_returns_not_found(
+    storage, method, assert_artifact_report
+):
+    (storage / OWNER_SUB / "pdf" / "main.pdf").unlink()
+
+    response = _client(_paper()).request(method, _document_content_url())
+
+    assert response.status_code == 404
+    if method == "get":
+        assert response.json()["detail"] == f"PDF file not available for document {DOCUMENT_ID}"
+    else:
+        assert response.content == b""
+    assert_artifact_report("pdf_viewer_ready_file_bytes_missing")
+
+
+@pytest.mark.parametrize("main_status", ["pending", "failed", "removed"])
+@pytest.mark.parametrize("method", ["get", "head"])
+def test_document_content_with_missing_non_ready_bytes_is_quiet_not_found(
+    storage, main_status, method, reporter
+):
+    files = _four_files()
+    files[0].status = main_status
+    (storage / files[0].file_path).unlink()
+
+    response = _client(_paper(files=files)).request(method, _document_content_url())
+
+    assert response.status_code == 404
+    if method == "get":
+        assert response.json()["detail"] == f"PDF file not available for document {DOCUMENT_ID}"
+    else:
+        assert response.content == b""
+    reporter.assert_not_called()
 
 
 @pytest.mark.parametrize("main_status", ["pending", "failed"])
-def test_the_old_content_route_still_serves_a_main_pdf_that_is_not_ready(storage, main_status):
+def test_the_old_content_route_still_serves_a_main_pdf_that_is_not_ready(storage, main_status, reporter):
     """Today's per-paper route ignores the file's status; P9a leaves it so until P9a2.
 
     Production has papers whose main file is pending with all their data; they keep
@@ -750,14 +800,18 @@ def test_the_old_content_route_still_serves_a_main_pdf_that_is_not_ready(storage
     files[0].status = main_status
     client = _client(_paper(files=files))
 
-    old_route = client.get(f"/api/pdf-viewer/documents/{DOCUMENT_ID}/content")
+    old_route = client.get(_document_content_url())
+    old_head = client.head(_document_content_url())
     old_url = client.get(f"/api/pdf-viewer/documents/{DOCUMENT_ID}/url")
     new_route = client.get(_content_url(MAIN_ID))
 
     assert old_route.status_code == 200
     assert old_route.content == _PDF_BYTES
-    assert old_url.json()["viewer_url"] == f"/api/pdf-viewer/documents/{DOCUMENT_ID}/content"
+    assert old_head.status_code == 200
+    assert old_head.content == b""
+    assert old_url.json()["viewer_url"] == _document_content_url()
     assert new_route.status_code == 404
+    reporter.assert_not_called()
 
 
 def test_a_pending_pdf_files_placeholder_page_count_is_not_shown():

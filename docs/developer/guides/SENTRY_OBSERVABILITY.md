@@ -617,19 +617,22 @@ from the first Weaviate connection attempt through the status write. Companion
 warnings skip Sentry log promotion. A cleanup or
 reporting failure preserves the original job or stage outcome, including cancellation.
 
-The per-file PDF viewer reports missing artifacts after it verifies ownership,
-display mode, and ready status. Under component `pdf_viewer`, a missing PDF
+The PDF viewer reports missing ready artifacts after verifying ownership,
+display mode, and ready status. Under component `pdf_viewer`, a missing ready
+PDF on either the per-file `/content` route or the document `/content` route
 produces `pdf_viewer_ready_file_bytes_missing`. An absent processed-elements
 path or file produces `pdf_viewer_ready_file_elements_missing`. Both return
 404. Unsupported stored elements or section maps produce
 `pdf_viewer_stored_display_data_invalid` and return 500. Only this last event
 has an underlying exception class to record. All three use fixed, chain-free
 errors and omit paths, identifiers, and stored content. These reports drop
-the SDK's HTTP request metadata because the URL contains both the document
-and file identifiers. Companion warnings skip log promotion. Ordinary file
-lookup and readiness failures stay quiet. The per-file attachment route uses
-the same reporting policy for a missing ready PDF or converted Markdown
-artifact, with operation `paper_download_artifact_missing` and HTTP 404.
+the SDK's HTTP request metadata because the URL contains document and/or file
+identifiers. Companion warnings skip log promotion. Ordinary file lookup and
+non-ready files stay quiet, and the document `/content` route keeps serving
+existing non-ready main PDFs without reporting missing bytes for them. The
+per-file attachment route uses the same reporting policy for a missing ready
+PDF or converted Markdown artifact, with operation
+`paper_download_artifact_missing` and HTTP 404.
 
 Canonical agent history reports failed writes, searches, reads and integrity
 checks with component `agent_history` and operations `write_failed`,

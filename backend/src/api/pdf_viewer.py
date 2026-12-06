@@ -295,13 +295,13 @@ def get_document_pdf_content(
             detail=f"PDF file not available for document {document_id}",
         )
 
-    storage_root = get_pdf_storage_path()
-    file_path = validate_user_file_path(
-        storage_root / main_file.file_path,
-        storage_root,
-        access.owner_auth_sub,
-    )
+    file_path = _owned_stored_path(access, main_file.file_path)
     if not file_path.is_file():
+        if serves_pdf(main_file):
+            report_ready_artifact_failure(
+                "pdf_viewer_ready_file_bytes_missing",
+                "Stored PDF missing for a ready file",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"PDF file not available for document {document_id}",
