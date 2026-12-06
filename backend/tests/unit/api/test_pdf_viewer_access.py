@@ -51,7 +51,13 @@ class _Db:
         return None
 
 
-def _record(*, owner_id=7, display_mode="local_pdf", file_path="owner/pdf/paper.pdf"):
+def _record(
+    *,
+    owner_id=7,
+    display_mode="local_pdf",
+    file_path="owner/pdf/paper.pdf",
+    status="ready",
+):
     timestamp = datetime(2026, 7, 11, tzinfo=timezone.utc)
     return SimpleNamespace(
         id=DOCUMENT_ID,
@@ -66,6 +72,7 @@ def _record(*, owner_id=7, display_mode="local_pdf", file_path="owner/pdf/paper.
             file_hash="a" * 64,
             file_path=file_path,
             display_mode=display_mode,
+            status=status,
         ),
     )
 
@@ -220,7 +227,13 @@ def test_owned_pdf_content_uses_canonical_provisioned_storage_identity(
     assert response.path == pdf_path
 
 
-def test_text_document_never_exposes_pdf_bytes():
+def test_text_document_never_exposes_pdf_bytes(monkeypatch):
+    reports = []
+    monkeypatch.setattr(
+        pdf_viewer,
+        "report_ready_artifact_failure",
+        lambda *args, **kwargs: reports.append((args, kwargs)),
+    )
     db = _Db(_Result(record=_record(display_mode="text")))
 
     with pytest.raises(HTTPException) as exc_info:
@@ -231,6 +244,28 @@ def test_text_document_never_exposes_pdf_bytes():
         )
 
     assert exc_info.value.status_code == 404
+    assert reports == []
+
+
+def test_main_pdf_outside_owner_storage_is_forbidden_without_reporting(monkeypatch, tmp_path):
+    reports = []
+    monkeypatch.setattr(pdf_viewer, "get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setattr(
+        pdf_viewer,
+        "report_ready_artifact_failure",
+        lambda *args, **kwargs: reports.append((args, kwargs)),
+    )
+    db = _Db(_Result(record=_record(file_path="other-owner/pdf/paper.pdf")))
+
+    with pytest.raises(HTTPException) as exc_info:
+        pdf_viewer.get_document_pdf_content(
+            document_id=DOCUMENT_ID,
+            db=db,
+            user={"sub": "owner"},
+        )
+
+    assert exc_info.value.status_code == 403
+    assert reports == []
 
 
 def test_main_application_has_no_public_uploads_route():
