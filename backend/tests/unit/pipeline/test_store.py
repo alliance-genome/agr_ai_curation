@@ -651,6 +651,7 @@ async def test_cancelled_index_status_failure_reports_and_preserves_cancellation
     from types import SimpleNamespace
     from src.lib.weaviate_client import documents as weaviate_documents
 
+    caplog.set_level(logging.INFO)
     write_entered = asyncio.Event()
     write_release = threading.Event()
     status_entered = asyncio.Event()
@@ -758,7 +759,10 @@ async def test_cancelled_index_status_failure_reports_and_preserves_cancellation
     assert [r.getMessage() for r in store_warnings] == expected_messages
     assert all(getattr(r, "sentry_skip_event", False) and r.exc_info is None for r in store_warnings)
 
-    combined = repr(report.call_args) + caplog.text
+    warning_text = "\n".join(
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+    )
+    failure_surface = repr(report.call_args) + "\n" + warning_text
     for secret in (
         "fake-private-index-detail",
         "fake-private-connection-detail",
@@ -767,7 +771,15 @@ async def test_cancelled_index_status_failure_reports_and_preserves_cancellation
         "private-user",
         "private-chunk",
     ):
-        assert secret not in combined
+        assert secret not in failure_surface
+    for secret in (
+        "fake-private-index-detail",
+        "fake-private-connection-detail",
+        "fake-private-capture-detail",
+        "private-user",
+        "private-chunk",
+    ):
+        assert secret not in caplog.text
 
 
 @pytest.mark.parametrize("failure_mode", ["rejected", "connection_error"])
