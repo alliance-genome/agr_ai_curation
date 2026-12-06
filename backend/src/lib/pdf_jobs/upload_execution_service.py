@@ -1645,11 +1645,11 @@ class UploadExecutionService:
                         except asyncio.CancelledError as cancel_err:
                             cancelled_exc = cancel_err
                     fail_task.result()
-                except Exception:
-                    logger.exception(
-                        "Failed to mark unlaunched supplement stage job %s failed",
-                        stage_job_id,
-                        extra={"sentry_skip_event": True},
+                except Exception as write_err:
+                    _report_secondary_failure(
+                        "Could not record supplement stage launch failure",
+                        operation="supplement_stage_terminal_write_failed",
+                        context={"exception_type": type(write_err).__name__},
                     )
         elif stored_job is not None and stored_job.status == PdfJobStatus.COMPLETED.value:
             if stored_job.cancel_requested:
