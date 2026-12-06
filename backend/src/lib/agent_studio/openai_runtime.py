@@ -16,7 +16,6 @@ from uuid import uuid4
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Sequence
 
 from agents import (
-    Agent,
     FunctionTool,
     ModelBehaviorError,
     ModelRefusalError,
@@ -45,6 +44,7 @@ from src.lib.observability.cost_context import (
     agent_identity, attach_agent_cost_identity, cost_scope, costed_stream, execution_context,
     runtime_context_for_boundary,
 )
+from src.lib.openai_agents.stable_prompts import StablePromptAgent
 from src.lib.openai_agents.tool_surface import (
     ToolSurface,
     canonical_tool_name,
@@ -458,6 +458,7 @@ def _proposal_review_behavior(state: AgentStudioRunState):
 async def stream_agent_studio_run(
     *,
     instructions: str,
+    run_developer_context: str | None = None,
     input_items: list[dict[str, Any]],
     tools: list[Any],
     state: AgentStudioRunState,
@@ -490,7 +491,9 @@ async def stream_agent_studio_run(
             model_provider=resources.provider,
             surface=surface,
         )
-        agent = Agent(
+        agent = StablePromptAgent(
+            run_developer_context=run_developer_context,
+            context_at_latest_turn=True,
             name=agent_name,
             instructions=(instructions + f"\nThis request allows at most {max_turns} model turns, including "
                           "the final response. Use consolidated inspections, reserve a turn to answer, "
@@ -621,6 +624,7 @@ async def stream_agent_studio_run(
 async def run_forced_agent_studio_tool(
     *,
     instructions: str,
+    run_developer_context: str | None = None,
     static_prompt: str,
     input_items: list[dict[str, Any]],
     tool_definition: Mapping[str, Any],
@@ -653,7 +657,9 @@ async def run_forced_agent_studio_tool(
             user_id=user_id,
             model_provider=resources.provider,
         )
-        agent = Agent(
+        agent = StablePromptAgent(
+            run_developer_context=run_developer_context,
+            context_at_latest_turn=True,
             name="Agent Studio Suggestion Assistant",
             instructions=instructions,
             model=AGENT_STUDIO_OPENAI_MODEL,

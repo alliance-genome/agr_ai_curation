@@ -99,7 +99,10 @@ def test_submit_suggestion_direct_enqueues_background_job(monkeypatch):
         "get_agent_by_key",
         lambda *_args, **_kwargs: SimpleNamespace(),
     )
-    monkeypatch.setattr(api_module, "_build_opus_system_prompt", lambda _context: "system prompt")
+    monkeypatch.setattr(
+        api_module, "_build_opus_system_prompt",
+        lambda _context: api_module.prompt_builder.AgentStudioPrompt("system prompt", None),
+    )
 
     request = api_module.DirectSubmissionRequest(
         context=api_module.ChatContext(selected_agent_id="gene"),
@@ -164,7 +167,7 @@ def test_process_suggestion_background_notifies_when_no_tool_use(monkeypatch):
     asyncio.run(
         api_module._process_suggestion_background(
             messages=[{"role": "user", "content": "hello"}],
-            system_prompt="system",
+            studio_prompt=api_module.prompt_builder.AgentStudioPrompt("system", None),
             context=None,
             user_email="curator@example.org",
             user_auth_sub="auth-sub-1",
@@ -203,7 +206,7 @@ def test_process_suggestion_background_uses_openai_agents_sdk_contract(monkeypat
     asyncio.run(
         api_module._process_suggestion_background(
             messages=[{"role": "user", "content": "hello"}],
-            system_prompt="system",
+            studio_prompt=api_module.prompt_builder.AgentStudioPrompt("system", "latest draft"),
             context=None,
             user_email="curator@example.org",
             user_auth_sub="auth-sub-1",
@@ -212,6 +215,7 @@ def test_process_suggestion_background_uses_openai_agents_sdk_contract(monkeypat
 
     request = captured["request"]
     assert request["instructions"] == "system"
+    assert request["run_developer_context"] == "latest draft"
     assert request["static_prompt"] == "system prompt template"
     assert request["input_items"] == [{"role": "user", "content": "hello"}]
     assert request["tool_definition"] == api_module.SUGGESTION_TOOL
@@ -281,7 +285,7 @@ def test_process_suggestion_background_does_not_report_typed_outcomes_as_crashes
     asyncio.run(
         api_module._process_suggestion_background(
             messages=[{"role": "user", "content": "hello"}],
-            system_prompt="system",
+            studio_prompt=api_module.prompt_builder.AgentStudioPrompt("system", None),
             context=None,
             user_email="curator@example.org",
             user_auth_sub="auth-sub-1",

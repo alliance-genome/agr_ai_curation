@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional
 
 from src.lib.agent_studio.models import ChatContext
@@ -136,6 +137,12 @@ def format_conversation_context(messages: Optional[List[dict]]) -> Optional[str]
     return "\n\n".join(lines) if lines else None
 
 
+@dataclass(frozen=True)
+class AgentStudioPrompt:
+    instructions: str
+    run_developer_context: str | None
+
+
 def build_opus_system_prompt(
     context: Optional[ChatContext],
     user_name: Optional[str] = None,
@@ -145,16 +152,15 @@ def build_opus_system_prompt(
     list_model_definitions: Callable[[], Iterable[Any]],
     get_prompt_catalog: Callable[[], Any],
     prepare_trace_context: Callable[[str], Optional[str]],
-) -> str:
-    """Build the AI Chat system prompt from UI context and user identity."""
+) -> AgentStudioPrompt:
+    """Build static instructions and the live context for this authoring turn."""
 
     # Check if this user is a developer (configured in .env for security)
     developer_emails = os.getenv("PROMPT_EXPLORER_DEVELOPER_EMAILS", "").lower().split(",")
     developer_emails = [e.strip() for e in developer_emails if e.strip()]
     is_developer = user_email and user_email.lower() in developer_emails
 
-    # User greeting - per-user content, so it follows every static section to
-    # keep the shared instruction prefix stable for prompt caching.
+    # Curator identity travels with the current turn.
     user_greeting = ""
     if user_name:
         user_greeting = f"**You are speaking with: {user_name}**"
@@ -170,7 +176,7 @@ def build_opus_system_prompt(
     if USER_GREETING_PLACEHOLDER in template:
         raise ValueError(
             "The Agent Studio prompt template must not contain {{USER_GREETING}}; "
-            "the application appends the current user after all static instructions."
+            "the application supplies the current user in the per-turn developer message."
         )
     base_prompt, guide_topics = prepare_studio_prompt_template(template)
     if PACKAGE_DIAGNOSTIC_TOOLS_PLACEHOLDER in base_prompt:
@@ -283,9 +289,12 @@ LinkML-aligned or submission-ready.
 """
     base_prompt += "\n" + render_studio_guide_index(guide_topics) + "\n"
 
-    # Static tab guidance precedes all per-user and per-run context.
-    static_additions: List[str] = []
     runtime_additions: List[str] = []
+    if user_greeting:
+        runtime_additions.append(f"""
+<current_user>
+{user_greeting}
+</current_user>""")
     if context:
         workshop_draft_tools: Optional[List[str]] = None
 
@@ -329,11 +338,30 @@ LinkML-aligned or submission-ready.
 
             model_catalog_text = "\n".join(model_catalog_lines) if model_catalog_lines else "- Model catalog unavailable."
 
-            static_additions.append("""
+            runtime_additions.append(f"""
+<agent_workshop_current_draft>
+<workshop_authoring_metadata_preview>
+{metadata_document}
+</workshop_authoring_metadata_preview>
+
+Configured model options (authoritative recommendation source):
+{model_catalog_text}
+
+Recommend only from the configured options above. Use each entry's configured guidance,
+recommended uses, and default reasoning rather than relying on historical model names.
+
+<workshop_prompt_draft>
+{draft_prompt}
+</workshop_prompt_draft>
+{selected_group_prompt_block}
+</agent_workshop_current_draft>""")
+
+        if context.active_tab == "agent_workshop":
+            runtime_additions.insert(0, """
 <agent_workshop_context>
 ## Current Context: Agent Workshop
 
-The curator is actively iterating an agent draft in Agent Workshop.
+The curator is on the Agent Workshop tab. Use the current draft when one is open.
 
 For a new custom extraction agent, guide setup one section at a time using what
 has already been agreed. Default to Custom Output Structure for custom data;
@@ -401,23 +429,6 @@ Use this workshop context to give concrete prompt-engineering feedback, especial
 Prompt injection note:
 - Structured output instructions are never inserted into the draft. They are a locked, backend-generated layer placed before the editable prompt, so headings in the draft do not move them.
 </agent_workshop_context>""")
-            runtime_additions.append(f"""
-<agent_workshop_current_draft>
-<workshop_authoring_metadata_preview>
-{metadata_document}
-</workshop_authoring_metadata_preview>
-
-Configured model options (authoritative recommendation source):
-{model_catalog_text}
-
-Recommend only from the configured options above. Use each entry's configured guidance,
-recommended uses, and default reasoning rather than relying on historical model names.
-
-<workshop_prompt_draft>
-{draft_prompt}
-</workshop_prompt_draft>
-{selected_group_prompt_block}
-</agent_workshop_current_draft>""")
 
         if context.selected_agent_id:
             # Get the agent info to provide context
@@ -604,15 +615,6 @@ Validators absent from `get_available_agents` are attachment-only and never flow
 </output_format>
 </flow_context>"""
 
-            static_additions.append(flow_context)
+            runtime_additions.insert(0, flow_context)
 
-    if user_greeting:
-        runtime_additions.insert(0, f"""
-<current_user>
-{user_greeting}
-</current_user>""")
-    additions = [*static_additions, *runtime_additions]
-    if additions:
-        base_prompt += "\n" + "\n".join(additions)
-
-    return base_prompt
+    return AgentStudioPrompt(base_prompt, "\n".join(runtime_additions).strip() or None)

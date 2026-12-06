@@ -383,7 +383,10 @@ def test_streaming_tool_loop_sends_complete_large_result_to_provider(monkeypatch
     large_value = "payload chunk " * 500
 
     monkeypatch.setattr(api_module, "get_api_key", lambda _provider: "test-key")
-    monkeypatch.setattr(api_module, "_build_opus_system_prompt", lambda **_kwargs: "system prompt")
+    monkeypatch.setattr(
+        api_module, "_build_opus_system_prompt",
+        lambda **_kwargs: api_module.prompt_builder.AgentStudioPrompt("system prompt", None),
+    )
     monkeypatch.setattr(api_module, "_load_agent_studio_system_prompt_template", lambda: "system prompt template")
     monkeypatch.setattr(
         api_module,
@@ -494,7 +497,10 @@ def test_repeated_tool_loop_continuations_keep_exact_results(
     exact_payload_value = "exact TraceReview payload " * 500
 
     monkeypatch.setattr(api_module, "get_api_key", lambda _provider: "test-key")
-    monkeypatch.setattr(api_module, "_build_opus_system_prompt", lambda **_kwargs: "system prompt")
+    monkeypatch.setattr(
+        api_module, "_build_opus_system_prompt",
+        lambda **_kwargs: api_module.prompt_builder.AgentStudioPrompt("system prompt", None),
+    )
     monkeypatch.setattr(api_module, "_load_agent_studio_system_prompt_template", lambda: "system prompt template")
     monkeypatch.setattr(
         api_module,

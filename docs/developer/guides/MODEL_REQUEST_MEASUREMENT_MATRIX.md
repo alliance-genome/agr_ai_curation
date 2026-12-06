@@ -67,6 +67,14 @@ There are two measurement points and no per-call-site instrumentation.
 | Input-token preflight | Same final native boundary | `runtime.context_capacity` counters/latency and failure outcome; no generation or invented billed usage | HTTP for HTTP/WS runs | exact wire counting and count-failure tests |
 | Benchmark model routing | `lib/openai_agents/benchmark_routing.py` `BenchmarkTelemetryModel` | SDK-resolution `MeasuredModel` wraps this delegating adapter; no second measurement inside its delegate | Inherits selected model | `test_benchmark_adapter_composes_with_measurement_once` |
 
+Agent Studio keeps the same top-level instructions when the curator switches tabs.
+On OpenAI Responses requests, the wrapper inserts guidance for the active tab
+alongside the current curator, draft, selected-agent and trace context immediately
+after the latest user message or application event. Tool continuations use the
+same placement. Native capacity checks count the injected message on generation
+requests. Non-OpenAI Chat Completions providers receive this context in their
+system message. The durable SDK session retains the original conversation items.
+
 For a saved flow, the last supervisor request can end with a step tool call.
 Once all steps have completed and every configured file or chat output has been
 delivered, the SDK ends the run at the tool result. TraceReview links the result

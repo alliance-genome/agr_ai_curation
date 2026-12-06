@@ -115,7 +115,7 @@ def test_capability_guidance_is_available_without_flow_context(monkeypatch):
         list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None,
         prepare_trace_context=lambda _: None,
-    )
+    ).instructions
     assert "In-development envelopes remain selectable" in prompt
     assert "Missing LinkML or validators does not prohibit extraction" in prompt
 

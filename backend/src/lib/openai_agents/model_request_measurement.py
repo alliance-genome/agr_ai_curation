@@ -1334,7 +1334,8 @@ class MeasuredModel(Model):
         request = NativeCapacityRequest(self._inner, settings, instructions=instructions, tools=tools,
             output_schema=output_schema, handoffs=handoffs, previous_response_id=previous_response_id,
             conversation_id=conversation_id, prompt=prompt, compact_call=compact,
-            run_developer_context=run_developer_context)
+            run_developer_context=run_developer_context,
+            context_at_latest_turn=getattr(self._agent, "context_at_latest_turn", False))
         items = [{"role": "user", "content": input}] if isinstance(input, str) else input
         from .extraction_trace_events import write_extraction_trace_event
         try:
@@ -1365,7 +1366,7 @@ class MeasuredModel(Model):
         context = get_run_developer_context(self._agent)
         if context is None:
             return None
-        if previous_response_id or conversation_id:
+        if previous_response_id is not None or conversation_id is not None:
             agent_name = getattr(self._agent, "name", None) or "unknown"
             raise StablePromptContextError(
                 f"Refusing to send agent '{agent_name}' with per-run developer context when "
@@ -1383,9 +1384,8 @@ class MeasuredModel(Model):
         """Inject per-run developer context (Layout U) without mutating caller input.
 
         On native OpenAI (Responses and ChatCompletions) and mock/test models,
-        inject ``{"role": "developer", "content": context}`` immediately after
-        any leading compaction and user message items so ``system_instructions``
-        stays byte-identical across runs. Non-OpenAI ChatCompletions providers
+        inject ``{"role": "developer", "content": context}`` at the configured turn boundary
+        so ``system_instructions`` stays byte-identical across runs. Non-OpenAI ChatCompletions providers
         (e.g. Groq, Gemini, OpenRouter) do not accept OpenAI prompt caching and
         often reject the ``developer`` role or mid-conversation ``system``
         messages, so their per-run context is merged into ``system_instructions``.
@@ -1399,7 +1399,9 @@ class MeasuredModel(Model):
             return context, input_value
         from .stable_prompts import inject_run_developer_context
 
-        return system_instructions, inject_run_developer_context(input_value, context)
+        return system_instructions, inject_run_developer_context(
+            input_value, context, latest_turn=getattr(self._agent, "context_at_latest_turn", False)
+        )
 
     async def get_response(
         self,

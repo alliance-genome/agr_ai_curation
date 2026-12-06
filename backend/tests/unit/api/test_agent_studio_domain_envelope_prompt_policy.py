@@ -256,7 +256,7 @@ def _flow_reachable_guidance(relative_path: str) -> tuple[str, str]:
     original = prompt_builder.build_package_diagnostic_tools_prompt
     prompt_builder.build_package_diagnostic_tools_prompt = lambda: "- diagnostic fixture"
     try:
-        prompt = prompt_builder.build_opus_system_prompt(
+        parts = prompt_builder.build_opus_system_prompt(
             ChatContext(active_tab="flows"),
             load_template=lambda: template,
             list_model_definitions=lambda: [],
@@ -265,6 +265,8 @@ def _flow_reachable_guidance(relative_path: str) -> tuple[str, str]:
         )
     finally:
         prompt_builder.build_package_diagnostic_tools_prompt = original
+    assert parts.run_developer_context is not None
+    prompt = parts.instructions + "\n" + parts.run_developer_context
     guide = "\n".join(topic.content for topic in studio_guide_topics(template))
     return prompt, prompt + "\n" + guide
 

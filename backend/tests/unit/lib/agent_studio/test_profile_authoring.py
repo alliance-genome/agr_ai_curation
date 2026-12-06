@@ -164,7 +164,8 @@ def test_workshop_policy_explains_record_boundaries_and_forbids_inferred_validat
         ChatContext.model_validate({"active_tab": "agent_workshop", "agent_workshop": AgentWorkshopContext()}),
         load_template=lambda: "Base guidance", list_model_definitions=lambda: [],
         get_prompt_catalog=lambda: None, prepare_trace_context=lambda _: None,
-    )
+    ).run_developer_context
+    assert prompt is not None
     # ALL-1292: detailed profile/validator references are served by read_studio_guide;
     # the always-sent Workshop policy names the topics and keeps the core guardrails.
     from src.lib.agent_studio.studio_guide import read_studio_guide
