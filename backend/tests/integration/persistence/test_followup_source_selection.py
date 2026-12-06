@@ -745,3 +745,159 @@ async def test_source_selection_retiring_final_pending_element_closes_episode_an
             expected_source_sha=new_digest,
             reason="Should fail on closed episode",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned", ["absence-dependent-optional"], indirect=True)
+async def test_advance_returns_empty_and_tool_replay_succeeds_after_closing_accepted_absence_wave(planned):
+    """Replaying a closing review save via the public tool does not fail in advance() on a surviving accepted-absence runs_after validator."""
+    from agents.tool_context import ToolContext
+    from src.lib.validation_history import runtime
+    from src.lib.validation_review import decisions
+    from src.lib.validation_review.tools import create_tools
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import absence_entry, checkpoint_provider
+
+    item = planned
+    context = ReviewContext(item.scope, item.ep, "supervisor")
+    checkpoint = checkpoint_provider(item)
+    matches = {match.binding.binding_id: match for match in item.plan.matches}
+    parent = runtime.binding_target(item.plan.history_binding, matches["fixture.evidence_lookup"])
+    child = runtime.binding_target(item.plan.history_binding, matches["fixture.dependent"])
+
+    # Accept the parent optional absence and advance to materialize the dependent child's applicability fact.
+    decisions.record_decisions(
+        context,
+        checkpoint_request=checkpoint(),
+        operation_id="accept-parent-absence",
+        entries=[absence_entry(item, target_id=parent)],
+    )
+    advanced = await item.adapter.advance(checkpoint)
+    assert advanced[0]["reason"] == "applicability_review_required"
+
+    # Close the episode through the public record_validation_review tool (which calls advance_work()).
+    tools = create_tools(
+        context,
+        checkpoint_provider=checkpoint,
+        advance_work=lambda: item.adapter.advance(checkpoint),
+    )
+    save_tool = next(tool for tool in tools if tool.name == "record_validation_review")
+    payload = json.dumps({
+        "operation_id": "accept-final-dependent-absence",
+        "packet_id": None,
+        "packet_decisions": None,
+        "entries": [absence_entry(item, target_id=child)],
+    })
+    first = await save_tool.on_invoke_tool(
+        ToolContext(context=None, tool_name=save_tool.name, tool_call_id="call-1", tool_arguments=payload),
+        payload,
+    )
+    assert first["ready"] is True
+    assert first["dependent_work"] == []
+
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+
+    # Direct advance() and exact public tool replay must both succeed without ReviewStopped("complete").
+    assert await item.adapter.advance(checkpoint) == []
+    replayed = await save_tool.on_invoke_tool(
+        ToolContext(context=None, tool_name=save_tool.name, tool_call_id="call-2", tool_arguments=payload),
+        payload,
+    )
+    assert replayed == first
+
+
+@pytest.mark.asyncio
+async def test_source_selection_scopes_operation_id_per_episode(planned):
+    """Two episodes on the same artifact using the same operation_id never replay or collide across episodes."""
+    from dataclasses import replace
+    from src.lib.validation_review.validator_adapter import ValidatorAdapter, save_plan
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    context1, contribution1 = retained_proposal(item)
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal() as db:
+        digest1 = selections.source_state_digest(db, item.aid)
+    args1 = dict(
+        operation_id="shared-source-op",
+        contribution_ref=contribution1,
+        field_paths=["evidence_code_curies"],
+        evidence_ids=[],
+        expected_source_sha=digest1,
+        reason="Apply round 1 correction",
+    )
+    first = await item.adapter.select_source(context1, checkpoint, **args1)
+
+    # Start a second review episode on the same artifact.
+    with store.SessionLocal() as db:
+        previous = selections.effective_episode(db, store._fact(db, item.aid, item.ep))
+    ep2 = selections.start_episode(item.scope, item.aid, episode={
+        "episode_id": str(uuid4()),
+        "reason": "Second review round on same artifact",
+        "obligations": previous["obligations"],
+    })
+    parent = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="workspace_operation", targets=2, episodes=1)
+    sid = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="document_run", targets=2, episodes=1, parent_id=parent)
+    admission.attach_episode(
+        item.scope, artifact_id=item.aid, episode_id=ep2, scope_id=sid,
+        predecessor_id=item.ep, renewal_actor_id=item.scope.owner_id,
+        renewal_reason="Second review round", curator_round=True,
+    )
+    envelope2 = checkpoint().envelope.model_copy(deep=True)
+    envelope2.metadata["review_episode_id"] = ep2
+    plan2 = replace(item.plan, envelope=envelope2, initial_jobs=())
+    adapter2 = ValidatorAdapter(item.scope, item.aid, ep2, save_plan(plan2, context=item.adapter.context), authenticated_groups=())
+    context2 = ReviewContext(item.scope, ep2, "supervisor")
+
+    # Calling episode 2 with episode 1's exact operation_id and arguments does NOT replay episode 1's response.
+    with pytest.raises(store.HistoryConflict, match="Source selection version changed"):
+        await adapter2.select_source(context2, checkpoint, **args1)
+
+    # Retain a new contribution in episode 2 and select it with the exact same operation_id without collision.
+    entry = checkpoint().envelope.extracted_objects[0]
+    root_id = entry.metadata["validation_history"]["target_id"]
+    with store.SessionLocal.begin() as db:
+        op = uuid4().hex
+        parent_dec = store._append(db, item.aid, operation_id="decision:" + op, kind="decision",
+            body={"actor": {"type": "agent", "id": "supervisor"},
+                  "entries": [{"target_id": root_id, "action": "defer", "reason": "Check Methods"}]})
+        store._append(db, item.aid, operation_id="episode-disposition:" + op,
+            kind="episode_disposition", parent_id=ep2, body={"selection_ids": []})
+        parent_dec_id = parent_dec.id
+    wid = extraction_scheduling.request(
+        context2,
+        operation_id="ep2-followup",
+        parent_decision_id=parent_dec_id,
+        entry_ids=[root_id],
+        instructions="Check Methods for supporting quote",
+        receipt={"agent_key": "fixture_extractor", "execution_receipt": None, "contract": {}},
+        current_entries={root_id: entry.model_dump(mode="json")},
+    )
+    claim = work.claim(item.scope, wid)
+    assert claim is not None
+    work.mark_submitted(item.scope, wid, claim["lease_token"])
+    evidence = [{"evidence_record_id": "ep2-quote", "verified_quote": "Confirmed in Methods.",
+                 "section": "Methods", "document_id": item.scope.document_id}]
+    retained2 = extraction_results.retain(item.scope, wid, claim["lease_token"], {"entries": [{
+        "entry_id": root_id, "outcome": "additional_information", "assessment": "Supporting quote found",
+        "remaining_uncertainty": "", "evidence_record_ids": ["ep2-quote"], "proposed_values": [],
+    }]}, evidence_records=evidence)
+    work.finish(item.scope, wid, claim["lease_token"], outcome=retained2)
+
+    with store.SessionLocal() as db:
+        digest2 = selections.source_state_digest(db, item.aid)
+    args2 = dict(
+        operation_id="shared-source-op",
+        contribution_ref=retained2["contributions"][0],
+        field_paths=[],
+        evidence_ids=["ep2-quote"],
+        expected_source_sha=digest2,
+        reason="Attach round 2 evidence",
+    )
+    second = await adapter2.select_source(context2, checkpoint, **args2)
+    assert second["selection_id"] != first["selection_id"]
+
+    # Same-episode exact replays still return each episode's own saved response.
+    assert await item.adapter.select_source(context1, checkpoint, **args1) == first
+    assert await adapter2.select_source(context2, checkpoint, **args2) == second

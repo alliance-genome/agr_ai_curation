@@ -1529,3 +1529,96 @@ async def test_curator_retire_closes_open_episode_and_preserves_terminal_state(
             expected_source_sha=result["source_state_sha256"],
             reason="Should observe closed episode",
         )
+
+
+@pytest.mark.asyncio
+async def test_exact_replay_after_closing_save_skips_domain_pack_and_checkpoint_lookup(planned, monkeypatch):
+    """Retrying an already-committed save returns its stored response even if the domain pack is unavailable."""
+    from src.models.sql.validation_review import ValidationReviewEpisode
+    from tests.integration.persistence.test_chat_review_adapter import checkpoint_provider
+
+    item = planned
+    context, ref, _ = proposal(item)
+    checkpoint = checkpoint_provider(item)
+    with store.SessionLocal() as db:
+        digest = selections.source_state_digest(db, item.aid)
+
+    arguments = dict(
+        operation_id="retire-before-pack-unavailable",
+        contribution_ref=ref,
+        retirement_decision="approve",
+        expected_source_sha=digest,
+        reason="Outside requested task",
+    )
+    result = await item.adapter.select_source(context, checkpoint, **arguments)
+    assert result["publication"]["ready"] is True
+    with store.SessionLocal() as db:
+        assert db.get(ValidationReviewEpisode, item.ep).state == "complete"
+
+    monkeypatch.setattr(
+        "src.lib.curation_workspace.adapter_registry.resolve_curation_domain_pack_by_id",
+        lambda _pack_id: None,
+    )
+
+    def unexpected_checkpoint():
+        raise AssertionError("checkpoint_provider must not be called on exact replay")
+
+    assert await item.adapter.select_source(context, unexpected_checkpoint, **arguments) == result
+
+
+def test_decide_record_retirement_scopes_operation_id_per_episode(planned):
+    """Two episodes on the same artifact using the same operation_id never replay or collide across episodes."""
+    from uuid import uuid4
+    from src.lib.validation_review import admission
+
+    item = planned
+    context1, ref, _ = proposal(item)
+    with store.SessionLocal.begin() as db:
+        digest = selections.source_state_digest(db, item.aid)
+        first = decide_in_transaction(
+            db, context1, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        )
+
+    with store.SessionLocal() as db:
+        previous = selections.effective_episode(db, store._fact(db, item.aid, item.ep))
+    ep2 = selections.start_episode(item.scope, item.aid, episode={
+        "episode_id": str(uuid4()),
+        "reason": "Second review round on same artifact",
+        "obligations": previous["obligations"],
+    })
+    parent = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="workspace_operation", targets=2, episodes=1)
+    sid = admission.create_scope(item.scope, operation_id=str(uuid4()), kind="document_run", targets=2, episodes=1, parent_id=parent)
+    admission.attach_episode(
+        item.scope, artifact_id=item.aid, episode_id=ep2, scope_id=sid,
+        predecessor_id=item.ep, renewal_actor_id=item.scope.owner_id,
+        renewal_reason="Second review round", curator_round=True,
+    )
+    context2 = ReviewContext(item.scope, ep2, "supervisor")
+
+    # Episode 2 with the exact same operation_id and arguments creates its own decision instead of replaying episode 1.
+    with store.SessionLocal.begin() as db:
+        second = decide_in_transaction(
+            db, context2, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        )
+    assert second["decision_id"] != first["decision_id"]
+
+    # Same-episode exact replays return each episode's own saved response.
+    with store.SessionLocal.begin() as db:
+        assert decide_in_transaction(
+            db, context1, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        ) == first
+        assert decide_in_transaction(
+            db, context2, operation_id="shared-op", contribution_ref=ref,
+            retirement_decision="decline", expected_source_sha=digest,
+            reason="Keep record in round 1", source_envelope=item.plan.envelope,
+            rebuild_inputs=lambda db, envelope: {}, publish=lambda *args: {},
+        ) == second
