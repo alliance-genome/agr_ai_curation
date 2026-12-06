@@ -1201,18 +1201,51 @@ def _matching_object_row_for_record(
     return matches[0] if len(matches) == 1 else None
 
 
+def _resolve_evidence_record_object_row(
+    record: Mapping[str, Any],
+    object_rows: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Resolve an evidence record's owning object row and whether it is explicitly linked.
+
+    Checks explicit object references on the evidence record first, then exact
+    ``evidence_record_ids`` citations on the artifact's object rows. When
+    multiple objects cite the same evidence record, it counts as explicitly
+    linked without guessing a single owning object row.
+    """
+
+    explicit_match = _matching_object_row_for_record(record, object_rows)
+    if explicit_match is not None:
+        return explicit_match, True
+    evidence_id = _string_value(
+        record.get("evidence_record_id") or record.get("anchor_id") or record.get("id")
+    )
+    if not evidence_id:
+        return None, False
+    citing_rows = [
+        row
+        for row in object_rows
+        if evidence_id in (row.get("object.evidence_record_ids") or ())
+    ]
+    if len(citing_rows) == 1:
+        return citing_rows[0], True
+    if len(citing_rows) > 1:
+        return None, True
+    return None, False
+
+
 def _evidence_rows_from_step_records(
     *,
     artifact_context: Mapping[str, Any],
     object_rows: Sequence[Mapping[str, Any]],
     records: Sequence[Mapping[str, Any]],
     text_document_id: str | None,
+    sources: EvidenceSnapshot | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     rows: list[dict[str, Any]] = []
     unassociated = 0
     for record in records:
-        object_row = _matching_object_row_for_record(record, object_rows)
-        if object_row is None:
+        object_row, is_linked = _resolve_evidence_record_object_row(record, object_rows)
+        if not is_linked:
             unassociated += 1
         rows.extend(
             _evidence_rows_from_records(
@@ -1220,6 +1253,7 @@ def _evidence_rows_from_step_records(
                 object_row=object_row,
                 records=[record],
                 text_document_id=text_document_id,
+                sources=sources,
             )
         )
     return rows, unassociated
@@ -1764,26 +1798,30 @@ def _build_artifact_from_step(
             )
         )
     if isinstance(payload, Mapping):
-        rows_by_source["evidence"].extend(
-            _evidence_rows_from_records(
-                artifact_context=artifact_context,
-                object_row=None,
-                records=_explicit_evidence_records(payload),
-                sources=sources,
-                text_document_id=text_document_id,
-            )
-        )
-        payload_metadata = payload.get("metadata")
-        if isinstance(payload_metadata, Mapping):
+        for record in _explicit_evidence_records(payload):
+            matched_row, _ = _resolve_evidence_record_object_row(record, object_rows)
             rows_by_source["evidence"].extend(
                 _evidence_rows_from_records(
                     artifact_context=artifact_context,
-                    object_row=None,
-                    records=_explicit_evidence_records(payload_metadata),
+                    object_row=matched_row,
+                    records=[record],
                     sources=sources,
                     text_document_id=text_document_id,
                 )
             )
+        payload_metadata = payload.get("metadata")
+        if isinstance(payload_metadata, Mapping):
+            for record in _explicit_evidence_records(payload_metadata):
+                matched_row, _ = _resolve_evidence_record_object_row(record, object_rows)
+                rows_by_source["evidence"].extend(
+                    _evidence_rows_from_records(
+                        artifact_context=artifact_context,
+                        object_row=matched_row,
+                        records=[record],
+                        sources=sources,
+                        text_document_id=text_document_id,
+                    )
+                )
         rows_by_source["validation_finding"].extend(
             _validation_rows_from_records(
                 artifact_context=artifact_context,
@@ -1807,6 +1845,7 @@ def _build_artifact_from_step(
             object_rows=object_rows,
             records=step_evidence_records,
             text_document_id=text_document_id,
+            sources=sources,
         )
         rows_by_source["evidence"].extend(
             step_evidence_rows

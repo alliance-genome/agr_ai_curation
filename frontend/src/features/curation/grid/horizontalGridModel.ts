@@ -3,7 +3,10 @@ import {
   type CurationAdapterFieldLayoutEntry,
 } from '@/features/curation/adapters'
 import { fieldState, type FieldStateKind } from '@/features/curation/editor/fieldState'
-import { resolveRenderAs } from '@/features/curation/editor/fieldRenderers'
+import {
+  resolveRenderAs,
+  resolveValueLabelsFromMetadata,
+} from '@/features/curation/editor/fieldRenderers'
 import type {
   CurationCandidate,
   CurationCandidateSource,
@@ -721,7 +724,7 @@ function cellDisplayText(
   if (comparison?.outcome === 'unresolved') {
     return HORIZONTAL_GRID_UNRESOLVED_TEXT
   }
-  return formatHorizontalGridValue(field.value)
+  return formatHorizontalGridValue(field.value, resolveValueLabelsFromMetadata(field.metadata))
 }
 
 function overriddenValues(

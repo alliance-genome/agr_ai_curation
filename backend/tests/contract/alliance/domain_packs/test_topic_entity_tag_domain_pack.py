@@ -677,3 +677,31 @@ def test_only_the_objects_without_validators_report_none():
     assert topic_tag.has_active_validators_for_object("topic_entity_tag") is False
     assert generic.has_active_validators_for_object("generic_object") is False
     assert gene_expression.has_active_validators_for_object("GeneExpressionAnnotation") is True
+
+
+def test_negated_field_exposes_positive_negative_value_labels_through_draft_fields(bound_tools):
+    from src.lib.curation_workspace.pipeline import _draft_fields_from_review_row
+
+    curatable_object = _finalized_object(
+        bound_tools,
+        negated=False,
+        rationale="Paper reports wild-type expression.",
+        evidence_record_ids=["evidence-1"],
+    )
+    rows = _review_rows(curatable_object)
+    assert len(rows) == 1
+    row = rows[0]
+    expected_labels = {"false": "Has data (Positive)", "true": "No data (Negative)"}
+
+    summary_negated = next(field for field in row.summary_fields if field.field_path == "negated")
+    assert summary_negated.label == "Topic data status"
+    assert summary_negated.value is False
+    assert summary_negated.field_type == "boolean"
+    assert summary_negated.metadata["display"]["value_labels"] == expected_labels
+
+    draft_fields = _draft_fields_from_review_row(row)
+    draft_negated = next(field for field in draft_fields if field.field_key == "negated")
+    assert draft_negated.label == "Topic data status"
+    assert draft_negated.value is False
+    assert draft_negated.field_type == "boolean"
+    assert draft_negated.metadata["field_metadata"]["display"]["value_labels"] == expected_labels

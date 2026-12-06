@@ -304,12 +304,28 @@ def test_packaged_source_without_pack_id_lists_agents_once(monkeypatch):
     ({"compose": [{"separator": ";"}]}, "compose entry"),
     ({"compose": ["a"], "separator": 3}, "separator must be a string"),
     ({"compose": [{"display": {"label": ["a", "b"]}}]}, "single leaf path"),
+    ({"value_labels": {}}, "non-empty mapping"),
+    ({"value_labels": {"": "Empty key"}}, "non-empty strings"),
+    ({"value_labels": {"false": "  "}}, "must be a non-empty string"),
+    ({"value_labels": {"false": "No"}, "label": "name"}, "cannot be combined"),
 ])
 def test_display_declarations_are_validated_when_a_pack_loads(display, message):
     with pytest.raises(ValidationError, match=message):
         DomainPackModelDefinition(model_id="M", display_name="M", metadata={"display": display})
     with pytest.raises(ValidationError, match=message):
         DomainPackFieldDefinition(field_path="f", metadata={"display": display})
+
+
+def test_value_labels_display_spec_is_accepted_on_scalar_fields():
+    field = DomainPackFieldDefinition(
+        field_path="negated",
+        field_type="boolean",
+        metadata={"display": {"value_labels": {"false": "Has data (Positive)", "true": "No data (Negative)"}}},
+    )
+    assert field.metadata["display"]["value_labels"] == {
+        "false": "Has data (Positive)",
+        "true": "No data (Negative)",
+    }
 
 
 def test_packaged_domain_packs_load_with_valid_display_declarations():

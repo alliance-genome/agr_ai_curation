@@ -1151,3 +1151,153 @@ def test_unresolved_optional_absence_exports_without_fabricating_a_term(payload)
     ])).rows
     assert rows == [{"component": "-"}, {"component": "-"}]
     assert objects == original
+
+
+def test_evidence_record_display_text_omits_internal_provenance_and_formats_quote():
+    record = {
+        "evidence_record_id": "ev-1234",
+        "entity": "α-Spectrin and Kst in late pupal and adult R8 photoreceptors",
+        "page": 5,
+        "section": "Results",
+        "subsection": "Photoreceptor localization",
+        "figure_reference": "Figure 3A",
+        "verified_quote": "Strong α-Spectrin and Kst staining was observed in late pupal R8 cells.",
+        "file_id": "116fbb89-0000-0000-0000-000000000001",
+        "file_name": "paper.pdf",
+        "document_id": "doc-9999",
+        "chunk_id": "1944f84c-0000-0000-0000-000000000002",
+        "chunk_ids": ["1944f84c-0000-0000-0000-000000000002"],
+        "source_span_ids": ["span-1"],
+        "source_fragments": [
+            {
+                "page": 5,
+                "text": "Strong α-Spectrin and Kst staining was observed in late pupal R8 cells.",
+                "spanizer_version": "pdf_sentence_v1",
+                "char_start": 447,
+                "char_end": 576,
+                "text_hash": "deadbeef",
+                "span_index": 2,
+                "span_type": "sentence",
+            }
+        ],
+    }
+
+    rendered = display_text(record)
+    assert rendered == (
+        "α-Spectrin and Kst in late pupal and adult R8 photoreceptors "
+        '(p. 5, Results > Photoreceptor localization, Figure 3A): '
+        '"Strong α-Spectrin and Kst staining was observed in late pupal R8 cells."'
+    )
+    for forbidden in (
+        "file_id",
+        "file_name",
+        "chunk_id",
+        "chunk_ids",
+        "document_id",
+        "source_span_ids",
+        "source_fragments",
+        "spanizer_version",
+        "char_start",
+        "char_end",
+        "text_hash",
+        "span_index",
+        "span_type",
+        "evidence_record_id",
+        "116fbb89",
+        "1944f84c",
+        "deadbeef",
+    ):
+        assert forbidden not in rendered
+
+    # Partial evidence shapes and lists of evidence records stay readable too.
+    assert display_text({"verified_quote": "Exact quote.", "page": 3}) == 'p. 3: "Exact quote."'
+    assert display_text({"verified_quote": "Exact quote.", "section": "Results"}) == 'Results: "Exact quote."'
+    assert display_text({"verified_quote": "Exact quote.", "entity": "unc-54"}) == 'unc-54: "Exact quote."'
+    assert display_text({"verified_quote": "Exact quote."}) == '"Exact quote."'
+    assert display_text([
+        {"verified_quote": "First.", "page": 2, "chunk_id": "c1"},
+        {"verified_quote": "Second.", "section": "Discussion", "file_id": "f1"},
+    ]) == 'p. 2: "First." | Discussion: "Second."'
+    # Evidence link issue dicts (no quote) keep their plain key/value display.
+    assert display_text({"evidence_record_id": "not-saved", "status": "missing"}) == (
+        "evidence_record_id: not-saved; status: missing"
+    )
+
+
+@pytest.mark.parametrize("output_format", ["chat", "csv", "tsv", "json"])
+def test_topic_entity_tag_negated_uses_value_labels_in_human_outputs_and_bool_in_json(output_format):
+    ev_record = {
+        "evidence_record_id": "ev-tet-1",
+        "entity": "α-Spectrin",
+        "page": 5,
+        "section": "Results",
+        "verified_quote": "α-Spectrin is expressed in R8 photoreceptors.",
+        "file_id": "116fbb89-1234",
+        "chunk_id": "1944f84c-5678",
+        "source_span_ids": ["span-1"],
+        "source_fragments": [{"page": 5, "text": "x", "spanizer_version": "pdf_sentence_v1", "char_start": 1, "char_end": 2}],
+    }
+    objects = [
+        {
+            "object_type": "topic_entity_tag",
+            "pending_ref_id": "topic-entity-tag-1",
+            "evidence_record_ids": ["ev-tet-1"],
+            "payload": {
+                "topic": "ATP:0000041",
+                "topic_name": "gene expression in wild type",
+                "mod_abbreviation": "FB",
+                "negated": False,
+                "rationale": "Paper reports wild-type expression.",
+            },
+        },
+        {
+            "object_type": "topic_entity_tag",
+            "pending_ref_id": "topic-entity-tag-2",
+            "evidence_record_ids": [],
+            "payload": {
+                "topic": "ATP:0000041",
+                "topic_name": "gene expression in wild type",
+                "mod_abbreviation": "FB",
+                "negated": True,
+                "rationale": "No wild-type expression data.",
+            },
+        },
+    ]
+    step = _envelope_step("gene_expression_topic_tag", "agr.alliance.topic_entity_tag", objects)
+    step["candidate"].payload_json["metadata"] = {"evidence_records": [ev_record]}
+    bundle = build_flow_output_artifact_bundle(
+        completed_steps=[step],
+        flow_name="Topic Tag Flow",
+        output_format=output_format,
+    )
+    field_by_ref = {field.ref: field for field in bundle.field_catalog if field.row_source == "object"}
+    negated_field = field_by_ref["object.pack.topic_entity_tag.negated"]
+    assert negated_field.label == "Topic data status"
+    assert negated_field.display == {
+        "value_labels": {"false": "Has data (Positive)", "true": "No data (Negative)"}
+    }
+
+    plan = _object_plan(output_format, [
+        ("status", "object.pack.topic_entity_tag.negated"),
+        ("evidence", "object.supporting_evidence"),
+    ])
+    result = apply_projection_plan(bundle, plan)
+
+    if output_format == "json":
+        assert [row["status"] for row in result.rows] == [False, True]
+        assert result.rows[0]["evidence"] == [ev_record]
+    else:
+        assert [row["status"] for row in result.rows] == [
+            "Has data (Positive)",
+            "No data (Negative)",
+        ]
+        assert result.rows[0]["evidence"] == (
+            'α-Spectrin (p. 5, Results): "α-Spectrin is expressed in R8 photoreceptors."'
+        )
+        assert "spanizer_version" not in result.rows[0]["evidence"]
+        assert "file_id" not in result.rows[0]["evidence"]
+        if output_format == "chat":
+            assert result.chat_output is not None
+            assert "Has data (Positive)" in result.chat_output
+            assert "No data (Negative)" in result.chat_output
+            assert "spanizer_version" not in result.chat_output

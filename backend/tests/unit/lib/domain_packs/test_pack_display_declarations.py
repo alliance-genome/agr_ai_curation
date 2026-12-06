@@ -54,8 +54,9 @@ SHAPES_PATH = REPO_ROOT / "backend" / "tests" / "fixtures" / "flows" / "display_
 # ``mention`` declares a resolvable value (ALL-1283): the paper wording leaf beside label/id.
 ROLE_KEYS = {"label", "id", "state", "mention"}
 # ``validated`` names further identity keys only a validator fills (not a display role);
-# ``benchmark_id`` names the leaf benchmarks use as the id when it differs from ``id``.
-SPEC_KEYS = ROLE_KEYS | {"resolved_states", "compose", "separator", "validated", "benchmark_id"}
+# ``benchmark_id`` names the leaf benchmarks use as the id when it differs from ``id``;
+# ``value_labels`` maps scalar values to curator-facing labels.
+SPEC_KEYS = ROLE_KEYS | {"resolved_states", "compose", "separator", "validated", "benchmark_id", "value_labels"}
 
 # Models no display can be declared for yet, each with the reason. Keep this list short:
 # a new structured model must declare display instead of being added here.
@@ -218,6 +219,14 @@ def _spec_errors(
     if not isinstance(spec, dict) or not spec:
         return [f"{where}: display must be a non-empty mapping"]
     errors = [f"{where}: unknown display key {key!r}" for key in sorted(set(spec) - SPEC_KEYS)]
+    if "value_labels" in spec:
+        extra = sorted(set(spec) - {"value_labels"})
+        if extra:
+            errors.append(f"{where}: value_labels cannot be combined with {', '.join(extra)}")
+        labels = spec["value_labels"]
+        if not isinstance(labels, dict) or not labels:
+            errors.append(f"{where}: value_labels must be a non-empty mapping")
+        return errors
     if "compose" in spec:
         compose = spec["compose"]
         if set(spec) & ROLE_KEYS or "resolved_states" in spec:
