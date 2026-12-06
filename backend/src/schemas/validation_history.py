@@ -52,7 +52,7 @@ class HistoryDecision(HistoryContract):
         "replace",
         "invalidate",
     ]
-    reason: StrictStr = Field(min_length=1)
+    reason: StrictStr
     subject: StrictStr | None = None
     unresolved_fields: list[BoundUnresolvedFieldAssessment] | None = None
     absence_assessment: Literal["omission_supported", "unresolved"] | None = None
@@ -61,6 +61,8 @@ class HistoryDecision(HistoryContract):
 
     @model_validator(mode="after")
     def explicit_subject(self):
+        if (self.action != "accept" or self.absence_assessment is not None) and not self.reason.strip():
+            raise ValueError("Review reason must be nonempty for this decision")
         if self.action in {"accept", "reject", "acknowledge_failure"}:
             if not self.subject:
                 raise ValueError("Review decisions must identify an exact subject")

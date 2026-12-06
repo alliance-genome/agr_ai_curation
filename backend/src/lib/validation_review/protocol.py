@@ -26,9 +26,9 @@ accept a record because its neighbors were acceptable. When a question arises ab
 one record, check whether it applies to the others and treat them consistently.
 
 Decide every D handle, then save them in one record_validation_review call with the
-packet_id and packet_decisions. Give a
-reason specific to each record that says what establishes or questions it, never a
-generic reason. Curators read every reason and unresolved_fields explanation, so write
+packet_id and packet_decisions. On a clean accept, omit reason (null) unless there is
+a caveat or applicability note. For every other decision, give a reason specific to
+each record, never a generic reason. Curators read every reason and unresolved_fields explanation, so write
 them for a biologist in plain words: what in the paper supports or questions the
 record, or for defer, revoke or a failure, what remains open or did not finish. Say
 what the paper does not show or confirm, not which of your review steps (follow-up,

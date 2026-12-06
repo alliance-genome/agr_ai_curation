@@ -784,6 +784,29 @@ def _pin_packet(db, scope, ep, episode_id, check_followup):
                        parent_id=ep.id, body=body)
 
 
+def pin_review_packet(scope, episode_id, *, check_followup=None) -> tuple[str, dict] | None:
+    """Pin an open, unready review packet without recording a reviewer read.
+
+    Returns ``(packet_id, body)``, or ``None`` when the episode is not open,
+    already ready, has no decidable handles, or belongs to a curator-requested
+    workspace round (``review_target_ids is not None``).
+    """
+    from src.lib.validation_history.selections import effective_episode
+
+    with store.SessionLocal.begin() as db:
+        ep, _ = lock_episode(db, scope, episode_id, require_open=False)
+        if ep.state != "open":
+            return None
+        episode = store._fact(db, ep.artifact_id, episode_id, kind="review_episode")
+        if effective_episode(db, episode).get("review_target_ids") is not None:
+            return None
+        fact = _pin_packet(db, scope, ep, episode_id, check_followup)
+        body = store._content(db, fact)
+        if body["ready"] or not body["handles"]:
+            return None
+        return fact.id, body
+
+
 def _packet_pages(body, packet_id, limit):
     """Whole records per page; each evidence entry rides with the first record citing it."""
     header = {"packet_id": packet_id, "page": 10**6, "pages": 10**6, "next_page": 10**6,

@@ -41,10 +41,12 @@ class ReviewEntry(BaseModel):
         "Current version of this decision unit in the manifest, not selection_generation."
     ))
     action: Literal["accept", "reject", "defer", "acknowledge_failure", "revoke"]
-    reason: StrictStr = Field(description=(
-        "Curators read this: in plain words, what in the paper establishes or questions this "
-        "decision; for defer, revoke or a failure, what remains open or did not finish. No "
-        "handles, internal IDs, tool names or field paths in this text."
+    reason: StrictStr | None = Field(default=None, description=(
+        "Curators read this: in plain words, omit (null) on a clean accept unless noting "
+        "a caveat or applicability assessment for a curator; required for reject, defer, "
+        "acknowledge_failure, revoke or applicability accept, explaining what in the paper "
+        "questions this decision or what remains open or did not finish. No handles, "
+        "internal IDs, tool names or field paths in this text."
     ))
     logical_attempt_id: StrictStr | None = Field(default=None, description=(
         "Exact attempt_ref fact_id for the answer, not its completion_ref fact_id. "
@@ -81,11 +83,13 @@ class PacketDecision(BaseModel):
         "defer: pending follow-up. acknowledge_failure: only for uncertain_outcome. "
         "revoke: withdraws an earlier acceptance."
     ))
-    reason: StrictStr = Field(description=(
-        "Curators read this: in plain words, what in the paper establishes or questions this "
-        "specific record; for retire, why it does not answer the question; for defer, revoke "
-        "or a failure, what remains open or did not finish. No handles, internal IDs, tool "
-        "names or field paths in this text."
+    reason: StrictStr | None = Field(default=None, description=(
+        "Curators read this: in plain words, omit (null) on a clean accept unless noting "
+        "a caveat or applicability assessment for a curator; required for retire (why it "
+        "does not answer the question), reject, defer, acknowledge_failure, revoke or "
+        "applicability accept, explaining what in the paper questions this specific record "
+        "or what remains open or did not finish. No handles, internal IDs, tool names or "
+        "field paths in this text."
     ))
     evidence: list[StrictStr] | None = Field(default=None, description=(
         "Only with retire: E handles from this packet that show the record does not answer the question."
@@ -135,6 +139,8 @@ def _expand(packet, decided):
         if decision.evidence is not None and decision.action != "retire":
             raise ValueError(f"{decision.handle}: Only retire takes evidence handles")
         if decision.action == "retire":
+            if not isinstance(decision.reason, str) or not decision.reason.strip():
+                raise ValueError(f"{decision.handle}: Retire requires a non-empty review reason")
             root = roots.get(pinned["record"])
             if root is None:
                 raise ValueError(f"{decision.handle}: this item belongs to no record, so there is nothing to retire")
@@ -452,7 +458,17 @@ def record_decisions_in_transaction(db, context, *, checkpoint_request, operatio
             "revoke",
         }:
             raise ValueError("Unsupported supervisor review action")
-        bounded_text(entry["reason"], limits.instruction_chars, "Review reason")
+        applicability_ref = entry.get("applicability_ref")
+        reason = entry.get("reason")
+        if action == "accept" and not applicability_ref:
+            if reason is None:
+                reason = ""
+            elif not isinstance(reason, str) or len(reason) > limits.instruction_chars:
+                raise ValueError("Review reason must be within its configured character limit")
+            elif not reason.strip():
+                reason = ""
+        else:
+            reason = bounded_text(reason, limits.instruction_chars, "Review reason")
         unit = store._fact(
             db, episode.artifact_id, entry["decision_unit_id"], kind="target"
         )
@@ -463,7 +479,6 @@ def record_decisions_in_transaction(db, context, *, checkpoint_request, operatio
             raise store.HistoryConflict("Decision unit is outside the named target")
         attempt_id = entry.get("logical_attempt_id")
         extraction_ref = entry.get("extraction_ref")
-        applicability_ref = entry.get("applicability_ref")
         subject = None
         if action == "revoke":
             if attempt_id or extraction_ref or applicability_ref:
@@ -541,7 +556,7 @@ def record_decisions_in_transaction(db, context, *, checkpoint_request, operatio
                 "target_id": unit.id,
                 "expected_version": entry["expected_version"],
                 "action": action,
-                "reason": entry["reason"],
+                "reason": reason,
                 **({"subject": subject} if subject else {}),
                 **({"absence_assessment": absence_assessment} if absence_assessment is not None else {}),
                 **({"unresolved_fields": assessments} if assessments is not None else {}),

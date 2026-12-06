@@ -290,7 +290,7 @@ assert str(backend_env["VALIDATION_HISTORY_PAGE_SIZE"]) == "5"
 assert str(backend_env["WORKSPACE_REVIEW_CONCURRENCY"]) == "1"
 for service in ("backend", "benchmark_worker"):
     service_env = config["services"][service]["environment"]
-    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "off"
+    assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MODE"]) == "strict_skip"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_TIMEOUT_SECONDS"]) == "30"
     assert str(service_env["VALIDATION_REVIEW_QUICK_CHECK_MAX_RETRIES"]) == "2"
 for service in ("backend", "benchmark_worker"):

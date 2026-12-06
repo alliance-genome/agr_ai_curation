@@ -305,25 +305,18 @@ Supervisor review runs on `VALIDATION_REVIEW_MODEL` with
 requests. An empty model keeps the supervisor's own model, and benchmark runs keep
 their pinned route.
 
-### Decisions quick check (shadow mode)
+### Decisions quick check (`strict_skip` default and `shadow` mode)
 
-With `VALIDATION_REVIEW_QUICK_CHECK_MODE=shadow`, each fresh review packet that a
-chat or flow review pins is also sent to the OpenAI Decisions API (`gpt-6-luna`,
-`src/lib/validation_review/quick_check.py`). The check starts when
-`read_review_packet` pins the packet and runs alongside the supervisor's turn; the
-tool returns the same result without waiting. Once started, a check runs to
-completion even if the review ends first; if the event loop cancels it (for
-example at shutdown), one `cancelled` log line is written. The packet is read
-without locks, and the records, inputs, questions and client are built off the
-event loop. The packet is asked twice at the
-same time, with records in forward and in reversed order, because order shifts
-the answers; the two orders are averaged. Each record gets the questions of the
-definition `v6-shadow`: within the request (lenient wording), an identity value
-missing from or contradicted by its quotes, not part of this study's own work,
-what should happen to it (accept, remove as out of scope, needs review), and for
-each resolved validator answer, same entity and species. Code turns the negated
-questions around (1 - p) and applies three rules to name a would-be route per
-record:
+`VALIDATION_REVIEW_QUICK_CHECK_MODE` supports `strict_skip` (default), `shadow`, and
+`off` (`src/lib/validation_review/quick_check.py`). Both active and shadow modes send
+the review packet to the OpenAI Decisions API (`gpt-6-luna`) in two concurrent calls
+with records in forward and reversed order because order shifts the answers, and
+average the two orders. Each top-level record gets the questions of definition
+`v6-shadow`: within the request (lenient wording), an identity value missing from or
+contradicted by its quotes, not part of this study's own work, what should happen to
+it (accept, remove as out of scope, needs review), and for each resolved validator
+answer, same entity and species. Code turns the negated questions around (1 - p) and
+applies three rules to name a candidate route per record:
 
 - removal only: remove a top-level object record whose averaged scope is below 0.5.
   The 0.5 comes from the trial's averaged-scope analysis (`order_avg_test`,
@@ -355,19 +348,45 @@ Deliberate differences from the trial's rules (`final_rules.py`):
 - every score is the average of the two record orders (the trial's skip rules used
   forward-order scores).
 
-Nothing is applied. Both orders' answers, the averages, the route under each rule,
-and each call's latency and token counts are written as a
-`review_quick_check.shadow` trace event (TraceReview shows it under
-`review_quick_check`), and one log line carries the routes and averages, for later
-calibration against supervisor decisions. The supervisor still reviews every
-record. A failed or refused check is logged and nothing else happens. Question
+In `strict_skip` mode (the default), `quick_check.apply_strict_skip` runs
+synchronously in `ChatReview.review_result` (covering Chat, Flow, and Batch) right
+after initial validation and dependent-wave advancement, before the supervisor
+reviewer phase is created. It pins the packet with `reads.pin_review_packet` (without
+recording a reviewer read, and skipping non-open, already-ready, handle-less, or
+curator-requested workspace rounds where `review_target_ids is not None`).
+`strict_skip` is strictly skip-only (it NEVER auto-removes records): only top-level
+records routed to `strict == "skip"` whose `review` items are non-empty and all pass
+structural eligibility guards (single-handle `record` or completed `validator_answer`
+items without `earlier_decision` / `earlier_decisions`, `outcome`, or unanswered
+validator state) are auto-accepted via `decisions.record_packet_decisions` under the
+auditable actor `validation_review.quick_check:gpt-6-luna` with an empty reason
+(`reason=None` normalized to `""`, which projects as `object.review_reason = None`).
+After committing, `adapter.advance(checkpoint)` runs to handle any `runs_after` wave-2
+validators unlocked by those accepts. If `admission.status` reports `ready=True`,
+review completes immediately with `0` supervisor reviewer turns; otherwise supervisor
+review runs on whatever undecided records remain. Cancellation, paper-run budget
+exhaustion, and expected review stops propagate; any other error reports to Sentry,
+emits a failed `review_quick_check.strict_skip` trace event, and fails open to the
+full supervisor review. Clean `accept` decisions from the supervisor reviewer may also
+omit `reason` (`null`) unless noting a caveat or applicability assessment; non-trivial
+decisions (`retire`, `reject`, `defer`, `acknowledge_failure`, `revoke`, and
+applicability `accept`) still require a concise, record-specific biologist reason.
+
+In `shadow` mode, the check starts asynchronously when `read_review_packet` pins the
+packet and runs alongside the supervisor's turn; the tool returns the same result
+without waiting, and nothing is applied. Both orders' answers, the averages, the route
+under each rule, and each call's latency and token counts are written as a
+`review_quick_check.shadow` trace event (or `review_quick_check.strict_skip` in
+`strict_skip` mode, which also records `auto_accepted_record_count`,
+`auto_accepted_handle_count`, `skipped_reviewer`, `decision_id`, and per-record
+`applied_route` / `skip_blocked_reason`). TraceReview shows both under
+`review_quick_check`, and one log line carries the routes and averages. Question
 texts, input caps, orders and thresholds form one versioned `Definition` in
 `quick_check.py`; changing any of them needs a new wording id and calibration.
 They are code constants rather than environment settings on purpose: every logged
-run must stay comparable with the calibration it is measured against, and a
-per-deployment change would make the shadow data unusable for that. The mode,
-request timeout and retries are environment settings, validated at backend
-startup. The default mode is `off`, which makes no call.
+run must stay comparable with the calibration it is measured against. The mode,
+request timeout and retries are environment settings, validated at backend startup.
+`VALIDATION_REVIEW_QUICK_CHECK_MODE=off` disables the check completely.
 
 Calibration status of `v6-shadow`: only the averaged lenient scope was analysed
 across both record orders, so the averaged scope and the removal thresholds are

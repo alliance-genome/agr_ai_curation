@@ -497,11 +497,18 @@ def standing_decision_reasons_in_transaction(db, artifact_id, manifest, records,
     for unit in manifest["units"]:
         standing = None
         if unit["selection_id"] is not None and unit["eligible"]:
-            standing = store._content(db, store._fact(db, artifact_id, unit["selection_id"], kind="selection"))["reason"]
+            text = store._content(db, store._fact(db, artifact_id, unit["selection_id"], kind="selection"))["reason"]
+            standing = text if isinstance(text, str) and text.strip() else None
         if unit["target_id"] in set_aside_units:
-            set_aside = store._current(db, artifact_id, unit["target_id"])["reason"]
-            reasons = ([(None, set_aside)] if standing is None
-                       else [(ACCEPTED_EARLIER, standing), (SET_ASIDE_LATER, set_aside)])
+            set_aside_text = store._current(db, artifact_id, unit["target_id"])["reason"]
+            set_aside = set_aside_text if isinstance(set_aside_text, str) and set_aside_text.strip() else None
+            if set_aside is None:
+                if standing is None:
+                    continue
+                reasons = [(None, standing)]
+            else:
+                reasons = ([(None, set_aside)] if standing is None
+                           else [(ACCEPTED_EARLIER, standing), (SET_ASIDE_LATER, set_aside)])
         elif standing is not None:
             reasons = [(None, standing)]
         else:
