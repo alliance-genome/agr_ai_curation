@@ -811,9 +811,7 @@ async def test_strict_skip_does_not_overwrite_prior_deferred_extraction_only_rec
     requests = _install_fake_luna(monkeypatch)
     events, reports = _capture_trace_and_sentry(monkeypatch)
 
-    envelope, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
-    page = reads.review_packet(scope, episode)
-    handle = page["records"][0]["review"][0]["handle"]
+    _, artifact, episode, _, _ = _build(scope, [_object(0, ["e1"])], [_evidence("e1")])
     ctx = ReviewContext(scope, episode, "supervisor.validation_review")
 
     # Defer the extraction-only record (leaves review="pending", bumps version to 1).
