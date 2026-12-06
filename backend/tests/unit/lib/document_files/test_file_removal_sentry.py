@@ -10,7 +10,9 @@ from uuid import uuid4
 
 import pytest
 import sentry_sdk
+from fastapi import HTTPException
 from sentry_sdk.integrations.logging import LoggingIntegration
+from sqlalchemy.exc import OperationalError
 
 from src.lib.document_files import file_removal
 from src.lib.document_files.file_removal import FileRemoved, FileRemovalCleanupFailed, remove_paper_file
@@ -463,6 +465,102 @@ async def test_remove_paper_file_cancel_drains_mark_removed_worker_before_lock_r
 
     assert len(seen_lock_connections) == 1 and isinstance(seen_lock_connections[0], _LockConn)
     assert events == ["worker_finished", "lock_released"]
+
+
+async def _cancel_during_failed_mark(monkeypatch, document_id, file_id, error):
+    import asyncio
+    import threading
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def mark(*_args, **_kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=5)
+        raise error
+
+    monkeypatch.setattr(file_removal, "_mark_removed", mark)
+    task = asyncio.create_task(remove_paper_file(document_id, 42, file_id, weaviate_client=None))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel("client disconnected")
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError, match="client disconnected"):
+        await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redaction_enabled", ["true", "false"])
+async def test_cancelled_mark_reports_one_sanitized_transaction_failure(monkeypatch, caplog, redaction_enabled):
+    document_id, file_id = uuid4(), uuid4()
+    statement = "UPDATE private_file_table"
+    private_value = "private-curator@example.org"
+    error = OperationalError(statement, {"owner": private_value}, ValueError("private driver error"))
+    request_url = f"https://example.invalid/documents/{document_id}/files/{file_id}"
+    captured_events = []
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", redaction_enabled)
+    sentry_sdk.init(
+        dsn="https://public@example.invalid/1",
+        transport=captured_events.append,
+        before_send=before_send,
+        include_local_variables=False,
+        default_integrations=False,
+        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+    )
+    with sentry_sdk.isolation_scope() as scope:
+        def attach_request(event, _hint):
+            event["request"] = {"method": "DELETE", "url": request_url}
+            return event
+
+        scope.add_event_processor(attach_request)
+        await _cancel_during_failed_mark(monkeypatch, document_id, file_id, error)
+    sentry_sdk.flush(timeout=2)
+
+    event, = captured_events
+    assert event["level"] == "error"
+    assert event["tags"]["runtime_component"] == "document_files"
+    assert event["tags"]["operation"] == "file_removal_mark_failed"
+    assert event["tags"]["failure_type"] == "OperationalError"
+    assert event["fingerprint"] == ["file_removal_mark_failed"]
+    assert "request" not in event
+    wrapper, = event["exception"]["values"]
+    assert wrapper["value"] == ("[Filtered]" if redaction_enabled == "true" else "Marking a file removed failed")
+    assert wrapper["stacktrace"]["frames"]
+    serialized = json.dumps(event)
+    for sensitive in (statement, private_value, "private driver error", str(document_id), str(file_id)):
+        assert sensitive not in serialized
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    file_removal.PaperRowsBusy("paper locked"),
+    file_removal.FileRemovalRefused(409, "last_file_not_removable"),
+    HTTPException(404, "Document not found"),
+])
+async def test_cancelled_mark_expected_refusal_stays_quiet(monkeypatch, caplog, error):
+    report = Mock()
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    await _cancel_during_failed_mark(monkeypatch, uuid4(), uuid4(), error)
+    report.assert_not_called()
+    assert not [record for record in caplog.records if record.name == file_removal.__name__]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mark_preserves_cancellation_when_capture_fails(monkeypatch, caplog):
+    report = Mock(side_effect=RuntimeError("private reporting error"))
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+    await _cancel_during_failed_mark(monkeypatch, uuid4(), uuid4(), RuntimeError("private database error"))
+    report.assert_called_once()
+    wrapper, = report.call_args.args
+    assert wrapper.__cause__ is None and wrapper.__context__ is None
+    assert report.call_args.kwargs["include_request"] is False
+    assert "private database error" not in caplog.text
+    assert "private reporting error" not in caplog.text
 
 
 @pytest.mark.asyncio

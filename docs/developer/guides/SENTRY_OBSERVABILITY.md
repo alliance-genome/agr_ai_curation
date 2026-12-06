@@ -764,6 +764,14 @@ still demote damaged records without changing storage when reporting fails.
 Valid historical values and ordinary unresolved outcomes stay quiet. Companion
 read and materialization warnings skip log-event promotion to avoid duplicates.
 
+If a request is cancelled while the transaction marking a file removed is
+running, an unexpected transaction failure reports once under `document_files`
+with operation and fingerprint `file_removal_mark_failed`. The event uses a
+fixed, chain-free message and a `failure_type` tag containing the exception
+class. It omits request data and file and document identifiers. Lock conflicts
+and business or HTTP refusals stay quiet. The caller receives the original
+cancellation even if capture fails.
+
 Unfinished file-removal cleanup steps (`pieces`, `stored_files`, `piece_count`,
 `file_row`) that leave `cleanup_finished=False` report at error level with
 component `document_files`, operation `file_removal_cleanup_failed`, and
