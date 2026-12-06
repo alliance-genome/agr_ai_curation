@@ -20,6 +20,8 @@ import type {
   CurationValidationFindingWaiveResponse,
   CurationSubmissionExecuteRequest,
   CurationSubmissionExecuteResponse,
+  CurationSubmissionRetryRequest,
+  CurationSubmissionRetryResponse,
   CurationSessionUpdateRequest,
   CurationSessionUpdateResponse,
   CurationSubmissionPreviewRequest,
@@ -27,7 +29,7 @@ import type {
   CurationWorkspace,
   CurationWorkspaceResponse,
 } from '@/features/curation/types'
-import { readCurationApiError, readCurationApiErrorCode } from './api'
+import { readCurationApiErrorDetails } from './api'
 
 interface CurationWorkspaceRequestOptions {
   keepalive?: boolean
@@ -38,12 +40,20 @@ export class CurationWorkspaceRequestError extends Error {
   readonly status: number
   /** The refusal's machine code (`detail.error`), or null when it has none. */
   readonly code: string | null
+  /** Structured validation blocker messages returned in `detail.validation_errors`, if any. */
+  readonly validationErrors: string[]
 
-  constructor(status: number, message: string, code: string | null) {
+  constructor(
+    status: number,
+    message: string,
+    code: string | null,
+    validationErrors: string[] = [],
+  ) {
     super(message)
     this.name = 'CurationWorkspaceRequestError'
     this.status = status
     this.code = code
+    this.validationErrors = validationErrors
   }
 }
 
@@ -68,11 +78,12 @@ async function fetchCurationWorkspaceJson<T>(
   })
 
   if (!response.ok) {
-    const code = await readCurationApiErrorCode(response.clone())
+    const details = await readCurationApiErrorDetails(response)
     throw new CurationWorkspaceRequestError(
       response.status,
-      await readCurationApiError(response),
-      code,
+      details.message,
+      details.code,
+      details.validationErrors,
     )
   }
 
@@ -358,6 +369,24 @@ export async function executeCurationSubmission(
       method: 'POST',
       body: JSON.stringify(request),
       keepalive: options.keepalive,
+    },
+  )
+}
+
+export async function retryCurationSubmission(
+  sessionId: string,
+  request: CurationSubmissionRetryRequest,
+  options: CurationWorkspaceRequestOptions = {},
+): Promise<CurationSubmissionRetryResponse> {
+  return fetchCurationWorkspaceJson<CurationSubmissionRetryResponse>(
+    `/api/curation-workspace/sessions/${encodeURIComponent(sessionId)}/submissions/${
+      encodeURIComponent(request.submission_id)
+    }/retry`,
+    {
+      method: 'POST',
+      body: JSON.stringify(request),
+      keepalive: options.keepalive,
+      signal: options.signal,
     },
   )
 }

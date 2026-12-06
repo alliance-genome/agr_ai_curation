@@ -1228,3 +1228,28 @@ def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
         "negated": True,
         "note": "Updated after second read.",
     }
+
+
+def test_session_adapter_direct_submit_supported_tracks_registered_transports(db_session):
+    from src.lib.curation_workspace import session_queries, session_serializers
+
+    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
+    detail = session_queries.get_session_detail(
+        db_session,
+        seeded["session_id"],
+        owner_sub=seeds.SESSION_OWNER,
+    )
+    assert detail.adapter.adapter_key == TOPIC_ENTITY_TAG_ADAPTER_KEY
+    assert detail.adapter.direct_submit_supported is True
+
+    for non_direct_adapter_key in (
+        "gene",
+        "allele",
+        "disease",
+        "phenotype",
+        "gene_expression",
+        "go",
+        "generic",
+        "reference",
+    ):
+        assert session_serializers._adapter_supports_direct_submit(non_direct_adapter_key) is False

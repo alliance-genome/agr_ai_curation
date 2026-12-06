@@ -220,6 +220,7 @@ export interface CurationAdapterRef {
   adapter_key: string
   display_label?: string | null
   color_token?: string | null
+  direct_submit_supported?: boolean
   metadata: Record<string, unknown>
 }
 

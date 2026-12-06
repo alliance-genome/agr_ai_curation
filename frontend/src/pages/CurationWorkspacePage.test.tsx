@@ -26,6 +26,7 @@ const serviceMocks = vi.hoisted(() => ({
   createManualCurationCandidate: vi.fn(),
   createCurationBenchmarkSnapshot: vi.fn(),
   executeCurationSubmission: vi.fn(),
+  retryCurationSubmission: vi.fn(),
   fetchCurationWorkspace: vi.fn(),
   fetchBenchmarkDestinations: vi.fn(),
   fetchCurationWorkspaceEnvelopeReviewRows: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock('@/features/curation/services/curationWorkspaceService', async (importOr
     createManualCurationCandidate: serviceMocks.createManualCurationCandidate,
     createCurationBenchmarkSnapshot: serviceMocks.createCurationBenchmarkSnapshot,
     executeCurationSubmission: serviceMocks.executeCurationSubmission,
+    retryCurationSubmission: serviceMocks.retryCurationSubmission,
     fetchCurationWorkspace: serviceMocks.fetchCurationWorkspace,
     fetchBenchmarkDestinations: serviceMocks.fetchBenchmarkDestinations,
     fetchCurationWorkspaceEnvelopeReviewRows: serviceMocks.fetchCurationWorkspaceEnvelopeReviewRows,
@@ -606,6 +608,7 @@ describe('CurationWorkspacePage', () => {
     serviceMocks.createManualCurationCandidate.mockReset()
     serviceMocks.createCurationBenchmarkSnapshot.mockReset()
     serviceMocks.executeCurationSubmission.mockReset()
+    serviceMocks.retryCurationSubmission.mockReset()
     serviceMocks.fetchCurationWorkspace.mockReset()
     documentSourceMock.fetchDocumentSourceProviderConfiguration.mockReset()
     documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
@@ -2843,5 +2846,264 @@ describe('CurationWorkspacePage', () => {
         value: originalClipboard,
       })
     }
+  })
+
+  it('does not render direct-submit controls for non-direct-submit adapters like gene', async () => {
+    const workspace = buildWorkspace()
+    workspace.session.workspace_download_formats = { bundle: 'JSON', table: 'TSV' }
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+
+    renderPage('/curation/session-1')
+
+    expect(await screen.findByRole('button', { name: 'Export' })).toBeInTheDocument()
+    expect(screen.queryByTestId('workspace-direct-submit-button')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('workspace-submission-receipt')).not.toBeInTheDocument()
+  })
+
+  it('surfaces Submit for direct-submit-capable sessions, opens direct-submit dialog, and renders durable accepted receipt', async () => {
+    const user = userEvent.setup()
+    const workspace = buildWorkspace()
+    workspace.session.adapter = {
+      adapter_key: 'topic_entity_tag',
+      display_label: 'Topic Entity Tag',
+      direct_submit_supported: true,
+      metadata: {},
+    }
+    workspace.session.document = {
+      ...workspace.session.document,
+      reference_curie: 'AGRKB:101000000055784',
+    }
+    workspace.session.workspace_download_formats = {
+      review_export_bundle: 'JSON',
+      topic_entity_tag_tsv: 'TSV',
+    }
+    workspace.candidates = [
+      {
+        ...workspace.candidates[0],
+        adapter_key: 'topic_entity_tag',
+        status: 'accepted',
+      },
+    ]
+
+    const previewPayload = {
+      schema_version: 1,
+      bundle_type: 'alliance_topic_entity_tag_abc_validate',
+      adapter_key: 'topic_entity_tag',
+      target_key: 'abc_topic_entity_tag_validate',
+      session_id: 'session-1',
+      reference_curie: 'AGRKB:101000000055784',
+      tags: [
+        {
+          topic: 'ATP:0000005',
+          mod_abbreviation: 'ORG1',
+          negated: false,
+          note: 'Confirmed expression tag.',
+        },
+      ],
+    }
+
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue({
+      submission: {
+        submission_id: 'sub-preview-tet-1',
+        session_id: 'session-1',
+        adapter_key: 'topic_entity_tag',
+        mode: 'direct_submit',
+        target_key: 'abc_topic_entity_tag_validate',
+        status: 'preview_ready',
+        readiness: [
+          {
+            candidate_id: 'candidate-accepted',
+            ready: true,
+            blocking_reasons: [],
+            warnings: [],
+            blockers: [],
+          },
+        ],
+        payload: {
+          mode: 'direct_submit',
+          target_key: 'abc_topic_entity_tag_validate',
+          adapter_key: 'topic_entity_tag',
+          candidate_ids: ['candidate-accepted'],
+          payload_json: previewPayload,
+          payload_text: JSON.stringify(previewPayload, null, 2),
+          content_type: 'application/json',
+          warnings: [],
+        },
+        requested_at: '2026-05-01T12:00:00Z',
+        completed_at: '2026-05-01T12:00:01Z',
+        response_message: 'Ready to submit.',
+        validation_errors: [],
+        warnings: [],
+        submission_state: {
+          preflight_ready: true,
+          submission_enabled: true,
+          reference_curie: 'AGRKB:101000000055784',
+          topic: 'ATP:0000005',
+          mod_abbreviation: 'ORG1',
+          in_corpus: true,
+        },
+        target_result_history: [],
+      },
+      session_validation: null,
+    })
+
+    const acceptedSubmission = {
+      submission_id: 'sub-exec-tet-1',
+      session_id: 'session-1',
+      adapter_key: 'topic_entity_tag',
+      mode: 'direct_submit' as const,
+      target_key: 'abc_topic_entity_tag_validate',
+      status: 'accepted' as const,
+      idempotency_key: 'sub-preview-tet-1',
+      attempt_state: 'succeeded' as const,
+      readiness: [],
+      payload: null,
+      requested_at: '2026-05-01T12:00:02Z',
+      completed_at: '2026-05-01T12:00:03Z',
+      external_reference: '5234602',
+      response_message: 'Created topic entity tag 5234602 in ABC.',
+      validation_errors: [],
+      warnings: [],
+      submission_state: {
+        outcome: 'created',
+        topic_entity_tag_id: 5234602,
+      },
+      target_result_history: [],
+    }
+    serviceMocks.executeCurationSubmission.mockResolvedValue({
+      submission: acceptedSubmission,
+      session: {
+        ...workspace.session,
+        status: 'submitted',
+        submitted_at: '2026-05-01T12:00:03Z',
+        latest_submission: acceptedSubmission,
+      },
+      action_log_entry: {
+        action_id: 'action-submit-tet-1',
+        session_id: 'session-1',
+        action_type: 'submission_executed',
+        actor_type: 'user',
+        occurred_at: '2026-05-01T12:00:03Z',
+        changed_field_keys: [],
+        evidence_anchor_ids: [],
+        metadata: {},
+      },
+    })
+
+    renderPage('/curation/session-1')
+
+    const submitBtn = await screen.findByRole('button', { name: 'Submit' })
+    expect(screen.getByRole('button', { name: 'Export' })).toBeInTheDocument()
+    await user.click(submitBtn)
+
+    expect(await screen.findByTestId('direct-submit-summary-card')).toHaveTextContent('ATP:0000005')
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: 'session-1',
+        mode: 'direct_submit',
+        include_payload: true,
+      }),
+    )
+
+    const dialog = screen.getByRole('dialog')
+    await user.click(within(dialog).getByRole('button', { name: 'Submit' }))
+
+    expect(await within(dialog).findByTestId('direct-submit-receipt-alert')).toHaveTextContent(
+      '#5234602',
+    )
+    expect(serviceMocks.executeCurationSubmission).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: 'session-1',
+        idempotency_key: 'sub-preview-tet-1',
+        target_key: 'abc_topic_entity_tag_validate',
+        mode: 'direct_submit',
+      }),
+    )
+
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    const receipt = await screen.findByTestId('workspace-submission-receipt')
+    expect(receipt).toHaveTextContent('Submitted')
+    expect(receipt).toHaveTextContent('#5234602')
+    expect(await screen.findByRole('button', { name: 'Update submission' })).toBeInTheDocument()
+  })
+
+  it('renders durable pending submission receipt on load and reconciles via retryCurationSubmission', async () => {
+    const user = userEvent.setup()
+    const workspace = buildWorkspace()
+    workspace.session.adapter = {
+      adapter_key: 'topic_entity_tag',
+      display_label: 'Topic Entity Tag',
+      direct_submit_supported: true,
+      metadata: {},
+    }
+    const pendingSubmission = {
+      submission_id: 'sub-pending-tet-1',
+      session_id: 'session-1',
+      adapter_key: 'topic_entity_tag',
+      mode: 'direct_submit' as const,
+      target_key: 'abc_topic_entity_tag_validate',
+      status: 'pending' as const,
+      idempotency_key: 'idem-pending-1',
+      attempt_state: 'unknown' as const,
+      readiness: [],
+      payload: null,
+      requested_at: '2026-05-01T12:00:00Z',
+      completed_at: null,
+      external_reference: null,
+      response_message: 'Timed out waiting for ABC to confirm; retry to reconcile safely.',
+      validation_errors: [],
+      warnings: [],
+      submission_state: { target_status: 'pending' },
+      target_result_history: [],
+    }
+    workspace.session.latest_submission = pendingSubmission
+    workspace.submission_history = [pendingSubmission]
+
+    serviceMocks.fetchCurationWorkspace.mockResolvedValue(workspace)
+    serviceMocks.retryCurationSubmission.mockResolvedValue({
+      submission: {
+        ...pendingSubmission,
+        status: 'accepted',
+        attempt_state: 'succeeded',
+        completed_at: '2026-05-01T12:01:00Z',
+        external_reference: '778899',
+        response_message: 'Topic entity tag 778899 is already up to date in ABC (unchanged).',
+        submission_state: { outcome: 'unchanged', topic_entity_tag_id: 778899 },
+      },
+      action_log_entry: {
+        action_id: 'action-retry-tet-1',
+        session_id: 'session-1',
+        action_type: 'submission_retried',
+        actor_type: 'user',
+        occurred_at: '2026-05-01T12:01:00Z',
+        changed_field_keys: [],
+        evidence_anchor_ids: [],
+        metadata: {},
+      },
+    })
+
+    renderPage('/curation/session-1')
+
+    const pendingReceipt = await screen.findByTestId('workspace-submission-receipt')
+    expect(pendingReceipt).toHaveTextContent('Submission pending confirmation')
+
+    await user.click(screen.getByRole('button', { name: 'Retry submission' }))
+
+    await waitFor(() => {
+      expect(serviceMocks.retryCurationSubmission).toHaveBeenCalledWith(
+        'session-1',
+        { submission_id: 'sub-pending-tet-1' },
+      )
+    })
+
+    const acceptedReceipt = await screen.findByTestId('workspace-submission-receipt')
+    expect(acceptedReceipt).toHaveTextContent('Submitted')
+    expect(acceptedReceipt).toHaveTextContent('#778899')
   })
 })

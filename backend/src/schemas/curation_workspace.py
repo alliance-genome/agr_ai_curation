@@ -482,6 +482,13 @@ class CurationAdapterRef(CurationWorkspaceBaseModel):
         default=None,
         description="Optional design-token or semantic color name for adapter pills",
     )
+    direct_submit_supported: bool = Field(
+        default=False,
+        description=(
+            "Whether the session's adapter declares direct-submit target keys "
+            "backed by a registered submission transport adapter."
+        ),
+    )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
         description="Adapter-owned display metadata that should not be interpreted by the substrate",

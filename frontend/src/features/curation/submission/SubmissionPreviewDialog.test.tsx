@@ -10,6 +10,7 @@ import type {
   CurationReviewSession,
   CurationSubmissionReadinessBlocker,
   CurationSubmissionPreviewResponse,
+  CurationSubmissionRecord,
   SubmissionMode,
 } from '@/features/curation/types'
 import SubmissionPreviewDialog from './SubmissionPreviewDialog'
@@ -650,5 +651,435 @@ describe('SubmissionPreviewDialog', () => {
     renderDialog()
 
     expect(await screen.findByText('Preview failed')).toBeInTheDocument()
+  })
+
+  it('opens directly in direct_submit mode with a human-readable topic tag summary card and collapsible raw JSON', async () => {
+    const user = userEvent.setup()
+    const topicSession: CurationReviewSession = {
+      ...buildSession(),
+      adapter: {
+        adapter_key: 'topic_entity_tag',
+        display_label: 'Topic Entity Tag',
+        metadata: {},
+      },
+      document: {
+        ...buildSession().document,
+        reference_curie: 'AGRKB:101000000055784',
+      },
+    }
+    const topicPayload = {
+      schema_version: 1,
+      bundle_type: 'alliance_topic_entity_tag_abc_validate',
+      adapter_key: 'topic_entity_tag',
+      target_key: 'abc_topic_entity_tag_validate',
+      session_id: 'session-1',
+      reference_curie: 'AGRKB:101000000055784',
+      tags: [
+        {
+          topic: 'ATP:0000005',
+          mod_abbreviation: 'ORG1',
+          negated: false,
+          note: 'Expression data confirmed in Fig 2.',
+          rationale: 'Internal rationale must not appear in summary fields.',
+        },
+      ],
+    }
+    const previewResponse: CurationSubmissionPreviewResponse = {
+      submission: {
+        submission_id: 'sub-preview-1',
+        session_id: 'session-1',
+        adapter_key: 'topic_entity_tag',
+        mode: 'direct_submit',
+        target_key: 'abc_topic_entity_tag_validate',
+        status: 'preview_ready',
+        readiness: [
+          {
+            candidate_id: 'candidate-ready',
+            ready: true,
+            blocking_reasons: [],
+            warnings: [],
+            blockers: [],
+          },
+        ],
+        payload: {
+          mode: 'direct_submit',
+          target_key: 'abc_topic_entity_tag_validate',
+          adapter_key: 'topic_entity_tag',
+          candidate_ids: ['candidate-ready'],
+          payload_json: topicPayload,
+          payload_text: JSON.stringify(topicPayload, null, 2),
+          content_type: 'application/json',
+          warnings: [],
+        },
+        requested_at: '2026-05-01T12:00:00Z',
+        completed_at: '2026-05-01T12:00:01Z',
+        response_message: 'Ready to submit topic tag ATP:0000005 (ORG1) for AGRKB:101000000055784.',
+        validation_errors: [],
+        warnings: [],
+        submission_state: {
+          preflight_ready: true,
+          submission_enabled: true,
+          reference_curie: 'AGRKB:101000000055784',
+          topic: 'ATP:0000005',
+          mod_abbreviation: 'ORG1',
+          in_corpus: true,
+        },
+        target_result_history: [],
+      },
+      session_validation: null,
+    }
+    const acceptedRecord: CurationSubmissionRecord = {
+      ...previewResponse.submission,
+      submission_id: 'sub-exec-1',
+      status: 'accepted',
+      external_reference: '5234602',
+      response_message: 'Created topic entity tag 5234602 in ABC.',
+      submission_state: {
+        outcome: 'created',
+        topic_entity_tag_id: 5234602,
+      },
+    }
+    const onSubmit = vi.fn().mockResolvedValue(acceptedRecord)
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(previewResponse)
+
+    renderDialog({
+      initialMode: 'direct_submit',
+      onSubmit,
+      session: topicSession,
+    })
+
+    const summaryCard = await screen.findByTestId('direct-submit-summary-card')
+    expect(summaryCard).toHaveTextContent('AGRKB:101000000055784')
+    expect(summaryCard).toHaveTextContent('ATP:0000005')
+    expect(summaryCard).toHaveTextContent('ORG1')
+    expect(summaryCard).toHaveTextContent('Has data')
+    expect(summaryCard).toHaveTextContent('Expression data confirmed in Fig 2.')
+    expect(summaryCard).toHaveTextContent('Submitted under your authenticated login.')
+    expect(summaryCard).not.toHaveTextContent('Internal rationale must not appear')
+
+    // Raw JSON starts collapsed and expands on demand.
+    expect(screen.queryByTestId('direct-submit-raw-payload')).not.toBeInTheDocument()
+    await user.click(screen.getByTestId('toggle-raw-payload-button'))
+    expect(screen.getByTestId('direct-submit-raw-payload')).toHaveTextContent('"bundle_type": "alliance_topic_entity_tag_abc_validate"')
+
+    // Submitting displays the accepted receipt with external_reference and outcome.
+    const submitBtn = screen.getByRole('button', { name: 'Submit' })
+    expect(submitBtn).toBeEnabled()
+    await user.click(submitBtn)
+
+    expect(onSubmit).toHaveBeenCalledWith(previewResponse)
+    const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
+    expect(receiptAlert).toHaveTextContent('Created topic entity tag 5234602 in ABC.')
+    expect(receiptAlert).toHaveTextContent('#5234602')
+    expect(receiptAlert).toHaveTextContent('Created')
+    expect(screen.queryByRole('button', { name: 'Submit' })).not.toBeInTheDocument()
+  })
+
+  it('disables Submit and lists corpus/unlinked pre-flight blockers when preview returns validation_errors', async () => {
+    const user = userEvent.setup()
+    const blockerMessage = 'This paper is not yet in the ORG1 corpus in ABC. Add it to the ORG1 corpus before submitting a topic tag.'
+    const blockedPayload = {
+      schema_version: 1,
+      bundle_type: 'alliance_topic_entity_tag_abc_validate',
+      adapter_key: 'topic_entity_tag',
+      target_key: 'abc_topic_entity_tag_validate',
+      session_id: 'session-1',
+      reference_curie: 'AGRKB:101000000055784',
+      tags: [{ topic: 'ATP:0000005', mod_abbreviation: 'ORG1', negated: true }],
+    }
+    const blockedPreview: CurationSubmissionPreviewResponse = {
+      submission: {
+        submission_id: 'sub-blocked-1',
+        session_id: 'session-1',
+        adapter_key: 'topic_entity_tag',
+        mode: 'direct_submit',
+        target_key: 'abc_topic_entity_tag_validate',
+        status: 'validation_errors',
+        readiness: [
+          {
+            candidate_id: 'candidate-ready',
+            ready: true,
+            blocking_reasons: [],
+            warnings: [],
+            blockers: [],
+          },
+        ],
+        payload: {
+          mode: 'direct_submit',
+          target_key: 'abc_topic_entity_tag_validate',
+          adapter_key: 'topic_entity_tag',
+          candidate_ids: ['candidate-ready'],
+          payload_json: blockedPayload,
+          payload_text: JSON.stringify(blockedPayload, null, 2),
+          content_type: 'application/json',
+          warnings: [],
+        },
+        requested_at: '2026-05-01T12:00:00Z',
+        completed_at: '2026-05-01T12:00:01Z',
+        response_message: blockerMessage,
+        validation_errors: [blockerMessage],
+        warnings: [],
+        submission_state: {
+          preflight_ready: false,
+          submission_enabled: true,
+          in_corpus: false,
+          corpus_check_status: 'not_in_corpus',
+        },
+        target_result_history: [],
+      },
+      session_validation: null,
+    }
+    const readyPreview: CurationSubmissionPreviewResponse = {
+      ...blockedPreview,
+      submission: {
+        ...blockedPreview.submission,
+        status: 'preview_ready',
+        validation_errors: [],
+        response_message: 'Ready to submit.',
+        submission_state: {
+          preflight_ready: true,
+          submission_enabled: true,
+          in_corpus: true,
+        },
+      },
+    }
+    serviceMocks.fetchSubmissionPreview
+      .mockResolvedValueOnce(blockedPreview)
+      .mockResolvedValueOnce(readyPreview)
+
+    renderDialog({
+      initialMode: 'direct_submit',
+      onSubmit: vi.fn(),
+    })
+
+    const alert = await screen.findByTestId('direct-submit-preflight-alert')
+    expect(alert).toHaveTextContent(blockerMessage)
+    expect(screen.getByTestId('direct-submit-summary-card')).toHaveTextContent('No data (negated)')
+    expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Submit' })).toBeEnabled()
+    })
+  })
+
+  it('exposes immediate Retry when direct submit returns pending and updates to accepted receipt on reconcile', async () => {
+    const user = userEvent.setup()
+    const readyPreview = buildResponse({
+      mode: 'direct_submit',
+      readyCandidateIds: ['candidate-ready', 'candidate-pending'],
+    })
+    const pendingRecord: CurationSubmissionRecord = {
+      ...readyPreview.submission,
+      submission_id: 'sub-pending-1',
+      adapter_key: 'topic_entity_tag',
+      target_key: 'abc_topic_entity_tag_validate',
+      status: 'pending',
+      attempt_state: 'unknown',
+      external_reference: null,
+      response_message: 'Timed out waiting for confirmation; retry to reconcile safely.',
+    }
+    const reconciledRecord: CurationSubmissionRecord = {
+      ...pendingRecord,
+      status: 'accepted',
+      attempt_state: 'succeeded',
+      external_reference: '991122',
+      response_message: 'Topic entity tag 991122 is already up to date (unchanged).',
+      submission_state: { outcome: 'unchanged', topic_entity_tag_id: 991122 },
+    }
+    const onSubmit = vi.fn().mockResolvedValue(pendingRecord)
+    const onRetry = vi.fn().mockResolvedValue(reconciledRecord)
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(readyPreview)
+
+    renderDialog({
+      initialMode: 'direct_submit',
+      onSubmit,
+      onRetry,
+    })
+
+    await user.click(await screen.findByRole('button', { name: 'Submit' }))
+
+    const pendingAlert = await screen.findByTestId('direct-submit-pending-alert')
+    expect(pendingAlert).toHaveTextContent('Timed out waiting for confirmation')
+
+    const retryBtn = screen.getByRole('button', { name: 'Retry submission' })
+    await user.click(retryBtn)
+
+    expect(onRetry).toHaveBeenCalledWith(pendingRecord)
+    const receiptAlert = await screen.findByTestId('direct-submit-receipt-alert')
+    expect(receiptAlert).toHaveTextContent('#991122')
+    expect(receiptAlert).toHaveTextContent('Unchanged')
+  })
+
+  it('renders structured HTTP 400 validation_errors cleanly without [object Object]', async () => {
+    const user = userEvent.setup()
+    const readyPreview = buildResponse({
+      mode: 'direct_submit',
+      readyCandidateIds: ['candidate-ready', 'candidate-pending'],
+    })
+    const structuredError = Object.assign(
+      new Error('This paper is marked outside the ORG1 corpus.'),
+      {
+        status: 400,
+        code: null,
+        validationErrors: [
+          'This paper is marked outside the ORG1 corpus.',
+          'Move it into the ORG1 corpus before submitting.',
+        ],
+      },
+    )
+    const onSubmit = vi.fn().mockRejectedValue(structuredError)
+    serviceMocks.fetchSubmissionPreview.mockResolvedValue(readyPreview)
+
+    renderDialog({
+      initialMode: 'direct_submit',
+      onSubmit,
+    })
+
+    await user.click(await screen.findByRole('button', { name: 'Submit' }))
+
+    const errorAlert = await screen.findByTestId('submission-dialog-error-alert')
+    expect(errorAlert).toHaveTextContent('This paper is marked outside the ORG1 corpus.')
+    expect(errorAlert).toHaveTextContent('Move it into the ORG1 corpus before submitting.')
+    expect(errorAlert).not.toHaveTextContent('[object Object]')
+  })
+
+  it('fires only one preview fetch when reopened with a different initialMode and shows loading state on Re-check', async () => {
+    const user = userEvent.setup()
+    const session = buildSession()
+    const candidates = buildCandidates()
+    const blockedPayload = {
+      schema_version: 1,
+      bundle_type: 'alliance_topic_entity_tag_abc_validate',
+      adapter_key: 'topic_entity_tag',
+      target_key: 'abc_topic_entity_tag_validate',
+      session_id: 'session-1',
+      reference_curie: 'AGRKB:101000000055784',
+      tags: [{ topic: 'ATP:0000005', mod_abbreviation: 'ORG1', negated: false }],
+    }
+    const blockedDirectPreview: CurationSubmissionPreviewResponse = {
+      submission: {
+        submission_id: 'sub-recheck-1',
+        session_id: 'session-1',
+        adapter_key: 'topic_entity_tag',
+        mode: 'direct_submit',
+        target_key: 'abc_topic_entity_tag_validate',
+        status: 'validation_errors',
+        readiness: [
+          {
+            candidate_id: 'candidate-ready',
+            ready: true,
+            blocking_reasons: [],
+            warnings: [],
+            blockers: [],
+          },
+        ],
+        payload: {
+          mode: 'direct_submit',
+          target_key: 'abc_topic_entity_tag_validate',
+          adapter_key: 'topic_entity_tag',
+          candidate_ids: ['candidate-ready'],
+          payload_json: blockedPayload,
+          payload_text: JSON.stringify(blockedPayload, null, 2),
+          content_type: 'application/json',
+          warnings: [],
+        },
+        requested_at: '2026-05-01T12:00:00Z',
+        completed_at: '2026-05-01T12:00:01Z',
+        response_message: 'Not yet in corpus.',
+        validation_errors: ['Not yet in corpus.'],
+        warnings: [],
+        submission_state: { preflight_ready: false, in_corpus: false },
+        target_result_history: [],
+      },
+      session_validation: null,
+    }
+    const readyDirectPreview: CurationSubmissionPreviewResponse = {
+      ...blockedDirectPreview,
+      submission: {
+        ...blockedDirectPreview.submission,
+        status: 'preview_ready',
+        response_message: 'Ready.',
+        validation_errors: [],
+        submission_state: { preflight_ready: true, in_corpus: true },
+      },
+    }
+
+    let resolveRecheck!: (value: CurationSubmissionPreviewResponse) => void
+    const pendingRecheck = new Promise<CurationSubmissionPreviewResponse>((resolve) => {
+      resolveRecheck = resolve
+    })
+
+    serviceMocks.fetchSubmissionPreview
+      .mockResolvedValueOnce(buildResponse({ mode: 'preview' }))
+      .mockResolvedValueOnce(blockedDirectPreview)
+      .mockReturnValueOnce(pendingRecheck)
+
+    const { rerender } = render(
+      <ThemeProvider theme={theme}>
+        <SubmissionPreviewDialog
+          candidates={candidates}
+          initialMode="preview"
+          onClose={vi.fn()}
+          onSubmit={vi.fn()}
+          open
+          session={session}
+        />
+      </ThemeProvider>,
+    )
+
+    await waitFor(() => {
+      expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(1)
+    })
+
+    // Close dialog, then reopen directly in direct_submit mode.
+    rerender(
+      <ThemeProvider theme={theme}>
+        <SubmissionPreviewDialog
+          candidates={candidates}
+          initialMode="preview"
+          onClose={vi.fn()}
+          onSubmit={vi.fn()}
+          open={false}
+          session={session}
+        />
+      </ThemeProvider>,
+    )
+    serviceMocks.fetchSubmissionPreview.mockClear()
+
+    rerender(
+      <ThemeProvider theme={theme}>
+        <SubmissionPreviewDialog
+          candidates={candidates}
+          destinationLabel="FIX"
+          initialMode="direct_submit"
+          onClose={vi.fn()}
+          onSubmit={vi.fn()}
+          open
+          session={session}
+        />
+      </ThemeProvider>,
+    )
+
+    const summaryCard = await screen.findByTestId('direct-submit-summary-card')
+    expect(summaryCard).toHaveTextContent('Submitted under your authenticated FIX login.')
+    // Must fire exactly 1 fetch (direct_submit), never a stale preview fetch.
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledTimes(1)
+    expect(serviceMocks.fetchSubmissionPreview).toHaveBeenCalledWith({
+      session_id: 'session-1',
+      mode: 'direct_submit',
+      include_payload: true,
+    })
+
+    // Clicking Re-check clears stale summary and displays loading feedback while pending.
+    await user.click(screen.getByRole('button', { name: 'Re-check' }))
+    expect(await screen.findByTestId('submission-preview-loading')).toBeInTheDocument()
+    expect(screen.queryByTestId('direct-submit-summary-card')).not.toBeInTheDocument()
+
+    resolveRecheck(readyDirectPreview)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Submit' })).toBeEnabled()
+    })
+    expect(screen.queryByTestId('submission-preview-loading')).not.toBeInTheDocument()
   })
 })
