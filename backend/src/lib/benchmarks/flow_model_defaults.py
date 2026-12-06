@@ -5,7 +5,11 @@ from sqlalchemy.orm import Session
 from src.lib.agent_studio.agent_service import list_agents_visible_to_user
 from src.lib.agent_studio.execution_revision_service import get_execution_revision
 from src.lib.config.models_loader import index_models, list_models
-from src.lib.openai_agents.config import get_agent_config, normalize_reasoning_effort, resolve_model_provider
+from src.lib.openai_agents.config import (
+    get_agent_config,
+    requested_reasoning_effort,
+    resolve_model_provider,
+)
 
 from .execution_context import BenchmarkCuratorContext
 from .flow_stages import BenchmarkFlowStage
@@ -51,7 +55,11 @@ def stage_model_defaults(
             raise ValueError("Saved stage model is not in the installed model catalog")
         route = BenchmarkSuiteRoute(
             provider=resolve_model_provider(model.model_id), model=model.model_id,
-            reasoning_effort=normalize_reasoning_effort(reasoning) if model.supports_reasoning else None,
+            reasoning_effort=(
+                requested_reasoning_effort(model, reasoning)
+                if model.supports_reasoning
+                else None
+            ),
         )
         if stage.route_slot in defaults and defaults[stage.route_slot] != route:
             conflicts.add(stage.route_slot)
