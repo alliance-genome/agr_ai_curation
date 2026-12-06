@@ -1699,7 +1699,7 @@ class IdentifierImportService:
         self,
         *,
         job_id: str,
-        document_id_hash: str | None,
+        document_id: str,
     ) -> bool:
         mark_job_failed = self._mark_job_failed_fn or pdf_job_service.mark_failed
         try:
@@ -1712,11 +1712,11 @@ class IdentifierImportService:
             )
             return True
         except Exception as exc:
-            logger.warning(
-                "Failed to mark undispatched import job failed (%s, document_id_hash=%s)",
-                type(exc).__name__,
-                document_id_hash,
-                extra={"sentry_skip_event": True},
+            report_compensation_abort(
+                component="document_sources",
+                document_id=document_id,
+                step="undispatched_job_mark_failed",
+                exception_type=type(exc).__name__,
             )
             return False
 
@@ -1798,8 +1798,6 @@ class IdentifierImportService:
         sql_record_committed: bool = False,
         created_job_id: str | None = None,
     ) -> None:
-        document_id_hash = hash_sentry_identifier(document_id)
-
         if not sql_record_committed:
             # Pre-commit compensation: no SQL owner exists yet. If the staged PDF cannot
             # be removed, retain the Weaviate owner and report so no private file is stranded.
@@ -1833,7 +1831,7 @@ class IdentifierImportService:
             job_failed = await drain_shielded(
                 self._fail_undispatched_import_job(
                     job_id=created_job_id,
-                    document_id_hash=document_id_hash,
+                    document_id=document_id,
                 )
             )
             if not job_failed:
@@ -1868,7 +1866,7 @@ class IdentifierImportService:
                         user_sub=user_sub,
                         saved_path=saved_path,
                         lock_conn=lock_conn,
-                        document_id_hash=document_id_hash,
+                        document_id_hash=hash_sentry_identifier(document_id),
                         cancellable_before_start=False,
                         on_submit=_mark_compensation_started,
                     )
