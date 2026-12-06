@@ -2899,6 +2899,29 @@ def test_startup_refuses_unsafe_supplement_wait_settings(monkeypatch, env, named
         validate_document_source_wait_settings()
 
 
+@pytest.mark.parametrize("raw", ["", "   ", "invalid"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS",
+        "DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS",
+        "DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS",
+        "DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS",
+        "DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS",
+    ],
+)
+def test_startup_rejects_unparseable_supplement_wait_setting(monkeypatch, name, raw):
+    from src.lib.openai_agents.config import (
+        DocumentSourceWaitSettingsError,
+        validate_document_source_wait_settings,
+    )
+
+    _clear_wait_settings(monkeypatch)
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(DocumentSourceWaitSettingsError, match=name):
+        validate_document_source_wait_settings()
+
+
 def test_startup_accepts_the_default_supplement_wait(monkeypatch):
     from src.lib.openai_agents.config import validate_document_source_wait_settings
 

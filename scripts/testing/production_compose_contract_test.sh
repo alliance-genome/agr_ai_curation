@@ -189,6 +189,14 @@ assert_rejected_with() {
 }
 
 write_test_env
+supplement_wait_settings=(
+  DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS
+  DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS
+  DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS
+  DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS
+  DOCUMENT_SUPPLEMENT_MAX_CONCURRENT_WAITS
+)
+unset "${supplement_wait_settings[@]}"
 unset MAX_PARALLEL_VALIDATORS ADMIN_EMAILS DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES
 # The defaults render must omit these settings from both interpolation sources.
 operational_settings='^(PRODUCTION_BACKEND_PIDS_LIMIT|PACKAGE_RUNNER_(WORKER_COUNT|TIMEOUT_SECONDS|RESPONSE_MAX_BYTES)|DOCUMENT_SOURCE_IMPORT_CONCURRENCY|FIGURE_LOCATOR_RESOLUTION_MAX_CONCURRENCY|BATCH_CANCEL_POLL_INTERVAL_SECONDS|BATCH_MAX_PARALLEL_PAPERS|PAPER_RUN_MAX_(WALL_SECONDS|COST_USD)|BUILDER_PATCH_MAX_UPDATES|MAIN_LOOP_LAG_CHECK_INTERVAL_SECONDS|MAIN_LOOP_LAG_WARN_MS|AGENT_CONTEXT_CAPACITY_HEADROOM_TOKENS|STABLE_PROMPTS_LAYOUT_U_ENABLED|LANGFUSE_TIMEOUT|CONNECTIONS_HEALTH_SNAPSHOT_TTL_SECONDS|WEAVIATE_CHUNK_FETCH_PAGE_SIZE|WEAVIATE_IMPORT_VERIFY_(TIMEOUT|INTERVAL)_SECONDS|TOOL_PAGE_DEFAULT_LIMIT|TOOL_PAGE_MAX_LIMIT|VITE_QUERY_STALE_TIME_MS)='
@@ -470,6 +478,28 @@ assert any(
     for mount in weaviate["volumes"]
 )
 PY
+
+# Both backends must receive the original value so startup can diagnose invalid input.
+for value in '' malformed; do
+  overrides=()
+  for name in "${supplement_wait_settings[@]}"; do
+    overrides+=("${name}=${value}")
+  done
+  for file in "${compose_file}" "${repo_root}/docker-compose.yml"; do
+    env "${overrides[@]}" AGR_DEV_ENV_FILE="${env_file}" docker compose --env-file "${env_file}" \
+      -f "${file}" config --format json backend >"${temp_dir}/supplement-wait.json"
+    python3 - "${temp_dir}/supplement-wait.json" "${value}" "${supplement_wait_settings[@]}" <<'PYTHON'
+import json
+import sys
+
+path, expected, *names = sys.argv[1:]
+with open(path, encoding="utf-8") as rendered:
+    backend_env = json.load(rendered)["services"]["backend"]["environment"]
+for name in names:
+    assert backend_env[name] == expected, (name, expected, backend_env[name])
+PYTHON
+  done
+done
 
 # Explicitly empty integer limits must reach the getters for validation.
 empty_limits_env="${temp_dir}/empty-limits.env"
