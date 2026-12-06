@@ -16,17 +16,25 @@ from sentry_sdk.transport import Transport
 from starlette.requests import Request
 
 from src.api import documents
-from src.lib.document_sources import file_listing_service
+from src.lib.document_sources import file_listing_service, registry as document_source_registry
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_listing import FileListing, ListingRoute, listing_to_payload
 from src.lib.document_sources.file_listing_service import FileListingUnavailable
 from src.lib.document_sources.models import (
+    DocumentSourceConfigError,
     DocumentSourceLoginExpired,
     DocumentSourceReferenceNotFound,
     ProviderBearerKind,
     SourceReference,
 )
 from src.lib.observability.sentry import before_send
+from src.lib.packages import (
+    DocumentSourceProviderCatalog,
+    DocumentSourceProviderPresentation,
+    DocumentSourceProviderRegistration,
+    DocumentSourceProviderSource,
+    LoadedDocumentSourceProviderRegistration,
+)
 
 
 def _request() -> Request:
@@ -83,9 +91,7 @@ EMPTY = FileListing(
 )
 
 
-@pytest.fixture
-def wired(monkeypatch):
-    provider = _Provider()
+def _wire_endpoint_prereqs(monkeypatch) -> None:
     monkeypatch.setattr(documents, "external_document_source_import_enabled", lambda: True)
 
     async def context(**_):
@@ -98,6 +104,12 @@ def wired(monkeypatch):
 
     monkeypatch.setattr(documents, "provision_user_async", provision)
     monkeypatch.setattr(documents, "principal_from_claims", lambda claims: claims)
+
+
+@pytest.fixture
+def wired(monkeypatch):
+    provider = _Provider()
+    _wire_endpoint_prereqs(monkeypatch)
     monkeypatch.setattr(
         "src.lib.document_sources.registry.get_configured_document_source_provider", lambda: provider,
     )
@@ -200,6 +212,182 @@ async def test_unexpected_listing_failure_is_sanitized(monkeypatch, wired, caplo
         value, = event["exception"]["values"]
         assert value["type"] == "RuntimeError"
         assert value["value"] == "Document-source file listing failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["identifier", "paper"])
+@pytest.mark.parametrize("reporter_fails", [False, True], ids=["reported", "reporter-raises"])
+async def test_provider_construction_failure_is_sanitized(
+    monkeypatch, tmp_path, caplog, route, reporter_fails,
+):
+    _wire_endpoint_prereqs(monkeypatch)
+
+    def fail_factory():
+        try:
+            try:
+                raise ValueError("private factory context")
+            except ValueError as inner_context:
+                raise OSError("private factory cause") from inner_context
+        except OSError as cause:
+            raise DocumentSourceConfigError("private factory detail") from cause
+
+    source = DocumentSourceProviderSource(
+        package_id="org.example",
+        manifest_path=tmp_path / "org.example" / "package.yaml",
+        export_name="example_source",
+        module_path=tmp_path / "org.example" / "document_sources.py",
+    )
+    catalog = DocumentSourceProviderCatalog(
+        registrations=(
+            LoadedDocumentSourceProviderRegistration(
+                registration=DocumentSourceProviderRegistration(
+                    provider_id="example_source",
+                    factory=fail_factory,
+                    presentation=DocumentSourceProviderPresentation(display_label="Example Source"),
+                    capabilities={"identifier_import": True},
+                ),
+                source=source,
+            ),
+        ),
+    )
+    monkeypatch.setattr(document_source_registry, "get_document_source_provider", lambda: "example_source")
+    monkeypatch.setattr(document_source_registry, "load_document_source_provider_catalog", lambda: catalog)
+
+    lookup = AsyncMock(side_effect=AssertionError("listing must not run"))
+    user = {"sub": "private-curator"}
+    if route == "paper":
+        identifier = str(uuid4())
+        url = f"/documents/{identifier}/source-files"
+        monkeypatch.setattr(file_listing_service, "list_files_for_paper", lookup)
+        listing = documents.list_document_source_files_for_paper(_request(), document_id=identifier, user=user)
+    else:
+        identifier = "SOURCE:private-listing-id"
+        url = f"/document-sources/files?identifier={identifier}"
+        monkeypatch.setattr(file_listing_service, "list_files_for_identifier", lookup)
+        listing = documents.list_document_source_files_by_identifier(_request(), identifier=identifier, user=user)
+
+    reporter = Mock(wraps=documents.report_runtime_exception)
+    if reporter_fails:
+        reporter.side_effect = RuntimeError("private reporter detail")
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    monkeypatch.setenv("RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS", "20")
+    with _capture_sentry_events(monkeypatch, url) as events:
+        with pytest.raises(HTTPException) as raised:
+            await listing
+
+    assert raised.value.status_code == 500
+    assert raised.value.detail == {"error": "file_listing_failed"}
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    lookup.assert_not_called()
+    reporter.assert_called_once()
+    reported, = reporter.call_args.args
+    assert reported.__cause__ is None and reported.__context__ is None
+    record, = [record for record in caplog.records if record.name == documents.__name__]
+    assert record.levelno == logging.ERROR
+    assert record.sentry_skip_event is True and record.exc_info is None
+    for private in (
+        identifier,
+        user["sub"],
+        "private factory detail",
+        "private factory cause",
+        "private factory context",
+        "org.example",
+        str(tmp_path),
+        "private reporter detail",
+    ):
+        assert private not in repr(events)
+        assert private not in caplog.text
+    if reporter_fails:
+        assert events == []
+    else:
+        event, = events
+        assert "request" not in event
+        assert event["level"] == "error"
+        assert event["contexts"]["runtime_exception"] == {
+            "component": "document_file_listing",
+            "operation": "file_listing_failed",
+            "exception_type": "DocumentSourceConfig",
+        }
+        value, = event["exception"]["values"]
+        assert value["type"] == "RuntimeError"
+        assert value["value"] == "Document-source file listing failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["identifier", "paper"])
+async def test_provider_factory_http_exception_is_sanitized(
+    monkeypatch, tmp_path, caplog, route,
+):
+    _wire_endpoint_prereqs(monkeypatch)
+
+    def fail_factory():
+        raise HTTPException(status_code=418, detail="private factory http detail")
+
+    source = DocumentSourceProviderSource(
+        package_id="org.example",
+        manifest_path=tmp_path / "org.example" / "package.yaml",
+        export_name="example_source",
+        module_path=tmp_path / "org.example" / "document_sources.py",
+    )
+    catalog = DocumentSourceProviderCatalog(
+        registrations=(
+            LoadedDocumentSourceProviderRegistration(
+                registration=DocumentSourceProviderRegistration(
+                    provider_id="example_source",
+                    factory=fail_factory,
+                    presentation=DocumentSourceProviderPresentation(display_label="Example Source"),
+                    capabilities={"identifier_import": True},
+                ),
+                source=source,
+            ),
+        ),
+    )
+    monkeypatch.setattr(document_source_registry, "get_document_source_provider", lambda: "example_source")
+    monkeypatch.setattr(document_source_registry, "load_document_source_provider_catalog", lambda: catalog)
+
+    lookup = AsyncMock(side_effect=AssertionError("listing must not run"))
+    user = {"sub": "private-curator"}
+    if route == "paper":
+        identifier = str(uuid4())
+        url = f"/documents/{identifier}/source-files"
+        monkeypatch.setattr(file_listing_service, "list_files_for_paper", lookup)
+        listing = documents.list_document_source_files_for_paper(_request(), document_id=identifier, user=user)
+    else:
+        identifier = "SOURCE:private-listing-id"
+        url = f"/document-sources/files?identifier={identifier}"
+        monkeypatch.setattr(file_listing_service, "list_files_for_identifier", lookup)
+        listing = documents.list_document_source_files_by_identifier(_request(), identifier=identifier, user=user)
+
+    reporter = Mock(wraps=documents.report_runtime_exception)
+    monkeypatch.setattr(documents, "report_runtime_exception", reporter)
+    with _capture_sentry_events(monkeypatch, url) as events:
+        with pytest.raises(HTTPException) as raised:
+            await listing
+
+    assert raised.value.status_code == 500
+    assert raised.value.detail == {"error": "file_listing_failed"}
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    lookup.assert_not_called()
+    reporter.assert_called_once()
+    reported, = reporter.call_args.args
+    assert reported.__cause__ is None and reported.__context__ is None
+    record, = [record for record in caplog.records if record.name == documents.__name__]
+    assert record.levelno == logging.ERROR
+    assert record.sentry_skip_event is True and record.exc_info is None
+    for private in (identifier, user["sub"], "private factory http detail", "org.example", str(tmp_path)):
+        assert private not in repr(events)
+        assert private not in caplog.text
+    event, = events
+    assert "request" not in event
+    assert event["level"] == "error"
+    assert event["contexts"]["runtime_exception"] == {
+        "component": "document_file_listing",
+        "operation": "file_listing_failed",
+        "exception_type": "HTTPException",
+    }
+    value, = event["exception"]["values"]
+    assert value["type"] == "RuntimeError"
+    assert value["value"] == "Document-source file listing failed"
 
 
 @pytest.mark.asyncio
