@@ -135,7 +135,7 @@ def _report_source_failure(exc: Exception, operation: str) -> None:
             sanitized_runtime_error("Document-source identifier lookup failed"),
             component="identifier_import",
             operation=operation,
-            context={"exception_type": type(exc).__name__},
+            context={"type": type(exc).__name__},
             include_request=False,
         )
     except Exception:

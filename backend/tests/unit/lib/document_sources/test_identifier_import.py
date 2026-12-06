@@ -1215,9 +1215,13 @@ async def test_identifier_import_reports_source_pdf_download_access_denied(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["import", "resolve"])
 @pytest.mark.parametrize("phase", ["normalization", "lookup"])
-@pytest.mark.parametrize("reporter_broken", [False, True], ids=["capture", "capture_fails"])
+@pytest.mark.parametrize(
+    ("reporter_broken", "strict_redaction"),
+    [(False, False), (False, True), (True, False)],
+    ids=["capture", "strict_capture", "capture_fails"],
+)
 async def test_source_failure_preserves_item_and_redacts_telemetry(
-    monkeypatch, caplog, step, phase, reporter_broken,
+    monkeypatch, caplog, step, phase, reporter_broken, strict_redaction,
 ):
     import logging
 
@@ -1262,7 +1266,7 @@ async def test_source_failure_preserves_item_and_redacts_telemetry(
                 if item.headers["type"] == "event":
                     events.append(item.get_event())
 
-    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "false")
+    monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true" if strict_redaction else "false")
     report = Mock(wraps=module.report_runtime_exception)
     if reporter_broken:
         report.side_effect = RuntimeError(reporter_detail)
@@ -1291,6 +1295,7 @@ async def test_source_failure_preserves_item_and_redacts_telemetry(
     report.assert_called_once()
     error, = report.call_args.args
     assert type(error) is RuntimeError
+    assert str(error) == "Document-source identifier lookup failed"
     assert error.__traceback__ is not None
     assert error.__cause__ is error.__context__ is None
     assert report.call_args.kwargs["include_request"] is False
@@ -1305,11 +1310,11 @@ async def test_source_failure_preserves_item_and_redacts_telemetry(
         event, = events
         assert "request" not in event
         assert event["contexts"]["runtime_exception"] == {
-            "component": "identifier_import", "operation": operation, "exception_type": "DocumentSourceError",
+            "component": "identifier_import", "operation": operation, "type": "DocumentSourceError",
         }
         exception, = event["exception"]["values"]
         assert exception["type"] == "RuntimeError"
-        assert exception["value"] == "Document-source identifier lookup failed"
+        assert exception["value"] == ("[Filtered]" if strict_redaction else str(error))
 
 
 def test_source_failure_skips_previously_reported_cause(monkeypatch):
