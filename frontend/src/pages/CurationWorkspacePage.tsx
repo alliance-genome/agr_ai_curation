@@ -43,7 +43,11 @@ import RevalidationControls from '@/features/curation/grid/RevalidationControls'
 import {
   readCurationQueueNavigationState,
 } from '@/features/curation/services/curationQueueNavigationService'
-import { SubmissionPreviewDialog } from '@/features/curation/submission'
+import {
+  SubmissionPreviewDialog,
+  WorkspaceDirectSubmitControls,
+  supportsDirectSubmission,
+} from '@/features/curation/submission'
 import WorkspaceDownloadButtons, {
   useWorkspaceDownload,
 } from '@/features/curation/submission/WorkspaceDownloadButtons'
@@ -54,6 +58,7 @@ import {
   fetchCurationWorkspace,
   findDocumentReference,
   linkDocumentReference,
+  retryCurationSubmission,
   submitCurationCandidateDecision,
   unlinkDocumentReference,
 } from '@/features/curation/services/curationWorkspaceService'
@@ -66,7 +71,9 @@ import type {
   CurationBulkAcceptResponse,
   DomainEnvelopeValidationFindingProjection,
   CurationSubmissionPreviewResponse,
+  CurationSubmissionRecord,
   CurationWorkspace,
+  SubmissionMode,
 } from '@/features/curation/types'
 import {
   CurationWorkspaceProvider,
@@ -118,8 +125,10 @@ import {
   buildWorkspaceExpectedEnvelopeRevisions,
   mergeDecisionsIntoWorkspace,
   mergeSubmissionExecutionIntoWorkspace,
+  mergeSubmissionRetryIntoWorkspace,
   updateWorkspaceActiveCandidate,
 } from '@/features/curation/workspace/workspaceState'
+import { resolveProviderShortLabelFromMetadata } from '@/utils/documentSourcePresentation'
 import {
   readWorkspace,
   recordConfirmedWorkspaceUpdate,
@@ -351,6 +360,7 @@ function CurationWorkspacePageContent({
   const [manualObjectDialogOpen, setManualObjectDialogOpen] = useState(false)
   const [manualObjectCreating, setManualObjectCreating] = useState(false)
   const [submissionDialogOpen, setSubmissionDialogOpen] = useState(false)
+  const [submissionDialogInitialMode, setSubmissionDialogInitialMode] = useState<SubmissionMode>('preview')
   const [submissionWipDialogOpen, setSubmissionWipDialogOpen] = useState(false)
   const [benchmarkSnapshotDialogOpen, setBenchmarkSnapshotDialogOpen] = useState(false)
   const [hiddenDialogOpen, setHiddenDialogOpen] = useState(false)
@@ -360,6 +370,8 @@ function CurationWorkspacePageContent({
   const [moreMenuAnchorEl, setMoreMenuAnchorEl] = useState<HTMLElement | null>(null)
   const [tableError, setTableError] = useState<string | null>(null)
   const [exportError, setExportError] = useState<string | null>(null)
+  const [submissionError, setSubmissionError] = useState<string | null>(null)
+  const [retryingSubmission, setRetryingSubmission] = useState(false)
   const [decisionPending, setDecisionPending] = useState(false)
   const decisionInFlightRef = useRef(false)
   const mountedRef = useRef(true)
@@ -587,7 +599,7 @@ function CurationWorkspacePageContent({
 
   const handleSubmitPreview = useCallback(async (
     previewResponse: CurationSubmissionPreviewResponse,
-  ) => {
+  ): Promise<CurationSubmissionRecord> => {
     const submissionPayload = previewResponse.submission.payload
     if (!submissionPayload) {
       throw new Error(
@@ -604,10 +616,82 @@ function CurationWorkspacePageContent({
       expected_envelope_revisions: expectedEnvelopeRevisions,
     })
 
+    setSubmissionError(null)
     setWorkspace((currentWorkspace) =>
       mergeSubmissionExecutionIntoWorkspace(currentWorkspace, response)
     )
+    return response.submission
   }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
+
+  const handleRetrySubmission = useCallback(async (
+    submission: CurationSubmissionRecord,
+  ): Promise<CurationSubmissionRecord> => {
+    const response = await retryCurationSubmission(
+      workspace.session.session_id,
+      {
+        submission_id: submission.submission_id,
+        ...(Object.keys(expectedEnvelopeRevisions).length > 0
+          ? { expected_envelope_revisions: expectedEnvelopeRevisions }
+          : {}),
+      },
+    )
+
+    setWorkspace((currentWorkspace) =>
+      mergeSubmissionRetryIntoWorkspace(currentWorkspace, response)
+    )
+    return response.submission
+  }, [expectedEnvelopeRevisions, setWorkspace, workspace.session.session_id])
+
+  const handleHeaderRetrySubmission = useCallback(async (
+    submission: CurationSubmissionRecord,
+  ) => {
+    if (retryingSubmission) {
+      return
+    }
+    setSubmissionError(null)
+    setRetryingSubmission(true)
+    try {
+      const nextSubmission = await handleRetrySubmission(submission)
+      if (!mountedRef.current) {
+        return
+      }
+      if (nextSubmission.status === 'accepted' || nextSubmission.status === 'queued') {
+        setSubmissionError(null)
+      } else if (nextSubmission.response_message) {
+        setSubmissionError(nextSubmission.response_message)
+      } else if (nextSubmission.validation_errors.length > 0) {
+        setSubmissionError(nextSubmission.validation_errors[0])
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setSubmissionError(
+          error instanceof Error ? error.message : 'Unable to retry this submission.',
+        )
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRetryingSubmission(false)
+      }
+    }
+  }, [handleRetrySubmission, retryingSubmission])
+
+  const handleOpenDirectSubmit = useCallback(async () => {
+    setSubmissionError(null)
+    if (autosave.hasPendingEdits) {
+      const saved = await autosave.flush()
+      if (!saved) {
+        if (mountedRef.current) {
+          setSubmissionError('Save your current edits before submitting.')
+        }
+        return
+      }
+    }
+    if (!mountedRef.current) {
+      return
+    }
+    setSubmissionDialogInitialMode('direct_submit')
+    setSubmissionDialogOpen(true)
+  }, [autosave])
 
   useEffect(() => {
     if (!hydration.isHydrated || !workspaceDocumentId) {
@@ -1103,6 +1187,13 @@ function CurationWorkspacePageContent({
     if (exportError) {
       items.push({ id: 'export-error', severity: 'error', message: exportError })
     }
+    if (submissionError) {
+      items.push({
+        id: 'submission-error',
+        severity: workspace.session.latest_submission?.status === 'pending' ? 'warning' : 'error',
+        message: submissionError,
+      })
+    }
     if (envelopeReviewRowsError) {
       items.push({ id: 'envelope-rows-error', severity: 'error', message: envelopeReviewRowsError })
     }
@@ -1134,7 +1225,9 @@ function CurationWorkspacePageContent({
     horizontalGridModel,
     referenceSyncWarning,
     runtimeWarning,
+    submissionError,
     tableError,
+    workspace.session.latest_submission?.status,
   ])
 
   const hiddenRecords = workspace.hidden_records ?? []
@@ -1146,6 +1239,13 @@ function CurationWorkspacePageContent({
   const hasDownloadFormats = Boolean(
     workspace.session.workspace_download_formats
     && Object.keys(workspace.session.workspace_download_formats).length > 0,
+  )
+  const supportsDirectSubmit = useMemo(
+    () => supportsDirectSubmission(workspace.session, workspace.submission_history),
+    [workspace.session, workspace.submission_history],
+  )
+  const submissionDestinationLabel = resolveProviderShortLabelFromMetadata(
+    documentSourceQuery.data?.presentation ?? null,
   )
   const hasActiveFilter = statusFilter !== 'all' || normalizedSearch.length > 0
   const shouldShowReferenceControl = Boolean(
@@ -1213,6 +1313,23 @@ function CurationWorkspacePageContent({
                     currentSessionId={workspace.session.session_id}
                     queueContext={queueNavigationState.queueContext}
                     queueRequest={queueNavigationState.queueRequest}
+                  />
+                ) : null}
+
+                {supportsDirectSubmit ? (
+                  <WorkspaceDirectSubmitControls
+                    candidates={candidates}
+                    disabled={decisionPending}
+                    hasUnsavedChanges={hasUnsavedEnvelopeChanges}
+                    onOpenSubmit={() => {
+                      void handleOpenDirectSubmit()
+                    }}
+                    onRetryPending={(submission) => {
+                      void handleHeaderRetrySubmission(submission)
+                    }}
+                    retrying={retryingSubmission}
+                    session={workspace.session}
+                    submissionHistory={workspace.submission_history}
                   />
                 ) : null}
 
@@ -1533,7 +1650,8 @@ function CurationWorkspacePageContent({
         <MenuItem
           onClick={() => {
             setMoreMenuAnchorEl(null)
-            if (SUBMISSION_PREVIEW_ENABLED) {
+            if (SUBMISSION_PREVIEW_ENABLED || supportsDirectSubmit) {
+              setSubmissionDialogInitialMode('preview')
               setSubmissionDialogOpen(true)
               return
             }
@@ -1696,11 +1814,14 @@ function CurationWorkspacePageContent({
         </DialogActions>
       </Dialog>
 
-      {SUBMISSION_PREVIEW_ENABLED ? (
+      {SUBMISSION_PREVIEW_ENABLED || supportsDirectSubmit ? (
         <SubmissionPreviewDialog
           candidates={candidates}
+          destinationLabel={submissionDestinationLabel}
           expectedEnvelopeRevisions={expectedEnvelopeRevisions}
+          initialMode={submissionDialogInitialMode}
           onClose={() => setSubmissionDialogOpen(false)}
+          onRetry={handleRetrySubmission}
           onSubmit={handleSubmitPreview}
           open={submissionDialogOpen}
           session={workspace.session}

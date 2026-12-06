@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { readCurationApiError, readCurationApiErrorWithCode } from './api'
+import {
+  readCurationApiError,
+  readCurationApiErrorDetails,
+  readCurationApiErrorWithCode,
+} from './api'
 
 describe('curation API errors', () => {
   it('reads the missing prepared record refusal', async () => {
@@ -30,5 +34,45 @@ describe('curation API errors', () => {
     const message = 'Snapshot was not found'
     const response = Response.json({ detail: { error: 'snapshot_not_found', message } }, { status: 404 })
     expect(await readCurationApiError(response)).toBe(message)
+  })
+
+  it('extracts structured message and validation_errors from pre-flight 400 responses', async () => {
+    const validationErrors = [
+      'This paper is not yet in the ORG1 corpus in ABC. Add it to the ORG1 corpus before submitting.',
+      'Topic entity tag note must be a string when provided.',
+    ]
+    const response = Response.json(
+      {
+        detail: {
+          message: validationErrors[0],
+          validation_errors: validationErrors,
+        },
+      },
+      { status: 400 },
+    )
+
+    expect(await readCurationApiError(response.clone())).toBe(validationErrors[0])
+    expect(await readCurationApiErrorDetails(response)).toEqual({
+      code: null,
+      message: validationErrors[0],
+      validationErrors,
+    })
+  })
+
+  it('falls back to the first validation_errors item when detail.message is omitted', async () => {
+    const response = Response.json(
+      {
+        detail: {
+          validation_errors: ['Reference must be linked before submission.'],
+        },
+      },
+      { status: 400 },
+    )
+
+    expect(await readCurationApiErrorDetails(response)).toEqual({
+      code: null,
+      message: 'Reference must be linked before submission.',
+      validationErrors: ['Reference must be linked before submission.'],
+    })
   })
 })

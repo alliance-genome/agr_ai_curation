@@ -7,6 +7,17 @@ function refusalCode(detail: Record<string, unknown>): string | null {
   return typeof detail.code === 'string' && detail.code ? detail.code : null
 }
 
+function extractValidationErrors(detail: Record<string, unknown>): string[] {
+  const { validation_errors: rawValidationErrors } = detail
+  if (!Array.isArray(rawValidationErrors)) {
+    return []
+  }
+
+  return rawValidationErrors
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim())
+}
+
 function extractCurationApiErrorFromPayload(payload: unknown): string {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return 'Request failed'
@@ -20,6 +31,15 @@ function extractCurationApiErrorFromPayload(payload: unknown): string {
     const refusal = detail as Record<string, unknown>
     if (refusalCode(refusal) && typeof refusal.message === 'string' && refusal.message) {
       return refusal.message
+    }
+    if (Array.isArray(refusal.validation_errors)) {
+      if (typeof refusal.message === 'string' && refusal.message.trim()) {
+        return refusal.message.trim()
+      }
+      const validationErrors = extractValidationErrors(refusal)
+      if (validationErrors.length > 0) {
+        return validationErrors[0]
+      }
     }
     const { findings } = refusal
     if (Array.isArray(findings)) {
@@ -44,6 +64,17 @@ function extractCurationApiErrorFromPayload(payload: unknown): string {
     }
   }
   return typeof message === 'string' && message ? message : 'Request failed'
+}
+
+function extractCurationApiValidationErrorsFromPayload(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return []
+  }
+  const { detail } = payload as Record<string, unknown>
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
+    return []
+  }
+  return extractValidationErrors(detail as Record<string, unknown>)
 }
 
 function extractCurationApiErrorCodeFromPayload(payload: unknown): string | null {
@@ -77,17 +108,26 @@ export async function readCurationApiErrorCode(response: Response): Promise<stri
   }
 }
 
-/** Read both the error message and optional refusal code in a single JSON parse. */
-export async function readCurationApiErrorWithCode(
+/** Read the error message, optional refusal code, and structured validation errors in one JSON parse. */
+export async function readCurationApiErrorDetails(
   response: Response,
-): Promise<{ message: string; code: string | null }> {
+): Promise<{ message: string; code: string | null; validationErrors: string[] }> {
   try {
     const payload = await response.json() as unknown
     return {
       message: extractCurationApiErrorFromPayload(payload),
       code: extractCurationApiErrorCodeFromPayload(payload),
+      validationErrors: extractCurationApiValidationErrorsFromPayload(payload),
     }
   } catch {
-    return { message: 'Request failed', code: null }
+    return { message: 'Request failed', code: null, validationErrors: [] }
   }
+}
+
+/** Read both the error message and optional refusal code in a single JSON parse. */
+export async function readCurationApiErrorWithCode(
+  response: Response,
+): Promise<{ message: string; code: string | null }> {
+  const { message, code } = await readCurationApiErrorDetails(response)
+  return { message, code }
 }

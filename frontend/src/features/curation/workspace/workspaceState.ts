@@ -8,6 +8,7 @@ import type {
   CurationDraftFieldChange,
   CurationReviewSession,
   CurationSubmissionExecuteResponse,
+  CurationSubmissionRetryResponse,
   CurationWorkspace,
 } from '@/features/curation/types'
 
@@ -313,6 +314,39 @@ export function mergeSubmissionExecutionIntoWorkspace(
     {
       ...workspace,
       session: response.session,
+      submission_history: nextSubmissionHistory,
+    },
+    response.action_log_entry,
+  )
+}
+
+export function mergeSubmissionRetryIntoWorkspace(
+  workspace: CurationWorkspace,
+  response: CurationSubmissionRetryResponse,
+): CurationWorkspace {
+  const nextSubmissionHistory = [
+    response.submission,
+    ...workspace.submission_history.filter(
+      (submission) => submission.submission_id !== response.submission.submission_id,
+    ),
+  ]
+  const marksSubmitted =
+    response.submission.status === 'accepted' || response.submission.status === 'queued'
+  const nextSession: CurationReviewSession = {
+    ...workspace.session,
+    latest_submission: response.submission,
+    status: marksSubmitted ? 'submitted' : workspace.session.status,
+    submitted_at: marksSubmitted
+      ? (workspace.session.submitted_at
+        ?? response.submission.completed_at
+        ?? response.submission.requested_at)
+      : workspace.session.submitted_at,
+  }
+
+  return appendWorkspaceActionLogEntry(
+    {
+      ...workspace,
+      session: nextSession,
       submission_history: nextSubmissionHistory,
     },
     response.action_log_entry,

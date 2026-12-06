@@ -7,6 +7,7 @@ import {
   buildWorkspaceExpectedEnvelopeRevisions,
   mergeDecisionsIntoWorkspace,
   mergeSubmissionExecutionIntoWorkspace,
+  mergeSubmissionRetryIntoWorkspace,
 } from './workspaceState'
 import { singleMainPdfFile } from '@/components/pdfViewer/viewerFilesFixtures'
 
@@ -255,5 +256,58 @@ describe('workspaceState', () => {
     expect(nextWorkspace.submission_history[0].submission_id).toBe('submission-1')
     expect(nextWorkspace.action_log).toHaveLength(1)
     expect(nextWorkspace.action_log[0].action_type).toBe('submission_executed')
+  })
+
+  it('merges a retried submission into session latest_submission and marks session submitted when accepted', () => {
+    const workspace = buildWorkspace()
+    workspace.submission_history = [
+      {
+        submission_id: 'submission-1',
+        session_id: 'session-1',
+        adapter_key: 'topic_entity_tag',
+        mode: 'direct_submit',
+        target_key: 'abc_topic_entity_tag_validate',
+        status: 'pending',
+        readiness: [],
+        payload: null,
+        requested_at: '2026-03-20T14:00:00Z',
+        completed_at: null,
+        external_reference: null,
+        response_message: 'Timed out waiting for confirmation.',
+        validation_errors: [],
+        warnings: [],
+        submission_state: {},
+        target_result_history: [],
+      },
+    ]
+
+    const acceptedWorkspace = mergeSubmissionRetryIntoWorkspace(workspace, {
+      submission: {
+        ...workspace.submission_history[0],
+        status: 'accepted',
+        completed_at: '2026-03-20T14:00:10Z',
+        external_reference: '5234602',
+        response_message: 'Created topic entity tag 5234602.',
+        submission_state: { outcome: 'created', topic_entity_tag_id: 5234602 },
+      },
+      action_log_entry: {
+        action_id: 'action-retry-1',
+        session_id: 'session-1',
+        action_type: 'submission_retried',
+        actor_type: 'user',
+        occurred_at: '2026-03-20T14:00:10Z',
+        changed_field_keys: [],
+        evidence_anchor_ids: [],
+        metadata: {},
+      },
+    })
+
+    expect(acceptedWorkspace.session.status).toBe('submitted')
+    expect(acceptedWorkspace.session.submitted_at).toBe('2026-03-20T14:00:10Z')
+    expect(acceptedWorkspace.session.latest_submission?.status).toBe('accepted')
+    expect(acceptedWorkspace.session.latest_submission?.external_reference).toBe('5234602')
+    expect(acceptedWorkspace.submission_history).toHaveLength(1)
+    expect(acceptedWorkspace.submission_history[0].status).toBe('accepted')
+    expect(acceptedWorkspace.action_log.at(-1)?.action_type).toBe('submission_retried')
   })
 })

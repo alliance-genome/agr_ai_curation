@@ -11,6 +11,7 @@ import {
   CurationWorkspaceRequestError,
   createCurationBenchmarkSnapshot,
   executeCurationSubmission,
+  retryCurationSubmission,
   fetchBenchmarkDestinations,
   fetchCurationWorkspaceEnvelopeReviewRows,
   fetchDomainEnvelopeReviewRows,
@@ -591,6 +592,96 @@ describe('curationWorkspaceService submission requests', () => {
         }),
       }),
     )
+  })
+
+  it('posts retry submission requests to the session submission retry endpoint', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        submission: {
+          submission_id: 'submission-1',
+          session_id: 'session-1',
+          adapter_key: 'topic_entity_tag',
+          mode: 'direct_submit',
+          target_key: 'abc_topic_entity_tag_validate',
+          status: 'accepted',
+          readiness: [],
+          payload: null,
+          requested_at: '2026-05-10T12:00:00Z',
+          completed_at: '2026-05-10T12:00:05Z',
+          external_reference: '5234602',
+          response_message: 'Topic entity tag 5234602 is already up to date in ABC (unchanged).',
+          validation_errors: [],
+          warnings: [],
+          submission_state: { outcome: 'unchanged', topic_entity_tag_id: 5234602 },
+          target_result_history: [],
+        },
+        action_log_entry: {
+          action_id: 'action-retry-1',
+          session_id: 'session-1',
+          action_type: 'submission_retried',
+          actor_type: 'user',
+          occurred_at: '2026-05-10T12:00:05Z',
+          changed_field_keys: [],
+          evidence_anchor_ids: [],
+          metadata: {},
+        },
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await retryCurationSubmission('session-1', {
+      submission_id: 'submission-1',
+      expected_envelope_revisions: { 'envelope-1': 7 },
+    })
+
+    expect(result.submission.status).toBe('accepted')
+    expect(result.submission.external_reference).toBe('5234602')
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/curation-workspace/sessions/session-1/submissions/submission-1/retry',
+      expect.objectContaining({
+        credentials: 'include',
+        method: 'POST',
+        body: JSON.stringify({
+          submission_id: 'submission-1',
+          expected_envelope_revisions: { 'envelope-1': 7 },
+        }),
+      }),
+    )
+  })
+
+  it('preserves structured validation_errors on HTTP 400 direct-submit failures', async () => {
+    const blocker = 'This paper is not yet in the ORG1 corpus in ABC.'
+    const fetchMock = vi.fn(async () =>
+      jsonResponse(
+        {
+          detail: {
+            message: blocker,
+            validation_errors: [blocker],
+          },
+        },
+        { status: 400 },
+      ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    let caughtError: unknown = null
+    try {
+      await executeCurationSubmission({
+        session_id: 'session-1',
+        idempotency_key: 'submission-1',
+        target_key: 'abc_topic_entity_tag_validate',
+        candidate_ids: ['candidate-1'],
+        mode: 'direct_submit',
+      })
+    } catch (error) {
+      caughtError = error
+    }
+
+    expect(caughtError).toBeInstanceOf(CurationWorkspaceRequestError)
+    const requestError = caughtError as CurationWorkspaceRequestError
+    expect(requestError.status).toBe(400)
+    expect(requestError.message).toBe(blocker)
+    expect(requestError.validationErrors).toEqual([blocker])
   })
 
   it('builds the read-only set-aside records path for one run and document', () => {
