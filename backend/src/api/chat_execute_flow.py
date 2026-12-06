@@ -18,6 +18,7 @@ from .chat_common import (
     _claim_active_stream_lifecycle,
     _generate_title_from_turn,
     _get_chat_history_repository,
+    _history_curation_handoff,
     _require_user_sub,
     _resolve_session_create_active_document,
     _rollback_and_raise,
@@ -338,6 +339,7 @@ def _build_execute_flow_summary_content(
     status: str,
     final_user_output: Optional[str],
     failure_reason: Optional[str],
+    curation_handoff_session_count: int = 0,
 ) -> str:
     """Build the user-visible durable transcript content for one completed flow turn."""
 
@@ -349,6 +351,10 @@ def _build_execute_flow_summary_content(
             "Flow failed before producing a final output. "
             f"Reason: {_format_flow_failure_reason(failure_reason)}"
         )
+    if curation_handoff_session_count == 1:
+        return "Prepared 1 curation review session."
+    if curation_handoff_session_count > 1:
+        return f"Prepared {curation_handoff_session_count} curation review sessions."
     return "No final user-visible output was emitted."
 
 
@@ -481,11 +487,19 @@ def _build_execute_flow_summary_row(
         if created_at is not None:
             break
 
+    curation_handoff = _history_curation_handoff(terminal_events)
+    curation_handoff_session_count = (
+        len(curation_handoff["review_session_ids"])
+        if curation_handoff is not None
+        else 0
+    )
+
     return ExecuteFlowTranscriptRow(
         content=_build_execute_flow_summary_content(
             status=status,
             final_user_output=final_user_output,
             failure_reason=failure_reason,
+            curation_handoff_session_count=curation_handoff_session_count,
         ),
         message_type=FLOW_SUMMARY_MESSAGE_TYPE,
         payload_json=payload_json,

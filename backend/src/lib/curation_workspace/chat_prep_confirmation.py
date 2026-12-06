@@ -67,7 +67,8 @@ async def prepare_from_chat(
             return _reply("scope_confirmation_required", "Select distinct saved result references and the expected candidate count first.")
         records = await asyncio.to_thread(
             list_extraction_results, origin_session_id=session_id, user_id=user_id,
-            source_kind=CurationExtractionSourceKind.CHAT, document_id=document_id,
+            source_kinds=(CurationExtractionSourceKind.CHAT, CurationExtractionSourceKind.FLOW),
+            document_id=document_id,
             exclude_agent_keys=(CURATION_PREP_AGENT_ID,),
         )
         available = {f"extraction-result:{record.extraction_result_id}": record for record in records}

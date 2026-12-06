@@ -85,6 +85,7 @@ import {
   shouldShowCurationDbWarning,
   upsertAssistantTurnMessage,
   addAssistantSetAsideNotice,
+  withCurationHandoff,
   withEvidenceRecords,
   withFlowStepEvidenceMessage,
   withMissingEvidenceReviewAndCurateTargets,
@@ -101,6 +102,7 @@ import type {
   SerializedMessage,
   StoredChatData,
 } from './types'
+import { extractCurationHandoffFromEvent } from './CurationHandoffCard'
 import type { FileInfo } from './FileDownloadCard'
 import { readChatSetAsideNotice, readOutputSetAside } from '@/features/curation/setAside/setAsideSummary'
 
@@ -1234,6 +1236,21 @@ export function useChatController({
             })
           }
         }
+        return
+      }
+
+      // CURATION_HANDOFF_READY - attach prepared curation review session link(s) to the turn
+      if (parsed.type === 'CURATION_HANDOFF_READY') {
+        const curationHandoff = extractCurationHandoffFromEvent(parsed)
+        if (!curationHandoff) {
+          return
+        }
+        debug.log('[CURATION_HANDOFF_READY] Curation review sessions ready:', curationHandoff.reviewSessionIds)
+        setMessages((prev) => withCurationHandoff(prev, curationHandoff, {
+          turnId,
+          timestamp: messageTimestamp,
+          traceId: parsed.trace_id,
+        }))
         return
       }
 

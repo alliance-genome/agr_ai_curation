@@ -375,3 +375,48 @@ it.each([
     outputKey: 'table', flowRunId: 'run', documentId: 'doc', contentEnd: 5, counts,
   }])
 })
+
+it('restores curationHandoff metadata from persisted flow_summary payloads and skips empty session lists', () => {
+  const [withHandoff, withEmptyHandoff] = buildRestorableChatMessages([
+    {
+      message_id: 'flow-summary-1',
+      session_id: 'session-1',
+      chat_kind: 'assistant_chat',
+      role: 'flow',
+      message_type: 'flow_summary',
+      content: 'Prepared 2 curation review sessions.',
+      turn_id: 'turn-1',
+      created_at: '2026-12-06T00:00:00Z',
+      payload_json: {
+        curation_handoff: {
+          review_session_ids: ['review-1', 'review-2'],
+          adapter_keys: ['gene', 'allele'],
+          document_id: 'doc-1',
+        },
+      },
+    },
+    {
+      message_id: 'flow-summary-2',
+      session_id: 'session-1',
+      chat_kind: 'assistant_chat',
+      role: 'flow',
+      message_type: 'flow_summary',
+      content: 'No final user-visible output was emitted.',
+      turn_id: 'turn-2',
+      created_at: '2026-12-06T00:01:00Z',
+      payload_json: {
+        curation_handoff: {
+          review_session_ids: [],
+          adapter_keys: ['gene'],
+        },
+      },
+    },
+  ])
+
+  expect(withHandoff.curationHandoff).toEqual({
+    reviewSessionIds: ['review-1', 'review-2'],
+    adapterKeys: ['gene', 'allele'],
+    documentId: 'doc-1',
+  })
+  expect(withEmptyHandoff.curationHandoff).toBeUndefined()
+})

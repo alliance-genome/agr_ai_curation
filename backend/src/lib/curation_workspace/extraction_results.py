@@ -627,9 +627,13 @@ def list_extraction_results(
     origin_session_id: str | None = None,
     user_id: str | None = None,
     source_kind: Any | None = None,
+    source_kinds: Sequence[Any] | None = None,
     exclude_agent_keys: Sequence[str] | None = None,
 ) -> list[CurationExtractionResultRecord]:
     """List persisted extraction-result records using the shared schema contract."""
+    if source_kind is not None and source_kinds is not None:
+        raise ValueError("Pass either source_kind or source_kinds, not both.")
+
     owns_session = db is None
     session = db or SessionLocal()
 
@@ -661,6 +665,13 @@ def list_extraction_results(
             statement = statement.where(CurationExtractionResultRecordModel.user_id == user_id)
         if source_kind is not None:
             statement = statement.where(CurationExtractionResultRecordModel.source_kind == source_kind)
+        elif source_kinds is not None:
+            normalized_source_kinds = [kind for kind in source_kinds if kind is not None]
+            if not normalized_source_kinds:
+                return []
+            statement = statement.where(
+                CurationExtractionResultRecordModel.source_kind.in_(normalized_source_kinds)
+            )
         if exclude_agent_keys:
             statement = statement.where(
                 CurationExtractionResultRecordModel.agent_key.notin_(

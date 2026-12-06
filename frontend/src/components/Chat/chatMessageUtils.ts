@@ -14,6 +14,7 @@ import {
 } from '@/lib/chatCacheKeys'
 import type { FlowStepEvidenceDetails } from '@/types/AuditEvent'
 
+import type { CurationHandoffInfo } from './CurationHandoffCard'
 import type {
   Message,
   SerializedMessage,
@@ -218,7 +219,12 @@ export function formatReadingChangedNoticeDisplay(
 export function findAssistantMessageIndex(messages: Message[], turnId: string): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message.role === 'assistant' && message.type !== 'reading_changed' && message.turnId === turnId) {
+    if (
+      message.role === 'assistant'
+      && message.type !== 'reading_changed'
+      && message.type !== 'file_download'
+      && message.turnId === turnId
+    ) {
       return index
     }
   }
@@ -318,6 +324,88 @@ export function addAssistantSetAsideNotice(
   const next = [...messages]
   next[index] = { ...messages[index], setAsideNotices: [...existing, notice] }
   return next
+}
+
+function sameSessionIds(left?: string[], right?: string[]): boolean {
+  if (!left || !right || left.length !== right.length) {
+    return false
+  }
+  return left.every((sessionId, index) => sessionId === right[index])
+}
+
+export function withCurationHandoff(
+  messages: Message[],
+  handoff: CurationHandoffInfo,
+  options: {
+    turnId?: string | null
+    timestamp: Date
+    traceId?: string | null
+  },
+): Message[] {
+  if (handoff.reviewSessionIds.length === 0) {
+    return messages
+  }
+
+  if (options.turnId) {
+    const existingIndex = findAssistantMessageIndex(messages, options.turnId)
+    if (existingIndex >= 0) {
+      const existing = messages[existingIndex]
+      const nextMessages = [...messages]
+      nextMessages[existingIndex] = {
+        ...existing,
+        traceIds: mergeTraceIds(existing.traceIds, options.traceId),
+        curationHandoff: handoff,
+      }
+      return nextMessages
+    }
+
+    return [
+      ...messages,
+      {
+        role: 'assistant',
+        id: buildAssistantTurnMessageId(options.turnId),
+        turnId: options.turnId,
+        content: '',
+        timestamp: options.timestamp,
+        traceIds: mergeTraceIds([], options.traceId),
+        curationHandoff: handoff,
+      },
+    ]
+  }
+
+  const lastIndex = messages.length - 1
+  const lastMessage = lastIndex >= 0 ? messages[lastIndex] : null
+  if (
+    lastMessage
+    && lastMessage.role === 'assistant'
+    && lastMessage.type !== 'reading_changed'
+    && lastMessage.type !== 'file_download'
+  ) {
+    if (sameSessionIds(lastMessage.curationHandoff?.reviewSessionIds, handoff.reviewSessionIds)) {
+      return messages
+    }
+    if (!lastMessage.curationHandoff) {
+      const nextMessages = [...messages]
+      nextMessages[lastIndex] = {
+        ...lastMessage,
+        traceIds: mergeTraceIds(lastMessage.traceIds, options.traceId),
+        curationHandoff: handoff,
+      }
+      return nextMessages
+    }
+  }
+
+  return [
+    ...messages,
+    {
+      role: 'assistant',
+      id: `curation-handoff-${handoff.reviewSessionIds.join('-')}`,
+      content: '',
+      timestamp: options.timestamp,
+      traceIds: mergeTraceIds([], options.traceId),
+      curationHandoff: handoff,
+    },
+  ]
 }
 
 export function getAssistantStatusNotice(message: Message): {
@@ -466,7 +554,7 @@ export function sanitizeStoredMessage(message: SerializedMessage): Message {
     && message.reviewAndCurateTarget.adapterKeys.length > 0
   const messageContent = normalizeOptionalText(message.content)
   const terminalMessage = normalizeOptionalText(message.terminalMessage)
-  if (!messageContent && !terminalMessage) {
+  if (!messageContent && !terminalMessage && !(message.curationHandoff?.reviewSessionIds.length)) {
     console.error('[Chat] Restored message was missing display content:', message)
     return {
       ...message,

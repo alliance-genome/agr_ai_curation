@@ -1,6 +1,10 @@
 import { isEvidenceRecord } from '@/features/curation/evidenceRecordGuard'
 import { readCurationApiError } from '@/features/curation/services/api'
 import { normalizeChatHistoryValue } from '@/lib/chatHistoryNormalization'
+import {
+  extractCurationHandoffFromHistoryPayload,
+  type CurationHandoffInfo,
+} from '@/components/Chat/CurationHandoffCard'
 import type { FileInfo } from '@/components/Chat/FileDownloadCard'
 import { type OutputSetAsideNotice, readChatSetAsideNotice, readOutputSetAside } from '@/features/curation/setAside/setAsideSummary'
 import type { EvidenceRecord } from '@/features/curation/types'
@@ -82,6 +86,7 @@ export interface RestorableChatMessage {
   evidenceCurationSupported?: boolean | null
   evidenceCurationAdapterKey?: string | null
   setAsideNotices?: OutputSetAsideNotice[]
+  curationHandoff?: CurationHandoffInfo
 }
 
 export interface ChatHistoryListRequest {
@@ -404,6 +409,7 @@ function toRestorableChatMessage(
 
   const evidenceRecords = extractEvidenceRecords(payload?.evidence_records)
   const curationSupport = extractEvidenceCurationSupport(payload)
+  const curationHandoff = extractCurationHandoffFromHistoryPayload(payload)
 
   const notices: OutputSetAsideNotice[] = []
   if (Array.isArray(payload?.set_aside_notices)) {
@@ -417,6 +423,7 @@ function toRestorableChatMessage(
     ...baseMessage,
     type: 'text',
     ...(notices.length ? { setAsideNotices: notices } : {}),
+    ...(curationHandoff ? { curationHandoff } : {}),
     ...(role === 'assistant' && isRecord(payload?.validation_review)
       && typeof payload.validation_review.pending_count === 'number'
       && Array.isArray(payload.validation_review.results)

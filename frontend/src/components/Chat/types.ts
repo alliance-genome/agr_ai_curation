@@ -14,6 +14,7 @@ import type {
 } from '@/services/chatHistoryApi'
 import type { FlowStepEvidenceDetails } from '@/types/AuditEvent'
 
+import type { CurationHandoffInfo } from './CurationHandoffCard'
 import type { FileInfo } from './FileDownloadCard'
 import type { OutputSetAsideNotice } from '@/features/curation/setAside/setAsideSummary'
 
@@ -80,6 +81,7 @@ export interface Message {
   evidenceCurationAdapterKey?: string | null
   /** Chat tables of a flow run whose sources hold records the review set aside (ALL-1561). */
   setAsideNotices?: OutputSetAsideNotice[]
+  curationHandoff?: CurationHandoffInfo
 }
 
 export interface SerializedMessage extends Omit<RestorableChatMessage, 'terminalState' | 'terminalMessage'> {
