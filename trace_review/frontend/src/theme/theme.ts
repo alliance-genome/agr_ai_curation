@@ -1,7 +1,6 @@
-import type { PaletteMode } from '@mui/material';
-import { alpha, createTheme } from '@mui/material/styles';
+import { alpha, createTheme, type PaletteMode } from '@mui/material/styles';
 
-export type TraceReviewThemeMode = Extract<PaletteMode, 'light' | 'dark'>;
+export type TraceReviewThemeMode = PaletteMode;
 
 const DEFAULT_TRACE_REVIEW_THEME_MODE: TraceReviewThemeMode = 'dark';
 const TRACE_REVIEW_THEME_MODE_STORAGE_KEY = 'trace-review:theme-mode';

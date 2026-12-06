@@ -69,12 +69,12 @@ export function SummaryView({ data }: SummaryViewProps) {
       {/* Key Metrics Cards */}
       <Grid container spacing={2} sx={{ mb: 3 }}>
         {/* Duration */}
-        <Grid item xs={6} sm={3}>
+        <Grid size={{ xs: 6, sm: 3 }}>
           <Card sx={{ height: '100%' }}>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                 <AccessTimeIcon color="primary" fontSize="small" />
-                <Typography color="text.secondary" variant="body2">Duration</Typography>
+                <Typography color="textSecondary" variant="body2">Duration</Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 600 }}>
                 {formatDuration(data.duration_seconds || 0)}
@@ -84,12 +84,12 @@ export function SummaryView({ data }: SummaryViewProps) {
         </Grid>
 
         {/* Cost */}
-        <Grid item xs={6} sm={3}>
+        <Grid size={{ xs: 6, sm: 3 }}>
           <Card sx={{ height: '100%' }}>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                 <AttachMoneyIcon color="success" fontSize="small" />
-                <Typography color="text.secondary" variant="body2">Cost</Typography>
+                <Typography color="textSecondary" variant="body2">Cost</Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 600, color: 'success.main' }}>
                 {formatCost(data.total_cost || 0)}
@@ -99,12 +99,12 @@ export function SummaryView({ data }: SummaryViewProps) {
         </Grid>
 
         {/* Tokens */}
-        <Grid item xs={6} sm={3}>
+        <Grid size={{ xs: 6, sm: 3 }}>
           <Card sx={{ height: '100%' }}>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                 <TokenIcon color="secondary" fontSize="small" />
-                <Typography color="text.secondary" variant="body2">Tokens</Typography>
+                <Typography color="textSecondary" variant="body2">Tokens</Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 600 }}>
                 {(data.total_tokens || 0).toLocaleString()}
@@ -114,12 +114,12 @@ export function SummaryView({ data }: SummaryViewProps) {
         </Grid>
 
         {/* Observations */}
-        <Grid item xs={6} sm={3}>
+        <Grid size={{ xs: 6, sm: 3 }}>
           <Card sx={{ height: '100%' }}>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                 <VisibilityIcon color="info" fontSize="small" />
-                <Typography color="text.secondary" variant="body2">Observations</Typography>
+                <Typography color="textSecondary" variant="body2">Observations</Typography>
               </Box>
               <Typography variant="h5" sx={{ fontWeight: 600 }}>
                 {data.observation_count || 0}
@@ -133,8 +133,8 @@ export function SummaryView({ data }: SummaryViewProps) {
       <Paper sx={{ p: 3 }}>
         <Typography variant="subtitle1" sx={{ fontWeight: 600, mb: 2 }}>Trace Information</Typography>
         <Grid container spacing={2}>
-          <Grid item xs={12} md={6}>
-            <Typography variant="caption" color="text.secondary">Trace ID</Typography>
+          <Grid size={{ xs: 12, md: 6 }}>
+            <Typography variant="caption" color="textSecondary">Trace ID</Typography>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
               <Typography
                 variant="body1"
@@ -153,8 +153,8 @@ export function SummaryView({ data }: SummaryViewProps) {
               </Tooltip>
             </Box>
           </Grid>
-          <Grid item xs={12} md={6}>
-            <Typography variant="caption" color="text.secondary">Timestamp</Typography>
+          <Grid size={{ xs: 12, md: 6 }}>
+            <Typography variant="caption" color="textSecondary">Timestamp</Typography>
             <Typography variant="body1">
               {data.timestamp ? new Date(data.timestamp).toLocaleString() : 'N/A'}
             </Typography>

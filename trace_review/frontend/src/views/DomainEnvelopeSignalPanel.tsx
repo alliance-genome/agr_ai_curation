@@ -169,30 +169,30 @@ export function DomainEnvelopeSignalPanel({
       </Box>
 
       <Grid container spacing={2}>
-        <Grid item xs={12} md={6}>
-          <Typography variant="caption" color="text.secondary">Envelope IDs</Typography>
+        <Grid size={{ xs: 12, md: 6 }}>
+          <Typography variant="caption" color="textSecondary">Envelope IDs</Typography>
           <LimitedChips values={summary.envelope_ids} color="primary" max={dense ? 3 : 8} />
         </Grid>
-        <Grid item xs={12} md={6}>
-          <Typography variant="caption" color="text.secondary">Object IDs</Typography>
+        <Grid size={{ xs: 12, md: 6 }}>
+          <Typography variant="caption" color="textSecondary">Object IDs</Typography>
           <LimitedChips values={[...(summary.object_ids ?? []), ...(summary.pending_ref_ids ?? [])]} color="secondary" max={dense ? 3 : 8} />
         </Grid>
-        <Grid item xs={12} md={6}>
-          <Typography variant="caption" color="text.secondary">Finding IDs</Typography>
+        <Grid size={{ xs: 12, md: 6 }}>
+          <Typography variant="caption" color="textSecondary">Finding IDs</Typography>
           <LimitedChips values={summary.finding_ids} color="warning" max={dense ? 3 : 8} />
         </Grid>
-        <Grid item xs={12} md={6}>
-          <Typography variant="caption" color="text.secondary">Field Paths</Typography>
+        <Grid size={{ xs: 12, md: 6 }}>
+          <Typography variant="caption" color="textSecondary">Field Paths</Typography>
           <LimitedChips values={summary.field_paths} color="info" max={dense ? 3 : 8} />
         </Grid>
         {!dense && (
           <>
-            <Grid item xs={12} md={6}>
-              <Typography variant="caption" color="text.secondary">Validation States</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography variant="caption" color="textSecondary">Validation States</Typography>
               <CountMapChips values={summary.validation_state_counts} />
             </Grid>
-            <Grid item xs={12} md={6}>
-              <Typography variant="caption" color="text.secondary">Definition States</Typography>
+            <Grid size={{ xs: 12, md: 6 }}>
+              <Typography variant="caption" color="textSecondary">Definition States</Typography>
               <CountMapChips values={summary.definition_state_counts} />
             </Grid>
           </>

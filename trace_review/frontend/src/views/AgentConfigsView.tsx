@@ -72,14 +72,15 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
   return (
     <Accordion defaultExpanded={defaultExpanded}>
       <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, width: '100%' }}>
+        <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 2, width: '100%' }}>
           <SmartToyIcon color="primary" />
-          <Typography variant="h6" sx={{ flexGrow: 1 }}>
+          <Typography component="span" variant="h6" sx={{ flexGrow: 1 }}>
             {agent.agent_name}
           </Typography>
           {promptVersion !== null && (
             <Tooltip title="Prompt template version from database">
               <Chip
+                component="span"
                 icon={<HistoryIcon />}
                 label={`v${promptVersion}`}
                 size="small"
@@ -90,12 +91,14 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
             </Tooltip>
           )}
           <Chip
+            component="span"
             label={agent.model}
             size="small"
             color="secondary"
             variant="outlined"
           />
           <Chip
+            component="span"
             label={`${agent.tools.length} tools`}
             size="small"
             variant="outlined"
@@ -105,33 +108,33 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
       <AccordionDetails>
         <Grid container spacing={2}>
           {/* Model Settings */}
-          <Grid item xs={12} md={6}>
+          <Grid size={{ xs: 12, md: 6 }}>
             <Paper sx={{ p: 2, backgroundColor: 'action.hover' }}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
                 <SettingsIcon fontSize="small" color="primary" />
-                <Typography variant="subtitle2" fontWeight="bold">Model Settings</Typography>
+                <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>Model Settings</Typography>
               </Box>
               <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                 <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <Typography variant="body2" color="text.secondary">Model</Typography>
-                  <Typography variant="body2" fontFamily="monospace">{agent.model}</Typography>
+                  <Typography variant="body2" color="textSecondary">Model</Typography>
+                  <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{agent.model}</Typography>
                 </Box>
                 {agent.model_settings.temperature !== undefined && agent.model_settings.temperature !== null && (
                   <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <Typography variant="body2" color="text.secondary">Temperature</Typography>
-                    <Typography variant="body2" fontFamily="monospace">{agent.model_settings.temperature}</Typography>
+                    <Typography variant="body2" color="textSecondary">Temperature</Typography>
+                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{agent.model_settings.temperature}</Typography>
                   </Box>
                 )}
                 {agent.model_settings.reasoning && (
                   <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <Typography variant="body2" color="text.secondary">Reasoning</Typography>
-                    <Typography variant="body2" fontFamily="monospace">{agent.model_settings.reasoning}</Typography>
+                    <Typography variant="body2" color="textSecondary">Reasoning</Typography>
+                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{agent.model_settings.reasoning}</Typography>
                   </Box>
                 )}
                 {agent.model_settings.tool_choice && (
                   <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <Typography variant="body2" color="text.secondary">Tool Choice</Typography>
-                    <Typography variant="body2" fontFamily="monospace">{agent.model_settings.tool_choice}</Typography>
+                    <Typography variant="body2" color="textSecondary">Tool Choice</Typography>
+                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>{agent.model_settings.tool_choice}</Typography>
                   </Box>
                 )}
                 {/* Prompt Version */}
@@ -146,7 +149,7 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
                       borderTop: `1px dashed ${theme.palette.divider}`,
                     })}
                   >
-                    <Typography variant="body2" color="text.secondary">Prompt Version</Typography>
+                    <Typography variant="body2" color="textSecondary">Prompt Version</Typography>
                     <Chip
                       icon={<HistoryIcon />}
                       label={`v${promptVersion}`}
@@ -159,7 +162,7 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
                 {/* Formatter agent shows both versions */}
                 {agent.model_settings.format_prompt_version !== undefined && (
                   <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Typography variant="body2" color="text.secondary">Format Prompt Version</Typography>
+                    <Typography variant="body2" color="textSecondary">Format Prompt Version</Typography>
                     <Chip
                       label={`v${agent.model_settings.format_prompt_version}`}
                       size="small"
@@ -173,11 +176,11 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
           </Grid>
 
           {/* Tools Available */}
-          <Grid item xs={12} md={6}>
+          <Grid size={{ xs: 12, md: 6 }}>
             <Paper sx={{ p: 2, backgroundColor: 'action.hover' }}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
                 <BuildIcon fontSize="small" color="primary" />
-                <Typography variant="subtitle2" fontWeight="bold">Available Tools</Typography>
+                <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>Available Tools</Typography>
               </Box>
               <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
                 {agent.tools.length > 0 ? (
@@ -191,7 +194,7 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
                     />
                   ))
                 ) : (
-                  <Typography variant="body2" color="text.secondary">No tools</Typography>
+                  <Typography variant="body2" color="textSecondary">No tools</Typography>
                 )}
               </Box>
             </Paper>
@@ -199,17 +202,18 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
 
           {/* Metadata (if present) */}
           {agent.metadata && Object.keys(agent.metadata).length > 0 && (
-            <Grid item xs={12}>
+            <Grid size={12}>
               <Accordion
                 expanded={metadataExpanded}
                 onChange={() => setMetadataExpanded(!metadataExpanded)}
                 sx={{ backgroundColor: 'action.hover' }}
               >
                 <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                     <DescriptionIcon fontSize="small" color="primary" />
-                    <Typography variant="subtitle2" fontWeight="bold">Metadata</Typography>
+                    <Typography component="span" variant="subtitle2" sx={{ fontWeight: 'bold' }}>Metadata</Typography>
                     <Chip
+                      component="span"
                       label={`${Object.keys(agent.metadata).length} fields`}
                       size="small"
                       variant="outlined"
@@ -246,11 +250,11 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
           )}
 
           {/* Instruction Stats */}
-          <Grid item xs={12}>
+          <Grid size={12}>
             <Paper sx={{ p: 2, backgroundColor: 'action.hover' }}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
                 <DescriptionIcon fontSize="small" color="primary" />
-                <Typography variant="subtitle2" fontWeight="bold">System Prompt Stats</Typography>
+                <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>System Prompt Stats</Typography>
               </Box>
               <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1 }}>
                 <Chip
@@ -282,7 +286,7 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
           </Grid>
 
           {/* Full Instructions (Collapsible) */}
-          <Grid item xs={12}>
+          <Grid size={12}>
             <Accordion
               expanded={instructionsExpanded}
               onChange={() => setInstructionsExpanded(!instructionsExpanded)}
@@ -291,12 +295,13 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
               })}
             >
               <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Box component="span" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                   <CodeIcon color="primary" />
-                  <Typography variant="subtitle2" fontWeight="bold">
+                  <Typography component="span" variant="subtitle2" sx={{ fontWeight: 'bold' }}>
                     System Prompt / Instructions
                   </Typography>
                   <Chip
+                    component="span"
                     label={instructionsExpanded ? 'Click to collapse' : 'Click to expand'}
                     size="small"
                     variant="outlined"
@@ -335,8 +340,8 @@ function AgentCard({ agent, defaultExpanded }: { agent: AgentConfigEntry; defaul
 
           {/* Timestamp */}
           {agent.timestamp && (
-            <Grid item xs={12}>
-              <Typography variant="caption" color="text.secondary">
+            <Grid size={12}>
+              <Typography variant="caption" color="textSecondary">
                 Logged at: {new Date(agent.timestamp).toLocaleString()}
               </Typography>
             </Grid>
@@ -394,7 +399,7 @@ export function AgentConfigsView({ data }: AgentConfigsViewProps) {
       <Grid container spacing={2} sx={{ mb: 3 }}>
         {/* Prompt Versions - show first if present */}
         {hasPromptVersions && (
-          <Grid item xs={12} md={4}>
+          <Grid size={{ xs: 12, md: 4 }}>
             <Card
               sx={(theme) => ({
                 backgroundColor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.08 : 0.05),
@@ -417,13 +422,13 @@ export function AgentConfigsView({ data }: AgentConfigsViewProps) {
                         size="small"
                         sx={{ fontWeight: 'bold', minWidth: 50 }}
                       />
-                      <Typography variant="body2" color="text.secondary">
+                      <Typography variant="body2" color="textSecondary">
                         {v.agent_count} agent{v.agent_count !== 1 ? 's' : ''}
                       </Typography>
                       <Tooltip title={v.agents.join(', ')}>
                         <Typography
                           variant="caption"
-                          color="text.secondary"
+                          color="textSecondary"
                           sx={{
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -444,7 +449,7 @@ export function AgentConfigsView({ data }: AgentConfigsViewProps) {
         )}
 
         {/* Models Used */}
-        <Grid item xs={12} md={hasPromptVersions ? 4 : 6}>
+        <Grid size={{ xs: 12, md: hasPromptVersions ? 4 : 6 }}>
           <Card>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>
@@ -466,7 +471,7 @@ export function AgentConfigsView({ data }: AgentConfigsViewProps) {
         </Grid>
 
         {/* All Tools Available */}
-        <Grid item xs={12} md={hasPromptVersions ? 4 : 6}>
+        <Grid size={{ xs: 12, md: hasPromptVersions ? 4 : 6 }}>
           <Card>
             <CardContent>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 2 }}>

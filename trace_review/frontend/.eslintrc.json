@@ -1,0 +1,15 @@
+{
+  "root": true,
+  "env": { "browser": true, "node": true, "es2022": true },
+  "ignorePatterns": ["dist/"],
+  "extends": [
+    "eslint:recommended",
+    "plugin:@typescript-eslint/base",
+    "plugin:@typescript-eslint/eslint-recommended",
+    "plugin:react-hooks/recommended"
+  ],
+  "rules": {
+    "no-unused-vars": "off",
+    "@typescript-eslint/no-unused-vars": "error"
+  }
+}

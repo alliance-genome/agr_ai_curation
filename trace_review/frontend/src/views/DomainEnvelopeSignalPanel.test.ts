@@ -1,6 +1,9 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
 import {
+  DomainEnvelopeSignalPanel,
   domainEnvelopeCountChips,
   hasDomainEnvelopeSignals,
 } from './DomainEnvelopeSignalPanel';
@@ -21,6 +24,16 @@ const summary: DomainEnvelopeTraceSummary = {
 };
 
 describe('domain-envelope TraceReview presentation helpers', () => {
+  it.each([true, false])('renders identifier chips and state sections with dense=%s', (dense) => {
+    const markup = renderToStaticMarkup(createElement(DomainEnvelopeSignalPanel, { summary, dense }));
+
+    for (const label of ['env-1', 'object-1', 'finding-1', 'gene.symbol']) {
+      expect(markup).toContain(`>${label}<`);
+    }
+    expect(markup.includes('Validation States')).toBe(!dense);
+    expect(markup.includes('Definition States')).toBe(!dense);
+  });
+
   it('detects present and absent domain-envelope summaries', () => {
     expect(hasDomainEnvelopeSignals(summary)).toBe(true);
     expect(hasDomainEnvelopeSignals({ ...summary, found: false })).toBe(false);

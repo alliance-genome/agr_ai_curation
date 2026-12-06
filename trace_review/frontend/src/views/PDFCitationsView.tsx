@@ -318,7 +318,7 @@ export function PDFCitationsView({ data }: PDFCitationsViewProps) {
           })}
         >
           <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-            <Typography variant="subtitle2" color="text.secondary">
+            <Typography component="span" variant="subtitle2" color="textSecondary">
               PDF Tool Calls ({data.tool_calls.length})
             </Typography>
           </AccordionSummary>

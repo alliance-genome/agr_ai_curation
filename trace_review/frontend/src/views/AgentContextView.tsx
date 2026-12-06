@@ -23,20 +23,20 @@ function AgentCard({ agent, title }: { agent: AgentConfig; title: string }) {
         </Box>
 
         <Grid container spacing={2}>
-          <Grid item xs={6} md={3}>
-            <Typography color="text.secondary" variant="body2">Model</Typography>
+          <Grid size={{ xs: 6, md: 3 }}>
+            <Typography color="textSecondary" variant="body2">Model</Typography>
             <Chip label={agent.model} size="small" variant="outlined" color="secondary" />
           </Grid>
-          <Grid item xs={6} md={3}>
-            <Typography color="text.secondary" variant="body2">Temperature</Typography>
+          <Grid size={{ xs: 6, md: 3 }}>
+            <Typography color="textSecondary" variant="body2">Temperature</Typography>
             <Typography variant="body1">{agent.temperature ?? 'N/A'}</Typography>
           </Grid>
-          <Grid item xs={6} md={3}>
-            <Typography color="text.secondary" variant="body2">Tool Choice</Typography>
+          <Grid size={{ xs: 6, md: 3 }}>
+            <Typography color="textSecondary" variant="body2">Tool Choice</Typography>
             <Typography variant="body1">{agent.tool_choice ?? 'auto'}</Typography>
           </Grid>
-          <Grid item xs={6} md={3}>
-            <Typography color="text.secondary" variant="body2">Generations</Typography>
+          <Grid size={{ xs: 6, md: 3 }}>
+            <Typography color="textSecondary" variant="body2">Generations</Typography>
             <Chip label={agent.generation_count} color="info" size="small" />
           </Grid>
         </Grid>
@@ -44,7 +44,7 @@ function AgentCard({ agent, title }: { agent: AgentConfig; title: string }) {
         {/* Tools Available */}
         {agent.tools_available.length > 0 && (
           <Box sx={{ mt: 2 }}>
-            <Typography color="text.secondary" variant="body2" gutterBottom>
+            <Typography color="textSecondary" variant="body2" gutterBottom>
               Tools Available ({agent.tools_available.length})
             </Typography>
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
@@ -66,7 +66,7 @@ function AgentCard({ agent, title }: { agent: AgentConfig; title: string }) {
             })}
           >
             <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-              <Typography variant="body2">
+              <Typography component="span" variant="body2">
                 Instructions ({agent.instructions_length.toLocaleString()} chars)
               </Typography>
             </AccordionSummary>
@@ -98,7 +98,7 @@ export function AgentContextView({ data }: AgentContextViewProps) {
   if (!data.found) {
     return (
       <Paper sx={{ p: 3 }}>
-        <Typography color="text.secondary" fontStyle="italic">
+        <Typography color="textSecondary" sx={{ fontStyle: 'italic' }}>
           No agent context found in this trace
         </Typography>
       </Paper>
@@ -130,24 +130,24 @@ export function AgentContextView({ data }: AgentContextViewProps) {
       <Paper sx={{ p: 2, mb: 3 }}>
         <Typography variant="h6" gutterBottom>Trace Metadata</Typography>
         <Grid container spacing={2}>
-          <Grid item xs={12} md={4}>
-            <Typography color="text.secondary" variant="body2">Supervisor Agent</Typography>
+          <Grid size={{ xs: 12, md: 4 }}>
+            <Typography color="textSecondary" variant="body2">Supervisor Agent</Typography>
             <Typography variant="body1">{data.trace_metadata.supervisor_agent || 'N/A'}</Typography>
           </Grid>
-          <Grid item xs={12} md={4}>
-            <Typography color="text.secondary" variant="body2">Supervisor Model</Typography>
+          <Grid size={{ xs: 12, md: 4 }}>
+            <Typography color="textSecondary" variant="body2">Supervisor Model</Typography>
             <Typography variant="body1">{data.trace_metadata.supervisor_model || 'N/A'}</Typography>
           </Grid>
-          <Grid item xs={12} md={4}>
-            <Typography color="text.secondary" variant="body2">Has Document</Typography>
+          <Grid size={{ xs: 12, md: 4 }}>
+            <Typography color="textSecondary" variant="body2">Has Document</Typography>
             <Typography variant="body1">{data.trace_metadata.has_document ? 'Yes' : 'No'}</Typography>
           </Grid>
-          <Grid item xs={12} md={4}>
-            <Typography color="text.secondary" variant="body2">Chat route</Typography>
+          <Grid size={{ xs: 12, md: 4 }}>
+            <Typography color="textSecondary" variant="body2">Chat route</Typography>
             <Typography variant="body1">{data.trace_metadata.chat_route_mode || 'N/A'}</Typography>
           </Grid>
-          <Grid item xs={12} md={8}>
-            <Typography color="text.secondary" variant="body2">Selected target</Typography>
+          <Grid size={{ xs: 12, md: 8 }}>
+            <Typography color="textSecondary" variant="body2">Selected target</Typography>
             <Typography variant="body1">{data.trace_metadata.chat_route_target_id || 'Automatic'}</Typography>
           </Grid>
         </Grid>

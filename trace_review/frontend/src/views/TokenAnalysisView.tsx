@@ -11,7 +11,7 @@ export function TokenAnalysisView({ data }: TokenAnalysisViewProps) {
   if (!data.found) {
     return (
       <Paper sx={{ p: 3 }}>
-        <Typography color="text.secondary" fontStyle="italic">
+        <Typography color="textSecondary" sx={{ fontStyle: 'italic' }}>
           No token data found in this trace
         </Typography>
       </Paper>
@@ -45,7 +45,7 @@ export function TokenAnalysisView({ data }: TokenAnalysisViewProps) {
       {/* Context Overflow Alert */}
       {data.context_overflow_detected && data.context_overflow_details && (
         <Alert severity="error" sx={{ mb: 3 }}>
-          <Typography variant="subtitle2" fontWeight="bold">
+          <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
             Context Overflow Detected!
           </Typography>
           <Typography variant="body2">
@@ -58,34 +58,34 @@ export function TokenAnalysisView({ data }: TokenAnalysisViewProps) {
 
       {/* Summary Cards */}
       <Grid container spacing={2} sx={{ mb: 3 }}>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Total Cost</Typography>
+              <Typography color="textSecondary" variant="body2">Total Cost</Typography>
               <Typography variant="h6">{formatCost(data.total_cost)}</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Total Latency</Typography>
+              <Typography color="textSecondary" variant="body2">Total Latency</Typography>
               <Typography variant="h6">{data.total_latency?.toFixed(2) || 0}s</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Prompt Tokens</Typography>
+              <Typography color="textSecondary" variant="body2">Prompt Tokens</Typography>
               <Typography variant="h6">{formatTokens(data.total_prompt_tokens)}</Typography>
             </CardContent>
           </Card>
         </Grid>
-        <Grid item xs={12} sm={6} md={3}>
+        <Grid size={{ xs: 12, sm: 6, md: 3 }}>
           <Card>
             <CardContent>
-              <Typography color="text.secondary" variant="body2">Completion Tokens</Typography>
+              <Typography color="textSecondary" variant="body2">Completion Tokens</Typography>
               <Typography variant="h6">{formatTokens(data.total_completion_tokens)}</Typography>
             </CardContent>
           </Card>
@@ -206,7 +206,7 @@ export function TokenAnalysisView({ data }: TokenAnalysisViewProps) {
                     <TableCell align="right" sx={{ fontFamily: 'monospace' }}>
                       <Typography
                         component="span"
-                        color={entry.delta > 5000 ? 'warning.main' : 'success.main'}
+                        color={entry.delta > 5000 ? 'warning' : 'success'}
                       >
                         +{formatTokens(entry.delta)}
                       </Typography>
