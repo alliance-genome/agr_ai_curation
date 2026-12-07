@@ -21,7 +21,7 @@ class LangfuseSpanExporter(OTLPSpanExporter):
         # Langfuse does not configure endpoint, auth, timeout, or batch size cap
         # for an exporter supplied through its span_exporter constructor argument.
         base_url = (os.getenv("LANGFUSE_BASE_URL") or host).rstrip("/")
-        path = (os.getenv("LANGFUSE_OTEL_TRACES_EXPORT_PATH") or "api/public/otel/v1/traces").lstrip("/")
+        path = (os.getenv("LANGFUSE_OTEL_TRACES_EXPORT_PATH") or "api/public/otel/v1/traces").strip("/")
         credentials = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode("ascii")
         super().__init__(
             endpoint=f"{base_url}/{path}",

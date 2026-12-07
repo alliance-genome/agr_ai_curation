@@ -273,7 +273,7 @@ def test_langfuse_exporter_normalizes_url_join_and_applies_max_batch_size(monkey
     from src.lib.observability.langfuse_exporter import LangfuseSpanExporter
 
     monkeypatch.setenv("LANGFUSE_BASE_URL", "https://example.invalid/langfuse/")
-    monkeypatch.setenv("LANGFUSE_OTEL_TRACES_EXPORT_PATH", "/api/public/otel/v1/traces")
+    monkeypatch.setenv("LANGFUSE_OTEL_TRACES_EXPORT_PATH", "/api/public/otel/v1/traces/")
     monkeypatch.delenv("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", raising=False)
 
     exporter = LangfuseSpanExporter("http://ignored.invalid/", "pub", "sec")

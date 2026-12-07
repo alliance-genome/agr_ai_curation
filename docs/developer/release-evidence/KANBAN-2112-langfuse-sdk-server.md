@@ -26,7 +26,7 @@ Reviewed all `langfuse/langfuse-python` releases from `v4.8.0b1` through `v4.18.
 - `start_as_current_observation(...)`, `propagate_attributes(...)`, `create_event(...)`, `set_current_trace_io(...)`, `auth_check()`, `flush()`, and `Langfuse(..., span_exporter=LangfuseSpanExporter(...))` remain signature- and behavior-compatible with no code shims required.
 - Relevant upstream fixes absorbed: `4.8.1` metadata coercion in `propagate_attributes`; `4.9.1` Responses tools/streamed tool calls; `4.14.2` deferred span end on cancelled generators; `4.14.6` OTEL trace memory leak fix; `4.15.4`–`4.15.5` Pydantic secret masking and nested `NaN`/`Inf` sanitization; `4.16.0` 64 MiB OTLP batch cap.
 - Custom exporter adjustments for OTel `1.45.2` (`backend/src/lib/observability/langfuse_exporter.py`):
-  - Normalized `base_url.rstrip("/")` / `path.lstrip("/")` join so trailing slashes on a prefixed base URL cannot emit `//`, which Next.js redirects with HTTP 308 and OTel `1.45.2` `_OTLPHTTPClient` treats as `200 <= status < 400` without following redirects.
+  - Normalized `base_url.rstrip("/")` / `path.strip("/")` join so trailing slashes on a prefixed base URL or export path cannot emit `//` or a trailing `/`, which Next.js redirects with HTTP 308 and OTel `1.45.2` `_OTLPHTTPClient` treats as `200 <= status < 400` without following redirects.
   - Surfaced the 64 MiB serialized batch cap via `LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES` (default `67108864`, `0` disables) in `config.py`, `.env.example`, `env.standalone`, and both Compose files (`backend` and `benchmark_worker`), passed directly to `OTLPSpanExporter(max_request_size=...)`.
 
 ### Security Audit (`pip-audit`)
@@ -75,18 +75,20 @@ Executed in an ephemeral Compose project against ClickHouse `25.12.11.4`, Postgr
 
 ## 3. Rebuilt-Image Backend Verification
 
-Verified on rebuilt Docker images (`langfuse==4.18.0`, `opentelemetry-api==1.45.2`, `opentelemetry-sdk==1.45.2`, `opentelemetry-exporter-otlp-proto-http==1.45.2`):
+Verified locally on rebuilt Docker images (`langfuse==4.18.0`, `opentelemetry-api==1.45.2`, `opentelemetry-sdk==1.45.2`, `opentelemetry-exporter-otlp-proto-http==1.45.2`):
 
 - `backend/Dockerfile.prod`: clean multi-stage build, `/opt/venv/bin/python -m pip check` clean, installed SDK/OTel versions verified.
-- `backend-unit-tests`: updated `backend/tests/unit/lib/benchmarks/test_worker.py` to patch `opentelemetry.exporter.otlp.common.http.time.time` (matching OTel `1.45.2`'s `_OTLPHTTPClient` refactor), added `LangfuseSpanExporter` URL-normalization and `LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES` tests, and added Compose digest/env parity tests in `test_docker_compose_production.py`. Full unit sweep + focused worker/Langfuse/observability/compose/package suites pass cleanly.
+- Focused rebuilt-image `backend-unit-tests` suites (`test_langfuse_client.py`, `test_config.py`, `test_worker.py`, `tests/unit/lib/observability/`, `test_docker_compose_production.py`, `test_package_runner.py`): all passed after updating `test_worker.py` to patch `opentelemetry.exporter.otlp.common.http.time.time` and adding URL-normalization, `LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES`, and Compose digest parity tests.
 - `backend-contract-tests`: 892 passed, 5 skipped.
+- `scripts/testing/production_compose_contract_test.sh`: passed (verifying default `67108864`, env-file override `33554432`, and host override `0` for both `backend` and `benchmark_worker`).
 - `scripts/testing/agent_pr_gate.sh`: 21/21 passed (including `ruff-lint`, `installer-shell-regression-suite`, `publish-artifact-shell-regression-suite`, and `backend-unit-smoke`).
+- Full CI backend unit, integration, persistence, and contract suites run on GitHub Actions PR verification prior to merge.
 
 ## 4. v0.14.0 Production Maintenance Window Notes
 
 Production Langfuse server/worker image rollout happens only during an explicitly approved maintenance window (separate from merging this PR):
 
-1. Back up dev's Langfuse PostgreSQL database and ClickHouse data volumes, upgrade dev to `4.84.0`, and rehearse both forward operation (a real flow trace verified in Langfuse UI and TraceReview: spans, tool calls, token usage, costs) **and** rollback (stop `4.84.0`, restore the pre-upgrade PostgreSQL and ClickHouse backups, restart `4.21.0`, and verify a historic trace remains readable) before moving forward to production.
+1. Back up dev's Langfuse PostgreSQL database and ClickHouse data volumes, upgrade dev to `4.84.0`, and rehearse both forward operation (a real flow trace verified in Langfuse UI and TraceReview: spans, tool calls, token usage, costs) **and** rollback (stop `4.84.0`, restore the pre-upgrade PostgreSQL and ClickHouse backups, restart `4.21.0`, and verify a historic trace remains readable). Then reapply the `4.84.0` pins on dev and confirm `/api/public/health` reports `4.84.0`, worker health reports `stuck=false`, and a new flow trace loads cleanly before moving to production.
 2. Take cold/consistent backups of production Langfuse's PostgreSQL database and ClickHouse data volumes before recreating containers (`docker compose down -v` must never be used).
 3. Recreate `langfuse-worker` and `langfuse` onto the pinned `4.84.0` digests while keeping ClickHouse on `25.12.11.4`.
 4. Verify `GET /api/public/health` reports `4.84.0`, worker `/api/health?failIfEventPropagationStuck=true` reports `stuck=false`, historic and new traces load in Langfuse UI and TraceReview, and worker logs show no migration or runtime errors.
