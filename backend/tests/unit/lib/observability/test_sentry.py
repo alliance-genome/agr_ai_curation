@@ -1893,6 +1893,41 @@ def test_initialize_sentry_promotes_configured_error_logs(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    "monitoring,agents,openai,expected",
+    [
+        (False, True, True, set()),
+        (True, False, False, set()),
+        (True, True, False, {"openai_agents"}),
+        (True, False, True, {"openai"}),
+        (True, True, True, {"openai_agents", "openai"}),
+    ],
+)
+def test_installed_openai_integrations(monkeypatch, monitoring, agents, openai, expected):
+    monkeypatch.setenv("SENTRY_DSN", "https://public@127.0.0.1/1")
+    monkeypatch.setenv("SENTRY_AI_AGENTS_MONITORING_ENABLED", str(monitoring).lower())
+    monkeypatch.setenv("SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED", str(agents).lower())
+    monkeypatch.setenv("SENTRY_OPENAI_INTEGRATION_ENABLED", str(openai).lower())
+    # The SDK caches integration setup and patches libraries process-wide.
+    script = textwrap.dedent(
+        """
+        import json
+        import sentry_sdk
+        from src.lib.observability import sentry
+
+        assert sentry.initialize_sentry_if_configured()
+        print(json.dumps(sorted(sentry_sdk.get_client().integrations)))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    installed = set(json.loads(result.stdout))
+    assert installed & {"openai_agents", "openai"} == expected
+    assert {"fastapi", "httpx"} <= installed
+
+
 def test_initialize_sentry_adds_ai_integrations_when_enabled(monkeypatch):
     calls = {}
 
@@ -1974,9 +2009,11 @@ def test_initialize_sentry_streaming_requires_ai_monitoring_master_flag(monkeypa
     assert calls["init"]["stream_gen_ai_spans"] is False
 
 
+@pytest.mark.parametrize("failure", ["import", "constructor"])
 def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
     monkeypatch,
     caplog,
+    failure,
 ):
     calls = {}
 
@@ -1991,15 +2028,21 @@ def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
+    class BrokenAgentsIntegration:
+        def __init__(self):
+            raise ValueError("private-optional-sdk-error")
+
     fake_modules = {
         "sentry_sdk": FakeSentrySdk(),
         "sentry_sdk.integrations.fastapi": SimpleNamespace(FastApiIntegration=FakeIntegration),
         "sentry_sdk.integrations.logging": SimpleNamespace(LoggingIntegration=FakeIntegration),
         "sentry_sdk.integrations.starlette": SimpleNamespace(StarletteIntegration=FakeIntegration),
+        "sentry_sdk.integrations.openai": SimpleNamespace(OpenAIIntegration=FakeIntegration),
+        "sentry_sdk.integrations.openai_agents": SimpleNamespace(OpenAIAgentsIntegration=BrokenAgentsIntegration),
     }
 
     def fake_import(name: str):
-        if name == "sentry_sdk.integrations.openai_agents":
+        if failure == "import" and name == "sentry_sdk.integrations.openai_agents":
             raise ImportError("private-optional-sdk-error")
         return fake_modules[name]
 
@@ -2011,7 +2054,8 @@ def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
 
     assert sentry.initialize_sentry_if_configured() is True
     assert len(calls["init"]["integrations"]) == 3
-    assert "Optional Sentry integration" in caplog.text
+    assert (BrokenAgentsIntegration in calls["init"]["disabled_integrations"]) == (failure == "constructor")
+    assert "Optional Sentry integration sentry_sdk.integrations.openai_agents.OpenAIAgentsIntegration" in caplog.text
     assert "private-optional-sdk-error" not in caplog.text
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -4243,6 +4244,7 @@ def test_parallel_budget_stops_queue_and_drains_admitted_usage(tmp_path, monkeyp
 @pytest.fixture(params=[False, True], ids=["capture_ok", "capture_fails"])
 def recovery_reports(monkeypatch, request, caplog):
     reports = []
+    caplog.set_level(logging.INFO, logger="src.lib.domain_packs.validator_dispatch")
 
     def capture(exc, **kwargs):
         reports.append((exc, kwargs))
@@ -4251,8 +4253,10 @@ def recovery_reports(monkeypatch, request, caplog):
 
     monkeypatch.setattr("src.lib.domain_packs.validator_dispatch.report_runtime_exception", capture)
     yield reports
-    owned_run_warnings = [record for record in caplog.get_records("call")
-                          if record.message.startswith("Package-scoped owned validator")]
+    owned_run_warnings = [
+        record for record in caplog.get_records("call")
+        if record.levelno == logging.WARNING and record.message.startswith("Package-scoped owned validator")
+    ]
     assert len(owned_run_warnings) == len(reports)
     assert all(record.sentry_skip_event for record in owned_run_warnings)
 

@@ -1625,7 +1625,12 @@ def test_worker_sentry_configuration_matches_backend_in_each_environment():
         key: value for key, value in prod["backend"]["environment"].items()
         if key.startswith("SENTRY_")
     }
-    assert prod_sentry
+    for key in (
+        "SENTRY_AI_AGENTS_MONITORING_ENABLED",
+        "SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED",
+        "SENTRY_OPENAI_INTEGRATION_ENABLED",
+    ):
+        assert prod_sentry[key] == "${" + key + ":-false}"
     assert {
         key: value for key, value in prod["benchmark_worker"]["environment"].items()
         if key.startswith("SENTRY_")
