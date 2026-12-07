@@ -67,12 +67,68 @@ def test_a_recorded_result_serves_its_files_and_an_empty_list_means_none_read():
     assert _record(files_read=[]).model_dump(mode="json")["files_read"] == []
 
 
+def _sqlite_session_for_wiring_tests(
+    engine,
+    *,
+    assigned_id: str | None = None,
+    fail_refresh: bool = False,
+    existing_rows_by_call=None,
+):
+    """Real SQLAlchemy Session on SQLite that stubs only Postgres table DML."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session as OrmSession
+
+    remaining_rows = list(existing_rows_by_call or [])
+    staged = []
+
+    class _WiringSession(OrmSession):
+        def add(self, instance, _warn=True):
+            staged.append(instance)
+
+        def execute(self, statement, *args, **kwargs):
+            if isinstance(statement, str) or getattr(statement, "is_text", False):
+                return super().execute(statement, *args, **kwargs)
+            rows = remaining_rows.pop(0) if remaining_rows else []
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(
+                    all=lambda: rows,
+                    first=lambda: rows[0] if rows else None,
+                )
+            )
+
+        def flush(self, objects=None):
+            super().execute(text("SELECT 1"))
+            for record in staged:
+                if getattr(record, "id", None) is None:
+                    record.id = assigned_id or uuid4()
+
+        def refresh(self, instance, *args, **kwargs):
+            if fail_refresh:
+                raise RuntimeError("refresh failed")
+            if getattr(instance, "id", None) is None:
+                instance.id = assigned_id or uuid4()
+            instance.created_at = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+    session = _WiringSession(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+    session._staged = staged
+    return session
+
+
 def test_the_record_stores_the_producing_invocations_files_and_traces_them(monkeypatch):
+    from sqlalchemy import create_engine
+
     lookups, traced = [], []
+    engine = create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(
+        results,
+        "SessionLocal",
+        lambda: _sqlite_session_for_wiring_tests(engine, assigned_id="result-1"),
+    )
     monkeypatch.setattr(results, "files_read_for_result",
                         lambda db, **kwargs: lookups.append(kwargs) or FILES)
     monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "read_supplement_pending_keys_for_files", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
         document_id=str(uuid4()), adapter_key="reference_adapter", agent_key="gene_extractor",
@@ -80,11 +136,12 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
         payload_json={"items": []}, history_invocation_ids=["invocation-1", "writer-1"],
     )
 
-    record = results._build_extraction_result_record(request, session=object())
-    record.id = "result-1"
-    results._trace_files_read(record)
+    try:
+        saved = results.persist_extraction_result(request).extraction_result
+    finally:
+        engine.dispose()
 
-    assert record.files_read == FILES
+    assert [entry.model_dump(mode="json") for entry in saved.files_read] == FILES
     assert lookups == [{"owner_id": "owner-1", "run_id": "trace-1", "document_id": request.document_id,
                         "invocation_ids": ["invocation-1", "writer-1"]}]
     assert traced == [{"event_type": "extraction.files_read", "trace_id": "trace-1",
@@ -92,7 +149,15 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
 
 
 def test_a_result_without_an_identified_run_records_nothing_and_traces_nothing(monkeypatch):
+    from sqlalchemy import create_engine
+
     traced = []
+    engine = create_engine("sqlite:///:memory:")
+    monkeypatch.setattr(
+        results,
+        "SessionLocal",
+        lambda: _sqlite_session_for_wiring_tests(engine, assigned_id="result-2"),
+    )
     monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
@@ -100,10 +165,12 @@ def test_a_result_without_an_identified_run_records_nothing_and_traces_nothing(m
         source_kind=CurationExtractionSourceKind.CHAT, payload_json={"items": []},
     )
 
-    record = results._build_extraction_result_record(request, session=object())
-    results._trace_files_read(record)
+    try:
+        saved = results.persist_extraction_result(request).extraction_result
+    finally:
+        engine.dispose()
 
-    assert record.files_read is None
+    assert saved.files_read is None
     assert traced == []
 
 
@@ -637,3 +704,518 @@ def test_files_read_for_result_rejects_malformed_container_before_filtering(monk
         module.files_read_for_result(
             object(), owner_id="owner-1", run_id="run-1", document_id="doc-1", invocation_ids=None,
         )
+
+
+def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback_or_close(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    traced = []
+    monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
+
+    engine = create_engine("sqlite:///:memory:")
+    local_session = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+
+    def _stub_record(result_id: str, trace_id: str, files: list[dict]):
+        return SimpleNamespace(id=result_id, trace_id=trace_id, files_read=files)
+
+    try:
+        # 1) Caller-owned rollback discards queued trace events even if the session is later reused.
+        with local_session() as db:
+            db.execute(text("SELECT 1"))
+            results._defer_trace_files_read(db, _stub_record("rolled-back", "trace-1", FILES))
+            assert traced == []
+            db.rollback()
+            assert traced == []
+
+            db.execute(text("SELECT 1"))
+            db.commit()
+            assert traced == []
+
+        # 2) Savepoint commit does not emit early; savepoint rollback drops only savepoint entries.
+        with local_session() as db:
+            db.execute(text("SELECT 1"))
+            outer_files = [dict(entry) for entry in FILES]
+            outer_record = _stub_record("outer-1", "trace-2", outer_files)
+            results._defer_trace_files_read(db, outer_record)
+            outer_files.clear()  # Deferred payload keeps its snapshot, not a live list reference.
+
+            with db.begin_nested():
+                db.execute(text("SELECT 2"))
+                results._defer_trace_files_read(db, _stub_record("sp-committed", "trace-2", FILES[:1]))
+            assert traced == []
+
+            try:
+                with db.begin_nested():
+                    db.execute(text("SELECT 3"))
+                    results._defer_trace_files_read(db, _stub_record("sp-rolled-back", "trace-2", FILES[1:]))
+                    with db.begin_nested():
+                        db.execute(text("SELECT 4"))
+                        results._defer_trace_files_read(db, _stub_record("sp-nested-promoted", "trace-2", FILES))
+                    raise RuntimeError("abort savepoint")
+            except RuntimeError:
+                pass
+
+            assert traced == []
+            db.commit()
+
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": "trace-2",
+                "output_summary": {"extraction_result_id": "outer-1", "files_read": FILES},
+            },
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": "trace-2",
+                "output_summary": {"extraction_result_id": "sp-committed", "files_read": FILES[:1]},
+            },
+        ]
+
+        # 3) Closing a session without committing drops pending traces before any subsequent reuse.
+        traced.clear()
+        db = local_session()
+        try:
+            db.execute(text("SELECT 1"))
+            results._defer_trace_files_read(db, _stub_record("closed-uncommitted", "trace-3", FILES))
+            db.close()
+            db.execute(text("SELECT 1"))
+            db.commit()
+            assert traced == []
+        finally:
+            db.close()
+
+        # 4) Sessions joined into an external connection transaction wait for the connection's commit/rollback.
+        from unittest.mock import patch
+        from sqlalchemy.orm import Session as OrmSession
+
+        for join_mode in ("conditional_savepoint", "create_savepoint"):
+            # 4a) External rollback discards queued trace events.
+            traced.clear()
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-rb-{join_mode}", "trace-4", FILES),
+                    )
+                    joined_db.commit()
+                    assert traced == []
+                ext_tx.rollback()
+                assert traced == []
+
+            # 4b) Failed external DB commit emits zero phantom events.
+            traced.clear()
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-fail-{join_mode}", "trace-4", FILES),
+                    )
+                    joined_db.commit()
+                    assert traced == []
+                with patch.object(engine.dialect, "do_commit", side_effect=RuntimeError("driver commit failed")):
+                    with pytest.raises(RuntimeError, match="driver commit failed"):
+                        ext_tx.commit()
+                assert traced == []
+
+            # 4c) External commit publishes surviving entries, including entries in still-open savepoints,
+            #     while discarding rolled-back savepoints (and not dropping earlier rows when a later savepoint aborts).
+            traced.clear()
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-ok-{join_mode}", "trace-4", FILES),
+                    )
+                    later_sp = conn.begin_nested()
+                    later_sp.rollback()
+                    joined_db.commit()
+                    assert traced == []
+                try:
+                    with conn.begin_nested():
+                        with OrmSession(bind=conn, join_transaction_mode=join_mode) as nested_db:
+                            nested_db.execute(text("SELECT 1"))
+                            results._defer_trace_files_read(
+                                nested_db,
+                                _stub_record(f"ext-sp-rb-{join_mode}", "trace-4", FILES),
+                            )
+                            nested_db.commit()
+                        assert traced == []
+                        raise RuntimeError("abort external savepoint")
+                except RuntimeError:
+                    pass
+                open_sp = conn.begin_nested()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as open_sp_db:
+                    open_sp_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        open_sp_db,
+                        _stub_record(f"ext-open-sp-{join_mode}", "trace-4", FILES[:1]),
+                    )
+                    open_sp_db.commit()
+                assert open_sp.is_active
+                assert traced == []
+                ext_tx.commit()
+
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-4",
+                    "output_summary": {
+                        "extraction_result_id": f"ext-ok-{join_mode}",
+                        "files_read": FILES,
+                    },
+                },
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-4",
+                    "output_summary": {
+                        "extraction_result_id": f"ext-open-sp-{join_mode}",
+                        "files_read": FILES[:1],
+                    },
+                },
+            ]
+
+        # 4d) conditional_savepoint: rolling back external root before session.commit() never emits.
+        traced.clear()
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, join_transaction_mode="conditional_savepoint") as joined_db:
+                joined_db.execute(text("SELECT 1"))
+                results._defer_trace_files_read(
+                    joined_db,
+                    _stub_record("ext-rb-before-s-commit", "trace-4", FILES),
+                )
+                ext_tx.rollback()
+                joined_db.commit()
+        assert traced == []
+
+        # 5) Mapper-bound session queues on the record mapper's connection, not the default bind.
+        from src.lib.curation_workspace.models import (
+            CurationExtractionResultRecord as ExtractionResultModel,
+        )
+
+        traced.clear()
+        default_engine = create_engine("sqlite:///:memory:")
+        try:
+            with engine.connect() as record_conn:
+                ext_tx = record_conn.begin()
+                with OrmSession(
+                    bind=default_engine,
+                    binds={ExtractionResultModel: record_conn},
+                    join_transaction_mode="create_savepoint",
+                ) as mapped_db:
+                    mapped_db.connection(bind_arguments={"mapper": ExtractionResultModel}).execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        mapped_db,
+                        _stub_record("mapper-bound-1", "trace-5", FILES),
+                    )
+                    mapped_db.commit()
+                    assert traced == []
+                ext_tx.rollback()
+                assert traced == []
+
+            with engine.connect() as record_conn:
+                ext_tx = record_conn.begin()
+                with OrmSession(
+                    bind=default_engine,
+                    binds={ExtractionResultModel: record_conn},
+                    join_transaction_mode="create_savepoint",
+                ) as mapped_db:
+                    mapped_db.connection(bind_arguments={"mapper": ExtractionResultModel}).execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        mapped_db,
+                        _stub_record("mapper-bound-2", "trace-5", FILES),
+                    )
+                    mapped_db.commit()
+                    assert traced == []
+                ext_tx.commit()
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-5",
+                    "output_summary": {"extraction_result_id": "mapper-bound-2", "files_read": FILES},
+                }
+            ]
+        finally:
+            default_engine.dispose()
+
+        # 6) Trace emission failure never turns a committed DB transaction into a failure or drops later events,
+        #    and reports a sanitized Sentry event omitting request metadata while preserving the exception type.
+        from src.lib.observability import sentry
+
+        traced.clear()
+        call_count = 0
+        captured_sentry = []
+
+        class _Scope:
+            def __init__(self):
+                self.level = None
+                self.fingerprint = None
+                self.tags = {}
+                self.contexts = {}
+                self.processors = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def add_event_processor(self, processor):
+                self.processors.append(processor)
+
+            def set_level(self, level):
+                self.level = level
+
+            def set_tag(self, key, value):
+                self.tags[key] = value
+
+            def set_context(self, key, value):
+                self.contexts[key] = value
+
+        active_scope = {}
+
+        class _FakeSentrySDK:
+            @staticmethod
+            def new_scope():
+                scope = _Scope()
+                active_scope["current"] = scope
+                return scope
+
+            @staticmethod
+            def capture_exception(exc):
+                scope = active_scope["current"]
+                event = {
+                    "level": scope.level,
+                    "fingerprint": scope.fingerprint,
+                    "tags": dict(scope.tags),
+                    "contexts": dict(scope.contexts),
+                    "request": {"url": "https://example.org/api/chat/stream?doc=secret_filename.xlsx"},
+                    "exception": {"values": [{"type": type(exc).__name__, "value": str(exc)}]},
+                }
+                hint = {"exc_info": (type(exc), exc, exc.__traceback__)}
+                for processor in scope.processors:
+                    event = processor(event, hint)
+                captured_sentry.append(sentry.before_send(event, hint))
+                return "evt-1"
+
+        def _flaky_writer(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise OSError("unresolvable ~user path secret_filename.xlsx")
+            traced.append(kwargs)
+
+        monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+        monkeypatch.setitem(sys.modules, "sentry_sdk", _FakeSentrySDK)
+        monkeypatch.setattr(results, "write_extraction_trace_event", _flaky_writer)
+        with local_session() as db:
+            db.execute(text("SELECT 1"))
+            results._defer_trace_files_read(db, _stub_record("first-fails", "trace-6", FILES))
+            results._defer_trace_files_read(db, _stub_record("second-succeeds", "trace-6", FILES[:1]))
+            db.commit()
+
+        assert call_count == 2
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": "trace-6",
+                "output_summary": {"extraction_result_id": "second-succeeds", "files_read": FILES[:1]},
+            }
+        ]
+        assert len(captured_sentry) == 1
+        assert "request" not in captured_sentry[0]
+        assert captured_sentry[0]["contexts"]["runtime_exception"]["type"] == "OSError"
+        assert "secret_filename.xlsx" not in json.dumps(captured_sentry[0])
+
+        # 7) Abandoned connections with queued events are garbage-collected cleanly (no retained pool checkout).
+        import gc
+        from weakref import ref
+
+        def _abandon_connection():
+            abandoned_db = local_session()
+            abandoned_db.execute(text("SELECT 1"))
+            conn_wref = ref(abandoned_db.connection())
+            results._defer_trace_files_read(abandoned_db, _stub_record("abandoned", "trace-7", FILES))
+            return conn_wref
+
+        abandoned_ref = _abandon_connection()
+        gc.collect()
+        assert abandoned_ref() is None
+    finally:
+        engine.dispose()
+
+
+def test_persist_helpers_do_not_emit_files_read_on_flush_or_failed_commit(monkeypatch):
+    from unittest.mock import patch
+    from sqlalchemy import create_engine
+    from src.lib.validation_history import runtime as validation_runtime
+
+    traced = []
+    monkeypatch.setattr(results, "files_read_for_result", lambda *_args, **_kwargs: FILES)
+    monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "read_supplement_pending_keys_for_files", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
+    monkeypatch.setattr(validation_runtime, "require_captured_envelope", lambda *_args, **_kwargs: None)
+
+    engine = create_engine("sqlite:///:memory:")
+    doc_id = str(uuid4())
+    base_payload = {"items": [{"gene": "notch"}]}
+    base_request = CurationExtractionPersistenceRequest(
+        document_id=doc_id,
+        adapter_key="reference_adapter",
+        agent_key="gene_extractor",
+        source_kind=CurationExtractionSourceKind.CHAT,
+        trace_id="trace-1",
+        user_id="owner-1",
+        payload_json=base_payload,
+    )
+    inline_payload = {
+        "envelope_id": "env-1",
+        "domain_pack_id": "gene",
+        "domain_pack_version": "0.1.0",
+        "status": "extracted",
+        "extracted_objects": [
+            {
+                "object_type": "gene_mention_evidence",
+                "pending_ref_id": "gene-notch",
+                "payload": {
+                    "mention": "notch",
+                    "gene_symbol": None,
+                    "primary_external_id": None,
+                    "taxon": None,
+                    "resolution_state": "unresolved",
+                    "lookup_outcome": "not_validated",
+                    "validator_explanation": "Not validated yet.",
+                },
+                "evidence_record_ids": [],
+            }
+        ],
+        "validation_findings": [],
+        "history": [],
+        "metadata": {"validation_history": {"artifact_id": "artifact-1", "session_id": "run-1"}},
+    }
+    first = base_request.model_copy(
+        update={
+            "source_kind": CurationExtractionSourceKind.FLOW,
+            "idempotency_key": "flow-extraction:first",
+            "payload_hash": results.canonical_extraction_payload_hash(base_payload),
+        }
+    )
+    second_payload = {"items": [{"gene": "wingless"}]}
+    second = base_request.model_copy(
+        update={
+            "source_kind": CurationExtractionSourceKind.FLOW,
+            "idempotency_key": "flow-extraction:second",
+            "payload_json": second_payload,
+            "payload_hash": results.canonical_extraction_payload_hash(second_payload),
+        }
+    )
+
+    try:
+        # Caller-owned flushes on real uncommitted sessions never emit prematurely and drop on rollback.
+        with _sqlite_session_for_wiring_tests(engine) as caller_db:
+            results.persist_extraction_result(base_request, db=caller_db)
+            results.persist_extraction_results([base_request], db=caller_db)
+            results.persist_inline_validated_extraction_result(
+                payload_json=inline_payload,
+                document_id=doc_id,
+                agent_key="gene",
+                adapter_key="gene",
+                tool_name="ask_gene_specialist",
+                source_kind=CurationExtractionSourceKind.CHAT,
+                trace_id="trace-1",
+                user_id="owner-1",
+                db=caller_db,
+            )
+            results.persist_idempotent_extraction_results([first], db=caller_db)
+            assert traced == []
+            caller_db.rollback()
+            assert traced == []
+
+        # Self-managed helpers suppress trace emission when DB commit fails.
+        for label, call in (
+            ("single", lambda: results.persist_extraction_result(base_request)),
+            ("bulk", lambda: results.persist_extraction_results([base_request])),
+            (
+                "inline",
+                lambda: results.persist_inline_validated_extraction_result(
+                    payload_json=inline_payload,
+                    document_id=doc_id,
+                    agent_key="gene",
+                    adapter_key="gene",
+                    tool_name="ask_gene_specialist",
+                    source_kind=CurationExtractionSourceKind.CHAT,
+                    trace_id="trace-1",
+                    user_id="owner-1",
+                ),
+            ),
+            ("idempotent", lambda: results.persist_idempotent_extraction_results([first])),
+        ):
+            monkeypatch.setattr(results, "SessionLocal", lambda: _sqlite_session_for_wiring_tests(engine))
+            with patch.object(engine.dialect, "do_commit", side_effect=RuntimeError("commit failed")):
+                with pytest.raises(RuntimeError, match="commit failed"):
+                    call()
+            assert traced == [], f"unexpected trace emitted on failed commit for {label}"
+
+        # Self-managed idempotent batch emits nothing if a later item conflicts and rolls back.
+        conflicting_existing = SimpleNamespace(
+            id=uuid4(),
+            idempotency_key="flow-extraction:second",
+            payload_hash="0" * 64,
+            execution_receipt=None,
+        )
+        monkeypatch.setattr(
+            results,
+            "SessionLocal",
+            lambda: _sqlite_session_for_wiring_tests(
+                engine, existing_rows_by_call=[[], [conflicting_existing]]
+            ),
+        )
+        with pytest.raises(results.ExtractionResultPayloadMismatchError):
+            results.persist_idempotent_extraction_results([first, second])
+        assert traced == []
+
+        # All four self-managed helpers emit immediately upon commit even if post-commit refresh fails.
+        for label, call in (
+            ("single", lambda: results.persist_extraction_result(base_request)),
+            ("bulk", lambda: results.persist_extraction_results([base_request])),
+            (
+                "inline",
+                lambda: results.persist_inline_validated_extraction_result(
+                    payload_json=inline_payload,
+                    document_id=doc_id,
+                    agent_key="gene",
+                    adapter_key="gene",
+                    tool_name="ask_gene_specialist",
+                    source_kind=CurationExtractionSourceKind.CHAT,
+                    trace_id="trace-1",
+                    user_id="owner-1",
+                ),
+            ),
+            ("idempotent", lambda: results.persist_idempotent_extraction_results([first])),
+        ):
+            traced.clear()
+            refresh_fail_session = _sqlite_session_for_wiring_tests(engine, fail_refresh=True)
+            monkeypatch.setattr(results, "SessionLocal", lambda _s=refresh_fail_session: _s)
+            with pytest.raises(RuntimeError, match="refresh failed"):
+                call()
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-1",
+                    "output_summary": {
+                        "extraction_result_id": str(refresh_fail_session._staged[0].id),
+                        "files_read": FILES,
+                    },
+                }
+            ], f"expected post-commit trace emission for {label}"
+    finally:
+        engine.dispose()

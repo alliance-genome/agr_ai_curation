@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
 import logging
@@ -10,8 +11,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from uuid import UUID
+from weakref import ref
 
 from sqlalchemy import select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import ValidationError
@@ -334,11 +337,15 @@ def persist_extraction_result(
         record = _build_extraction_result_record(request, session=session)
         session.add(record)
         if owns_session:
+            if isinstance(session, Session):
+                session.flush()
+                _defer_trace_files_read(session, record)
             session.commit()
+            session.refresh(record)
         else:
             session.flush()
-        session.refresh(record)
-        _trace_files_read(record)
+            _defer_trace_files_read(session, record)
+            session.refresh(record)
 
         return CurationExtractionPersistenceResponse(
             extraction_result=_record_to_schema(record)
@@ -445,7 +452,6 @@ def persist_inline_validated_extraction_result(
             with session.begin_nested():
                 session.add(record)
                 session.flush()
-            _trace_files_read(record)
         except IntegrityError:
             existing = _load_extraction_result_by_idempotency_key(
                 session,
@@ -461,6 +467,7 @@ def persist_inline_validated_extraction_result(
                 )
             raise
 
+        _defer_trace_files_read(session, record)
         if owns_session:
             session.commit()
 
@@ -503,11 +510,15 @@ def persist_extraction_results(
             records.append(record)
 
         if owns_session:
+            if isinstance(session, Session):
+                session.flush()
+                for record in records:
+                    _defer_trace_files_read(session, record)
             session.commit()
         else:
             session.flush()
-        for record in records:
-            _trace_files_read(record)
+            for record in records:
+                _defer_trace_files_read(session, record)
 
         for record in records:
             session.refresh(record)
@@ -586,14 +597,15 @@ def persist_idempotent_extraction_results(
                 session,
                 idempotency_key,
             )
+            created_new = False
             if authoritative is None:
                 record = _build_extraction_result_record(request, session=session)
                 try:
                     with session.begin_nested():
                         session.add(record)
                         session.flush()
-                    _trace_files_read(record)
                     authoritative = record
+                    created_new = True
                 except IntegrityError:
                     authoritative = _load_extraction_result_by_idempotency_key(
                         session,
@@ -609,6 +621,8 @@ def persist_idempotent_extraction_results(
             )
             _assert_matching_execution_receipt(request.execution_receipt, getattr(authoritative, "execution_receipt", None))
             authoritative_records.append(authoritative)
+            if created_new:
+                _defer_trace_files_read(session, authoritative)
 
         if owns_session:
             session.commit()
@@ -986,16 +1000,222 @@ def _files_read(
     )
 
 
-def _trace_files_read(record: CurationExtractionResultRecordModel) -> None:
+_PENDING_CONNECTION_TRACES_ATTR = "_extraction_files_read_pending_traces"
+_CONNECTION_TRACE_HOOKS_ATTR = "_extraction_files_read_trace_hooks_installed"
+# psycopg2.extensions.TRANSACTION_STATUS_INERROR: COMMIT on an aborted PostgreSQL
+# transaction executes ROLLBACK and returns without raising in psycopg2.
+_PSYCOPG2_TRANSACTION_STATUS_INERROR = 3
+
+
+@dataclass(frozen=True)
+class _FilesReadTracePayload:
+    extraction_result_id: str
+    trace_id: str | None
+    files_read: list[dict[str, Any]]
+
+
+def _files_read_trace_payload(
+    record: CurationExtractionResultRecordModel,
+) -> _FilesReadTracePayload | None:
+    if record.files_read is None:
+        return None
+    return _FilesReadTracePayload(
+        extraction_result_id=str(record.id),
+        trace_id=record.trace_id,
+        files_read=copy.deepcopy(record.files_read),
+    )
+
+
+def _emit_files_read_trace(payload: _FilesReadTracePayload) -> None:
     """A durable trace event naming the files a saved result read (ids and names only)."""
 
-    if record.files_read is None:
+    try:
+        write_extraction_trace_event(
+            event_type="extraction.files_read",
+            trace_id=payload.trace_id,
+            output_summary={
+                "extraction_result_id": payload.extraction_result_id,
+                "files_read": payload.files_read,
+            },
+        )
+    except Exception as exc:
+        try:
+            from src.lib.observability.runtime import (
+                report_runtime_exception,
+                sanitized_runtime_error,
+            )
+
+            report_runtime_exception(
+                sanitized_runtime_error("Failed to emit extraction.files_read trace event"),
+                component="extraction_results",
+                operation="files_read_trace_failed",
+                level="warning",
+                context={"type": type(exc).__name__},
+                fingerprint=["files_read_trace_failed", type(exc).__name__],
+                include_request=False,
+            )
+        except Exception:
+            pass
+        logger.warning(
+            "Failed to emit extraction.files_read trace event (%s)",
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
+
+
+def _is_dbapi_transaction_aborted(connection: Connection) -> bool:
+    try:
+        driver_conn = getattr(connection.connection, "driver_connection", None)
+    except Exception:
+        return False
+    get_status = getattr(driver_conn, "get_transaction_status", None)
+    if callable(get_status):
+        return get_status() == _PSYCOPG2_TRANSACTION_STATUS_INERROR
+    return False
+
+
+def _active_connection_transactions(connection: Connection) -> set[Any]:
+    active: set[Any] = set()
+    nested = connection.get_nested_transaction()
+    while nested is not None:
+        active.add(nested)
+        nested = getattr(nested, "_previous_nested", None)
+    root = connection.get_transaction()
+    if root is not None:
+        active.add(root)
+    return active
+
+
+def _find_savepoint_and_inners(
+    connection: Connection,
+    savepoint_name: str,
+) -> tuple[Any | None, set[Any]]:
+    inners: list[Any] = []
+    nested = connection.get_nested_transaction()
+    while nested is not None:
+        inners.append(nested)
+        if getattr(nested, "_savepoint", None) == savepoint_name:
+            return nested, set(inners)
+        nested = getattr(nested, "_previous_nested", None)
+    return None, set()
+
+
+def _discard_pending_connection_traces(
+    connection: Connection,
+    transactions: set[Any],
+) -> None:
+    pending = getattr(connection, _PENDING_CONNECTION_TRACES_ATTR, None)
+    if not pending:
         return
-    write_extraction_trace_event(
-        event_type="extraction.files_read",
-        trace_id=record.trace_id,
-        output_summary={"extraction_result_id": str(record.id), "files_read": record.files_read},
+    remaining = [
+        (entry_tx_ref, payload)
+        for entry_tx_ref, payload in pending
+        if (entry_tx := entry_tx_ref()) is not None and entry_tx not in transactions
+    ]
+    setattr(connection, _PENDING_CONNECTION_TRACES_ATTR, remaining)
+
+
+def _ensure_connection_files_read_trace_hooks(connection: Connection) -> None:
+    if getattr(connection, _CONNECTION_TRACE_HOOKS_ATTR, False):
+        return
+    setattr(connection, _CONNECTION_TRACE_HOOKS_ATTR, True)
+    setattr(connection, _PENDING_CONNECTION_TRACES_ATTR, [])
+
+    conn_ref = ref(connection)
+    conn_cls = type(connection)
+    orig_commit_impl = conn_cls._commit_impl
+    orig_rollback_impl = conn_cls._rollback_impl
+    orig_release_savepoint_impl = conn_cls._release_savepoint_impl
+    orig_rollback_to_savepoint_impl = conn_cls._rollback_to_savepoint_impl
+
+    def _wrapped_commit_impl() -> None:
+        conn = conn_ref()
+        if conn is None:
+            return
+        active = _active_connection_transactions(conn)
+        aborted = _is_dbapi_transaction_aborted(conn)
+        try:
+            orig_commit_impl(conn)
+        except BaseException:
+            _discard_pending_connection_traces(conn, active)
+            raise
+        pending = getattr(conn, _PENDING_CONNECTION_TRACES_ATTR, None) or []
+        setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, [])
+        if aborted:
+            return
+        for entry_tx_ref, payload in pending:
+            if entry_tx_ref() in active:
+                _emit_files_read_trace(payload)
+
+    def _wrapped_rollback_impl() -> None:
+        conn = conn_ref()
+        if conn is None:
+            return
+        try:
+            orig_rollback_impl(conn)
+        finally:
+            setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, [])
+
+    def _wrapped_release_savepoint_impl(name: str) -> None:
+        conn = conn_ref()
+        if conn is None:
+            return
+        target, promoted = _find_savepoint_and_inners(conn, name)
+        parent = (
+            getattr(target, "_previous_nested", None) or conn.get_transaction()
+            if target is not None
+            else None
+        )
+        orig_release_savepoint_impl(conn, name)
+        if target is not None and parent is not None:
+            pending = getattr(conn, _PENDING_CONNECTION_TRACES_ATTR, None)
+            if pending:
+                parent_ref = ref(parent)
+                updated = []
+                for entry_tx_ref, payload in pending:
+                    entry_tx = entry_tx_ref()
+                    if entry_tx is None:
+                        continue
+                    updated.append((parent_ref if entry_tx in promoted else entry_tx_ref, payload))
+                setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, updated)
+
+    def _wrapped_rollback_to_savepoint_impl(name: str) -> None:
+        conn = conn_ref()
+        if conn is None:
+            return
+        target, dropped = _find_savepoint_and_inners(conn, name)
+        try:
+            orig_rollback_to_savepoint_impl(conn, name)
+        finally:
+            if target is not None:
+                _discard_pending_connection_traces(conn, dropped)
+
+    connection._commit_impl = _wrapped_commit_impl
+    connection._rollback_impl = _wrapped_rollback_impl
+    connection._release_savepoint_impl = _wrapped_release_savepoint_impl
+    connection._rollback_to_savepoint_impl = _wrapped_rollback_to_savepoint_impl
+
+
+def _defer_trace_files_read(
+    session: Session,
+    record: CurationExtractionResultRecordModel,
+) -> None:
+    """Queue ``extraction.files_read`` on the owning DB connection until its root commits."""
+
+    payload = _files_read_trace_payload(record)
+    if payload is None or not isinstance(session, Session):
+        return
+
+    connection = session.connection(
+        bind_arguments={"mapper": CurationExtractionResultRecordModel}
     )
+    transaction = connection.get_nested_transaction() or connection.get_transaction()
+    if transaction is None:
+        return
+
+    _ensure_connection_files_read_trace_hooks(connection)
+    pending = getattr(connection, _PENDING_CONNECTION_TRACES_ATTR)
+    pending.append((ref(transaction), payload))
 
 
 def _build_extraction_result_record(

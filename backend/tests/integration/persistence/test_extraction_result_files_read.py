@@ -20,9 +20,12 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
 
+from src.lib.curation_workspace import extraction_results as extraction_results_module
 from src.lib.curation_workspace.extraction_results import (
     _record_to_schema,
     persist_extraction_result,
+    persist_extraction_results,
+    persist_inline_validated_extraction_result,
 )
 from src.lib.curation_workspace.models import CurationExtractionResultRecord as ExtractionResultModel
 from src.lib.document_cleanup import cleanup_document_curation_dependencies
@@ -443,3 +446,228 @@ def test_the_migration_adds_a_nullable_column_and_refuses_downgrade(historical_m
 
     with pytest.raises(RuntimeError, match="forward-only"):
         command.downgrade(_config(), PREVIOUS_HEAD)
+
+
+def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_saves(
+    paper,
+    monkeypatch,
+):
+    from src.lib.validation_history import runtime as validation_runtime
+
+    document_id, file_ids = paper
+    owner, run_id = f"owner-{uuid4()}", str(uuid4())
+    scope = HistoryScope(owner, run_id, str(uuid4()), "extractor", "x/", "chat-a")
+    _read(document_id, scope, [_shown(file_ids["paper.pdf"], "paper.pdf", "main")])
+
+    traced = []
+    monkeypatch.setattr(
+        extraction_results_module,
+        "write_extraction_trace_event",
+        lambda **kwargs: traced.append(kwargs),
+    )
+    monkeypatch.setattr(validation_runtime, "require_captured_envelope", lambda *_args, **_kwargs: None)
+
+    expected_files = [_saved(file_ids["paper.pdf"], "paper.pdf", "main")]
+    req = _request(document_id, owner, run_id, invocation_id=scope.invocation_id)
+
+    # Caller-owned single and bulk flushes emit nothing on rollback.
+    with SessionLocal() as db:
+        persist_extraction_result(req, db=db)
+        persist_extraction_results([req], db=db)
+        assert traced == []
+        db.rollback()
+        assert traced == []
+
+    # Caller-owned savepoint rollback drops only the savepoint's trace event; outer commit emits the outer save.
+    with SessionLocal() as db:
+        outer_saved = persist_extraction_result(req, db=db).extraction_result
+        try:
+            with db.begin_nested():
+                persist_extraction_results([req], db=db)
+                raise RuntimeError("abort nested save")
+        except RuntimeError:
+            pass
+        assert traced == []
+        db.commit()
+
+    assert traced == [
+        {
+            "event_type": "extraction.files_read",
+            "trace_id": run_id,
+            "output_summary": {
+                "extraction_result_id": outer_saved.extraction_result_id,
+                "files_read": expected_files,
+            },
+        }
+    ]
+    traced.clear()
+
+    # Inline persistence defers until outer commit and skips duplicate trace on idempotent reload.
+    inline_payload = {
+        "envelope_id": f"inline:{uuid4()}",
+        "domain_pack_id": "gene",
+        "domain_pack_version": "0.1.0",
+        "status": "extracted",
+        "extracted_objects": [
+            {
+                "object_type": "gene_mention_evidence",
+                "pending_ref_id": "gene-notch",
+                "payload": {
+                    "mention": "notch",
+                    "gene_symbol": None,
+                    "primary_external_id": None,
+                    "taxon": None,
+                    "resolution_state": "unresolved",
+                    "lookup_outcome": "not_validated",
+                    "validator_explanation": "Not validated yet.",
+                },
+                "evidence_record_ids": [],
+            }
+        ],
+        "validation_findings": [],
+        "history": [],
+        "metadata": {"validation_history": {"artifact_id": f"art-{uuid4()}", "session_id": run_id}},
+    }
+
+    with SessionLocal() as db:
+        persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        assert traced == []
+        db.rollback()
+        assert traced == []
+
+        committed_inline = persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        assert committed_inline.created_new is True
+        assert traced == []
+        db.commit()
+
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": run_id,
+                "output_summary": {
+                    "extraction_result_id": committed_inline.extraction_result_id,
+                    "files_read": expected_files,
+                },
+            }
+        ]
+        traced.clear()
+
+        reloaded = persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        db.commit()
+        assert reloaded.created_new is False
+        assert reloaded.extraction_result_id == committed_inline.extraction_result_id
+        assert traced == []
+
+    # Sessions joined into an external connection transaction defer until the external connection commits.
+    from sqlalchemy.orm import Session as OrmSession
+    from src.models.sql.database import engine
+
+    for join_mode in ("conditional_savepoint", "create_savepoint"):
+        traced.clear()
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, expire_on_commit=False, join_transaction_mode=join_mode) as joined_db:
+                persist_extraction_result(req, db=joined_db)
+                joined_db.commit()
+                assert traced == []
+            ext_tx.rollback()
+            assert traced == []
+
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, expire_on_commit=False, join_transaction_mode=join_mode) as joined_db:
+                joined_saved = persist_extraction_result(req, db=joined_db).extraction_result
+                joined_db.commit()
+                assert traced == []
+            ext_tx.commit()
+
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": run_id,
+                "output_summary": {
+                    "extraction_result_id": joined_saved.extraction_result_id,
+                    "files_read": expected_files,
+                },
+            }
+        ]
+
+    # Self-managed save under expire_on_commit=True snapshots before commit and emits even if refresh fails.
+    from sqlalchemy.orm import sessionmaker as sa_sessionmaker
+
+    traced.clear()
+    expiring_session_factory = sa_sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=True,
+    )
+
+    def _expiring_session_with_failing_refresh():
+        real_session = expiring_session_factory()
+        real_session.refresh = lambda _record: (_ for _ in ()).throw(
+            RuntimeError("refresh failed after commit")
+        )
+        return real_session
+
+    monkeypatch.setattr(
+        extraction_results_module,
+        "SessionLocal",
+        _expiring_session_with_failing_refresh,
+    )
+    with pytest.raises(RuntimeError, match="refresh failed after commit"):
+        persist_extraction_result(req)
+    assert len(traced) == 1
+    assert traced[0]["event_type"] == "extraction.files_read"
+    assert traced[0]["trace_id"] == run_id
+    assert traced[0]["output_summary"]["files_read"] == expected_files
+
+    # Aborted PostgreSQL transaction committed without rollback: PostgreSQL rolls back while
+    # psycopg2 returns normally — row must be absent and zero trace events may be emitted.
+    from sqlalchemy.exc import SQLAlchemyError
+
+    traced.clear()
+    aborted_id = None
+    with SessionLocal() as db:
+        aborted_saved = persist_extraction_result(req, db=db).extraction_result
+        aborted_id = aborted_saved.extraction_result_id
+        with pytest.raises(SQLAlchemyError):
+            db.execute(text("SELECT 1 / 0"))
+        db.commit()
+
+    assert traced == []
+    with SessionLocal() as verify_db:
+        assert verify_db.get(ExtractionResultModel, aborted_id) is None

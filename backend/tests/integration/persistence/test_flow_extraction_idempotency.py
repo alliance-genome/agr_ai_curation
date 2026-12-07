@@ -226,3 +226,229 @@ def test_flow_persistence_concurrent_writers_converge_without_losing_outer_work(
             )
         )
         verification_session.commit()
+
+
+def test_flow_persistence_defers_files_read_events_until_outer_commit_and_skips_retries(
+    monkeypatch,
+):
+    files_read = [
+        {
+            "file_id": "file-1",
+            "file_name": "paper.pdf",
+            "role": "main",
+            "converted_artifact_id": None,
+            "converted_artifact_sha256": None,
+            "removed": False,
+        }
+    ]
+    traced = []
+    monkeypatch.setattr(
+        extraction_results_module,
+        "files_read_for_result",
+        lambda *_args, **_kwargs: files_read,
+    )
+    monkeypatch.setattr(
+        extraction_results_module,
+        "read_pending_keys_for_result",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        extraction_results_module,
+        "read_supplement_pending_keys_for_files",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        extraction_results_module,
+        "write_extraction_trace_event",
+        lambda **kwargs: traced.append(kwargs),
+    )
+
+    with SessionLocal() as setup_session:
+        owner_id = ensure_test_pdf_owner(
+            setup_session,
+            auth_sub="test_pdf_owner_flow_idempotency_files_read",
+        )
+        source_document = _document(title="FLOW files_read source", user_id=owner_id)
+        setup_session.add(source_document)
+        setup_session.commit()
+
+    def _payload(mention: str, step_suffix: str) -> dict:
+        return {
+            "envelope_id": f"flow:flow-run-1:{step_suffix}",
+            "domain_pack_id": "gene",
+            "domain_pack_version": "0.1.0",
+            "status": "extracted",
+            "extracted_objects": [
+                {
+                    "object_type": "gene_mention_evidence",
+                    "pending_ref_id": f"gene-{mention}",
+                    "payload": {
+                        "mention": mention,
+                        "gene_symbol": None,
+                        "primary_external_id": None,
+                        "taxon": None,
+                        "resolution_state": "unresolved",
+                        "lookup_outcome": "not_validated",
+                        "validator_explanation": "Not validated yet.",
+                    },
+                    "evidence_record_ids": [],
+                }
+            ],
+            "validation_findings": [],
+            "history": [],
+            "metadata": {},
+        }
+
+    req_a = _request(
+        document_id=str(source_document.id),
+        payload=_payload("notch", "step-a"),
+    ).model_copy(
+        update={
+            "idempotency_key": f"flow-extraction:files-read-a:{uuid4()}",
+            "trace_id": "trace-flow-files-read",
+        }
+    )
+    existing_b_payload = _payload("wingless", "step-b")
+    req_b_existing = _request(
+        document_id=str(source_document.id),
+        payload=existing_b_payload,
+    ).model_copy(
+        update={
+            "idempotency_key": f"flow-extraction:files-read-b:{uuid4()}",
+            "trace_id": "trace-flow-files-read",
+        }
+    )
+    conflict_b_payload = _payload("hedgehog", "step-b")
+    req_b_conflict = req_b_existing.model_copy(
+        update={
+            "payload_json": conflict_b_payload,
+            "payload_hash": canonical_extraction_payload_hash(conflict_b_payload),
+        }
+    )
+
+    try:
+        # Seed existing row B and verify its commit emits once.
+        seeded_b = persist_idempotent_extraction_results([req_b_existing])[0].extraction_result
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": "trace-flow-files-read",
+                "output_summary": {
+                    "extraction_result_id": seeded_b.extraction_result_id,
+                    "files_read": files_read,
+                },
+            }
+        ]
+        traced.clear()
+
+        # 1) Self-managed batch: A inserts in a savepoint, B conflicts -> outer rollback, zero events.
+        with pytest.raises(ExtractionResultPayloadMismatchError):
+            persist_idempotent_extraction_results([req_a, req_b_conflict])
+        assert traced == []
+
+        # 2) Caller-owned batch: A inserts in a savepoint, B conflicts -> caller rollback, zero events.
+        with SessionLocal() as session:
+            with pytest.raises(ExtractionResultPayloadMismatchError):
+                persist_idempotent_extraction_results([req_a, req_b_conflict], db=session)
+            assert traced == []
+            session.rollback()
+            assert traced == []
+
+            # 3) Caller-owned valid batch rolled back before commit -> zero events.
+            persist_idempotent_extraction_results([req_a, req_b_existing], db=session)
+            assert traced == []
+            session.rollback()
+            assert traced == []
+
+            # 4) Successful retry on the same reused session: emits only after commit and only for newly created A.
+            retried = persist_idempotent_extraction_results([req_a, req_b_existing], db=session)
+            assert traced == []
+            session.commit()
+
+            saved_a_id = retried[0].extraction_result.extraction_result_id
+            assert retried[1].extraction_result.extraction_result_id == seeded_b.extraction_result_id
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-flow-files-read",
+                    "output_summary": {
+                        "extraction_result_id": saved_a_id,
+                        "files_read": files_read,
+                    },
+                }
+            ]
+
+            # 5) Re-running an already-committed idempotent batch emits no duplicate events.
+            traced.clear()
+            persist_idempotent_extraction_results([req_a, req_b_existing], db=session)
+            session.commit()
+            assert traced == []
+
+        persist_idempotent_extraction_results([req_a, req_b_existing])
+        assert traced == []
+
+        # 6) Failed post-commit refresh on a self-managed idempotent save still emits once across call + retry.
+        req_c = _request(
+            document_id=str(source_document.id),
+            payload=_payload("decapentaplegic", "step-c"),
+        ).model_copy(
+            update={
+                "idempotency_key": f"flow-extraction:files-read-c:{uuid4()}",
+                "trace_id": "trace-flow-files-read",
+            }
+        )
+        try:
+            original_session_local = extraction_results_module.SessionLocal
+
+            def _session_with_failing_refresh():
+                real_session = original_session_local()
+                real_session.refresh = lambda _record: (_ for _ in ()).throw(
+                    RuntimeError("post-commit refresh failed")
+                )
+                return real_session
+
+            monkeypatch.setattr(
+                extraction_results_module,
+                "SessionLocal",
+                _session_with_failing_refresh,
+            )
+            with pytest.raises(RuntimeError, match="post-commit refresh failed"):
+                persist_idempotent_extraction_results([req_c])
+
+            monkeypatch.setattr(
+                extraction_results_module,
+                "SessionLocal",
+                original_session_local,
+            )
+            retried_c = persist_idempotent_extraction_results([req_c])[0].extraction_result
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-flow-files-read",
+                    "output_summary": {
+                        "extraction_result_id": retried_c.extraction_result_id,
+                        "files_read": files_read,
+                    },
+                }
+            ]
+        finally:
+            with SessionLocal() as cleanup_c:
+                cleanup_c.execute(
+                    delete(ExtractionResultModel).where(
+                        ExtractionResultModel.idempotency_key == req_c.idempotency_key
+                    )
+                )
+                cleanup_c.commit()
+    finally:
+        with SessionLocal() as cleanup_session:
+            cleanup_session.execute(
+                delete(ExtractionResultModel).where(
+                    ExtractionResultModel.idempotency_key.in_(
+                        [req_a.idempotency_key, req_b_existing.idempotency_key]
+                    )
+                )
+            )
+            cleanup_session.execute(
+                delete(PDFDocument).where(PDFDocument.id == source_document.id)
+            )
+            cleanup_session.commit()
