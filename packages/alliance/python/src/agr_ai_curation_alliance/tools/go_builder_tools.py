@@ -53,6 +53,7 @@ from agr_ai_curation_alliance.domain_packs.go.values import (
 
 from .agr_curation import (
     AgrQueryResult,
+    JsonPatchValue,
     _BUILDER_LIST_DEFAULT_LIMIT,
     _builder_candidate_list,
     _builder_finalization_summary,
@@ -60,6 +61,8 @@ from .agr_curation import (
     _ok,
     _search_builder_candidates,
     get_builder_patch_max_updates,
+    patch_update_argument,
+    patch_updates_for_trace,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -291,7 +294,7 @@ class GOStageInput(_StrictToolModel):
 
 class GOPatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
-    value: Any = None
+    value: JsonPatchValue = None
     evidence_record_ids: Optional[List[StrictStr]] = None
 
     @field_validator("field_path")
@@ -654,7 +657,7 @@ _RESOLVABLE_PATCH_FIELDS = frozenset(
 def _patch_go_recommendation_impl(
     candidate_id: str,
     updates: Annotated[
-        List[Mapping[str, Any]],
+        List[Annotated[Mapping[str, Any], patch_update_argument(GOPatchUpdateInput)]],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:
@@ -674,7 +677,7 @@ def _patch_go_recommendation_impl(
     attempted_query = _attempt_query(
         "patch_go_recommendation",
         candidate_id=candidate_id,
-        updates=list(updates or []),
+        updates=patch_updates_for_trace(updates),
     )
     _emit_go_builder_event(
         "go_builder.patch_requested", action="patch", input_summary=attempted_query
