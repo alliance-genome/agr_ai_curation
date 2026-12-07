@@ -985,7 +985,8 @@ report as warnings with operation `provider_cleanup_failed`. Both use fixed,
 chain-free exceptions and the runtime facade bounds the exception class in
 context. Companion warnings skip log-event promotion. Cleanup and reporting
 failures preserve the lookup result. Not-found and access-denied outcomes
-produce no lookup event.
+produce no lookup event. All three reference failure events omit the framework
+request because its URL can contain a private document or session UUID.
 
 Both file-listing routes report unexpected provider-acquisition and listing
 errors under component `document_file_listing` and operation
