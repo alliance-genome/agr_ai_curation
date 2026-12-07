@@ -26,6 +26,12 @@ reference and fingerprint. The copied extraction step and its saved automatic
 checks use the new profile fingerprint. Earlier versions keep their immutable
 pins when a curator imports an updated flow.
 
+On first and repeat imports, the resolver checks execution permission for the
+saved step tools selected for the curator's active groups. A custom validator's
+selected tools must also satisfy the installed package's validator-role policy.
+If either check fails, the resolver returns `step_unavailable` and preserves
+any previously imported version.
+
 Before committing private dependencies, the resolver checks every imported
 snapshot and the actual revision it will activate as each agent's head against
 its model catalog, supported reasoning options, and registered output schemas.

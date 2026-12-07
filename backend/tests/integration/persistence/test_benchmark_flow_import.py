@@ -492,10 +492,9 @@ def _validator_revision(db, validator, *, groups=(), tools=(), temperature=0.0):
                                      expected_revision_id=validator.execution_revision_id)
 
 
-def _mapped_contract(db, validator=None, *, groups=()):
+def _mapped_contract(db, validator=None, *, groups=(), binding_id="allele_mention_reference_validation"):
     from src.lib.agent_studio.profile_mapping_service import capability_catalog
 
-    binding_id = "allele_mention_reference_validation"
     if validator is not None:
         binding_id += f"--custom--{validator.execution_revision_id}"
     capability = next(cap for cap in capability_catalog(db=db, user_id=1, active_group_ids=groups)
@@ -641,17 +640,36 @@ def test_custom_validator_closure_import_and_history(resolver, signed_import, mo
     assert built.execution_receipt == frozen_stage.execution_receipt.model_dump(mode="json")
 
 
+def _declare_packaged_binding(monkeypatch, binding_id):
+    from src.lib.flows import validation_attachments
+
+    registries = validation_attachments.domain_pack_validation_registries()
+    registry, binding = next(
+        (registry, binding) for registry in registries.values() for binding in registry.bindings
+        if binding.binding_id == "allele_mention_reference_validation"
+    )
+    declared = replace(binding, binding_id=binding_id, raw={**binding.raw, "binding_id": binding_id})
+    registries[registry.domain_pack.pack_id] = replace(registry, bindings=(*registry.bindings, declared))
+    monkeypatch.setattr(validation_attachments, "_domain_pack_validation_registries", lambda: registries)
+
+
 @pytest.mark.usefixtures("builder_policies")
-def test_packaged_validator_import_preserves_capability_identity(resolver, committed_import):
+@pytest.mark.parametrize("binding_id", [
+    "allele_mention_reference_validation", "lookup--custom--review",
+    "lookup--custom--00000000-0000-4000-8000-000000000001",
+])
+def test_packaged_validator_import_preserves_capability_identity(resolver, committed_import, monkeypatch, binding_id):
     from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
 
     db = resolver
+    if binding_id != "allele_mention_reference_validation":
+        _declare_packaged_binding(monkeypatch, binding_id)
     template = get_agent_definition_for_package("agr.alliance", "allele_validation")
     assert template is not None
     db.add(Agent(agent_key=canonical_system_agent_key(template), visibility="system", name=template.name,
                  instructions="Packaged validator", model_id="gpt-6.1-sol", output_schema_key=template.output_schema))
     db.flush()
-    contract = _mapped_contract(db)
+    contract = _mapped_contract(db, binding_id=binding_id)
     finder = _mapped_finder(db, "Finder", contract)
     source = make_flow(db, [(finder, head(db, finder))])
     checked = exported(db, source)
@@ -681,28 +699,33 @@ def test_shared_validator_must_be_accessible_to_exporting_curator(resolver):
     assert list(checked.validators) == [pin.id]
 
 
-@pytest.mark.usefixtures("builder_policies")
-@pytest.mark.parametrize("failure,expected", [
-    ("missing", (400, "invalid_bundle")),
-    ("source_fingerprint", (200, "cannot_run")),
-    ("group_denied", (200, "step_unavailable")),
-    ("tool_denied", (200, "step_unavailable")),
-    ("tool_revoked_after_import", (200, "step_unavailable")),
+@pytest.mark.parametrize("failure,repeat,expected", [
+    ("missing", False, (400, "invalid_bundle")),
+    ("source_fingerprint", False, (200, "cannot_run")),
+    ("group_denied", False, (200, "step_unavailable")),
+    ("group_denied_with_packaged_collision", False, (200, "step_unavailable")),
+    ("tool_denied", False, (200, "step_unavailable")),
+    ("tool_denied", True, (200, "step_unavailable")),
+    ("direct_tool_denied", False, (200, "step_unavailable")),
+    ("direct_tool_denied", True, (200, "step_unavailable")),
+    ("validator_role_denied", False, (200, "step_unavailable")),
+    ("validator_role_denied", True, (200, "step_unavailable")),
 ])
 def test_custom_validator_import_refusal_leaves_no_dependencies(
-    resolver, signed_import, failure, expected,
+    resolver, signed_import, builder_policies, monkeypatch, failure, repeat, expected,  # noqa: F811
 ):
+    from src.lib.packages import tool_roles
     from src.models.sql.profile_validator_capability import (
         ProfileValidatorCapability, ProfileValidatorCapabilityReference,
     )
 
     db = resolver
     post, commits = signed_import
-    groups = ("FB",) if failure == "group_denied" else ()
+    groups = ("FB",) if failure in {"group_denied", "group_denied_with_packaged_collision"} else ()
     validator = make_agent(db, "Private validator")
     tools = []
     policy = None
-    if failure in {"tool_denied", "tool_revoked_after_import"}:
+    if failure in {"tool_denied", "validator_role_denied"}:
         from src.models.sql.tool_policy import ToolPolicy
         policy = ToolPolicy(tool_key="agr_curation_query", display_name="Query", category="Test",
                             allow_attach=True, allow_execute=True, curator_visible=True)
@@ -713,11 +736,25 @@ def test_custom_validator_import_refusal_leaves_no_dependencies(
     flow = make_flow(db, [(finder, head(db, finder))])
     bundle = exported(db, flow, groups=groups).bundle.model_dump(mode="json")
     previous_flow = None
-    if failure == "tool_revoked_after_import":
+    if repeat:
         imported = post(bundle).json()
         assert imported["outcome"] == "imported"
         previous_flow = imported["flow_id"]
-    if policy is not None:
+    if failure == "group_denied_with_packaged_collision":
+        # Even an available packaged capability at the destination key cannot stand in for a denied pin.
+        revision_id = derived_id("agent_revision", validator.execution_revision_id,
+                                 export_issuer=ISSUER, importer_sub="sub-1")
+        _declare_packaged_binding(monkeypatch, f"allele_mention_reference_validation--custom--{revision_id}")
+    elif failure == "direct_tool_denied":
+        step_tools = head(db, finder).snapshot["tool_ids"]
+        policy = next(policy for policy in builder_policies if policy.tool_key in step_tools)
+        policy.allow_execute = False
+    elif failure == "validator_role_denied":
+        [tool] = tools
+        metadata = tool_roles.tool_metadata_by_name()
+        restricted = {**metadata, tool: {**metadata[tool], "paper_source": True}}
+        monkeypatch.setattr(tool_roles, "tool_metadata_by_name", lambda: restricted)
+    elif policy is not None:
         policy.allow_execute = False
         db.flush()
         assert evaluate(db, flow).reason == "step_unavailable"
@@ -744,6 +781,7 @@ def test_custom_validator_import_refusal_leaves_no_dependencies(
     else:
         result = response.json()
         assert (result["outcome"], result["reason"], result["flow_id"]) == ("refused", expected[1], previous_flow)
+        assert result["version"] == (1 if previous_flow else None)
     assert validator.name not in response.text and str(validator.id) not in response.text
     assert not commits
     assert [count(db, model) for model in models] == before

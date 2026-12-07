@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.lib.agent_studio.catalog_service import SavedToolUnavailable, authorized_revision_tool_ids
 from src.lib.agent_studio.custom_agent_service import custom_agent_name_exists, make_custom_agent_id
 from src.lib.agent_studio.custom_profile_validators import (custom_validator_ref, pinned_validator_capability,
                                                             split_custom_validator_ref)
@@ -158,6 +159,10 @@ def _authorize_imported_steps(db: Session, ctx: ImportContext, checked: CheckedB
                 _derived(ctx, "agent_revision", revision_id), ctx.user_id, active_group_ids=ctx.groups)
         except ExecutionRevisionNotFoundError:
             raise ImportRefused("step_unavailable", "execution revision access") from None
+        try:
+            authorized_revision_tool_ids(db, saved, ctx.groups)
+        except SavedToolUnavailable:
+            raise ImportRefused("step_unavailable", "execution revision tools") from None
         pin = saved.output_contract.generic_profile_ref
         if check_mappings and pin is not None:
             row = db.get(ProfileRevision, pin.profile_revision_id)
@@ -185,7 +190,7 @@ def _remap_profile_mappings(db: Session, ctx: ImportContext, contract: GenericPr
     for mapping, base_ref, revision_id, local_ref in custom:
         base = by_ref.get(canonical_json(base_ref.model_dump()))
         local = by_ref.get(canonical_json(local_ref.model_dump()))
-        if base is None or local is None or not local.available:
+        if base is None or local is None or not local.available or "custom_validator" not in local.binding.raw:
             raise ImportRefused("step_unavailable", "validator revision unavailable")
         agent, revision = checked.validators[revision_id]
         source = pinned_validator_capability(base, agent_id=agent.source_agent_id,

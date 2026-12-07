@@ -16,10 +16,24 @@ CUSTOM_BINDING_SEPARATOR = "--custom--"
 
 
 def split_custom_validator_ref(ref: ValidatorCapabilityRef) -> tuple[ValidatorCapabilityRef, UUID] | None:
+    """A declared package binding keeps its full identity, including any separators."""
     base, separator, suffix = ref.binding_id.rpartition(CUSTOM_BINDING_SEPARATOR)
     if not separator:
         return None
-    return ref.model_copy(update={"binding_id": base}), UUID(suffix)
+    try:
+        revision_id = UUID(suffix)
+    except ValueError:
+        return None  # Custom references always end in a revision UUID.
+    from src.lib.flows.validation_attachments import domain_pack_validation_registries
+
+    registry = domain_pack_validation_registries().get(ref.domain_pack_id)
+    if registry is not None:
+        pack = registry.domain_pack
+        if ((pack.package_id, pack.package_version, pack.version)
+                == (ref.package_id, ref.package_version, ref.domain_pack_version)
+                and any(binding.binding_id == ref.binding_id for binding in registry.bindings)):
+            return None
+    return ref.model_copy(update={"binding_id": base}), revision_id
 
 
 def custom_validator_ref(base: ValidatorCapabilityRef, revision_id: UUID) -> ValidatorCapabilityRef:
@@ -40,6 +54,7 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
     from src.lib.agent_studio.custom_agent_service import list_custom_agents_visible_to_user
     from src.lib.agent_studio.execution_revision_service import get_execution_revision, ExecutionRevisionNotFoundError
     from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
+    from src.lib.packages.tool_roles import forbidden_tools_on_validator
     from src.models.sql.agent import Agent
     from src.models.sql.agent_execution_revision import AgentExecutionRevision
     from src.models.sql.database import SessionLocal
@@ -55,10 +70,7 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                       if agent.execution_revision_id is not None}
         # Previously saved pins stay exact even after the custom head advances.
         for ref in references:
-            try:
-                parts = split_custom_validator_ref(ref)
-            except ValueError:
-                continue
+            parts = split_custom_validator_ref(ref)
             if parts is None:
                 continue
             revision_id = parts[1]
@@ -79,7 +91,8 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                 continue
             try:
                 tools = authorized_revision_tool_ids(session, saved, list(active_group_ids))
-                tools_available = all(has_tool_binding(tool) for tool in tools)
+                tools_available = (not forbidden_tools_on_validator(tools, validator_role=True)
+                                   and all(has_tool_binding(tool) for tool in tools))
             except SavedToolUnavailable:
                 tools_available = False
             agent = session.get(Agent, agent_id)

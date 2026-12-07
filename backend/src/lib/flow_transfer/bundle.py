@@ -209,10 +209,7 @@ def check_bundle(bundle_json: dict[str, Any]) -> CheckedBundle:
                 or ref.profile_id != profile.source_profile_id or ref.revision != revision.revision):
             raise InvalidBundle("profile identity")
         for mapping in parsed.validator_mappings:
-            try:
-                parts = split_custom_validator_ref(mapping.capability_ref)
-            except ValueError:
-                raise InvalidBundle("validator reference") from None
+            parts = split_custom_validator_ref(mapping.capability_ref)
             if parts is not None:
                 _, validator_id = parts
                 if validator_id not in snapshots or snapshots[validator_id].output_contract.output_mode != "domain":

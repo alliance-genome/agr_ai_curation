@@ -32,13 +32,13 @@ def test_profile_mapping_requires_exact_custom_revision_and_packaged_binding_nee
     saved = AgentExecutionSnapshot.model_validate(snapshot_data(output_contract={
         "output_state": "structured_extraction", "output_mode": "domain", "output_schema_key": "ValidatorResult"}))
     revision.update(snapshot=saved.model_dump(mode="json"), fingerprint=saved.fingerprint())
-    ref = {"binding_id": "lookup", "package_id": "example", "package_version": "1",
+    ref = {"binding_id": "lookup--custom--review", "package_id": "example", "package_version": "1",
            "domain_pack_id": "example", "domain_pack_version": "1"}
     mapping = {"mapping_id": "check", "capability_ref": ref, "capability_fingerprint": "sha256:" + "a" * 64,
                "inputs": {}, "outputs": {}, "policy": {"unresolved": "error", "blocks_readiness": True}}
     contract = {**PROFILE_CONTRACT, "validator_mappings": [mapping]}
     assert not check_bundle(make_bundle(with_profile=True, profile_contract=contract)).validators
-    ref["binding_id"] = f"lookup--custom--{revision['source_revision_id']}"
+    ref["binding_id"] += f"--custom--{revision['source_revision_id']}"
     raw = make_bundle(with_profile=True, profile_contract=contract)
     with pytest.raises(InvalidBundle, match="validator revision"):
         check_bundle(raw)
