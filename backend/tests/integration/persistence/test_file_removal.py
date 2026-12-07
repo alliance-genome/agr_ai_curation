@@ -436,9 +436,32 @@ async def test_a_leftover_range_never_meets_a_later_add_and_a_re_add_waits_for_t
     await _remove(paper, supplement.id)
     monkeypatch.setattr(chunk_reads, "delete_chunk_range", real_delete)
     assert _indexes(index, str(paper)) == [0, 1, 2, *leftover]  # the range is still there
+    from click.testing import CliRunner
+    import json
+    from src.lib.weaviate_client import cli as weaviate_cli
     from src.lib.weaviate_client.documents import re_embed_document
 
     assert (await re_embed_document(str(paper), TEST_USER_ID))["total_chunks"] == 3  # readable pieces only
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
+
+    def _invoke_cli_preview(*extra_args: str):
+        return CliRunner().invoke(
+            weaviate_cli.cli,
+            ["get-document", str(paper), "--user-id", TEST_USER_ID, *extra_args],
+        )
+
+    text_preview = await asyncio.to_thread(_invoke_cli_preview, "--show-chunks")
+    assert text_preview.exit_code == 0, text_preview.output
+    assert "Chunk Preview (first 3 chunks):" in text_preview.output
+    assert "Piece 0 text." in text_preview.output
+    assert "Made_up_S20" not in text_preview.output
+    assert "Made-up rows" not in text_preview.output
+
+    json_preview = await asyncio.to_thread(_invoke_cli_preview, "--output-format", "json")
+    assert json_preview.exit_code == 0, json_preview.output
+    json_payload = json.loads(json_preview.output)
+    assert [chunk["chunk_index"] for chunk in json_payload["chunks"]] == [0, 1, 2]
+    assert all("Made_up_S20" not in (chunk.get("content") or "") for chunk in json_payload["chunks"])
 
     # The same provider file cannot come back while its removed row lingers.
     with pytest.raises(FileRemovalUnfinished):
@@ -456,6 +479,18 @@ async def test_a_leftover_range_never_meets_a_later_add_and_a_re_add_waits_for_t
     assert [(f.chunk_index_start, f.chunk_index_end) for f in readable.files] == [
         (0, 2), (other.chunk_index_start, other.chunk_index_end),
     ]
+    expected_multi = [0, 1, 2, *range(other.chunk_index_start, other.chunk_index_end + 1)]
+    multi_text = await asyncio.to_thread(_invoke_cli_preview, "--show-chunks")
+    assert multi_text.exit_code == 0, multi_text.output
+    assert f"Chunk Preview (first {len(expected_multi)} chunks):" in multi_text.output
+    assert "Made_up_S40" in multi_text.output
+    assert "Made_up_S20" not in multi_text.output
+
+    multi_json = await asyncio.to_thread(_invoke_cli_preview, "--output-format", "json")
+    assert multi_json.exit_code == 0, multi_json.output
+    multi_payload = json.loads(multi_json.output)
+    assert [chunk["chunk_index"] for chunk in multi_payload["chunks"]] == expected_multi
+    assert all("Made_up_S20" not in (chunk.get("content") or "") for chunk in multi_payload["chunks"])
 
     # Removing it again finishes the removal; then the file can be added again.
     assert (await _remove(paper, supplement.id))["cleanup_finished"] is True
