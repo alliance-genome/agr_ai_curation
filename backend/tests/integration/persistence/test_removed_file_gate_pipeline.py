@@ -36,7 +36,9 @@ def _request(item, *, quoted_file_id: str, execution_mode=None):
             envelope_id=f"env-{uuid4()}", project_key="example", domain_pack_key="example", adapter_key="fixture",
             source_payload_hash="a" * 64, status=DomainEnvelopeStatus.EXTRACTED,
             document_id=UUID(item.scope.document_id), source_extraction_result_id=str(uuid4()),
-            envelope_json={"objects": [{"evidence": [{"file_id": quoted_file_id, "quote": "Made-up."}]}]},
+            envelope_json={"metadata": {"extraction_metadata": {"evidence_records": [
+                {"evidence_record_id": "ev-1", "file_id": quoted_file_id, "verified_quote": "Made-up."},
+            ]}}},
         )
         db.add(row)
         db.flush()

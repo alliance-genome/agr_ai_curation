@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import exists, func, select, text
+from sqlalchemy import exists, or_, select
 
 from src.models.sql.pdf_document import (
     FILE_ROLE_SUPPLEMENT,
@@ -96,6 +96,7 @@ def quoting_session_ids(session: Any, *, document_id: UUID, file_id: UUID) -> li
         CurationEvidenceRecord,
         DomainEnvelopeModel,
     )
+    from src.lib.curation_workspace.removed_file_gate import quoted_file_patterns
 
     by_anchor = session.scalars(
         select(CurationCandidate.session_id)
@@ -108,11 +109,7 @@ def quoting_session_ids(session: Any, *, document_id: UUID, file_id: UUID) -> li
         .where(
             DomainEnvelopeModel.document_id == document_id,
             DomainEnvelopeModel.session_id.is_not(None),
-            func.jsonb_path_exists(
-                DomainEnvelopeModel.envelope_json,
-                text("'$.** ? (@.file_id == $file_id)'::jsonpath"),
-                func.jsonb_build_object("file_id", str(file_id)),
-            ),
+            or_(*(DomainEnvelopeModel.envelope_json.contains(pattern) for pattern in quoted_file_patterns(file_id))),
         )
         .distinct()
     ).all()
