@@ -132,4 +132,12 @@ describe('CurationInventoryFilterBar', () => {
     const adapterSelect = screen.getByLabelText('Filter by adapter') as HTMLSelectElement
     expect(adapterSelect.selectedOptions[0]?.textContent).toBe('2 adapters')
   })
+
+  it('uses neutral search placeholder copy matching supported session and paper filters', () => {
+    renderFilterBar()
+
+    const searchInput = screen.getByLabelText('Search sessions')
+    expect(searchInput).toHaveAttribute('placeholder', 'Search papers or sessions')
+    expect(searchInput.getAttribute('placeholder')).not.toMatch(/PMID|AGRKB/i)
+  })
 })
