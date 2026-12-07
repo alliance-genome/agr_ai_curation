@@ -3022,16 +3022,6 @@ def _get_single_shot_output_agent_max_turns(key: str) -> int:
     return max(1, _get_env_int_with_fallback(key, 10))
 
 
-def get_guardrail_single_shot_max_turns() -> int:
-    """Turn budget for single-shot guardrail structured-output agents (GUARDRAIL_SINGLE_SHOT_MAX_TURNS).
-
-    These agents have no tools and only emit structured safety/topic decisions.
-    Default 10 matches the Agents SDK default they previously inherited while
-    making the bound explicit at every Runner call site.
-    """
-    return _get_single_shot_output_agent_max_turns("GUARDRAIL_SINGLE_SHOT_MAX_TURNS")
-
-
 def get_hierarchy_resolution_max_turns() -> int:
     """Turn budget for the one-shot document hierarchy classifier (HIERARCHY_RESOLUTION_MAX_TURNS).
 

@@ -15,7 +15,6 @@ to capture internal tool calls and emit events to the audit panel.
 Advanced features used:
 - ModelSettings: Per-agent temperature and reasoning configuration
 - Reasoning: Extended thinking time for complex routing decisions (reasoning models)
-- Guardrails: Optional input validation for safety (PII detection, topic relevance)
 - Streaming tool wrappers: Specialists run with event capture for audit visibility
 
 DYNAMIC AGENT DISCOVERY:
@@ -320,16 +319,6 @@ def _build_chat_formatter_bundle(
         "",
     )
 
-
-
-# Import guardrails (optional - won't break if module has issues)
-try:
-    from ..guardrails import safety_guardrail, biology_topic_guardrail
-    GUARDRAILS_AVAILABLE = True
-except ImportError:
-    GUARDRAILS_AVAILABLE = False
-    safety_guardrail = None
-    biology_topic_guardrail = None
 
 
 # Plain-language terminal instructions returned to the supervisor model when the
@@ -1339,7 +1328,6 @@ def create_supervisor_agent(
     user_id: Optional[str] = None,
     document_name: Optional[str] = None,
     hierarchy: Optional[Dict[str, Any]] = None,
-    enable_guardrails: bool = False,  # Enable input guardrails (PII detection, topic check)
     active_groups: Optional[List[str]] = None,  # Group-specific rules to inject (e.g., ["MGI", "FB"])
     model_override: Optional[str] = None,
     temperature_override: Optional[float] = None,
@@ -1369,7 +1357,6 @@ def create_supervisor_agent(
         user_id: The user's user ID for tenant isolation (for document-dependent specialists)
         document_name: Optional name of the document for context
         hierarchy: Optional pre-fetched document hierarchy (avoids duplicate fetch)
-        enable_guardrails: Enable input guardrails for safety (default: False)
         active_groups: Optional authenticated group IDs passed to every specialist for
                        prompt overlays and package-owned tool exposure.
         current_user_request: Complete current-turn request supplied losslessly to
@@ -1403,16 +1390,6 @@ def create_supervisor_agent(
 
     # Resolve a concrete SDK model for compatible providers or a name for native OpenAI.
     model = get_model_for_agent(effective_model, provider_override=model_provider)
-
-    # Configure guardrails if enabled
-    input_guardrails = []
-    if enable_guardrails and GUARDRAILS_AVAILABLE:
-        if safety_guardrail:
-            input_guardrails.append(safety_guardrail)
-        else:
-            logger.warning("Guardrails requested but not available")
-    elif enable_guardrails:
-        logger.warning("Guardrails requested but module not imported")
 
     logger.info(
         "Creating Supervisor agent with dynamic tool discovery, model=%s temp=%s reasoning=%s",
@@ -1692,7 +1669,6 @@ def create_supervisor_agent(
         instructions=instructions + INSPECTION_GUIDANCE + "\n" + EXPORT_ACCOUNTING_GUIDANCE,
         model=model,
         model_settings=supervisor_settings,
-        input_guardrails=input_guardrails,
         tools=specialist_tools,
     )
     # ALL-1280: runtime key for the tool loading policy; the surface is
