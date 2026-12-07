@@ -34,6 +34,7 @@ from src.lib.document_cleanup import (
     report_compensation_abort,
     report_compensation_file_cleanup_failure,
     report_sql_cleanup_failure,
+    resolve_phantom_duplicate,
     run_thread_drained,
 )
 from src.lib.document_files.paper_lock import (
@@ -101,7 +102,7 @@ from src.lib.storage_permissions import ensure_writable_directory
 from src.lib.weaviate_client.documents import (
     create_document,
     delete_document,
-    get_document,
+    document_exists,
 )
 from src.lib.weaviate_helpers import get_tenant_name
 from src.models.document import (
@@ -888,7 +889,7 @@ class IdentifierImportService:
         reference_import_selector: Callable[..., Awaitable[ReferenceImportDecision]] = select_reference_import_candidate,
         create_document_fn: Callable[[str, Any], Awaitable[dict[str, Any]]] = create_document,
         create_job_fn: Callable[..., Any] = pdf_job_service.create_job,
-        get_document_fn: Callable[..., Awaitable[Any]] = get_document,
+        document_exists_fn: Callable[[str, str], Awaitable[bool]] = document_exists,
         delete_document_fn: Callable[..., Awaitable[dict[str, Any]]] = delete_document,
         find_existing_source_document_fn: Callable[..., Any] = find_existing_document_by_source,
         cleanup_document_dependencies_fn: Callable[[Session, uuid.UUID], Any] = cleanup_document_curation_dependencies,
@@ -907,7 +908,7 @@ class IdentifierImportService:
         self._reference_import_selector = reference_import_selector
         self._create_document = create_document_fn
         self._create_job = create_job_fn
-        self._get_document = get_document_fn
+        self._document_exists = document_exists_fn
         self._delete_document = delete_document_fn
         self._find_existing_source_document = find_existing_source_document_fn
         self._cleanup_document_dependencies = cleanup_document_dependencies_fn
@@ -1704,26 +1705,14 @@ class IdentifierImportService:
         *,
         user_sub: str,
     ) -> Any | None:
-        try:
-            existing_weaviate_doc = await self._get_document(user_sub, str(existing.id), include_chunks=False)
-            if existing_weaviate_doc:
-                return existing
-            self._cleanup_phantom_duplicate_row(session, existing)
-            return None
-        except ValueError:
-            self._cleanup_phantom_duplicate_row(session, existing)
-            return None
-        except Exception:
-            return existing
-
-    def _cleanup_phantom_duplicate_row(self, session: Session, existing: Any) -> None:
-        try:
-            self._cleanup_document_dependencies(session, existing.id)
-            session.delete(existing)
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
+        return await resolve_phantom_duplicate(
+            session=session,
+            existing=existing,
+            user_sub=user_sub,
+            document_exists=self._document_exists,
+            cleanup_document_dependencies=self._cleanup_document_dependencies,
+            component="document_sources",
+        )
 
     async def _fail_undispatched_import_job(
         self,

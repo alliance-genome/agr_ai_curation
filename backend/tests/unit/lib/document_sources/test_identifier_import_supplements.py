@@ -93,7 +93,7 @@ def _service(provider, tmp_path, dispatch, provision=None, created_jobs=None):
         provider_factory=lambda: provider,
         create_document_fn=_create_document,
         create_job_fn=_create_job,
-        get_document_fn=lambda *_args, **_kwargs: None,
+        document_exists_fn=AsyncMock(return_value=False),
         delete_document_fn=lambda *_args, **_kwargs: None,
         find_existing_source_document_fn=lambda *_args, **_kwargs: None,
         import_batch_limit_provider=lambda: 10,
@@ -530,7 +530,7 @@ async def test_ready_main_duplicates_keep_existing_id_without_sending_conversion
     existing = SimpleNamespace(id=uuid4(), filename="existing.pdf")
     jobs = []
     service = _service(provider, tmp_path, _DispatchRecorder(), created_jobs=jobs)
-    monkeypatch.setattr(service, "_get_document", AsyncMock(return_value={"id": str(existing.id)}))
+    monkeypatch.setattr(service, "_document_exists", AsyncMock(return_value=True))
     if duplicate_by == "provider":
         monkeypatch.setattr(service, "_find_existing_source_document", Mock(return_value=existing))
     else:

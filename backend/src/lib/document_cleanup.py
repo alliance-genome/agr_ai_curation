@@ -247,6 +247,80 @@ async def compensate_document_index(
     return False
 
 
+def report_duplicate_index_lookup_failure(
+    *,
+    component: str,
+    exception_type: str,
+) -> None:
+    """Emit one sanitized Sentry report and companion warning when duplicate index check fails."""
+    logger.warning(
+        "Duplicate index existence check failed (%s, %s); preserving existing document record",
+        component,
+        exception_type,
+        extra={"sentry_skip_event": True},
+    )
+    try:
+        runtime.report_runtime_exception(
+            runtime.sanitized_runtime_error(
+                "Duplicate index existence check failed during document intake"
+            ),
+            component=component,
+            operation="duplicate_index_lookup_failed",
+            context={"exception_type": exception_type},
+            fingerprint=["duplicate_index_lookup_failed", component, exception_type],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to report duplicate index existence lookup failure",
+            extra={"sentry_skip_event": True},
+        )
+
+
+async def resolve_phantom_duplicate(
+    *,
+    session: Session,
+    existing: _T,
+    user_sub: str,
+    document_exists: Callable[[str, str], Awaitable[bool]],
+    cleanup_document_dependencies: Callable[[Session, Any], Any],
+    component: str,
+) -> _T | None:
+    """Confirm whether an existing SQL owner is still present in the search index.
+
+    Removes the stale SQL row only when the tenant-scoped index existence check
+    explicitly returns ``False``. Any lookup failure preserves the SQL owner and
+    emits one sanitized runtime exception report.
+    """
+    try:
+        exists = await document_exists(user_sub, str(existing.id))
+        if not isinstance(exists, bool):
+            raise TypeError("Document existence lookup must return a bool")
+    except Exception as exc:
+        report_duplicate_index_lookup_failure(
+            component=component,
+            exception_type=type(exc).__name__,
+        )
+        return existing
+
+    if exists:
+        return existing
+
+    logger.warning(
+        "Stale SQL duplicate missing from search index (%s); removing stale record",
+        component,
+        extra={"sentry_skip_event": True},
+    )
+    try:
+        cleanup_document_dependencies(session, existing.id)
+        session.delete(existing)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    return None
+
+
 def report_sql_cleanup_failure(
     *,
     component: str,

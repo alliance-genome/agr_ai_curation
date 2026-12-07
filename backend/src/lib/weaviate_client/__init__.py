@@ -10,6 +10,7 @@ from .connection import (
 
 from .documents import (
     async_list_documents,
+    document_exists,
     get_document,
     delete_document,
     re_embed_document,
@@ -44,6 +45,7 @@ __all__ = [
     'get_collection_info',
     # Documents
     'async_list_documents',
+    'document_exists',
     'get_document',
     'delete_document',
     're_embed_document',

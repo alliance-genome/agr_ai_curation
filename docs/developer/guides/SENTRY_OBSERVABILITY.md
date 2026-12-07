@@ -1062,6 +1062,20 @@ component, omit the request, and use fixed, chain-free errors. Companion warning
 `sentry_skip_event=True`. The original intake failure reaches the caller even
 if the reporter raises.
 
+Both intake services verify candidate SQL duplicates against the tenant-scoped
+search index with `weaviate_client.document_exists` without opening a nested
+SQL session. A stale SQL row is removed only when the existence check explicitly
+returns `False`. When the Weaviate connection or existence lookup raises or
+returns a non-boolean result, intake preserves the SQL owner, logs a sanitized
+companion warning (`sentry_skip_event=True`), and reports once under component
+`pdf_jobs` or `document_sources` and operation `duplicate_index_lookup_failed`
+with `include_request=False`, a fixed, chain-free error, a fingerprint of
+`["duplicate_index_lookup_failed", component, exception_type]`, and context
+holding only `exception_type`. The Weaviate connection delegates failure
+reporting to the caller so connection outages report once with the original
+exception class. Reporting failures preserve the duplicate outcome and log a
+sanitized fallback warning with `sentry_skip_event=True`.
+
 When post-Weaviate PostgreSQL cleanup fails inside `weaviate_client.delete_document`,
 CLI document deletion (`weaviate_client/cli.py`), or an intake compensation
 fallback SQL delete, the failure is never dropped in a suppressed warning alone:
