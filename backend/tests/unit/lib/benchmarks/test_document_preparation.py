@@ -1,4 +1,5 @@
 import hashlib
+import json
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -124,7 +125,6 @@ async def test_blocked_sql_can_be_cancelled_without_crossing_session_threads(mon
 
 
 def test_a_receipt_saved_before_text_preparation_versions_still_loads():
-    import json
     from uuid import uuid4
 
     from src.lib.benchmarks.document_preparation import PreparedBenchmarkDocument
@@ -143,3 +143,129 @@ def test_a_receipt_saved_before_text_preparation_versions_still_loads():
         json.dumps({**saved, "text_preparation_version": "2"})
     )
     assert recorded.text_preparation_version == "2"
+
+
+def _bundle_payload(text="small", **changes):
+    from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
+
+    main = dict(file_id="opaque/main", file_name="paper", role="main", content="main",
+                checksum="sha256:" + hashlib.sha256(b"main").hexdigest(),
+                text_preparation_version=TEXT_PREPARATION_VERSION, content_type="text/markdown")
+    supplement = {**main, "file_id": "../opaque#2", "file_name": "../table", "role": "supplement",
+                  "content": text, "checksum": "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+                  **changes}
+    return {"files": [main, supplement]}
+
+
+def _decode_bundle(payload):
+    raw = json.dumps(payload).encode()
+    return preparation._decode_inputs(raw, preparation.BUNDLE_MEDIA_TYPE,
+                                      "sha256:" + hashlib.sha256(raw).hexdigest())
+
+
+@pytest.fixture
+def file_limits(monkeypatch):
+    from src.lib.document_sources.file_assessment import FileCheckLimits
+
+    monkeypatch.setattr(preparation, "current_file_check_limits", lambda: FileCheckLimits(
+        max_bytes=100, few_characters_below=20, row_token_limit=12,
+        count_tokens=len, token_encoding="test",
+    ))
+
+
+@pytest.mark.parametrize("text,changes,reason", [
+    ("x" * 101, {}, "too_large"),
+    ("bad\x02text", {}, "invalid_text"),
+    ("| a | b |\n| --- | --- |\n| one |", {}, "table_cells_mismatch"),
+    ("| a |\n| --- |\n| too many characters |", {}, "table_row_too_wide"),
+    ("| a |\n| --- |\n| --- |", {}, "table_stray_separator"),
+    ("# one\n# two", {"single_title_required": True}, "title_count"),
+    ("text", {"text_preparation_version": "unknown"}, "unsupported_text_preparation_version"),
+])
+def test_bundle_refusal_identifies_failed_file(file_limits, text, changes, reason):
+    with pytest.raises(preparation.BenchmarkDocumentError) as failed:
+        _decode_bundle(_bundle_payload(text, **changes))
+    assert (failed.value.code, failed.value.file_index) == (reason, 1)
+
+
+@pytest.mark.parametrize("content_type", ["text/markdown", "application/json"])
+@pytest.mark.parametrize("headings,accepted", [
+    ("## Methods", False),
+    ("# Paper\n## Methods", True),
+    ("# First\n# Second", False),
+])
+def test_bundle_title_check_agrees_with_converted_markdown(file_limits, content_type, headings, accepted):
+    from src.lib.pipeline.pdfx_parser import markdown_to_pipeline_elements
+
+    markdown = headings + "\n\nBody"
+    text = json.dumps(markdown_to_pipeline_elements(markdown)) if content_type == "application/json" else markdown
+    payload = _bundle_payload(text, content_type=content_type, single_title_required=True)
+    if accepted:
+        assert len(_decode_bundle(payload)) == 2
+    else:
+        with pytest.raises(preparation.BenchmarkDocumentError) as failed:
+            _decode_bundle(payload)
+        assert (failed.value.code, failed.value.file_index) == ("title_count", 1)
+
+
+def test_unranked_json_title_requires_evidence_only_for_required_check(file_limits):
+    text = json.dumps([{"type": "Title", "text": "Paper", "metadata": {"hierarchy_level": 1}}])
+    assert len(_decode_bundle(_bundle_payload(text, content_type="application/json"))) == 2
+    with pytest.raises(preparation.BenchmarkDocumentError) as failed:
+        _decode_bundle(_bundle_payload(text, content_type="application/json", single_title_required=True))
+    assert (failed.value.code, failed.value.file_index) == ("missing_heading_level", 1)
+
+
+def test_json_body_cannot_supply_a_required_title(file_limits):
+    text = json.dumps([{"type": "NarrativeText", "text": "# Literal text"}])
+    with pytest.raises(preparation.BenchmarkDocumentError, match="title_count"):
+        _decode_bundle(_bundle_payload(text, content_type="application/json", single_title_required=True))
+
+
+def test_bundle_uses_shared_paper_caps_and_r3_stays_advisory(monkeypatch, file_limits):
+    payload = _bundle_payload("é")
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "6")
+    files = _decode_bundle(payload)
+    assert len(files) == 2
+    assert [item.metadata.file_id for item in files if item.metadata] == ["opaque/main", "../opaque#2"]
+    monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "5")
+    with pytest.raises(preparation.BenchmarkDocumentError, match="paper_text_limit"):
+        _decode_bundle(payload)
+    payload["files"].extend({**payload["files"][1], "file_id": str(i)} for i in range(19))
+    with pytest.raises(preparation.BenchmarkDocumentError, match="paper_file_limit"):
+        _decode_bundle(payload)
+
+
+@pytest.mark.parametrize("changes,message", [
+    ({"role": "main"}, "invalid_bundle_order"),
+    ({"file_id": "opaque/main"}, "duplicate_file_id"),
+    ({"checksum": "sha256:" + "0" * 64}, "checksum_mismatch"),
+])
+def test_bundle_rejects_invalid_members(changes, message):
+    with pytest.raises(ValueError, match=message):
+        _decode_bundle(_bundle_payload(**changes))
+
+
+def test_bundle_requires_a_main_file():
+    payload = _bundle_payload()
+    payload["files"].pop(0)
+    with pytest.raises(ValueError, match="invalid_bundle_order"):
+        _decode_bundle(payload)
+
+
+def test_default_two_million_byte_cap_counts_all_converted_elements(monkeypatch):
+    from src.lib.document_sources.file_assessment import FileCheckLimits
+
+    monkeypatch.delenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", raising=False)
+    monkeypatch.setattr(preparation, "current_file_check_limits", lambda: FileCheckLimits(
+        max_bytes=1_000_000, few_characters_below=200, row_token_limit=1000, count_tokens=len, token_encoding="test",
+    ))
+    payload = _bundle_payload()
+    payload["files"].append({**payload["files"][1], "file_id": "third"})
+    for file in payload["files"]:
+        file["content_type"] = "application/json"
+        file["content"] = json.dumps([{"text": "x" * 666_667}])
+        file["checksum"] = "sha256:" + hashlib.sha256(file["content"].encode()).hexdigest()
+    with pytest.raises(preparation.BenchmarkDocumentError) as refusal:
+        _decode_bundle(payload)
+    assert (refusal.value.code, refusal.value.file_index) == ("paper_text_limit", 2)

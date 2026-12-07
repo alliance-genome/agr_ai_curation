@@ -78,6 +78,7 @@ def test_create_app_registers_benchmark_sources_without_loading_catalog(monkeypa
         for method in getattr(route, "methods", ())
     } == {
         ("/api/v1/benchmarks/sources/document-conversions", "POST"),
+        ("/api/v1/benchmarks/sources/document-conversions/bundles", "POST"),
         ("/api/v1/benchmarks/sources/document-conversions/{conversion_id}", "GET"),
     }
     assert any(route.path == "/api/flow-exports/{flow_id}" for route in application.routes)

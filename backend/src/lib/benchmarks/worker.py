@@ -12,6 +12,8 @@ from time import monotonic
 from typing import Any, Callable
 from uuid import UUID, uuid4
 
+from src.lib.document_files.readable import reading_scope
+from src.lib.benchmarks.document_inputs import BenchmarkDocumentError
 from src.lib.benchmarks.errors import StaleBenchmarkRouteError
 from src.lib.benchmarks.models import ResolvedBenchmarkCell, ResolvedBenchmarkPlan
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
@@ -25,6 +27,7 @@ from src.lib.benchmarks.persistence import (
 from src.lib.benchmarks.runtime import (
     execute_resolved_agent_cell,
     execute_resolved_flow_cell,
+    resolve_benchmark_reading_scope,
 )
 from src.lib.benchmarks.preparation_service import prepare_job_document
 from src.lib.benchmarks.stage_measurements import StageStart, StageFinish, observe_stages
@@ -99,6 +102,9 @@ def _utcnow() -> datetime:
 
 
 def _bounded_failure(category: str, exc: BaseException) -> dict[str, Any]:
+    if isinstance(exc, BenchmarkDocumentError):
+        return {"category": category, "retryable": False, "detail": str(exc),
+                "reason": exc.code, "file_index": exc.file_index}
     if isinstance(exc, BenchmarkInvocationBudgetExceeded):
         return {"category": "invocation_budget_exhausted", "retryable": False,
                 "detail": str(exc), "limit": exc.limit, "admitted": exc.admitted}
@@ -421,7 +427,8 @@ class BenchmarkWorker:
         )
         from src.lib.context import agent_request_scope
 
-        with agent_request_scope(
+        scope = resolve_benchmark_reading_scope(resolved.reading_scope, prepared)
+        with reading_scope(scope), agent_request_scope(
             user_id=curator.subject, session_id=run_id, trace_id=run_id,
         ), observe_provider_invocations(observer), observe_stages(stages):
             outcome = await executor(resolved, runtime_input, run_id)

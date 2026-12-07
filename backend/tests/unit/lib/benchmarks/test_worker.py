@@ -519,6 +519,7 @@ async def test_worker_uses_prepared_identity_and_explicit_query_then_rechecks_au
     worker = BenchmarkWorker(session_factory=MagicMock())
     resolved = MagicMock()
     resolved.user_query = "Extract the requested evidence."
+    resolved.reading_scope = "all"
     cell = MagicMock()
     result = await worker._run_authorized_cell(executor, resolved, "run", cell)
     assert result == "synthetic-result"

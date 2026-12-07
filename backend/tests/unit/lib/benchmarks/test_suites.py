@@ -485,3 +485,27 @@ def test_every_checked_in_suite_is_v2_and_deterministic():
                 for configuration in suite.configurations
             )
             assert all(set(cell.routes) == expected_slots for cell in first.cells)
+
+
+def test_reading_scope_preserves_default_plan_identity_and_pins_selected_files():
+    from tests.unit.lib.benchmarks.test_suite_models import _suite_payload
+
+    payload = _suite_payload()
+    payload["configurations"][0]["routes"]["agent:extractor"]["provider"] = "provider-a"
+    limits = dict(max_cases=1, max_configurations=1, max_repetitions=1, max_cells=1)
+
+    def resolve():
+        return resolve_suite(validate_suite(payload), _catalog(), **limits)
+
+    original = resolve()
+    assert "reading_scope" not in original.cells[0].model_dump(mode="json")
+    payload["cases"][0]["reading_scope"] = "all"
+    assert resolve() == original
+    payload["cases"][0]["reading_scope"] = ["opaque/2"]
+    scoped = resolve()
+    assert scoped.cases[0].reading_scope == scoped.cells[0].reading_scope == ("opaque/2",)
+    assert scoped.plan_digest != original.plan_digest
+    assert scoped.cells[0].cell_id != original.cells[0].cell_id
+    payload["cases"][0]["reading_scope"] = []
+    with pytest.raises(BenchmarkCatalogError):
+        resolve()

@@ -768,6 +768,19 @@ def test_compose_forwards_document_file_listing_settings(name, default):
     assert production_env[name] == expected
 
 
+@pytest.mark.parametrize("name", [
+    "EMBEDDING_MODEL", "EMBEDDING_TOKEN_PREFLIGHT_ENABLED", "EMBEDDING_MODEL_TOKEN_LIMIT",
+    "EMBEDDING_TOKEN_SAFETY_MARGIN", "CONTENT_PREVIEW_CHARS",
+    "DOCUMENT_MAX_FILES_PER_PAPER", "DOCUMENT_PAPER_MAX_TEXT_BYTES",
+    "DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW", "DOCUMENT_FILE_MAX_CONVERTED_TEXT_BYTES",
+])
+def test_benchmark_worker_uses_same_file_check_settings_as_backend(name):
+    dev = _load_dev_compose()["services"]
+    prod = _load_compose()["services"]
+    assert dev["benchmark_worker"]["environment"][name] == _list_environment(dev["backend"]["environment"])[name]
+    assert prod["benchmark_worker"]["environment"][name] == prod["backend"]["environment"][name]
+
+
 def test_compose_propagates_optional_openrouter_key_name_only():
     dev_env = _list_environment(
         _load_dev_compose()["services"]["backend"]["environment"]

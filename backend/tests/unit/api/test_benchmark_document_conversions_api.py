@@ -470,3 +470,47 @@ def test_status_reads_reconcile_stale_conversions_first(harness, monkeypatch):
     assert body["status"] == "failed"
     assert body["error"] == {"code": "interrupted",
                              "message": "The conversion was interrupted. Start it again."}
+
+
+def test_freeze_bundle_accepts_wire_uuids_and_checks_owner(harness, monkeypatch):
+    from src.lib.benchmarks.input_resolvers import BenchmarkSourceError
+
+    seen = []
+
+    def freeze(selection, *, owner_subject, service_principal):
+        member = selection.files[0]
+        seen.append((member.snapshot_id, member.file_name, member.file_id, owner_subject, service_principal))
+        raise BenchmarkSourceError("missing_source", "A selected snapshot was not found")
+
+    monkeypatch.setattr(api, "freeze_snapshot_bundle", freeze)
+    key = uuid4()
+    body = {"files": [{"file_id": " ../object ", "file_name": " paper ", "role": "main", "snapshot_id": str(key)}]}
+    response = harness.client.post(BASE + "/bundles", json=body)
+    assert response.status_code == 404, response.text
+    assert seen == [(key, " paper ", " ../object ", PRINCIPAL["sub"], PRINCIPAL["client_id"])]
+    body["files"][0]["file_name"] = " \t "
+    assert harness.client.post(BASE + "/bundles", json=body).status_code == 422
+    body["files"][0]["file_name"] = " paper "
+    body["files"][0]["role"] = "supplement"
+    assert harness.client.post(BASE + "/bundles", json=body).status_code == 422
+    assert len(seen) == 1
+
+
+def test_bundle_storage_failure_is_reported_once_without_sql_or_file_content(harness, monkeypatch, caplog):
+    from src.lib import http_errors
+
+    reports = []
+    secret = "private-synthetic-bundle-content"
+
+    def failed(*args, **kwargs):
+        raise OperationalError("INSERT " + secret, {}, Exception(secret))
+
+    monkeypatch.setattr(api, "freeze_snapshot_bundle", failed)
+    monkeypatch.setattr(http_errors, "report_runtime_exception", lambda exc, **kwargs: reports.append(exc))
+    response = harness.client.post(BASE + "/bundles", json={"files": [
+        {"snapshot_id": str(uuid4()), "file_id": secret, "file_name": secret, "role": "main"},
+    ]})
+    assert response.status_code == 503
+    assert len(reports) == 1 and "document_conversion_bundle" in str(reports[0])
+    assert reports[0].__context__ is None and reports[0].__cause__ is None
+    assert secret not in str(reports) + response.text + caplog.text

@@ -4,15 +4,14 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from src.lib.benchmarks.document_inputs import DocumentMediaType
 from src.lib.benchmarks.models import BenchmarkOpaqueReference, FrozenStrictModel
 from src.lib.openai_agents.config import (
     get_benchmark_source_discovery_max_choices,
     get_benchmark_source_selection_max_bytes,
 )
 
-FrozenDocumentContentType = Literal[
-    "text/plain", "text/markdown", "application/json", "application/xml",
-]
+FrozenDocumentContentType = DocumentMediaType | Literal["application/vnd.benchmark.document-bundle+json"]
 
 
 class BenchmarkSnapshotUploadMetadata(FrozenStrictModel):

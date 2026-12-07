@@ -31,7 +31,7 @@ from src.lib.benchmarks.input_resolvers import (
     BenchmarkSourceProvenance,
     MaterializedBenchmarkInput,
 )
-from src.lib.benchmarks.document_inputs import decode_frozen_document
+from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE, BenchmarkDocumentError, validate_frozen_document
 from src.lib.benchmarks.errors import BenchmarkCatalogError
 from src.lib.benchmarks.models import BenchmarkInputReference
 from src.lib.benchmarks.observability import sanitized_benchmark_error
@@ -353,8 +353,10 @@ def _validate_uploaded_content(
     if digest != metadata.digest:
         raise _transfer_error(409, "digest_conflict", "Uploaded input digest does not match")
     try:
-        decode_frozen_document(content, content_type=metadata.content_type)
+        validate_frozen_document(content, content_type=metadata.content_type)
         text_content = content.decode("utf-8")
+    except BenchmarkDocumentError as exc:
+        raise _transfer_error(422, exc.code, str(exc)) from None
     except Exception:
         pass
     else:
@@ -404,7 +406,7 @@ def _freeze_uploaded_content(
     "/snapshots", response_model=FrozenBenchmarkInputSnapshot,
     openapi_extra={"requestBody": {"required": True, "content": {
         media: {"schema": {"type": "string", "format": "binary"}}
-        for media in ("text/plain", "text/markdown", "application/json", "application/xml")
+        for media in ("text/plain", "text/markdown", "application/json", "application/xml", BUNDLE_MEDIA_TYPE)
     }}},
 )
 async def upload_benchmark_snapshot(

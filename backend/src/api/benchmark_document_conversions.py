@@ -30,19 +30,24 @@ from src.lib.benchmarks.document_conversions import (
     STATUS_RUNNING,
     ConversionIdempotencyConflict,
     DocumentConversionRepository,
+    freeze_snapshot_bundle,
     reconcile_stale_conversions,
     run_conversion,
 )
+from src.lib.benchmarks.document_inputs import SnapshotBundleSelection
+from src.lib.benchmarks.input_resolvers import BenchmarkSourceError
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
 from src.lib.benchmarks.observability import sanitized_benchmark_error
 from src.lib.benchmarks.snapshots import (
     BenchmarkSnapshotError,
+    FrozenBenchmarkInputSnapshot,
     BenchmarkSnapshotRepository,
     configured_benchmark_snapshot_store,
 )
 from src.lib.http_errors import raise_sanitized_http_exception
 from src.lib.observability.background_tasks import add_observed_background_task
 from src.lib.openai_agents.config import (
+    get_benchmark_admission_max_bytes,
     get_benchmark_enabled,
     get_benchmark_max_input_bytes,
     get_benchmark_source_selection_max_bytes,
@@ -50,6 +55,7 @@ from src.lib.openai_agents.config import (
 )
 from src.models.sql.benchmark import BenchmarkInputSnapshot
 from src.models.sql.database import SessionLocal
+from src.schemas.benchmark_jobs import admission_body_schema
 from src.schemas.benchmark_document_conversions import (
     BenchmarkDocumentConversionSourceReferenceRequest,
     BenchmarkDocumentConversionAccepted,
@@ -241,6 +247,37 @@ async def start_document_conversion(
         )
     response.headers["Location"] = f"{PREFIX}/{accepted.conversion_id}"
     return accepted
+
+
+@router.post(
+    "/bundles", response_model=FrozenBenchmarkInputSnapshot,
+    openapi_extra=admission_body_schema(SnapshotBundleSelection),
+)
+async def freeze_document_conversion_bundle(
+    request: Request,
+    principal: dict[str, Any] = Depends(require_benchmark_source_read),
+) -> FrozenBenchmarkInputSnapshot:
+    """Freeze an ordered selection of already converted, service-owned snapshot files."""
+    _require_conversion_request(request)
+    if (request.headers.get("content-type", "").partition(";")[0].strip().lower() != _JSON_MEDIA
+            or request.headers.get("content-encoding", "identity") != "identity"):
+        raise _error(415, "invalid_content_type", "Bundle selection requires application/json")
+    body = await _read_body(request, get_benchmark_admission_max_bytes())
+    try:
+        selection = SnapshotBundleSelection.model_validate_json(body)
+    except ValidationError:
+        raise _error(422, "invalid_reference",
+                     "Select one main snapshot followed by supplements with unique file IDs") from None
+    try:
+        return await asyncio.to_thread(
+            freeze_snapshot_bundle, selection, owner_subject=str(principal["sub"]),
+            service_principal=str(principal["client_id"]),
+        )
+    except BenchmarkSourceError as exc:
+        status = {"missing_source": 404, "oversize_payload": 413}.get(exc.code, 422)
+        raise _error(status, exc.code, str(exc)) from None
+    except (BenchmarkSnapshotError, SQLAlchemyError, OSError) as exc:
+        _unavailable("document_conversion_bundle", exc)
 
 
 def _read_conversion(conversion_id: UUID, owner: str) -> BenchmarkDocumentConversionStatus:

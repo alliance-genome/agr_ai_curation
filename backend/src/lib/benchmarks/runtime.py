@@ -28,15 +28,38 @@ from src.lib.openai_agents.provider_usage import (
 )
 from src.models.sql.curation_flow import CurationFlow
 
+from src.lib.document_files.readable import ReadingScope, SelectedFilesScope
+from .document_inputs import BenchmarkDocumentError
+from .document_preparation import PreparedBenchmarkDocument
 from .errors import BenchmarkCatalogError
 from .flow_results import load_flow_extractions
 from .flow_catalog import load_benchmark_flow_templates
 from .models import (
     BenchmarkCellExecutionResult,
+    BenchmarkReadingScope,
     ProviderUsage,
     ResolvedBenchmarkCell,
 )
 from .suites import require_current_routes
+
+
+def resolve_benchmark_reading_scope(
+    scope: BenchmarkReadingScope, document: PreparedBenchmarkDocument,
+) -> ReadingScope | SelectedFilesScope:
+    if scope == "all":
+        return ReadingScope.ALL_READY_FILES
+    if scope == "main_only":
+        return ReadingScope.MAIN_FILE_ONLY
+    if scope == "supplements_only":
+        ids = [file.document_file_id for file in document.files if file.role == "supplement"]
+        if not ids:
+            raise BenchmarkDocumentError("no_supplements")
+    else:
+        by_id = {file.file_id: file.document_file_id for file in document.files}
+        if not scope or any(file_id not in by_id for file_id in scope):
+            raise BenchmarkDocumentError("invalid_file_selection")
+        ids = [by_id[file_id] for file_id in scope]
+    return SelectedFilesScope(str(document.document_id), frozenset(map(str, ids)))
 
 
 def _stable_invocations(records: list[Any]) -> list[ProviderUsage]:
