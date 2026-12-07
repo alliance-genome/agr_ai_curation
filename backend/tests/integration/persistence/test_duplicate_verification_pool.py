@@ -131,14 +131,14 @@ def _stub_reference_decision() -> ReferenceImportDecision:
     reference = SourceReference(
         provider="stub_provider",
         reference_id="ref-pool-1",
-        reference_curie="AGRKB:POOL1",
+        reference_curie="REF:POOL1",
         title="Pool Test Paper",
     )
     artifact = SourceArtifact(
         provider="stub_provider",
         artifact_id="pdf-pool-1",
         reference_id="ref-pool-1",
-        reference_curie="AGRKB:POOL1",
+        reference_curie="REF:POOL1",
         role=SourceArtifactRole.SOURCE_PDF,
         artifact_format=SourceArtifactFormat.PDF,
         status=SourceArtifactStatus.AVAILABLE,
@@ -148,7 +148,7 @@ def _stub_reference_decision() -> ReferenceImportDecision:
     return ReferenceImportDecision(
         status=ReferenceImportDecisionStatus.READY,
         provider="stub_provider",
-        identifier="AGRKB:POOL1",
+        identifier="REF:POOL1",
         reference=reference,
         selected=ReferenceImportCandidate(reference=reference, source_artifact=artifact),
     )
@@ -267,7 +267,7 @@ async def test_identifier_resolve_duplicate_check_works_on_one_connection_postgr
             page_count=1,
             source_provider="stub_provider",
             source_provider_reference_id="ref-pool-1",
-            source_provider_reference_curie="AGRKB:POOL1",
+            source_provider_reference_curie="REF:POOL1",
         )
         db.add(paper)
 
@@ -291,12 +291,12 @@ async def test_identifier_resolve_duplicate_check_works_on_one_connection_postgr
     )
 
     result = await service.resolve_identifiers(
-        identifiers="AGRKB:POOL1",
+        identifiers="REF:POOL1",
         user={"sub": TEST_USER_ID},
         document_source_context=DocumentSourceRequestContext(
             bearer_kind=ProviderBearerKind.CURATOR,
-            provider_groups=("FBStaff",),
-            authorized_group_ids=("FB",),
+            provider_groups=("Staff",),
+            authorized_group_ids=("GROUP_A",),
             curator_token="curator-token",
         ),
     )
@@ -348,7 +348,7 @@ async def test_missing_weaviate_collection_preserves_sql_owner_and_reports_once(
                 page_count=1,
                 source_provider="stub_provider",
                 source_provider_reference_id="ref-pool-1",
-                source_provider_reference_curie="AGRKB:POOL1",
+                source_provider_reference_curie="REF:POOL1",
             )
         )
 
@@ -364,12 +364,12 @@ async def test_missing_weaviate_collection_preserves_sql_owner_and_reports_once(
     )
 
     result = await service.resolve_identifiers(
-        identifiers="AGRKB:POOL1",
+        identifiers="REF:POOL1",
         user={"sub": TEST_USER_ID},
         document_source_context=DocumentSourceRequestContext(
             bearer_kind=ProviderBearerKind.CURATOR,
-            provider_groups=("FBStaff",),
-            authorized_group_ids=("FB",),
+            provider_groups=("Staff",),
+            authorized_group_ids=("GROUP_A",),
             curator_token="curator-token",
         ),
     )
