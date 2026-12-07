@@ -494,6 +494,200 @@ def test_execute_flow_persists_durable_history_and_replays_completed_turn(client
     assert fetched["execution_count"] == 1
 
 
+def test_preferred_flow_stream_persists_supervisor_answer_and_file_across_history_reload_and_replay(
+    client: TestClient,
+):
+    """Real Postgres persistence + history reload + replay for file-only flow with supervisor answer."""
+    flow_name = f"it-tsv-answer-{uuid4().hex[:10]}"
+    flow_definition = {
+        "version": "1.1",
+        "entry_node_id": "task_input_1",
+        "nodes": [
+            {
+                "id": "task_input_1",
+                "type": "task_input",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "agent_id": "task_input",
+                    "agent_display_name": "Initial Instructions",
+                    "task_instructions": "Extract reagents and save as TSV.",
+                    "output_key": "task_input_text",
+                },
+            },
+            {
+                "id": "agent_1",
+                "type": "agent",
+                "position": {"x": 260, "y": 0},
+                "data": {
+                    "agent_id": "orthologs",
+                    "agent_display_name": "Ortholog Lookup",
+                    "output_key": "reagent_rows",
+                },
+            },
+            {
+                "id": "agent_2",
+                "type": "output",
+                "position": {"x": 520, "y": 0},
+                "data": {
+                    "agent_id": "tsv_formatter",
+                    "agent_display_name": "TSV Formatter",
+                    "output_key": "reagent_tsv",
+                },
+            },
+        ],
+        "edges": [
+            {"id": "edge_1", "source": "task_input_1", "target": "agent_1"},
+            {
+                "id": "edge_2",
+                "source": "agent_1",
+                "target": "agent_2",
+                "role": "output_attachment",
+            },
+        ],
+    }
+    create_resp = client.post(
+        "/api/flows",
+        json={
+            "name": flow_name,
+            "description": "integration file-only preferred flow answer persistence test",
+            "flow_definition": flow_definition,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    flow_id = create_resp.json()["id"]
+
+    pref_resp = client.put(
+        "/api/users/me/chat-route-preference",
+        json={"mode": "flow", "flow_id": flow_id},
+    )
+    assert pref_resp.status_code == 200, pref_resp.text
+
+    session_id = f"session-tsv-answer-{uuid4().hex[:10]}"
+    turn_id = f"turn-tsv-answer-{uuid4().hex[:10]}"
+    supervisor_answer = (
+        "No re-embedding is needed; the supplemental spreadsheet is already indexed "
+        "and the 148-row TSV is ready below."
+    )
+    file_details = {
+        "file_id": f"file-{uuid4().hex[:10]}",
+        "filename": "reagents.tsv",
+        "format": "tsv",
+        "download_url": "/api/files/reagents-tsv/download",
+        "formatter_node_id": "agent_2",
+        "source_node_id": "agent_1",
+        "source_node_ids": ["agent_1"],
+    }
+    runner_calls = 0
+
+    async def _fake_run_agent_streamed(**kwargs):
+        nonlocal runner_calls
+        runner_calls += 1
+        agent = kwargs.get("agent")
+        execution_state = getattr(agent, "_flow_execution_state", None)
+        assert isinstance(execution_state, dict)
+        assert execution_state["user_query_requires_answer"] is True
+        ordered = execution_state["ordered_tool_names"]
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-it-tsv-answer"}}
+        yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"content": "Provisional draft"}}
+        execution_state["completed_steps"].append(
+            {
+                "step": 1,
+                "node_id": "agent_1",
+                "agent_id": "orthologs",
+                "agent_name": "Ortholog Lookup",
+                "tool_name": ordered[0],
+                "output": "Extracted 148 reagents.",
+                "output_preview": "Extracted 148 reagents.",
+                "evidence_records": [],
+                "evidence_count": 0,
+            }
+        )
+        yield {"type": "TOOL_COMPLETE", "details": {"toolName": ordered[0]}}
+        yield {"type": "FILE_READY", "details": file_details}
+        execution_state["completed_steps"].append(
+            {
+                "step": 2,
+                "node_id": "agent_2",
+                "agent_id": "tsv_formatter",
+                "agent_name": "TSV Formatter",
+                "tool_name": ordered[1],
+                "output": json.dumps({"status": "ok", **file_details}),
+                "output_preview": "saved reagents.tsv",
+                "evidence_records": [],
+                "evidence_count": 0,
+                "output_delivered": True,
+            }
+        )
+        execution_state["next_tool_index"] = len(ordered)
+        yield {"type": "TOOL_COMPLETE", "details": {"toolName": ordered[1]}}
+        yield {
+            "type": "RUN_FINISHED",
+            "data": {"response": supervisor_answer, "agents_used": ["TSV Formatter"]},
+        }
+
+    def _chat_stream_events(response) -> list[dict]:
+        events: list[dict] = []
+        for line in response.iter_lines():
+            if line and line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+        return events
+
+    chat_payload = {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "message": "Does the supplemental spreadsheet need re-embedding before exporting the TSV?",
+    }
+
+    try:
+        with _patched_flow_runner(_fake_run_agent_streamed):
+            with client.stream("POST", "/api/chat/stream", json=chat_payload) as stream_resp:
+                assert stream_resp.status_code == 200
+                live_events = _chat_stream_events(stream_resp)
+
+        # Fresh HTTP reload from durable Postgres history.
+        history_resp = client.get(f"/api/chat/history/{session_id}")
+        assert history_resp.status_code == 200, history_resp.text
+        messages = history_resp.json()["messages"]
+        assert len(messages) == 3
+        assert (messages[0]["role"], messages[0]["message_type"], messages[0]["turn_id"]) == (
+            "user",
+            "text",
+            turn_id,
+        )
+        # Both rows commit in one transaction (same created_at, random UUID tie-break).
+        response_rows = {
+            (m["role"], m["message_type"]): m for m in messages[1:] if m["turn_id"] == turn_id
+        }
+        assert set(response_rows) == {("flow", "file_download"), ("assistant", "text")}
+        file_row = response_rows[("flow", "file_download")]
+        assistant_row = response_rows[("assistant", "text")]
+        assert file_row["payload_json"]["type"] == "FILE_READY"
+        assert file_row["payload_json"]["details"] == file_details
+        assert assistant_row["content"] == supervisor_answer
+
+        # Durable replay of the same turn_id must not re-run the flow.
+        async def _unexpected_runner(**_kwargs):
+            raise AssertionError("run_agent_streamed must not execute on replay")
+            yield  # pragma: no cover
+
+        with _patched_flow_runner(_unexpected_runner):
+            with client.stream("POST", "/api/chat/stream", json=chat_payload) as replay_resp:
+                assert replay_resp.status_code == 200
+                replay_events = _chat_stream_events(replay_resp)
+
+        assert runner_calls == 1
+        for events in (live_events, replay_events):
+            assert sum(e.get("type") == "FILE_READY" for e in events) == 1
+            assert next(e["details"] for e in events if e.get("type") == "FILE_READY") == file_details
+            text_events = [e for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT"]
+            assert [e["content"] for e in text_events] == [supervisor_answer]
+            assert all(e.get("observer_reconcile") is True for e in text_events)
+            assert events[-1].get("type") == "turn_completed"
+            assert "Provisional draft" not in json.dumps(events)
+    finally:
+        client.delete("/api/users/me/chat-route-preference")
+
+
 @pytest.mark.parametrize(
     ("domain_finalizer", "tools_module", "agent_key"),
     [

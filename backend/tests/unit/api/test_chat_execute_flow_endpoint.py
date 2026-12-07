@@ -987,7 +987,9 @@ def test_execute_flow_endpoint_persists_and_replays_mixed_text_and_file_outputs(
     visible_types = ["TEXT_MESSAGE_CONTENT" if value == "RUN_FINISHED" else value for value in terminal_types]
     assert [event["type"] for event in events] == ["RUN_STARTED", *visible_types]
     if answer_type == "RUN_FINISHED":
-        assert next(event["content"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT") == "Priority: High — relevant tumor terms were found."
+        text_event = next(event for event in events if event["type"] == "TEXT_MESSAGE_CONTENT")
+        assert text_event["content"] == "Priority: High — relevant tumor terms were found."
+        assert text_event.get("observer_reconcile") is True
     assert replay_events == events
     assert len(execute_calls) == 1
     repository = calls["repository"]

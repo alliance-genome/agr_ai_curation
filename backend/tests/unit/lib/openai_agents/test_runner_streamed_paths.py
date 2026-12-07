@@ -1912,3 +1912,76 @@ async def test_traced_chat_cross_context_close_completes_without_error_events(mo
     await stream.aclose()
     assert "Skipped chat_validation_review context reset" in caplog.text
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("final_output", "expected_response"),
+    [
+        (
+            "No re-embedding is needed; the TSV is ready below.",
+            "No re-embedding is needed; the TSV is ready below.",
+        ),
+        ("", ""),
+    ],
+)
+async def test_flow_supervisor_run_finished_uses_closing_answer_not_pre_tool_deltas(
+    monkeypatch, final_output, expected_response
+):
+    """Flow supervisor RUN_FINISHED must keep only the final authored turn, not pre-tool deltas."""
+    class _FakeStreamResult:
+        def __init__(self, final_text: str):
+            self.final_output = final_text
+
+        async def stream_events(self):
+            yield SimpleNamespace(
+                type="raw_response_event",
+                data=_FakeTextDelta("Running the reagent extractor first. "),
+            )
+            if self.final_output:
+                yield SimpleNamespace(
+                    type="raw_response_event",
+                    data=_FakeTextDelta(self.final_output),
+                )
+
+    class _Provider:
+        async def aclose(self):
+            return None
+
+    class _Client:
+        async def close(self):
+            return None
+
+    _patch_common_runtime(monkeypatch, {})
+    monkeypatch.setattr(runner, "SafeLangfuseAsyncOpenAI", _Client)
+    monkeypatch.setattr(runner, "_build_request_openai_provider", lambda _client: _Provider())
+    monkeypatch.setattr(runner, "RunConfig", SDKRunConfig)
+    monkeypatch.setattr(runner, "get_collected_events", lambda: [])
+    monkeypatch.setattr(runner, "ResponseTextDeltaEvent", _FakeTextDelta)
+    monkeypatch.setattr(
+        runner.Runner,
+        "run_streamed",
+        lambda *_args, **_kwargs: _FakeStreamResult(final_output),
+    )
+    monkeypatch.setattr(runner, "write_stream_event", lambda *_args, **_kwargs: None)
+
+    agent = SimpleNamespace(
+        name="Flow Supervisor: Reagent Extractor",
+        model="gpt-5",
+        tools=[],
+        tool_surface_runtime="flow_supervisor",
+    )
+    events = await _collect_events(
+        runner._run_agent_with_tracing(
+            agent=agent,
+            input_items=[{"role": "user", "content": "Does the spreadsheet need re-embedding?"}],
+            user_id="user-1",
+            document_id=None,
+            document_name=None,
+            user_message="Does the spreadsheet need re-embedding?",
+            trace_id="trace-flow-closing-only",
+        )
+    )
+    run_finished = next(event for event in events if event["type"] == "RUN_FINISHED")
+    assert run_finished["data"]["response"] == expected_response
+    assert "Running the reagent extractor first." not in run_finished["data"]["response"]

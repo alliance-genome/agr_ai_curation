@@ -464,9 +464,11 @@ async def _canonical_producer_scenario(
             assert len([event for event in events if event["type"] == "FLOW_FINISHED"]) == 1, events
             assert not [event for event in events if event["type"] in {"FLOW_ERROR", "RUN_ERROR"}], events
     terminals = [event for event in events if event["type"] == "RUN_FINISHED"]
-    # Explicit output attachments deliver typed file events, suppressing the
-    # runner's generic response (which is reserved for attachment-free flows).
-    assert len(terminals) == (0 if producer == "flow" else 1), events
+    # Interactive flow turns with a user_query preserve the supervisor's
+    # RUN_FINISHED answer alongside FILE_READY when no CHAT_OUTPUT_READY is emitted.
+    assert len(terminals) == 1, events
+    if producer == "flow":
+        assert terminals[0]["data"]["response"] == "The extraction is saved for review."
     if producer == "direct":
         response = terminals[0]["data"]["response"]
         assert "SECOND_C" in response

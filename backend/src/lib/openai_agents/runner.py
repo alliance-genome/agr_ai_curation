@@ -2584,6 +2584,11 @@ async def _run_agent_with_owned_resources(
         and structured_finalization_state.accepted_payload is not None
     ):
         final_output = result.final_output
+        is_flow_supervisor = getattr(agent, "tool_surface_runtime", None) == "flow_supervisor"
+        if is_flow_supervisor and isinstance(final_output, str):
+            # Flow supervisors may emit pre-tool prose before a closing answer;
+            # the SDK's final_output captures only the final authored turn.
+            full_response = final_output
         if final_output:
             if hasattr(final_output, "model_dump"):
                 structured_result = stage_extraction_payload(
@@ -2601,7 +2606,7 @@ async def _run_agent_with_owned_resources(
                     evidence_records=evidence_records,
                     reported_drop_ids=structured_finalization_state.reported_recorded_drop_ids,
                 )
-            if not full_response:
+            if not full_response and not is_flow_supervisor:
                 full_response = str(final_output)
 
     if structured_finalization_state.required:

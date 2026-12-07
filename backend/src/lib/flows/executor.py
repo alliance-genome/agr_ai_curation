@@ -2246,11 +2246,26 @@ def get_all_agent_tools(
         ))
     nodes = _get_ordered_executable_nodes(flow)
     nodes_by_id = {str(node.get("id")): node for node in nodes if node.get("id")}
+    flow_projection = project_executable_flow_graph(flow.flow_definition or {})
     output_source_by_node_id = _runtime_output_sources_by_node_id(
         flow,
         db_user_id=db_user_id,
         entries_by_node=custom_entries,
         active_groups=active_groups,
+    )
+    output_attachment_source_node_ids = {
+        source_node_id
+        for source_node_ids in output_source_by_node_id.values()
+        for source_node_id in source_node_ids
+    }
+    independent_text_exit_node_ids = (
+        tuple(
+            exit_node_id
+            for exit_node_id in flow_projection.exit_node_ids
+            if exit_node_id not in output_attachment_source_node_ids
+        )
+        if output_source_by_node_id
+        else ()
     )
     agent_id_counts = _count_agent_ids(flow)
     total_steps = len(nodes)
@@ -2293,6 +2308,11 @@ def get_all_agent_tools(
         "evidence_registry": _EvidenceRegistry(),
         "persisted_extraction_results": [],
         "inspected_result_refs": set(),
+        "user_query_requires_answer": (
+            bool(str(user_query or "").strip()) and benchmark_routes is None
+        ),
+        "independent_text_exit_node_ids": independent_text_exit_node_ids,
+        "terminated_on_tool_output": False,
     }
     flow_conversation_summary = _build_flow_conversation_summary(flow, user_query)
 
@@ -3566,6 +3586,27 @@ def build_flow_prompt(
     return "\n".join(prompt_parts)
 
 
+def _has_canonical_chat_text(execution_state: Mapping[str, Any]) -> bool:
+    """Return whether completed steps already supply canonical CHAT_OUTPUT_READY text."""
+    steps = execution_state.get("completed_steps") or ()
+    if any(step.get("projected_chat_output") is not None for step in steps):
+        return True
+    if any(
+        (step.get("extraction_handoff_audit") or {}).get("finalizedEmptyExtraction") is True
+        for step in steps
+    ):
+        return True
+    independent_exits = set(execution_state.get("independent_text_exit_node_ids") or ())
+    if not independent_exits:
+        return False
+    return any(
+        str(step.get("node_id") or "") in independent_exits
+        and str(step.get("agent_id") or "") != CURATION_HANDOFF_AGENT_ID
+        and bool(str(step.get("output") or "").strip())
+        for step in steps
+    )
+
+
 def _finish_after_output_delivery(
     execution_state: Mapping[str, Any],
     unavailable_steps: list[dict[str, Any]],
@@ -3579,9 +3620,15 @@ def _finish_after_output_delivery(
 
     steps = execution_state["completed_steps"]
     deliveries = [step["output_delivered"] for step in steps if "output_delivered" in step]
+    if execution_state.get("user_query_requires_answer") and not _has_canonical_chat_text(
+        execution_state
+    ):
+        return ToolsToFinalOutputResult(is_final_output=False)
     if deliveries and all(deliveries) and not _flow_expected_extraction_handoff_failures(steps):
         for result in results:
             if result.tool.name == ordered[-1]:
+                if isinstance(execution_state, dict):
+                    execution_state["terminated_on_tool_output"] = True
                 return ToolsToFinalOutputResult(is_final_output=True, final_output=result.output)
     return ToolsToFinalOutputResult(is_final_output=False)
 
@@ -4761,6 +4808,60 @@ async def _execute_flow_impl(
                 )
                 if not terminal_output_ready:
                     raise
+                has_canonical_chat = (
+                    any(e.get("type") == "CHAT_OUTPUT_READY" for e in pending_output_events)
+                    or _has_canonical_chat_text(flow_execution_state)
+                )
+                needs_closing_answer = (
+                    bool(flow_execution_state.get("user_query_requires_answer"))
+                    and not has_canonical_chat
+                    and pending_run_finished_event is None
+                )
+                if needs_closing_answer:
+                    from src.lib.openai_agents.curator_errors import classify_failure
+
+                    classified = classify_failure(exc)
+                    report_runtime_exception(
+                        sanitized_runtime_error("Closing supervisor answer failed after file output"),
+                        component="flow_executor",
+                        operation="closing_supervisor_answer_failed",
+                        tags={
+                            "flow_failure_type": type(exc).__name__,
+                            "failure_category": classified.category,
+                            "provider": classified.provider,
+                        },
+                        context={
+                            "document_id": document_id,
+                            "session_id": session_id,
+                            "trace_id": trace_id,
+                            "flow_run_id": flow_run_id,
+                            "flow_id": str(flow.id),
+                            "error_type": type(exc).__name__,
+                            "failure_category": classified.category,
+                        },
+                    )
+                    logger.warning(
+                        "[Flow Executor] Closing supervisor answer failed after file output "
+                        "for flow '%s' (error_type=%s failure_category=%s)",
+                        flow.name,
+                        type(exc).__name__,
+                        classified.category,
+                        extra={"sentry_skip_event": True},
+                    )
+                    flow_status = "failed"
+                    failure_reason = classified.message
+                    yield {
+                        "type": "FLOW_ERROR",
+                        "timestamp": _now_iso(),
+                        "details": {
+                            "reason": "closing_answer_failed",
+                            "error_type": type(exc).__name__,
+                            "failure_category": classified.category,
+                            "provider": classified.provider,
+                            "message": classified.message,
+                        },
+                    }
+                    break
                 report_runtime_exception(
                     exc,
                     component="flow_executor",
@@ -5548,13 +5649,28 @@ async def _execute_flow_impl(
     else:
         output_status = "complete" if status_output_events else "none"
 
-    # Preserve current main's raw-response fallback for flows without explicit
-    # output attachments. Typed formatter branches are authoritative whenever
-    # they exist and must not be accompanied by the runner's generic response.
+    late_budget_exc: Optional[PaperRunBudgetExceededError] = None
+    if flow_status == "completed" and not is_benchmark_provider_budget_active():
+        active_budget = current_paper_run_budget()
+        if active_budget is not None:
+            try:
+                active_budget.check_wall_clock()
+            except PaperRunBudgetExceededError as exc:
+                late_budget_exc = exc
+
+    # CHAT_OUTPUT_READY owns canonical chat prose when present. Otherwise,
+    # yield the supervisor's authored RUN_FINISHED so completed flows (including
+    # file-only formatter runs) preserve substantive answers alongside files,
+    # without exposing tool-receipt short-circuits or late-budget failures.
+    has_chat_output = any(
+        output_event.get("type") == "CHAT_OUTPUT_READY"
+        for output_event in produced_output_events
+    )
     if (
         flow_status == "completed"
-        and not expected_output_attachments
-        and not produced_output_events
+        and late_budget_exc is None
+        and not has_chat_output
+        and not flow_execution_state.get("terminated_on_tool_output")
         and pending_run_finished_event is not None
     ):
         yield pending_run_finished_event
@@ -5578,14 +5694,6 @@ async def _execute_flow_impl(
             flow.name,
         )
 
-    late_budget_exc: Optional[PaperRunBudgetExceededError] = None
-    if flow_status == "completed" and not is_benchmark_provider_budget_active():
-        active_budget = current_paper_run_budget()
-        if active_budget is not None:
-            try:
-                active_budget.check_wall_clock()
-            except PaperRunBudgetExceededError as exc:
-                late_budget_exc = exc
     if late_budget_exc is not None:
         report_paper_run_budget_exceeded(
             late_budget_exc,

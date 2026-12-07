@@ -362,7 +362,12 @@ def _execute_flow_visible_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Project a durable supervisor completion into the chat's text contract."""
     if event.get("type") != "RUN_FINISHED":
         return event
-    return {**event, "type": "TEXT_MESSAGE_CONTENT", "content": str(event.get("response") or "").strip()}
+    return {
+        **event,
+        "type": "TEXT_MESSAGE_CONTENT",
+        "content": str(event.get("response") or "").strip(),
+        "observer_reconcile": True,
+    }
 
 
 def _build_execute_flow_transcript_row_from_event(
