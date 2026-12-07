@@ -654,3 +654,20 @@ def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_
     assert traced[0]["event_type"] == "extraction.files_read"
     assert traced[0]["trace_id"] == run_id
     assert traced[0]["output_summary"]["files_read"] == expected_files
+
+    # Aborted PostgreSQL transaction committed without rollback: PostgreSQL rolls back while
+    # psycopg2 returns normally — row must be absent and zero trace events may be emitted.
+    from sqlalchemy.exc import SQLAlchemyError
+
+    traced.clear()
+    aborted_id = None
+    with SessionLocal() as db:
+        aborted_saved = persist_extraction_result(req, db=db).extraction_result
+        aborted_id = aborted_saved.extraction_result_id
+        with pytest.raises(SQLAlchemyError):
+            db.execute(text("SELECT 1 / 0"))
+        db.commit()
+
+    assert traced == []
+    with SessionLocal() as verify_db:
+        assert verify_db.get(ExtractionResultModel, aborted_id) is None

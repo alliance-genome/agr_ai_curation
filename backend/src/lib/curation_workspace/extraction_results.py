@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from uuid import UUID
-from weakref import WeakKeyDictionary, WeakSet, ref
+from weakref import ref
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -340,10 +340,7 @@ def persist_extraction_result(
             if isinstance(session, Session):
                 session.flush()
                 _defer_trace_files_read(session, record)
-                session.commit()
-            else:
-                session.commit()
-                _emit_files_read_traces((record,))
+            session.commit()
             session.refresh(record)
         else:
             session.flush()
@@ -470,17 +467,11 @@ def persist_inline_validated_extraction_result(
                 )
             raise
 
+        _defer_trace_files_read(session, record)
         if owns_session:
-            if isinstance(session, Session):
-                _defer_trace_files_read(session, record)
-                session.commit()
-            else:
-                session.commit()
-                _emit_files_read_traces((record,))
-            session.refresh(record)
-        else:
-            _defer_trace_files_read(session, record)
-            session.refresh(record)
+            session.commit()
+
+        session.refresh(record)
         return _inline_persistence_result(
             record,
             created_new=True,
@@ -523,18 +514,14 @@ def persist_extraction_results(
                 session.flush()
                 for record in records:
                     _defer_trace_files_read(session, record)
-                session.commit()
-            else:
-                session.commit()
-                _emit_files_read_traces(records)
-            for record in records:
-                session.refresh(record)
+            session.commit()
         else:
             session.flush()
             for record in records:
                 _defer_trace_files_read(session, record)
-            for record in records:
-                session.refresh(record)
+
+        for record in records:
+            session.refresh(record)
 
         return [
             CurationExtractionPersistenceResponse(
@@ -593,7 +580,6 @@ def persist_idempotent_extraction_results(
     owns_session = db is None
     session = db or SessionLocal()
     authoritative_records: list[CurationExtractionResultRecordModel] = []
-    created_records: list[CurationExtractionResultRecordModel] = []
 
     try:
         for request in unique_requests:
@@ -636,18 +622,10 @@ def persist_idempotent_extraction_results(
             _assert_matching_execution_receipt(request.execution_receipt, getattr(authoritative, "execution_receipt", None))
             authoritative_records.append(authoritative)
             if created_new:
-                created_records.append(authoritative)
-                if not owns_session:
-                    _defer_trace_files_read(session, authoritative)
+                _defer_trace_files_read(session, authoritative)
 
         if owns_session:
-            if isinstance(session, Session):
-                for record in created_records:
-                    _defer_trace_files_read(session, record)
-                session.commit()
-            else:
-                session.commit()
-                _emit_files_read_traces(created_records)
+            session.commit()
 
         for record in authoritative_records:
             session.refresh(record)
@@ -1022,10 +1000,11 @@ def _files_read(
     )
 
 
-_PENDING_CONNECTION_FILES_READ_TRACES: WeakKeyDictionary[
-    Connection, list[tuple[Any, _FilesReadTracePayload]]
-] = WeakKeyDictionary()
-_CONNECTION_FILES_READ_HOOKS: WeakSet[Connection] = WeakSet()
+_PENDING_CONNECTION_TRACES_ATTR = "_extraction_files_read_pending_traces"
+_CONNECTION_TRACE_HOOKS_ATTR = "_extraction_files_read_trace_hooks_installed"
+# psycopg2.extensions.TRANSACTION_STATUS_INERROR: COMMIT on an aborted PostgreSQL
+# transaction executes ROLLBACK and returns without raising in psycopg2.
+_PSYCOPG2_TRANSACTION_STATUS_INERROR = 3
 
 
 @dataclass(frozen=True)
@@ -1050,23 +1029,47 @@ def _files_read_trace_payload(
 def _emit_files_read_trace(payload: _FilesReadTracePayload) -> None:
     """A durable trace event naming the files a saved result read (ids and names only)."""
 
-    write_extraction_trace_event(
-        event_type="extraction.files_read",
-        trace_id=payload.trace_id,
-        output_summary={
-            "extraction_result_id": payload.extraction_result_id,
-            "files_read": payload.files_read,
-        },
-    )
+    try:
+        write_extraction_trace_event(
+            event_type="extraction.files_read",
+            trace_id=payload.trace_id,
+            output_summary={
+                "extraction_result_id": payload.extraction_result_id,
+                "files_read": payload.files_read,
+            },
+        )
+    except Exception as exc:
+        try:
+            from src.lib.observability.runtime import (
+                report_runtime_exception,
+                sanitized_runtime_error,
+            )
+
+            report_runtime_exception(
+                sanitized_runtime_error("Failed to emit extraction.files_read trace event"),
+                component="extraction_results",
+                operation="files_read_trace_failed",
+                level="warning",
+                context={"error_type": type(exc).__name__},
+            )
+        except Exception:
+            pass
+        logger.warning(
+            "Failed to emit extraction.files_read trace event (%s)",
+            type(exc).__name__,
+            extra={"sentry_skip_event": True},
+        )
 
 
-def _emit_files_read_traces(
-    records: Sequence[CurationExtractionResultRecordModel],
-) -> None:
-    for record in records:
-        payload = _files_read_trace_payload(record)
-        if payload is not None:
-            _emit_files_read_trace(payload)
+def _is_dbapi_transaction_aborted(connection: Connection) -> bool:
+    try:
+        driver_conn = getattr(connection.connection, "driver_connection", None)
+    except Exception:
+        return False
+    get_status = getattr(driver_conn, "get_transaction_status", None)
+    if callable(get_status):
+        return get_status() == _PSYCOPG2_TRANSACTION_STATUS_INERROR
+    return False
 
 
 def _active_connection_transactions(connection: Connection) -> set[Any]:
@@ -1099,24 +1102,22 @@ def _discard_pending_connection_traces(
     connection: Connection,
     transactions: set[Any],
 ) -> None:
-    pending = _PENDING_CONNECTION_FILES_READ_TRACES.get(connection)
+    pending = getattr(connection, _PENDING_CONNECTION_TRACES_ATTR, None)
     if not pending:
         return
     remaining = [
-        (entry_tx, payload)
-        for entry_tx, payload in pending
-        if entry_tx not in transactions
+        (entry_tx_ref, payload)
+        for entry_tx_ref, payload in pending
+        if (entry_tx := entry_tx_ref()) is not None and entry_tx not in transactions
     ]
-    if remaining:
-        _PENDING_CONNECTION_FILES_READ_TRACES[connection] = remaining
-    else:
-        _PENDING_CONNECTION_FILES_READ_TRACES.pop(connection, None)
+    setattr(connection, _PENDING_CONNECTION_TRACES_ATTR, remaining)
 
 
 def _ensure_connection_files_read_trace_hooks(connection: Connection) -> None:
-    if connection in _CONNECTION_FILES_READ_HOOKS:
+    if getattr(connection, _CONNECTION_TRACE_HOOKS_ATTR, False):
         return
-    _CONNECTION_FILES_READ_HOOKS.add(connection)
+    setattr(connection, _CONNECTION_TRACE_HOOKS_ATTR, True)
+    setattr(connection, _PENDING_CONNECTION_TRACES_ATTR, [])
 
     conn_ref = ref(connection)
     conn_cls = type(connection)
@@ -1130,14 +1131,18 @@ def _ensure_connection_files_read_trace_hooks(connection: Connection) -> None:
         if conn is None:
             return
         active = _active_connection_transactions(conn)
+        aborted = _is_dbapi_transaction_aborted(conn)
         try:
             orig_commit_impl(conn)
         except BaseException:
             _discard_pending_connection_traces(conn, active)
             raise
-        pending = _PENDING_CONNECTION_FILES_READ_TRACES.pop(conn, None) or []
-        for entry_tx, payload in pending:
-            if entry_tx in active:
+        pending = getattr(conn, _PENDING_CONNECTION_TRACES_ATTR, None) or []
+        setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, [])
+        if aborted:
+            return
+        for entry_tx_ref, payload in pending:
+            if entry_tx_ref() in active:
                 _emit_files_read_trace(payload)
 
     def _wrapped_rollback_impl() -> None:
@@ -1147,7 +1152,7 @@ def _ensure_connection_files_read_trace_hooks(connection: Connection) -> None:
         try:
             orig_rollback_impl(conn)
         finally:
-            _PENDING_CONNECTION_FILES_READ_TRACES.pop(conn, None)
+            setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, [])
 
     def _wrapped_release_savepoint_impl(name: str) -> None:
         conn = conn_ref()
@@ -1161,12 +1166,16 @@ def _ensure_connection_files_read_trace_hooks(connection: Connection) -> None:
         )
         orig_release_savepoint_impl(conn, name)
         if target is not None and parent is not None:
-            pending = _PENDING_CONNECTION_FILES_READ_TRACES.get(conn)
+            pending = getattr(conn, _PENDING_CONNECTION_TRACES_ATTR, None)
             if pending:
-                _PENDING_CONNECTION_FILES_READ_TRACES[conn] = [
-                    (parent if entry_tx in promoted else entry_tx, payload)
-                    for entry_tx, payload in pending
-                ]
+                parent_ref = ref(parent)
+                updated = []
+                for entry_tx_ref, payload in pending:
+                    entry_tx = entry_tx_ref()
+                    if entry_tx is None:
+                        continue
+                    updated.append((parent_ref if entry_tx in promoted else entry_tx_ref, payload))
+                setattr(conn, _PENDING_CONNECTION_TRACES_ATTR, updated)
 
     def _wrapped_rollback_to_savepoint_impl(name: str) -> None:
         conn = conn_ref()
@@ -1195,14 +1204,16 @@ def _defer_trace_files_read(
     if payload is None or not isinstance(session, Session):
         return
 
-    connection = session.connection()
+    connection = session.connection(
+        bind_arguments={"mapper": CurationExtractionResultRecordModel}
+    )
     transaction = connection.get_nested_transaction() or connection.get_transaction()
     if transaction is None:
         return
 
     _ensure_connection_files_read_trace_hooks(connection)
-    pending = _PENDING_CONNECTION_FILES_READ_TRACES.setdefault(connection, [])
-    pending.append((transaction, payload))
+    pending = getattr(connection, _PENDING_CONNECTION_TRACES_ATTR)
+    pending.append((ref(transaction), payload))
 
 
 def _build_extraction_result_record(
