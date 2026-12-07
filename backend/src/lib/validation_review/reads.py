@@ -541,41 +541,36 @@ def _rows_align_with_candidates(rows, candidates, identity_fields):
 def _unique_row_candidate_pairs(rows, top_candidates, spec):
     if not isinstance(rows, list) or not rows or not isinstance(top_candidates, list) or not top_candidates:
         return []
-    aligned = _aligned_candidate_indices(top_candidates, spec)
-    aligned_candidates = [candidate for _, candidate in aligned]
-    if (all(_candidate_disposition(candidate) is not None for candidate in aligned_candidates)
-            and _rows_align_with_candidates(rows, aligned_candidates, spec.identity_fields)):
-        return [(cand_index, row_index) for (cand_index, _), row_index in zip(aligned, range(len(rows)))]
-    cands_by_id = {}
+    cand_count = {}
+    cand_first = {}
     for cand_index, candidate in enumerate(top_candidates):
         if not isinstance(candidate, dict):
             continue
         cand_id = _scalar_identity(candidate.get("value"))
         if cand_id is not None:
-            cands_by_id.setdefault(cand_id, []).append(cand_index)
-    if not cands_by_id:
+            cand_count[cand_id] = cand_count.get(cand_id, 0) + 1
+            cand_first.setdefault(cand_id, cand_index)
+    if not cand_count:
         return []
-    row_matches = []
-    cand_degree = {}
-    for row_index, row in enumerate(rows):
-        identities = _row_identities(row, spec.identity_fields)
-        if not identities:
-            continue
-        matched_cands = set()
+    row_identities = [_row_identities(row, spec.identity_fields) for row in rows]
+    row_id_count = {}
+    for identities in row_identities:
         for identity in identities:
-            matched_cands.update(cands_by_id.get(identity, ()))
-        if len(matched_cands) == 1:
-            cand_index = next(iter(matched_cands))
-            row_matches.append((cand_index, row_index))
-            cand_degree[cand_index] = cand_degree.get(cand_index, 0) + 1
-        elif len(matched_cands) > 1:
-            for cand_index in matched_cands:
-                cand_degree[cand_index] = cand_degree.get(cand_index, 0) + 2
-    return [
-        (cand_index, row_index)
-        for cand_index, row_index in row_matches
-        if cand_degree.get(cand_index) == 1
-    ]
+            row_id_count[identity] = row_id_count.get(identity, 0) + 1
+    pairs = []
+    for row_index, identities in enumerate(row_identities):
+        total_cands = 0
+        matched_id = None
+        for identity in identities:
+            count = cand_count.get(identity, 0)
+            if count:
+                total_cands += count
+                matched_id = identity
+                if total_cands > 1:
+                    break
+        if total_cands == 1 and row_id_count.get(matched_id) == 1:
+            pairs.append((cand_first[matched_id], row_index))
+    return pairs
 
 
 def _extra_rows_for_candidates(result, contract, top_candidates, pairs_by_field):

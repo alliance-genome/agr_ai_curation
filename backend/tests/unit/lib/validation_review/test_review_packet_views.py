@@ -730,29 +730,31 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
     assert all("short_citation" not in c and "title" not in c for c in cross_preserved["candidates"])
     assert cross_preserved["additional_fields"]["candidate_references"] == cross_id_ambiguous["candidate_references"]
 
-    # Equal-length cross-identifier ambiguity without scientific_assessment: two rows both carrying
-    # curie="AGRKB:42" and reference_id=42 must not swap citations onto candidates ("AGRKB:42", "42").
-    swapped_cross_id = {
-        "status": "unresolved",
-        "validator_agent": validator_agent,
-        "resolved_values": {},
-        "resolved_objects": [],
-        "candidates": [
-            {"value": "AGRKB:42", "label": "First title", "score": 0.3, "object_type": "Reference", "details": {}},
-            {"value": "42", "label": "Second title", "score": 0.9, "object_type": "Reference", "details": {}},
-        ],
-        "candidate_references": [
-            {"curie": "AGRKB:42", "reference_id": 42, "title": "Second title", "short_citation": "Second citation"},
-            {"curie": "AGRKB:42", "reference_id": 42, "title": "First title", "short_citation": "First citation"},
-        ],
-    }
-    swapped_preserved = _packet_answer(
-        _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
-        {"state": "completed", "result": swapped_cross_id},
-        _PacketEvidence(),
-    )
-    assert all("short_citation" not in c and "title" not in c for c in swapped_preserved["candidates"])
-    assert swapped_preserved["additional_fields"]["candidate_references"] == swapped_cross_id["candidate_references"]
+    # Equal-length cross-identifier ambiguity (with or without scientific_assessment): two rows
+    # both carrying curie="AGRKB:42" and reference_id=42 must not swap citations onto candidates.
+    for assessed in (False, True):
+        details = {"scientific_assessment": {"disposition": "plausible", "explanation": "Lookup matched."}} if assessed else {}
+        swapped_cross_id = {
+            "status": "unresolved",
+            "validator_agent": validator_agent,
+            "resolved_values": {},
+            "resolved_objects": [],
+            "candidates": [
+                {"value": "AGRKB:42", "label": "First title", "score": 0.3, "object_type": "Reference", "details": details},
+                {"value": "42", "label": "Second title", "score": 0.9, "object_type": "Reference", "details": details},
+            ],
+            "candidate_references": [
+                {"curie": "AGRKB:42", "reference_id": 42, "title": "Second title", "short_citation": "Second citation"},
+                {"curie": "AGRKB:42", "reference_id": 42, "title": "First title", "short_citation": "First citation"},
+            ],
+        }
+        swapped_preserved = _packet_answer(
+            _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
+            {"state": "completed", "result": swapped_cross_id},
+            _PacketEvidence(),
+        )
+        assert all("short_citation" not in c and "title" not in c for c in swapped_preserved["candidates"])
+        assert swapped_preserved["additional_fields"]["candidate_references"] == swapped_cross_id["candidate_references"]
 
 
 def test_experimental_condition_component_validations_strip_source_records_and_trim_resolved_components():
