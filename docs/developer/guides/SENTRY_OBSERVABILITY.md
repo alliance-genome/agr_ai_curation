@@ -314,9 +314,11 @@ installed. With monitoring enabled, each integration has an independent opt-in.
 `SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=true` wraps agent and tool execution.
 `SENTRY_OPENAI_INTEGRATION_ENABLED=true` wraps lower-level OpenAI SDK calls.
 Both switches default to `false`, which excludes the corresponding integration
-from Sentry's automatic setup. Restart the backend and worker after changing
-these settings. Verify in a dev smoke that any enabled integration supplies the
-needed spans and works alongside Langfuse OpenInference tracing.
+from Sentry's automatic setup. After changing these settings, use your deployment's
+Compose launch procedure to recreate the `backend` and `benchmark_worker`
+containers with the updated environment. Verify in a dev smoke that any enabled
+integration supplies the needed spans and works alongside Langfuse OpenInference
+tracing.
 
 Keep `SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false` for self-hosted Sentry unless a
 dev smoke proves standalone streamed GenAI spans are supported by that instance.
