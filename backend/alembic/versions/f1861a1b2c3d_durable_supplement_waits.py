@@ -36,5 +36,5 @@ def upgrade():
 
 def downgrade():
     raise NotImplementedError(
-        "Paused waits require an explicit disposition before downgrading"
+        "f1861a1b2c3d is forward-only. Paused waits require an explicit disposition before downgrading."
     )
