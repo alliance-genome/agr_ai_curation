@@ -35,3 +35,8 @@ class SupplementPlan:
     login_expires_at: float | None
     owner_user_id: int
     conversion_refusal: FileReason | None = None
+
+    def selection_checksums(self) -> dict[str, dict[str, str | None]]:
+        """Replay the curator's selection without serializing their request context."""
+        return {item.provider_file_id: {"md5": item.md5, "converted_md5": item.converted_md5}
+                for item in self.chosen}

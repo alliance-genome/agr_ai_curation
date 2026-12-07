@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
-from uuid import UUID
+from pathlib import Path
+from typing import Iterable, Literal, Optional
+from uuid import UUID, uuid4
 
 from sqlalchemy import exists, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -21,6 +23,7 @@ from src.lib.openai_agents.config import (
     get_document_source_poll_interval_seconds,
     get_document_source_request_timeout_seconds,
     get_document_supplement_listing_poll_seconds,
+    get_document_supplement_wait_max_lifetime_seconds,
     get_pdf_document_error_message_max_chars,
     get_pdf_job_error_message_max_chars,
     get_pdf_no_job_orphan_batch_size,
@@ -48,6 +51,8 @@ from src.models.sql.pdf_processing_job import (
 )
 from src.schemas.pdf_jobs import PdfJobListResponse, PdfJobResponse
 from src.services.processing_status_policy import (
+    ACTIVE_PDF_JOB_STATUSES as _ACTIVE_STATUSES,
+    TERMINAL_PDF_JOB_STATUSES as _TERMINAL_STATUSES,
     PDF_JOB_STATUS_TO_PROCESSING_STATUS,
     TERMINAL_PROCESSING_STATUSES,
 )
@@ -58,16 +63,6 @@ logger = logging.getLogger(__name__)
 _pending_snapshots: set[asyncio.Task] = set()
 
 
-_TERMINAL_STATUSES = {
-    PdfJobStatus.COMPLETED.value,
-    PdfJobStatus.FAILED.value,
-    PdfJobStatus.CANCELLED.value,
-}
-_ACTIVE_STATUSES = {
-    PdfJobStatus.PENDING.value,
-    PdfJobStatus.RUNNING.value,
-    PdfJobStatus.CANCEL_REQUESTED.value,
-}
 # Stages in which a living job asks the document-source provider again at every
 # poll interval and records it (``update_progress``). Only these can be told
 # dead from their last activity alone.
@@ -176,7 +171,31 @@ def _store_terminal_metadata(
             completed_at=_as_utc(completed_at),
             outcome=outcome,
         )
+    current_metadata.pop("pause_reason", None)
+    if current_metadata.get("upload_mode") == "provider_conversion":
+        current_metadata["spool_cleanup_pending"] = True
     job.metadata_json = current_metadata
+
+
+def uploaded_wait_spool_path(job_id: UUID) -> Path:
+    from src.config import get_pdf_storage_path
+
+    return Path(get_pdf_storage_path()) / ".add_spool" / f"{job_id}.pdf"
+
+
+def unlink_wait_spool(job_id: UUID) -> None:
+    path = uploaded_wait_spool_path(job_id)
+    path.unlink(missing_ok=True)
+    path.with_name(f".{path.name}.tmp").unlink(missing_ok=True)
+
+
+def clean_terminal_wait_spool(session, job_id: UUID) -> None:
+    """Unlink only after the terminal commit. A failed cleanup remains eligible for the sweep."""
+    unlink_wait_spool(job_id)
+    session.execute(update(PdfProcessingJob).where(PdfProcessingJob.id == job_id).values(
+        metadata_json=PdfProcessingJob.metadata_json.op("-")("spool_cleanup_pending")
+    ))
+    session.commit()
 
 
 def _to_response(job: PdfProcessingJob) -> PdfJobResponse:
@@ -322,6 +341,110 @@ def _close_open_supplement_entries(job: PdfProcessingJob, *, reason: str, now: d
     job.metadata_json = metadata
 
 
+# A stale worker can wake after another process has resumed the same job.
+# asyncio tasks and to_thread propagate this non-secret attempt ID.
+wait_attempt: ContextVar[str | None] = ContextVar("supplement_wait_attempt", default=None)
+
+
+class WaitAttemptEnded(Exception):
+    """Another attempt owns the wait. Stop before doing any provider or file work."""
+
+
+def _require_current_attempt(job: PdfProcessingJob) -> None:
+    if (job.metadata_json or {}).get("wait_attempt") != wait_attempt.get() or job.status == PdfJobStatus.PAUSED.value:
+        raise WaitAttemptEnded()
+
+
+class WaitNotResumable(ValueError):
+    """The owned job cannot accept a resume request in its current state."""
+
+
+def _pause_wait(job: PdfProcessingJob, reason: Literal["auth_expired", "backend_restart"]) -> None:
+    job.status = PdfJobStatus.PAUSED.value
+    job.current_stage = WAITING_FOR_SUPPLEMENTS_STAGE
+    job.message = ("Sign in to resume waiting for supplements." if reason == "auth_expired"
+                   else "Supplement wait interrupted. Resume to check conversion status.")
+    job.metadata_json = {**(job.metadata_json or {}), "pause_reason": reason}
+
+
+def pause_supplement_wait(
+    *, job_id: UUID | str, reason: Literal["auth_expired", "backend_restart"], supplements: list[dict] | None = None,
+) -> None:
+    with SessionLocal.begin() as session:
+        job = session.get(PdfProcessingJob, _to_uuid(job_id), with_for_update=True)
+        if job is None or job.status in _TERMINAL_STATUSES or job.status == PdfJobStatus.PAUSED.value:
+            return
+        _require_current_attempt(job)
+        if not is_supplement_add_job(job):
+            raise WaitNotResumable("Only a supplement job can pause for a provider wait.")
+        if reason == "backend_restart" and job.current_stage != WAITING_FOR_SUPPLEMENTS_STAGE:
+            return
+        if supplements is not None:
+            job.metadata_json = {**(job.metadata_json or {}), "supplements": supplements}
+        now = datetime.now(timezone.utc)
+        if job.cancel_requested:
+            _finalize_cancelled(session, job, now=now)
+        elif not _expire_wait(job, now):
+            _pause_wait(job, reason)
+
+
+@dataclass(frozen=True)
+class ResumedWait:
+    job: PdfJobResponse
+    attempt: str
+    selection_checksums: dict[str, dict[str, str | None]]
+    uploaded_supplement: dict | None
+
+
+def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
+    """Serialize resume with cancel, expiry and another tab's resume."""
+    with SessionLocal() as session:
+        job = session.scalar(select(PdfProcessingJob).where(
+            PdfProcessingJob.id == job_id, PdfProcessingJob.user_id == user_id,
+        ).with_for_update())
+        if job is None:
+            return None
+        if job.status != PdfJobStatus.PAUSED.value or not is_supplement_add_job(job):
+            raise WaitNotResumable("Only a paused supplement wait can be resumed.")
+        now = datetime.now(timezone.utc)
+        if _expire_wait(job, now):
+            cleanup = job.metadata_json.get("spool_cleanup_pending")
+            session.commit()
+            if cleanup:
+                clean_terminal_wait_spool(session, job_id)
+            raise WaitNotResumable("The supplement wait has expired.")
+        metadata = dict(job.metadata_json)
+        entries = metadata.get("supplements")
+        checksums = metadata.get("selection_checksums", {})
+        uploaded = metadata.get("uploaded_supplement")
+        if not entries or (uploaded is None and any(
+            entry["provider_file_id"] not in checksums for entry in entries if entry["state"] not in _FINAL_SUPPLEMENT_STATES
+        )):
+            raise WaitNotResumable("The original selection is unavailable. Cancel this wait and select the files again.")
+        metadata.pop("pause_reason")
+        metadata["wait_attempt"] = uuid4().hex
+        job.metadata_json = metadata
+        job.status = PdfJobStatus.PENDING.value
+        job.updated_at = now
+        job.message = "Resuming supplement wait"
+        claim = ResumedWait(_to_response(job), metadata["wait_attempt"], checksums, uploaded)
+        session.commit()
+        return claim
+
+
+def _expire_wait(job: PdfProcessingJob, now: datetime) -> bool:
+    if (now - _as_utc(job.created_at)).total_seconds() < get_document_supplement_wait_max_lifetime_seconds():
+        return False
+    _close_open_supplement_entries(job, reason=FileReason.NOT_CONVERTED_IN_TIME.value, now=now)
+    job.status = PdfJobStatus.COMPLETED.value
+    job.current_stage = "completed"
+    job.message = "Supplement wait expired"
+    job.completed_at = now
+    job.progress_percentage = 100
+    _store_terminal_metadata(job, metadata=None, outcome="completed", completed_at=now)
+    return True
+
+
 def _reconcile_stale_job(
     session,
     job: PdfProcessingJob,
@@ -332,6 +455,12 @@ def _reconcile_stale_job(
     if job.status not in _ACTIVE_STATUSES:
         return False
 
+    waiting = job.current_stage == WAITING_FOR_SUPPLEMENTS_STAGE and is_supplement_add_job(job)
+    if waiting and not job.cancel_requested and _expire_wait(job, now):
+        return True
+    if job.status == PdfJobStatus.PAUSED.value:
+        return False
+
     if stale_after_seconds <= 0:
         return False
 
@@ -339,6 +468,10 @@ def _reconcile_stale_job(
     age_seconds = (now - last_activity).total_seconds()
     if age_seconds < stale_after_seconds:
         return False
+
+    if waiting and not job.cancel_requested:
+        _pause_wait(job, "backend_restart")
+        return True
 
     if job.started_at is None:
         job.started_at = last_activity
@@ -751,6 +884,7 @@ def complete_import_and_start_supplement_wait(
     user_id: int,
     message: Optional[str] = None,
     metadata: Optional[dict] = None,
+    selection_checksums: dict[str, dict[str, str | None]],
 ) -> tuple[Optional[PdfJobResponse], Optional[PdfJobResponse]]:
     """Atomically complete an import job and hand off or close its queued supplements.
 
@@ -845,6 +979,7 @@ def complete_import_and_start_supplement_wait(
                     metadata_json={
                         JOB_KIND_KEY: SUPPLEMENT_WAIT_JOB_KIND,
                         "supplements": handoff_entries,
+                        "selection_checksums": selection_checksums,
                     },
                 )
                 try:
@@ -988,8 +1123,9 @@ def record_provider_conversion_request(*, job_id: UUID | str) -> bool:
         job = session.execute(
             select(PdfProcessingJob).where(PdfProcessingJob.id == _to_uuid(job_id)).with_for_update()
         ).scalar_one_or_none()
-        if job is None or job.status not in _ACTIVE_STATUSES:
+        if job is None or job.status not in _ACTIVE_STATUSES or job.status == PdfJobStatus.PAUSED.value:
             return False
+        _require_current_attempt(job)
         if job.cancel_requested or job.status == PdfJobStatus.CANCEL_REQUESTED.value:
             raise PDFCancellationError("Processing cancelled by user request")
         metadata = dict(job.metadata_json or {})
@@ -1049,6 +1185,8 @@ def end_supplement_wait_for_delete(
         job.cancel_requested = True
         _finalize_cancelled(session, job, now=datetime.now(timezone.utc))
         session.commit()
+        if (job.metadata_json or {}).get("spool_cleanup_pending"):
+            clean_terminal_wait_spool(session, job.id)
         return True
     except Exception:
         session.rollback()
@@ -1063,7 +1201,7 @@ def get_active_job_for_document(
     reconcile_stale: bool = False,
     connection: object | None = None,
 ) -> Optional[PdfJobResponse]:
-    """Return the active job (pending/running/cancel_requested) for a document, if any."""
+    """Return the job holding the active slot for a document, including a paused wait."""
     from src.lib.document_files.paper_lock import open_paper_lock_session
 
     bound_session = open_paper_lock_session(connection)
@@ -1358,7 +1496,7 @@ def request_cancel(*, job_id: UUID | str, user_id: int) -> Optional[PdfJobRespon
         if job.status not in _TERMINAL_STATUSES:
             now = datetime.now(timezone.utc)
             job.cancel_requested = True
-            if _polling_stopped(job, now=now):
+            if job.status == PdfJobStatus.PAUSED.value or _polling_stopped(job, now=now):
                 # No task will see the flag (a backend restart ended the
                 # wait), so the cancel is finalized here, freeing the paper.
                 _finalize_cancelled(session, job, now=now)
@@ -1370,6 +1508,9 @@ def request_cancel(*, job_id: UUID | str, user_id: int) -> Optional[PdfJobRespon
             session.commit()
             session.refresh(job)
 
+        if (job.metadata_json or {}).get("spool_cleanup_pending"):
+            clean_terminal_wait_spool(session, job.id)
+            session.refresh(job)
         return _to_response(job)
     finally:
         session.close()
@@ -1494,6 +1635,7 @@ def update_progress(
         if document_id is not None and job.document_id != _to_uuid(document_id):
             return None
 
+        _require_current_attempt(job)
         if job.status in _TERMINAL_STATUSES:
             return _to_response(job)
 
@@ -1555,6 +1697,7 @@ def mark_completed_in_session(
         return None, False
     if document_id is not None and job.document_id != _to_uuid(document_id):
         return job, False
+    _require_current_attempt(job)
     if job.status in _TERMINAL_STATUSES:
         return job, False
     if reject_if_cancelled and job.cancel_requested:
@@ -1627,6 +1770,7 @@ def mark_failed(
             return None
         if document_id is not None and job.document_id != _to_uuid(document_id):
             return None
+        _require_current_attempt(job)
         if job.status in _TERMINAL_STATUSES:
             if reconcile_document and _reconcile_terminal_document(session, job):
                 session.commit()
@@ -1707,6 +1851,7 @@ def mark_cancelled(
             return None
         if document_id is not None and job.document_id != _to_uuid(document_id):
             return None
+        _require_current_attempt(job)
         if job.status in _TERMINAL_STATUSES:
             if reconcile_document and _reconcile_terminal_document(session, job):
                 session.commit()

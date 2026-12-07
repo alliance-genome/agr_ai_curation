@@ -2509,6 +2509,11 @@ def get_document_supplement_wait_timeout_seconds() -> float:
     return value
 
 
+def get_document_supplement_wait_max_lifetime_seconds() -> int:
+    """Maximum elapsed time across all attempts, including time paused."""
+    return _get_positive_env_int("DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS", 86400)
+
+
 def get_document_supplement_add_reserve_seconds() -> float:
     """Login time kept back, before the curator's login expires, to add the converted files."""
     name = "DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS"
@@ -2606,6 +2611,7 @@ def validate_document_source_wait_settings() -> None:
         max_failed_reads = get_document_source_listing_max_failed_reads()
         max_polls = get_document_source_max_polls_per_wait()
         get_document_supplement_max_concurrent_waits()
+        get_document_supplement_wait_max_lifetime_seconds()
     except ValueError as error:
         raise DocumentSourceWaitSettingsError(str(error)) from error
     main_polls = main_wait_max_polls(deadline_seconds=deadline_seconds, poll_seconds=poll_seconds)

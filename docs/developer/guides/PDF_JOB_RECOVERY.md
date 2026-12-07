@@ -75,3 +75,38 @@ Focused tests live in `tests/unit/api/test_pdf_jobs_stream.py`,
 service, provisioning, and startup tests. PostgreSQL tests exercise competing
 owners/writers, terminal documents, latest-job semantics, candidate rollback and
 retry, scoped selection, stable ties, and REST totals.
+
+## Durable supplement waits
+
+A provider login refusal or the login reaching its configured add-time reserve
+pauses a supplement import. Recovery pauses a stale job in the supplement wait
+stage. The main paper stays readable. The job snapshot includes `status=paused`
+and `metadata.pause_reason` (`auth_expired` or `backend_restart`). Paused jobs
+continue to reserve their paper's active-job slot.
+
+The owner can call `POST /api/weaviate/pdf-jobs/{job_id}/resume` with a fresh
+browser login. The service locks the row, checks its lifetime, claims the wait
+and returns the job snapshot. A missing or foreign job returns 404, a missing
+curator login returns 401, and an ineligible job returns 409. The worker reads
+conversion status and lists artifacts with the owner's current access. A terminal
+failed or not-converted answer gets one confirming poll when time permits.
+Unfinished files retain their individual outcomes for an explicit Retry or Add.
+A wait created before the upgrade can lack the curator's selected checksums.
+In that case resume returns 409 and the owner can cancel and select again.
+A manually uploaded PDF spooled by a pre-upgrade worker also lacks a durable
+link from its spool filename to the job. Those older files require offline
+storage reconciliation because the sweep can only remove files with a known owner.
+
+Only selection checksums, file outcomes and the upload details needed to
+reopen a job-owned PDF spool are durable. Each resumed task gets an attempt ID
+so an interrupted worker cannot overwrite its progress. The provider credential
+comes from the current request and lives in memory.
+
+`DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` bounds consecutive failed polls.
+`DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS` bounds the total age from job
+creation, including time paused, and defaults to 86400 seconds. At expiry the
+sweep completes the job and marks open files `not_converted_in_time`. Cancel
+finalizes a paused wait under the same row lock. Both release the active slot.
+Imported PDFs use anonymous spools. Provider-uploaded PDFs use a job-UUID
+spool on the shared document volume. Terminal commit records pending cleanup
+so recovery can retry an interrupted unlink.

@@ -4002,6 +4002,7 @@ async def test_a_ready_main_paper_completes_its_import_job_and_its_supplements_g
             "job_id": "job-provider",
             "document_id": "doc-job-provider",
             "user_id": 42,
+            "selection_checksums": {"40": {"md5": "md5-40", "converted_md5": "md5-41"}},
             "message": "Processing completed",
             "metadata": {"pdf_processing_receipt": ANY},
         }
@@ -5148,6 +5149,7 @@ async def test_upload_execution_request_hands_off_to_supplement_wait_without_fil
             "job_id": "job-upload-1",
             "document_id": "doc-upload-1",
             "user_id": 42,
+            "selection_checksums": {"40": {"md5": "md5-40", "converted_md5": "md5-41"}},
             "message": "Processing completed",
             "metadata": None,
         }

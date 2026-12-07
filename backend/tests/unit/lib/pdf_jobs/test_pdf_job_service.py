@@ -998,6 +998,7 @@ def test_complete_import_and_start_supplement_wait_uses_persisted_paper_filename
         job_id=source_job.id,
         document_id=source_job.document_id,
         user_id=source_job.user_id,
+        selection_checksums={"supp-1": {"md5": None, "converted_md5": None}},
         message="Processing completed",
     )
 
@@ -1103,3 +1104,13 @@ def test_get_job_strips_legacy_per_file_conversion_details_from_response_metadat
     }
     # Does not mutate the stored ORM dict in place.
     assert "per_file_progress" in job.metadata_json["document_source"]
+
+
+def test_interrupted_worker_cannot_overwrite_resumed_progress(monkeypatch):
+    job = _build_job(status="pending")
+    job.metadata_json = {"wait_attempt": "second-attempt"}
+    session = _FakeSession(job)
+    monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
+    with pytest.raises(service_module.WaitAttemptEnded):
+        service_module.update_progress(job_id=job.id, status="running", stage="adding_supplements")
+    assert session.commit_calls == 0 and job.status == "pending"

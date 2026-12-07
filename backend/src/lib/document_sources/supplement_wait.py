@@ -48,11 +48,13 @@ from src.lib.document_sources.registry import get_document_source_provider_metad
 from src.lib.exceptions import PDFCancellationError
 from src.lib.openai_agents.config import (
     get_document_source_listing_max_failed_reads,
+    get_document_source_max_polls_per_wait,
     get_document_source_provider,
     get_document_supplement_add_reserve_seconds,
     get_document_supplement_listing_poll_seconds,
     get_document_supplement_max_concurrent_waits,
     get_document_supplement_wait_timeout_seconds,
+    get_document_supplement_wait_max_lifetime_seconds,
 )
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.pdf_jobs import service as pdf_job_service
@@ -351,7 +353,7 @@ class _Stage:
         job = await asyncio.to_thread(
             pdf_job_service.get_job_by_id, job_id=self.job_id, reconcile_stale=False
         )
-        if job is None or job.status in TERMINAL_PDF_JOB_STATUSES:
+        if job is None or job.status in TERMINAL_PDF_JOB_STATUSES or job.status == PdfJobStatus.PAUSED.value:
             raise _StopStage()
         if job.cancel_requested:
             raise PDFCancellationError("Processing cancelled by user request")
@@ -361,7 +363,7 @@ class _Stage:
         job = await asyncio.to_thread(
             pdf_job_service.get_job_by_id, job_id=self.job_id, reconcile_stale=False
         )
-        return job is None or job.status in TERMINAL_PDF_JOB_STATUSES
+        return job is None or job.status in TERMINAL_PDF_JOB_STATUSES or job.status == PdfJobStatus.PAUSED.value
 
     async def record(self, stage: str, message: str, *, error_code: str | None = None) -> None:
         metadata: dict[str, Any] = {
@@ -370,7 +372,7 @@ class _Stage:
         }
         if error_code is not None:
             metadata["error_code"] = error_code
-        await asyncio.to_thread(
+        updated = await asyncio.to_thread(
             pdf_job_service.update_progress,
             job_id=self.job_id,
             stage=stage,
@@ -378,6 +380,8 @@ class _Stage:
             status="running",
             metadata=metadata,
         )
+        if updated is not None and updated.status in TERMINAL_PDF_JOB_STATUSES:
+            raise _StopStage()
 
     def leave_out(self, provider_file_id: str, reason: FileReason | str, *,
                   measured_value: int | None = None, limit_value: int | None = None) -> None:
@@ -464,6 +468,8 @@ async def run_supplement_stage(
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
     add_files: Callable[..., Awaitable[Any]],
     request_for_add: bool = False,
+    resume_entries: list[dict] | None = None,
+    lifetime_ends_at: float | None = None,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
@@ -478,6 +484,9 @@ async def run_supplement_stage(
     """
 
     stage = _Stage(job_id=job_id, plan=plan, main_ready_at=main_ready_at, clock=clock)
+    lifetime_end = (main_ready_at + get_document_supplement_wait_max_lifetime_seconds()
+                    if lifetime_ends_at is None else lifetime_ends_at)
+    stage.wait_ends_at = min(stage.wait_ends_at, lifetime_end)
     for chosen in plan.chosen:
         stage.entries[chosen.provider_file_id] = _Entry(
             provider_file_id=chosen.provider_file_id,
@@ -491,42 +500,68 @@ async def run_supplement_stage(
             md5=chosen.md5,
         )
 
-    if plan.conversion_refusal is not None:
+    if resume_entries is not None:
+        checksums = plan.selection_checksums()
+        for saved in resume_entries:
+            entry = _Entry(**{**saved, "state": SupplementState(saved["state"])})
+            if entry.state not in _FINAL_STATES:
+                selected = checksums[entry.provider_file_id]
+                entry.md5 = selected["md5"]
+                entry.converted_md5 = selected["converted_md5"]
+                entry.state = SupplementState.WAITING if entry.converted_md5 is None else SupplementState.QUEUED
+            stage.entries[entry.provider_file_id] = entry
+
+    if plan.conversion_refusal not in (None, FileReason.LOGIN_EXPIRED):
         for file_id in stage.ids_in(SupplementState.WAITING):
             stage.leave_out(file_id, plan.conversion_refusal)
 
     try:
         await stage.checkpoint()
-        time_used_up = clock() >= stage.wait_ends_at
-        if plan.conversion_refusal is FileReason.LOGIN_EXPIRED or (time_used_up and stage.login_ended()):
-            stage.end_unfinished(FileReason.LOGIN_EXPIRED)
-            await stage.record(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE, "Supplements finished")
+        if clock() >= lifetime_end:
+            stage.end_unfinished(FileReason.NOT_CONVERTED_IN_TIME)
+            await stage.record(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE, "Supplement wait expired")
             await outcomes.completed()
             return
+        time_used_up = clock() >= stage.wait_ends_at
+        if plan.conversion_refusal is FileReason.LOGIN_EXPIRED or (time_used_up and stage.login_ended()):
+            raise DocumentSourceLoginExpired("Curator sign-in expired")
 
-        add_allowed = True
         outage = _ListingOutage()
+        initial_failed_reads = 0
         initial_listing_unavailable = False
         revalidation_unavailable = False
 
         async def read_listing(answer: SourceConversionResult | None) -> FileListing:
-            return await list_files(
-                UUID(document_id), owner_user_id=owner_user_id, provider=provider,
-                context=plan.request_context, conversion_result=answer, caller_reports_download_outages=True,
-            )
+            nonlocal initial_failed_reads
+            initial_failed_reads = 0
+            while True:
+                try:
+                    return await list_files(
+                        UUID(document_id), owner_user_id=owner_user_id, provider=provider,
+                        context=plan.request_context, conversion_result=answer, caller_reports_download_outages=True,
+                    )
+                except DocumentSourceUnavailable:
+                    initial_failed_reads += 1
+                    remaining = stage.wait_ends_at - clock()
+                    if initial_failed_reads >= get_document_source_listing_max_failed_reads() or remaining <= 0:
+                        raise
+                    await sleep(min(remaining, get_document_supplement_listing_poll_seconds()))
+                    await stage.checkpoint()
+                    if stage.login_ended():
+                        raise DocumentSourceLoginExpired("Curator sign-in expired") from None
+                    if clock() >= stage.wait_ends_at:
+                        raise
 
         try:
             listing = await read_listing(last_answer)
-            if request_for_add:
+            if request_for_add and resume_entries is None:
                 last_answer = await stage.request_chosen_conversion(provider, listing)
                 if last_answer is not None:
                     conversion_requested = True
                     listing = await read_listing(last_answer)
                 time_used_up = clock() >= stage.wait_ends_at
         except DocumentSourceLoginExpired:
-            listing = None
-            stage.end_unfinished(FileReason.LOGIN_EXPIRED)
-            add_allowed = False
+            raise
         except DocumentSourceUnavailable:
             listing = None
             initial_listing_unavailable = True
@@ -552,13 +587,13 @@ async def run_supplement_stage(
             # rest end ``wait_limit_reached``.
             if listing is not None:
                 stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
-            elif add_allowed:
+            else:
                 queued = stage.ids_in(SupplementState.QUEUED)
                 if initial_listing_unavailable:
                     outage.record(
                         phase=_OUTAGE_PHASE_INITIAL_LISTING,
                         left_out_ids=queued,
-                        failed_reads=1,
+                        failed_reads=initial_failed_reads,
                     )
                 for provider_file_id in queued:
                     stage.leave_out(provider_file_id, FileReason.SOURCE_UNAVAILABLE)
@@ -567,20 +602,26 @@ async def run_supplement_stage(
                 outage.record(
                     phase=_OUTAGE_PHASE_INITIAL_LISTING,
                     left_out_ids=waiting,
-                    failed_reads=1,
+                    failed_reads=initial_failed_reads,
                 )
             for provider_file_id in waiting:
                 stage.leave_out(provider_file_id, FileReason.WAIT_LIMIT_REACHED)
+        elif resume_entries is not None and listing is not None:
+            listing, revalidation_unavailable = await _poll_until_done(
+                stage=stage, provider=provider, document_id=document_id, owner_user_id=owner_user_id,
+                listing=listing, sleep=sleep, list_files_from_artifacts=list_files_from_artifacts,
+                outage=outage, resuming=True, initial_retries=initial_failed_reads,
+            )
         elif stage.ids_in(SupplementState.WAITING):
             if not conversion_requested or last_answer is None or listing is None:
                 # Nothing asked the provider to convert them in this import, or the
                 # paper's files cannot be listed: they are not converted.
                 waiting = stage.ids_in(SupplementState.WAITING)
-                if initial_listing_unavailable and (request_for_add or (conversion_requested and last_answer is not None)):
+                if initial_listing_unavailable and (resume_entries is not None or request_for_add or (conversion_requested and last_answer is not None)):
                     outage.record(
                         phase=_OUTAGE_PHASE_INITIAL_LISTING,
                         left_out_ids=waiting,
-                        failed_reads=1,
+                        failed_reads=initial_failed_reads,
                     )
                 for provider_file_id in waiting:
                     stage.leave_out(
@@ -594,7 +635,7 @@ async def run_supplement_stage(
                 # classify once and never ask again.
                 stage.apply_answer(provider, last_answer, listing)
             else:
-                add_allowed, listing, revalidation_unavailable = await _poll_until_done(
+                listing, revalidation_unavailable = await _poll_until_done(
                     stage=stage, provider=provider,
                     document_id=document_id, owner_user_id=owner_user_id,
                     listing=listing, sleep=sleep,
@@ -603,16 +644,17 @@ async def run_supplement_stage(
                     outage=outage,
                 )
 
+        if clock() >= lifetime_end:
+            stage.end_unfinished(FileReason.NOT_CONVERTED_IN_TIME)
         to_add = [stage.entries[key] for key in stage.ids_in(SupplementState.QUEUED)]
-        if to_add and (not add_allowed or stage.login_gone()):
-            stage.end_unfinished(FileReason.LOGIN_EXPIRED)
-            to_add = []
+        if to_add and stage.login_gone():
+            raise DocumentSourceLoginExpired("Curator sign-in expired")
         if to_add and listing is None:
             if initial_listing_unavailable:
                 outage.record(
                     phase=_OUTAGE_PHASE_INITIAL_LISTING,
                     left_out_ids=(entry.provider_file_id for entry in to_add),
-                    failed_reads=1,
+                    failed_reads=initial_failed_reads,
                 )
             elif revalidation_unavailable:
                 outage.record(
@@ -685,7 +727,7 @@ async def run_supplement_stage(
                     cleaned_name = _clean_display_name(name)
                     if entry is not None and cleaned_name is not None:
                         entry.display_name = cleaned_name
-                stage.end_unfinished(FileReason.LOGIN_EXPIRED)
+                raise
             except DocumentSourceMarkdownValidatorUnavailable:
                 raise
             except DocumentSourceError:
@@ -711,7 +753,13 @@ async def run_supplement_stage(
         await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Supplements finished")
         if await outcomes.completed():
             _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
-    except _StopStage:
+    except DocumentSourceLoginExpired:
+        # The add unwinds its anonymous spools before returning a refused login.
+        for key in stage.ids_in(SupplementState.ADDING):
+            stage.entries[key].state = SupplementState.QUEUED
+        await asyncio.to_thread(pdf_job_service.pause_supplement_wait, job_id=job_id,
+                                reason="auth_expired", supplements=[e.as_metadata() for e in stage.entries.values()])
+    except (_StopStage, pdf_job_service.WaitAttemptEnded):
         logger.info("Supplement stage worker for job %s stopped", job_id)
     except PDFCancellationError:
         stage.end_unfinished(FileReason.IMPORT_CANCELLED)
@@ -741,7 +789,9 @@ async def _poll_until_done(
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
     last_answer: SourceConversionResult | None = None,
     outage: _ListingOutage | None = None,
-) -> tuple[bool, FileListing | None, bool]:
+    resuming: bool = False,
+    initial_retries: int = 0,
+) -> tuple[FileListing | None, bool]:
     """Watch the provider's read-only file listing until every chosen file is converted.
 
     Each poll reads status, then artifacts using the resolved reference. This
@@ -749,11 +799,7 @@ async def _poll_until_done(
     Reuse the rows for access and checksum checks and for pre-add revalidation.
     Transient read failures share the existing consecutive-failure budget.
 
-    Returns ``(add_allowed, listing, revalidation_unavailable)``: whether the
-    converted files may still be added (False once the curator's login was
-    refused), the stage's latest full listing for the add to reuse (or ``None``
-    if final revalidation failed), and whether final revalidation failed with
-    ``DocumentSourceUnavailable``.
+    Returns the current listing and whether the final revalidation was unavailable.
     """
 
     resolved_reference = listing.reference
@@ -769,7 +815,13 @@ async def _poll_until_done(
     token = stage.plan.request_context.curator_token
     stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
     seen_texts: set[str] = set()
-    while stage.ids_in(SupplementState.WAITING):
+    first_resume_read = resuming
+    confirming = False
+    # Resume reads immediately. Count that pair and any listing retries against
+    # the same configured request cap as the timed polling loop.
+    remaining_pairs = get_document_source_max_polls_per_wait() // 2 - initial_retries
+    while remaining_pairs > 0 and (first_resume_read or stage.ids_in(SupplementState.WAITING)):
+        remaining_pairs -= 1
         await stage.record(
             pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
             _waiting_message(stage, provider_id=getattr(provider, "provider_id", None)),
@@ -777,8 +829,10 @@ async def _poll_until_done(
         remaining = stage.wait_ends_at - stage.clock()
         if remaining <= 0:
             break
-        waited = True
-        await sleep(min(poll_seconds, remaining))
+        if not first_resume_read:
+            waited = True
+            await sleep(min(poll_seconds, remaining))
+        first_resume_read = False
         await stage.checkpoint()
         if stage.clock() >= stage.wait_ends_at:
             break
@@ -819,11 +873,14 @@ async def _poll_until_done(
                 if stage.ids_in(SupplementState.WAITING):
                     raise poll_answer
             else:
-                stage.apply_answer(provider, poll_answer, listing)
+                if resuming and poll_answer.status in (SourceConversionStatus.FAILED, SourceConversionStatus.NOT_CONVERTED) and not confirming:
+                    stage.apply(_converted_in(listing, waiting), listing)
+                    confirming = True
+                else:
+                    stage.apply_answer(provider, poll_answer, listing)
+                    confirming = False
         except DocumentSourceLoginExpired:
-            for file_id in waiting:
-                stage.leave_out(file_id, FileReason.LOGIN_EXPIRED)
-            return False, listing, False
+            raise
         except DocumentSourceError as error:
             failed_reads += 1
             if isinstance(error, DocumentSourceUnavailable):
@@ -834,6 +891,8 @@ async def _poll_until_done(
             continue
         failed_reads = 0
         unavailable_reads = 0
+    if stage.login_ended() and stage.ids_in(SupplementState.WAITING):
+        raise DocumentSourceLoginExpired("Curator sign-in expired")
     waiting_left_out = stage.ids_in(SupplementState.WAITING)
     if poll_exhausted_unavailable and outage is not None:
         outage.record(
@@ -865,15 +924,15 @@ async def _poll_until_done(
             if needs_global_ref_check:
                 lookup = (resolved_reference.reference_curie or resolved_reference.reference_id or "").strip()
                 if not lookup:
-                    return True, None, False
+                    return None, False
                 try:
                     fresh_ref = await provider.resolve_reference(lookup, request_bearer_token=token)
                 except DocumentSourceLoginExpired:
-                    return False, listing, False
+                    raise
                 except DocumentSourceUnavailable:
-                    return True, None, True
+                    return None, True
                 except DocumentSourceError:
-                    return True, None, False
+                    return None, False
                 if fresh_ref != resolved_reference:
                     resolved_reference = fresh_ref
                     try:
@@ -881,11 +940,11 @@ async def _poll_until_done(
                             resolved_reference, request_bearer_token=token,
                         )
                     except DocumentSourceLoginExpired:
-                        return False, listing, False
+                        raise
                     except DocumentSourceUnavailable:
-                        return True, None, True
+                        return None, True
                     except DocumentSourceError:
-                        return True, None, False
+                        return None, False
             if latest_artifacts is not None:
                 try:
                     listing = await list_files_from_artifacts(
@@ -900,12 +959,12 @@ async def _poll_until_done(
                         caller_reports_download_outages=True,
                     )
                 except DocumentSourceLoginExpired:
-                    return False, listing, False
+                    raise
                 except DocumentSourceUnavailable:
-                    return True, None, True
+                    return None, True
                 except DocumentSourceError:
-                    return True, None, False
-    return True, listing, False
+                    return None, False
+    return listing, False
 
 
 def _converted_in(listing: FileListing, provider_file_ids: Iterable[str]) -> dict[str, str]:
@@ -1023,6 +1082,8 @@ async def _run_guarded(
             return
         slot_acquired = True
         await run()
+    except pdf_job_service.WaitAttemptEnded:
+        return
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -1072,7 +1133,7 @@ async def _wait_for_slot(
             job = await asyncio.to_thread(
                 pdf_job_service.get_job_by_id, job_id=job_id, reconcile_stale=False
             )
-            if job is None or job.status in TERMINAL_PDF_JOB_STATUSES:
+            if job is None or job.status in TERMINAL_PDF_JOB_STATUSES or job.status == PdfJobStatus.PAUSED.value:
                 raise _StopStage()
             if job.cancel_requested:
                 raise PDFCancellationError("Processing cancelled by user request")
@@ -1094,8 +1155,8 @@ async def _wait_for_slot(
 async def stop_supplement_stages() -> None:
     """Shutdown: cancel every running stage and wait for them to end.
 
-    Their jobs stay active; the stale sweep ends them later, leaving the papers
-    (already completed) usable, as after a restart.
+    Recovery pauses interrupted waits on its next eligible sweep. The main
+    papers have already completed and remain usable.
     """
 
     tasks = list(_stage_tasks)

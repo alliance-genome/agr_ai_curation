@@ -600,8 +600,9 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     (DocumentSourceUnavailable("private-token-and-filename"), False, "source_unavailable"),
     (DocumentSourceUnavailable("private-token-and-filename"), True, None),
 ])
+@pytest.mark.parametrize("resuming", [False, True])
 async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_status(
-    monkeypatch, tmp_path, status, published, reason
+    monkeypatch, tmp_path, status, published, reason, resuming
 ) -> None:
     doc_id = uuid4()
     file_id = uuid4()
@@ -673,7 +674,7 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
 
         async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
             self.list_calls += 1
-            if self.list_calls == 1 or not published:
+            if (self.list_calls == 1 and not resuming) or not published:
                 return [source_artifact]
             return [source_artifact, converted_artifact]
 
@@ -756,15 +757,17 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
                 ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
             ),
         ),
+        resume_attempt="second-attempt" if resuming else None,
         provider_factory=lambda: provider,
         weaviate_client_factory=lambda: object(),
         sleep=_noop_sleep,
     )
 
-    assert provider.conversion_requests == ["REF:101"]
-    assert provider.status_calls == 1
+    confirmed = resuming and not published and status in (SourceConversionStatus.FAILED, SourceConversionStatus.NOT_CONVERTED)
+    assert provider.conversion_requests == ([] if resuming else ["REF:101"])
+    assert provider.status_calls == (2 if confirmed else 1)
     assert provider.closed is True
-    assert provider.list_calls == 2
+    assert provider.list_calls == (provider.status_calls if resuming else 2)
     if isinstance(status, DocumentSourceUnavailable) and not published:
         assert [kw["operation"] for _, kw in reports] == ["manual_supplement_conversion_poll_unavailable"]
         assert "private-token-and-filename" not in repr(reports)

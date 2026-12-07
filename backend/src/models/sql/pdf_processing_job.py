@@ -29,6 +29,7 @@ class PdfJobStatus(str, enum.Enum):
     """Lifecycle states for background PDF processing jobs."""
 
     PENDING = "pending"
+    PAUSED = "paused"
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -98,7 +99,7 @@ class PdfProcessingJob(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed', 'cancel_requested', 'cancelled')",
+            "status IN ('pending', 'running', 'paused', 'completed', 'failed', 'cancel_requested', 'cancelled')",
             name="ck_pdf_processing_jobs_status",
         ),
         CheckConstraint(
@@ -112,7 +113,7 @@ class PdfProcessingJob(Base):
             "document_id",
             unique=True,
             postgresql_where=text(
-                "status IN ('pending', 'running', 'cancel_requested')"
+                "status IN ('pending', 'running', 'paused', 'cancel_requested')"
             ),
         ),
     )

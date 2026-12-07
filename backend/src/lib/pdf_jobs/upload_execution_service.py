@@ -84,6 +84,7 @@ logger = logging.getLogger(__name__)
 
 _NON_PENDING_JOB_STATUSES = {
     PdfJobStatus.RUNNING.value,
+    PdfJobStatus.PAUSED.value,
     PdfJobStatus.CANCEL_REQUESTED.value,
     PdfJobStatus.COMPLETED.value,
     PdfJobStatus.FAILED.value,
@@ -867,7 +868,7 @@ class UploadExecutionService:
                     request.reference, wait=False, request_bearer_token=curator_token,
                 )
                 log_provider_conversion_details(
-                    last_result,
+                    last_result, request_bearer_token=curator_token,
                     job_id=request.job_id,
                     document_id=request.document_id,
                 )
@@ -1517,6 +1518,7 @@ class UploadExecutionService:
                 job_id=request.job_id,
                 document_id=request.document_id,
                 user_id=plan.owner_user_id,
+                selection_checksums=plan.selection_checksums(),
                 message=message,
                 metadata=terminal_metadata,
             )

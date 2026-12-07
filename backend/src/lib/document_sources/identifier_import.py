@@ -674,7 +674,7 @@ async def decide_reference_import(
             request_bearer_token=request_bearer_token,
         )
     if conversion_result is not None:
-        log_provider_conversion_details(conversion_result)
+        log_provider_conversion_details(conversion_result, request_bearer_token=request_bearer_token)
         conversion_metadata = _reference_conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
             refreshed_artifacts = await provider.list_artifacts(

@@ -293,7 +293,7 @@ async def select_checksum_import_candidate(
             request_bearer_token=request_bearer_token,
         )
     if conversion_result is not None:
-        log_provider_conversion_details(conversion_result)
+        log_provider_conversion_details(conversion_result, request_bearer_token=request_bearer_token)
         conversion_metadata = _conversion_metadata(conversion_result)
         if provider.conversion_exposes_main_text(conversion_result):
             listing_reference: SourceReference | str = (
@@ -716,13 +716,14 @@ async def poll_conversion_status(
     except DocumentSourceUnavailable as outage:
         return outage
     if answer.status is SourceConversionStatus.FAILED:
-        log_provider_conversion_details(answer, job_id=job_id, document_id=document_id)
+        log_provider_conversion_details(answer, job_id=job_id, document_id=document_id, request_bearer_token=request_bearer_token)
     return answer
 
 
 def log_provider_conversion_details(
     result: SourceConversionResult,
     *,
+    request_bearer_token: str | None = None,
     job_id: str | None = None,
     document_id: str | None = None,
 ) -> None:
@@ -746,10 +747,11 @@ def log_provider_conversion_details(
         if result.status is SourceConversionStatus.FAILED
         else logger.info
     )
-    log_fn(
+    message = (
         "Provider conversion details provider=%s reference=%s job_id=%s "
         "document_id=%s conversion_status=%s conversion_job_id=%s "
-        "error_message=%r converted_classes=%s per_file_progress=%s",
+        "error_message=%r converted_classes=%s per_file_progress=%s"
+    ) % (
         result.provider,
         result.reference_curie or result.reference_id,
         job_id,
@@ -759,8 +761,11 @@ def log_provider_conversion_details(
         result.error_message,
         list(result.converted_classes),
         [_plain_conversion_value(item) for item in result.per_file_progress],
-        extra={"sentry_skip_event": True},
     )
+    # A provider may echo the request credential in an error or progress description.
+    if request_bearer_token:
+        message = message.replace(request_bearer_token, "[REDACTED]")
+    log_fn("%s", message, extra={"sentry_skip_event": True})
 
 
 def _conversion_metadata(result: SourceConversionResult) -> dict[str, Any]:

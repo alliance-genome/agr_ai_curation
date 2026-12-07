@@ -505,6 +505,7 @@ def _capture_not_started_job_metadata() -> dict[str, Any]:
             job_id=JOB_UUID,
             document_id=DOC_UUID,
             user_id=1,
+            selection_checksums=_sample_plan().selection_checksums(),
             message="Processing completed",
         )
     assert completed_job is not None and completed_job.status == "completed"

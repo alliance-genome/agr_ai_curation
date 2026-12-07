@@ -1,10 +1,7 @@
 """A supplement wait ended from outside its stage leaves no file open (KANBAN-1976 / ALL-1460).
 
-When the dead-wait cancel or the stale sweep finalizes a ``supplement_wait`` job
-(its task is gone: a backend restart), every entry of ``metadata.supplements``
-that had not ended is closed as ``left_out`` with a named reason, in the same
-row-locked transaction: ``import_cancelled`` for a cancel, ``supplement_stage_failed``
-for a sweep. Ended entries are kept. All values are made up.
+Stale recovery pauses unfinished waits. Cancellation and lifetime expiry close
+open entries under the job row lock and preserve settled outcomes.
 """
 
 from __future__ import annotations
@@ -102,7 +99,7 @@ def test_a_dead_wait_cancel_closes_every_open_entry_as_cancelled(owner, monkeypa
     assert observed[1] and observed[2]
 
 
-def test_the_sweep_after_a_restart_closes_every_open_entry_as_stage_failed(owner, monkeypatch):
+def test_the_sweep_after_a_restart_pauses_and_preserves_open_entries(owner, monkeypatch):
     owner_id, _ = owner
     stage = _stage_with_entries(owner_id)
     _age(stage.job_id, 3 * 3600)
@@ -110,11 +107,11 @@ def test_the_sweep_after_a_restart_closes_every_open_entry_as_stage_failed(owner
     _sweep(monkeypatch)
 
     status, entries, _ = _entries(stage.job_id)
-    assert status == "failed"
+    assert status == "paused"
     assert entries == {
         "20": ("added", None),
-        "30": ("left_out", "supplement_stage_failed"),
-        "40": ("left_out", "supplement_stage_failed"),
+        "30": ("waiting", None),
+        "40": ("queued", None),
         "50": ("left_out", "provider_not_converted"),
     }
 
@@ -237,6 +234,7 @@ def test_atomic_complete_and_handoff_transfers_persisted_queued_entries(owner):
         job_id=main_job.job_id,
         document_id=paper.id,
         user_id=owner_id,
+        selection_checksums={entry["provider_file_id"]: {"md5": None, "converted_md5": None} for entry in queued},
         message="Processing completed",
     )
 
@@ -273,6 +271,7 @@ def test_atomic_complete_when_paper_busy_closes_entries_on_main_job_atomically(o
             job_id=main_job.job_id,
             document_id=paper.id,
             user_id=owner_id,
+            selection_checksums={entry["provider_file_id"]: {"md5": None, "converted_md5": None} for entry in queued},
             message="Processing completed",
         )
         holder.rollback()
@@ -316,6 +315,7 @@ def test_late_worker_after_cancel_or_fail_never_reopens_or_erases_supplement_out
         job_id=main_job.job_id,
         document_id=paper.id,
         user_id=owner_id,
+        selection_checksums={entry["provider_file_id"]: {"md5": None, "converted_md5": None} for entry in queued},
         message="Processing completed",
     )
     assert returned_main is not None and returned_main.status == terminal_kind
@@ -391,6 +391,7 @@ def test_atomic_complete_honors_cancel_requested_under_row_lock_without_starting
         job_id=main_job.job_id,
         document_id=paper.id,
         user_id=owner_id,
+        selection_checksums={entry["provider_file_id"]: {"md5": None, "converted_md5": None} for entry in queued},
         message="Processing completed",
     )
 
@@ -425,3 +426,77 @@ def test_atomic_complete_honors_cancel_requested_under_row_lock_without_starting
             source_job_id=queued_completed.job_id,
         )
 
+
+@pytest.mark.parametrize("action", ["cancel", "expire"])
+def test_paused_wait_releases_paper_and_removes_only_owned_spool(owner, monkeypatch, tmp_path, action):
+    from datetime import datetime, timedelta, timezone
+    from uuid import UUID
+
+    from src.lib.pdf_jobs.recovery import reconcile_stale_jobs_once
+
+    monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: tmp_path)
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS", "3600")
+    owner_id, _ = owner
+    stage = _stage_with_entries(owner_id)
+    job_id = UUID(stage.job_id)
+    job_service.update_progress(job_id=job_id, metadata={"upload_mode": "provider_conversion"})
+    job_service.pause_supplement_wait(job_id=job_id, reason="auth_expired")
+    spool = tmp_path / ".add_spool"
+    spool.mkdir()
+    owned = spool / f"{job_id}.pdf"
+    partial = spool / f".{job_id}.pdf.tmp"
+    other = spool / f"{uuid4()}.pdf"
+    for path in (owned, partial, other):
+        path.write_bytes(b"fake PDF bytes")
+    now = datetime.now(timezone.utc)
+    # The inactivity timeout cannot retire a paused job.
+    _age(job_id, 3 * 3600)
+    reconcile_stale_jobs_once(now=now)
+    assert job_service.get_job_by_id(job_id=job_id).status == "paused"
+    assert owned.exists()
+    if action == "cancel":
+        assert job_service.request_cancel(job_id=job_id, user_id=owner_id).status == "cancelled"
+        reason = "import_cancelled"
+    else:
+        reconcile_stale_jobs_once(now=now + timedelta(hours=1))
+        assert job_service.get_job_by_id(job_id=job_id).status == "completed"
+        reason = "not_converted_in_time"
+    assert _entries(job_id)[1] == {
+        "20": ("added", None), "30": ("left_out", reason),
+        "40": ("left_out", reason), "50": ("left_out", "provider_not_converted"),
+    }
+    assert list(spool.iterdir()) == [other]
+    with SessionLocal() as db:
+        paper = db.get(PDFDocument, stage.document_id)
+        assert paper.status == "completed" and paper.main_file.status == "ready"
+    assert job_service.create_job(document_id=stage.document_id, user_id=owner_id, filename=stage.filename)
+
+
+def test_sweep_retries_spool_cleanup_after_cancel_has_committed(owner, monkeypatch, tmp_path):
+    from uuid import UUID
+
+    monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: tmp_path)
+    owner_id, _ = owner
+    stage = _stage_with_entries(owner_id)
+    job_id = UUID(stage.job_id)
+    job_service.update_progress(job_id=job_id, metadata={"upload_mode": "provider_conversion"})
+    job_service.pause_supplement_wait(job_id=job_id, reason="auth_expired")
+    path = job_service.uploaded_wait_spool_path(job_id)
+    path.parent.mkdir()
+    path.write_bytes(b"made-up PDF")
+
+    def interrupted_unlink(_job_id):
+        raise OSError("storage temporarily unavailable")
+
+    with monkeypatch.context() as once:
+        once.setattr(job_service, "unlink_wait_spool", interrupted_unlink)
+        with pytest.raises(OSError, match="storage temporarily unavailable"):
+            job_service.request_cancel(job_id=job_id, user_id=owner_id)
+    with SessionLocal() as db:
+        row = db.get(PdfProcessingJob, job_id)
+        assert row.status == "cancelled" and row.metadata_json["spool_cleanup_pending"]
+    assert path.exists()
+    _sweep(monkeypatch)
+    assert not path.exists()
+    with SessionLocal() as db:
+        assert "spool_cleanup_pending" not in db.get(PdfProcessingJob, job_id).metadata_json
