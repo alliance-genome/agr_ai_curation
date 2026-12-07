@@ -538,43 +538,46 @@ def _rows_align_with_candidates(rows, candidates, identity_fields):
     return True
 
 
-def _extra_rows_for_candidates(result, contract, top_candidates):
-    from collections import Counter
+def _unique_row_candidate_pairs(rows, top_candidates, spec):
+    if not isinstance(rows, list) or not rows or not isinstance(top_candidates, list) or not top_candidates:
+        return []
+    aligned = _aligned_candidate_indices(top_candidates, spec)
+    if _rows_align_with_candidates(rows, [candidate for _, candidate in aligned], spec.identity_fields):
+        return [(cand_index, row_index) for (cand_index, _), row_index in zip(aligned, range(len(rows)))]
+    cand_edges = {}
+    row_edges = {}
+    for row_index, row in enumerate(rows):
+        identities = _row_identities(row, spec.identity_fields)
+        if not identities:
+            continue
+        for cand_index, candidate in enumerate(top_candidates):
+            if not isinstance(candidate, dict):
+                continue
+            cand_id = _scalar_identity(candidate.get("value"))
+            if cand_id is not None and cand_id in identities:
+                cand_edges.setdefault(cand_index, []).append(row_index)
+                row_edges.setdefault(row_index, []).append(cand_index)
+    return [
+        (cand_index, row_index)
+        for row_index, cands in row_edges.items()
+        if len(cands) == 1
+        for cand_index in cands
+        if len(cand_edges.get(cand_index, ())) == 1
+    ]
 
+
+def _extra_rows_for_candidates(result, contract, top_candidates):
     if not (contract.candidate_label_fields or contract.candidate_detail_fields) or not top_candidates:
         return [None] * len(top_candidates)
     matched = [None] * len(top_candidates)
-    top_id_counts = Counter(
-        identity for candidate in top_candidates
-        if isinstance(candidate, dict)
-        for identity in (_scalar_identity(candidate.get("value")),)
-        if identity is not None
-    )
     for spec in contract.candidate_lists:
         rows = result.get(spec.field_name)
         if not isinstance(rows, list) or not rows:
             continue
-        aligned = _aligned_candidate_indices(top_candidates, spec)
-        if _rows_align_with_candidates(rows, [candidate for _, candidate in aligned], spec.identity_fields):
-            for (index, _), row in zip(aligned, rows):
-                if matched[index] is None and isinstance(row, dict):
-                    matched[index] = row
-            continue
-        by_id = {}
-        ambiguous = set()
-        for row in rows:
-            for identity in _row_identities(row, spec.identity_fields):
-                if identity in by_id:
-                    ambiguous.add(identity)
-                else:
-                    by_id[identity] = row
-        for index, candidate in enumerate(top_candidates):
-            if matched[index] is not None or not isinstance(candidate, dict):
-                continue
-            candidate_id = _scalar_identity(candidate.get("value"))
-            if (candidate_id is not None and top_id_counts.get(candidate_id) == 1
-                    and candidate_id in by_id and candidate_id not in ambiguous):
-                matched[index] = by_id[candidate_id]
+        for cand_index, row_index in _unique_row_candidate_pairs(rows, top_candidates, spec):
+            row = rows[row_index]
+            if matched[cand_index] is None and isinstance(row, dict):
+                matched[cand_index] = row
     return matched
 
 
@@ -606,32 +609,9 @@ def _chosen_candidate_list_rows(result, rows, spec):
 
 
 def _unresolved_list_covered_by_candidates(rows, top_candidates, spec):
-    from collections import Counter
-
-    if not top_candidates:
+    if not rows or not top_candidates:
         return False
-    aligned = [candidate for _, candidate in _aligned_candidate_indices(top_candidates, spec)]
-    if _rows_align_with_candidates(rows, aligned, spec.identity_fields):
-        return True
-    top_id_counts = Counter(
-        identity for candidate in top_candidates
-        if isinstance(candidate, dict)
-        for identity in (_scalar_identity(candidate.get("value")),)
-        if identity is not None
-    )
-    if not top_id_counts:
-        return False
-    claimed = set()
-    for row in rows:
-        identities = _row_identities(row, spec.identity_fields)
-        matching = [
-            identity for identity in identities
-            if top_id_counts.get(identity, 0) == 1 and identity not in claimed
-        ]
-        if len(matching) != 1:
-            return False
-        claimed.add(matching[0])
-    return True
+    return len(_unique_row_candidate_pairs(rows, top_candidates, spec)) == len(rows)
 
 
 def _component_identity_fields(component, spec):
@@ -907,12 +887,6 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                     for index, item in enumerate(original)}
     uncertain = {fact.parent_id for fact in db.scalars(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "review_uncertainty"))}
-    candidate_schemas = dict(db.execute(
-        select(ValidationFact.parent_id, ValidationBody.content["result_schema"])
-        .join(ValidationBody, ValidationBody.sha256 == ValidationFact.body_sha)
-        .where(ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "candidate")
-    ).all())
-    verified_schemas = {}
     grouped, global_blockers = {}, Counter()
     for _, row in rows:
         if row.get("decision_unit_id") is None:
@@ -994,6 +968,32 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
         if object_type not in specs:
             specs[object_type] = record_specs(packs[0], object_type)
         return specs[object_type]
+
+    answer_attempt_ids = {
+        subject
+        for unit_map in grouped.values()
+        for unit_id, unit_rows in unit_map.items()
+        for kind, subject in subjects(unit_id, unit_rows)
+        if kind == "answer"
+    }
+    candidate_schemas = {}
+    if answer_attempt_ids:
+        completion_ids = list(db.scalars(select(ValidationFact.id).where(
+            ValidationFact.artifact_id == ep.artifact_id,
+            ValidationFact.kind == "completion",
+            ValidationFact.parent_id.in_(answer_attempt_ids),
+        )))
+        if completion_ids:
+            candidate_schemas = dict(db.execute(
+                select(ValidationFact.parent_id, ValidationBody.content["result_schema"])
+                .join(ValidationBody, ValidationBody.sha256 == ValidationFact.body_sha)
+                .where(
+                    ValidationFact.artifact_id == ep.artifact_id,
+                    ValidationFact.kind == "candidate",
+                    ValidationFact.parent_id.in_(completion_ids),
+                )
+            ).all())
+    verified_schemas = {}
 
     evidence = _PacketEvidence()
     records, handles, index, record_labels = [], {}, [], {}

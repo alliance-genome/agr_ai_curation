@@ -707,6 +707,29 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
     assert all("short_citation" not in c and "title" not in c for c in reverse_preserved["candidates"])
     assert reverse_preserved["additional_fields"]["candidate_references"] == reverse_ambiguous["candidate_references"]
 
+    # Cross-identifier ambiguity: one row carrying both curie="AGRKB:42" and reference_id=42
+    # matches two candidates ("AGRKB:42" and "42"), so neither receives cues and the row is kept.
+    cross_id_ambiguous = {
+        "status": "unresolved",
+        "validator_agent": validator_agent,
+        "resolved_values": {},
+        "resolved_objects": [],
+        "candidates": [
+            {"value": "AGRKB:42", "label": "Candidate A", "score": 0.9, "object_type": "Reference", "details": {}},
+            {"value": "42", "label": "Candidate B", "score": 0.4, "object_type": "Reference", "details": {}},
+        ],
+        "candidate_references": [
+            {"curie": "AGRKB:42", "reference_id": 42, "title": "Shared observation", "short_citation": "C 2022"},
+        ],
+    }
+    cross_preserved = _packet_answer(
+        _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
+        {"state": "completed", "result": cross_id_ambiguous},
+        _PacketEvidence(),
+    )
+    assert all("short_citation" not in c and "title" not in c for c in cross_preserved["candidates"])
+    assert cross_preserved["additional_fields"]["candidate_references"] == cross_id_ambiguous["candidate_references"]
+
 
 def test_experimental_condition_component_validations_strip_source_records_and_trim_resolved_components():
     validator_agent = {"package_id": "agr.alliance", "agent_id": "experimental_condition_validation"}
