@@ -542,11 +542,28 @@ async def test_cancelled_storage_drains_worker_before_failure_and_retry(
     connection = MagicMock()
     monkeypatch.setattr("src.lib.weaviate_helpers.get_user_collections", lambda *_: (chunks_collection, pdf_collection))
 
-    async def status(_document, _user, *, embedding_status=None, processing_status=None):
+    status_calls = []
+
+    async def status(
+        _document,
+        _user,
+        *,
+        embedding_status=None,
+        processing_status=None,
+        caller_reports_failure=False,
+    ):
+        status_calls.append(
+            {
+                "embedding_status": embedding_status,
+                "processing_status": processing_status,
+                "caller_reports_failure": caller_reports_failure,
+            }
+        )
         if embedding_status:
             properties["embeddingStatus"] = embedding_status
         if processing_status:
             properties["processingStatus"] = processing_status
+        return {"success": True}
 
     monkeypatch.setattr(store_module, "update_document_status_detailed", status)
     chunks = [{"chunk_index": 0, "content": "alpha"}, {"chunk_index": 1, "content": "beta"}]
@@ -568,6 +585,11 @@ async def test_cancelled_storage_drains_worker_before_failure_and_retry(
     assert properties == {
         "chunkCount": 0, "vectorCount": 0,
         "processingStatus": "failed", "embeddingStatus": "failed",
+    }
+    assert status_calls[-1] == {
+        "embedding_status": "failed",
+        "processing_status": "failed",
+        "caller_reports_failure": True,
     }
     assert len(persisted) == (0 if write_fails else 2)
     pdf_collection.data.update.assert_not_called()
@@ -603,6 +625,269 @@ async def test_cancelled_storage_drains_worker_before_failure_and_retry(
     result = await store_to_weaviate(chunks, "doc-1", connection, "test_user", chunk_range=(0, 1))
     assert result["stored_chunks"] == len(persisted) == 2
     assert properties["embeddingStatus"] == "processing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure_mode", "reporter_fails"),
+    [
+        ("rejected", False),
+        ("rejected", True),
+        ("connection_error", False),
+        ("connection_error", True),
+    ],
+    ids=[
+        "rejected-write",
+        "rejected-write-and-reporter",
+        "connection-error",
+        "connection-error-and-reporter",
+    ],
+)
+async def test_cancelled_index_status_failure_reports_and_preserves_cancellation(
+    monkeypatch, caplog, failure_mode, reporter_fails,
+):
+    """Cancelled status write failures must report once, drain, and preserve CancelledError."""
+    import threading
+    from types import SimpleNamespace
+    from src.lib.weaviate_client import documents as weaviate_documents
+
+    caplog.set_level(logging.INFO)
+    write_entered = asyncio.Event()
+    write_release = threading.Event()
+    status_entered = asyncio.Event()
+    status_release = threading.Event()
+    loop = asyncio.get_running_loop()
+    persisted = {}
+    report = MagicMock(side_effect=RuntimeError("fake-private-capture-detail") if reporter_fails else None)
+    monkeypatch.setattr(store_module, "report_runtime_exception", report)
+
+    batch = MagicMock(number_errors=0, failed_objects=[])
+
+    def insert(*, uuid, properties):
+        loop.call_soon_threadsafe(write_entered.set)
+        assert write_release.wait(5), "test did not release storage worker"
+        persisted[uuid] = properties
+
+    batch.add_object.side_effect = insert
+    chunks_collection = MagicMock()
+    chunks_collection.batch.rate_limit.return_value.__enter__.return_value = batch
+    chunks_collection.aggregate.over_all.side_effect = lambda **_: SimpleNamespace(total_count=len(persisted))
+
+    pdf_collection = MagicMock()
+    status_drained = False
+
+    def update_status(*, uuid, properties):
+        nonlocal status_drained
+        if properties.get("processingStatus") == "failed":
+            loop.call_soon_threadsafe(status_entered.set)
+            assert status_release.wait(5), "test did not release status worker"
+            status_drained = True
+            raise OSError("fake-private-index-detail")
+
+    pdf_collection.data.update.side_effect = update_status
+    monkeypatch.setattr("src.lib.weaviate_helpers.get_user_collections", lambda *_: (chunks_collection, pdf_collection))
+
+    status_connection = MagicMock()
+    get_connection_calls = []
+
+    def fake_get_connection(*, caller_reports_failure=False):
+        get_connection_calls.append(caller_reports_failure)
+        if failure_mode == "connection_error" and caller_reports_failure:
+            raise ConnectionError("fake-private-connection-detail")
+        return status_connection
+
+    monkeypatch.setattr(weaviate_documents, "get_connection", fake_get_connection)
+
+    chunk_connection = MagicMock()
+    chunks = [{"chunk_index": 0, "content": "private-chunk"}]
+    task = asyncio.create_task(
+        store_to_weaviate(chunks, "private-document", chunk_connection, "private-user", chunk_range=(0, 0))
+    )
+    try:
+        await asyncio.wait_for(write_entered.wait(), 5)
+        task.cancel("original cancellation")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done(), "cancellation escaped before chunk write finished"
+        write_release.set()
+        if failure_mode == "rejected":
+            await asyncio.wait_for(status_entered.wait(), 5)
+            task.cancel("second cancellation")
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not task.done(), "cancellation escaped while final status write was in flight"
+    finally:
+        write_release.set()
+        status_release.set()
+        with pytest.raises(asyncio.CancelledError, match="^original cancellation$"):
+            await task
+
+    assert get_connection_calls == [False, True]
+    if failure_mode == "rejected":
+        assert status_drained is True
+        status_connection.session.assert_any_call(caller_reports_failure=True)
+        expected_context = {"error_code": "STATUS_UPDATE_FAILED"}
+    else:
+        expected_context = {"exception_type": "ConnectionError"}
+
+    report.assert_called_once()
+    error, = report.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "Could not mark search-index status as failed during cancellation"
+    assert error.__cause__ is None and error.__context__ is None
+    assert error.__traceback__ is not None
+    assert report.call_args.kwargs == {
+        "component": "document_pipeline",
+        "operation": "pipeline_failure_index_status_write_failed",
+        "context": expected_context,
+        "include_request": False,
+    }
+
+    producer_warnings = [
+        r for r in caplog.records
+        if r.name in {weaviate_documents.__name__, "src.lib.weaviate_client.connection"}
+        and r.levelno >= logging.WARNING
+    ]
+    assert producer_warnings == []
+
+    store_warnings = [
+        r for r in caplog.records if r.name == store_module.logger.name and r.levelno >= logging.WARNING
+    ]
+    expected_messages = ["Could not mark search-index status as failed during cancellation"]
+    if reporter_fails:
+        expected_messages.append("Index status failure reporting unavailable during cancellation")
+    assert [r.getMessage() for r in store_warnings] == expected_messages
+    assert all(getattr(r, "sentry_skip_event", False) and r.exc_info is None for r in store_warnings)
+
+    warning_text = "\n".join(
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+    )
+    failure_surface = repr(report.call_args) + "\n" + warning_text
+    for secret in (
+        "fake-private-index-detail",
+        "fake-private-connection-detail",
+        "fake-private-capture-detail",
+        "private-document",
+        "private-user",
+        "private-chunk",
+    ):
+        assert secret not in failure_surface
+    for secret in (
+        "fake-private-index-detail",
+        "fake-private-connection-detail",
+        "fake-private-capture-detail",
+        "private-user",
+        "private-chunk",
+    ):
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("failure_mode", ["rejected", "connection_error"])
+def test_cancelled_index_status_failure_emits_one_request_free_sentry_event(failure_mode):
+    result = _run_with_sentry_logging(f"""
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        import pytest
+
+        from src.lib.pipeline.store import store_to_weaviate
+        from src.lib.weaviate_client import connection as weaviate_connection
+        from src.lib.weaviate_client import documents as weaviate_documents
+
+        def _attach_request(event, _hint):
+            event["request"] = {{"url": "https://example.invalid/private-document"}}
+            return event
+
+        sentry_sdk.get_isolation_scope().add_event_processor(_attach_request)
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+            release = threading.Event()
+            persisted = {{}}
+
+            batch = MagicMock(number_errors=0, failed_objects=[])
+            def insert(*, uuid, properties):
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5), "test did not release storage worker"
+                persisted[uuid] = properties
+            batch.add_object.side_effect = insert
+
+            chunks_collection = MagicMock()
+            chunks_collection.batch.rate_limit.return_value.__enter__.return_value = batch
+            chunks_collection.aggregate.over_all.side_effect = (
+                lambda **_: SimpleNamespace(total_count=len(persisted))
+            )
+
+            pdf_collection = MagicMock()
+            def update_status(*, uuid, properties):
+                if properties.get("processingStatus") == "failed":
+                    raise OSError("fake-private-index-detail")
+            pdf_collection.data.update.side_effect = update_status
+
+            ready_client = MagicMock()
+            ready_client.is_ready.return_value = True
+            connect_calls = 0
+
+            def fake_connect(**kwargs):
+                nonlocal connect_calls
+                connect_calls += 1
+                if {failure_mode!r} == "connection_error" and connect_calls > 1:
+                    raise ConnectionError("fake-private-sdk-detail")
+                return ready_client
+
+            WeaviateConnection._instance = None
+            weaviate_connection._connection = None
+            conn = WeaviateConnection()
+
+            with (
+                patch("weaviate.connect_to_local", side_effect=fake_connect),
+                patch.object(weaviate_connection, "require_expected_engine_version", return_value="1.31.18"),
+                patch.object(weaviate_documents, "get_connection", side_effect=weaviate_connection.get_connection),
+                patch("src.lib.weaviate_helpers.get_user_collections", return_value=(chunks_collection, pdf_collection)),
+            ):
+                task = asyncio.create_task(
+                    store_to_weaviate(
+                        [{{"chunk_index": 0, "content": "private-chunk"}}],
+                        "private-document", conn, "private-user", chunk_range=(0, 0),
+                    )
+                )
+                try:
+                    await asyncio.wait_for(entered.wait(), 5)
+                    if {failure_mode!r} == "connection_error":
+                        ready_client.is_ready.return_value = False
+                    task.cancel("original cancellation")
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError, match="^original cancellation$"):
+                    await task
+
+            event, = events
+            assert "request" not in event
+            expected_detail = (
+                {{"error_code": "STATUS_UPDATE_FAILED"}}
+                if {failure_mode!r} == "rejected"
+                else {{"exception_type": "ConnectionError"}}
+            )
+            assert event["contexts"]["runtime_exception"] == {{
+                "component": "document_pipeline",
+                "operation": "pipeline_failure_index_status_write_failed",
+                **expected_detail,
+            }}
+            error, = event["exception"]["values"]
+            assert error["value"] == "Could not mark search-index status as failed during cancellation"
+            assert all(secret not in repr(event) for secret in (
+                "fake-private-index-detail",
+                "fake-private-sdk-detail",
+                "private-chunk",
+                "private-document",
+                "private-user",
+            ))
+
+        asyncio.run(exercise())
+    """)
+    for secret in ("fake-private-index-detail", "fake-private-sdk-detail"):
+        assert secret not in result.stdout + result.stderr
 
 
 def _storage_fixture(total_count):
