@@ -475,7 +475,13 @@ class UploadIntakeService:
                 source_file_extension=source_provenance.get("file_extension"),
                 source_artifact_status=source_provenance.get("artifact_status"),
                 source_import_status=(
-                    "pending" if provider_import_plan is not None else None
+                    "pending"
+                    if provider_import_plan is not None
+                    and (
+                        provider_import_plan.converted_artifact is not None
+                        or provider_import_plan.wait_for_conversion
+                    )
+                    else None
                 ),
                 source_access_scope=source_provenance.get("access_scope"),
                 source_access_group_ids=source_provenance.get("access_group_ids"),
@@ -730,23 +736,32 @@ class UploadIntakeService:
             )
             return None
 
+        use_local_pdf_with_provenance = False
         if decision.status is ChecksumImportDecisionStatus.LOCAL_PDF_REQUIRED:
             if decision.selected is None:
                 _cleanup_staged()
                 raise self._provider_decision_error(decision)
+            if not decision.preserve_source_provenance:
+                logger.info(
+                    "Document-source checksum match requires exact uploaded PDF bytes; "
+                    "continuing with local PDF processing provider=%s source_artifact=%s",
+                    decision.provider,
+                    decision.selected.source_artifact.artifact_id,
+                )
+                return None
             logger.info(
-                "Document-source checksum match requires exact uploaded PDF bytes; "
-                "continuing with local PDF processing provider=%s source_artifact=%s",
+                "Document-source checksum match requires local PDF parsing while preserving "
+                "matched paper provenance provider=%s source_artifact=%s",
                 decision.provider,
                 decision.selected.source_artifact.artifact_id,
             )
-            return None
+            use_local_pdf_with_provenance = True
 
         wait_for_conversion = (
             decision.status is ChecksumImportDecisionStatus.CONVERSION_RUNNING
             and decision.selected is not None
         )
-        if not decision.is_ready and not wait_for_conversion:
+        if not decision.is_ready and not wait_for_conversion and not use_local_pdf_with_provenance:
             _cleanup_staged()
             raise self._provider_decision_error(decision)
         if decision.selected is None:
@@ -755,6 +770,7 @@ class UploadIntakeService:
         if (
             decision.selected.converted_artifact is None
             and not wait_for_conversion
+            and not use_local_pdf_with_provenance
         ):
             provider_label = _provider_display_label(decision.provider)
             _cleanup_staged()
@@ -834,6 +850,7 @@ class UploadIntakeService:
                 provider=decision.provider,
                 reference_id=source_provenance.get("reference_id"),
                 reference_curie=source_provenance.get("reference_curie"),
+                external_ids=source_provenance.get("external_ids") or {},
                 open_access=(
                     decision.selected.source_artifact.access_policy.scope
                     is SourceAccessScope.GLOBAL

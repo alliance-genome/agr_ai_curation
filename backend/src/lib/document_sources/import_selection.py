@@ -68,6 +68,10 @@ class ChecksumImportDecision:
     conversion_answer: SourceConversionResult | None = None
     # When that request was sent (taken just before sending, so never later than it).
     conversion_requested_at: datetime | None = None
+    # True when a LOCAL_PDF_REQUIRED match is an authorized main paper whose
+    # provenance (including external_ids) must still be attached during local
+    # PDF parsing; False for supplements so reference-main provenance is omitted.
+    preserve_source_provenance: bool = False
 
     @property
     def is_ready(self) -> bool:
@@ -232,7 +236,8 @@ async def select_checksum_import_candidate(
         )
     if bearer_kind is ProviderBearerKind.SERVICE:
         # No provider conversion or reference-level text under a machine reader:
-        # parse the exact uploaded (authorized) PDF instead.
+        # parse the exact uploaded (authorized) PDF instead, preserving paper
+        # provenance (including PMID/DOI) only when the match is a main paper PDF.
         source_only_candidate = ChecksumImportCandidate(source_artifact=source_artifact)
         return _decision(
             provider=provider.provider_id,
@@ -243,6 +248,9 @@ async def select_checksum_import_candidate(
             source_artifacts=authorized_sources,
             message="No converted Markdown is bound to the authorized source PDF",
             metadata={"text_source": "local_pdf"},
+            preserve_source_provenance=provider.is_reference_source_artifact(
+                source_artifact
+            ),
         )
     if any(
         artifact.status is SourceArtifactStatus.RUNNING
@@ -766,6 +774,7 @@ def _decision(
     metadata: dict[str, Any] | None = None,
     conversion_answer: SourceConversionResult | None = None,
     conversion_requested_at: datetime | None = None,
+    preserve_source_provenance: bool = False,
 ) -> ChecksumImportDecision:
     return ChecksumImportDecision(
         status=status,
@@ -778,4 +787,5 @@ def _decision(
         metadata=metadata or {},
         conversion_answer=conversion_answer,
         conversion_requested_at=conversion_requested_at,
+        preserve_source_provenance=preserve_source_provenance,
     )
