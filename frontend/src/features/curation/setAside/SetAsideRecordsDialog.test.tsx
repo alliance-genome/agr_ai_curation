@@ -126,6 +126,7 @@ describe('SetAsideRecordsDialog', () => {
     expect(note).toHaveTextContent(/no saved output structure/i)
     expect(note).toHaveTextContent(/shown here only/i)
     expect(note).toHaveTextContent(/custom output structure/i)
+    expect(note).toHaveTextContent(/extractor revision in your flow/i)
     expect(note).toHaveTextContent(/Review status/)
     expect(screen.queryByText(SET_ASIDE_INCLUDE_ADVICE)).not.toBeInTheDocument()
     expect(screen.getByText('Not in the file')).toBeInTheDocument()
