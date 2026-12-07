@@ -308,14 +308,15 @@ the raw session identifier. Keep this backend-only; do not copy Sentry's
 browser/OpenAI examples into frontend code or expose OpenAI API keys in the
 browser.
 
-Only enable Sentry's OpenAI Agents integration or lower-level OpenAI integration
-if a dev smoke proves it is needed and does not conflict with Langfuse
-OpenInference tracing or duplicate spans:
-
-```bash
-SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=true
-SENTRY_OPENAI_INTEGRATION_ENABLED=true
-```
+The backend explicitly disables both OpenAI integrations at startup when
+`SENTRY_AI_AGENTS_MONITORING_ENABLED=false`, even with the OpenAI libraries
+installed. With monitoring enabled, each integration has an independent opt-in.
+`SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=true` wraps agent and tool execution.
+`SENTRY_OPENAI_INTEGRATION_ENABLED=true` wraps lower-level OpenAI SDK calls.
+Both switches default to `false`, which excludes the corresponding integration
+from Sentry's automatic setup. Restart the backend and worker after changing
+these settings. Verify in a dev smoke that any enabled integration supplies the
+needed spans and works alongside Langfuse OpenInference tracing.
 
 Keep `SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false` for self-hosted Sentry unless a
 dev smoke proves standalone streamed GenAI spans are supported by that instance.

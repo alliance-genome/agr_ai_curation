@@ -2126,50 +2126,44 @@ def before_send_transaction(
     return _redact_event(event)
 
 
-def _load_optional_integration(
-    module_name: str,
-    class_name: str,
-    **kwargs: Any,
-) -> Any | None:
-    """Best-effort Sentry integration loader for optional AI monitoring hooks."""
-
-    try:
-        module = importlib.import_module(module_name)
-        integration_class = getattr(module, class_name)
-        return integration_class(**kwargs)
-    except Exception:
-        logger.warning(
-            "Optional Sentry integration %s.%s is unavailable",
-            module_name,
-            class_name,
-        )
-        return None
-
-
-def _optional_ai_integrations(settings: SentrySettings) -> list[Any]:
-    if not settings.ai_agents_monitoring_enabled:
-        return []
-
-    integrations: list[Any] = []
-
-    if settings.openai_agents_integration_enabled:
-        integration = _load_optional_integration(
+def _optional_ai_integrations(settings: SentrySettings) -> tuple[list[Any], list[type]]:
+    enabled: list[Any] = []
+    disabled: list[type] = []
+    for module_name, class_name, opted_in, options in (
+        (
             "sentry_sdk.integrations.openai_agents",
             "OpenAIAgentsIntegration",
-        )
-        if integration is not None:
-            integrations.append(integration)
-
-    if settings.openai_integration_enabled:
-        integration = _load_optional_integration(
+            settings.openai_agents_integration_enabled,
+            {},
+        ),
+        (
             "sentry_sdk.integrations.openai",
             "OpenAIIntegration",
-            include_prompts=settings.openai_include_prompts,
-        )
-        if integration is not None:
-            integrations.append(integration)
+            settings.openai_integration_enabled,
+            {"include_prompts": settings.openai_include_prompts},
+        ),
+    ):
+        try:
+            integration_class = getattr(importlib.import_module(module_name), class_name)
+        except Exception:
+            logger.warning(
+                "Optional Sentry integration %s.%s is unavailable", module_name, class_name,
+            )
+            continue
 
-    return integrations
+        if settings.ai_agents_monitoring_enabled and opted_in:
+            try:
+                enabled.append(integration_class(**options))
+                continue
+            except Exception:
+                logger.warning(
+                    "Optional Sentry integration %s.%s could not be configured", module_name, class_name,
+                )
+
+        # Without an explicit exclusion the SDK can install its own default instance.
+        disabled.append(integration_class)
+
+    return enabled, disabled
 
 
 def initialize_sentry_if_configured() -> bool:
@@ -2198,6 +2192,7 @@ def initialize_sentry_if_configured() -> bool:
         logging_integration = importlib.import_module("sentry_sdk.integrations.logging")
         starlette_integration = importlib.import_module("sentry_sdk.integrations.starlette")
 
+        ai_integrations, disabled_integrations = _optional_ai_integrations(settings)
         init_kwargs: dict[str, Any] = {
             "dsn": dsn,
             "environment": settings.environment,
@@ -2222,8 +2217,9 @@ def initialize_sentry_if_configured() -> bool:
                     level=logging.INFO,
                     event_level=settings.log_event_level,
                 ),
-                *_optional_ai_integrations(settings),
+                *ai_integrations,
             ],
+            "disabled_integrations": disabled_integrations,
             "default_integrations": True,
             "stream_gen_ai_spans": bool(
                 settings.ai_agents_monitoring_enabled and settings.gen_ai_stream_spans_enabled
