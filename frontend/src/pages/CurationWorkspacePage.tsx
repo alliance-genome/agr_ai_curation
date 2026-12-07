@@ -780,6 +780,32 @@ function CurationWorkspacePageContent({
     )
   }
 
+  const isStaleReferenceSnapshot = useCallback((
+    requestSessionId: string,
+    seq: number,
+    refreshedVersion: number,
+  ): boolean => {
+    if (latestSessionRef.current.sessionId !== requestSessionId) {
+      return true
+    }
+    if (refreshedVersion < latestSessionRef.current.version) {
+      return true
+    }
+    if (refreshedVersion > latestSessionRef.current.version) {
+      return false
+    }
+    return seq < appliedReferenceSyncSeqRef.current
+  }, [])
+
+  const recordAppliedReferenceSnapshot = useCallback((seq: number, refreshedVersion: number) => {
+    if (refreshedVersion > latestSessionRef.current.version) {
+      latestSessionRef.current.version = refreshedVersion
+      appliedReferenceSyncSeqRef.current = seq
+    } else {
+      appliedReferenceSyncSeqRef.current = Math.max(appliedReferenceSyncSeqRef.current, seq)
+    }
+  }, [])
+
   const documentReferenceActions = useMemo<DocumentReferenceActions>(() => ({
     find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
     link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
@@ -788,18 +814,10 @@ function CurationWorkspacePageContent({
       const requestSessionId = workspace.session.session_id
       const seq = ++referenceSyncSeqRef.current
       const refreshed = await fetchCurationWorkspace(requestSessionId)
-      if (
-        latestSessionRef.current.sessionId !== requestSessionId
-        || seq < appliedReferenceSyncSeqRef.current
-        || refreshed.session.session_version < latestSessionRef.current.version
-      ) {
+      if (isStaleReferenceSnapshot(requestSessionId, seq, refreshed.session.session_version)) {
         return undefined
       }
-      appliedReferenceSyncSeqRef.current = seq
-      latestSessionRef.current.version = Math.max(
-        latestSessionRef.current.version,
-        refreshed.session.session_version,
-      )
+      recordAppliedReferenceSnapshot(seq, refreshed.session.session_version)
       const refreshedDoc = refreshed.session.document
       const freshCount = refreshedDoc.provider_supplement_count ?? 0
       // Merge refreshed document reference fields + supplement count and monotonic session_version
@@ -845,7 +863,9 @@ function CurationWorkspacePageContent({
       return freshCount
     },
   }), [
+    isStaleReferenceSnapshot,
     queryClient,
+    recordAppliedReferenceSnapshot,
     setWorkspace,
     workspace.session.session_id,
     workspaceDocument.document_id,
@@ -921,18 +941,10 @@ function CurationWorkspacePageContent({
           if (!active) {
             return
           }
-          if (
-            latestSessionRef.current.sessionId !== currentSessionId
-            || seq < appliedReferenceSyncSeqRef.current
-            || refreshed.session.session_version < latestSessionRef.current.version
-          ) {
+          if (isStaleReferenceSnapshot(currentSessionId, seq, refreshed.session.session_version)) {
             return
           }
-          appliedReferenceSyncSeqRef.current = seq
-          latestSessionRef.current.version = Math.max(
-            latestSessionRef.current.version,
-            refreshed.session.session_version,
-          )
+          recordAppliedReferenceSnapshot(seq, refreshed.session.session_version)
           setReferenceSyncWarning(null)
           const refreshedDoc = refreshed.session.document
           setWorkspace((current) => {
@@ -983,7 +995,9 @@ function CurationWorkspacePageContent({
       unsubscribe()
     }
   }, [
+    isStaleReferenceSnapshot,
     queryClient,
+    recordAppliedReferenceSnapshot,
     setWorkspace,
     workspace.session.session_id,
     workspaceDocument.document_id,

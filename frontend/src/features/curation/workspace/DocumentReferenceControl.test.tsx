@@ -707,6 +707,33 @@ describe('DocumentReferenceControl', () => {
     expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
   })
 
+  it('shows the non-blocking warning and keeps unlink enabled when the opening count check is discarded (undefined)', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockResolvedValue(undefined)
+    render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      /Could not verify whether supplemental files from Fixture Source are attached/i,
+    )
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
   it('dismisses an open unlink confirmation if the document is relinked to another reference', async () => {
     const { rerender } = render(
       <DocumentReferenceControl

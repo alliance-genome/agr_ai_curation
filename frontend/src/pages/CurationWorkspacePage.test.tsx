@@ -1948,6 +1948,116 @@ describe('CurationWorkspacePage', () => {
     }
   })
 
+  it('prefers a higher session_version over request order when broadcast and unlink refresh race', async () => {
+    const channels = new Set<FakeBroadcastChannel>()
+    class FakeBroadcastChannel {
+      readonly name: string
+      private listeners = new Set<(event: MessageEvent<unknown>) => void>()
+
+      constructor(name: string) {
+        this.name = name
+        channels.add(this)
+      }
+
+      addEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.add(listener)
+        }
+      }
+
+      removeEventListener(type: string, listener: (event: MessageEvent<unknown>) => void) {
+        if (type === 'message') {
+          this.listeners.delete(listener)
+        }
+      }
+
+      postMessage(data: unknown) {
+        for (const target of channels) {
+          if (target !== this && target.name === this.name) {
+            for (const listener of target.listeners) {
+              listener({ data } as MessageEvent<unknown>)
+            }
+          }
+        }
+      }
+
+      close() {
+        channels.delete(this)
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+    try {
+      const workspaceA = buildWorkspace()
+      workspaceA.session = {
+        ...workspaceA.session,
+        session_version: 1,
+        document: {
+          ...workspaceA.session.document,
+          reference_curie: 'AGRKB:101000000000001',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        },
+      }
+      const workspaceB = buildWorkspace()
+      workspaceB.session = {
+        ...workspaceB.session,
+        session_version: 2,
+        document: {
+          ...workspaceB.session.document,
+          reference_curie: 'AGRKB:101000000000002',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        },
+      }
+
+      let resolveBroadcastFetch!: (value: typeof workspaceB) => void
+      const broadcastFetchPromise = new Promise<typeof workspaceB>((resolve) => {
+        resolveBroadcastFetch = resolve
+      })
+
+      documentSourceMock.fetchDocumentSourceProviderConfiguration.mockResolvedValue({
+        provider: 'fixture_source',
+        importEnabled: true,
+        presentation: { displayLabel: 'Fixture Source', shortLabel: 'FIX', referenceLabelPriority: null },
+      })
+      serviceMocks.fetchCurationWorkspace
+        .mockResolvedValueOnce(workspaceA)
+        .mockReturnValueOnce(broadcastFetchPromise)
+        .mockResolvedValueOnce(workspaceA)
+      serviceMocks.updateCurationSession.mockResolvedValue({
+        session: workspaceA.session,
+        action_log_entry: null,
+      })
+
+      renderPage('/curation/session-1/candidate-pending')
+      expect(await screen.findByText('Fixture Source: AGRKB:101000000000001')).toBeInTheDocument()
+
+      // Broadcast starts first (seq 1) and stays pending while carrying newer version 2 (B).
+      const remoteChannel = new FakeBroadcastChannel('ai-curation:document-reference')
+      remoteChannel.postMessage({
+        type: 'document-reference-changed',
+        documentId: workspaceA.session.document.document_id,
+        senderId: 'other-tab-id',
+      })
+      remoteChannel.close()
+
+      // Unlink starts second (seq 2) and resolves first with older version 1 (A).
+      fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+      expect(await screen.findByText('Unlink this paper?')).toBeInTheDocument()
+      await waitFor(() => expect(serviceMocks.fetchCurationWorkspace).toHaveBeenCalledTimes(3))
+
+      // Earlier-issued broadcast now resolves with newer version 2 (B); higher version MUST win and dismiss dialog.
+      resolveBroadcastFetch(workspaceB)
+      await waitFor(() => {
+        expect(screen.getByText('Fixture Source: AGRKB:101000000000002')).toBeInTheDocument()
+        expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('invalidates document details and clears source-file cache on cross-tab broadcast for any document', async () => {
     const channels = new Set<FakeBroadcastChannel>()
     class FakeBroadcastChannel {

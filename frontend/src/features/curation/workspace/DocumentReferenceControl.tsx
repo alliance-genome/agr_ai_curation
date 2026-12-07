@@ -376,10 +376,11 @@ export default function DocumentReferenceControl({
         }
         if (freshCount === undefined || freshCount === null) {
           setCheckedProviderSupplementCount(null)
+          setUnlinkSupplementCheckFailed(true)
         } else {
           setCheckedProviderSupplementCount(normalizeCount(freshCount))
+          setUnlinkSupplementCheckFailed(false)
         }
-        setUnlinkSupplementCheckFailed(false)
       })
       .catch(() => {
         if (!mountedRef.current || unlinkCheckSeqRef.current !== seq) {
