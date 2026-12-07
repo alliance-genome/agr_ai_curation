@@ -41,15 +41,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _AGRKB_CURIE_RE = re.compile(r"^AGRKB:[A-Za-z0-9._-]+$")
-_RECONCILE_UNCERTAIN_PREFLIGHT_KINDS = frozenset(
-    {
-        "disabled",
-        "missing_base_url",
-        "missing_token",
-        "auth_rejected",
-        "upstream_unavailable",
-    }
-)
 _TAG_METADATA_SCALAR_KEYS = (
     "reference_curie",
     "topic",
@@ -152,7 +143,11 @@ class _PreflightEvaluation:
 
 
 class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
-    """Guarded direct-submission adapter for ABC ``POST /topic_entity_tag/validate``."""
+    """Submit topic tags to ABC.
+
+    ABC has no read-only receipt lookup, so reconciliation inherits the base
+    adapter's unknown-outcome behavior.
+    """
 
     supported_object_states = (DefinitionState.STABLE, DefinitionState.IN_DEVELOPMENT)
 
@@ -193,44 +188,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         idempotency_key: str,
         auth_context: SubmissionAuthContext | None = None,
     ) -> SubmissionTransportResult:
-        return self._deliver(
-            payload=payload,
-            idempotency_key=idempotency_key,
-            auth_context=auth_context,
-            is_reconcile=False,
-        )
-
-    def _reconcile(
-        self,
-        *,
-        payload: SubmissionPayloadContract,
-        idempotency_key: str,
-        auth_context: SubmissionAuthContext | None = None,
-    ) -> SubmissionTransportResult:
-        """Re-submit the exact canonical payload for idempotent ABC reconciliation.
-
-        ABC ``POST /topic_entity_tag/validate`` acquires a per-paper lock and
-        performs an atomic in-place upsert, returning ``outcome: "unchanged"``
-        with the same ``topic_entity_tag_id`` if the prior attempt already landed.
-        Transient or auth failures during reconciliation keep the attempt in
-        ``PENDING`` / ``UNKNOWN`` so it is not permanently downgraded to ``FAILED``.
-        """
-
-        return self._deliver(
-            payload=payload,
-            idempotency_key=idempotency_key,
-            auth_context=auth_context,
-            is_reconcile=True,
-        )
-
-    def _deliver(
-        self,
-        *,
-        payload: SubmissionPayloadContract,
-        idempotency_key: str,
-        auth_context: SubmissionAuthContext | None,
-        is_reconcile: bool,
-    ) -> SubmissionTransportResult:
         evaluation = self._evaluate_preflight(
             payload=payload,
             auth_context=auth_context,
@@ -241,19 +198,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 evaluation.readiness.response_message
                 or (errors[0] if errors else "Topic entity tag pre-flight checks failed.")
             )
-            if (
-                is_reconcile
-                and evaluation.failure_kind in _RECONCILE_UNCERTAIN_PREFLIGHT_KINDS
-            ):
-                return _pending_uncertain_result(
-                    payload=payload,
-                    transport_key=self.transport_key,
-                    idempotency_key=idempotency_key,
-                    canonical=evaluation.submission,
-                    message=response_message,
-                    reason=f"reconcile_{evaluation.failure_kind}",
-                    extra_state=evaluation.readiness.submission_state,
-                )
             status_value = (
                 CurationSubmissionStatus.FAILED
                 if evaluation.failure_kind in {"auth_rejected", "upstream_unavailable"}
@@ -310,10 +254,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 transport_key=self.transport_key,
                 idempotency_key=idempotency_key,
                 canonical=canonical,
-                message=(
-                    "Timed out waiting for ABC to confirm the topic entity tag "
-                    "submission; retry to reconcile safely."
-                ),
+                message="Timed out waiting for ABC to confirm the topic entity tag submission.",
                 reason="timeout",
             )
         except httpx.RequestError:
@@ -322,10 +263,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 transport_key=self.transport_key,
                 idempotency_key=idempotency_key,
                 canonical=canonical,
-                message=(
-                    "Could not reach ABC to confirm the topic entity tag "
-                    "submission; retry to reconcile safely."
-                ),
+                message="Could not reach ABC to confirm the topic entity tag submission.",
                 reason="transport_error",
             )
 
@@ -335,7 +273,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             idempotency_key=idempotency_key,
             canonical=canonical,
             secret_token=bearer_token,
-            is_reconcile=is_reconcile,
         )
 
     def _evaluate_preflight(
@@ -359,7 +296,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         "submission_enabled": False,
                     },
                 ),
-                failure_kind="disabled",
             )
 
         local_errors: list[str] = []
@@ -389,25 +325,13 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             if auth_context is not None
             else frozenset()
         )
-        unauthorized_mod = False
         if canonical is not None and canonical.mod_abbreviation not in authorized_groups:
-            unauthorized_mod = True
             local_errors.append(
                 f"You are not authorized to submit {canonical.mod_abbreviation} topic "
                 "entity tags with your current Alliance group membership."
             )
 
         if local_errors or base_url is None or bearer_token is None or canonical is None:
-            if payload_errors:
-                failure_kind = "local_validation"
-            elif unauthorized_mod:
-                failure_kind = "unauthorized_mod"
-            elif base_url is None:
-                failure_kind = "missing_base_url"
-            elif bearer_token is None:
-                failure_kind = "missing_token"
-            else:
-                failure_kind = "local_validation"
             return _PreflightEvaluation(
                 readiness=normalize_submission_readiness_result(
                     ready=False,
@@ -423,8 +347,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         ),
                     },
                 ),
-                submission=canonical,
-                failure_kind=failure_kind,
             )
 
         timeout_seconds = abc_topic_tag_submission_timeout_seconds()
@@ -450,7 +372,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         **corpus_state,
                     },
                 ),
-                submission=canonical,
                 failure_kind=failure_kind,
             )
 
@@ -613,7 +534,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         idempotency_key: str,
         canonical: _CanonicalTopicTagSubmission,
         secret_token: str,
-        is_reconcile: bool = False,
     ) -> SubmissionTransportResult:
         status_code = response.status_code
 
@@ -626,10 +546,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                     transport_key=self.transport_key,
                     idempotency_key=idempotency_key,
                     canonical=canonical,
-                    message=(
-                        "ABC returned an unreadable success response; retry to "
-                        "reconcile this submission safely."
-                    ),
+                    message="ABC returned an unreadable success response.",
                     reason="invalid_json",
                     http_status=status_code,
                 )
@@ -640,10 +557,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                     transport_key=self.transport_key,
                     idempotency_key=idempotency_key,
                     canonical=canonical,
-                    message=(
-                        "ABC returned an unexpected success payload; retry to "
-                        "reconcile this submission safely."
-                    ),
+                    message="ABC returned an unexpected success payload.",
                     reason="invalid_body",
                     http_status=status_code,
                 )
@@ -659,10 +573,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                     transport_key=self.transport_key,
                     idempotency_key=idempotency_key,
                     canonical=canonical,
-                    message=(
-                        "ABC response did not include topic_entity_tag_id; retry to "
-                        "reconcile this submission safely."
-                    ),
+                    message="ABC response did not include topic_entity_tag_id.",
                     reason="missing_tag_id",
                     http_status=status_code,
                 )
@@ -700,19 +611,6 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         if status_code == 401:
-            if is_reconcile:
-                return _pending_uncertain_result(
-                    payload=payload,
-                    transport_key=self.transport_key,
-                    idempotency_key=idempotency_key,
-                    canonical=canonical,
-                    message=(
-                        "ABC rejected your Alliance login session while reconciling this "
-                        "submission. Please sign in again and retry to reconcile safely."
-                    ),
-                    reason="reconcile_auth_rejected",
-                    http_status=status_code,
-                )
             message = "ABC rejected your Alliance login session. Please sign in again and retry."
             return normalize_submission_transport_result(
                 status=CurationSubmissionStatus.FAILED,
@@ -790,16 +688,13 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 ),
             )
 
-        if status_code >= 500 or status_code in {408, 429} or 300 <= status_code < 400 or is_reconcile:
+        if status_code >= 500 or status_code in {408, 429} or 300 <= status_code < 400:
             return _pending_uncertain_result(
                 payload=payload,
                 transport_key=self.transport_key,
                 idempotency_key=idempotency_key,
                 canonical=canonical,
-                message=(
-                    f"ABC returned HTTP {status_code} while submitting the topic entity "
-                    "tag; retry to reconcile safely."
-                ),
+                message=f"ABC returned HTTP {status_code} while submitting the topic entity tag.",
                 reason="upstream_http_error",
                 http_status=status_code,
             )
@@ -956,24 +851,21 @@ def _pending_uncertain_result(
     payload: SubmissionPayloadContract,
     transport_key: str,
     idempotency_key: str,
-    canonical: _CanonicalTopicTagSubmission | None,
+    canonical: _CanonicalTopicTagSubmission,
     message: str,
     reason: str,
     http_status: int | None = None,
-    extra_state: Mapping[str, Any] | None = None,
 ) -> SubmissionTransportResult:
     state: dict[str, Any] = {
-        **dict(extra_state or {}),
+        "reference_curie": canonical.reference_curie,
+        "topic": canonical.topic,
+        "mod_abbreviation": canonical.mod_abbreviation,
         "idempotency_key": idempotency_key,
         "target_key": payload.target_key,
         "target_transport": transport_key,
         "target_status": CurationSubmissionStatus.PENDING.value,
         "reconcile_reason": reason,
     }
-    if canonical is not None:
-        state["reference_curie"] = canonical.reference_curie
-        state["topic"] = canonical.topic
-        state["mod_abbreviation"] = canonical.mod_abbreviation
     history_entry: dict[str, Any] = {
         "status": CurationSubmissionStatus.PENDING.value,
         "target_key": payload.target_key,
@@ -984,7 +876,7 @@ def _pending_uncertain_result(
         history_entry["http_status"] = http_status
     return normalize_submission_transport_result(
         status=CurationSubmissionStatus.PENDING,
-        response_message=message,
+        response_message=f"{message} Check the tag in ABC to verify the outcome.",
         submission_state=state,
         target_result_history=(history_entry,),
     )

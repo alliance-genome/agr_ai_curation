@@ -539,7 +539,7 @@ def test_preflight_passes_when_reference_is_in_mod_corpus(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Direct submit & reconcile mapping
+# Direct submit mapping
 # ---------------------------------------------------------------------------
 
 
@@ -834,48 +834,38 @@ def test_execute_submission_blocks_before_persisting_when_preflight_fails(
     assert db_session.scalars(select(SubmissionModel)).all() == []
 
 
-def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leakage(
+def test_retry_after_timeout_preserves_intervening_abc_edit(
     db_session, monkeypatch, caplog
 ):
     _enable_abc_env(monkeypatch)
-    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
-    post_attempts: list[dict[str, Any]] = []
+    seeded = _seed_topic_tag_session(db_session, note="Initial note", negated=False)
+    abc_tag: dict[str, Any] = {}
+    write_count = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal write_count
         if request.method == "GET":
             return httpx.Response(
                 200,
                 json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
             )
-        if request.method == "POST":
-            body = json.loads(request.content.decode("utf-8"))
-            post_attempts.append(body)
-            if len(post_attempts) == 1:
+        if request.method == "POST" and request.url.path == "/topic_entity_tag/validate":
+            write_count += 1
+            abc_tag.update(json.loads(request.content))
+            if write_count == 1:
                 raise httpx.ReadTimeout("ABC timed out after writing", request=request)
             return httpx.Response(
                 200,
                 json=_abc_validate_response_body(
                     tag_id=5234602,
-                    outcome="unchanged",
-                    note=body.get("note"),
+                    outcome="updated",
+                    note=abc_tag["note"],
+                    negated=abc_tag["negated"],
                 ),
             )
         raise AssertionError(f"Unexpected request {request.method} {request.url}")
 
     adapter = _mock_adapter(handler)
-    reconcile_calls = 0
-    original_reconcile = adapter.reconcile
-
-    def spy_reconcile(*, payload, idempotency_key, auth_context=None):
-        nonlocal reconcile_calls
-        reconcile_calls += 1
-        return original_reconcile(
-            payload=payload,
-            idempotency_key=idempotency_key,
-            auth_context=auth_context,
-        )
-
-    monkeypatch.setattr(adapter, "reconcile", spy_reconcile)
     monkeypatch.setattr(
         submission_module,
         "_submission_adapter_registry",
@@ -896,11 +886,17 @@ def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leak
             auth_context=_wb_auth_context(),
         )
 
-    assert len(post_attempts) == 1
+    assert "Check the tag in ABC" in first.submission.response_message
+    assert write_count == 1
+    assert abc_tag["note"] == "Initial note"
+    assert abc_tag["negated"] is False
     assert first.submission.status is CurationSubmissionStatus.PENDING
     assert first.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
     assert first.submission.completed_at is None
     assert first.session.status is not CurationSessionStatus.SUBMITTED
+
+    # A second curator changes the tag in ABC after the original write landed.
+    abc_tag.update(note="Revised by another curator", negated=True)
 
     with caplog.at_level(logging.DEBUG):
         retried = submission_module.retry_submission(
@@ -915,17 +911,19 @@ def test_execute_timeout_then_retry_reconciles_idempotently_with_zero_token_leak
             auth_context=_wb_auth_context(),
         )
 
-    assert reconcile_calls == 1
-    assert len(post_attempts) == 2
-    assert post_attempts[0] == post_attempts[1]
-    assert retried.submission.status is CurationSubmissionStatus.ACCEPTED
-    assert retried.submission.attempt_state is CurationSubmissionAttemptState.SUCCEEDED
-    assert retried.submission.external_reference == "5234602"
-    assert retried.submission.submission_state["outcome"] == "unchanged"
+    assert write_count == 1
+    assert abc_tag["note"] == "Revised by another curator"
+    assert abc_tag["negated"] is True
+    assert retried.submission.submission_id == first.submission.submission_id
+    assert retried.submission.status is CurationSubmissionStatus.PENDING
+    assert retried.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
+    assert retried.submission.completed_at is None
+    assert retried.submission.external_reference is None
+    assert "no duplicate mutation was sent" in retried.submission.response_message
 
     session_row = db_session.get(ReviewSessionModel, UUID(seeded["session_id"]))
     assert session_row is not None
-    assert session_row.status is CurationSessionStatus.SUBMITTED
+    assert session_row.status is not CurationSessionStatus.SUBMITTED
 
     # Security invariant: raw curator token never appears in DB, HTTP responses, or logs.
     assert SECRET_TOKEN not in first.model_dump_json()
@@ -1035,90 +1033,6 @@ def test_preflight_and_execute_reject_cross_mod_curator_before_any_abc_http_call
     assert "not authorized to submit wb" in exc.value.detail["message"].lower()
     assert db_session.scalars(select(SubmissionModel)).all() == []
     assert http_calls == []
-
-
-def test_reconcile_preserves_pending_unknown_across_503_timeout_401_then_accepts(
-    db_session, monkeypatch
-):
-    _enable_abc_env(monkeypatch)
-    seeded = _seed_topic_tag_session(db_session, reference_curie=REFERENCE_CURIE)
-    post_step = 0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal post_step
-        if request.method == "GET":
-            return httpx.Response(
-                200,
-                json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]},
-            )
-        post_step += 1
-        if post_step == 1:
-            raise httpx.ReadTimeout("initial timeout", request=request)
-        if post_step == 2:
-            return httpx.Response(503, json={"detail": "ABC temporarily unavailable"})
-        if post_step == 3:
-            raise httpx.ReadTimeout("reconcile timeout", request=request)
-        if post_step == 4:
-            return httpx.Response(401, json={"detail": "Session expired"})
-        return httpx.Response(
-            200,
-            json=_abc_validate_response_body(tag_id=5234602, outcome="unchanged"),
-        )
-
-    adapter = _mock_adapter(handler)
-    monkeypatch.setattr(
-        submission_module,
-        "_submission_adapter_registry",
-        lambda: SubmissionAdapterRegistry(adapters=(adapter,)),
-    )
-
-    first = submission_module.execute_submission(
-        db_session,
-        seeded["session_id"],
-        CurationSubmissionExecuteRequest(
-            session_id=seeded["session_id"],
-            idempotency_key=str(uuid4()),
-            target_key=TOPIC_ENTITY_TAG_ABC_SUBMISSION_TARGET_KEY,
-        ),
-        actor_claims=ACTOR_CLAIMS,
-        auth_context=_wb_auth_context(),
-    )
-    assert first.submission.status is CurationSubmissionStatus.PENDING
-    assert first.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
-
-    # Reconcile attempts encountering 503, timeout, and 401 must stay PENDING/UNKNOWN
-    # so the idempotency key is never permanently finalized as FAILED.
-    for reason in ("retry 503", "retry timeout", "retry 401"):
-        attempt = submission_module.retry_submission(
-            db_session,
-            seeded["session_id"],
-            first.submission.submission_id,
-            CurationSubmissionRetryRequest(
-                submission_id=first.submission.submission_id,
-                reason=reason,
-            ),
-            actor_claims=ACTOR_CLAIMS,
-            auth_context=_wb_auth_context(),
-        )
-        assert attempt.submission.status is CurationSubmissionStatus.PENDING
-        assert attempt.submission.attempt_state is CurationSubmissionAttemptState.UNKNOWN
-
-    # Final reconcile recovers cleanly with ACCEPTED / SUCCEEDED.
-    final = submission_module.retry_submission(
-        db_session,
-        seeded["session_id"],
-        first.submission.submission_id,
-        CurationSubmissionRetryRequest(
-            submission_id=first.submission.submission_id,
-            reason="retry after re-auth",
-        ),
-        actor_claims=ACTOR_CLAIMS,
-        auth_context=_wb_auth_context(),
-    )
-    assert final.submission.status is CurationSubmissionStatus.ACCEPTED
-    assert final.submission.attempt_state is CurationSubmissionAttemptState.SUCCEEDED
-    assert final.submission.external_reference == "5234602"
-    assert final.submission.submission_state["outcome"] == "unchanged"
 
 
 def test_post_submit_curator_edit_rejects_reused_key_and_updates_with_new_key(
