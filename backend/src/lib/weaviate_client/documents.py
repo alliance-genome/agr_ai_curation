@@ -11,8 +11,14 @@ import asyncio
 import json
 from weaviate.classes.query import Filter, Sort
 
-from .chunks import chunk_wipe_counts, chunk_wipe_is_complete
+from .chunks import chunk_wipe_counts, chunk_wipe_is_complete, readable_pieces_filter
 from .connection import get_connection
+from ..document_files.readable import (
+    ReadableFiles,
+    ReadableFilesError,
+    ReadingScope,
+    readable_files_in_session,
+)
 from ..weaviate_helpers import get_user_collections
 from ..document_cleanup import (
     cleanup_document_curation_dependencies,
@@ -434,7 +440,13 @@ async def update_document_filename(
         )
 
 
-def _check_library_document_access(user_id: str, document_id: str, connection: Any) -> None:
+def _check_library_document_access(
+    user_id: str,
+    document_id: str,
+    connection: Any,
+    *,
+    include_chunks: bool = False,
+) -> ReadableFiles | None:
     from sqlalchemy import select
 
     from ...models.sql.user import User
@@ -451,14 +463,24 @@ def _check_library_document_access(user_id: str, document_id: str, connection: A
         db_user = db.execute(select(User).where(User.auth_sub == user_id)).scalar_one_or_none()
         if not db_user:
             raise ValueError(f"User with auth_sub {user_id} not found")
-        if db.scalar(select(PdfDocumentModel.document_kind).where(
-            PdfDocumentModel.id == UUID(document_id),
+        document_uuid = UUID(document_id)
+        document_kind = db.scalar(select(PdfDocumentModel.document_kind).where(
+            PdfDocumentModel.id == document_uuid,
             PdfDocumentModel.user_id == db_user.id,
-        )) not in (None, DOCUMENT_KIND_LIBRARY):
+        ))
+        if document_kind not in (None, DOCUMENT_KIND_LIBRARY):
             # Chat selection/resume and detailed library reads must not expose
             # runtime benchmark copies. Normal benchmark tools use the direct
             # owned chunk/context helpers, not this library detail operation.
             raise ValueError("Document is not available in the curator library")
+        if include_chunks and document_kind is not None:
+            return readable_files_in_session(
+                db,
+                str(document_uuid),
+                user_id,
+                scope=ReadingScope.ALL_READY_FILES,
+            )
+        return None
     except Exception:
         db.rollback()
         raise
@@ -499,7 +521,13 @@ async def get_document(
 
     from ..weaviate_helpers import get_tenant_name
 
-    await run_thread_drained(_check_library_document_access, user_id, document_id, connection)
+    readable = await run_thread_drained(
+        _check_library_document_access,
+        user_id,
+        document_id,
+        connection,
+        include_chunks=include_chunks,
+    )
     tenant_name = get_tenant_name(user_id)
 
     weaviate_connection = get_connection()
@@ -547,42 +575,49 @@ async def get_document(
 
             chunks = []
             if include_chunks:
-                response = await asyncio.to_thread(
-                    chunk_collection.query.fetch_objects,
-                    limit=10,
-                    filters=Filter.by_property("documentId").equal(document["id"]),
-                    sort=Sort.by_property("chunkIndex", ascending=True),
-                    include_vector=False,
-                )
-                for chunk_obj in response.objects:
-                    chunk_props = chunk_obj.properties
+                if readable is None:
+                    raise ReadableFilesError(f"Document {document['id']} is not a paper of this user")
+                # The canonical document ID and ready-file chunk ranges supersede any
+                # tenant-wide fallback scan and exclude retained chunks from removed or
+                # non-ready files.
+                readable_filter = readable_pieces_filter(document["id"], readable)
+                if readable_filter is not None:
+                    response = await asyncio.to_thread(
+                        chunk_collection.query.fetch_objects,
+                        limit=10,
+                        filters=readable_filter,
+                        sort=Sort.by_property("chunkIndex", ascending=True),
+                        include_vector=False,
+                    )
+                    for chunk_obj in response.objects:
+                        chunk_props = chunk_obj.properties
 
-                    doc_id_value = chunk_props.get("documentId")
-                    if isinstance(doc_id_value, UUID):
-                        doc_id_value = str(doc_id_value)
+                        doc_id_value = chunk_props.get("documentId")
+                        if isinstance(doc_id_value, UUID):
+                            doc_id_value = str(doc_id_value)
 
-                    metadata_value = chunk_props.get("metadata")
-                    if isinstance(metadata_value, str):
-                        try:
-                            metadata_value = json.loads(metadata_value)
-                        except json.JSONDecodeError:
+                        metadata_value = chunk_props.get("metadata")
+                        if isinstance(metadata_value, str):
+                            try:
+                                metadata_value = json.loads(metadata_value)
+                            except json.JSONDecodeError:
+                                metadata_value = None
+                        elif metadata_value is not None and not isinstance(metadata_value, dict):
                             metadata_value = None
-                    elif metadata_value is not None and not isinstance(metadata_value, dict):
-                        metadata_value = None
 
-                    chunk = {
-                        "id": str(chunk_obj.uuid),
-                        "document_id": doc_id_value,
-                        "chunk_index": chunk_props.get("chunkIndex"),
-                        "content": chunk_props.get("content"),
-                        "element_type": chunk_props.get("elementType"),
-                        "page_number": chunk_props.get("pageNumber"),
-                        "section_title": chunk_props.get("sectionTitle"),
-                        "metadata": metadata_value,
-                        "embedding_model": chunk_props.get("embeddingModel"),
-                        "embedding_timestamp": chunk_props.get("embeddingTimestamp")
-                    }
-                    chunks.append(chunk)
+                        chunk = {
+                            "id": str(chunk_obj.uuid),
+                            "document_id": doc_id_value,
+                            "chunk_index": chunk_props.get("chunkIndex"),
+                            "content": chunk_props.get("content"),
+                            "element_type": chunk_props.get("elementType"),
+                            "page_number": chunk_props.get("pageNumber"),
+                            "section_title": chunk_props.get("sectionTitle"),
+                            "metadata": metadata_value,
+                            "embedding_model": chunk_props.get("embeddingModel"),
+                            "embedding_timestamp": chunk_props.get("embeddingTimestamp")
+                        }
+                        chunks.append(chunk)
 
             total_chunks = document.get("chunk_count", len(chunks)) or 0
 

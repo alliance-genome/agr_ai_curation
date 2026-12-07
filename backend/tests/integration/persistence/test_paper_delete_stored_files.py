@@ -103,7 +103,7 @@ def _paper(root: Path, owner_id: int, *, text_supplement: bool = True) -> tuple[
                 id=file_id, role="supplement", display_name="Made_up_S1.xlsx", status="ready", tab_order=1,
                 display_mode="text", file_path=markdown, file_hash="0" * 64, file_size=13,
                 source_markdown_path=markdown, processed_json_path=processed,
-                chunk_index_start=2, chunk_index_end=2, text_bytes=13,
+                chunk_index_start=2, chunk_index_end=2, chunk_count=1, text_bytes=13,
             ))
         db.add(paper)
     return document_id, paths

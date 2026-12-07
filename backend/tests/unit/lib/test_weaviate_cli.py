@@ -131,6 +131,31 @@ def test_get_document_fetches_preview_for_outputs_that_display_it(monkeypatch, o
     get_document.assert_awaited_once_with("user", "doc", include_chunks=True)
 
 
+def test_get_document_json_serializes_weaviate_datetime_fields(monkeypatch):
+    from datetime import datetime, timezone
+
+    timestamp = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    get_document = AsyncMock(
+        return_value={
+            "document": {"id": "doc", "creation_date": timestamp},
+            "chunks": [{"chunk_index": 0, "content": "preview text", "embedding_timestamp": timestamp}],
+            "total_chunks": 1,
+        }
+    )
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
+    monkeypatch.setattr(weaviate_cli, "get_document", get_document)
+
+    result = CliRunner().invoke(
+        weaviate_cli.cli,
+        ["get-document", "doc", "--user-id", "user", "--output-format", "json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["document"]["creation_date"] == str(timestamp)
+    assert payload["chunks"][0]["embedding_timestamp"] == str(timestamp)
+
+
 def test_list_documents_table_shows_a_paper_without_a_main_file(monkeypatch):
     response = {
         "documents": [

@@ -1730,9 +1730,38 @@ async def test_cli_delete_normalizes_undashed_uuid_for_weaviate_calls(monkeypatc
     assert held == set()
 
 
+def _readable_file(start: int, end: int, *, file_id: str = "file-1", role: str = "main"):
+    from src.lib.document_files.readable import ReadableFile
+
+    return ReadableFile(
+        file_id=file_id,
+        display_name=f"{file_id}.pdf",
+        role=role,
+        chunk_index_start=start,
+        chunk_index_end=end,
+        kind="PDF",
+        label=f"{file_id}.pdf",
+        pages_trusted=True,
+        converted_artifact_id=None,
+        converted_artifact_sha256=None,
+    )
+
+
+def _flatten_filter_leaves(flt):
+    leaves = getattr(flt, "filters", None)
+    if leaves is None:
+        return [(flt.target, flt.operator, flt.value)]
+    result = []
+    for child in leaves:
+        result.extend(_flatten_filter_leaves(child))
+    return result
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_chunks", [True, False])
 async def test_get_document_only_queries_requested_previews(include_chunks):
+    from src.lib.document_files.readable import ReadableFiles, ReadingScope
+
     doc_uuid = "00000000-0000-0000-0000-000000000999"
     doc_response = SimpleNamespace(
         uuid=doc_uuid,
@@ -1763,18 +1792,29 @@ async def test_get_document_only_queries_requested_previews(include_chunks):
     def _mock_get_db():
         yield db_session
 
+    readable = ReadableFiles(doc_uuid, (_readable_file(0, 2),))
+    readable_mock = MagicMock(return_value=readable)
+
     with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
          patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.readable_files_in_session", readable_mock), \
          patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
          patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
          patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-1"):
         result = await documents.get_document("user-1", doc_uuid, include_chunks=include_chunks)
 
     if include_chunks:
+        readable_mock.assert_called_once_with(
+            db_session, doc_uuid, "user-1", scope=ReadingScope.ALL_READY_FILES,
+        )
         chunk_collection.query.fetch_objects.assert_called_once()
         query = chunk_collection.query.fetch_objects.call_args.kwargs
-        assert (query["filters"].target, query["filters"].value) == ("documentId", doc_uuid)
+        leaves = _flatten_filter_leaves(query["filters"])
+        assert ("documentId", doc_uuid) in [(t, v) for t, _, v in leaves]
+        assert ("chunkIndex", 0) in [(t, v) for t, _, v in leaves]
+        assert ("chunkIndex", 2) in [(t, v) for t, _, v in leaves]
     else:
+        readable_mock.assert_not_called()
         chunk_collection.query.fetch_objects.assert_not_called()
     assert result["document"]["id"] == doc_uuid
     assert result["chunks"] == []
@@ -1785,6 +1825,8 @@ async def test_get_document_only_queries_requested_previews(include_chunks):
 
 @pytest.mark.asyncio
 async def test_get_document_parses_chunk_metadata_without_retired_detail_fields():
+    from src.lib.document_files.readable import ReadableFiles
+
     doc_uuid = "00000000-0000-0000-0000-000000000998"
     chunk_uuid_1 = "00000000-0000-0000-0000-000000000111"
     chunk_uuid_2 = "00000000-0000-0000-0000-000000000222"
@@ -1850,8 +1892,11 @@ async def test_get_document_parses_chunk_metadata_without_retired_detail_fields(
     def _mock_get_db():
         yield db_session
 
+    readable = ReadableFiles(doc_uuid, (_readable_file(0, 1),))
+
     with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
          patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.readable_files_in_session", return_value=readable), \
          patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
          patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
          patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-2"):
@@ -1863,6 +1908,180 @@ async def test_get_document_parses_chunk_metadata_without_retired_detail_fields(
     assert result["chunks"][1]["metadata"] is None
     assert result["schema_version"] == "2.4.0"
     assert set(result) == {"document", "chunks", "total_chunks", "schema_version"}
+
+
+@pytest.mark.asyncio
+async def test_get_document_preview_skips_chunk_query_when_no_files_are_readable():
+    from src.lib.document_files.readable import ReadableFiles
+
+    doc_uuid = "00000000-0000-0000-0000-000000000997"
+    doc_response = SimpleNamespace(
+        uuid=doc_uuid,
+        properties={"filename": "paper.pdf", "chunkCount": 3, "vectorCount": 3, "metadata": {}},
+    )
+    chunk_collection = MagicMock()
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = doc_response
+    connection = _connection_with_client(MagicMock())
+
+    db_session = MagicMock()
+    db_session.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(id=303)
+    db_session.scalar.return_value = "library"
+
+    def _mock_get_db():
+        yield db_session
+
+    with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.readable_files_in_session", return_value=ReadableFiles(doc_uuid, ())), \
+         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
+         patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
+         patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-3"):
+        result = await documents.get_document("user-3", doc_uuid, include_chunks=True)
+
+    chunk_collection.query.fetch_objects.assert_not_called()
+    assert result["chunks"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_document_preview_fails_closed_when_sql_paper_missing():
+    from src.lib.document_files.readable import ReadableFilesError
+
+    doc_uuid = "00000000-0000-0000-0000-000000000996"
+    doc_response = SimpleNamespace(
+        uuid=doc_uuid,
+        properties={"filename": "orphan.pdf", "chunkCount": 2, "vectorCount": 2, "metadata": {}},
+    )
+    chunk_collection = MagicMock()
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = doc_response
+    connection = _connection_with_client(MagicMock())
+
+    db_session = MagicMock()
+    db_session.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(id=404)
+    db_session.scalar.return_value = None
+
+    def _mock_get_db():
+        yield db_session
+
+    with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
+         patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
+         patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-4"):
+        with pytest.raises(ReadableFilesError, match="not a paper of this user"):
+            await documents.get_document("user-4", doc_uuid, include_chunks=True)
+
+    chunk_collection.query.fetch_objects.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_document_preview_normalizes_undashed_uuid_and_applies_multi_range_filter():
+    from src.lib.document_files.readable import ReadableFiles, ReadingScope, reading_scope
+
+    doc_uuid = "00000000-0000-0000-0000-000000000995"
+    undashed = UUID(doc_uuid).hex
+    doc_response = SimpleNamespace(
+        uuid=doc_uuid,
+        properties={"filename": "paper.pdf", "chunkCount": 9, "vectorCount": 9, "metadata": {}},
+    )
+    chunk_collection = MagicMock()
+    chunk_collection.query.fetch_objects.return_value = SimpleNamespace(objects=[])
+    pdf_collection = MagicMock()
+    pdf_collection.query.fetch_object_by_id.return_value = doc_response
+    connection = _connection_with_client(MagicMock())
+
+    db_session = MagicMock()
+    db_session.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(id=505)
+    db_session.scalar.return_value = "library"
+
+    def _mock_get_db():
+        yield db_session
+
+    readable = ReadableFiles(
+        doc_uuid,
+        (
+            _readable_file(0, 2, file_id="main", role="main"),
+            _readable_file(6, 8, file_id="supp", role="supplement"),
+        ),
+    )
+    readable_mock = MagicMock(return_value=readable)
+
+    with reading_scope(ReadingScope.MAIN_FILE_ONLY), \
+         patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
+         patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.readable_files_in_session", readable_mock), \
+         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(chunk_collection, pdf_collection)), \
+         patch("src.lib.weaviate_client.documents.asyncio.get_event_loop", return_value=_event_loop_with_sync_executor()), \
+         patch("src.lib.weaviate_helpers.get_tenant_name", return_value="tenant-5"):
+        await documents.get_document("user-5", undashed, include_chunks=True)
+
+    readable_mock.assert_called_once_with(
+        db_session, doc_uuid, "user-5", scope=ReadingScope.ALL_READY_FILES,
+    )
+    query = chunk_collection.query.fetch_objects.call_args.kwargs
+    leaves = _flatten_filter_leaves(query["filters"])
+    assert [(t, v) for t, _, v in leaves] == [
+        ("documentId", doc_uuid),
+        ("chunkIndex", 0),
+        ("chunkIndex", 2),
+        ("chunkIndex", 6),
+        ("chunkIndex", 8),
+    ]
+
+
+def test_cli_get_document_sanitizes_readable_lookup_sqlalchemy_error(monkeypatch, caplog):
+    from sqlalchemy.exc import OperationalError
+    from src.lib.weaviate_client import cli as weaviate_cli
+
+    doc_uuid = "00000000-0000-0000-0000-000000000994"
+    user_id = "user-cli-db-error"
+    private_driver_detail = "synthetic-private-db-driver-detail"
+
+    db_session = MagicMock()
+    db_session.execute.return_value.scalar_one_or_none.return_value = SimpleNamespace(id=606)
+    db_session.scalar.return_value = "library"
+
+    def _mock_get_db():
+        yield db_session
+
+    def _failing_readable(*_args, **_kwargs):
+        raise OperationalError(
+            "SELECT id FROM pdf_document_files WHERE document_id = :doc_id",
+            {"doc_id": doc_uuid},
+            RuntimeError(private_driver_detail),
+        )
+
+    connection_mock = MagicMock()
+    report_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(weaviate_cli, "connect_to_weaviate", lambda *_, caller_reports_failure: None)
+    monkeypatch.setattr(weaviate_cli.runtime, "report_runtime_exception", report_mock)
+
+    with caplog.at_level("WARNING"), \
+         patch("src.lib.weaviate_client.documents.get_db", _mock_get_db), \
+         patch("src.lib.weaviate_client.documents.readable_files_in_session", side_effect=_failing_readable), \
+         patch("src.lib.weaviate_client.documents.get_connection", connection_mock):
+        result = CliRunner().invoke(
+            weaviate_cli.cli,
+            ["get-document", doc_uuid, "--user-id", user_id, "--show-chunks"],
+        )
+
+    assert result.exit_code == 1
+    assert "Error getting document: database lookup failed (OperationalError)" in result.output
+    connection_mock.assert_not_called()
+    db_session.rollback.assert_called_once()
+    db_session.close.assert_called_once()
+    report_mock.assert_called_once()
+    assert report_mock.call_args.kwargs == {
+        "component": "weaviate_client",
+        "operation": "cli_get_document_db_lookup_failed",
+        "context": {"exception_type": "OperationalError"},
+        "fingerprint": ["cli_get_document_db_lookup_failed", "OperationalError"],
+        "include_request": False,
+    }
+    combined = f"{result.output}\n{caplog.text}\n{report_mock.call_args!r}"
+    for leaked in ("SELECT", "pdf_document_files", doc_uuid, user_id, private_driver_detail):
+        assert leaked not in combined
 
 
 @pytest.mark.asyncio

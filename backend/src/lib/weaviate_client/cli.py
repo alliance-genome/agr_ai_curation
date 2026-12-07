@@ -9,6 +9,7 @@ from typing import Any, Optional
 from uuid import UUID
 
 import click
+from sqlalchemy.exc import SQLAlchemyError
 
 from ..observability import runtime
 from ..observability.sentry import initialize_sentry_if_configured
@@ -124,6 +125,26 @@ def list_documents_cmd(ctx, user_id: str, page: int, page_size: int, search: Opt
         sys.exit(1)
 
 
+def _report_document_lookup_failure(exception_type: str) -> None:
+    operation = "cli_get_document_db_lookup_failed"
+    logger.warning(
+        "CLI document lookup failed (%s)",
+        exception_type,
+        extra={"sentry_skip_event": True},
+    )
+    try:
+        runtime.report_runtime_exception(
+            runtime.sanitized_runtime_error("CLI document lookup failed"),
+            component="weaviate_client",
+            operation=operation,
+            context={"exception_type": exception_type},
+            fingerprint=[operation, exception_type],
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Failed to report CLI document lookup failure", extra={"sentry_skip_event": True})
+
+
 @cli.command()
 @click.argument('document_id')
 @click.option('--user-id', required=True, help='User ID for tenant scoping (FR-011, FR-014)')
@@ -140,7 +161,7 @@ def get_document_cmd(document_id: str, user_id: str, show_chunks: bool, output_f
         result = asyncio.run(get_document(user_id, document_id, include_chunks=show_chunks or output_format == "json"))
 
         if output_format == 'json':
-            click.echo(json.dumps(result, indent=2))
+            click.echo(json.dumps(result, indent=2, default=str))
         else:
             doc = result.get('document', {})
 
@@ -164,6 +185,11 @@ def get_document_cmd(document_id: str, user_id: str, show_chunks: bool, output_f
                              f"{chunk.get('elementType', 'N/A')}")
                     click.echo(f"    {content}...")
 
+    except SQLAlchemyError as e:
+        exception_type = type(e).__name__
+        _report_document_lookup_failure(exception_type)
+        click.echo(f"Error getting document: database lookup failed ({exception_type})", err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f"Error getting document: {e}", err=True)
         sys.exit(1)
