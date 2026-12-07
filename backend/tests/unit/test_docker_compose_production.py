@@ -22,6 +22,7 @@ from src.lib.openai_agents.config import (
     get_connections_health_snapshot_ttl_seconds,
     get_document_table_header_max_rows,
     get_document_table_header_min_filled_fraction,
+    get_langfuse_otel_max_batch_size_bytes,
     get_langfuse_timeout,
     get_main_loop_lag_check_interval_seconds,
     get_main_loop_lag_warn_ms,
@@ -121,6 +122,8 @@ def test_production_forwards_batch_zip_metadata_chunk_size(monkeypatch, configur
         ("PACKAGE_RUNNER_TIMEOUT_SECONDS", 120, 90, get_package_runner_timeout_seconds, ("backend", "benchmark_worker")),
         ("PACKAGE_RUNNER_RESPONSE_MAX_BYTES", 8388608, 65536, get_package_runner_response_max_bytes, ("backend", "benchmark_worker")),
         ("LANGFUSE_TIMEOUT", 5, 13, get_langfuse_timeout, ("backend", "benchmark_worker")),
+        ("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", 67108864, 33554432,
+         get_langfuse_otel_max_batch_size_bytes, ("backend", "benchmark_worker")),
         ("WEAVIATE_CHUNK_FETCH_PAGE_SIZE", 250, 60,
          get_weaviate_chunk_fetch_page_size, ("backend", "benchmark_worker")),
         ("WEAVIATE_IMPORT_VERIFY_TIMEOUT_SECONDS", 2, 3,
@@ -252,7 +255,9 @@ def _load_dev_compose() -> dict:
 
 
 def test_standalone_template_documents_langfuse_timeout():
-    assert _load_env_assignments(ENV_TEMPLATE_PATH)["LANGFUSE_TIMEOUT"] == "5"
+    assignments = _load_env_assignments(ENV_TEMPLATE_PATH)
+    assert assignments["LANGFUSE_TIMEOUT"] == "5"
+    assert assignments["LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES"] == "67108864"
 
 
 def test_query_freshness_default_in_installation_templates():

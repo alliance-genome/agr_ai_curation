@@ -109,14 +109,14 @@ docker compose -p "$COMPOSE_PROJECT" up -d --no-deps --force-recreate \
   clickhouse langfuse-worker langfuse
 ```
 
-Require health to report `4.21.0`, the worker health endpoint to pass, and an
+Require health to report `4.84.0`, the worker health endpoint to pass, and an
 existing legacy trace to remain readable. Stay in this mode while diagnosing
 server-upgrade problems. Run the read-only status helper and require no failed
 v4 background migration before continuing.
 
 ## 4. Move to dual write
 
-AI Curation already pins Langfuse Python SDK 4.7.1, which meets the v4 direct
+AI Curation already pins Langfuse Python SDK 4.18.0, which meets the v4 direct
 ingestion threshold. Do not jump directly to `events_only` until the deployed
 TraceReview build includes ALL-766's v2 reconstruction and the dual checks
 below pass.
@@ -140,7 +140,7 @@ GET /api/public/v2/observations?traceId=<trace-id>&fields=core,basic,usage
 ```
 
 Older SDK/legacy ingestion reaches the v2 tables through the propagation job
-with an expected delay of roughly 15 minutes; SDK 4.7.1 traces should appear
+with an expected delay of roughly 15 minutes; SDK 4.18.0 traces should appear
 immediately.
 
 ## 5. Backfill and cut over
@@ -177,7 +177,7 @@ in-memory cache. Legacy trace APIs return 404 after this cutover by design.
 
 The final check must include both of these TraceReview paths:
 
-1. Export one known historic trace and one new SDK 4.7.1 trace. Reconcile the
+1. Export one known historic trace and one new SDK 4.18.0 trace. Reconcile the
    observation hierarchy, input/output/total tokens, model, cost, and cost
    source with Langfuse v2.
 2. Export a real session through
