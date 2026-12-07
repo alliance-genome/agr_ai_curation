@@ -4146,6 +4146,117 @@ describe('DocumentFilesSection (Library Remove)', () => {
     },
   )
 
+  it.each(['post_removal_succeeds', 'post_removal_503'] as const)(
+    'publishes exactly one viewer update without overwriting cache when a manual refresh overtakes an in-flight post-removal GET (%s)',
+    async (postRemovalOutcome) => {
+      const user = userEvent.setup()
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+      const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+      let paperFilesCalls = 0
+      let resolvePostRemoval!: (response: Response) => void
+      let resolveManualRefresh!: (response: Response) => void
+
+      const MANUAL_REFRESH_PAYLOAD: ViewerFilesPayload = {
+        ...THREE_FILES_AFTER_REMOVAL,
+        pending_supplements: [
+          {
+            pending_key: 'source_file:abc-manual',
+            display_name: 'Manual_Refresh_S1.pdf',
+            state: 'waiting',
+            pause_reason: null,
+          },
+        ],
+      }
+
+      stubApi({
+        paperFiles: () => {
+          paperFilesCalls += 1
+          if (paperFilesCalls === 1) {
+            return jsonResponse(FOUR_FILES_PAYLOAD)
+          }
+          if (paperFilesCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolvePostRemoval = resolve
+            })
+          }
+          if (paperFilesCalls === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveManualRefresh = resolve
+            })
+          }
+          return jsonResponse(MANUAL_REFRESH_PAYLOAD)
+        },
+        onRemovalCheck: () => jsonResponse(removalCheckFor('removable_plain')),
+        onRemoveFile: (fileId) =>
+          jsonResponse({
+            document_id: DOCUMENT_ID,
+            file_id: fileId,
+            removed: true,
+            cleanup_finished: true,
+            ready_file_count: 2,
+          }),
+      })
+
+      try {
+        renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT }, client)
+
+        const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+        await waitFor(() => expect(removeButton).toBeEnabled())
+        await user.click(removeButton)
+        const dialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+        await user.click(within(dialog).getByRole('button', { name: 'Remove file' }))
+
+        // Wait until the direct post-removal GET (#2) is in flight.
+        await waitFor(() => expect(paperFilesCalls).toBe(2))
+
+        // Simulate "Refresh details" invalidating paperFilesQueryKey while GET #2 is in flight.
+        act(() => {
+          void client.invalidateQueries({ queryKey: paperFilesQueryKey(DOCUMENT_ID) })
+        })
+        await waitFor(() => expect(paperFilesCalls).toBe(3))
+
+        // Manual refresh GET (#3) resolves FIRST and populates the cache.
+        resolveManualRefresh(jsonResponse(MANUAL_REFRESH_PAYLOAD))
+        await waitFor(() => {
+          const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+          expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
+            'Manual_Refresh_S1.pdf',
+          ])
+        })
+
+        // Now the slower original post-removal GET (#2) settles -> must publish the viewer
+        // update once with the fresh post-removal files and must NOT overwrite cache.
+        if (postRemovalOutcome === 'post_removal_succeeds') {
+          resolvePostRemoval(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+        } else {
+          resolvePostRemoval(jsonResponse({ detail: 'Temporarily unavailable' }, 503))
+        }
+
+        await waitFor(() => {
+          expect(viewerEvents).toHaveLength(1)
+          expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+        })
+
+        expect(viewerEvents[0]).toMatchObject({
+          documentId: DOCUMENT_ID,
+          refreshOnlyIfOpen: true,
+        })
+        expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+        ])
+        const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+        expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
+          'Manual_Refresh_S1.pdf',
+        ])
+        expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+      } finally {
+        unsubscribeViewer()
+      }
+    },
+  )
+
   it('clears a stale completed "Adding files" summary after a subsequent file removal succeeds', async () => {
     const user = userEvent.setup()
     let paperFilesCalls = 0

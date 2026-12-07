@@ -2700,26 +2700,49 @@ export default function DocumentFilesSection({
           if (directRefreshController.signal.aborted || !isLatestGeneration()) {
             return
           }
+          const fetchOrder = ++paperFilesFetchOrderCounter
           try {
-            const fetchOrder = ++paperFilesFetchOrderCounter
             const payload = await fetchViewerFiles(targetDocumentId, directRefreshController.signal)
-            if (
-              directRefreshController.signal.aborted
-              || !isLatestGeneration()
-              || fetchOrder < (latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0)
-            ) {
+            if (directRefreshController.signal.aborted || !isLatestGeneration()) {
+              return
+            }
+            const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
+            clearPendingViewerRefresh(targetDocumentId)
+            if (fetchOrder < latestAppliedOrder) {
+              // A newer manual refresh ("Refresh details") already updated the cache while this
+              // post-mutation GET was in flight; keep that fresher cache entry and still publish
+              // the viewer notification once with the latest cached file list.
+              const latestCached = queryClient.getQueryData<ViewerFilesPayload>(
+                paperFilesQueryKey(targetDocumentId),
+              )
+              showPaperFilesInViewer(
+                targetDocumentId,
+                latestCached?.files ?? payload.files,
+                { refreshOnlyIfOpen: true },
+              )
               return
             }
             latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, fetchOrder)
-            clearPendingViewerRefresh(targetDocumentId)
             queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), payload)
             showPaperFilesInViewer(targetDocumentId, payload.files, { refreshOnlyIfOpen: true })
           } catch {
-            if (
-              directRefreshController.signal.aborted
-              || !isLatestGeneration()
-              || !options?.invalidateFilesOnFailure
-            ) {
+            if (directRefreshController.signal.aborted || !isLatestGeneration()) {
+              return
+            }
+            const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
+            if (fetchOrder < latestAppliedOrder) {
+              const latestCached = queryClient.getQueryData<ViewerFilesPayload>(
+                paperFilesQueryKey(targetDocumentId),
+              )
+              if (latestCached) {
+                clearPendingViewerRefresh(targetDocumentId)
+                showPaperFilesInViewer(targetDocumentId, latestCached.files, {
+                  refreshOnlyIfOpen: true,
+                })
+                return
+              }
+            }
+            if (!options?.invalidateFilesOnFailure) {
               return
             }
             markPendingViewerRefresh(targetDocumentId, refreshGeneration)
