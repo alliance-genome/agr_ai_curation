@@ -767,8 +767,10 @@ function CurationWorkspacePageContent({
     unlink: () => unlinkDocumentReference(workspace.session.session_id),
     refreshProviderSupplementCount: async () => {
       const refreshed = await fetchCurationWorkspace(workspace.session.session_id)
-      const freshCount = refreshed.session.document.provider_supplement_count ?? 0
-      // Update only document supplement count and monotonic session_version so in-flight drafts are preserved.
+      const refreshedDoc = refreshed.session.document
+      const freshCount = refreshedDoc.provider_supplement_count ?? 0
+      // Merge refreshed document reference fields + supplement count and monotonic session_version
+      // so in-flight drafts are preserved while any relink/unlink made elsewhere is reflected before confirming.
       setWorkspace((current) => ({
         ...current,
         session: {
@@ -779,13 +781,39 @@ function CurationWorkspacePageContent({
           ),
           document: {
             ...current.session.document,
+            pmid: refreshedDoc.pmid,
+            doi: refreshedDoc.doi,
+            citation_label: refreshedDoc.citation_label,
+            reference_curie: refreshedDoc.reference_curie,
+            reference_source: refreshedDoc.reference_source,
+            reference_title: refreshedDoc.reference_title,
             provider_supplement_count: freshCount,
           },
         },
       }))
+      if (
+        (refreshedDoc.reference_curie ?? null) !== (workspaceDocument.reference_curie ?? null)
+        || (refreshedDoc.reference_source ?? null) !== (workspaceDocument.reference_source ?? null)
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ['documents'] })
+        void queryClient.invalidateQueries({ queryKey: ['document', workspaceDocument.document_id] })
+        void queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(workspaceDocument.document_id) })
+        void queryClient
+          .cancelQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+          .then(() => {
+            queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+          })
+      }
       return freshCount
     },
-  }), [setWorkspace, workspace.session.session_id])
+  }), [
+    queryClient,
+    setWorkspace,
+    workspace.session.session_id,
+    workspaceDocument.document_id,
+    workspaceDocument.reference_curie,
+    workspaceDocument.reference_source,
+  ])
 
   const [referenceSyncWarning, setReferenceSyncWarning] = useState<string | null>(null)
 
@@ -829,6 +857,14 @@ function CurationWorkspacePageContent({
     const currentDocumentId = workspaceDocument.document_id
 
     const unsubscribe = subscribeDocumentReferenceChanged((changedDocumentId) => {
+      void queryClient.invalidateQueries({ queryKey: ['documents'] })
+      void queryClient.invalidateQueries({ queryKey: ['document', changedDocumentId] })
+      void queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(changedDocumentId) })
+      void queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(changedDocumentId) })
+        })
       void queryClient.invalidateQueries({ queryKey: ['curation-session-list'] })
       void queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] })
       void queryClient.invalidateQueries({ queryKey: ['curation-next-session'] })

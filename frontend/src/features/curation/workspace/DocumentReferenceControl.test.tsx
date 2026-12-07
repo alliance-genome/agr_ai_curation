@@ -609,4 +609,89 @@ describe('DocumentReferenceControl', () => {
       expect(screen.queryByRole('button', { name: /Link/ })).not.toBeInTheDocument()
     })
   })
+
+  it('updates an open unlink dialog warning when a newer supplement count arrives from the parent', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockResolvedValue(0)
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+    await waitFor(() => expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1))
+    expect(screen.queryByTestId('unlink-provider-supplements-warning')).not.toBeInTheDocument()
+
+    // While the confirmation stays open, a background supplement add finishes and updates the parent count.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(/1 supplemental file from Fixture Source is attached/i)
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
+  it('dismisses an open unlink confirmation if the document is relinked to another reference', async () => {
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:A',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={mockActions}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    expect(await screen.findByText('Unlink this paper?')).toBeInTheDocument()
+
+    // Another tab or opening refresh reports the document is now linked to SOURCE:B.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:B',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={mockActions}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByText('Unlink this paper?')).not.toBeInTheDocument()
+    })
+    expect(screen.getByText('Fixture Source: SOURCE:B')).toBeInTheDocument()
+    expect(mockActions.unlink).not.toHaveBeenCalled()
+  })
 })

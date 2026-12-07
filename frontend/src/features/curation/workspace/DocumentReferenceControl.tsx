@@ -290,6 +290,7 @@ export default function DocumentReferenceControl({
   const [isCheckingUnlinkSupplements, setIsCheckingUnlinkSupplements] = useState(false)
   const [checkedProviderSupplementCount, setCheckedProviderSupplementCount] = useState<number | null>(null)
   const [unlinkSupplementCheckFailed, setUnlinkSupplementCheckFailed] = useState(false)
+  const [unlinkTargetReference, setUnlinkTargetReference] = useState<string | null>(null)
   const [refreshFailureReason, setRefreshFailureReason] = useState<'saved' | 'conflict' | null>(null)
   const mountedRef = useRef(true)
   const unlinkCheckSeqRef = useRef(0)
@@ -298,6 +299,7 @@ export default function DocumentReferenceControl({
   const reference = document.reference_curie ?? null
   const isImported = document.reference_source === 'imported'
   const propProviderSupplementCount = normalizeCount(document.provider_supplement_count)
+  const propCountBaselineRef = useRef(propProviderSupplementCount)
   const providerSupplementCount =
     checkedProviderSupplementCount !== null ? checkedProviderSupplementCount : propProviderSupplementCount
   const canChange = importEnabled && !isImported
@@ -315,24 +317,46 @@ export default function DocumentReferenceControl({
     }
   }, [])
 
-  // Clear stale modal state if the document's reference state flips (e.g., after a 409 refresh).
+  // Clear stale modal state if the document's reference state flips (e.g., after a 409 refresh
+  // or a relink to a different CURIE while an unlink confirmation is open).
   useEffect(() => {
     if (
       (dialog === 'link' && (Boolean(reference) || isImported))
-      || (dialog === 'unlink' && (!reference || isImported))
+      || (dialog === 'unlink' && (
+        !reference
+        || isImported
+        || (!isUnlinking && unlinkTargetReference !== null && reference !== unlinkTargetReference)
+      ))
     ) {
       unlinkCheckSeqRef.current += 1
       setDialog(null)
       setUnlinkError(null)
+      setUnlinkTargetReference(null)
       setIsCheckingUnlinkSupplements(false)
       setCheckedProviderSupplementCount(null)
       setUnlinkSupplementCheckFailed(false)
     }
-  }, [dialog, isImported, reference])
+  }, [dialog, isImported, isUnlinking, reference, unlinkTargetReference])
+
+  // Keep an open unlink confirmation synced if a newer document supplement count arrives from the parent
+  // (for example, when a supplement add or removal finishes while the dialog is open).
+  useEffect(() => {
+    if (dialog !== 'unlink') {
+      propCountBaselineRef.current = propProviderSupplementCount
+      return
+    }
+    if (propProviderSupplementCount !== propCountBaselineRef.current) {
+      propCountBaselineRef.current = propProviderSupplementCount
+      setCheckedProviderSupplementCount(propProviderSupplementCount)
+      setUnlinkSupplementCheckFailed(false)
+    }
+  }, [dialog, propProviderSupplementCount])
 
   const openUnlinkDialog = useCallback(() => {
     const seq = ++unlinkCheckSeqRef.current
+    propCountBaselineRef.current = propProviderSupplementCount
     setUnlinkError(null)
+    setUnlinkTargetReference(reference)
     setCheckedProviderSupplementCount(null)
     setUnlinkSupplementCheckFailed(false)
     setDialog('unlink')
@@ -365,11 +389,12 @@ export default function DocumentReferenceControl({
           setIsCheckingUnlinkSupplements(false)
         }
       })
-  }, [actions])
+  }, [actions, propProviderSupplementCount, reference])
 
   const closeUnlinkDialog = useCallback(() => {
     unlinkCheckSeqRef.current += 1
     setDialog(null)
+    setUnlinkTargetReference(null)
     setIsCheckingUnlinkSupplements(false)
     setCheckedProviderSupplementCount(null)
     setUnlinkSupplementCheckFailed(false)

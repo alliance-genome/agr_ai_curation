@@ -3752,3 +3752,29 @@ async def test_add_with_prebuilt_listing_for_curator_linked_paper_validates_curi
             stage_checkpoint=AsyncMock(),
         )
     assert bad_curie.value.code == "paper_reference_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_add_files_to_paper_rejects_unlinked_first_snapshot_before_listing(monkeypatch, storage):
+    """If the initial paper snapshot is unlinked, reject immediately before calling list_files_for_paper
+    so a concurrent relink cannot bypass the locked expected_curator_link check."""
+    _, provider = _provider(ROWS, GOOD)
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            source_provider=None,
+            source_provider_reference_id=None,
+            source_provider_reference_curie=None,
+            reference_source=None,
+        ),
+    )
+    list_called = AsyncMock(side_effect=AssertionError("list_files_for_paper must not run for an unlinked snapshot"))
+    monkeypatch.setattr(file_listing_service, "list_files_for_paper", list_called)
+
+    with pytest.raises(file_listing_service.FileListingUnavailable) as exc:
+        await _add(provider, [_chosen(20)])
+
+    assert exc.value.code == "not_imported_from_provider"
+    list_called.assert_not_awaited()
+    assert storage.inserted == []
