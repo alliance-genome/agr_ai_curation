@@ -135,7 +135,10 @@ async def test_invalid_batch_scope_rejected_before_provider_call(ids):
 
 
 @pytest.mark.asyncio
-async def test_single_request_scope_owned_by_runtime_and_capture_is_immutable():
+async def test_single_request_scope_owned_by_runtime_and_capture_is_immutable(registered_policy_db):
+    from sqlalchemy import text
+    from src.lib.agent_studio.tool_policy_service import guard_registered_tool
+
     source = {"returned_count": 1, "data": [{"request": "a", "id": "EX:1"}]}
 
     async def invoke(context, arguments):
@@ -143,9 +146,16 @@ async def test_single_request_scope_owned_by_runtime_and_capture_is_immutable():
 
     runtime = CompactValidatorRuntime([contract("a")], adapter)
     tool = SimpleNamespace(name="lookup", params_json_schema={"type": "object"}, on_invoke_tool=invoke)
-    wrapped = runtime.wrap_lookup_tool(tool)
+    with registered_policy_db.begin() as db:
+        db.execute(text("INSERT INTO tool_policies VALUES ('lookup')"))
+    wrapped = runtime.wrap_lookup_tool(guard_registered_tool(tool, "lookup"))
     assert "validator_request_ids" not in wrapped.params_json_schema.get("properties", {})
     response = json.loads(await wrapped.on_invoke_tool(tool_context("lookup"), '{"method":"search"}'))
+    with registered_policy_db.begin() as db:
+        db.execute(text("DELETE FROM tool_policies WHERE tool_key = 'lookup'"))
+    continuation = {"lookup_ref": response["validator_lookup_refs"][0]["lookup_ref"]}
+    with pytest.raises(ValueError, match="Missing ToolPolicy.*lookup"):
+        await wrapped.on_invoke_tool(tool_context("lookup"), json.dumps(continuation))
     source["data"][0]["id"] = "EX:forged"
     result = runtime.assemble(decision("a", response["validator_record_refs"][0]["record_ref"]))
     assert result.resolved_values == {"identifier": "EX:1"}

@@ -1,4 +1,4 @@
-"""Every tool an agent can be saved with has a tool_policies row on an upgraded database.
+"""Every registered tool and every tool an agent can be saved with has a tool_policies row on an upgraded database.
 
 Policy rows come only from migrations. The table seed reads today's package
 defaults, so a fresh database gets rows for every tool, while a database that
@@ -81,9 +81,9 @@ def _topic_tag_backfill():
     return module
 
 
-def _tools_agents_can_be_saved_with():
-    """Tools any agent template lists, plus every installed package tool."""
-    from src.lib.agent_studio.catalog_service import _load_package_tool_registry
+def _tools_requiring_policy_rows():
+    """All agent template selections and all concrete agent and Studio callables."""
+    from tests.registered_tool_policies import registered_tool_ids
     from src.lib.config.agent_loader import load_agent_definitions
 
     listed = {
@@ -91,8 +91,8 @@ def _tools_agents_can_be_saved_with():
         for agent_id, definition in load_agent_definitions().items()
         for tool_id in definition.tools
     }
-    for binding in _load_package_tool_registry().bindings:
-        listed.setdefault(binding.tool_id, "installed package tool")
+    for tool_id in registered_tool_ids():
+        listed.setdefault(tool_id, "registered callable")
     return listed
 
 
@@ -153,7 +153,7 @@ def test_custom_topic_tag_agent_saves_and_builds_after_the_backfill(policy_db, m
     assert set(TOPIC_TAG_TOOLS) <= {tool.name for tool in built.tools}
 
 
-def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
+def test_upgrade_from_production_head_covers_every_registered_and_saveable_tool(
     historical_migration_database,
 ):
     config = _alembic_config()
@@ -170,7 +170,9 @@ def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
                 (tool_key, display_name, description, category,
                  curator_visible, allow_attach, allow_execute, config)
             VALUES ('patch_topic_entity_tag', 'Operator name', 'Operator text', 'Operator',
-                    true, true, true, '{"operator_note": "kept"}'::jsonb)
+                    true, true, true, '{"operator_note": "kept"}'::jsonb),
+                   ('search_traces', 'Operator denial', '', 'Studio',
+                    true, false, false, '{}'::jsonb)
         """))
         session.execute(sa.text(
             "UPDATE tool_policies SET allow_attach = false, config = '{\"operator_note\": \"kept\"}'::jsonb "
@@ -178,7 +180,7 @@ def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
         ))
         session.commit()
         before = _policy_rows(session)
-    assert set(before) - {"patch_topic_entity_tag"} <= PRODUCTION_TOOL_KEYS_V01112
+    assert set(before) - {"patch_topic_entity_tag", "search_traces"} <= PRODUCTION_TOOL_KEYS_V01112
 
     command.upgrade(config, "head")
 
@@ -186,7 +188,7 @@ def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
         after = _policy_rows(session)
     assert {key: after[key] for key in before} == before
     missing = {
-        tool_id: source for tool_id, source in _tools_agents_can_be_saved_with().items()
+        tool_id: source for tool_id, source in _tools_requiring_policy_rows().items()
         if tool_id not in after
     }
     assert not missing, (
@@ -194,6 +196,8 @@ def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
         "Add a migration that inserts their rows from the package defaults: "
         f"{sorted(missing.items())}"
     )
+    studio = after["read_studio_guide"]
+    assert (studio["curator_visible"], studio["allow_attach"], studio["allow_execute"]) == (True, False, True)
     for tool_key in set(TOPIC_TAG_TOOLS) - {"patch_topic_entity_tag"}:
         row = after[tool_key]
         assert (row["curator_visible"], row["allow_attach"], row["allow_execute"]) == (False, False, True)
@@ -206,3 +210,21 @@ def test_upgrade_from_production_head_adds_a_row_for_every_saveable_tool(
             _topic_tag_backfill().upgrade()
         session.commit()
         assert _policy_rows(session) == after
+
+
+def test_studio_policy_backfill_refuses_downgrade(historical_migration_database):
+    config = _alembic_config()
+    revision = "f1296a1b2c3d"
+    command.upgrade(config, revision)
+    with SessionLocal() as session:
+        policy = session.query(ToolPolicy).filter_by(tool_key="search_traces").one()
+        policy.allow_execute = False
+        session.commit()
+        before = _policy_rows(session)
+
+    with pytest.raises(RuntimeError, match="forward-only"):
+        command.downgrade(config, "-1")
+
+    with SessionLocal() as session:
+        assert MigrationContext.configure(session.connection()).get_current_revision() == revision
+        assert _policy_rows(session) == before

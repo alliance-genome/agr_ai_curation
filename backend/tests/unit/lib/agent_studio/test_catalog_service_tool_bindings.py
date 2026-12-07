@@ -31,6 +31,9 @@ class _FakeTool:
     def __init__(self, name: str):
         self.name = name
 
+    async def on_invoke_tool(self, context, arguments):
+        return arguments
+
 
 @dataclass(frozen=True)
 class _FakeFunctionTool:
@@ -146,7 +149,7 @@ def test_resolve_tools_requires_execution_context(monkeypatch):
         )
 
 
-def test_resolve_tools_canonicalizes_method_aliases(monkeypatch):
+def test_resolve_tools_canonicalizes_method_aliases(monkeypatch, registered_policy_db):
     monkeypatch.setattr(
         catalog_service,
         "METHOD_TOOL_ENTRIES",
@@ -201,7 +204,7 @@ def test_runtime_formatter_tool_resolution_requires_bound_bundle_context():
         )
 
 
-def test_runtime_formatter_tool_resolution_uses_projection_suite():
+def test_runtime_formatter_tool_resolution_uses_projection_suite(registered_policy_db):
     tools = catalog_service.resolve_tools(
         ["inspect_output_artifacts", "finalize_and_save"],
         catalog_service.ToolExecutionContext(
@@ -978,7 +981,7 @@ def test_direct_validator_constructor_refuses_paper_tools_before_resolution(monk
 
 
 @pytest.mark.asyncio
-async def test_runtime_formatter_context_enforces_enabled_evidence():
+async def test_runtime_formatter_context_enforces_enabled_evidence(registered_policy_db):
     import json
     bundle = _formatter_bundle()
     context = catalog_service._build_tool_execution_context({
@@ -1078,3 +1081,38 @@ def test_package_runner_entrypoint_returns_an_index_outside_the_document(monkeyp
         "this document has chunks 0 to 348."
     )
     assert result.error_code == "invalid_result_cursor"
+
+@pytest.mark.asyncio
+async def test_agent_binding_requires_policy_at_declaration_and_each_invocation(
+    monkeypatch, registered_policy_db,
+):
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import text
+    from src.lib.openai_agents import streaming_tools
+
+    invoke = AsyncMock(return_value="ok")
+    instance = SimpleNamespace(name="example", on_invoke_tool=invoke)
+    monkeypatch.setattr(catalog_service, "TOOL_BINDINGS", {
+        "example": {"resolver": lambda _context: instance},
+    })
+    context = catalog_service.ToolExecutionContext()
+    with pytest.raises(ValueError, match="Missing ToolPolicy.*example"):
+        catalog_service.resolve_tools(["example"], context)
+
+    with registered_policy_db.begin() as db:
+        db.execute(text("INSERT INTO tool_policies VALUES ('example')"))
+    [tool] = catalog_service.resolve_tools(["example"], context)
+    assert await tool.on_invoke_tool(None, "{}") == "ok"
+
+    replacement = SimpleNamespace(name="example", on_invoke_tool=AsyncMock())
+    monkeypatch.setattr(streaming_tools, "_tool_provider_adapter_factories",
+                        lambda _adapter: {"example": lambda: replacement})
+    [rebuilt] = streaming_tools._adapt_tools_with_provider_adapter([tool], "test_adapter")
+    with registered_policy_db.begin() as db:
+        db.execute(text("DELETE FROM tool_policies WHERE tool_key = 'example'"))
+    for bound in (tool, rebuilt):
+        with pytest.raises(ValueError, match="Missing ToolPolicy.*example"):
+            await bound.on_invoke_tool(None, "{}")
+    invoke.assert_awaited_once()
+    replacement.on_invoke_tool.assert_not_awaited()

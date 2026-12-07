@@ -10,6 +10,7 @@ from typing import Any, Callable
 from agr_ai_curation_runtime.function_tools import function_tool
 
 from src.lib.agent_studio.profile_conformance import ResolvedGenericProfile
+from src.lib.agent_studio.tool_policy_service import preserve_registered_tool_policy
 
 
 def configure_profile_tools(tools: list[Any], profile: ResolvedGenericProfile) -> list[Any]:
@@ -115,7 +116,7 @@ def profile_bound_tool(raw: Callable[..., Any], existing: Any, profile: Resolved
     tool.profile_bound_schema = deepcopy(schema)
     tool.generic_profile_ref = profile.receipt
     _guard_arguments(tool)
-    return tool
+    return preserve_registered_tool_policy(existing, tool)
 
 
 def preserve_profile_tool_contract(rebuilt: Any, original: Any) -> Any:

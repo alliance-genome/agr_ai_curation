@@ -48,7 +48,8 @@ def _allowed_groups(config: Mapping[str, Any]) -> list[str]:
 
 def _policy_allows(entry: Any, active_group_ids: Sequence[str]) -> bool:
     return bool(
-        entry.curator_visible
+        entry is not None
+        and entry.curator_visible
         and entry.allow_execute
         and is_resource_access_allowed(
             visibility_allowed=True,
@@ -98,7 +99,7 @@ def compile_authorized_tool_universe(
             )
         seen.add(name)
         policy = policies.get(name)
-        if policy is not None and not _policy_allows(policy, active_group_ids):
+        if not _policy_allows(policy, active_group_ids):
             continue
         authorized.append(definition)
     authorized.sort(key=lambda item: str(item["name"]))
@@ -130,8 +131,6 @@ def is_tool_authorized_at_invocation(
     if tool_name not in declared_names:
         return False
     policy = db.query(ToolPolicy).filter(ToolPolicy.tool_key == tool_name).first()
-    if policy is None:
-        return True
     return _policy_allows(policy, active_group_ids)
 
 

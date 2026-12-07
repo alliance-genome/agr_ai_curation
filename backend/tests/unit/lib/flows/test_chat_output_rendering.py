@@ -51,7 +51,7 @@ from tests.fixtures.flows.semantic_chat_output import (
     build_semantic_output_step,
 )
 
-pytestmark = pytest.mark.usefixtures("reviewed_output_reader")
+pytestmark = pytest.mark.usefixtures("reviewed_output_reader", "registered_policy_db")
 
 # Compact instructions: curator request, inventory counts and tool contract.
 _MAX_FORMATTER_INSTRUCTION_CHARS = 20_000

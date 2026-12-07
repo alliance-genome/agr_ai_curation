@@ -169,7 +169,7 @@ _BASE_CONTEXT = {
 
 
 @pytest.fixture
-def install_formatter(monkeypatch):
+def install_formatter(monkeypatch, registered_policy_db):
     """Build the packaged formatter through the catalog with a scripted model.
 
     Returns a function that installs one scripted run and returns its model.

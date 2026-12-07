@@ -1,13 +1,14 @@
 """Tests for AI-assisted direct suggestion submission endpoints."""
-from unittest.mock import AsyncMock
-
 import asyncio
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
 from fastapi import BackgroundTasks, HTTPException
+from sqlalchemy import delete
+from sqlalchemy.exc import OperationalError
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +136,7 @@ def test_submit_suggestion_direct_enqueues_background_job(monkeypatch):
     )
 
 
+@pytest.mark.usefixtures("registered_policy_db")
 def test_process_suggestion_background_notifies_when_no_tool_use(monkeypatch):
     import src.api.agent_studio as api_module
 
@@ -183,6 +185,7 @@ def test_process_suggestion_background_notifies_when_no_tool_use(monkeypatch):
     }
 
 
+@pytest.mark.usefixtures("registered_policy_db")
 def test_process_suggestion_background_uses_openai_agents_sdk_contract(monkeypatch):
     import src.api.agent_studio as api_module
 
@@ -227,6 +230,81 @@ def test_process_suggestion_background_uses_openai_agents_sdk_contract(monkeypat
     }
 
 
+@pytest.mark.parametrize("remove_before", ["declaration", "invocation"])
+async def test_missing_suggestion_policy_prevents_submission(
+    monkeypatch, registered_policy_db, remove_before,
+):
+    import src.api.agent_studio as api_module
+    from src.models.sql.tool_policy import ToolPolicy
+
+    tool_name = api_module.SUGGESTION_TOOL["name"]
+
+    def remove_policy():
+        with registered_policy_db.begin() as db:
+            db.execute(delete(ToolPolicy).where(ToolPolicy.tool_key == tool_name))
+
+    async def run_forced(**kwargs):
+        remove_policy()
+        result = await kwargs["executor"](tool_name, {"summary": "feedback"}, "call-1")
+        return SimpleNamespace(output=result.full_output)
+
+    if remove_before == "declaration":
+        remove_policy()
+    provider = AsyncMock(side_effect=run_forced)
+    handler = AsyncMock(return_value={"success": True})
+    notify = Mock()
+    monkeypatch.setattr(api_module, "run_forced_agent_studio_tool", provider)
+    monkeypatch.setattr(api_module, "_handle_tool_call", handler)
+    monkeypatch.setattr(api_module, "_send_error_notification_sns", notify)
+
+    await api_module._process_suggestion_background(
+        messages=[{"role": "user", "content": "hello"}],
+        studio_prompt=api_module.prompt_builder.AgentStudioPrompt("system", None),
+        context=None,
+        user_email="curator@example.org",
+        user_auth_sub="auth-sub-1",
+    )
+
+    if remove_before == "declaration":
+        provider.assert_not_awaited()
+    else:
+        provider.assert_awaited_once()
+    handler.assert_not_awaited()
+    notify.assert_called_once_with(
+        "curator@example.org", f"Missing ToolPolicy for registered tool(s): {tool_name}", None
+    )
+
+
+async def test_suggestion_policy_read_failure_reports_safe_error(monkeypatch, caplog):
+    import src.api.agent_studio as api_module
+
+    error = OperationalError("private-sql", {"value": "private-value"}, Exception("private-detail"))
+    monkeypatch.setattr(api_module, "require_registered_tool_policies", Mock(side_effect=error))
+    provider = AsyncMock()
+    notify = Mock()
+    report = Mock()
+    monkeypatch.setattr(api_module, "run_forced_agent_studio_tool", provider)
+    monkeypatch.setattr(api_module, "_send_error_notification_sns", notify)
+    monkeypatch.setattr(api_module, "report_background_task_exception", report)
+
+    await api_module._process_suggestion_background(
+        messages=[],
+        studio_prompt=api_module.prompt_builder.AgentStudioPrompt("system", None),
+        context=None,
+        user_email="curator@example.org",
+        user_auth_sub="auth-sub-1",
+    )
+
+    provider.assert_not_awaited()
+    report.assert_called_once()
+    reported = report.call_args.args[0]
+    assert str(reported) == "Could not read the suggestion tool policy."
+    assert reported.__cause__ is None and reported.__context__ is None
+    notify.assert_called_once_with("curator@example.org", str(reported), None)
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.usefixtures("registered_policy_db")
 @pytest.mark.parametrize(
     ("error", "expected_outcome"),
     [
