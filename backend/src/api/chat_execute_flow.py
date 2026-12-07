@@ -171,6 +171,27 @@ def _extract_execute_flow_runtime_scope_snapshot(
     return restored_scope, restored_pending, False
 
 
+def _replay_document_matches(
+    messages: Sequence[ChatMessageRecord],
+    *,
+    flow_document_id: UUID | None,
+) -> bool:
+    """Verify any stored flow-summary document binding in ``messages`` matches ``flow_document_id``."""
+    expected_doc_id = str(flow_document_id) if flow_document_id is not None else None
+    for message in messages:
+        payload = message.payload_json
+        if not isinstance(payload, dict):
+            continue
+        if "document_id" in payload and (
+            message.message_type == "flow_summary" or "flow_id" in payload
+        ):
+            raw_doc = payload.get("document_id")
+            stored_doc_id = str(raw_doc).strip() or None if raw_doc is not None else None
+            if stored_doc_id != expected_doc_id:
+                return False
+    return True
+
+
 def _build_execute_flow_runtime_payload(
     payload_json: Dict[str, Any] | List[Any] | None,
     *,
@@ -692,15 +713,19 @@ def _prepare_execute_flow_turn(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Retried flow turn document does not match the original request.",
                 )
-            replay = _build_execute_flow_turn_replay(
-                repository.list_messages_for_turn(
-                    session_id=session_id,
-                    user_auth_sub=user_id,
-                    chat_kind=ASSISTANT_CHAT_KIND,
-                    turn_id=turn_id,
-                )
+            turn_messages = repository.list_messages_for_turn(
+                session_id=session_id,
+                user_auth_sub=user_id,
+                chat_kind=ASSISTANT_CHAT_KIND,
+                turn_id=turn_id,
             )
+            replay = _build_execute_flow_turn_replay(turn_messages)
             if replay is not None:
+                if not _replay_document_matches(turn_messages, flow_document_id=flow_document_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Retried flow turn document does not match the original request.",
+                    )
                 stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
                     existing_user_turn.payload_json,
                 )
@@ -866,15 +891,29 @@ def _prepare_execute_flow_turn(
         )
         db.commit()
 
-    replay = _build_execute_flow_turn_replay(
-        repository.list_messages_for_turn(
-            session_id=session_id,
-            user_auth_sub=user_id,
-            chat_kind=ASSISTANT_CHAT_KIND,
-            turn_id=turn_id,
-        )
+    restored_scope, restored_pending, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
+        user_turn.message.payload_json,
+        flow_document_id=flow_document_id,
     )
+    if doc_mismatch:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Retried flow turn document does not match the original request.",
+        )
+
+    turn_messages = repository.list_messages_for_turn(
+        session_id=session_id,
+        user_auth_sub=user_id,
+        chat_kind=ASSISTANT_CHAT_KIND,
+        turn_id=turn_id,
+    )
+    replay = _build_execute_flow_turn_replay(turn_messages)
     if replay is not None:
+        if not _replay_document_matches(turn_messages, flow_document_id=flow_document_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Retried flow turn document does not match the original request.",
+            )
         replay_events, replay_assistant_message = replay
         logger.info(
             "Returning durable replay for execute-flow turn %s",
@@ -914,15 +953,6 @@ def _prepare_execute_flow_turn(
             },
         )
 
-    restored_scope, restored_pending, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
-        user_turn.message.payload_json,
-        flow_document_id=flow_document_id,
-    )
-    if doc_mismatch:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Retried flow turn document does not match the original request.",
-        )
     return PreparedExecuteFlowTurn(
         turn_id=turn_id,
         flow_run_id=stored_flow_run_id,
@@ -1132,25 +1162,26 @@ async def execute_flow_endpoint(
             else None
         )
         if expected_run_id is not None and active_executable_run.run_id == expected_run_id:
-            try:
-                existing_turn = repository.get_message_by_turn_id(
-                    session_id=request.session_id,
-                    user_auth_sub=user_id,
-                    turn_id=request.turn_id,
-                    role="user",
+            existing_turn = repository.get_owned_turn_message_including_deleted(
+                session_id=request.session_id,
+                user_auth_sub=user_id,
+                turn_id=request.turn_id,
+                role="user",
+            )
+            if existing_turn is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
                 )
-            except ChatHistorySessionNotFoundError:
-                existing_turn = None
-            if existing_turn is not None:
-                _, _, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
-                    existing_turn.payload_json,
-                    flow_document_id=request.document_id,
+            _, _, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
+                existing_turn.payload_json,
+                flow_document_id=request.document_id,
+            )
+            if doc_mismatch:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document does not match the original request.",
                 )
-                if doc_mismatch:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Retried flow turn document does not match the original request.",
-                    )
             return StreamingResponse(
                 executable_run_manager.observe(
                     active_executable_run,

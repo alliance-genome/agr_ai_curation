@@ -111,7 +111,13 @@ export function usePaperFiles(
       const requestSignalSeq = refreshSignalStateRef.current.docId === normalizedDocumentId
         ? refreshSignalStateRef.current.latestSignalSeq
         : 0
-      const payload = await fetchPaperFilesForQuery(normalizedDocumentId!, signal)
+      const bypassInFlightRecovery = Boolean(
+        refreshSignalStateRef.current.docId === normalizedDocumentId
+        && requestSignalSeq > refreshSignalStateRef.current.confirmedSignalSeq,
+      )
+      const payload = await fetchPaperFilesForQuery(normalizedDocumentId!, signal, {
+        bypassInFlightRecovery,
+      })
       paperFilesNetworkFetchCounter += 1
       paperFilesNetworkFetchSeqByDoc.set(normalizedDocumentId!, paperFilesNetworkFetchCounter)
       if (refreshSignalStateRef.current.docId === normalizedDocumentId) {

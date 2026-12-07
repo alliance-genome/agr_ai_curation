@@ -2980,6 +2980,20 @@ def test_execute_flow_endpoint_reattaches_to_active_same_turn_without_reclaiming
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(
         monkeypatch,
+        "_get_chat_history_repository",
+        lambda _db: SimpleNamespace(
+            get_owned_turn_message_including_deleted=lambda **_kwargs: SimpleNamespace(
+                payload_json={
+                    "execute_flow_runtime": {
+                        "flow_run_id": "flow-run-active-reattach",
+                        "document_id": None,
+                    }
+                }
+            )
+        ),
+    )
+    _patch_chat_impl(
+        monkeypatch,
         "_prepare_execute_flow_turn",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("reattach should not prepare a new turn")),
     )

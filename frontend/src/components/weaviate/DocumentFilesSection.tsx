@@ -291,10 +291,12 @@ function consumePendingViewerRefresh(documentId: string, expectedGeneration: num
 export async function fetchPaperFilesForQuery(
   documentId: string,
   signal?: AbortSignal,
+  options?: { bypassInFlightRecovery?: boolean },
 ): Promise<ViewerFilesPayload> {
   const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
   if (
-    activeRecovery
+    !options?.bypassInFlightRecovery
+    && activeRecovery
     && latestViewerRefreshGenerationByDocument.get(documentId) === activeRecovery.generation
   ) {
     return await activeRecovery.promise
@@ -2051,7 +2053,10 @@ function ProviderFilesPart({
       setSubmitting(false)
       if (isActivePdfJobStatus(acceptedJob.status)) {
         setRetainedAddJobId(documentId, acceptedJob.job_id)
-        void queryClient.invalidateQueries({ queryKey: paperFilesQueryKey(documentId) })
+        void queryClient.invalidateQueries({
+          queryKey: paperFilesQueryKey(documentId),
+          refetchType: 'none',
+        })
         publishPaperFilesRefresh(documentId)
       } else {
         pendingAddJobIdsByDocument.delete(documentId)
