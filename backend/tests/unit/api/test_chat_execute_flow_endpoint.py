@@ -2079,6 +2079,8 @@ def test_execute_flow_endpoint_retries_incomplete_turn_without_reincrementing_co
             None,
             flow_run_id="flow-run-retry",
             trace_id=None,
+            document_id=None,
+            include_document_id=True,
         ),
         created_at=datetime(2026, 2, 26, 0, 0, tzinfo=timezone.utc),
     )
@@ -2983,12 +2985,13 @@ def test_execute_flow_endpoint_reattaches_to_active_same_turn_without_reclaiming
         "_get_chat_history_repository",
         lambda _db: SimpleNamespace(
             get_owned_turn_message_including_deleted=lambda **_kwargs: SimpleNamespace(
-                payload_json={
-                    "execute_flow_runtime": {
-                        "flow_run_id": "flow-run-active-reattach",
-                        "document_id": None,
-                    }
-                }
+                payload_json=chat._build_execute_flow_runtime_payload(
+                    None,
+                    flow_run_id="flow-run-active-reattach",
+                    trace_id=None,
+                    document_id=None,
+                    include_document_id=True,
+                )
             )
         ),
     )
@@ -3901,3 +3904,145 @@ def test_flow_summary_row_omits_curation_handoff_when_review_session_ids_empty_o
     assert chat._history_curation_handoff(
         [{"type": "CURATION_HANDOFF_READY", "review_session_ids": ["top-level-only"]}]
     ) is None
+
+
+def test_execute_flow_endpoint_rejects_incomplete_turn_without_document_binding(monkeypatch):
+    flow_id = uuid4()
+    doc_id = uuid4()
+    request = chat.ExecuteFlowRequest(
+        flow_id=flow_id,
+        session_id="session-legacy-incomplete",
+        turn_id="turn-legacy-incomplete",
+        document_id=doc_id,
+    )
+    flow = SimpleNamespace(
+        id=flow_id,
+        user_id=7,
+        is_active=True,
+        visibility="private",
+        project_id=None,
+        shared_at=None,
+        name="Legacy Retry Flow",
+        execution_count=1,
+        last_executed_at=datetime(2026, 2, 26, 0, 0, tzinfo=timezone.utc),
+        flow_definition={},
+    )
+    db = _DummyDB(flow=flow)
+
+    _patch_stream_dependencies(monkeypatch, cancel_requested=False)
+    _patch_chat_impl(
+        monkeypatch,
+        "require_owned_document",
+        lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, filename="paper.pdf"),
+    )
+    repository, _completion_db = _patch_durable_history(monkeypatch)
+    repository.get_or_create_session(
+        session_id="session-legacy-incomplete",
+        user_auth_sub="auth-sub",
+        chat_kind=chat.ASSISTANT_CHAT_KIND,
+    )
+    # Pre-upgrade incomplete user turn lacking `_execute_flow_runtime_state.document_id`.
+    repository.append_message(
+        session_id="session-legacy-incomplete",
+        user_auth_sub="auth-sub",
+        chat_kind=chat.ASSISTANT_CHAT_KIND,
+        role="user",
+        content="Run flow 'Legacy Retry Flow'",
+        turn_id="turn-legacy-incomplete",
+        payload_json=chat._build_execute_flow_runtime_payload(
+            None,
+            flow_run_id="flow-run-legacy-incomplete",
+            trace_id=None,
+        ),
+        created_at=datetime(2026, 2, 26, 0, 0, tzinfo=timezone.utc),
+    )
+
+    with pytest.raises(chat.HTTPException) as exc_info:
+        asyncio.run(
+            chat.execute_flow_endpoint(
+                request=request,
+                db=db,
+                user={"sub": "auth-sub", "cognito:groups": []},
+            )
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "could not be verified" in exc_info.value.detail
+
+
+def test_execute_flow_endpoint_rejects_active_reattach_without_document_binding(monkeypatch):
+    flow_id = uuid4()
+    session_id = "session-flow-active-reattach-legacy"
+    turn_id = "turn-flow-active-reattach-legacy"
+    doc_id = uuid4()
+    request = chat.ExecuteFlowRequest(
+        flow_id=flow_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        document_id=doc_id,
+    )
+    flow = SimpleNamespace(
+        id=flow_id,
+        user_id=7,
+        is_active=True,
+        visibility="private",
+        project_id=None,
+        shared_at=None,
+        name="Active Reattach Flow",
+        execution_count=1,
+        last_executed_at=datetime(2026, 2, 26, 0, 0, tzinfo=timezone.utc),
+        flow_definition={},
+    )
+    db = _DummyDB(flow=flow)
+    run_id = f"curation_flow_run:{session_id}:{turn_id}"
+    chat.executable_run_manager._runs[run_id] = ExecutableRun(
+        run_id=run_id,
+        kind="curation_flow_run",
+        owner_user_id="auth-sub",
+        session_id=session_id,
+        turn_id=turn_id,
+        flow_run_id="flow-run-active-legacy",
+        events=[],
+    )
+    chat.executable_run_manager._active_session_run_ids[session_id] = run_id
+
+    _patch_chat_impl(
+        monkeypatch,
+        "provision_user_async",
+        AsyncMock(return_value=SimpleNamespace(id=7)),
+    )
+    _patch_chat_impl(
+        monkeypatch,
+        "require_owned_document",
+        lambda *_args, **_kwargs: SimpleNamespace(id=doc_id, filename="paper.pdf"),
+    )
+    _patch_chat_impl(monkeypatch, "set_current_session_id", lambda _session_id: None)
+    _patch_chat_impl(monkeypatch, "set_current_user_id", lambda _user_id: None)
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _uid: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
+    _patch_chat_impl(
+        monkeypatch,
+        "_get_chat_history_repository",
+        lambda _db: SimpleNamespace(
+            get_owned_turn_message_including_deleted=lambda **_kwargs: SimpleNamespace(
+                payload_json=chat._build_execute_flow_runtime_payload(
+                    None,
+                    flow_run_id="flow-run-active-legacy",
+                    trace_id=None,
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(chat.HTTPException) as exc_info:
+        asyncio.run(
+            chat.execute_flow_endpoint(
+                request=request,
+                db=db,
+                user={"sub": "auth-sub", "cognito:groups": []},
+                observer_recovery=True,
+            )
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "could not be verified" in exc_info.value.detail

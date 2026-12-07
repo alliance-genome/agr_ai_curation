@@ -124,25 +124,26 @@ def _extract_execute_flow_runtime_scope_snapshot(
     payload_json: Dict[str, Any] | List[Any] | None,
     *,
     flow_document_id: UUID | None,
-) -> tuple[Any | None, tuple[Any, ...] | None, bool]:
+) -> tuple[Any | None, tuple[Any, ...] | None, bool, bool]:
     """Restore durable pinned reading scope and pending-supplement snapshot on retry.
 
-    Returns ``(restored_scope, restored_pending, document_mismatch)``.
+    Returns ``(restored_scope, restored_pending, document_mismatch, has_document_binding)``.
     """
     if not isinstance(payload_json, dict):
-        return None, None, False
+        return None, None, False, False
     runtime_state = payload_json.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY)
     if not isinstance(runtime_state, dict):
-        return None, None, False
+        return None, None, False, False
 
-    if _EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY in runtime_state:
+    has_document_binding = _EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY in runtime_state
+    if has_document_binding:
         raw_saved_doc = runtime_state.get(_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY)
         saved_doc_id = str(raw_saved_doc).strip() or None if raw_saved_doc is not None else None
         current_doc_id = str(flow_document_id) if flow_document_id is not None else None
         if saved_doc_id != current_doc_id:
-            return None, None, True
+            return None, None, True, True
     if flow_document_id is None:
-        return None, None, False
+        return None, None, False, has_document_binding
 
     restored_scope = None
     raw_pinned = runtime_state.get(_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY)
@@ -168,7 +169,7 @@ def _extract_execute_flow_runtime_scope_snapshot(
                     {PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY: raw_pending}
                 )
             )
-    return restored_scope, restored_pending, False
+    return restored_scope, restored_pending, False, has_document_binding
 
 
 def _replay_document_matches(
@@ -702,7 +703,7 @@ def _prepare_execute_flow_turn(
             role="user",
         )
         if existing_user_turn is not None:
-            restored_scope, restored_pending, doc_mismatch = (
+            restored_scope, restored_pending, doc_mismatch, has_doc_binding = (
                 _extract_execute_flow_runtime_scope_snapshot(
                     existing_user_turn.payload_json,
                     flow_document_id=flow_document_id,
@@ -742,6 +743,11 @@ def _prepare_execute_flow_turn(
                     replay_events=replay_events,
                     replay_assistant_message=replay_assistant_message,
                     resume_trace_id=stored_trace_id,
+                )
+            if not has_doc_binding:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
                 )
             if restored_scope is not None or restored_pending is not None:
                 stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
@@ -891,7 +897,7 @@ def _prepare_execute_flow_turn(
         )
         db.commit()
 
-    restored_scope, restored_pending, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
+    restored_scope, restored_pending, doc_mismatch, has_doc_binding = _extract_execute_flow_runtime_scope_snapshot(
         user_turn.message.payload_json,
         flow_document_id=flow_document_id,
     )
@@ -927,6 +933,12 @@ def _prepare_execute_flow_turn(
             replay_events=replay_events,
             replay_assistant_message=replay_assistant_message,
             resume_trace_id=stored_trace_id,
+        )
+
+    if not has_doc_binding:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Retried flow turn document could not be verified.",
         )
 
     logger.info(
@@ -1173,10 +1185,15 @@ async def execute_flow_endpoint(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Retried flow turn document could not be verified.",
                 )
-            _, _, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
+            _, _, doc_mismatch, has_doc_binding = _extract_execute_flow_runtime_scope_snapshot(
                 existing_turn.payload_json,
                 flow_document_id=request.document_id,
             )
+            if not has_doc_binding:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
+                )
             if doc_mismatch:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,

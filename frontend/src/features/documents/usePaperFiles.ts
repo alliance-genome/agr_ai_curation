@@ -14,6 +14,7 @@ import type {
 } from '@/components/pdfViewer/viewerFiles'
 import {
   fetchPaperFilesForQuery,
+  markPaperFilesRefreshSignal,
   paperFilesQueryKey,
 } from '@/components/weaviate/DocumentFilesSection'
 import { PAPER_FILES_PENDING_POLL_INTERVAL_MS } from '@/features/documents/documentIntakeConfig'
@@ -215,9 +216,11 @@ export function usePaperFiles(
       if (refreshSignalStateRef.current.docId === normalizedDocumentId) {
         refreshSignalStateRef.current.latestSignalSeq += 1
       }
-      void queryClient.invalidateQueries({
-        queryKey: paperFilesQueryKey(normalizedDocumentId),
-      })
+      markPaperFilesRefreshSignal(normalizedDocumentId)
+      void queryClient.invalidateQueries(
+        { queryKey: paperFilesQueryKey(normalizedDocumentId) },
+        { cancelRefetch: true },
+      )
     })
 
     return () => {

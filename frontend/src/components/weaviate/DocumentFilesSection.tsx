@@ -166,6 +166,7 @@ interface PendingViewerRefreshEntry {
 
 interface ActiveViewerRecoveryEntry {
   generation: number
+  fetchOrder: number
   promise: Promise<ViewerFilesPayload>
 }
 
@@ -176,7 +177,10 @@ interface ActiveViewerRecoveryEntry {
  * reuses the same GET.
  */
 let nextViewerRefreshGeneration = 0
+let paperFilesFetchOrderCounter = 0
 const latestViewerRefreshGenerationByDocument = new Map<string, number>()
+const latestAppliedPaperFilesFetchOrderByDocument = new Map<string, number>()
+const minimumFreshFetchOrderByDocument = new Map<string, number>()
 const activeViewerRefreshControllerByDocument = new Map<string, AbortController>()
 const activeViewerRecoveryByDocument = new Map<string, ActiveViewerRecoveryEntry>()
 
@@ -194,6 +198,22 @@ function pruneViewerRefreshGenerationIfIdle(documentId: string): void {
     && !pendingViewerRefreshByDocument.has(documentId)
   ) {
     latestViewerRefreshGenerationByDocument.delete(documentId)
+    latestAppliedPaperFilesFetchOrderByDocument.delete(documentId)
+    minimumFreshFetchOrderByDocument.delete(documentId)
+  }
+}
+
+/**
+ * Mark an external paper-files refresh signal (e.g. supplement admission) so any older
+ * in-flight post-removal recovery GET is bypassed by subsequent `/files` queries.
+ */
+export function markPaperFilesRefreshSignal(documentId: string): void {
+  const order = ++paperFilesFetchOrderCounter
+  if (
+    activeViewerRefreshControllerByDocument.has(documentId)
+    || activeViewerRecoveryByDocument.has(documentId)
+  ) {
+    minimumFreshFetchOrderByDocument.set(documentId, order)
   }
 }
 
@@ -294,15 +314,29 @@ export async function fetchPaperFilesForQuery(
   options?: { bypassInFlightRecovery?: boolean },
 ): Promise<ViewerFilesPayload> {
   const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
+  const minFreshOrder = minimumFreshFetchOrderByDocument.get(documentId) ?? 0
+  const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId) ?? 0
   if (
     !options?.bypassInFlightRecovery
     && activeRecovery
     && latestViewerRefreshGenerationByDocument.get(documentId) === activeRecovery.generation
+    && activeRecovery.fetchOrder >= minFreshOrder
+    && activeRecovery.fetchOrder >= latestAppliedOrder
   ) {
     return await activeRecovery.promise
   }
   const expectedGeneration = latestViewerRefreshGenerationByDocument.get(documentId) ?? 0
+  const fetchOrder = ++paperFilesFetchOrderCounter
   const payload = await fetchViewerFiles(documentId, signal)
+  if (
+    activeViewerRefreshControllerByDocument.has(documentId)
+    || activeViewerRecoveryByDocument.has(documentId)
+  ) {
+    const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId) ?? 0
+    if (fetchOrder > latestAppliedOrder) {
+      latestAppliedPaperFilesFetchOrderByDocument.set(documentId, fetchOrder)
+    }
+  }
   if (consumePendingViewerRefresh(documentId, expectedGeneration)) {
     showPaperFilesInViewer(documentId, payload.files, { refreshOnlyIfOpen: true })
   }
@@ -328,6 +362,9 @@ export function clearPendingAddJobIds(): void {
   pendingViewerRefreshByDocument.clear()
   activeViewerRecoveryByDocument.clear()
   latestViewerRefreshGenerationByDocument.clear()
+  latestAppliedPaperFilesFetchOrderByDocument.clear()
+  minimumFreshFetchOrderByDocument.clear()
+  paperFilesFetchOrderCounter = 0
   for (const controller of activeViewerRefreshControllerByDocument.values()) {
     controller.abort()
   }
@@ -2664,10 +2701,16 @@ export default function DocumentFilesSection({
             return
           }
           try {
+            const fetchOrder = ++paperFilesFetchOrderCounter
             const payload = await fetchViewerFiles(targetDocumentId, directRefreshController.signal)
-            if (directRefreshController.signal.aborted || !isLatestGeneration()) {
+            if (
+              directRefreshController.signal.aborted
+              || !isLatestGeneration()
+              || fetchOrder < (latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0)
+            ) {
               return
             }
+            latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, fetchOrder)
             clearPendingViewerRefresh(targetDocumentId)
             queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), payload)
             showPaperFilesInViewer(targetDocumentId, payload.files, { refreshOnlyIfOpen: true })
@@ -2684,13 +2727,24 @@ export default function DocumentFilesSection({
             // only to `directRefreshController.signal` (never to dialog unmount/close), so
             // closing the dialog mid-recovery still updates cache + open viewer and reopening
             // during recovery awaits the same GET without issuing a duplicate request.
+            const recoveryFetchOrder = ++paperFilesFetchOrderCounter
             const recoveryPromise = Promise.resolve().then(async (): Promise<ViewerFilesPayload> => {
               try {
                 const recoveredPayload = await fetchViewerFiles(
                   targetDocumentId,
                   directRefreshController.signal,
                 )
-                if (!directRefreshController.signal.aborted && isLatestGeneration()) {
+                if (
+                  !directRefreshController.signal.aborted
+                  && isLatestGeneration()
+                  && recoveryFetchOrder >= (
+                    latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
+                  )
+                ) {
+                  latestAppliedPaperFilesFetchOrderByDocument.set(
+                    targetDocumentId,
+                    recoveryFetchOrder,
+                  )
                   clearPendingViewerRefresh(targetDocumentId)
                   queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), recoveredPayload)
                   showPaperFilesInViewer(targetDocumentId, recoveredPayload.files, {
@@ -2707,6 +2761,7 @@ export default function DocumentFilesSection({
             })
             activeViewerRecoveryByDocument.set(targetDocumentId, {
               generation: refreshGeneration,
+              fetchOrder: recoveryFetchOrder,
               promise: recoveryPromise,
             })
 
