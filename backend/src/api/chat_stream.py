@@ -112,6 +112,7 @@ async def chat_endpoint(
     # Set context variables for file output tools
     set_current_session_id(session_id)
     set_current_user_id(user_id)
+    set_sentry_transaction_identifiers(session_id=session_id)
 
     # Group claim key is aliased by auth.py; see _with_group_claim_aliases.
     provider_groups = user.get("cognito:groups", [])
@@ -169,6 +170,7 @@ async def chat_endpoint(
         )
         document_id = str(active_document_id) if active_document_id is not None else None
         document_name = active_document.filename if active_document is not None else None
+        set_sentry_transaction_identifiers(document_id=document_id)
         prepared_turn = _prepare_chat_stream_turn(
             repository=repository,
             db=db,
@@ -620,6 +622,7 @@ async def chat_stream_endpoint(
     # Set context variables for file output tools
     set_current_session_id(session_id)
     set_current_user_id(user_id)
+    set_sentry_transaction_identifiers(session_id=session_id)
 
     # Group claim key is aliased by auth.py; see _with_group_claim_aliases.
     provider_groups = user.get("cognito:groups", [])
@@ -695,6 +698,7 @@ async def chat_stream_endpoint(
         )
         document_id = str(active_document_id) if active_document_id is not None else None
         document_name = active_document.filename if active_document is not None else None
+        set_sentry_transaction_identifiers(document_id=document_id)
         doc_info = f"{document_id[:8]}..." if document_id else "none"
         logger.info(
             "Chat stream request received",
@@ -869,6 +873,10 @@ async def chat_stream_endpoint(
         reviewable_extractions: List[Dict[str, Any]] = []
         sentry_error_event_count = 0
         sentry_terminal_status = "incomplete"
+        set_sentry_transaction_identifiers(
+            session_id=current_session_id,
+            document_id=document_id,
+        )
         sentry_transaction_context_manager = gen_ai_workflow_transaction(
             name="/api/chat/stream",
             workflow="assistant_chat_stream",

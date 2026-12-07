@@ -44,7 +44,10 @@ from src.lib.flow_transfer.config import validate_flow_transfer_config
 from src.lib.database.postgres_connection_resolver import (
     get_postgres_connection_resolver,
 )
-from src.lib.observability.sentry import initialize_sentry_if_configured
+from src.lib.observability.sentry import (
+    SentryCorrelationScopeMiddleware,
+    initialize_sentry_if_configured,
+)
 from src.lib.openai_agents.model_request_measurement import install_model_request_measurement
 from src.lib.runtime_entrypoint import maybe_prepare_package_tool_environments_on_start
 from src.lib.storage_permissions import ensure_writable_directory
@@ -956,6 +959,7 @@ def create_app() -> FastAPI:
     )
 
     create_request_context_middleware(application)
+    application.add_middleware(SentryCorrelationScopeMiddleware)
     install_session_refresh_middleware(
         application,
         get_secure_cookies_fn=get_secure_cookies,

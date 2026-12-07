@@ -1150,6 +1150,11 @@ async def execute_flow_endpoint(
         require_owned_document(db, request.document_id, db_user.id).filename
         if request.document_id else None
     )
+    set_sentry_transaction_identifiers(
+        session_id=request.session_id,
+        document_id=request.document_id,
+        flow_id=flow.id,
+    )
 
     logger.info(
         "Starting flow execution: flow_id=%s flow_name=%s document_id=%s document_name=%s turn_id=%s",

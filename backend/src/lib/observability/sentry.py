@@ -11,10 +11,13 @@ import importlib
 from functools import lru_cache
 import json
 import logging
+import math
 import os
 import re
+import threading
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
 
 from src.lib.openai_agents.config import (
     get_sentry_content_redaction_enabled,
@@ -31,8 +34,18 @@ from src.lib.security.redaction import (
 
 logger = logging.getLogger(__name__)
 
+@dataclass(frozen=True)
+class _CorrelationScopeBinding:
+    scope: Any
+    thread_id: int
+
+
 _INITIALIZED = False
 _MAX_REDACTION_DEPTH = 8
+_CORRELATION_SCOPE: ContextVar[_CorrelationScopeBinding | None] = ContextVar(
+    "sentry_correlation_scope",
+    default=None,
+)
 
 _CONTENT_KEY_MARKERS = (
     "abstract",
@@ -226,18 +239,22 @@ def _get_env_bool(key: str, default: bool) -> bool:
     return default
 
 
-def _get_env_float(key: str, default: float) -> float:
+def _get_env_optional_sample_rate(key: str) -> float | None:
     raw = os.getenv(key)
     if raw is None or raw.strip() == "":
-        return default
+        return None
 
     try:
         value = float(raw)
     except ValueError:
-        logger.warning("Invalid float value for %s, using default %s", key, default)
-        return default
+        logger.warning("Invalid sample rate for %s; leaving disabled", key)
+        return None
 
-    return min(max(value, 0.0), 1.0)
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        logger.warning("Invalid sample rate for %s; leaving disabled", key)
+        return None
+
+    return value
 
 
 def _get_env_int(
@@ -274,19 +291,13 @@ def get_sentry_settings() -> SentrySettings:
         or "local"
     ).strip()
     release = (os.getenv("SENTRY_RELEASE") or os.getenv("GIT_SHA") or "").strip() or None
-    traces_raw = os.getenv("SENTRY_TRACES_SAMPLE_RATE", "").strip()
-    profiles_raw = os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "").strip()
 
     return SentrySettings(
         environment=environment or "local",
         release=release,
         log_event_level=get_sentry_log_event_level(),
-        traces_sample_rate=_get_env_float("SENTRY_TRACES_SAMPLE_RATE", 0.0)
-        if traces_raw
-        else None,
-        profiles_sample_rate=_get_env_float("SENTRY_PROFILES_SAMPLE_RATE", 0.0)
-        if profiles_raw
-        else None,
+        traces_sample_rate=_get_env_optional_sample_rate("SENTRY_TRACES_SAMPLE_RATE"),
+        profiles_sample_rate=_get_env_optional_sample_rate("SENTRY_PROFILES_SAMPLE_RATE"),
         allow_insecure_dsn=_get_env_bool("SENTRY_ALLOW_INSECURE_DSN", False),
         send_default_pii=_get_env_bool("SENTRY_SEND_DEFAULT_PII", False),
         ai_agents_monitoring_enabled=_get_env_bool(
@@ -712,18 +723,103 @@ def _set_sentry_identifier_tags(target: Any, identifiers: Mapping[str, Any]) -> 
         set_tag(key, value)
 
 
-def set_sentry_transaction_identifiers(**identifiers: Any) -> None:
-    """Attach searchable stable hashes to the active Sentry transaction."""
+@contextmanager
+def bind_current_sentry_correlation_scope():
+    """Bind the current request's Sentry isolation scope for correlation tag writes.
 
+    Use at an ASGI/HTTP boundary where SentryAsgiMiddleware already owns a
+    per-request isolation scope. ThreadingIntegration does not copy this
+    ContextVar to child threads, so background threads spawned during a request
+    never write unscoped tags onto their thread-local isolation scope.
+    """
+
+    token = None
     try:
         sentry_sdk = importlib.import_module("sentry_sdk")
-        get_current_scope = getattr(sentry_sdk, "get_current_scope", None)
-        if not callable(get_current_scope):
-            return
-        transaction = getattr(get_current_scope(), "span", None)
-        _set_sentry_identifier_tags(transaction, identifiers)
+        is_initialized = getattr(sentry_sdk, "is_initialized", None)
+        get_isolation_scope = getattr(sentry_sdk, "get_isolation_scope", None)
+        if callable(is_initialized) and is_initialized() and callable(get_isolation_scope):
+            scope = get_isolation_scope()
+            if scope is not None:
+                token = _CORRELATION_SCOPE.set(
+                    _CorrelationScopeBinding(scope=scope, thread_id=threading.get_ident())
+                )
     except Exception as exc:
-        logger.debug("Sentry transaction correlation tags unavailable: %s", exc)
+        logger.debug("Sentry request correlation scope unavailable: %s", exc)
+
+    try:
+        yield
+    finally:
+        if token is not None:
+            _CORRELATION_SCOPE.reset(token)
+
+
+class SentryCorrelationScopeMiddleware:
+    """Pure ASGI middleware exposing the per-request Sentry isolation scope."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        with bind_current_sentry_correlation_scope():
+            await self.app(scope, receive, send)
+
+
+@contextmanager
+def sentry_correlation_scope(**identifiers: Any):
+    """Fork an owned isolated Sentry scope for producer or worker correlation tags."""
+
+    scope_cm: Any | None = None
+    token = None
+    try:
+        sentry_sdk = importlib.import_module("sentry_sdk")
+        is_initialized = getattr(sentry_sdk, "is_initialized", None)
+        isolation_scope_factory = getattr(sentry_sdk, "isolation_scope", None)
+        if callable(is_initialized) and is_initialized() and callable(isolation_scope_factory):
+            scope_cm = isolation_scope_factory()
+            scope = scope_cm.__enter__()
+            token = _CORRELATION_SCOPE.set(
+                _CorrelationScopeBinding(scope=scope, thread_id=threading.get_ident())
+            )
+    except Exception as exc:
+        logger.debug("Sentry correlation scope unavailable: %s", exc)
+        scope_cm = None
+        token = None
+
+    if identifiers:
+        set_sentry_transaction_identifiers(**identifiers)
+
+    try:
+        yield
+    finally:
+        if token is not None:
+            _CORRELATION_SCOPE.reset(token)
+        if scope_cm is not None:
+            try:
+                scope_cm.__exit__(None, None, None)
+            except Exception as exc:
+                logger.debug("Sentry correlation scope cleanup failed: %s", exc)
+
+
+def set_sentry_transaction_identifiers(**identifiers: Any) -> None:
+    """Attach searchable stable hashes to the active Sentry transaction and owned scope."""
+
+    binding = _CORRELATION_SCOPE.get()
+    if binding is None or binding.thread_id != threading.get_ident():
+        return
+
+    try:
+        _set_sentry_identifier_tags(binding.scope, identifiers)
+        sentry_sdk = importlib.import_module("sentry_sdk")
+        get_current_scope = getattr(sentry_sdk, "get_current_scope", None)
+        if callable(get_current_scope):
+            transaction = getattr(get_current_scope(), "span", None)
+            _set_sentry_identifier_tags(transaction, identifiers)
+    except Exception as exc:
+        logger.debug("Sentry correlation tags unavailable: %s", exc)
 
 
 def set_sentry_span_status(span: Any, status: str) -> None:
@@ -987,6 +1083,8 @@ def _redact_trace_fields(trace_context: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _hash_identifier(value: Any) -> str | None:
+    if isinstance(value, UUID):
+        value = str(value)
     if not isinstance(value, str):
         return None
 
@@ -2127,9 +2225,10 @@ def initialize_sentry_if_configured() -> bool:
                 *_optional_ai_integrations(settings),
             ],
             "default_integrations": True,
+            "stream_gen_ai_spans": bool(
+                settings.ai_agents_monitoring_enabled and settings.gen_ai_stream_spans_enabled
+            ),
         }
-        if settings.ai_agents_monitoring_enabled and settings.gen_ai_stream_spans_enabled:
-            init_kwargs["stream_gen_ai_spans"] = True
         if settings.traces_sample_rate is not None:
             init_kwargs["traces_sample_rate"] = settings.traces_sample_rate
         if settings.profiles_sample_rate is not None:

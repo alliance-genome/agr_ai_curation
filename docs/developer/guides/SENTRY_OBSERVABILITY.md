@@ -4,9 +4,10 @@ This guide documents the backend Sentry operating model for AI Curation. It is
 for repository contributors adding runtime error reporting, not for storing
 secrets or running the self-hosted Sentry stack.
 
-Sentry is the focal point for application error events. CloudWatch and container
-logs remain the line-by-line operational record. Langfuse remains the LLM trace
-and model-call observability system.
+Sentry is the focal point for application error reporting only. CloudWatch and
+container logs remain the line-by-line operational record. Langfuse remains the
+canonical LLM trace, model-call, tool-call, token/cost, and TraceReview
+observability system.
 
 ## Configuration
 
@@ -41,25 +42,35 @@ BACKGROUND_TASK_OBSERVABILITY_VALUE_MAX_CHARS=200
 ```
 
 Use `SENTRY_RELEASE` for every deployed candidate so events can be tied back to
-the exact commit. Leave tracing and profiling blank unless transport and
-redaction have been explicitly validated for that environment.
+the exact commit. Leave `SENTRY_TRACES_SAMPLE_RATE` and
+`SENTRY_PROFILES_SAMPLE_RATE` **blank** (not `0` or `0.0`) for errors-only mode:
+in `sentry-sdk`, omitting `traces_sample_rate` (`None`) disables tracing
+completely, whereas `traces_sample_rate=0.0` suppresses newly sampled
+transactions but can still continue incoming requests that carry sampled
+`sentry-trace` / `baggage` headers. Invalid, non-finite, or out-of-range (`< 0.0` or `> 1.0`) sample-rate strings
+also fall back to disabled (`None`). Keep `SENTRY_AI_AGENTS_MONITORING_ENABLED`,
+`SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED`, `SENTRY_OPENAI_INTEGRATION_ENABLED`,
+and `SENTRY_GEN_AI_STREAM_SPANS_ENABLED` set to `false` unless an installation
+explicitly opts into Sentry tracing/AI monitoring (initialization passes
+`stream_gen_ai_spans=False` explicitly whenever disabled so SDK defaults do not
+stream standalone GenAI spans).
 
-The shared VPN-only release-validation server is a validated exception to the
-blank tracing default. Keep it on the separate development Sentry project and
-configure the production safety shape with complete test-traffic sampling.
-Development Compose accepts the DSN only through `SENTRY_DEV_DSN`; generic
-`SENTRY_DSN` shell exports cannot select the dev backend's project. The standard
-Make targets also make Compose load backend settings from the same private
-`~/.agr_ai_curation/.env` file used for interpolation:
+The shared VPN-only release-validation server uses the same errors-only Sentry
+policy on the separate development Sentry project so dev validation matches
+production behavior. Development Compose accepts the DSN only through
+`SENTRY_DEV_DSN`; generic `SENTRY_DSN` shell exports cannot select the dev
+backend's project. The standard Make targets also make Compose load backend
+settings from the same private `~/.agr_ai_curation/.env` file used for
+interpolation:
 
 ```bash
 SENTRY_DEV_DSN=<development project private/VPC DSN>
 SENTRY_ENVIRONMENT=dev
 SENTRY_RELEASE=<exact deployed git SHA>
 SENTRY_LOG_EVENT_LEVEL=ERROR
-SENTRY_TRACES_SAMPLE_RATE=1.0
+SENTRY_TRACES_SAMPLE_RATE=
 SENTRY_PROFILES_SAMPLE_RATE=
-SENTRY_AI_AGENTS_MONITORING_ENABLED=true
+SENTRY_AI_AGENTS_MONITORING_ENABLED=false
 SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=false
 SENTRY_OPENAI_INTEGRATION_ENABLED=false
 SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false
@@ -70,11 +81,92 @@ SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS=2000
 SENTRY_TRANSACTION_RETAINED_SPANS_MAX=50
 ```
 
-Use the development project DSN, never the production DSN. A release candidate
-is not ready for manual dev acceptance until a real application path produces
-a transaction with the candidate release and expected manual `gen_ai.*` spans.
-Keep synthetic endpoints disabled except during a bounded ingestion smoke, and
-return them to `404` afterward.
+Use the development project DSN, never the production DSN. For errors-only dev
+acceptance, verify:
+
+- controlled caught, uncaught, and promoted-log application failures reach the
+  development Sentry project with the deployed `SENTRY_RELEASE`, expected
+  `SENTRY_ENVIRONMENT`, redaction, and hashed correlation tags;
+- normal requests and requests carrying incoming sampled `sentry-trace` /
+  `baggage` headers produce zero Sentry performance transactions, GenAI spans,
+  or profiling payloads;
+- representative chat and flow runs retain expected Langfuse model/tool
+  observations and complete TraceReview export.
+
+Do not generate synthetic errors in production; keep deliberate validation
+errors on the development Sentry project. Keep synthetic endpoints disabled
+except during a bounded dev ingestion smoke, and return them to `404` afterward.
+
+### Errors-Only Runtime Coverage, Monitoring, Rollout, and Rollback
+
+All AI Curation runtimes share the errors-only Sentry model while keeping the
+underlying platform configurable for other installations:
+
+- `backend` (FastAPI API, `docker-compose.yml` / `docker-compose.production.yml`):
+  initialized via `initialize_sentry_if_configured()`; defaults to blank
+  `SENTRY_TRACES_SAMPLE_RATE` / `SENTRY_PROFILES_SAMPLE_RATE` and `false` AI
+  monitoring flags.
+- `benchmark_worker` (`backend/src/lib/benchmarks/worker.py`): inherits the
+  backend's explicit `SENTRY_*` settings via Compose (skipped when benchmark
+  execution gates are disabled).
+- Standalone Weaviate CLI (`backend/src/lib/weaviate_client/cli.py`): calls
+  `initialize_sentry_if_configured()` with the same backend `SENTRY_*`
+  environment variables.
+- Durable benchmark resolver API and worker (private ops materialization):
+  sets `SENTRY_DSN`, `SENTRY_ENVIRONMENT`, and `SENTRY_RELEASE` without
+  enabling tracing, profiling, or AI monitoring flags (errors-only).
+- `trace_review_backend` (`trace_review/backend/src/observability.py`): uses an
+  isolated errors-only `sentry_sdk.Client` with its own
+  `TRACE_REVIEW_SENTRY_DSN`, `default_integrations=False`, and
+  `auto_enabling_integrations=False`.
+
+Monitoring and diagnostic tooling (including private trace-review evidence
+helpers and release post-deploy checks) must treat intentional errors-only
+operation as healthy:
+
+- absence of Sentry transactions, GenAI spans, or profiles is expected when
+  `SENTRY_TRACES_SAMPLE_RATE` is blank and `SENTRY_AI_AGENTS_MONITORING_ENABLED`
+  is `false`, and must not be labelled degraded;
+- zero recent Sentry error events alone does not indicate broken error
+  ingestion;
+- missing `SENTRY_DSN`, unexpected `SENTRY_ENVIRONMENT` or blank
+  `SENTRY_RELEASE`, Sentry access/auth errors, error-ingestion failures, and
+  Langfuse/TraceReview retrieval failures must remain visible.
+
+Production rollout steps (coordinator-owned private deployment settings; keep
+all DSNs and credentials in ignored private `.env` files or AWS Secrets Manager):
+
+1. Confirm no Sentry metric alerts or saved dashboards depend on performance
+   transactions before switching configuration.
+2. Set the non-secret production errors-only values (keeping existing
+   `SENTRY_DSN`, `SENTRY_ENVIRONMENT=production`, `SENTRY_RELEASE`, and
+   `SENTRY_LOG_EVENT_LEVEL=ERROR` unchanged):
+   ```bash
+   SENTRY_TRACES_SAMPLE_RATE=
+   SENTRY_PROFILES_SAMPLE_RATE=
+   SENTRY_AI_AGENTS_MONITORING_ENABLED=false
+   SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=false
+   SENTRY_OPENAI_INTEGRATION_ENABLED=false
+   SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false
+   ```
+3. Deploy through the standard release workflow and verify naturally occurring
+   error reporting (no synthetic production events) plus Langfuse/TraceReview
+   trace completeness and absence of new Sentry transactions/spans.
+
+Secret-free rollback configuration (only if sampled Sentry tracing and manual AI
+spans must be temporarily restored):
+
+```bash
+SENTRY_TRACES_SAMPLE_RATE=0.1
+SENTRY_PROFILES_SAMPLE_RATE=
+SENTRY_AI_AGENTS_MONITORING_ENABLED=true
+SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED=false
+SENTRY_OPENAI_INTEGRATION_ENABLED=false
+SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false
+SENTRY_AI_CONTENT_CAPTURE_TIER=2
+SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS=2000
+SENTRY_TRANSACTION_RETAINED_SPANS_MAX=50
+```
 
 `SENTRY_LOG_EVENT_LEVEL` controls whether ordinary backend Python logs create
 Sentry error events. Blank keeps logs as breadcrumbs only. `WARNING`, `ERROR`,
@@ -113,10 +205,14 @@ transaction on the same route is retained. This keeps operational polling from
 dominating the transaction store without hiding provider, readiness, document,
 or batch failures.
 
-Chat and flow transactions carry stable hashed application identifiers as
-top-level Sentry tags as well as span data. This lets the TraceReview Sentry
-collector find a transaction directly from a raw trace, session, document,
-flow, or flow-run ID without storing the raw identifier in Sentry.
+Chat and flow requests attach stable hashed application identifiers
+(`ai_curation.chat.session_id_hash`, `ai_curation.document.id_hash`,
+`ai_curation.flow.id_hash`, `ai_curation.flow.run_id_hash`,
+`ai_curation.trace.id_hash`) as top-level Sentry tags on the per-request
+isolation scope (and on any active transaction when tracing is enabled). This
+keeps caught, uncaught, and promoted-log error events correlatable to Langfuse
+and TraceReview runs independently of active performance spans, without storing
+raw identifiers in Sentry.
 
 Use separate Sentry projects/DSNs for dev and production. `SENTRY_ENVIRONMENT`
 is still required, but it is a label/filter, not the isolation boundary.
@@ -164,14 +260,18 @@ controlled test. A high-priority-only rule is not proof that all actionable
 tool failures trigger email. Expected user Stop and routine validation outcomes
 must not become error alerts.
 
-## AI Agents Monitoring Trial
+## Optional AI Agents Monitoring (Opt-In)
 
-Langfuse remains the canonical LLM trace, token-analysis, prompt/tool debugging,
-and TraceReview backend. Sentry AI Agents Monitoring is an optional operational
-view for agent latency, tool spans, model metadata, and Sentry issue context; it
-must not replace Langfuse observations or TraceReview evidence.
+Langfuse is the canonical LLM trace, token-analysis, prompt/tool debugging, and
+TraceReview backend. AI Curation's default production and release-validation
+configuration runs Sentry in errors-only mode (`SENTRY_TRACES_SAMPLE_RATE=`
+blank, `SENTRY_PROFILES_SAMPLE_RATE=` blank,
+`SENTRY_AI_AGENTS_MONITORING_ENABLED=false`). Sentry AI Agents Monitoring
+remains available as an opt-in platform capability for installations or explicit
+debugging trials that want Sentry agent latency/tool spans alongside Langfuse;
+it must not replace Langfuse observations or TraceReview evidence.
 
-The trial wiring is disabled by default:
+All AI monitoring flags are disabled by default:
 
 ```bash
 SENTRY_AI_AGENTS_MONITORING_ENABLED=false
@@ -186,7 +286,8 @@ SENTRY_AI_CONTENT_PREVIEW_MAX_CHARS=2000
 SENTRY_TRANSACTION_RETAINED_SPANS_MAX=50
 ```
 
-Use manual AI Curation spans first:
+If an installation or dev trial explicitly opts into Sentry AI spans, start with
+manual AI Curation spans:
 
 ```bash
 SENTRY_AI_AGENTS_MONITORING_ENABLED=true
@@ -1339,13 +1440,16 @@ Sentry is for actionable application error events:
 - enough bounded context to locate the affected component and release.
 
 Langfuse is for canonical LLM traces, model calls, token/cost analysis, and
-TraceReview. Sentry's Tier 2 manual `ai_curation.*` spans may duplicate bounded,
-scrubbed prompt/tool/output context for fast internal debugging, but upstream
-Sentry/OpenAI prompt capture must stay off unless a private dev trial explicitly
-enables it and confirms dev/prod project separation. Very busy Sentry
-transactions may also compact non-GenAI child spans according to
-`SENTRY_TRANSACTION_RETAINED_SPANS_MAX`; use Langfuse/TraceReview when every
-single low-level runtime span is needed.
+TraceReview. Under the default errors-only Sentry configuration, Sentry
+receives no performance transactions, profiles, or `gen_ai.*` spans; error
+events still carry hashed session/document/flow/trace correlation tags so
+operators with a known Langfuse trace, session, document, or flow ID can hash
+it and search Sentry for matching error events without storing raw identifiers
+in Sentry. When an installation explicitly opts into Sentry AI monitoring,
+Tier 2 manual `ai_curation.*` spans may duplicate bounded, scrubbed
+prompt/tool/output context while upstream Sentry/OpenAI prompt capture stays
+off unless explicitly enabled, and busy Sentry transactions may compact
+non-GenAI child spans according to `SENTRY_TRANSACTION_RETAINED_SPANS_MAX`.
 
 The current CloudWatch-to-Sentry bridge is intentionally deferred. Until that
 ticket is implemented, do not try to convert every log line into a Sentry event.

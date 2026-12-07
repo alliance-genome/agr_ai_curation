@@ -528,6 +528,12 @@ def test_chat_stream_endpoint_keeps_sentry_transaction_open_for_stream(monkeypat
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(monkeypatch, "get_supervisor_tool_agent_map", lambda _active_groups=None: {})
     _patch_chat_impl(monkeypatch, "gen_ai_workflow_transaction", _fake_transaction)
+    identifier_calls = []
+    _patch_chat_impl(
+        monkeypatch,
+        "set_sentry_transaction_identifiers",
+        lambda **kwargs: identifier_calls.append(kwargs),
+    )
 
     async def _register_active_stream(
         session_id: str,
@@ -606,6 +612,12 @@ def test_chat_stream_endpoint_keeps_sentry_transaction_open_for_stream(monkeypat
     assert ("data", "ai_curation.agent.output", "stream complete") in calls
     assert ("status", "ok") in calls
     assert calls[-1] == ("exit", None)
+    assert identifier_calls == [
+        {"session_id": "session-sentry-stream"},
+        {"document_id": "doc-sentry"},
+        {"session_id": "session-sentry-stream", "document_id": "doc-sentry"},
+        {"trace_id": "trace-sentry-stream"},
+    ]
 
 
 def test_chat_stream_endpoint_sanitizes_prepare_turn_validation_error(monkeypatch, caplog):
