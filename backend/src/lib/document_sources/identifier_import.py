@@ -47,6 +47,7 @@ from src.lib.document_files.service import (
     remove_staged_paper_artifacts,
 )
 from src.lib.document_sources.access import DocumentSourceRequestContext, curator_login_expires_at
+from src.lib.document_sources.file_reasons import FileReason
 from src.lib.document_sources.supplement_plan import ChosenSupplement, SupplementPlan
 from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
@@ -1239,6 +1240,14 @@ class IdentifierImportService:
             )
             if not decision.can_import:
                 return self._error_result_from_decision(normalized, decision)
+            source_provenance = _build_reference_source_provenance(decision)
+            async with duplicate_lock:
+                duplicate = await self._source_duplicate_result(
+                    normalized, decision, source_provenance, db_user.id, user_sub,
+                )
+            if duplicate:
+                return duplicate
+
             if decision.conversion_answer is None and any(item.converted_md5 is None for item in chosen):
                 from src.lib.document_sources.file_listing import ListingRoute, will_ask_provider
                 from src.lib.document_sources.file_listing_service import list_files_for_import_selection
@@ -1253,7 +1262,7 @@ class IdentifierImportService:
                 assert decision.reference is not None
                 listing = await list_files_for_import_selection(
                     provider, decision.reference, document_source_context,
-                    artifacts=decision.artifacts, owner_user_id=db_user.id,
+                    artifacts=decision.artifacts,
                 )
                 chosen, refused = reconcile_waiting_choices(chosen, listing)
                 if refused:
@@ -1273,14 +1282,6 @@ class IdentifierImportService:
                     login_expires_at=login_expires_at,
                     owner_user_id=db_user.id,
                 )
-
-            source_provenance = _build_reference_source_provenance(decision)
-            async with duplicate_lock:
-                duplicate = await self._source_duplicate_result(
-                    normalized, decision, source_provenance, db_user.id, user_sub,
-                )
-            if duplicate:
-                return duplicate
 
             assert decision.selected is not None
             try:
@@ -1327,31 +1328,12 @@ class IdentifierImportService:
                     return duplicate
             if isinstance(item.download, IdentifierImportItemResult):
                 return item.download
-            decision = item.decision
-            plan = item.supplements
-            if (
-                plan is not None and decision.conversion_answer is None
-                and any(choice.converted_md5 is None for choice in plan.chosen)
-            ):
-                # Batch aliases have now passed the ordered duplicate check, and
-                # the ready PDF is staged. No paper or job has been written yet.
-                from src.lib.document_sources.supplement_conversion import request_supplement_conversion
-
-                assert decision.reference is not None
-                provider = self._provider_factory()
-                try:
-                    requested_at = datetime.now(timezone.utc)
-                    answer, refusal = await request_supplement_conversion(provider, decision.reference, plan.request_context)
-                    plan = replace(plan, conversion_refusal=refusal)
-                    decision = replace(decision, conversion_answer=answer, conversion_requested_at=requested_at)
-                finally:
-                    await _close_provider(provider, operation="source_import_provider_close_failed")
             return await self._persist_pdf_backed_import(
                 background_tasks=background_tasks, normalized=item.normalized, user=user, db_user=db_user,
-                pdf=item.download, decision=decision, source_provenance=item.provenance,
+                pdf=item.download, decision=item.decision, source_provenance=item.provenance,
                 curator_token=curator_token, bearer_kind=bearer_kind,
                 authorized_group_ids=authorized_group_ids,
-                wait_for_conversion=decision.waits_for_conversion, supplements=plan,
+                wait_for_conversion=item.decision.waits_for_conversion, supplements=item.supplements,
                 login_expires_at=login_expires_at,
             )
         except DocumentSourceError as exc:
@@ -1546,6 +1528,13 @@ class IdentifierImportService:
 
         created_job_id: str | None = None
         try:
+            request_chosen_conversion = (
+                supplements is not None and decision.conversion_answer is None
+                and any(choice.converted_md5 is None for choice in supplements.chosen)
+            )
+            if request_chosen_conversion:
+                # Claim the send on the admitted paper's job before contacting the provider.
+                decision = replace(decision, conversion_requested_at=datetime.now(timezone.utc))
             job_values: dict[str, Any] = {}
             job_metadata: dict[str, Any] = {}
             if decision.conversion_requested_at is not None and (wait_for_conversion or supplements is not None):
@@ -1565,6 +1554,24 @@ class IdentifierImportService:
                 **job_values,
             )
             created_job_id = str(job.job_id)
+            if request_chosen_conversion:
+                from src.lib.document_sources.supplement_conversion import request_supplement_conversion
+
+                assert decision.reference is not None and supplements is not None
+                provider = self._provider_factory()
+                try:
+                    answer, refusal = await request_supplement_conversion(
+                        provider, decision.reference, supplements.request_context,
+                    )
+                except DocumentSourceLoginExpired:
+                    # Main execution finalizes the admitted job with login_expired
+                    # before attempting a Markdown download with the refused bearer.
+                    supplements = replace(supplements, conversion_refusal=FileReason.LOGIN_EXPIRED)
+                else:
+                    supplements = replace(supplements, conversion_refusal=refusal)
+                    decision = replace(decision, conversion_answer=answer)
+                finally:
+                    await _close_provider(provider, operation="source_import_provider_close_failed")
             if decision.selected.converted_artifact is not None:
                 await self.upload_execution_service.dispatch_provider_markdown_execution(
                     background_tasks=background_tasks,
@@ -1637,7 +1644,7 @@ class IdentifierImportService:
                         login_expires_at=login_expires_at,
                     ),
                 )
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self._compensate_partial_import(
                 user_sub=user_sub,
                 document_id=document_id,

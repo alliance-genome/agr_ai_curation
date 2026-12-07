@@ -1805,7 +1805,6 @@ def start_supplement_add(
     from src.lib.pdf_jobs.service import (
         JOB_KIND_KEY,
         SUPPLEMENT_ADD_JOB_KIND,
-        SUPPLEMENT_WAIT_JOB_KIND,
         WAITING_FOR_SUPPLEMENTS_STAGE,
         ActiveJobExistsError,
         create_job_in_session,
@@ -1846,7 +1845,7 @@ def start_supplement_add(
             return create_job_in_session(
                 session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
                 current_stage=WAITING_FOR_SUPPLEMENTS_STAGE,
-                metadata={JOB_KIND_KEY: SUPPLEMENT_WAIT_JOB_KIND, "supplements": queued_entries(wait_plan)},
+                metadata={JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND, "supplements": queued_entries(wait_plan)},
             )
         # The paper's name, never its id, names the job; its kind keeps it out of the paper's status.
         return create_job_in_session(

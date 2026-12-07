@@ -1042,6 +1042,8 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             )
         except ABCLiteratureClientError as exc:
             _raise_if_login_refused(exc, "ABC Literature conversion request failed")
+            if isinstance(exc, ABCLiteratureHTTPError) and exc.status_code == 403:
+                raise DocumentSourceAccessDenied("Document-source conversion access was denied") from exc
             raise DocumentSourceError("ABC Literature conversion request failed") from exc
         return _map_conversion_result(payload, provider=self.provider_id)
 

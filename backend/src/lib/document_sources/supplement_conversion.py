@@ -53,7 +53,7 @@ def reconcile_waiting_choices(
 async def request_supplement_conversion(
     provider: DocumentSourceProvider, reference: SourceReference, context: DocumentSourceRequestContext,
 ) -> tuple[SourceConversionResult | None, FileReason | None]:
-    """A request failure only settles the waiting files. Ready files can still be ingested."""
+    """Return the conversion answer or the provider's refusal. A refused login ends further provider work."""
     if context.bearer_kind is not ProviderBearerKind.CURATOR or not context.curator_token:
         raise ValueError("Supplement conversion requires a curator login")
     try:
@@ -61,7 +61,7 @@ async def request_supplement_conversion(
             reference, wait=False, request_bearer_token=context.curator_token,
         )
     except DocumentSourceLoginExpired:
-        return None, FileReason.LOGIN_EXPIRED
+        raise  # This bearer cannot be used for any further provider work.
     except DocumentSourceAccessDenied:
         return None, FileReason.ACCESS_DENIED
     except DocumentSourceError:

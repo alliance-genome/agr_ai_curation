@@ -537,3 +537,17 @@ async def test_a_main_text_still_running_keeps_the_paper_importable():
         not_in_library,
     )
     assert reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [ListingRoute.IDENTIFIER, ListingRoute.PAPER])
+async def test_ready_paper_requires_provider_conversion_capability_only_for_waiting_files(route, monkeypatch):
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    monkeypatch.setattr("src.lib.document_sources.registry.get_document_source_provider_capabilities",
+                        lambda provider_id: {"conversion_requests": False})
+    listing, client = await _listing(_wb_rows(_main_text(11)), route=route)
+    rows = {row.provider_file_id: row for row in listing.files}
+    assert rows["20"].tickable
+    assert not rows["30"].tickable
+    assert rows["30"].not_tickable_reason is FileReason.PROVIDER_NOT_CONVERTED_YET
+    assert all(name != "request_referencefile_conversion" for name, _ in client.calls)

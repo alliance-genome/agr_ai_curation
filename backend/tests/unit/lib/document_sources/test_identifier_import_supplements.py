@@ -474,6 +474,19 @@ async def test_an_expired_login_on_an_ordinary_import_shows_what_it_showed_befor
     assert reported == []
 
 
+@pytest.fixture
+async def ready_paper_selection(monkeypatch):
+    from tests.unit.lib.document_sources.test_file_listing_tickable import _listing, _main_text, _wb_rows
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    monkeypatch.setattr("src.lib.document_sources.registry.get_document_source_provider_capabilities",
+                        lambda provider_id: {"conversion_requests": True})
+    listing, _ = await _listing(_wb_rows(_main_text(11)))
+    list_choices = AsyncMock(return_value=listing)
+    monkeypatch.setattr("src.lib.document_sources.file_listing_service.list_files_for_import_selection", list_choices)
+    return list_choices
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("choice_id,kind,imported,requests", [
     ("30", ProviderBearerKind.CURATOR, True, 1),
@@ -482,14 +495,8 @@ async def test_an_expired_login_on_an_ordinary_import_shows_what_it_showed_befor
     ("30", ProviderBearerKind.SERVICE, False, 0),
 ])
 async def test_ready_main_requests_only_a_current_authorized_unconverted_choice(
-    tmp_path, monkeypatch, choice_id, kind, imported, requests,
+    tmp_path, ready_paper_selection, choice_id, kind, imported, requests,
 ):
-    from tests.unit.lib.document_sources.test_file_listing_tickable import _listing, _main_text, _wb_rows
-
-    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
-    listing, _ = await _listing(_wb_rows(_main_text(11)))
-    monkeypatch.setattr("src.lib.document_sources.file_listing_service.list_files_for_import_selection",
-                        AsyncMock(return_value=listing))
     provider = _FakeConversionProvider(artifacts=_ready_artifacts(), conversion_result=_running_answer())
     dispatch = _DispatchRecorder()
     jobs = []
@@ -509,4 +516,67 @@ async def test_ready_main_requests_only_a_current_authorized_unconverted_choice(
     if requests:
         assert provider.request_conversion_calls[0]["request_bearer_token"] == "curator-token"
     else:
-        assert request.supplements.chosen[0].converted_md5 == listing.files[1].converted_md5
+        assert request.supplements.chosen[0].converted_md5 == ready_paper_selection.return_value.files[1].converted_md5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_by", ["provider", "pdf_hash"])
+async def test_ready_main_duplicates_keep_existing_id_without_sending_conversion(tmp_path, monkeypatch, ready_paper_selection, duplicate_by):
+    from uuid import uuid4
+    from unittest.mock import Mock
+    from tests.unit.lib.document_sources.test_identifier_import import _ExecuteResult
+
+    provider = _FakeConversionProvider(artifacts=_ready_artifacts(), conversion_result=_running_answer())
+    existing = SimpleNamespace(id=uuid4(), filename="existing.pdf")
+    jobs = []
+    service = _service(provider, tmp_path, _DispatchRecorder(), created_jobs=jobs)
+    monkeypatch.setattr(service, "_get_document", AsyncMock(return_value={"id": str(existing.id)}))
+    if duplicate_by == "provider":
+        monkeypatch.setattr(service, "_find_existing_source_document", Mock(return_value=existing))
+    else:
+        monkeypatch.setattr(_FakeSession, "execute", Mock(return_value=_ExecuteResult(existing)))
+
+    result = await service.import_identifiers(
+        background_tasks=BackgroundTasks(), identifiers="123", user={"sub": "user-1"},
+        document_source_context=_context(), supplements=[_choice("30")],
+    )
+    row, = result.results
+    assert (row.status, row.existing_document_id) == ("duplicate", str(existing.id))
+    assert ready_paper_selection.await_count == (0 if duplicate_by == "provider" else 1)
+    assert not jobs and not provider.request_conversion_calls
+
+
+@pytest.mark.asyncio
+async def test_provider_without_conversion_cannot_select_waiting_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    provider = _FakeProvider(artifacts=_ready_artifacts())
+    jobs = []
+    result = await _service(provider, tmp_path, _DispatchRecorder(), created_jobs=jobs).import_identifiers(
+        background_tasks=BackgroundTasks(), identifiers="123", user={"sub": "user-1"},
+        document_source_context=_context(), supplements=[_choice("30")],
+    )
+    assert result.results[0].error_code == "file_not_tickable"
+    assert not jobs
+
+
+@pytest.mark.asyncio
+async def test_cancelled_conversion_cleans_up_admitted_undispatched_import(tmp_path, monkeypatch, ready_paper_selection):
+    import asyncio
+
+    provider = _FakeConversionProvider(artifacts=_ready_artifacts(), conversion_result=_running_answer())
+    monkeypatch.setattr(provider, "request_conversion", AsyncMock(side_effect=asyncio.CancelledError))
+    dispatch = _DispatchRecorder()
+    jobs = []
+    service = _service(provider, tmp_path, dispatch, created_jobs=jobs)
+    cleanup = AsyncMock()
+    monkeypatch.setattr(service, "_compensate_partial_import", cleanup)
+    with pytest.raises(asyncio.CancelledError):
+        await service.import_identifiers(
+            background_tasks=BackgroundTasks(), identifiers="123", user={"sub": "user-1"},
+            document_source_context=_context(), supplements=[_choice("30")],
+        )
+    cleanup.assert_awaited_once()
+    assert cleanup.await_args.kwargs["created_job_id"] == "job-1"
+    assert cleanup.await_args.kwargs["sql_record_committed"] is True
+    assert cleanup.await_args.kwargs["document_id"] == jobs[0]["document_id"]
+    assert not dispatch.provider_markdown_calls

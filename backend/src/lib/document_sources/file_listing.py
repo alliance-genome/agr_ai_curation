@@ -474,7 +474,12 @@ def will_ask_provider(
         return False
     if decision.selected.converted_artifact is None:
         return route is ListingRoute.IDENTIFIER
-    return get_document_source_request_supplement_conversion()
+    from src.lib.document_sources.registry import get_document_source_provider_capabilities
+
+    return (
+        get_document_source_request_supplement_conversion()
+        and get_document_source_provider_capabilities(decision.provider).get("conversion_requests", False)
+    )
 
 
 async def list_reference_files(
@@ -522,7 +527,7 @@ async def list_reference_files(
         raise FileListingError("Resolved reference belongs to another provider")
     if provider_observations and route is not ListingRoute.PAPER:
         raise FileListingError("Provider observations belong to the per-paper listing only")
-    if (find_paper_in_library is None) != (route is not ListingRoute.IDENTIFIER):
+    if find_paper_in_library is not None and route is not ListingRoute.IDENTIFIER:
         raise FileListingError("Only the identifier listing checks the curator's Library")
     groups = tuple(authorized_group_ids)
     in_paper = set(files_in_paper)
@@ -822,9 +827,11 @@ async def _paper_refusal(
 
     if route is not ListingRoute.IDENTIFIER:
         return None, None
-    assert find_paper_in_library is not None
     if not decision.can_import:
         return FileReason.PAPER_NOT_IMPORTABLE, None
+    if find_paper_in_library is None:
+        # Import revalidation has already performed the authoritative duplicate check.
+        return None, None
     existing = await find_paper_in_library(decision)
     if existing is not None:
         return FileReason.PAPER_ALREADY_IN_LIBRARY, existing

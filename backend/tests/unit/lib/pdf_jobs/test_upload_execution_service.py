@@ -56,15 +56,9 @@ from src.lib.document_sources.models import ProviderBearerKind
 
 @pytest.fixture(autouse=True)
 def _conversion_requests_recorded(monkeypatch):
-    """The job's record of the conversion requests it sent is a database write;
-    here it is kept in memory (KANBAN-2191 / ALL-1725)."""
+    """The job owns its conversion request without a database in these execution tests."""
 
-    recorded: list[dict] = []
-    monkeypatch.setattr(
-        service_module.pdf_job_service, "record_provider_conversion_request",
-        lambda **kwargs: recorded.append(kwargs),
-    )
-    return recorded
+    monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_: True)
 
 
 @pytest.fixture
@@ -1184,7 +1178,7 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
         monkeypatch.setattr(service_module, "get_document_source_poll_interval_seconds", lambda: 5)
         monkeypatch.setattr(service_module, "get_document_source_request_timeout_seconds", lambda: 5)
         monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_k: None)
-        monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_k: None)
+        monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_k: True)
         monkeypatch.setattr(
             service_module.pdf_job_service,
             "is_cancel_requested",
@@ -4610,7 +4604,7 @@ async def test_execute_provider_conversion_post_selection_ingestion_timeout_is_n
     monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: 0.05)
     monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
     monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_kwargs: None)
-    monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_kwargs: None)
+    monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_kwargs: True)
     monkeypatch.setattr(service_module.pdf_job_service, "update_progress", lambda **_kwargs: None)
     monkeypatch.setattr(
         UploadExecutionService,
@@ -4694,7 +4688,7 @@ async def test_overlapping_replay_for_same_job_id_cannot_clobber_ingesting_markd
     monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: timeout_seconds)
     monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
     monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", _get_job_by_id)
-    monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_kwargs: None)
+    monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_kwargs: True)
     monkeypatch.setattr(service_module.pdf_job_service, "update_progress", lambda **_kwargs: None)
     monkeypatch.setattr(
         UploadExecutionService,
@@ -4784,7 +4778,9 @@ async def test_a_queued_import_with_supplements_whose_login_is_about_to_expire_f
 
 
 @pytest.mark.asyncio
-async def test_markdown_import_login_expired_passes_login_expired_supplement_reason(monkeypatch):
+@pytest.mark.parametrize("provider_refused", [False, True])
+async def test_markdown_import_login_expired_passes_login_expired_supplement_reason(monkeypatch, provider_refused):
+    from src.lib.document_sources.file_reasons import FileReason
     from src.lib.document_sources.models import LOGIN_EXPIRED_MESSAGE
 
     completed, failed, reported = [], [], []
@@ -4794,17 +4790,22 @@ async def test_markdown_import_login_expired_passes_login_expired_supplement_rea
     )
     monkeypatch.setattr(service_module, "update_document_status_detailed", AsyncMock(return_value={"success": True}))
     monkeypatch.delenv("DOCUMENT_SUPPLEMENT_ADD_RESERVE_SECONDS", raising=False)
+    provider_factory = Mock(side_effect=AssertionError("expired login reached the provider"))
     service = UploadExecutionService(
-        pipeline_tracker=_Tracker(), document_source_provider_factory=lambda: _Provider(),
+        pipeline_tracker=_Tracker(), document_source_provider_factory=provider_factory,
     )
     monkeypatch.setattr(service, "_report_execution_failure", lambda exc, **kwargs: reported.append(exc))
 
     import time as _time
 
     await service.execute_provider_markdown(
-        _markdown_request(supplements=_plan(), login_expires_at=_time.time() + 600)
+        _markdown_request(
+            supplements=_plan(conversion_refusal=FileReason.LOGIN_EXPIRED if provider_refused else None),
+            login_expires_at=None if provider_refused else _time.time() + 600,
+        )
     )
 
+    provider_factory.assert_not_called()
     assert [event["message"] for event in failed] == [LOGIN_EXPIRED_MESSAGE]
     assert [event.get("supplement_failure_reason") for event in failed] == ["login_expired"]
     assert reported == []

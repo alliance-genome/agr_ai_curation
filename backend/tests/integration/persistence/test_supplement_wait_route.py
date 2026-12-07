@@ -442,7 +442,8 @@ async def test_curator_requests_conversion_once_on_a_converted_paper(owner, monk
             ("30", "ready"),
         ]
         jobs = db.scalars(select(PdfProcessingJob).where(PdfProcessingJob.document_id == document_id)).all()
-        wait, = [job for job in jobs if (job.metadata_json or {}).get("job_kind") == "supplement_wait"]
+        expected_kind = "supplement_wait" if route == "identifier" else "supplement_add"
+        wait, = [job for job in jobs if (job.metadata_json or {}).get("job_kind") == expected_kind]
         assert wait.status == "completed"
         entry, = wait.metadata_json["supplements"]
         assert (entry["provider_file_id"], entry["state"]) == ("30", "added")
@@ -625,3 +626,33 @@ async def test_cancelling_an_import_while_queued_closes_chosen_supplements_as_im
         for entry in cancelled.metadata_json["supplements"]
     ] == [("30", "Made_up_S30", "left_out", "import_cancelled")]
     assert cancelled.metadata_json["supplements"][0]["observed_at"]
+
+
+@pytest.mark.asyncio
+async def test_identifier_conversion_login_refused_stops_all_further_provider_calls(owner, monkeypatch, tmp_path):
+    from src.lib.document_sources.models import LOGIN_EXPIRED_MESSAGE
+
+    _, subject = owner
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}")
+    abc.abc_stores_the_main_text()
+    handle = abc.handle
+    subsequent_calls = []
+
+    def refuse_conversion(request):
+        if abc.conversion_requests:
+            subsequent_calls.append(request.url.path)
+        response = handle(request)
+        if request.url.path.endswith(f"/conversion_request/{REFERENCE}"):
+            return httpx.Response(401)
+        return response
+
+    monkeypatch.setattr(abc, "handle", refuse_conversion)
+    document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
+    assert abc.conversion_requests == ["main"]
+    assert subsequent_calls == []
+    job = _main_job(document_id)
+    assert (job.status, job.error_message) == ("failed", LOGIN_EXPIRED_MESSAGE)
+    assert set(job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at"}
+    entry, = job.metadata_json["supplements"]
+    assert (entry["state"], entry["reason_code"]) == ("left_out", "login_expired")

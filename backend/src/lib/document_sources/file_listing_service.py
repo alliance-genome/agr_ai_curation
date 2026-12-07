@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -28,6 +28,7 @@ from src.lib.document_sources.file_reasons import (
     FileReasonGroupError,
     SupplementState,
 )
+from src.lib.document_sources.identifier_import import ReferenceImportDecision
 from src.lib.document_sources.models import (
     DocumentSourceProvider,
     SourceArtifact,
@@ -143,7 +144,7 @@ async def _list_resolved(
     *,
     route: ListingRoute,
     provider_observations: Mapping[str, ProviderObservation],
-    owner_user_id: int,
+    find_paper_in_library: Callable[[ReferenceImportDecision], Awaitable[str | None]] | None,
     expected_reference_id: str | None = None,
     artifacts: Sequence[SourceArtifact] | None = None,
     conversion_result: SourceConversionResult | None = None,
@@ -175,9 +176,7 @@ async def _list_resolved(
         save_assessment=save,
         route=route,
         provider_observations=provider_observations,
-        find_paper_in_library=(
-            _library_lookup(provider.provider_id, owner_user_id) if route is ListingRoute.IDENTIFIER else None
-        ),
+        find_paper_in_library=find_paper_in_library,
         artifacts=artifacts,
         conversion_result=conversion_result,
         check_unchecked=check_unchecked,
@@ -210,7 +209,9 @@ async def _list(
         files_in_paper,
         route=route,
         provider_observations=provider_observations,
-        owner_user_id=owner_user_id,
+        find_paper_in_library=(
+            _library_lookup(provider.provider_id, owner_user_id) if route is ListingRoute.IDENTIFIER else None
+        ),
         expected_reference_id=expected_reference_id,
         conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
@@ -250,12 +251,11 @@ async def list_files_for_import_selection(
     context: DocumentSourceRequestContext,
     *,
     artifacts: Sequence[SourceArtifact],
-    owner_user_id: int,
 ) -> FileListing:
-    """Revalidate selected supplements against the artifacts already fetched by import."""
+    """Revalidate the chosen files after the import's own duplicate check and phantom cleanup."""
     return await _list_resolved(
         provider, reference, context, (), route=ListingRoute.IDENTIFIER,
-        artifacts=artifacts, owner_user_id=owner_user_id, provider_observations={},
+        artifacts=artifacts, find_paper_in_library=None, provider_observations={},
     )
 
 
@@ -389,7 +389,7 @@ async def list_files_for_paper_from_artifacts(
         paper.file_ids,
         route=ListingRoute.PAPER,
         provider_observations=paper.provider_observations,
-        owner_user_id=owner_user_id,
+        find_paper_in_library=None,
         expected_reference_id=paper.reference_id,
         artifacts=artifacts,
         conversion_result=conversion_result,

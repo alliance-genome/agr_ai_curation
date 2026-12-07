@@ -307,3 +307,40 @@ def test_the_outline_signal_reads_a_queued_stage_until_it_ends(owner, monkeypatc
     assert job_service.end_supplement_wait_for_delete(document_id=queued.id, user_id=owner_id) is True
     with SessionLocal() as db:
         assert job_service.supplement_wait_active(db, queued.id) is False
+
+
+@pytest.mark.parametrize("cancel", ["request", "delete", None])
+def test_per_paper_wait_claim_checks_job_state_under_lock(owner, cancel):
+    from src.lib.exceptions import PDFCancellationError
+
+    owner_id, _ = owner
+    paper = _ready_paper(owner_id)
+    with SessionLocal() as db:
+        job = job_service.create_job_in_session(
+            db, document_id=paper.id, user_id=owner_id, filename=paper.filename,
+            current_stage=job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
+            metadata={job_service.JOB_KIND_KEY: job_service.SUPPLEMENT_ADD_JOB_KIND},
+        )
+    assert job_service.is_waiting_supplement_stage(job)
+
+    def claim():
+        return job_service.record_provider_conversion_request(job_id=job.job_id, which="on_demand_sent_at")
+
+    def receipt():
+        return job_service.conversion_requests_sent(job_service.get_job_by_id(job_id=job.job_id))
+
+    if cancel == "request":
+        job_service.request_cancel(job_id=job.job_id, user_id=owner_id)
+        with pytest.raises(PDFCancellationError):
+            claim()
+        assert receipt() == {}
+    elif cancel == "delete":
+        assert job_service.end_supplement_wait_for_delete(document_id=paper.id, user_id=owner_id)
+        assert not claim()
+        assert receipt() == {}
+    else:
+        assert claim()
+        original = receipt()
+        assert datetime.fromisoformat(original["on_demand_sent_at"]).tzinfo is not None
+        assert not claim()
+        assert receipt() == original

@@ -138,6 +138,7 @@ class _Job:
             requests = dict(self.metadata.get(jobs.CONVERSION_REQUESTS_KEY) or {})
             requests[which] = "2026-11-23T12:00:00+00:00"
             self.metadata[jobs.CONVERSION_REQUESTS_KEY] = requests
+            return True
 
         def _end(status):
             def _mark(**kwargs):
@@ -485,6 +486,7 @@ class _Jobs:
             requests = dict(job.metadata.get(jobs.CONVERSION_REQUESTS_KEY) or {})
             requests[which] = "recorded"
             job.metadata[jobs.CONVERSION_REQUESTS_KEY] = requests
+            return True
 
         def _end(status):
             def _mark(**kwargs):

@@ -497,8 +497,7 @@ async def run_supplement_stage(
     try:
         await stage.checkpoint()
         time_used_up = clock() >= stage.wait_ends_at
-        if time_used_up and stage.login_ended():
-            # Inside the login's reserve, or past it: ask the provider nothing.
+        if plan.conversion_refusal is FileReason.LOGIN_EXPIRED or (time_used_up and stage.login_ended()):
             stage.end_unfinished(FileReason.LOGIN_EXPIRED)
             await stage.record(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE, "Supplements finished")
             await outcomes.completed()

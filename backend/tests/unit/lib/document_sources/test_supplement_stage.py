@@ -3378,3 +3378,56 @@ async def test_conversion_request_outage_reports_only_fixed_context(monkeypatch,
     assert capture.call_args.kwargs["include_request"] is False
     for private in [secret, "fake-private-id", _context().curator_token]:
         assert private not in str(capture.call_args) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_conversion_http_refusals_preserve_settled_reasons(job, monkeypatch, status):
+    from unittest.mock import Mock
+    from tests.unit.lib.document_sources.test_file_listing_tickable import _main_text
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    monkeypatch.setattr(stage.pdf_job_service, "record_provider_conversion_request", lambda **_: True)
+    capture = Mock()
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _main_text(11), _unconverted(30, "pdf"), *_pair(50, "WB")],
+                   payloads={"51": GOOD_TABLE})
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("50", converted_md5=GOOD_TABLE_MD5), _chosen("99")],
+        paper=paper, last_answer_payload=None, abc_answers=[_http(status)], clock=_Clock(),
+        conversion_requested=False, request_for_add=True,
+    )
+    assert client.requests == 1
+    assert paper.listings == 1 and client.reads == 0
+    assert outcomes.ended == ["completed"]
+    entries = _final_entries(job)
+    assert entries["99"] == ("left_out", "file_not_in_reference")
+    if status == 401:
+        assert add.calls == []
+        assert entries["30"] == entries["50"] == ("left_out", "login_expired")
+    else:
+        assert [[file.provider_file_id for file in files] for files in add.calls] == [["50"]]
+        assert entries["30"] == ("left_out", "access_denied")
+        assert entries["50"] == ("added", None)
+    capture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancel_requested_during_conversion_claim_finalizes_without_sending(job, monkeypatch):
+    from src.lib.exceptions import PDFCancellationError
+    from tests.unit.lib.document_sources.test_file_listing_tickable import _main_text
+
+    def cancelled_under_lock(**kwargs):
+        job.cancel_requested = True
+        raise PDFCancellationError("Processing cancelled by user request")
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    monkeypatch.setattr(stage.pdf_job_service, "record_provider_conversion_request", cancelled_under_lock)
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _main_text(11), _unconverted(30, "pdf")])
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30")], paper=paper, last_answer_payload=None, clock=_Clock(),
+        conversion_requested=False, request_for_add=True,
+    )
+    assert client.requests == 0 and not add.calls
+    assert outcomes.ended == ["cancelled"]
+    assert _final_entries(job) == {"30": ("left_out", "import_cancelled")}
