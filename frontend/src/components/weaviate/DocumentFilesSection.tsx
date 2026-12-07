@@ -176,10 +176,15 @@ interface ActiveViewerRecoveryEntry {
  * newer removal, recovery survives dialog close/unmount, and reopening during recovery
  * reuses the same GET.
  */
+interface LatestAppliedPaperFilesEntry {
+  order: number
+  files: ViewerFile[]
+}
+
 let nextViewerRefreshGeneration = 0
 let paperFilesFetchOrderCounter = 0
 const latestViewerRefreshGenerationByDocument = new Map<string, number>()
-const latestAppliedPaperFilesFetchOrderByDocument = new Map<string, number>()
+const latestAppliedPaperFilesFetchOrderByDocument = new Map<string, LatestAppliedPaperFilesEntry>()
 const minimumFreshFetchOrderByDocument = new Map<string, number>()
 const activeViewerRefreshControllerByDocument = new Map<string, AbortController>()
 const activeViewerRecoveryByDocument = new Map<string, ActiveViewerRecoveryEntry>()
@@ -315,7 +320,7 @@ export async function fetchPaperFilesForQuery(
 ): Promise<ViewerFilesPayload> {
   const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
   const minFreshOrder = minimumFreshFetchOrderByDocument.get(documentId) ?? 0
-  const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId) ?? 0
+  const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId)?.order ?? 0
   if (
     !options?.bypassInFlightRecovery
     && activeRecovery
@@ -332,9 +337,12 @@ export async function fetchPaperFilesForQuery(
     activeViewerRefreshControllerByDocument.has(documentId)
     || activeViewerRecoveryByDocument.has(documentId)
   ) {
-    const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId) ?? 0
-    if (fetchOrder > latestAppliedOrder) {
-      latestAppliedPaperFilesFetchOrderByDocument.set(documentId, fetchOrder)
+    const currentAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId)?.order ?? 0
+    if (fetchOrder > currentAppliedOrder) {
+      latestAppliedPaperFilesFetchOrderByDocument.set(documentId, {
+        order: fetchOrder,
+        files: payload.files,
+      })
     }
   }
   if (consumePendingViewerRefresh(documentId, expectedGeneration)) {
@@ -2706,41 +2714,36 @@ export default function DocumentFilesSection({
             if (directRefreshController.signal.aborted || !isLatestGeneration()) {
               return
             }
-            const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
+            const latestApplied = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)
             clearPendingViewerRefresh(targetDocumentId)
-            if (fetchOrder < latestAppliedOrder) {
-              // A newer manual refresh ("Refresh details") already updated the cache while this
-              // post-mutation GET was in flight; keep that fresher cache entry and still publish
-              // the viewer notification once with the latest cached file list.
-              const latestCached = queryClient.getQueryData<ViewerFilesPayload>(
-                paperFilesQueryKey(targetDocumentId),
-              )
+            if (latestApplied && fetchOrder < latestApplied.order) {
+              // A newer manual refresh ("Refresh details") already resolved while this
+              // post-mutation GET was in flight; keep that fresher payload and publish
+              // the viewer notification once directly from its retained file list.
               showPaperFilesInViewer(
                 targetDocumentId,
-                latestCached?.files ?? payload.files,
+                latestApplied.files,
                 { refreshOnlyIfOpen: true },
               )
               return
             }
-            latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, fetchOrder)
+            latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, {
+              order: fetchOrder,
+              files: payload.files,
+            })
             queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), payload)
             showPaperFilesInViewer(targetDocumentId, payload.files, { refreshOnlyIfOpen: true })
           } catch {
             if (directRefreshController.signal.aborted || !isLatestGeneration()) {
               return
             }
-            const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
-            if (fetchOrder < latestAppliedOrder) {
-              const latestCached = queryClient.getQueryData<ViewerFilesPayload>(
-                paperFilesQueryKey(targetDocumentId),
-              )
-              if (latestCached) {
-                clearPendingViewerRefresh(targetDocumentId)
-                showPaperFilesInViewer(targetDocumentId, latestCached.files, {
-                  refreshOnlyIfOpen: true,
-                })
-                return
-              }
+            const latestApplied = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)
+            if (latestApplied && fetchOrder < latestApplied.order) {
+              clearPendingViewerRefresh(targetDocumentId)
+              showPaperFilesInViewer(targetDocumentId, latestApplied.files, {
+                refreshOnlyIfOpen: true,
+              })
+              return
             }
             if (!options?.invalidateFilesOnFailure) {
               return
@@ -2761,18 +2764,23 @@ export default function DocumentFilesSection({
                   !directRefreshController.signal.aborted
                   && isLatestGeneration()
                   && recoveryFetchOrder >= (
-                    latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId) ?? 0
+                    latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)?.order ?? 0
                   )
                 ) {
-                  latestAppliedPaperFilesFetchOrderByDocument.set(
-                    targetDocumentId,
-                    recoveryFetchOrder,
-                  )
-                  clearPendingViewerRefresh(targetDocumentId)
-                  queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), recoveredPayload)
-                  showPaperFilesInViewer(targetDocumentId, recoveredPayload.files, {
-                    refreshOnlyIfOpen: true,
+                  latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, {
+                    order: recoveryFetchOrder,
+                    files: recoveredPayload.files,
                   })
+                  const shouldPublishViewer = consumePendingViewerRefresh(
+                    targetDocumentId,
+                    refreshGeneration,
+                  )
+                  queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), recoveredPayload)
+                  if (shouldPublishViewer) {
+                    showPaperFilesInViewer(targetDocumentId, recoveredPayload.files, {
+                      refreshOnlyIfOpen: true,
+                    })
+                  }
                 }
                 return recoveredPayload
               } finally {

@@ -4157,8 +4157,19 @@ describe('DocumentFilesSection (Library Remove)', () => {
       let resolvePostRemoval!: (response: Response) => void
       let resolveManualRefresh!: (response: Response) => void
 
+      const MANUAL_NEW_FILE_ID = '55555555-5555-5555-5555-555555555555'
       const MANUAL_REFRESH_PAYLOAD: ViewerFilesPayload = {
         ...THREE_FILES_AFTER_REMOVAL,
+        files: [
+          ...THREE_FILES_AFTER_REMOVAL.files,
+          {
+            ...THREE_FILES_AFTER_REMOVAL.files[1]!,
+            file_id: MANUAL_NEW_FILE_ID,
+            display_name: 'Figure_S3_New.pdf',
+            tab_order: 4,
+            content_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/${MANUAL_NEW_FILE_ID}/content`,
+          },
+        ],
         pending_supplements: [
           {
             pending_key: 'source_file:abc-manual',
@@ -4216,22 +4227,21 @@ describe('DocumentFilesSection (Library Remove)', () => {
         })
         await waitFor(() => expect(paperFilesCalls).toBe(3))
 
-        // Manual refresh GET (#3) resolves FIRST and populates the cache.
-        resolveManualRefresh(jsonResponse(MANUAL_REFRESH_PAYLOAD))
-        await waitFor(() => {
-          const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
-          expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
-            'Manual_Refresh_S1.pdf',
-          ])
-        })
-
-        // Now the slower original post-removal GET (#2) settles -> must publish the viewer
-        // update once with the fresh post-removal files and must NOT overwrite cache.
-        if (postRemovalOutcome === 'post_removal_succeeds') {
-          resolvePostRemoval(jsonResponse(THREE_FILES_AFTER_REMOVAL))
-        } else {
-          resolvePostRemoval(jsonResponse({ detail: 'Temporarily unavailable' }, 503))
+        // Settle manual refresh (#3) first and settle original post-removal (#2) immediately
+        // as #3's JSON body resolves (before React Query flushes #3 into cache) to exercise
+        // the exact microtask gap where the cache still holds pre-removal files.
+        const manualResponse = jsonResponse(MANUAL_REFRESH_PAYLOAD)
+        const originalManualJson = manualResponse.json.bind(manualResponse)
+        manualResponse.json = async () => {
+          const parsed = await originalManualJson()
+          if (postRemovalOutcome === 'post_removal_succeeds') {
+            resolvePostRemoval(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+          } else {
+            resolvePostRemoval(jsonResponse({ detail: 'Temporarily unavailable' }, 503))
+          }
+          return parsed
         }
+        resolveManualRefresh(manualResponse)
 
         await waitFor(() => {
           expect(viewerEvents).toHaveLength(1)
@@ -4245,8 +4255,15 @@ describe('DocumentFilesSection (Library Remove)', () => {
         expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
           MAIN_FILE_ID,
           PDF_SUPPLEMENT_FILE_ID,
+          MANUAL_NEW_FILE_ID,
         ])
         const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+        expect(cached?.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+          THREE_FILES_AFTER_REMOVAL.files[2]!.file_id,
+          MANUAL_NEW_FILE_ID,
+        ])
         expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
           'Manual_Refresh_S1.pdf',
         ])
