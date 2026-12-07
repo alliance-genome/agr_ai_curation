@@ -201,10 +201,10 @@ object_definitions:
         verified_targets:
           - public.allele_reference
           - public.allelegeneassociation
-          - public.allelegeneassociation_informationcontententity
+          - public.allelegeneassociation_reference
         blocked_targets:
           - public.allele_reference
-          - public.allelegeneassociation_informationcontententity
+          - public.allelegeneassociation_reference
       write_behavior:
         status: blocked
         reason: The allele_reference table shape is verified, but this pack only emits pending envelopes because reference IDs and a non-mutating write path are not yet verified for this workflow.
@@ -816,7 +816,7 @@ metadata:
         source_file: model/schema/reference.yaml
     curation_db_grounding:
       verified_with: read_only_curation_db
-      verified_date: "2026-05-10"
+      verified_date: "2026-12-07"
       tables:
         - table: public.allele
           key_columns:
@@ -826,8 +826,10 @@ metadata:
         - table: public.reference
           key_columns:
             - id
-          verified_constraints:
-            - reference_id_fk references public.informationcontententity(id)
+          verified_columns:
+            - id
+            - curie
+            - shortcitation
         - table: public.allele_reference
           key_columns:
             - allele_id
@@ -841,13 +843,13 @@ metadata:
           verified_constraints:
             - allelegeneassociation_aasubject_id_fk references public.allele(id)
             - allelegeneassociation_agaobject_id_fk references public.gene(id)
-        - table: public.allelegeneassociation_informationcontententity
+        - table: public.allelegeneassociation_reference
           key_columns:
             - association_id
             - evidence_id
           verified_constraints:
             - allelegeneassociation_ice_association_id_fk references public.allelegeneassociation(id)
-            - allelegeneassociation_ice_evidence_id_fk references public.informationcontententity(id)
+            - allelegeneassociation_reference_evidence_id_fk references public.reference(id)
       verified_fixture_alleles:
         - primary_external_id: WB:WBVar00000001
         - primary_external_id: WB:WBVar00000002
@@ -857,11 +859,11 @@ metadata:
       verified_targets:
         - public.allele_reference
         - public.allelegeneassociation
-        - public.allelegeneassociation_informationcontententity
+        - public.allelegeneassociation_reference
       blocked_operations:
         - insert public.allele_reference
         - insert public.allelegeneassociation
-        - insert public.allelegeneassociation_informationcontententity
+        - insert public.allelegeneassociation_reference
         - update public.allele
       required_before_write:
         - Resolve source papers to durable public.reference.id values.

@@ -81,9 +81,9 @@ grounds those LinkML targets from verified paper evidence. This is the existing,
 Inspected the live curation DB from the backend container.
 
 **Discovered allele* tables (12):** `allele`, `allele_reference`, `alleleconstructassociation`
-(+`_informationcontententity`), `allelediseaseannotation` (+`_gene`), `allelegeneassociation`
-(+`_informationcontententity`), `allelephenotypeannotation` (+`_gene`), `allelevariantassociation`
-(+`_informationcontententity`).
+(+`_reference`), `allelediseaseannotation` (+`_gene`), `allelegeneassociation`
+(+`_reference`), `allelephenotypeannotation` (+`_gene`), `allelevariantassociation`
+(+`_reference`).
 
 **Identity does NOT live on `allele`.** The `allele` table is narrow: `id, incollection_id,
 isextinct, popularity` only. `curie` is NULL for all 3,674,385 alleles. Real identity is on the
@@ -125,9 +125,9 @@ mobile_element_insertion (9K).
 
 **Association / reference linkage reality (the pack's grounded write targets):**
 `allele_reference (allele_id, references_id)` has 4,813,071 rows; `allelegeneassociation` has
-2,505,989 rows. The domain pack's `curation_db_grounding` (verified 2026-05-10) confirms the FK
+2,505,989 rows. The domain pack's `curation_db_grounding` (verified 2026-12-07) confirms the FK
 shape: `allele_reference` → `allele(id)` + `reference(id)`; `allelegeneassociation` →
-`allele(id)` (subject) + `gene(id)` (object); `allelegeneassociation_informationcontententity`
+`allele(id)` (subject) + `gene(id)` (object); `allelegeneassociation_reference`
 holds evidence. **Writes remain BLOCKED** in this pack (see §3/§6).
 
 Identity resolution against this DB is the job of the `allele_validation` agent at validation time,

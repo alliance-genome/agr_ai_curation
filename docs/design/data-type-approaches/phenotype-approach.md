@@ -125,10 +125,13 @@ evidenceitem_id, crossreference_id, relation_id, dataprovider_id, dataprovidercr
   only enables **WBPhenotype (WB)** and **MP (MGI)** — neither WBPhenotype (no WBPhenotype rows in
   the sampled link table top-15) nor XPO/APO/HP appear as active accepted prefixes. See Open Questions.
 
-**Reference linkage:** `phenotypeannotation.evidenceitem_id` → `informationcontententity.id`; the
-cited reference surfaces as `informationcontententity.curie` = **`AGRKB:101000000675023`** form
-(Alliance-minted AGRKB CURIEs), NOT a bare PMID. (The local `reference` table only has
-`shortcitation, id`; the curie lives on the ICE parent.)
+**Reference linkage:** `phenotypeannotation.evidenceitem_id` → `reference.id`; the
+cited reference surfaces as `reference.curie` = **`AGRKB:101000000675023`** form
+(Alliance-minted AGRKB CURIEs), NOT a bare PMID. (The `reference` table holds
+`id`, `curie`, and `shortcitation` directly; for RGD human phenotype rows that
+previously cited MIM/ORPHA `ExternalDatabaseReference` entries, `v0.53.0.14`
+sets `evidenceitem_id` to the fallback AGRKB reference and preserves the original
+identifier via `phenotypeannotation.crossreference_id`.)
 
 **Evidence/ECO:** confirmed **no** `phenotype…eco` / `phenotypeannotation…evidence` link table
 exists. Phenotype has no ECO evidence-code model in the DB (unlike disease).
@@ -213,8 +216,9 @@ slot this builder migration fills**).
 ## 5. Evidence model
 
 - **No ECO / evidence_codes** on PhenotypeAnnotation (LinkML + DB both confirm). Do not invent an
-  ECO field. Phenotype evidence = (a) the **single supporting reference** (`single_reference`, always
-  present in the DB as an AGRKB CURIE on the ICE parent), plus (b) **record_evidence-verified paper
+  ECO field. Phenotype evidence = (a) the **single supporting reference** (`single_reference`,
+  stored in the DB on `reference` as an AGRKB CURIE via `evidenceitem_id`, plus
+  `crossreference_id` for migrated RGD MIM/ORPHA rows), plus (b) **record_evidence-verified paper
   quotes** captured as the pack's `EvidenceQuote` metadata-only objects + `evidence_record_ids`.
 - The builder finalize path (mirroring gene_expression) requires each finalized candidate to carry
   non-empty `evidence_record_ids` that resolve to active-run `metadata.evidence_records` entries
@@ -317,7 +321,7 @@ mirroring the gene_expression pack tests. The existing
    parity + to keep the existing fixture-based envelope builder untouched.
 
 3. **Reference shape: AGRKB vs PMID.** In the DB the phenotype reference surfaces as an **AGRKB**
-   CURIE on `informationcontententity`, not a bare PMID; the pack's `Reference` object models
+   CURIE on `reference`, not a bare PMID; the pack's `Reference` object models
    `reference_id` (integer) / `title` / `filename` and the reference validator accepts `pmid`/`doi`/
    `curie`. What is the canonical pending-reference identity the builder should stage for a paper
    under extraction — the document's PMID/DOI, an AGRKB curie, or the integer `reference.id`? The

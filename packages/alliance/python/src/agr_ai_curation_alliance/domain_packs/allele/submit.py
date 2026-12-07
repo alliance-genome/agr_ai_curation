@@ -59,12 +59,12 @@ VERIFIED_ALLELE_ASSOCIATION_TARGETS = {
         ),
         "mutates_base_rows": False,
     },
-    "public.allelegeneassociation_informationcontententity": {
+    "public.allelegeneassociation_reference": {
         "operation": "insert",
         "columns": ("association_id", "evidence_id"),
         "constraints": (
             "allelegeneassociation_ice_association_id_fk references public.allelegeneassociation(id)",
-            "allelegeneassociation_ice_evidence_id_fk references public.informationcontententity(id)",
+            "allelegeneassociation_reference_evidence_id_fk references public.reference(id)",
         ),
         "mutates_base_rows": False,
     },
@@ -400,7 +400,7 @@ def _association_submission_operations(
     evidence_ids = [
         evidence_id
         for evidence_id in (
-            _db_id(quote.payload, "information_content_entity_id", "evidence_id", "id")
+            _db_id(quote.payload, "reference_id", "evidence_id", "id")
             for quote in evidence_quotes
         )
         if evidence_id is not None
@@ -412,12 +412,10 @@ def _association_submission_operations(
                 code="alliance.allele.evidence_target_unresolved",
                 message=(
                     "Evidence association submission requires each EvidenceQuote to "
-                    "resolve to public.informationcontententity.id."
+                    "resolve to public.reference.id."
                 ),
                 details={
-                    "target_table": (
-                        "public.allelegeneassociation_informationcontententity"
-                    )
+                    "target_table": "public.allelegeneassociation_reference"
                 },
             )
         )
@@ -431,9 +429,7 @@ def _association_submission_operations(
                     "public.allelegeneassociation.id before evidence rows can be linked."
                 ),
                 details={
-                    "target_table": (
-                        "public.allelegeneassociation_informationcontententity"
-                    )
+                    "target_table": "public.allelegeneassociation_reference"
                 },
             )
         )
@@ -441,7 +437,7 @@ def _association_submission_operations(
         candidate_operations.extend(
             {
                 "operation": "insert",
-                "target_table": "public.allelegeneassociation_informationcontententity",
+                "target_table": "public.allelegeneassociation_reference",
                 "values": {
                     "association_id": association_id,
                     "evidence_id": evidence_id,

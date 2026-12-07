@@ -137,10 +137,10 @@ fixtures:
               verified_targets:
                 - public.allele_reference
                 - public.allelegeneassociation
-                - public.allelegeneassociation_informationcontententity
+                - public.allelegeneassociation_reference
               blocked_targets:
                 - public.allele_reference
-                - public.allelegeneassociation_informationcontententity
+                - public.allelegeneassociation_reference
             write_behavior:
               status: blocked
               reason: Reference materialization and non-mutating allele association writes are not verified for this pack.
@@ -157,11 +157,11 @@ fixtures:
             blocked_targets:
               - public.allele_reference
               - public.allelegeneassociation
-              - public.allelegeneassociation_informationcontententity
+              - public.allelegeneassociation_reference
             verified_targets:
               - public.allele_reference
               - public.allelegeneassociation
-              - public.allelegeneassociation_informationcontententity
+              - public.allelegeneassociation_reference
             mutates_base_rows:
               public.allele: false
               public.gene: false

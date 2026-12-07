@@ -129,7 +129,7 @@ def test_live_db_allele_reference_and_evidence_association_targets(live_db_engin
                 WHERE conrelid IN (
                     'public.allele_reference'::regclass,
                     'public.allelegeneassociation'::regclass,
-                    'public.allelegeneassociation_informationcontententity'::regclass
+                    'public.allelegeneassociation_reference'::regclass
                 )
                 ORDER BY table_name, conname
                 """
@@ -141,13 +141,12 @@ def test_live_db_allele_reference_and_evidence_association_targets(live_db_engin
                 SELECT ar.allele_id,
                        be.primaryexternalid AS allele_primary_external_id,
                        ar.references_id,
-                       ice.curie AS reference_curie
+                       r.curie AS reference_curie
                 FROM public.allele_reference ar
                 JOIN public.allele a ON a.id = ar.allele_id
                 JOIN public.genomicentity ge ON ge.id = a.id
                 JOIN public.biologicalentity be ON be.id = ge.id
                 JOIN public.reference r ON r.id = ar.references_id
-                JOIN public.informationcontententity ice ON ice.id = r.id
                 LIMIT 5
                 """
             )
@@ -155,11 +154,11 @@ def test_live_db_allele_reference_and_evidence_association_targets(live_db_engin
         evidence_rows = conn.execute(
             text(
                 """
-                SELECT agaice.association_id,
-                       agaice.evidence_id,
-                       ice.curie AS evidence_curie
-                FROM public.allelegeneassociation_informationcontententity agaice
-                JOIN public.informationcontententity ice ON ice.id = agaice.evidence_id
+                SELECT agar.association_id,
+                       agar.evidence_id,
+                       r.curie AS evidence_curie
+                FROM public.allelegeneassociation_reference agar
+                JOIN public.reference r ON r.id = agar.evidence_id
                 LIMIT 5
                 """
             )
@@ -173,7 +172,7 @@ def test_live_db_allele_reference_and_evidence_association_targets(live_db_engin
         in constraint_defs
     )
     assert (
-        "FOREIGN KEY (evidence_id) REFERENCES informationcontententity(id)"
+        "FOREIGN KEY (evidence_id) REFERENCES reference(id)"
         in constraint_defs
     )
     assert allele_reference_rows

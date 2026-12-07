@@ -9,9 +9,9 @@
 agr-cognito-py==0.1.0 \
     --hash=sha256:82474fdea443e717970ba114d512c7fc912220d1a56473ecabe67c37c52b2f40 \
     --hash=sha256:9ad30322e0f5558428190152a4b8814bc59fc3c71922b6aca779e101829f514a
-agr-curation-api-client==0.16.0 \
-    --hash=sha256:8166603bbcfc46e89020611497b9adf6d9155f35487db26cb4105647f1d25349 \
-    --hash=sha256:fb7f7d6bf03a8a31147bd241cd8031ca772f35bc8a1eb8fe4671174dd296b55d
+agr-curation-api-client==0.16.1 \
+    --hash=sha256:14f91c0e6f8fddd50f608d829871568361e790605e6f354c22f23f5903a80bfd \
+    --hash=sha256:d52abdd358c4c08e6850ca0fc000bd6ce3e7dc373d9b3be268166005cc7ad0ec
 alabaster==1.0.0 \
     --hash=sha256:c00dca57bca26fa62a6d7d0a9fcce65f3e026e9bfe33e9c538fd3fbb2144fd9e \
     --hash=sha256:fc6786402dc3fcb2de3cabd5fe455a2db534b371124f1f21de8731783dec828b

@@ -2080,7 +2080,7 @@ metadata:
         description: Runtime extractor output validation waits for the phenotype extractor migration to domain envelopes.
   curation_db_grounding:
     verified_with: read_only_curation_db
-    verified_date: "2026-05-09"
+    verified_date: "2026-12-07"
     tables:
       - table: public.phenotypeannotation
         key_columns:
@@ -2091,7 +2091,7 @@ metadata:
           - relation_id
           - dataprovider_id
         verified_constraints:
-          - phenotypeannotation_evidenceitem_id_fk references public.informationcontententity(id)
+          - phenotypeannotation_evidenceitem_id_fk references public.reference(id)
           - phenotypeannotation_relation_id_fk references public.vocabularyterm(id)
           - phenotypeannotation_dataprovider_id_fk references public.organization(id)
       - table: public.genephenotypeannotation
@@ -2170,6 +2170,6 @@ metadata:
       - insert public.phenotypeannotation_ontologyterm
     required_before_export:
       - Resolve phenotype_annotation_subject to exactly one Gene, Allele, or AGM DB row.
-      - Resolve source papers to durable public.reference or public.informationcontententity rows.
+      - Resolve source papers to durable public.reference rows.
       - Validate phenotype term CURIEs against public.ontologyterm.
       - Prove the exporter can create phenotype rows without mutating canonical entity rows.
