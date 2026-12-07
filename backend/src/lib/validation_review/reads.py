@@ -542,31 +542,43 @@ def _unique_row_candidate_pairs(rows, top_candidates, spec):
     if not isinstance(rows, list) or not rows or not isinstance(top_candidates, list) or not top_candidates:
         return []
     aligned = _aligned_candidate_indices(top_candidates, spec)
-    if _rows_align_with_candidates(rows, [candidate for _, candidate in aligned], spec.identity_fields):
+    aligned_candidates = [candidate for _, candidate in aligned]
+    if (all(_candidate_disposition(candidate) is not None for candidate in aligned_candidates)
+            and _rows_align_with_candidates(rows, aligned_candidates, spec.identity_fields)):
         return [(cand_index, row_index) for (cand_index, _), row_index in zip(aligned, range(len(rows)))]
-    cand_edges = {}
-    row_edges = {}
+    cands_by_id = {}
+    for cand_index, candidate in enumerate(top_candidates):
+        if not isinstance(candidate, dict):
+            continue
+        cand_id = _scalar_identity(candidate.get("value"))
+        if cand_id is not None:
+            cands_by_id.setdefault(cand_id, []).append(cand_index)
+    if not cands_by_id:
+        return []
+    row_matches = []
+    cand_degree = {}
     for row_index, row in enumerate(rows):
         identities = _row_identities(row, spec.identity_fields)
         if not identities:
             continue
-        for cand_index, candidate in enumerate(top_candidates):
-            if not isinstance(candidate, dict):
-                continue
-            cand_id = _scalar_identity(candidate.get("value"))
-            if cand_id is not None and cand_id in identities:
-                cand_edges.setdefault(cand_index, []).append(row_index)
-                row_edges.setdefault(row_index, []).append(cand_index)
+        matched_cands = set()
+        for identity in identities:
+            matched_cands.update(cands_by_id.get(identity, ()))
+        if len(matched_cands) == 1:
+            cand_index = next(iter(matched_cands))
+            row_matches.append((cand_index, row_index))
+            cand_degree[cand_index] = cand_degree.get(cand_index, 0) + 1
+        elif len(matched_cands) > 1:
+            for cand_index in matched_cands:
+                cand_degree[cand_index] = cand_degree.get(cand_index, 0) + 2
     return [
         (cand_index, row_index)
-        for row_index, cands in row_edges.items()
-        if len(cands) == 1
-        for cand_index in cands
-        if len(cand_edges.get(cand_index, ())) == 1
+        for cand_index, row_index in row_matches
+        if cand_degree.get(cand_index) == 1
     ]
 
 
-def _extra_rows_for_candidates(result, contract, top_candidates):
+def _extra_rows_for_candidates(result, contract, top_candidates, pairs_by_field):
     if not (contract.candidate_label_fields or contract.candidate_detail_fields) or not top_candidates:
         return [None] * len(top_candidates)
     matched = [None] * len(top_candidates)
@@ -574,7 +586,7 @@ def _extra_rows_for_candidates(result, contract, top_candidates):
         rows = result.get(spec.field_name)
         if not isinstance(rows, list) or not rows:
             continue
-        for cand_index, row_index in _unique_row_candidate_pairs(rows, top_candidates, spec):
+        for cand_index, row_index in pairs_by_field.get(spec.field_name, ()):
             row = rows[row_index]
             if matched[cand_index] is None and isinstance(row, dict):
                 matched[cand_index] = row
@@ -608,10 +620,8 @@ def _chosen_candidate_list_rows(result, rows, spec):
     return chosen or None
 
 
-def _unresolved_list_covered_by_candidates(rows, top_candidates, spec):
-    if not rows or not top_candidates:
-        return False
-    return len(_unique_row_candidate_pairs(rows, top_candidates, spec)) == len(rows)
+def _unresolved_list_covered_by_candidates(rows, pairs):
+    return bool(rows) and len(pairs) == len(rows)
 
 
 def _component_identity_fields(component, spec):
@@ -746,8 +756,13 @@ def _packet_result(result, evidence, *, attempt=None, result_schema=None):
         view["resolved"] = [item for item in resolved if item]
     contract = _packet_contract(result, attempt=attempt, result_schema=result_schema)
     top_candidates = result.get("candidates") or []
+    pairs_by_field = {}
     if result.get("status") != "resolved":
-        extra_rows = _extra_rows_for_candidates(result, contract, top_candidates)
+        pairs_by_field = {
+            spec.field_name: _unique_row_candidate_pairs(result.get(spec.field_name), top_candidates, spec)
+            for spec in contract.candidate_lists
+        }
+        extra_rows = _extra_rows_for_candidates(result, contract, top_candidates, pairs_by_field)
         candidates = [
             _compact_candidate(
                 candidate, evidence,
@@ -788,7 +803,7 @@ def _packet_result(result, evidence, *, attempt=None, result_schema=None):
                 additional[field_name] = evidence.inline(rows)
         else:
             if (spec.duplicates_top_level and view.get("candidates")
-                    and _unresolved_list_covered_by_candidates(rows, top_candidates, spec)):
+                    and _unresolved_list_covered_by_candidates(rows, pairs_by_field.get(field_name, ()))):
                 continue
             additional[field_name] = evidence.inline(rows)
     for field_name, spec in component_specs.items():
