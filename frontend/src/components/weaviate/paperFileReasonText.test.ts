@@ -164,10 +164,10 @@ describe('paperFileReasonText: one table for every code', () => {
 
   it('words listing refusals including Card 34 for uploaded papers and sign-in causes', () => {
     expect(listingRefusalText('not_imported_from_provider', 409, 'ABC')).toBe(
-      'Files from ABC can be added only to papers imported from ABC.',
+      'Files from ABC can be added only to papers imported from or linked to ABC.',
     )
     expect(listingRefusalText('not_imported_from_provider', 409, 'Genome Archive')).toBe(
-      'Files from Genome Archive can be added only to papers imported from Genome Archive.',
+      'Files from Genome Archive can be added only to papers imported from or linked to Genome Archive.',
     )
     expect(listingRefusalText('document_source_curator_token_unavailable', 409, 'P')).toBe('Sign in again to see this paper\'s files in P.')
     expect(listingRefusalText('document_source_curator_token_unavailable', 503, 'P')).toBe('This server cannot reach P just now, so this paper\'s files there cannot be listed.')
@@ -406,9 +406,9 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
       'A file of this paper is still being removed. Try again in a moment.',
     )
     expect(LIBRARY_ADD_TEXT.addingFilesHeading).toBe('Adding files')
-    expect(uploadedPaperFilesText('ABC')).toBe('Files from ABC can be added only to papers imported from ABC.')
+    expect(uploadedPaperFilesText('ABC')).toBe('Files from ABC can be added only to papers imported from or linked to ABC.')
     expect(uploadedPaperFilesText('Genome Archive')).toBe(
-      'Files from Genome Archive can be added only to papers imported from Genome Archive.',
+      'Files from Genome Archive can be added only to papers imported from or linked to Genome Archive.',
     )
     expect(fileNoLongerChoosableText('ABC')).toBe(
       'This file can no longer be chosen: ABC has not converted it and this import will not ask ABC to.',

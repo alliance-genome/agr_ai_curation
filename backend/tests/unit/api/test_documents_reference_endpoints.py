@@ -661,6 +661,7 @@ def test_list_documents_sync_eager_loads_reference_link_and_preserves_origin_pur
         "reference_title": "Matched ABC Title",
         "external_ids": {"pmid": "88888", "doi": "10.1234/abc100"},
         "linked_at": now.isoformat(),
+        "provider_supplement_count": 0,
     }
     # Second SQL execute is the PDFDocument listing query and must attach joinedload(reference_link).
     listing_stmt = executed_statements[1]

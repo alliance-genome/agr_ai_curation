@@ -636,3 +636,102 @@ async def test_deleting_document_cascades_reference_audit_log_and_selectinload_a
             {"id": owner_and_doc.document_id},
         ).scalar_one()
     assert remaining == 0
+
+
+@pytest.mark.asyncio
+async def test_unlink_keeps_provider_supplements_readable_and_removable_and_reports_count(
+    owner_and_doc, wired_provider,
+):
+    from src.lib.document_files.file_removal import removal_check
+    from src.lib.document_files.readable import readable_files_in_session
+    from src.lib.pdf_viewer.files import viewer_file_refs
+    from src.models.sql.pdf_document import (
+        DISPLAY_MODE_TEXT,
+        FILE_ROLE_SUPPLEMENT,
+        FILE_STATUS_READY,
+        PDFDocumentFile,
+    )
+
+    doc_id = owner_and_doc.document_id
+    owner_sub = owner_and_doc.owner_claims["sub"]
+    await documents_api.link_document_reference_endpoint(
+        payload=CurationDocumentReferenceRequest(identifier="PMID:22410001"),
+        request=None,
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
+
+    supplement_id = uuid4()
+    with SessionLocal.begin() as db:
+        doc = db.get(PDFDocument, doc_id)
+        assert doc is not None
+        main_file = doc.main_file
+        main_file.chunk_index_start = 0
+        main_file.chunk_index_end = 2
+        main_file.chunk_count = 3
+        main_file.text_bytes = 500
+        doc.next_chunk_index = 5
+        db.add(
+            PDFDocumentFile(
+                id=supplement_id,
+                document_id=doc_id,
+                role=FILE_ROLE_SUPPLEMENT,
+                display_name="Table_S1.xlsx",
+                status=FILE_STATUS_READY,
+                tab_order=1,
+                display_mode=DISPLAY_MODE_TEXT,
+                file_path=f"{owner_sub}/source_markdown/{supplement_id}.md",
+                file_hash=supplement_id.hex * 2,
+                file_size=256,
+                page_count=None,
+                processed_json_path=f"{owner_sub}/processed_json/{supplement_id}.json",
+                source_markdown_path=f"{owner_sub}/source_markdown/{supplement_id}.md",
+                source_provider_source_file_id="20",
+                source_provider_converted_artifact_id="21",
+                chunk_index_start=3,
+                chunk_index_end=4,
+                chunk_count=2,
+                text_bytes=256,
+            )
+        )
+
+    with SessionLocal() as db:
+        loaded = db.execute(
+            select(PDFDocument)
+            .options(selectinload(PDFDocument.reference_link))
+            .where(PDFDocument.id == doc_id)
+        ).scalar_one()
+        summary = ref_service.build_document_reference_link_summary(loaded)
+        assert summary is not None
+        assert summary["provider_supplement_count"] == 1
+
+    # Unlinking is NOT blocked and does NOT remove attached provider supplements.
+    unlinked = await documents_api.unlink_document_reference_endpoint(
+        document_id=str(doc_id),
+        user=owner_and_doc.owner_claims,
+    )
+    assert unlinked.status.value == "unlinked"
+
+    # Attached supplement remains intact, viewable in mixed tabs, readable by agents, and removable.
+    with SessionLocal() as db:
+        loaded = db.execute(
+            select(PDFDocument)
+            .options(selectinload(PDFDocument.reference_link))
+            .where(PDFDocument.id == doc_id)
+        ).scalar_one()
+        assert loaded.reference_link is None
+        assert loaded.source_provider is None
+        tabs = viewer_file_refs(loaded)
+        assert [(tab.role, tab.display_mode, tab.display_name) for tab in tabs] == [
+            ("main", "local_pdf", loaded.filename),
+            ("supplement", "text", "Table_S1.xlsx"),
+        ]
+        readable = readable_files_in_session(db, str(doc_id), owner_sub)
+        assert [(item.file_id, item.role, item.pages_trusted) for item in readable.files] == [
+            (str(loaded.main_file.id), "main", True),
+            (str(supplement_id), "supplement", False),
+        ]
+
+    check = removal_check(doc_id, owner_and_doc.owner_id, supplement_id)
+    assert check["removable"] is True
+    assert check["error"] is None

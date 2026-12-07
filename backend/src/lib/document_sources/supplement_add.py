@@ -93,6 +93,7 @@ from src.models.sql.pdf_document import (
     PDFDocument,
     PDFDocumentFile,
 )
+from src.schemas.curation_workspace import CurationDocumentReferenceSource
 
 PAPER_STATUS_COMPLETED = "completed"
 _T = TypeVar("_T")
@@ -171,6 +172,7 @@ class _PaperState:
     source_provider_reference_curie: str | None
     live_provider_file_ids: frozenset[str] = frozenset()
     removed_provider_file_ids: frozenset[str] = frozenset()
+    reference_source: CurationDocumentReferenceSource | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,21 +346,29 @@ def _validate_and_filter_prebuilt_listing(
 ) -> tuple[ListedFile, ...]:
     """Verify per-entry provider/reference bindings and caller authorization on a prebuilt listing."""
 
-    assert paper.source_provider_reference_id is not None
-    assert paper.source_provider_reference_curie is not None
     expected_ref_id = paper.source_provider_reference_id
     expected_ref_curie = paper.source_provider_reference_curie
+    assert expected_ref_curie is not None
+    expected_ref_curie_norm = expected_ref_curie.strip().upper()
+    if paper.reference_source is not CurationDocumentReferenceSource.CURATOR_LINK:
+        assert expected_ref_id is not None
 
     def _artifact_bound(artifact: object) -> bool:
         if not isinstance(artifact, SourceArtifact) or artifact.provider != provider_id:
             return False
         artifact_ref_id = (artifact.reference_id or "").strip() or None
         artifact_ref_curie = (artifact.reference_curie or "").strip() or None
+        if expected_ref_id is None:
+            # Curator-linked papers carry only a reference CURIE (never an internal
+            # provider reference_id), so require an explicit matching CURIE binding.
+            if artifact_ref_curie is None or artifact_ref_curie.upper() != expected_ref_curie_norm:
+                return False
+            return True
         if artifact_ref_id is None and artifact_ref_curie is None:
             return False
         if artifact_ref_id is not None and artifact_ref_id != expected_ref_id:
             return False
-        if artifact_ref_curie is not None and artifact_ref_curie != expected_ref_curie:
+        if artifact_ref_curie is not None and artifact_ref_curie.upper() != expected_ref_curie_norm:
             return False
         return True
 
@@ -442,12 +452,22 @@ async def add_files_to_paper_with_listing(
     if not token:
         raise FileListingUnavailable("document_source_curator_token_unavailable")
     paper = await _prepare_paper_for_add(document_id, owner_user_id)
-    if paper.source_provider != provider.provider_id:
+    paper_provider = (paper.source_provider or "").strip().lower()
+    if paper_provider != provider.provider_id.strip().lower():
         raise FileListingUnavailable("not_imported_from_provider")
-    if not paper.source_provider_reference_id or not paper.source_provider_reference_curie:
-        raise FileListingUnavailable("paper_reference_incomplete")
-    if listing.reference_id != paper.source_provider_reference_id:
-        raise FileListingUnavailable("paper_reference_mismatch")
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        if not paper.source_provider_reference_curie:
+            raise FileListingUnavailable("paper_reference_incomplete")
+        if (
+            (listing.reference_curie or "").strip().upper()
+            != paper.source_provider_reference_curie.strip().upper()
+        ):
+            raise FileListingUnavailable("paper_reference_mismatch")
+    else:
+        if not paper.source_provider_reference_id or not paper.source_provider_reference_curie:
+            raise FileListingUnavailable("paper_reference_incomplete")
+        if listing.reference_id != paper.source_provider_reference_id:
+            raise FileListingUnavailable("paper_reference_mismatch")
     authorized_files = _validate_and_filter_prebuilt_listing(
         listing,
         provider_id=provider.provider_id,
@@ -1355,7 +1375,9 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
     from src.services.document_access import require_owned_document
 
     with SessionLocal() as session:
-        paper: PDFDocument = require_owned_document(session, document_id, owner_user_id)
+        paper: PDFDocument = require_owned_document(
+            session, document_id, owner_user_id, include_reference_link=True,
+        )
         subject = session.scalar(select(User.auth_sub).where(User.id == owner_user_id))
         if not subject:
             raise SupplementAddError("owner_without_subject")
@@ -1387,6 +1409,14 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
             for identifier in (row.source_provider_source_file_id, row.source_provider_pdf_artifact_id)
             if identifier
         )
+        from src.lib.document_sources.file_listing_service import resolve_paper_provider_reference
+
+        (
+            resolved_provider,
+            resolved_reference_id,
+            resolved_reference_curie,
+            resolved_reference_source,
+        ) = resolve_paper_provider_reference(paper)
         return _PaperState(
             owner_subject=subject,
             status=paper.status,
@@ -1394,11 +1424,12 @@ def _paper_state(document_id: UUID, owner_user_id: int) -> _PaperState:
             ready_text_bytes=ready_bytes,
             next_tab_order=max((row.tab_order for row in paper.files), default=-1) + 1,
             leftovers=leftovers,
-            source_provider=paper.source_provider,
-            source_provider_reference_id=paper.source_provider_reference_id,
-            source_provider_reference_curie=paper.source_provider_reference_curie,
+            source_provider=resolved_provider,
+            source_provider_reference_id=resolved_reference_id,
+            source_provider_reference_curie=resolved_reference_curie,
             live_provider_file_ids=live_provider_file_ids,
             removed_provider_file_ids=removed_provider_file_ids,
+            reference_source=resolved_reference_source,
         )
 
 

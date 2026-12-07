@@ -33,6 +33,7 @@ export interface DocumentReferenceTarget {
   filename?: string | null
   reference_curie?: string | null
   reference_source?: CurationDocumentReferenceSource | null
+  provider_supplement_count?: number | null
 }
 
 export interface DocumentReferenceActions {
@@ -285,6 +286,13 @@ export default function DocumentReferenceControl({
   const shortLabel = resolveProviderShortLabelFromMetadata(presentation)
   const reference = document.reference_curie ?? null
   const isImported = document.reference_source === 'imported'
+  const rawProviderSupplementCount = document.provider_supplement_count
+  const providerSupplementCount =
+    typeof rawProviderSupplementCount === 'number'
+    && Number.isInteger(rawProviderSupplementCount)
+    && rawProviderSupplementCount > 0
+      ? rawProviderSupplementCount
+      : 0
   const canChange = importEnabled && !isImported
   const refreshFailureMessage =
     refreshFailureReason === 'saved'
@@ -387,6 +395,13 @@ export default function DocumentReferenceControl({
             <DialogContentText variant="body2">
               This removes the link to {reference}. The curated records stay as they are.
             </DialogContentText>
+            {providerSupplementCount > 0 ? (
+              <Alert severity="warning" data-testid="unlink-provider-supplements-warning">
+                {providerSupplementCount === 1
+                  ? `1 supplemental file from ${label} is attached to this paper. It will stay on this paper after unlinking unless you remove it manually.`
+                  : `${providerSupplementCount.toLocaleString('en-US')} supplemental files from ${label} are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.`}
+              </Alert>
+            ) : null}
             {unlinkError ? <Alert severity="warning">{unlinkError}</Alert> : null}
           </Stack>
         </DialogContent>
@@ -399,6 +414,7 @@ export default function DocumentReferenceControl({
             Cancel
           </Button>
           <Button
+            color={providerSupplementCount > 0 ? 'warning' : 'primary'}
             disabled={isUnlinking}
             onClick={() => void handleUnlink()}
             sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}

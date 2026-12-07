@@ -33,7 +33,7 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 2. Click **View Details** on a paper to open its details dialog. The **Files** section lists files already in the paper along with other files available from your configured literature source.
 3. Tick any converted supplements you want to include and click **Add 1 file** (or **Add {n} files**).
    - Adding from the Library only offers files that your literature source has already converted; use **Refresh details** in the dialog header to check again later.
-   - Adding converted supplements from your literature source applies to papers imported from that source (for manually uploaded PDFs, use **Upload file** below). Adding or removing is paused while an import or add job is running on the paper.
+   - Adding converted supplements from your literature source applies to papers imported from or linked to that source (your uploaded PDF stays private in AI Curation as the main paper and is never pushed to your literature source; for unlinked uploaded PDFs, link the paper under **Source** or use **Upload file** below). Adding or removing is paused while an import or add job is running on the paper.
 4. When the files finish adding while the details dialog is open, the paper's file list, the Library **Source & Files** count, and any open PDF viewer for that paper refresh automatically. If you close the details dialog before the job finishes, reopen it later to check the result.
 
 ### Upload a supplemental file from your computer
@@ -120,7 +120,7 @@ To link an unmatched uploaded PDF:
 2. In **Link to ABC Literature**, enter the paper’s PMID or AGRKB ID in **Identifier**, using the examples below the field. Select **Find**.
 3. At **Is this the same paper?**, compare the title and filename under **This document** with the title, reference, and external IDs under **Found in ABC Literature**. If they match, select **Link this paper** to save the link. If they differ, enter another identifier and select **Find** again, or select **Cancel** to leave without saving.
 
-To remove a link added by a curator, open **Documents → Library → View Details → Source** (or the paper’s review session header) and select **Unlink**. At **Unlink this paper?**, check the reference and select **Unlink this paper** to confirm. This removes only the link; curated records stay as they are, and the change is recorded in the audit log and any review session action logs for that paper.
+To remove a link added by a curator, open **Documents → Library → View Details → Source** (or the paper’s review session header) and select **Unlink**. At **Unlink this paper?**, check the reference and select **Unlink this paper** to confirm. This removes only the link; curated records stay as they are, and the change is recorded in the audit log and any review session action logs for that paper. If supplemental files from ABC are attached to the paper, the confirmation dialog shows a warning and those supplements stay on the paper unless you remove them manually in **Files**.
 
 **Messages you may see**
 

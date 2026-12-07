@@ -6,6 +6,7 @@ import type { CurationDocumentRef } from '@/features/curation/types'
 import { ApiHttpError, type DocumentSourceProviderMetadata } from '@/services/weaviate'
 import DocumentReferenceControl, {
   type DocumentReferenceActions,
+  type DocumentReferenceTarget,
 } from './DocumentReferenceControl'
 
 const presentation: DocumentSourceProviderMetadata = {
@@ -15,7 +16,9 @@ const presentation: DocumentSourceProviderMetadata = {
   identifierExamples: ['PMID:123'],
 }
 
-function document(overrides: Partial<CurationDocumentRef> = {}): CurationDocumentRef {
+function document(
+  overrides: Partial<CurationDocumentRef & DocumentReferenceTarget> = {},
+): CurationDocumentRef & DocumentReferenceTarget {
   return { document_id: 'doc-1', title: 'My uploaded paper', filename: 'upload.pdf', ...overrides }
 }
 
@@ -26,7 +29,7 @@ const mockActions = {
 }
 
 function renderControl(
-  overrides: Partial<CurationDocumentRef> = {},
+  overrides: Partial<CurationDocumentRef & DocumentReferenceTarget> = {},
   importEnabled = true,
   extraProps: {
     actions?: DocumentReferenceActions
@@ -202,10 +205,47 @@ describe('DocumentReferenceControl', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
     expect(mockActions.unlink).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('unlink-provider-supplements-warning')).not.toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink this paper' }))
 
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
     expect(mockActions.unlink).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a warning and still allows unlinking when provider supplements are attached', async () => {
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl({
+      reference_curie: 'SOURCE:2',
+      reference_source: 'curator_link',
+      provider_supplement_count: 1,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '1 supplemental file from Fixture Source is attached to this paper. It will stay on this paper after unlinking unless you remove it manually.',
+    )
+
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(mockActions.unlink).toHaveBeenCalledTimes(1)
+  })
+
+  it('pluralizes the unlink warning when multiple provider supplements are attached', async () => {
+    renderControl({
+      reference_curie: 'SOURCE:2',
+      reference_source: 'curator_link',
+      provider_supplement_count: 3,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '3 supplemental files from Fixture Source are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.',
+    )
   })
 
   it('locks the identifier during Find and links the identifier that was found', async () => {

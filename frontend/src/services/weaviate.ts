@@ -165,6 +165,7 @@ interface RawDocumentReferenceLinkSummary {
   reference_title?: string | null;
   external_ids?: Record<string, string | string[]> | null;
   linked_at?: string | null;
+  provider_supplement_count?: number | null;
 }
 
 interface RawDocumentListItem {
@@ -240,6 +241,7 @@ export interface DocumentReferenceLinkSummary {
   referenceTitle: string | null;
   externalIds: Record<string, string | string[]> | null;
   linkedAt: string | null;
+  providerSupplementCount: number;
 }
 
 export interface DocumentSourceProvenance {
@@ -788,6 +790,10 @@ export const normalizeDocumentReferenceLink = (
     return null;
   }
 
+  const rawCount = raw.provider_supplement_count;
+  const providerSupplementCount =
+    typeof rawCount === 'number' && Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+
   return {
     provider,
     referenceCurie,
@@ -795,6 +801,7 @@ export const normalizeDocumentReferenceLink = (
     referenceTitle: toStringOrNull(raw.reference_title),
     externalIds: toExternalIdsOrNull(raw.external_ids),
     linkedAt: toStringOrNull(raw.linked_at),
+    providerSupplementCount,
   };
 };
 

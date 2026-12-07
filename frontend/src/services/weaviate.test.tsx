@@ -1136,6 +1136,7 @@ describe('weaviate service', () => {
             reference_title: 'Canonical Paper Title',
             external_ids: { pmid: '23970418', doi: '10.1234/example' },
             linked_at: '2026-12-03T12:00:00Z',
+            provider_supplement_count: 2,
           },
         }],
         total: 1,
@@ -1150,6 +1151,7 @@ describe('weaviate service', () => {
         referenceTitle: 'Canonical Paper Title',
         externalIds: { pmid: '23970418', doi: '10.1234/example' },
         linkedAt: '2026-12-03T12:00:00Z',
+        providerSupplementCount: 2,
       });
     });
   });

@@ -379,10 +379,12 @@ export interface DocumentFilesSectionProps {
   documentId: string
   /** Optional display title/filename for dialog context when uploading supplemental files. */
   documentTitle?: string | null
-  /** The provider's display label when the paper was imported from one; null for an upload. */
+  /** The provider's display label when the paper is imported from or linked to one; null otherwise. */
   providerLabel: string | null
   /** The provider's short label when configured (e.g. `providerMetadata.shortLabel`); falls back to `providerLabel`. */
   providerShortLabel?: string | null
+  /** Optional reference identifier (e.g. CURIE) to reset provider listing state if a paper is re-linked. */
+  providerReferenceKey?: string | null
   /** Optional override for the server's configured provider short label on uploaded papers (Card 34). */
   configuredProviderShortLabel?: string | null
   /** The paper's processing status; Library Add fails closed unless explicitly `completed`. */
@@ -2032,6 +2034,7 @@ export default function DocumentFilesSection({
   documentTitle,
   providerLabel,
   providerShortLabel,
+  providerReferenceKey,
   configuredProviderShortLabel,
   processingStatus,
   open,
@@ -2817,7 +2820,7 @@ export default function DocumentFilesSection({
         ) : null}
         {providerLabel ? (
           <ProviderFilesPart
-            key={documentId}
+            key={`${documentId}:${providerReferenceKey ?? ''}`}
             documentId={documentId}
             provider={providerLabel}
             providerShortLabel={providerShortLabel}

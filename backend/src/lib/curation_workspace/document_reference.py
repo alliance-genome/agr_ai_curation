@@ -44,6 +44,9 @@ from src.models.sql.pdf_document import (
     DOCUMENT_REFERENCE_AUDIT_ACTION_UNLINKED,
     DocumentReferenceAuditLog,
     DocumentReferenceLink,
+    FILE_ROLE_SUPPLEMENT,
+    FILE_STATUS_FAILED,
+    FILE_STATUS_REMOVED,
     PDFDocument,
 )
 from src.models.sql.user import User
@@ -96,6 +99,26 @@ def effective_document_reference(document: Any) -> EffectiveDocumentReference | 
     return None
 
 
+def provider_supplement_count(document: Any) -> int:
+    """Count live provider-sourced supplemental files attached to a document."""
+
+    files = getattr(document, "files", None) or ()
+    return sum(
+        1
+        for file_row in files
+        if getattr(file_row, "role", None) == FILE_ROLE_SUPPLEMENT
+        and getattr(file_row, "status", None) not in (FILE_STATUS_REMOVED, FILE_STATUS_FAILED)
+        and any(
+            getattr(file_row, field, None)
+            for field in (
+                "source_provider_source_file_id",
+                "source_provider_converted_artifact_id",
+                "source_provider_pdf_artifact_id",
+            )
+        )
+    )
+
+
 def build_document_reference_link_summary(document: Any) -> dict[str, Any] | None:
     """Serialize a document's curator-managed reference link for Documents API responses."""
 
@@ -112,6 +135,7 @@ def build_document_reference_link_summary(document: Any) -> dict[str, Any] | Non
         "linked_at": (
             linked_at.isoformat() if isinstance(linked_at, datetime) else linked_at
         ),
+        "provider_supplement_count": provider_supplement_count(document),
     }
 
 
@@ -600,6 +624,7 @@ __all__ = [
     "find_document_reference",
     "link_document_reference",
     "link_owned_document_reference",
+    "provider_supplement_count",
     "require_document_can_be_linked",
     "require_owned_document_can_be_linked",
     "unlink_document_reference",

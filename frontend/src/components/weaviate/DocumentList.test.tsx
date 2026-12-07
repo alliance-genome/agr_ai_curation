@@ -421,6 +421,7 @@ describe('DocumentList', () => {
             referenceTitle: 'Linked Uploaded Paper',
             externalIds: { pmid: '31415926', doi: '10.1234/linked' },
             linkedAt: '2026-12-03T12:00:00Z',
+            providerSupplementCount: 0,
           },
         }),
         createTestDocument({

@@ -243,6 +243,7 @@ export interface CurationDocumentRef {
 export interface CurationSessionDocumentRef extends CurationDocumentRef {
   files: ViewerFile[]
   reference_title?: string | null
+  provider_supplement_count?: number | null
 }
 
 export type CurationDocumentReferenceSource = 'imported' | 'curator_link'

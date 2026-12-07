@@ -89,6 +89,10 @@ import { resolveHydratedCandidateId } from '@/features/curation/workspace/useSes
 import DocumentReferenceControl, {
   type DocumentReferenceActions,
 } from '@/features/curation/workspace/DocumentReferenceControl'
+import {
+  paperSourceFilesQueryKey,
+  paperUploadOptionsQueryKey,
+} from '@/components/weaviate/DocumentFilesSection'
 import WorkspaceHeader from '@/features/curation/workspace/WorkspaceHeader'
 import WorkspaceNoticeStrip, {
   type WorkspaceNoticeItem,
@@ -779,6 +783,11 @@ function CurationWorkspacePageContent({
       queryClient.invalidateQueries({ queryKey: ['curation-session-list'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
+      queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(workspaceDocument.document_id) }),
+      queryClient.invalidateQueries({
+        queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id),
+        refetchType: 'none',
+      }),
     ])
     const results = await Promise.allSettled([
       invalidationsPromise,
@@ -834,6 +843,7 @@ function CurationWorkspacePageContent({
                 reference_curie: refreshedDoc.reference_curie,
                 reference_source: refreshedDoc.reference_source,
                 reference_title: refreshedDoc.reference_title,
+                provider_supplement_count: refreshedDoc.provider_supplement_count,
               },
             },
           }))

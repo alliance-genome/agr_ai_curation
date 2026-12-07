@@ -660,6 +660,85 @@ async def test_a_reference_that_resolves_to_another_id_is_refused(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_curator_linked_upload_lists_by_curie_and_rejects_merged_curie_mismatch(monkeypatch):
+    from src.schemas.curation_workspace import CurationDocumentReferenceSource
+
+    captured = {}
+    linked_paper = file_listing_service._PaperSource(
+        provider="made_up_provider",
+        reference_id=None,
+        reference_curie="MADEUP:55",
+        file_ids=("20",),
+        provider_observations={},
+        reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+    )
+    monkeypatch.setattr(file_listing_service, "_paper_lookup", lambda *_: linked_paper)
+
+    async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
+                     owner_user_id, expected_reference_id=None, expected_reference_curie=None,
+                     caller_reports_download_outages=False, conversion_result=None):
+        captured.update(
+            lookup=lookup,
+            files=files_in_paper,
+            expected_id=expected_reference_id,
+            expected_curie=expected_reference_curie,
+            route=route,
+        )
+        return EMPTY
+
+    monkeypatch.setattr(file_listing_service, "_list", listed)
+    await file_listing_service.list_files_for_paper(
+        uuid4(), owner_user_id=7, provider=_Provider(), context=_context(),
+    )
+    assert captured == {
+        "lookup": "MADEUP:55",
+        "files": ("20",),
+        "expected_id": None,
+        "expected_curie": "MADEUP:55",
+        "route": ListingRoute.PAPER,
+    }
+
+    # Missing CURIE on a curator link fails closed as paper_reference_incomplete.
+    incomplete_link = file_listing_service._PaperSource(
+        provider="made_up_provider",
+        reference_id=None,
+        reference_curie=None,
+        file_ids=(),
+        provider_observations={},
+        reference_source=CurationDocumentReferenceSource.CURATOR_LINK,
+    )
+    monkeypatch.setattr(file_listing_service, "_paper_lookup", lambda *_: incomplete_link)
+    with pytest.raises(FileListingUnavailable) as incomplete:
+        await file_listing_service.list_files_for_paper(
+            uuid4(), owner_user_id=7, provider=_Provider(), context=_context(),
+        )
+    assert incomplete.value.code == "paper_reference_incomplete"
+
+    # A merged/redirected CURIE on resolve fails closed with paper_reference_mismatch.
+    monkeypatch.undo()
+
+    class MergedCurieProvider(_Provider):
+        async def resolve_reference(self, identifier, *, request_bearer_token=None):
+            return SourceReference(provider="made_up_provider", reference_id="99", reference_curie="MADEUP:99")
+
+        async def list_artifacts(self, *_args, **_kwargs):  # pragma: no cover - must not be reached
+            raise AssertionError("merged reference's files were listed")
+
+    with pytest.raises(FileListingUnavailable) as merged:
+        await file_listing_service._list(
+            MergedCurieProvider(),
+            "MADEUP:55",
+            _context(),
+            (),
+            route=ListingRoute.PAPER,
+            provider_observations={},
+            owner_user_id=7,
+            expected_reference_curie="MADEUP:55",
+        )
+    assert merged.value.code == "paper_reference_mismatch"
+
+
+@pytest.mark.asyncio
 async def test_no_curator_token_means_no_listing():
     provider = SimpleNamespace(provider_id="made_up_provider")
     with pytest.raises(FileListingUnavailable) as raised:

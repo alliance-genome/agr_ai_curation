@@ -10,6 +10,7 @@ from src.lib.curation_workspace.document_reference import (
     _has_imported_reference,
     build_document_reference_link_summary,
     effective_document_reference,
+    provider_supplement_count,
 )
 from src.lib.curation_workspace.session_serializers import _document_ref, _session_document_ref
 from src.schemas.curation_workspace import CurationDocumentReferenceSource
@@ -123,7 +124,81 @@ def test_build_document_reference_link_summary_sanitizes_external_ids():
         "reference_title": "Example Paper",
         "external_ids": {"pmid": "12345678", "doi": "10.1000/example"},
         "linked_at": linked_at.isoformat(),
+        "provider_supplement_count": 0,
     }
+
+
+def test_provider_supplement_count_counts_only_live_provider_supplements():
+    doc = _document(linked_curie="AGR:AGR-Reference-000003")
+    doc.files.extend([
+        SimpleNamespace(
+            id=uuid4(),
+            role="supplement",
+            status="ready",
+            display_name="abc-table.xlsx",
+            display_mode="text",
+            page_count=None,
+            tab_order=1,
+            source_provider_source_file_id="20",
+            source_provider_converted_artifact_id="21",
+            source_provider_pdf_artifact_id=None,
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            role="supplement",
+            status="pending",
+            display_name="abc-pdf.pdf",
+            display_mode="local_pdf",
+            page_count=2,
+            tab_order=2,
+            source_provider_source_file_id="30",
+            source_provider_converted_artifact_id="31",
+            source_provider_pdf_artifact_id="30",
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            role="supplement",
+            status="ready",
+            display_name="local-only.csv",
+            display_mode="text",
+            page_count=None,
+            tab_order=3,
+            source_provider_source_file_id=None,
+            source_provider_converted_artifact_id=None,
+            source_provider_pdf_artifact_id=None,
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            role="supplement",
+            status="failed",
+            display_name="failed-abc.xlsx",
+            display_mode="text",
+            page_count=None,
+            tab_order=4,
+            source_provider_source_file_id="40",
+            source_provider_converted_artifact_id="41",
+            source_provider_pdf_artifact_id=None,
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            role="supplement",
+            status="removed",
+            display_name="removed-abc.xlsx",
+            display_mode="text",
+            page_count=None,
+            tab_order=5,
+            source_provider_source_file_id="50",
+            source_provider_converted_artifact_id="51",
+            source_provider_pdf_artifact_id=None,
+        ),
+    ])
+
+    assert provider_supplement_count(doc) == 2
+    assert build_document_reference_link_summary(doc)["provider_supplement_count"] == 2
+    session_ref = _session_document_ref(doc)
+    assert session_ref.provider_supplement_count == 2
+    # Main uploaded file remains non-imported even with provider supplements attached.
+    assert _has_imported_reference(doc) is False
 
 
 def test_session_document_ref_falls_back_to_reference_link_external_ids_and_clears_on_unlink():

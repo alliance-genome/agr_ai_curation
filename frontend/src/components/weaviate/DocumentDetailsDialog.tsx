@@ -280,7 +280,33 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
   }, [isImportedDocument, providerConfigQuery.data?.presentation, sourceProvenance]);
 
   const providerMatchesLink =
-    !referenceLink || providerConfigQuery.data?.provider === referenceLink.provider;
+    !referenceLink
+    || providerConfigQuery.data?.provider?.trim().toLowerCase() === referenceLink.provider.trim().toLowerCase();
+  const linkedProviderActive = Boolean(
+    !isImportedDocument
+    && referenceLink
+    && providerConfigQuery.data?.importEnabled === true
+    && providerMatchesLink,
+  );
+  const filesProviderLabel = isImportedDocument
+    ? listedProviderLabel(sourceProvenance)
+    : linkedProviderActive
+      ? (providerConfigQuery.data?.presentation?.displayLabel?.trim() || null)
+      : null;
+  const filesProviderShortLabel = isImportedDocument
+    ? resolveSupplementProviderShortLabel(sourceProvenance)
+    : linkedProviderActive
+      ? (
+          providerConfigQuery.data?.presentation?.shortLabel?.trim()
+          || providerConfigQuery.data?.presentation?.displayLabel?.trim()
+          || null
+        )
+      : null;
+  const filesProviderReferenceKey = isImportedDocument
+    ? (sourceProvenance?.referenceCurie ?? null)
+    : linkedProviderActive
+      ? (referenceLink?.referenceCurie ?? null)
+      : null;
   const referenceShortLabel = isImportedDocument
     ? (sourceProvenance?.providerMetadata?.shortLabel?.trim() || null)
     : (providerMatchesLink ? (providerConfigQuery.data?.presentation?.shortLabel?.trim() || null) : null);
@@ -297,6 +323,7 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       : referenceLink
         ? 'curator_link'
         : null,
+    provider_supplement_count: referenceLink?.providerSupplementCount ?? 0,
   }), [
     details?.document.filename,
     details?.document.title,
@@ -336,6 +363,10 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
       queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(documentId) }),
+      queryClient.invalidateQueries({
+        queryKey: paperSourceFilesQueryKey(documentId),
+        refetchType: 'none',
+      }),
     ]);
 
     const results = await Promise.allSettled([
@@ -366,6 +397,10 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       });
       void queryClient.invalidateQueries({
         queryKey: paperUploadOptionsQueryKey(documentId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: paperSourceFilesQueryKey(documentId),
+        refetchType: 'none',
       });
       void refetch();
     });
@@ -556,8 +591,9 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
                     <DocumentFilesSection
                       documentId={documentId}
                       documentTitle={details.document.title || details.document.filename}
-                      providerLabel={listedProviderLabel(sourceProvenance)}
-                      providerShortLabel={resolveSupplementProviderShortLabel(sourceProvenance)}
+                      providerLabel={filesProviderLabel}
+                      providerShortLabel={filesProviderShortLabel}
+                      providerReferenceKey={filesProviderReferenceKey}
                       processingStatus={processingStatusCurrent}
                       open={open}
                       onFilesChanged={handleFilesChanged}

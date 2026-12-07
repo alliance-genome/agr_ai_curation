@@ -1946,7 +1946,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     const first = renderSection({ providerLabel: null })
 
     await screen.findByRole('list', { name: 'Files in this paper' })
-    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from or linked to ABC.')).toBeInTheDocument()
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain(SOURCE_FILES_URL)
     expect(screen.queryByText(/Also in/)).not.toBeInTheDocument()
     first.unmount()
@@ -1960,7 +1960,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
       },
     })
     const second = renderSection({ providerLabel: null })
-    expect(await screen.findByText('Files from GA can be added only to papers imported from GA.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from GA can be added only to papers imported from or linked to GA.')).toBeInTheDocument()
     expect(screen.queryByText(/ABC/)).not.toBeInTheDocument()
     second.unmount()
 
@@ -1975,7 +1975,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     renderSection({ providerLabel: null })
     await screen.findByRole('list', { name: 'Files in this paper' })
     await waitFor(() => {
-      expect(screen.queryByText(/can be added only to papers imported from/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/can be added only to papers imported from or linked to/)).not.toBeInTheDocument()
     })
   })
 
@@ -1985,7 +1985,7 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     })
     renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
 
-    expect(await screen.findByText('Files from ABC can be added only to papers imported from ABC.')).toBeInTheDocument()
+    expect(await screen.findByText('Files from ABC can be added only to papers imported from or linked to ABC.')).toBeInTheDocument()
   })
 
   it.each([

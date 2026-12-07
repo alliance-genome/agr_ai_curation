@@ -11,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from src.lib.curation_workspace.document_reference import effective_document_reference
 from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileAssessment
 from src.lib.document_sources.file_assessment_store import store_assessment, stored_assessment
@@ -38,6 +39,7 @@ from src.lib.document_sources.models import (
 from src.models.sql.database import SessionLocal
 from src.models.sql.pdf_document import FILE_STATUS_FAILED, FILE_STATUS_REMOVED, PDFDocument
 from src.models.sql.pdf_processing_job import PdfProcessingJob
+from src.schemas.curation_workspace import CurationDocumentReferenceSource
 
 
 class FileListingUnavailable(RuntimeError):
@@ -146,6 +148,7 @@ async def _list_resolved(
     provider_observations: Mapping[str, ProviderObservation],
     find_paper_in_library: Callable[[ReferenceImportDecision], Awaitable[str | None]] | None,
     expected_reference_id: str | None = None,
+    expected_reference_curie: str | None = None,
     artifacts: Sequence[SourceArtifact] | None = None,
     conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
@@ -161,6 +164,12 @@ async def _list_resolved(
     if expected_reference_id is not None and reference.reference_id != expected_reference_id:
         # The stored reference no longer resolves to the paper's own reference: never
         # list (or let an import take) another reference's files.
+        raise FileListingUnavailable("paper_reference_mismatch")
+    if expected_reference_curie is not None and (
+        (reference.reference_curie or "").strip().upper() != expected_reference_curie.strip().upper()
+    ):
+        # A curator-linked reference no longer resolves to its linked CURIE (for example,
+        # merged into another entry): never list another reference's files.
         raise FileListingUnavailable("paper_reference_mismatch")
     load, save = _stores(provider.provider_id)
     return await list_reference_files(
@@ -194,6 +203,7 @@ async def _list(
     provider_observations: Mapping[str, ProviderObservation],
     owner_user_id: int,
     expected_reference_id: str | None = None,
+    expected_reference_curie: str | None = None,
     conversion_result: SourceConversionResult | None = None,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
@@ -213,6 +223,7 @@ async def _list(
             _library_lookup(provider.provider_id, owner_user_id) if route is ListingRoute.IDENTIFIER else None
         ),
         expected_reference_id=expected_reference_id,
+        expected_reference_curie=expected_reference_curie,
         conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
     )
@@ -282,13 +293,51 @@ class _PaperSource:
     reference_curie: str | None
     file_ids: tuple[str, ...]
     provider_observations: dict[str, ProviderObservation]
+    reference_source: CurationDocumentReferenceSource | None = None
+
+
+def resolve_paper_provider_reference(
+    paper: PDFDocument,
+) -> tuple[str | None, str | None, str | None, CurationDocumentReferenceSource | None]:
+    """Return ``(provider, reference_id, reference_curie, reference_source)`` for a paper.
+
+    Uses ``effective_document_reference`` so both provider-imported papers and
+    curator-linked uploaded PDFs resolve their upstream provider reference while
+    keeping the uploaded paper's ``source_provider_*`` columns untouched.
+    """
+
+    effective_ref = effective_document_reference(paper)
+    if paper.source_provider is not None or (
+        effective_ref is not None
+        and effective_ref.source is CurationDocumentReferenceSource.IMPORTED
+    ):
+        return (
+            paper.source_provider,
+            paper.source_provider_reference_id,
+            paper.source_provider_reference_curie,
+            CurationDocumentReferenceSource.IMPORTED,
+        )
+    if (
+        effective_ref is not None
+        and effective_ref.source is CurationDocumentReferenceSource.CURATOR_LINK
+        and paper.reference_link is not None
+    ):
+        return (
+            paper.reference_link.provider,
+            None,
+            effective_ref.curie,
+            CurationDocumentReferenceSource.CURATOR_LINK,
+        )
+    return None, None, None, None
 
 
 def _paper_lookup(document_id: UUID, owner_user_id: int) -> _PaperSource:
     from src.services.document_access import require_owned_document
 
     with SessionLocal() as session:
-        paper: PDFDocument = require_owned_document(session, document_id, owner_user_id)
+        paper: PDFDocument = require_owned_document(
+            session, document_id, owner_user_id, include_reference_link=True,
+        )
         # Files being removed and failed leftovers from a dead add are not live in the
         # paper: a removed file answers ``file_removal_unfinished`` until its row is gone
         # (``start_supplement_add``), and a failed leftover is cleared before the next add.
@@ -305,13 +354,38 @@ def _paper_lookup(document_id: UUID, owner_user_id: int) -> _PaperSource:
             .where(PdfProcessingJob.document_id == document_id, PdfProcessingJob.user_id == owner_user_id)
             .order_by(PdfProcessingJob.created_at.desc(), PdfProcessingJob.id.desc())
         ).scalars()
+        (
+            resolved_provider,
+            resolved_reference_id,
+            resolved_reference_curie,
+            resolved_reference_source,
+        ) = resolve_paper_provider_reference(paper)
         return _PaperSource(
-            provider=paper.source_provider,
-            reference_id=paper.source_provider_reference_id,
-            reference_curie=paper.source_provider_reference_curie,
+            provider=resolved_provider,
+            reference_id=resolved_reference_id,
+            reference_curie=resolved_reference_curie,
             file_ids=file_ids,
             provider_observations=provider_observations_from_jobs(job_metadata),
+            reference_source=resolved_reference_source,
         )
+
+
+def _validate_paper_provider_reference(
+    paper: _PaperSource,
+    provider_id: str,
+) -> tuple[str, str | None, str | None]:
+    """Validate that a paper belongs to ``provider_id`` and return lookup + mismatch guards."""
+
+    paper_provider = (paper.provider or "").strip().lower()
+    if paper_provider != provider_id.strip().lower():
+        raise FileListingUnavailable("not_imported_from_provider")
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        if not paper.reference_curie:
+            raise FileListingUnavailable("paper_reference_incomplete")
+        return paper.reference_curie, None, paper.reference_curie
+    if not paper.reference_id or not paper.reference_curie:
+        raise FileListingUnavailable("paper_reference_incomplete")
+    return paper.reference_curie, paper.reference_id, None
 
 
 async def list_files_for_paper(
@@ -323,27 +397,31 @@ async def list_files_for_paper(
     conversion_result: SourceConversionResult | None = None,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
-    """List an imported paper's provider files; only papers imported from the provider have them.
+    """List an imported or curator-linked paper's provider files.
 
-    An uploaded paper, including one linked to its reference
-    (``pdf_document_reference_links``), has no provider file list in this release.
-    The paper is resolved by its stored reference CURIE, the provider's own id, and
-    must come back as the stored reference id. A stored reference id is never looked
-    up as an identifier: a provider may read a bare number as another kind of id
-    (ABC reads it as a PMID).
+    An unlinked uploaded paper (or one linked to a different provider) has no
+    provider file list. Imported papers are verified against their stored
+    provider ``reference_id``; curator-linked uploaded papers
+    (``pdf_document_reference_links``) keep their local PDF as the main file
+    and verify that the linked ``reference_curie`` still resolves to itself.
+    A stored reference id is never looked up as an identifier: a provider may
+    read a bare number as another kind of id (ABC reads it as a PMID).
     """
 
     paper = await asyncio.to_thread(_paper_lookup, document_id, owner_user_id)
-    if paper.provider != provider.provider_id:
-        raise FileListingUnavailable("not_imported_from_provider")
-    if not paper.reference_id or not paper.reference_curie:
-        raise FileListingUnavailable("paper_reference_incomplete")
+    lookup_curie, expected_reference_id, expected_reference_curie = _validate_paper_provider_reference(
+        paper, provider.provider_id,
+    )
+    extra_kwargs: dict[str, Any] = {}
+    if expected_reference_curie is not None:
+        extra_kwargs["expected_reference_curie"] = expected_reference_curie
     return await _list(
-        provider, paper.reference_curie, context, paper.file_ids,
+        provider, lookup_curie, context, paper.file_ids,
         route=ListingRoute.PAPER, provider_observations=paper.provider_observations,
-        owner_user_id=owner_user_id, expected_reference_id=paper.reference_id,
+        owner_user_id=owner_user_id, expected_reference_id=expected_reference_id,
         conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
+        **extra_kwargs,
     )
 
 
@@ -359,7 +437,7 @@ async def list_files_for_paper_from_artifacts(
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
 ) -> FileListing:
-    """List an imported paper's files from a resolved reference and already-fetched artifacts.
+    """List an imported or curator-linked paper's files from a resolved reference and already-fetched artifacts.
 
     ``artifacts`` must have been fetched with ``provider.list_artifacts(reference, ...)``
     using the resolved ``SourceReference`` (never a bare identifier string) so the
@@ -367,15 +445,14 @@ async def list_files_for_paper_from_artifacts(
     ``list_files_for_paper``. Sends no reference lookup and no artifact-list request to
     the provider; only check downloads of unchecked converted texts remain (stored checks
     reused by MD5, or skipped when ``check_unchecked=False``). Enforces the same paper
-    ownership, provider, and reference-id checks as ``list_files_for_paper`` and never
+    ownership, provider, and reference checks as ``list_files_for_paper`` and never
     falls back to a fresh provider listing.
     """
 
     paper = await asyncio.to_thread(_paper_lookup, document_id, owner_user_id)
-    if paper.provider != provider.provider_id:
-        raise FileListingUnavailable("not_imported_from_provider")
-    if not paper.reference_id or not paper.reference_curie:
-        raise FileListingUnavailable("paper_reference_incomplete")
+    _lookup_curie, expected_reference_id, expected_reference_curie = _validate_paper_provider_reference(
+        paper, provider.provider_id,
+    )
     if not isinstance(reference, SourceReference):
         raise FileListingError("Files are listed only for a resolved provider reference")
     if reference.provider != provider.provider_id:
@@ -390,7 +467,8 @@ async def list_files_for_paper_from_artifacts(
         route=ListingRoute.PAPER,
         provider_observations=paper.provider_observations,
         find_paper_in_library=None,
-        expected_reference_id=paper.reference_id,
+        expected_reference_id=expected_reference_id,
+        expected_reference_curie=expected_reference_curie,
         artifacts=artifacts,
         conversion_result=conversion_result,
         check_unchecked=check_unchecked,
