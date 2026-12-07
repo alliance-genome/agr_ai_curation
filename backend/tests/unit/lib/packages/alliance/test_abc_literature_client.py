@@ -477,6 +477,21 @@ async def test_request_referencefile_conversion_can_wait_and_always_overwrites_t
 
 
 @pytest.mark.asyncio
+async def test_dry_run_reads_status_with_the_same_conversion_options() -> None:
+    fake_http = FakeAsyncClient([json_response(200, {"status": "not_converted"})])
+    client = ABCLiteratureClient(
+        ABCLiteratureClientConfig(base_url="https://literature.example/api"),
+        http_client=fake_http,  # type: ignore[arg-type]
+    )
+    payload = await client.request_referencefile_conversion("AGRKB:101", dry_run=True)
+    request, = fake_http.requests
+    assert request["method"] == "GET"
+    assert request["url"].endswith("/conversion_request/AGRKB%3A101")
+    assert request["params"] == {"dry_run": "true", "overwrite_tei_md": "true"}
+    assert payload["status"] == "not_converted"
+
+
+@pytest.mark.asyncio
 async def test_fake_service_models_unfiltered_metadata_and_download_access_gate() -> None:
     fake_service = FakeABCLiteratureHTTPService()
     client = ABCLiteratureClient(

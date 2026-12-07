@@ -27,6 +27,7 @@ from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
     conversion_page_provenance_status,
     log_provider_conversion_details,
+    read_conversion_status,
 )
 from src.lib.document_sources.ingestion import (
     DocumentSourceIngestionError,
@@ -63,7 +64,6 @@ from src.lib.openai_agents.config import (
     get_document_source_import_timeout_seconds,
     get_document_source_listing_max_failed_reads,
     get_document_source_poll_interval_seconds,
-    get_document_source_request_timeout_seconds,
 )
 from src.lib.pipeline.orchestrator import DocumentPipelineOrchestrator, ProcessingResult
 from src.lib.pipeline.processing_receipt import PDF_PROCESSING_RECEIPT_KEY, PDFProcessingReceipt
@@ -835,10 +835,7 @@ class UploadExecutionService:
         poll_interval_seconds = get_document_source_poll_interval_seconds()
         deadline_seconds = get_document_source_import_timeout_seconds()
         sent = pdf_job_service.conversion_requests_sent(existing_job)
-        # The wait is timed from the paper's own on-demand request, not from when
-        # this execution starts: a request's papers run one after another, and the
-        # end request must come within the deadline of that request (inside ABC's
-        # failure hold; KANBAN-2191 / ALL-1725).
+        # Later papers in a batch may already have used part of their own wait.
         requested_at = (
             datetime.fromisoformat(sent["on_demand_sent_at"]).timestamp()
             if sent.get("on_demand_sent_at")
@@ -860,7 +857,7 @@ class UploadExecutionService:
             if requested_at is None:
                 claimed = await asyncio.to_thread(
                     pdf_job_service.record_provider_conversion_request,
-                    job_id=request.job_id, which="on_demand_sent_at",
+                    job_id=request.job_id,
                 )
                 if not claimed:
                     return
@@ -875,9 +872,7 @@ class UploadExecutionService:
                 )
             import_started_at = _recorded_import_started_at(existing_job, requested_at)
             wait_ends_at = requested_at + deadline_seconds
-            request_timeout_seconds = get_document_source_request_timeout_seconds()
-            # The end request goes out when another read would no longer fit.
-            end_request_at = wait_ends_at - (poll_interval_seconds + request_timeout_seconds)
+            poll_status = False  # First inspect the listing against the submission answer.
             while True:
                 if pdf_job_service.is_cancel_requested(job_id=request.job_id):
                     raise PDFCancellationError("Processing cancelled by user request")
@@ -886,6 +881,13 @@ class UploadExecutionService:
                 # re-send the conversion request, which can start or restart a job.
                 selected_sidecars: dict[str, str | None] = {}
                 try:
+                    if poll_status and time.time() < wait_ends_at:
+                        last_result = await read_conversion_status(
+                            provider, request.reference, request_bearer_token=curator_token,
+                            job_id=request.job_id, document_id=request.document_id,
+                        )
+                    poll_status = True
+                    # This listing follows the status read, confirming a possible completion race.
                     (
                         selected_artifact,
                         selected_figure_metadata_artifact_ids,
@@ -899,6 +901,7 @@ class UploadExecutionService:
                 except DocumentSourceLoginExpired:
                     raise
                 except DocumentSourceError:
+                    _raise_if_conversion_ended(provider, last_result)
                     # A pure read: tried again at the next interval, up to the
                     # tolerated number of failed reads in a row.
                     failed_reads += 1
@@ -918,7 +921,7 @@ class UploadExecutionService:
                         stage=pdf_job_service.PROVIDER_CONVERSION_STAGE,
                         status=PdfJobStatus.RUNNING.value,
                     )
-                    await asyncio.sleep(poll_interval_seconds)
+                    await asyncio.sleep(min(poll_interval_seconds, max(0.0, wait_ends_at - time.time())))
                     continue
                 failed_reads = 0
                 # The read above can take a while; a cancel may have finalized
@@ -1001,6 +1004,8 @@ class UploadExecutionService:
                     return
 
                 _raise_if_conversion_ended(provider, last_result)
+                if last_result is not None and last_result.status is SourceConversionStatus.NOT_CONVERTED:
+                    raise RuntimeError("No active conversion or converted main text was found. You can retry the import.")
                 if last_result is not None and last_result.status is SourceConversionStatus.CONVERTED:
                     raise RuntimeError("Provider conversion completed without canonical converted Markdown")
 
@@ -1014,53 +1019,7 @@ class UploadExecutionService:
                             source_provenance=getattr(request, "source_provenance", None),
                         )
                     )
-                if not sent.get("end_sent_at") and now >= end_request_at:
-                    if now + request_timeout_seconds >= wait_ends_at:
-                        # No room left to send and be answered before the deadline:
-                        # end as a paper past its deadline does, asking nothing.
-                        raise RuntimeError(
-                            _conversion_exceeded_message(
-                                import_started_at,
-                                source_provenance=getattr(request, "source_provenance", None),
-                            )
-                        )
-                    # Nothing appeared in time: ask the provider once more, only to
-                    # learn why. Sent within the deadline of the paper's own request,
-                    # so at a deadline of at most an hour it falls inside ABC's
-                    # one-hour failure hold and reports a failure rather than
-                    # starting a new job (see DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS).
-                    claimed = await asyncio.to_thread(
-                        pdf_job_service.record_provider_conversion_request,
-                        job_id=request.job_id, which="end_sent_at",
-                    )
-                    if not claimed:
-                        return
-                    sent["end_sent_at"] = "sent"
-                    if time.time() + request_timeout_seconds >= wait_ends_at:
-                        # The record write took the room: recorded, never sent.
-                        raise RuntimeError(
-                            _conversion_exceeded_message(
-                                import_started_at,
-                                source_provenance=getattr(request, "source_provenance", None),
-                            )
-                        )
-                    last_result = await provider.request_conversion(
-                        request.reference, wait=False, request_bearer_token=curator_token,
-                    )
-                    log_provider_conversion_details(
-                        last_result,
-                        job_id=request.job_id,
-                        document_id=request.document_id,
-                    )
-                    # ABC's reason is kept even if the next read fails.
-                    _raise_if_conversion_ended(provider, last_result)
-                    continue
-
-                # Never sleep past the start of the end request's window (it is one
-                # poll long, while reads come one poll plus the read's own time
-                # apart), nor past the wait's end.
-                next_stop = wait_ends_at if sent.get("end_sent_at") or now >= end_request_at else end_request_at
-                await asyncio.sleep(min(poll_interval_seconds, max(next_stop - now, 0.0)))
+                await asyncio.sleep(min(poll_interval_seconds, wait_ends_at - now))
         except _ProviderMainMarkdownAccessDenied:
             raise
         except _JobFinalizedElsewhere:

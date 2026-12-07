@@ -72,7 +72,8 @@ class _AbcClient(FakeABCLiteratureClient):
                  on_read: dict[int, Callable[[], None]] | None = None,
                  read_error: Exception | None = None, failing_reads: set[int] | None = None):
         super().__init__()
-        self.answers = answers or [_answer_payload("converted", [])]
+        self.answers = answers or [_answer_payload("running", [])]
+        self.status_reads = 0
         self.requests = 0
         self.reads = 0
         self.reference_reads = 0
@@ -90,8 +91,11 @@ class _AbcClient(FakeABCLiteratureClient):
             )
         return _abc_reference_record()
 
-    async def request_referencefile_conversion(self, reference, *, wait=False, request_bearer_token=None):
-        self.requests += 1
+    async def request_referencefile_conversion(self, reference, *, wait=False, dry_run=False, request_bearer_token=None):
+        if dry_run:
+            self.status_reads += 1
+        else:
+            self.requests += 1
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Exception):
             raise answer
@@ -329,7 +333,7 @@ async def test_converted_supplements_are_added_without_asking_abc(job):
 
 @pytest.mark.asyncio
 async def test_a_file_abc_converts_during_the_wait_joins_without_any_conversion_request(job):
-    """Chris, 23 Nov 2026 (card 31): the wait only reads ABC's listing."""
+    """The stage observes a converted file without submitting a job."""
 
     clock = _Clock()
     paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "xlsx")])
@@ -395,8 +399,7 @@ async def test_a_paper_whose_supplements_abc_does_not_convert_reports_them_at_on
 
 @pytest.mark.asyncio
 async def test_a_failure_in_the_main_phases_final_answer_is_still_reported_at_once(job):
-    """The one exception to card 31's "failed files show as not converted in time":
-    the main phase already holds ABC's final answer, so no request is needed."""
+    """The main phase already holds ABC's final answer, so no status poll is needed."""
 
     clock = _Clock()
     paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf"), *_pair(50, "WB")],
@@ -416,10 +419,7 @@ async def test_a_failure_in_the_main_phases_final_answer_is_still_reported_at_on
 
 
 @pytest.mark.asyncio
-async def test_a_file_abc_fails_during_the_wait_ends_not_converted_in_time_at_the_limit(job):
-    """Card 31: ABC failing a file mid-wait is not visible in its listing, so the file
-    waits until the limit; the converted file still joins."""
-
+async def test_a_failed_dry_run_ends_the_wait_for_that_file_and_keeps_ready_files(job):
     clock = _Clock()
     paper = _Paper([_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],
                    payloads={"21": GOOD_TABLE})
@@ -427,14 +427,13 @@ async def test_a_file_abc_fails_during_the_wait_ends_not_converted_in_time_at_th
     client, add, outcomes = await _run(
         chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5), _chosen("30")],
         paper=paper, last_answer_payload=RUNNING, clock=clock,
+        abc_answers=[_answer_payload("failed", [_job_entry(30, "supplement", "failed")], error_message="Worker exited")],
     )
 
     assert client.requests == 0
-    # 10,800 s at the 60 s listing poll; the last sleep ends at the limit, with no read.
-    assert client.reads == 179
-    assert clock.now == 1_000_000.0 + 10_800
+    assert client.reads == client.status_reads == 1
     assert [file.provider_file_id for file in add.calls[0]] == ["20"]
-    assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", IN_TIME)}
+    assert _final_entries(job) == {"20": ("added", None), "30": ("left_out", FAILED)}
     assert outcomes.ended == ["completed"]
 
 
@@ -1125,7 +1124,7 @@ async def test_queued_ordinary_and_shutdown_cancellations_stay_quiet_and_preserv
 
 
 def _plain_provider(answers=None):
-    client = _AbcClient(answers or [_answer_payload("converted", [])])
+    client = _AbcClient(answers or [_answer_payload("running", [])])
     return client, provider_from_fake(client)
 
 
@@ -1509,7 +1508,10 @@ class _HttpAbc:
             body = self.pdf_bytes.get(artifact_id, GOOD_TABLE)
             return httpx.Response(200, stream=httpx.ByteStream(body), headers={"content-length": str(len(body))})
         if path == "/reference/referencefile/conversion_request/AGRKB:101":
-            self._failure_status("conversion")
+            assert request.url.params["dry_run"] == "true"
+            status = self._failure_status("status")
+            if status is not None:
+                return httpx.Response(status, json={"detail": "made-up failure"})
             return httpx.Response(202, json=_answer_payload("running", []))
         return httpx.Response(404, json={"detail": "Not Found"})
 
@@ -1751,7 +1753,7 @@ async def test_import_reports_one_add_outage_across_initial_and_poll_listings(
 
 @pytest.mark.asyncio
 async def test_at_the_defaults_a_supplement_wait_makes_exactly_its_cap_bound(job, monkeypatch):
-    """ABC never converts: 179 reads in 10,800 s at 60 s. The stage's first listing (a resolve
+    """ABC never converts: 179 paired reads in 10,800 s at 60 s. The stage's first listing (a resolve
     and a show_all) comes on top."""
     from src.lib.openai_agents.config import supplement_wait_max_polls
 
@@ -1759,8 +1761,8 @@ async def test_at_the_defaults_a_supplement_wait_makes_exactly_its_cap_bound(job
         monkeypatch, job, wait=10800, poll=60, files=1, converts_at=lambda n: None,
     )
 
-    assert polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=60) == 179
-    assert total == 181
+    assert 2 * polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=60) == 358
+    assert total == 360
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (1, 180, 0)
 
@@ -1770,11 +1772,10 @@ async def test_at_the_defaults_a_supplement_wait_makes_exactly_its_cap_bound(job
     ("extension", "expected_downloads", "expected_total"),
     [
         # 19 PDF supplements: 19 check downloads + 19 add text downloads + 19 add PDF downloads = 57.
-        # Plus 1 initial GET /reference + 1 initial show_all + 179 poll show_all = 238 total
-        # (236 after the stage's initial 2-request listing).
-        ("pdf", 57, 238),
-        # 19 Office supplements: 19 check downloads + 19 add text downloads = 38. Total = 219.
-        ("xlsx", 38, 219),
+        # Both scenarios include two initial reads and 179 status/listing pairs.
+        ("pdf", 57, 417),
+        # 19 Office supplements: 19 check downloads + 19 add text downloads = 38.
+        ("xlsx", 38, 398),
     ],
     ids=["19_pdf_supplements", "19_office_supplements"],
 )
@@ -1797,7 +1798,7 @@ async def test_worst_case_at_defaults_with_real_add_meets_all_1751_request_budge
         extension=extension, real_add=True, tmp_path=tmp_path,
     )
 
-    assert polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=60) == 179
+    assert 2 * polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=60) == 358
     kinds = [kind for kind, _ in client.calls]
     assert kinds.count("reference") == 1
     assert kinds.count("show_all") == 180  # 1 initial + 179 polls; zero on reused listings or add
@@ -1811,18 +1812,18 @@ async def test_worst_case_at_defaults_with_real_add_meets_all_1751_request_budge
 @pytest.mark.parametrize(
     ("poll", "expected_polls", "expected_total"),
     [
-        # Defaults (60 s): 179 intervals x 1 request + 2 initial + 1 check + 1 add = 183 (vs 539 before).
-        (60, 179, 183),
-        # Cap edge (26.94 s): 400 intervals x 1 request + 2 initial + 1 check + 1 add = 404 (vs 1,202 before).
-        (26.94, 400, 404),
+        # Defaults: 179 pairs + 2 initial + 1 check + 1 add.
+        (60, 179, 362),
+        # Cap edge: 200 pairs + 2 initial + 1 check + 1 add.
+        (53.74, 200, 404),
     ],
-    ids=["defaults_60s", "cap_edge_26_94s"],
+    ids=["defaults_60s", "cap_edge_53_74s"],
 )
-async def test_alternating_failure_costs_one_request_per_interval_instead_of_three(
+async def test_alternating_listing_failure_stays_within_the_paired_read_budget(
     job, monkeypatch, tmp_path, poll, expected_polls, expected_total,
 ):
     """ALL-1751: because the full listing reuses the cheap read's rows, alternating good and
-    failed show_all reads costs 1 request per interval (never 3) and the converted file still joins."""
+    failed show_all reads stays within the request budget and the converted file still joins."""
     from src.lib.openai_agents.config import supplement_wait_max_polls
 
     polls, total, client = await _one_supplement_wait(
@@ -1832,7 +1833,7 @@ async def test_alternating_failure_costs_one_request_per_interval_instead_of_thr
         real_add=True, tmp_path=tmp_path,
     )
 
-    assert polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=poll) == expected_polls
+    assert 2 * polls == supplement_wait_max_polls(wait_seconds=10800, listing_poll_seconds=poll) == 2 * expected_polls
     kinds = [kind for kind, _ in client.calls]
     assert kinds.count("reference") == 1
     assert kinds.count("show_all") == expected_polls + 1
@@ -1853,11 +1854,11 @@ async def test_files_converting_one_per_read_reuse_the_listing_and_add_sends_onl
         real_add=True, tmp_path=tmp_path,
     )
 
-    assert polls == supplement_wait_max_polls(wait_seconds=610, listing_poll_seconds=60) == 10
+    assert 2 * polls == supplement_wait_max_polls(wait_seconds=610, listing_poll_seconds=60) == 20
     kinds = [kind for kind, _ in client.calls]
-    # 1 initial resolve + 1 initial show_all + 10 polls + 10 check downloads + 10 add downloads = 32
+    # 1 initial resolve + 1 initial show_all + 10 status/listing pairs + 10 check downloads + 10 add downloads = 42
     # (was 42 before even without running the add).
-    assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download"), total) == (1, 11, 20, 32)
+    assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download"), total) == (1, 11, 20, 42)
     final = _final_entries(job)
     assert sum(1 for state, _ in final.values() if state == "added") == 10
 
@@ -1875,7 +1876,7 @@ async def test_failed_read_tolerance_applies_to_reused_listing_errors(job, monke
     assert polls == 3
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (1, 4, 3)
-    assert total == 8
+    assert total == 11
     assert _final_entries(job) == {"30": ("added", None)}
 
 
@@ -1892,7 +1893,7 @@ async def test_three_consecutive_reused_listing_errors_stop_the_wait_at_max_fail
     assert polls == 3
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (1, 4, 3)
-    assert total == 8
+    assert total == 11
     assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
 
 
@@ -1983,7 +1984,7 @@ async def test_401_during_real_add_ends_all_files_login_expired_without_further_
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (
         1, 3, expected_downloads,
     )
-    assert total == 1 + 3 + expected_downloads
+    assert total == 1 + 2 + 3 + expected_downloads
     assert _final_entries(job) == {
         "30": ("left_out", "login_expired"),
         "32": ("left_out", "login_expired"),
@@ -2012,11 +2013,11 @@ async def test_a_sweep_of_legal_settings_never_exceeds_the_supplement_waits_cap(
             )
         bound = supplement_wait_max_polls(wait_seconds=wait, listing_poll_seconds=poll)
         kinds = [kind for kind, _ in client.calls]
-        assert polls <= bound, (wait, poll, polls, bound)
+        assert polls + kinds.count("status") <= bound, (wait, poll, polls, bound)
         assert kinds.count("reference") <= 1
         assert kinds.count("show_all") <= polls + 1  # only initial listing + polls; never a second show_all
         assert total >= polls
-        equal += polls == bound
+        equal += polls + kinds.count("status") == bound
     assert equal > 0
 
 
@@ -2691,6 +2692,12 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
             {"20": ("added", None), "30": ("left_out", IN_TIME)},
         ),
         (
+            "status_exhausted_503",
+            "poll_exhausted",
+            {"chosen_count": 2, "added_count": 1, "unavailable_count": 1, "failed_read_count": 3},
+            {"20": ("added", None), "30": ("left_out", IN_TIME)},
+        ),
+        (
             "pre_add_revalidation_503",
             "pre_add_revalidation",
             {"chosen_count": 2, "added_count": 0, "unavailable_count": 1, "failed_read_count": 1},
@@ -2770,12 +2777,16 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         last_answer = None
         conversion_requested = False
         login_expires_in = 86400
-    elif scenario == "poll_exhausted_502":
+    elif scenario in ("poll_exhausted_502", "status_exhausted_503"):
         client = _HttpAbc(
             ids=[],
             extension="xlsx",
             converts_at=lambda _n: None,
-            fails=lambda kind, n, _in_listing: 502 if kind == "show_all" and n >= 2 else False,
+            fails=(
+                (lambda kind, _n, _in_listing: 503 if kind == "status" else False)
+                if scenario == "status_exhausted_503" else
+                (lambda kind, n, _in_listing: 502 if kind == "show_all" and n >= 2 else False)
+            ),
         )
         client._rows = lambda: [  # type: ignore[method-assign]
             _abc_show_all_main_pdf(10, "WB"),
@@ -3348,7 +3359,7 @@ async def test_add_request_preserves_ready_files_and_provider_refusal_reasons(jo
         paper=paper, last_answer_payload=None, abc_answers=[answer], clock=_Clock(),
         conversion_requested=False, request_for_add=True,
     )
-    assert receipts == [{"job_id": JOB_ID, "which": "on_demand_sent_at"}]
+    assert receipts == [{"job_id": JOB_ID}]
     assert client.requests == 1
     assert outcomes.ended == ["completed"]
     assert [file.provider_file_id for file in add.calls[0]] == ["50"]
@@ -3431,3 +3442,21 @@ async def test_cancel_requested_during_conversion_claim_finalizes_without_sendin
     assert client.requests == 0 and not add.calls
     assert outcomes.ended == ["cancelled"]
     assert _final_entries(job) == {"30": ("left_out", "import_cancelled")}
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_absent_inline_office_job_checks_one_fresh_listing(job, published):
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "docx")])
+
+    def publish():
+        paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB", extension="docx")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    client, _, outcomes = await _run(
+        chosen=[_chosen("30")], paper=paper, last_answer_payload=RUNNING, clock=_Clock(),
+        abc_answers=[_answer_payload("not_converted", [_job_entry(30, "supplement", "pending")])],
+        on_read={1: publish} if published else {},
+    )
+    assert (client.requests, client.status_reads, client.reads) == (0, 1, 1)
+    assert outcomes.ended == ["completed"]
+    assert _final_entries(job)["30"] == (("added", None) if published else ("left_out", NOT_CONVERTED))

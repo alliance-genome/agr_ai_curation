@@ -190,6 +190,7 @@ main Markdown artifact for the curator.
 | `converted` with one canonical non-TEI Markdown artifact | Continue to provider-Markdown ingestion. |
 | `converted` but no canonical non-TEI Markdown artifact | Mark failed: `Provider conversion completed without canonical converted Markdown`. |
 | `failed` | If an authorized canonical main Markdown artifact is listed for this paper, continue to provider-Markdown ingestion; otherwise mark failed with aggregate wording (`ABC Literature conversion failed` or `ABC Literature conversion failed (job <id>)`) and log per-file details and raw provider `error_message` server-side only. |
+| `not_converted` | Check one fresh listing for published Markdown. If absent, stop the import with a retryable message. |
 | `no_sources` | Mark failed: `Provider conversion found no convertible source files`. |
 | Multiple equally preferred canonical Markdown artifacts | Mark failed/ambiguous rather than selecting alphabetically. |
 
@@ -252,21 +253,16 @@ could not be imported."` File listing and supplement import (KANBAN-1976) enforc
 Configured knobs:
 
 - `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS`: the main paper's wait interval
-  (default 30 seconds). Every poll is one read of ABC's read-only file listing
-  (`show_all`), not a conversion request (see "The main paper's wait" below);
-  about 121 reads in an hour at 30 seconds. Minimum 5 seconds; an `.env`
-  still pinning the old 2 seconds stops the deploy instead of degrading imports.
-- `DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT` (default 400; ALL-1678, owner's ruling of
-  24 Nov 2026): **our own polling cap**, the most polls one wait may make: the
-  listing reads it makes while it waits, plus the main paper's wait's two
-  conversion requests. Start-up computes each wait's worst case from its
-  settings and refuses any configuration over it, with a named error giving the
-  smallest interval that fits: a main paper's wait makes at most
-  `ceil(deadline / poll) + 5` (125 at the defaults), a supplement wait at most
-  `ceil(wait / listing poll) - 1` (179). Both bounds are derived from the waits'
-  loops and proven by tests at the HTTP boundary, which also report how many
-  requests a worst-case wait really sends (downloads and full listings
-  included). Nothing counts at run time.
+  (default 30 seconds, minimum 5). Each interval reads conversion status
+  followed by the file listing.
+- `DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT` (default 400) bounds status and listing
+  requests. The main wait includes its submission and initial and final
+  listings, up to `2 * ceil(deadline / poll) + 1` requests (241 at defaults).
+  A supplement wait uses up to `2 * (ceil(wait / listing poll) - 1)` polling
+  requests (358). A manually uploaded supplement includes its submission and
+  final listing as in a main wait. It uses the supplement poll interval and
+  the shorter of the main and supplement deadlines (121 requests at defaults).
+  Startup rejects settings that exceed this budget.
   **It is not a protection for ABC's API workers.** ABC's API recycles each
   worker after about 1,000 requests (gunicorn `max_requests`, from all of its
   clients), and an on-demand conversion runs inside the worker that accepted
@@ -287,19 +283,9 @@ Configured knobs:
   extraction machine and allows itself 30 minutes per file; a median main
   conversion from a cold machine takes about 12 minutes. KANBAN-1976 /
   ALL-1460 (P7w) raised it from 600 seconds, which failed such imports.
-  **ABC fact this depends on:** the wait is timed from the paper's own
-  on-demand request (in a batch, papers run one after another, so a paper may
-  start waiting long after its request), and only before that request's
-  deadline does it ask ABC once more why the main text has not appeared. ABC
-  reports a failed conversion, without converting again, for one hour after the
-  failure (`FAILED_JOB_HOLD` in ABC's `conversion_job_manager.py`), and it cannot
-  fail before the request. At 3,600 seconds or less, the late request therefore
-  falls inside the hour. **Above 3,600 seconds, the late request can make
-  ABC start a new conversion job** for a paper that failed early, converting
-  its main text and pending supplements again. AI Curation does not check this:
-  it is ABC's rule, so an operator raising the deadline must know it.
+  Each paper's deadline starts at its own submission, including time queued.
 - `DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS`: individual provider HTTP timeout.
-- `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS`: failed reads of ABC's listing in
+- `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS`: failed status or listing polls in
   a row after which a wait ends, for both the main paper's wait and the
   supplement wait (default 3, minimum 1; owner, 23 Nov 2026). A good read resets
   the count; a refused login still ends the wait at once.
@@ -332,61 +318,28 @@ import batches: one request's identifiers run one after another.
 
 While a main paper waits, it stays in progress in the Library and cannot be
 deleted, imported again or given files (one active job per paper); the jobs
-panel shows ABC's progress message from its last answer (the import's own
-request, or the one at the end), which the listing reads do not refresh; it
-therefore carries no file count.
+panel shows ABC's aggregate conversion status.
 
-### The main paper's wait (KANBAN-2191 / ALL-1725)
+### The main paper's wait
 
-Chris's decision of 23 Nov 2026. ABC has no status-only route: its on-demand
-`conversion_request` is the only route that reports a conversion's state, and
-every call can start a job (a job whose worker exited, or whose state ABC lost,
-is started again, converting the main text and the paper's pending supplements).
-So:
+The identifier import records its submission time under
+`metadata.provider_conversion_requests.on_demand_sent_at`. When the import
+delegates submission to the wait, the worker claims it once under the job lock.
 
-- **One on-demand request per import.** The import sends it while deciding
-  (the identifier import), and the job created for the paper records it
-  (`metadata.provider_conversion_requests.on_demand_sent_at`). When the import
-  did not need to send it (ABC's listing already showed the main text being
-  converted), the wait sends it once at its start and records it first.
-- **Then only reads.** The wait reads `show_all` every
-  `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS` and ingests the main text as soon as
-  it is listed. A failed read is tried again at the next interval; after
-  `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` (default 3) failed reads in a row
-  the import fails, and a refused login fails it at once.
-- **At most one more request, at the end.** When another read would no longer
-  fit before the deadline (`DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS` minus one
-  poll interval and one request timeout), the wait asks ABC once more, recorded
-  first (`end_sent_at`), only to learn why: `failed` fails the import with
-  aggregate failure wording (and optional conversion job ID; ABC's raw reason
-  and per-file details are logged server-side for operators), `no_sources` as
-  today, a main text now listed is ingested, `running` times out at the
-  deadline as today. This relies on ABC's one-hour failure hold (see the
-  deadline above).
-- **A first answer that ends the wait** (nothing to convert, an immediate
-  failure) ends it at once, as before.
-- **Timed from the paper's own request.** A request's papers run one after
-  another, so a later paper may start waiting long after its on-demand request.
-  Its wait ends at that request's time plus `DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS`,
-  and its end request is sent only while it can be sent and answered before
-  then (the current time plus `DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS` is still
-  before the deadline, checked again after the request is recorded). A read is
-  always made at the start of that window, which is one poll long. Start-up
-  refuses a request timeout at or above the deadline minus one poll. The
-  timeout message gives the whole seconds actually waited since the request. A paper that starts after its
-  deadline is read once (a paper ABC converted meanwhile is imported); if its
-  text is not listed it fails with the existing timeout message ("Provider
-  conversion exceeded {n} seconds") without asking ABC.
-- **Never twice.** Each request is recorded on the job before it is sent, and a
-  run of the job reads that record, so neither request is sent again. A backend
-  restart ends the wait's task; nothing resumes a started job (the execution's
-  replay guard skips any job that is no longer pending), and a cancel or the
-  stale sweep ends it.
-- **What curators notice.** A paper ABC converts is imported as soon as the
-  text is listed, as before. A paper ABC fails is reported at the end of the
-  wait (up to the deadline, 60 minutes) with the aggregate failure message and
-  optional conversion job ID (operators can inspect ABC's raw failure reason
-  and per-file details in server logs), instead of within one poll interval.
+The wait first looks for readable main Markdown. While time remains, each
+poll calls `DocumentSourceProvider.check_conversion_status` and reads a fresh
+listing. The Alliance adapter sends `dry_run=true&overwrite_tei_md=true`.
+The listing takes precedence when the authorized main text is ready. A
+`failed` response retains ABC's reason and per-file progress in server logs.
+If the worker exited, a status check can still see that failure without
+restarting the conversion.
+
+ABC can lose its job record on redeploy, and immediate nXML or Office failures
+can leave no record. Both can return `not_converted`. The listing read after
+that response also catches output published as the job finished. If the text
+is still absent, the import stops with a message that it can be retried.
+A job that stays `running` has a bounded wait. A paper already past its own
+deadline gets one listing check for output produced while it was queued.
 
 Retry policy:
 
@@ -427,7 +380,7 @@ local job cancelled.
 
 A job in the polling stage `provider_conversion` whose last recorded activity
 is older than `DOCUMENT_SOURCE_DEAD_WAIT_POLLS` (default 3) times the poll
-interval plus the provider request timeout (120 seconds at the defaults) has no
+interval plus twice the provider request timeout (150 seconds at main-paper defaults) has no
 task polling it, typically after a backend restart. Cancelling it finalizes it at once: the
 job becomes `cancelled`, its paper is reconciled as after any cancelled import
 (a new paper becomes failed and can be deleted or imported again; a paper that
@@ -473,27 +426,14 @@ completed import job then carries one `left_out` entry per chosen file with
   valid login makes exactly one read-only listing (no conversion request, no
   polling) and adds the chosen files the provider has already converted; the
   others end `wait_limit_reached`.
-- **The wait never asks ABC to convert.** The import's main phase sent ABC's
-  on-demand conversion request; the stage never sends it again (Chris, 23 Nov
-  2026), because ABC has no status-only route and repeating that request starts
-  or restarts a conversion job. If the main phase's last answer was already
-  final, the stage classifies the chosen files once from it (so
-  `provider_conversion_failed` and `provider_not_converted` can still appear).
-  Otherwise it watches ABC's read-only file listing (`show_all`, which only
-  reads ABC's database): one read every
-  `DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS` (default 60 s) using the reference
-  resolved at the stage's start (preserving reference licence rules), recording
-  activity at every read. A chosen file counts as converted once a listed
-  converted supplement text names it as its source (`parent_artifact_id`); only
-  when such a new text appears does the stage build the full per-paper listing
-  from that poll's already-fetched rows and resolved reference
-  (`file_listing_service.list_files_for_paper_from_artifacts`), sending no
-  second `GET /reference` and no second `show_all` — only check downloads of
-  unchecked texts (stored checks reused by MD5).
-- **Failed files.** ABC's listing does not show a failed conversion, so a file
-  ABC fails during the wait stays `waiting` and ends `not_converted_in_time`
-  when the wait ends. If ABC loses its job, nothing restarts it and the files
-  wait out the limit the same way.
+- **Polling.** A stage with a final conversion answer classifies the chosen
+  files against a fresh listing. For a running job, each interval reads status
+  with `dry_run=true`, then calls `show_all` using the resolved reference.
+  Converted files take precedence. A structured per-file failure closes that
+  file as `provider_conversion_failed`. A terminal answer without either
+  converted text or a per-file failure closes it as `provider_not_converted`.
+  This includes missing job records after redeploy or inline conversion.
+  The stage reuses the rows for access, checksum and pre-add checks.
 - **When it ends.** At the first of:
   - every chosen file converted;
   - `DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS` (default 10,800 s) after the main
@@ -515,29 +455,11 @@ completed import job then carries one `left_out` entry per chosen file with
   the job is cancel-requested or no longer active. An expired login in the add
   ends as `login_expired`, and any other provider error as `source_unavailable`;
   the job completes and no Sentry event is sent.
-- **HTTP request budget (ALL-1751).** Measured at the HTTP boundary at the
-  shipped defaults (`10,800 s / 60 s`, up to 19 supplements):
-  - No conversions (and no extra unchecked, unchosen converted texts on the
-    reference): 2 initial (`GET /reference` + `show_all`) + 179 poll reads =
-    **181 requests**.
-  - Tested full-wait conversion scenarios (179 polls, all 19 chosen supplements
-    convert and join, no extra unchecked unchosen texts on the reference and no
-    retried check downloads): 2 initial + 179 poll reads + 19 check downloads +
-    38 add downloads (19 converted text + 19 original PDF) = **238 requests**
-    for 19 PDF supplements (**219** for 19 Office supplements; 236 PDF / 217
-    Office after the stage's initial 2-request listing) for group-restricted
-    references. Open-access references with queued files after polling send one
-    additional pre-add `GET /reference` check (plus one `show_all` only if the
-    reference's metadata changed during the wait). These are the tested
-    successful scenarios rather than a hard worst-case bound when a reference
-    also carries extra unchecked, unchosen converted texts downloaded during
-    listing.
-  - Alternating read failure: **1 request per interval** instead of 3 (**181**
-    at the 60 s default with no conversions, **183** with 1 Office file added or
-    **184** with 1 PDF file added; **402** at the 26.94 s cap edge with no
-    conversions, **404** with 1 Office file added or **405** with 1 PDF file
-    added — down from **539** at defaults and **1,202** at the edge before
-    ALL-1751).
+- **HTTP request budget.** At the defaults, a three-hour wait has at most
+  179 polling intervals, each with one status read and one artifact listing.
+  Including the initial reference and listing reads, a wait with no output
+  uses 360 requests. Check downloads, add downloads and pre-add licence
+  revalidation are additional requests when applicable.
 - **Progress.** `metadata.supplements` (state from `SupplementState`; reasons from
   `PROVIDER_OBSERVATION_REASONS`, `SUPPLEMENT_STAGE_REASONS` or the add's own
   codes, with the add's measured and limit values) and
@@ -606,7 +528,7 @@ carries the progress of ABC's most recent job), so such a file is
 | Ambiguous match | `Multiple accessible source documents matched this PDF.` |
 | No source artifact | `The document source match did not include an importable source PDF.` |
 | No converted Markdown | `The source document does not have converted Markdown available.` |
-| Conversion running | `ABC Literature conversion running` (no file count: the wait does not refresh ABC's answer). |
+| Conversion running | `ABC Literature conversion running` (aggregate status). |
 | Conversion completed, locating text | `ABC Literature conversion completed; locating converted Markdown`. |
 | Main text ready | `<provider> main text is ready; importing converted Markdown` (published only after this import selects an authorized main Markdown artifact). |
 | No convertible sources | `Provider conversion found no convertible source files`. |

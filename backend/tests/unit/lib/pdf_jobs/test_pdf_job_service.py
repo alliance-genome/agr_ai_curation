@@ -785,9 +785,9 @@ def test_cancel_of_a_wait_that_stopped_polling_finalizes_at_once(monkeypatch):
     _dead_wait_defaults(monkeypatch)
     job = _build_job(status=PdfJobStatus.RUNNING.value)
     job.current_stage = "provider_conversion"
-    # Two minutes and ten seconds since the last poll; a living wait polls
-    # at most every 30 s plus one 10 s ABC request.
-    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=130)
+    # Two minutes and forty seconds since the last poll; a living wait polls
+    # at most every 30 s plus two 10 s provider reads.
+    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=160)
     document = _build_document(job, status="pending")
     document.main_file.status = "pending"
     session = _FakeSession([job, document, job])
@@ -812,7 +812,7 @@ def test_cancel_of_a_wait_that_stopped_polling_finalizes_at_once(monkeypatch):
 @pytest.mark.parametrize(
     ("stage", "seconds_since_last_poll"),
     [
-        ("provider_conversion", 100),  # alive: within 3 x (30 s + 10 s)
+        ("provider_conversion", 100),  # alive: within 3 x (30 s + 20 s)
         ("parsing", 3 * 3600),  # ingestion stages do not poll
         ("chunking", 3 * 3600),
     ],
@@ -842,14 +842,14 @@ def test_dead_wait_threshold_follows_the_declared_settings(monkeypatch):
     monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS", "10")
     job = _build_job(status=PdfJobStatus.RUNNING.value)
     job.current_stage = "provider_conversion"
-    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=50)
+    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=80)
     document = _build_document(job, status="pending")
     session = _FakeSession([job, document, job])
     monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
 
     response = service_module.request_cancel(job_id=job.id, user_id=job.user_id)
 
-    # 3 x (5 s + 10 s) = 45 s < 50 s since the last poll.
+    # 3 x (5 s + 20 s) = 75 s < 80 s since the last poll.
     assert response.status == PdfJobStatus.CANCELLED.value
 
 
@@ -858,8 +858,8 @@ def test_a_wider_dead_wait_margin_keeps_a_slow_living_wait_alive(monkeypatch):
     monkeypatch.setenv("DOCUMENT_SOURCE_DEAD_WAIT_POLLS", "5")
     job = _build_job(status=PdfJobStatus.RUNNING.value)
     job.current_stage = "provider_conversion"
-    # Dead at the default 3 x (30 s + 10 s) = 120 s; alive at 5 x 40 s = 200 s.
-    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=150)
+    # Dead at the default 3 x (30 s + 20 s) = 150 s; alive at 5 x 50 s = 250 s.
+    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=160)
     session = _FakeSession([job])
     monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
 
@@ -896,8 +896,8 @@ def test_cancel_of_a_supplement_wait_that_stopped_polling_finalizes_and_keeps_th
     _dead_wait_defaults(monkeypatch)
     job = _build_job(status=PdfJobStatus.RUNNING.value)
     job.current_stage = "waiting_for_supplements"
-    # Three listing polls (60 s) plus a 10 s request each: 210 s.
-    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=220)
+    # Three listing polls (60 s) plus two 10 s requests each: 240 s.
+    job.updated_at = datetime.now(timezone.utc) - timedelta(seconds=250)
     document = _build_document(job, status="completed")
     session = _FakeSession([job, document, job])
     monkeypatch.setattr(service_module, "SessionLocal", lambda: session)
@@ -932,11 +932,11 @@ def test_a_supplement_wait_poll_records_activity_even_when_nothing_changes(monke
         # heartbeat: its supplements are just as much on their way.
         ("pending", "waiting_for_supplements", 10, True),
         # The wait reads the listing every 60 s, so 150 s without a read is still alive
-        # (the main poll's 3 x (30 s + 10 s) does not apply to it).
+        # (the main poll's 3 x (30 s + 20 s) does not apply to it).
         ("running", "waiting_for_supplements", 150, True),
-        # No read for longer than 3 x (60 s + 10 s): the process is gone.
-        ("running", "waiting_for_supplements", 220, False),
-        ("pending", "waiting_for_supplements", 220, False),
+        # No read for longer than 3 x (60 s + 20 s): the process is gone.
+        ("running", "waiting_for_supplements", 250, False),
+        ("pending", "waiting_for_supplements", 250, False),
         # The curator asked it to stop; it ends at its next poll.
         ("cancel_requested", "waiting_for_supplements", 10, False),
         # The main paper's own wait, and the add after the wait, are not this signal.

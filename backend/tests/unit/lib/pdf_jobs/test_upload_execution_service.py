@@ -173,6 +173,7 @@ class _Provider:
         self.download_errors = {}
         self.downloads = []
         self.download_max_bytes = []
+        self.status_reads = []
         self.conversion_requests = []
         self.list_artifact_calls = []
         self.artifacts = []
@@ -229,6 +230,12 @@ class _Provider:
         if job_id:
             return f"ABC Literature conversion failed (job {job_id})"
         return "ABC Literature conversion failed"
+
+    async def check_conversion_status(self, reference, *, request_bearer_token=None):
+        self.status_reads.append(reference)
+        if self.conversion_results:
+            return self.conversion_results.pop(0)
+        return SourceConversionResult(provider=self.provider_id, status=SourceConversionStatus.RUNNING)
 
     async def request_conversion(self, reference, *, wait=False, request_bearer_token=None):
         self.conversion_requests.append(
@@ -1176,7 +1183,6 @@ async def test_execute_provider_conversion_progress_is_invariant_to_other_groups
         )
         monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: 60)
         monkeypatch.setattr(service_module, "get_document_source_poll_interval_seconds", lambda: 5)
-        monkeypatch.setattr(service_module, "get_document_source_request_timeout_seconds", lambda: 5)
         monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_k: None)
         monkeypatch.setattr(service_module.pdf_job_service, "record_provider_conversion_request", lambda **_k: True)
         monkeypatch.setattr(
@@ -3520,14 +3526,9 @@ async def test_main_import_still_waiting_after_an_hour_fails_and_the_paper_is_fa
     ]
     assert outcomes["status"] == [("doc-conversion", "failed")]
     assert outcomes["sql_failures"] == [expected_timeout]
-    # KANBAN-2191 / ALL-1725: the on-demand request, then only listing reads, then one
-    # request at the start of the end window (3600 - (30 + 10) s = 3560 s; a read is
-    # made to land there).
-    assert [request["at"] for request in provider.conversion_requests] == [0.0, 3560.0]
-    # Reads every 30 s to 3540 s (119), at 3560 s, straight after the end request,
-    # then at 3590 s and at the deadline.
-    assert [read["at"] for read in provider.list_artifact_calls][-5:] == [3540.0, 3560.0, 3560.0, 3590.0, 3600.0]
-    assert len(provider.list_artifact_calls) == 123
+    assert [request["at"] for request in provider.conversion_requests] == [0.0]
+    assert len(provider.status_reads) == 119
+    assert [read["at"] for read in provider.list_artifact_calls] == list(range(0, 3601, 30))
     assert provider.closed is True
 
 
@@ -3555,24 +3556,10 @@ async def test_main_import_still_waiting_after_an_hour_fails_and_the_paper_is_fa
     ids=["converted", "failed", "no_sources"],
 )
 async def test_abc_is_never_asked_again_after_a_final_answer(monkeypatch, final_answer):
-    """KANBAN-2191 / ALL-1725: the wait's own request, then listing reads, then the
-    one request at the end; its final answer ends the wait at once, and nothing
-    is asked after it."""
-
+    """A terminal status on the first poll stops the wait."""
     clock = _VirtualClock()
     provider = _ProviderReadyAt(clock, ready_at=float("inf"))
-    running = SourceConversionResult(
-        provider="abc_literature",
-        status=SourceConversionStatus.RUNNING,
-        reference_curie="AGRKB:101",
-    )
-    answers = [running, final_answer]
-
-    async def _answer(reference, *, wait=False, request_bearer_token=None):
-        provider.conversion_requests.append({"reference": reference, "at": clock.now})
-        return answers.pop(0) if answers else running
-
-    provider.request_conversion = _answer
+    provider.conversion_results = [final_answer]
     outcomes = _record_job_outcomes(monkeypatch)
     monkeypatch.setattr(service_module, "asyncio", clock)
     monkeypatch.setattr(service_module, "time", SimpleNamespace(time=lambda: clock.now))
@@ -3583,7 +3570,8 @@ async def test_abc_is_never_asked_again_after_a_final_answer(monkeypatch, final_
 
     await service.execute_provider_conversion(_wait_request())
 
-    assert [request["at"] for request in provider.conversion_requests] == [0.0, 3560.0]
+    assert [request["at"] for request in provider.conversion_requests] == [0.0]
+    assert len(provider.status_reads) == 1
     assert len(outcomes["failed"]) == 1
     assert outcomes["completed"] == []
 
@@ -4908,8 +4896,8 @@ async def test_a_main_wait_never_makes_more_polls_than_the_start_up_cap(monkeypa
 
     await service.execute_provider_conversion(_wait_request())
 
-    sent = len(provider.conversion_requests) + len(provider.list_artifact_calls)
-    assert len(provider.conversion_requests) == 2  # the wait's own on-demand request and the end one
+    sent = len(provider.conversion_requests) + len(provider.list_artifact_calls) + len(provider.status_reads)
+    assert len(provider.conversion_requests) == 1
     assert sent <= main_wait_max_polls(deadline_seconds=deadline, poll_seconds=poll)
     assert len(outcomes["failed"]) == 1
 

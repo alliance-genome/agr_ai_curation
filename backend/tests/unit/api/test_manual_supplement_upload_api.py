@@ -24,6 +24,7 @@ from src.lib.document_sources.access import DocumentSourceRequestContext
 from src.lib.document_sources.file_assessment import FileCheckLimits
 from src.lib.document_sources.models import (
     DocumentSourceLoginExpired,
+    DocumentSourceUnavailable,
     DocumentSourceUploadRejected,
     ProviderBearerKind,
     SourceAccessPolicy,
@@ -591,8 +592,15 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
 
 
 @pytest.mark.asyncio
-async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_ingests(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(("status", "published", "reason"), [
+    (SourceConversionStatus.RUNNING, True, None),
+    (SourceConversionStatus.NOT_CONVERTED, True, None),
+    (SourceConversionStatus.NOT_CONVERTED, False, "provider_not_converted"),
+    (SourceConversionStatus.FAILED, False, "provider_conversion_failed"),
+    (DocumentSourceUnavailable("private-token-and-filename"), False, "source_unavailable"),
+])
+async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_status(
+    monkeypatch, tmp_path, status, published, reason
 ) -> None:
     doc_id = uuid4()
     file_id = uuid4()
@@ -636,6 +644,7 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
 
         def __init__(self) -> None:
             self.conversion_requests: list[str] = []
+            self.status_calls = 0
             self.list_calls = 0
             self.closed = False
 
@@ -650,12 +659,20 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
                 job_id="conv-1",
             )
 
+        async def check_conversion_status(self, reference, *, request_bearer_token=None):
+            assert request_bearer_token == "curator-jwt"
+            assert reference.reference_curie == "REF:101"
+            self.status_calls += 1
+            if isinstance(status, DocumentSourceUnavailable):
+                raise status
+            return SourceConversionResult(provider=self.provider_id, status=status)
+
         async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
             return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
 
         async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
             self.list_calls += 1
-            if self.list_calls == 1:
+            if self.list_calls == 1 or not published:
                 return [source_artifact]
             return [source_artifact, converted_artifact]
 
@@ -672,7 +689,7 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
             return ()
 
         def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
-            return {}
+            return {"88001": SourceConversionFileStatus.FAILED} if _result.status is SourceConversionStatus.FAILED else {}
 
         async def download_artifact(self, artifact_id: str, *, request_bearer_token: str | None = None, max_bytes: int | None = None) -> bytes:
             assert artifact_id == "88002"
@@ -681,6 +698,11 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
         async def aclose(self) -> None:
             self.closed = True
 
+    failures = []
+    reports = []
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "1")
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", lambda exc, **kw: reports.append((exc, kw)))
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_failed", lambda **kwargs: failures.append(kwargs))
     provider = _ConversionProvider()
     inserted_rows: list[Any] = []
     marked_ready: list[dict[UUID, int]] = []
@@ -739,8 +761,20 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
     )
 
     assert provider.conversion_requests == ["REF:101"]
-    assert provider.list_calls == 2
+    assert provider.status_calls == 1
     assert provider.closed is True
+    if isinstance(status, DocumentSourceUnavailable):
+        assert provider.list_calls == 1
+        assert [kw["operation"] for _, kw in reports] == ["manual_supplement_conversion_poll_unavailable"]
+        assert "private-token-and-filename" not in repr(reports)
+    else:
+        assert provider.list_calls == 2
+        assert not reports
+    if reason:
+        assert [failure["metadata"]["error_code"] for failure in failures] == [reason]
+        assert not inserted_rows
+        return
+    assert not failures
     assert len(inserted_rows) == 1
     row = inserted_rows[0]
     assert row.source_provider_source_file_id == "88001"

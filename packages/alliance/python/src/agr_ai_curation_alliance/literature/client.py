@@ -253,15 +253,15 @@ class ABCLiteratureClient:
         curie_or_reference_id: str,
         *,
         wait: bool = False,
+        dry_run: bool = False,
         request_bearer_token: str | None = None,
     ) -> Mapping[str, Any]:
         reference_path = self._path_segment(curie_or_reference_id)
+        params = {"dry_run": "true"} if dry_run else {"wait": _bool_param(wait)}
+        params["overwrite_tei_md"] = "true"
         return await self._get_json(
             f"/reference/referencefile/conversion_request/{reference_path}",
-            params={
-                "wait": _bool_param(wait),
-                "overwrite_tei_md": "true",
-            },
+            params=params,
             request_bearer_token=request_bearer_token,
         )
 

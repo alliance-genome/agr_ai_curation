@@ -970,12 +970,8 @@ def start_supplement_wait_job(
         session.close()
 
 
-# The job's record of the provider's on-demand conversion requests it sent
-# (KANBAN-2191 / ALL-1725): ``on_demand_sent_at`` (the import's one request) and
-# ``end_sent_at`` (the one request at the end of the main paper's wait). Each is
-# written before its request is sent, so a request is never sent twice for a job.
+# Written before submission so a replay cannot start a second conversion.
 CONVERSION_REQUESTS_KEY = "provider_conversion_requests"
-CONVERSION_REQUEST_KINDS = frozenset({"on_demand_sent_at", "end_sent_at"})
 
 
 def conversion_requests_sent(job: PdfJobResponse | None) -> dict[str, str]:
@@ -985,10 +981,8 @@ def conversion_requests_sent(job: PdfJobResponse | None) -> dict[str, str]:
     return dict((job.metadata or {}).get(CONVERSION_REQUESTS_KEY) or {})
 
 
-def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> bool:
+def record_provider_conversion_request(*, job_id: UUID | str) -> bool:
     """Claim a request under the job lock. Only a live, uncancelled owner can send it."""
-    if which not in CONVERSION_REQUEST_KINDS:
-        raise ValueError(f"Unknown conversion request kind: {which}")
     session = SessionLocal()
     try:
         job = session.execute(
@@ -1000,9 +994,9 @@ def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> boo
             raise PDFCancellationError("Processing cancelled by user request")
         metadata = dict(job.metadata_json or {})
         requests = dict(metadata.get(CONVERSION_REQUESTS_KEY) or {})
-        if which in requests:
+        if "on_demand_sent_at" in requests:
             return False
-        requests[which] = datetime.now(timezone.utc).isoformat()
+        requests["on_demand_sent_at"] = datetime.now(timezone.utc).isoformat()
         metadata[CONVERSION_REQUESTS_KEY] = requests
         job.metadata_json = metadata
         session.commit()
@@ -1392,7 +1386,7 @@ def _polling_stopped(job: PdfProcessingJob, *, now: datetime) -> bool:
         else get_document_source_poll_interval_seconds()
     )
     dead_after_seconds = get_document_source_dead_wait_polls() * (
-        interval_seconds + get_document_source_request_timeout_seconds()
+        interval_seconds + 2 * get_document_source_request_timeout_seconds()
     )
     return (now - _last_activity_timestamp(job)).total_seconds() > dead_after_seconds
 

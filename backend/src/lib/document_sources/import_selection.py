@@ -697,6 +697,21 @@ def _plain_conversion_value(value: Any) -> Any:
     return value
 
 
+async def read_conversion_status(
+    provider: DocumentSourceProvider,
+    reference: SourceReference | SourceArtifact | str,
+    *,
+    request_bearer_token: str | None,
+    job_id: str,
+    document_id: str,
+) -> SourceConversionResult:
+    """Read status for a waiting job and keep reference-wide failure details in server logs."""
+    answer = await provider.check_conversion_status(reference, request_bearer_token=request_bearer_token)
+    if answer.status is SourceConversionStatus.FAILED:
+        log_provider_conversion_details(answer, job_id=job_id, document_id=document_id)
+    return answer
+
+
 def log_provider_conversion_details(
     result: SourceConversionResult,
     *,

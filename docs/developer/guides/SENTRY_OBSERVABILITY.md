@@ -1148,6 +1148,11 @@ events):
   failure reports are not dropped, and `asyncio.CancelledError` is never
   replaced.
 
+A manual supplement upload whose read-only conversion poll ends on a provider
+outage reports `manual_supplement_conversion_poll_unavailable` once through
+the supplement failure facade. The warning uses a fixed message and exception
+type. Transient failures that recover within the poll budget stay quiet.
+
 Expected curator cancellations (`PDFCancellationError`), ordinary business
 refusals (`paper_not_completed`, `FileListingUnavailable`), and
 all-files-already-in-paper outcomes stay quiet. Reporting failures themselves

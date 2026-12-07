@@ -174,31 +174,16 @@ In an identifier batch, background processing starts papers with ready main
 Markdown ahead of papers that need conversion polling or PDFX. The import
 response lists papers in the curator's input order.
 
-**`DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT` (default 400) is our own polling cap,
-not a protection for ABC.** It bounds the listing reads one wait makes (plus the
-main wait's two conversion requests); start-up refuses wait settings over it.
-ABC recycles each API worker after about 1,000 requests from all of its clients,
-and an on-demand conversion runs inside the worker that accepted it, so no
-per-wait number can keep a conversion from being ended by a recycle; downloads
-and listings are not counted.
+`DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT` (default 400) bounds each wait's requests.
+At the default intervals, the main wait makes up to 241 requests including the
+submission, and a supplement wait makes up to 358 polling requests. Startup
+reports which interval to adjust when the configured wait exceeds the cap.
+Downloads and the supplement stage's initial listing are counted separately.
 
-**Operators: `DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS` depends on an ABC rule.**
-Before the deadline of a main paper's own on-demand request (the wait is timed
-from that request, also for later papers of a batch), AI Curation asks ABC once
-more why the main text has not appeared, and never after it. ABC answers a
-failed conversion with that failure, without converting again, for one hour
-after it failed. Keep the deadline at 3,600 seconds or less: above it, that late request can make ABC start a new
-conversion job (main text and pending supplements) for a paper that failed
-early. Nothing in AI Curation refuses a longer deadline.
-
-**Start-up check (KANBAN-2191 / ALL-1725):** start-up refuses
-`DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS` at or above
-`DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS` minus `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS`,
-naming the settings: the main paper's end request must be answerable before the
-deadline. With the pinned deadline of 600 and a poll of 30, any request timeout
-below 570 passes; the default 10 passes at every deadline the poll check allows.
-The wait's timeout message ("Provider conversion exceeded {n} seconds") gives the
-whole seconds actually waited since the paper's own request.
+`DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS` runs from the paper's own submission,
+including time queued behind earlier papers. Subsequent checks use ABC's
+read-only `dry_run=true` status and a fresh listing. Operators can adjust the
+deadline independently of ABC's retention period for failed jobs.
 
 **Release step (unchanged from KANBAN-1976 P7w):** production's prod-state
 override and dev's `.env` files still pin `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS=2`
