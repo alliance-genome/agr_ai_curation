@@ -115,21 +115,121 @@ def _flow_failure_tags(
     }
 
 
+_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY = "pinned_file_ids"
+_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY = "pending_supplements"
+_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY = "document_id"
+
+
+def _extract_execute_flow_runtime_scope_snapshot(
+    payload_json: Dict[str, Any] | List[Any] | None,
+    *,
+    flow_document_id: UUID | None,
+) -> tuple[Any | None, tuple[Any, ...] | None, bool, bool]:
+    """Restore durable pinned reading scope and pending-supplement snapshot on retry.
+
+    Returns ``(restored_scope, restored_pending, document_mismatch, has_document_binding)``.
+    """
+    if not isinstance(payload_json, dict):
+        return None, None, False, False
+    runtime_state = payload_json.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY)
+    if not isinstance(runtime_state, dict):
+        return None, None, False, False
+
+    has_document_binding = _EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY in runtime_state
+    if has_document_binding:
+        raw_saved_doc = runtime_state.get(_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY)
+        saved_doc_id = str(raw_saved_doc).strip() or None if raw_saved_doc is not None else None
+        current_doc_id = str(flow_document_id) if flow_document_id is not None else None
+        if saved_doc_id != current_doc_id:
+            return None, None, True, True
+    if flow_document_id is None:
+        return None, None, False, has_document_binding
+
+    restored_scope = None
+    raw_pinned = runtime_state.get(_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY)
+    if isinstance(raw_pinned, list):
+        from src.lib.document_files.readable import SelectedFilesScope
+
+        restored_scope = SelectedFilesScope(
+            str(flow_document_id),
+            frozenset(str(file_id) for file_id in raw_pinned if isinstance(file_id, str) and file_id.strip()),
+        )
+
+    restored_pending: tuple[Any, ...] | None = None
+    if _EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY in runtime_state:
+        from src.lib.document_files.pending_supplements import (
+            PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
+            extract_pending_supplements_from_metadata,
+        )
+
+        raw_pending = runtime_state.get(_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY)
+        if isinstance(raw_pending, list):
+            restored_pending = tuple(
+                extract_pending_supplements_from_metadata(
+                    {PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY: raw_pending}
+                )
+            )
+    return restored_scope, restored_pending, False, has_document_binding
+
+
+def _replay_document_matches(
+    messages: Sequence[ChatMessageRecord],
+    *,
+    flow_document_id: UUID | None,
+) -> bool:
+    """Verify any stored flow-summary document binding in ``messages`` matches ``flow_document_id``."""
+    expected_doc_id = str(flow_document_id) if flow_document_id is not None else None
+    for message in messages:
+        payload = message.payload_json
+        if not isinstance(payload, dict):
+            continue
+        if "document_id" in payload and (
+            message.message_type == "flow_summary" or "flow_id" in payload
+        ):
+            raw_doc = payload.get("document_id")
+            stored_doc_id = str(raw_doc).strip() or None if raw_doc is not None else None
+            if stored_doc_id != expected_doc_id:
+                return False
+    return True
+
+
 def _build_execute_flow_runtime_payload(
     payload_json: Dict[str, Any] | List[Any] | None,
     *,
     flow_run_id: str,
     trace_id: Optional[str],
+    document_id: UUID | str | None = None,
+    include_document_id: bool = False,
+    pinned_file_ids: Sequence[str] | None = None,
+    pending_supplements: Sequence[Any] | None = None,
 ) -> Dict[str, Any]:
     """Merge execute-flow runtime identifiers into a durable user-turn payload."""
 
     next_payload = dict(payload_json) if isinstance(payload_json, dict) else {}
+    existing_runtime = (
+        dict(next_payload.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY))
+        if isinstance(next_payload.get(_EXECUTE_FLOW_RUNTIME_STATE_KEY), dict)
+        else {}
+    )
     runtime_state: Dict[str, Any] = {
+        **existing_runtime,
         _EXECUTE_FLOW_RUNTIME_FLOW_RUN_ID_KEY: flow_run_id,
     }
     normalized_trace_id = str(trace_id or "").strip() or None
     if normalized_trace_id is not None:
         runtime_state[_EXECUTE_FLOW_RUNTIME_TRACE_ID_KEY] = normalized_trace_id
+    if include_document_id or document_id is not None:
+        runtime_state[_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY] = (
+            str(document_id) if document_id is not None else None
+        )
+    if pinned_file_ids is not None:
+        runtime_state[_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY] = sorted(str(fid) for fid in pinned_file_ids)
+    if pending_supplements is not None:
+        from src.lib.document_files.pending_supplements import serialize_pending_supplements
+
+        runtime_state[_EXECUTE_FLOW_RUNTIME_PENDING_SUPPLEMENTS_KEY] = serialize_pending_supplements(
+            pending_supplements
+        )
     next_payload[_EXECUTE_FLOW_RUNTIME_STATE_KEY] = runtime_state
     return next_payload
 
@@ -603,15 +703,30 @@ def _prepare_execute_flow_turn(
             role="user",
         )
         if existing_user_turn is not None:
-            replay = _build_execute_flow_turn_replay(
-                repository.list_messages_for_turn(
-                    session_id=session_id,
-                    user_auth_sub=user_id,
-                    chat_kind=ASSISTANT_CHAT_KIND,
-                    turn_id=turn_id,
+            restored_scope, restored_pending, doc_mismatch, has_doc_binding = (
+                _extract_execute_flow_runtime_scope_snapshot(
+                    existing_user_turn.payload_json,
+                    flow_document_id=flow_document_id,
                 )
             )
+            if doc_mismatch:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document does not match the original request.",
+                )
+            turn_messages = repository.list_messages_for_turn(
+                session_id=session_id,
+                user_auth_sub=user_id,
+                chat_kind=ASSISTANT_CHAT_KIND,
+                turn_id=turn_id,
+            )
+            replay = _build_execute_flow_turn_replay(turn_messages)
             if replay is not None:
+                if not _replay_document_matches(turn_messages, flow_document_id=flow_document_id):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Retried flow turn document does not match the original request.",
+                    )
                 stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
                     existing_user_turn.payload_json,
                 )
@@ -629,6 +744,43 @@ def _prepare_execute_flow_turn(
                     replay_assistant_message=replay_assistant_message,
                     resume_trace_id=stored_trace_id,
                 )
+            if not has_doc_binding:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
+                )
+            if restored_scope is not None or restored_pending is not None:
+                stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
+                    existing_user_turn.payload_json,
+                )
+                if stored_flow_run_id is None:
+                    stored_flow_run_id = flow_run_id
+                    repository.update_message_by_turn_id(
+                        session_id=session_id,
+                        user_auth_sub=user_id,
+                        turn_id=turn_id,
+                        role="user",
+                        payload_json=_build_execute_flow_runtime_payload(
+                            existing_user_turn.payload_json,
+                            flow_run_id=stored_flow_run_id,
+                            trace_id=stored_trace_id,
+                        ),
+                        trace_id=stored_trace_id,
+                    )
+                    db.commit()
+                from src.lib.document_files.readable import ReadingScope
+
+                return PreparedExecuteFlowTurn(
+                    turn_id=turn_id,
+                    flow_run_id=stored_flow_run_id,
+                    effective_user_message=existing_user_turn.content,
+                    replay_events=[],
+                    resume_trace_id=stored_trace_id,
+                    reading_scope=(
+                        restored_scope if restored_scope is not None else ReadingScope.ALL_READY_FILES
+                    ),
+                    pending_supplements=restored_pending,
+                )
 
     resolved_reading = resolve_session_reading(
         db,
@@ -641,6 +793,58 @@ def _prepare_execute_flow_turn(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
         )
+    scope_pending_supplements = None
+    effective_reading_scope = resolved_reading.scope
+    pinned_file_ids_for_turn: list[str] | None = None
+    if flow_document_id is not None:
+        from src.lib.document_files.pending_supplements import (
+            filter_ready_pending_supplements,
+            pending_supplements_for_document,
+        )
+        from src.lib.document_files.readable import ReadingScope, SelectedFilesScope
+        from src.models.sql.pdf_document import (
+            DOCUMENT_KIND_LIBRARY,
+            FILE_STATUS_READY,
+            PDFDocument,
+            PDFDocumentFile,
+        )
+        from src.models.sql.user import User
+
+        # Read pending BEFORE ready and reconcile against the subsequent ready set so
+        # a supplement completing between the two queries is included (not warned) and
+        # never silently omitted from both sets.
+        raw_pending = pending_supplements_for_document(db, flow_document_id)
+        ready_file_rows = list(
+            db.execute(
+                select(PDFDocumentFile)
+                .join(PDFDocument, PDFDocumentFile.document_id == PDFDocument.id)
+                .join(User, PDFDocument.user_id == User.id)
+                .where(
+                    PDFDocumentFile.document_id == flow_document_id,
+                    PDFDocumentFile.status == FILE_STATUS_READY,
+                    PDFDocument.document_kind == DOCUMENT_KIND_LIBRARY,
+                    User.auth_sub == user_id,
+                )
+                .order_by(PDFDocumentFile.tab_order.asc(), PDFDocumentFile.id.asc())
+            )
+            .scalars()
+            .all()
+        )
+        scope_pending_supplements = tuple(
+            filter_ready_pending_supplements(flow_document_id, raw_pending, ready_file_rows)
+        )
+        if (
+            scope_pending_supplements
+            and effective_reading_scope is ReadingScope.ALL_READY_FILES
+        ):
+            ready_file_ids = frozenset(str(row.id) for row in ready_file_rows)
+            effective_reading_scope = SelectedFilesScope(
+                str(flow_document_id),
+                ready_file_ids,
+            )
+            pinned_file_ids_for_turn = sorted(ready_file_ids)
+        elif isinstance(effective_reading_scope, SelectedFilesScope):
+            pinned_file_ids_for_turn = sorted(effective_reading_scope.file_ids)
 
     user_turn = repository.append_message(
         session_id=session_id,
@@ -653,6 +857,10 @@ def _prepare_execute_flow_turn(
             None,
             flow_run_id=flow_run_id,
             trace_id=None,
+            document_id=flow_document_id,
+            include_document_id=True,
+            pinned_file_ids=pinned_file_ids_for_turn,
+            pending_supplements=scope_pending_supplements,
         ),
     )
 
@@ -665,7 +873,8 @@ def _prepare_execute_flow_turn(
             flow_run_id=flow_run_id,
             effective_user_message=effective_user_message,
             replay_events=[],
-            reading_scope=resolved_reading.scope,
+            reading_scope=effective_reading_scope,
+            pending_supplements=scope_pending_supplements,
         )
 
     effective_user_message = user_turn.message.content
@@ -688,15 +897,29 @@ def _prepare_execute_flow_turn(
         )
         db.commit()
 
-    replay = _build_execute_flow_turn_replay(
-        repository.list_messages_for_turn(
-            session_id=session_id,
-            user_auth_sub=user_id,
-            chat_kind=ASSISTANT_CHAT_KIND,
-            turn_id=turn_id,
-        )
+    restored_scope, restored_pending, doc_mismatch, has_doc_binding = _extract_execute_flow_runtime_scope_snapshot(
+        user_turn.message.payload_json,
+        flow_document_id=flow_document_id,
     )
+    if doc_mismatch:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Retried flow turn document does not match the original request.",
+        )
+
+    turn_messages = repository.list_messages_for_turn(
+        session_id=session_id,
+        user_auth_sub=user_id,
+        chat_kind=ASSISTANT_CHAT_KIND,
+        turn_id=turn_id,
+    )
+    replay = _build_execute_flow_turn_replay(turn_messages)
     if replay is not None:
+        if not _replay_document_matches(turn_messages, flow_document_id=flow_document_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Retried flow turn document does not match the original request.",
+            )
         replay_events, replay_assistant_message = replay
         logger.info(
             "Returning durable replay for execute-flow turn %s",
@@ -710,6 +933,12 @@ def _prepare_execute_flow_turn(
             replay_events=replay_events,
             replay_assistant_message=replay_assistant_message,
             resume_trace_id=stored_trace_id,
+        )
+
+    if not has_doc_binding:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Retried flow turn document could not be verified.",
         )
 
     logger.info(
@@ -742,7 +971,10 @@ def _prepare_execute_flow_turn(
         effective_user_message=effective_user_message,
         replay_events=[],
         resume_trace_id=stored_trace_id,
-        reading_scope=resolved_reading.scope,
+        reading_scope=restored_scope if restored_scope is not None else effective_reading_scope,
+        pending_supplements=(
+            restored_pending if restored_pending is not None else scope_pending_supplements
+        ),
     )
 
 
@@ -942,6 +1174,31 @@ async def execute_flow_endpoint(
             else None
         )
         if expected_run_id is not None and active_executable_run.run_id == expected_run_id:
+            existing_turn = repository.get_owned_turn_message_including_deleted(
+                session_id=request.session_id,
+                user_auth_sub=user_id,
+                turn_id=request.turn_id,
+                role="user",
+            )
+            if existing_turn is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
+                )
+            _, _, doc_mismatch, has_doc_binding = _extract_execute_flow_runtime_scope_snapshot(
+                existing_turn.payload_json,
+                flow_document_id=request.document_id,
+            )
+            if not has_doc_binding:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document could not be verified.",
+                )
+            if doc_mismatch:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document does not match the original request.",
+                )
             return StreamingResponse(
                 executable_run_manager.observe(
                     active_executable_run,
@@ -1080,8 +1337,16 @@ async def execute_flow_endpoint(
             flow_run_id=prepared_turn.flow_run_id,
         )
 
+        from contextlib import nullcontext
+        from src.lib.document_files.readable import pending_supplements_snapshot_scope
+
+        pending_ctx = (
+            pending_supplements_snapshot_scope(request.document_id, prepared_turn.pending_supplements)
+            if request.document_id and prepared_turn.pending_supplements is not None
+            else nullcontext()
+        )
         try:
-            with reading_scope(prepared_turn.reading_scope):
+            with reading_scope(prepared_turn.reading_scope), pending_ctx:
                 async with aclosing(execute_flow(
                     flow=flow,
                     user_id=user_id,

@@ -20,7 +20,8 @@ Papers in your **Library** can include supplemental files alongside the main pap
 1. Open **Documents → Add Literature**, enter your identifiers under **Identifiers**, and click **Resolve**.
 2. On a resolved paper, click **Choose supplements** to see its files. The main paper is always included; tick any supplemental files you want to import with it.
    - Supplements already converted by your configured literature source are ready to add right away.
-   - When an import can request conversion, you may also tick an unconverted supplement. The import asks your literature source to convert it in the background while the main paper becomes usable without waiting; if conversion fails or times out, the main paper still finishes and **PDF Jobs** explains why the supplement was not added.
+   - When an import can request conversion, you may also tick unconverted supplements. The import asks your literature source to convert them in the background while the main paper becomes usable right away. Each chosen supplement becomes readable on its own as soon as it finishes converting instead of waiting for every other supplement to finish first; if a supplement fails or times out, the main paper and any supplements that already finished stay ready, and **PDF Jobs** explains why the remaining file was not added.
+   - While any chosen or uploaded supplements are still converting, paused, or being added, **Chat** (the **Reading** menu), **Curation Flows**, **Batch**, and **Prepare for Curation** / the review workspace warn you which files are not ready yet and have not been read.
    - Files that cannot be added (such as unsupported file types, large data files, or text that did not pass readability checks) explain why without a checkbox.
 3. Click **Import with 1 supplement** (or **Import with {n} supplements**) to start the import. To import only the main paper, leave supplements unticked and click **Resolve and Import**.
 4. Follow per-file progress in the **PDF Jobs** panel below. Each supplement reports whether it is waiting for the main paper, waiting to be added, waiting for conversion, being added, **Added**, or **Not added** with the reason. You can leave the page once the import starts.
@@ -33,8 +34,8 @@ If a paper is already in your **Library**, Add Literature links you to it there 
 
 1. Open **Documents → Library**. The **Source & Files** column shows each paper's source, link state, and how many ready files it holds.
 2. Click **View Details** on a paper to open its details dialog. The **Files** section lists files already in the paper along with other files available from your configured literature source.
-3. Tick any converted supplements you want to include and click **Add 1 file** (or **Add {n} files**).
-   - Adding from the Library offers supplements from your literature source; use **Refresh details** in the dialog header to check again later.
+3. Tick any converted or unconverted supplements you want to include and click **Add 1 file** (or **Add {n} files**).
+   - Ready supplements are added right away; unconverted supplements request conversion in the background when supported and become readable one by one as each finishes. Use **Refresh details** in the dialog header to check for newly available source files later.
    - Adding supplements from your literature source applies to papers imported from or linked to that source (your uploaded PDF stays private in AI Curation as the main paper and is never pushed to your literature source; for unlinked uploaded PDFs, link the paper under **Source** or use **Upload file** below). Adding or removing is paused while an import or add job is active on the paper (you can click **Cancel** on a paused wait to free the paper immediately).
 4. When the files finish adding while the details dialog is open, the paper's file list, the Library **Source & Files** count, and any open PDF viewer for that paper refresh automatically. If you close the details dialog before the job finishes, reopen it later to check the result.
 

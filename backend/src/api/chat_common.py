@@ -438,6 +438,7 @@ def _persist_extraction_candidates(
     trace_id: Optional[str],
     source_kind: CurationExtractionSourceKind,
     flow_run_id: Optional[str] = None,
+    pending_supplements: Sequence[Any] | None = None,
     db: Optional[Session] = None,
 ) -> None:
     """Persist extraction candidates and propagate failures to the caller."""
@@ -467,6 +468,9 @@ def _persist_extraction_candidates(
                 metadata=dict(candidate.metadata),
                 history_invocation_ids=candidate.history_invocation_ids,
                 files_read_unrecorded=candidate.files_read_unrecorded,
+                pending_supplements_at_extraction=(
+                    list(pending_supplements) if pending_supplements is not None else None
+                ),
             )
         )
     if not requests:
@@ -1716,6 +1720,11 @@ def _prepare_chat_stream_turn(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
         )
+    scope_pending_supplements = None
+    if active_document_id is not None:
+        from src.lib.document_files.pending_supplements import pending_supplements_for_document
+
+        scope_pending_supplements = tuple(pending_supplements_for_document(db, active_document_id))
 
     if existing_user_turn is None:
         route = _new_chat_route(
@@ -1786,6 +1795,7 @@ def _prepare_chat_stream_turn(
         route=route,
         user_turn_created=user_turn.created,
         reading_scope=resolved_reading.scope,
+        pending_supplements=scope_pending_supplements,
     )
 
 
@@ -1802,6 +1812,7 @@ def _persist_completed_chat_stream_turn(
     document_id: Optional[str],
     flow_terminal_events: Sequence[Dict[str, Any]] | None = None,
     validation_review: Dict[str, Any] | None = None,
+    pending_supplements: Sequence[Any] | None = None,
     failure_message: str | None = None,
     failure_state: str = "turn_failed",
 ) -> ChatMessageRecord:
@@ -1860,6 +1871,7 @@ def _persist_completed_chat_stream_turn(
             session_id=session_id,
             trace_id=trace_id,
             source_kind=CurationExtractionSourceKind.CHAT,
+            pending_supplements=pending_supplements,
             db=completion_db,
         )
         completion_db.commit()

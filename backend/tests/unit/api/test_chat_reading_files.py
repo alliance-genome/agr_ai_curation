@@ -386,6 +386,10 @@ def _db_stub():
     return SimpleNamespace(
         commit=lambda: commits.append("commit"),
         rollback=lambda: rollbacks.append("rollback"),
+        execute=lambda *_args, **_kwargs: SimpleNamespace(
+            scalars=lambda: SimpleNamespace(all=lambda: []),
+            all=lambda: [],
+        ),
         commits=commits,
         rollbacks=rollbacks,
     )

@@ -445,6 +445,10 @@ async def add_files_to_paper_with_listing(
     commit_state: SupplementAddCommit | None = None,
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
+    caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     """Add the chosen converted supplements using a listing the caller already holds.
 
@@ -501,8 +505,12 @@ async def add_files_to_paper_with_listing(
         commit_state=commit_state,
         settled_outcomes=settled_outcomes,
         display_names=display_names,
+        caller_reports_download_outages=caller_reports_download_outages,
+        outage_sink=outage_sink,
+        on_insert_in_session=on_insert_in_session,
+        on_ready_in_session=on_ready_in_session,
     )
-    if not result.added:
+    if not result.added and not caller_reports_download_outages:
         # No ready-file commit reported this import's download outages.
         _report_add_download_outages(result)
     return result
@@ -523,6 +531,10 @@ async def _add_files_using_listing(
     complete_job_id: UUID | None = None,
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
+    caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     from src.lib.openai_agents.config import (
         get_document_file_max_converted_text_bytes,
@@ -564,6 +576,10 @@ async def _add_files_using_listing(
             download_cap=download_cap, weaviate_client=weaviate_client, stage_checkpoint=stage_checkpoint,
             commit_state=commit,
             complete_job_id=complete_job_id,
+            caller_reports_download_outages=caller_reports_download_outages,
+            outage_sink=outage_sink,
+            on_insert_in_session=on_insert_in_session,
+            on_ready_in_session=on_ready_in_session,
         )
     finally:
         for item in accepted:
@@ -593,6 +609,10 @@ async def _check_and_write(
     stage_checkpoint: Checkpoint,
     commit_state: SupplementAddCommit,
     complete_job_id: UUID | None = None,
+    caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> None:
     from src.lib.openai_agents.config import get_document_file_max_pdf_bytes
 
@@ -710,12 +730,17 @@ async def _check_and_write(
             ))
     finally:
         if provenance_outage_count:
-            report_download_outage(
-                component="document_files",
-                operation="supplement_page_provenance_download_unavailable",
-                message="Document source unavailable while downloading supplement page provenance",
-                counts={"unavailable_count": provenance_outage_count},
-            )
+            if caller_reports_download_outages and outage_sink is not None:
+                outage_sink["provenance_unavailable_count"] = (
+                    outage_sink.get("provenance_unavailable_count", 0) + provenance_outage_count
+                )
+            else:
+                report_download_outage(
+                    component="document_files",
+                    operation="supplement_page_provenance_download_unavailable",
+                    message="Document source unavailable while downloading supplement page provenance",
+                    counts={"unavailable_count": provenance_outage_count},
+                )
 
     if accepted:
         skipped = await _write(
@@ -729,6 +754,9 @@ async def _check_and_write(
             ordered=ordered,
             outcomes=outcomes,
             complete_job_id=complete_job_id,
+            caller_reports_download_outages=caller_reports_download_outages,
+            on_insert_in_session=on_insert_in_session,
+            on_ready_in_session=on_ready_in_session,
         )
         for item in accepted:
             provider_file_id = item.listed.provider_file_id
@@ -1124,6 +1152,9 @@ async def _write(
     ordered: Sequence[ChosenFile],
     outcomes: Mapping[str, FileOutcome],
     complete_job_id: UUID | None = None,
+    caller_reports_download_outages: bool = False,
+    on_insert_in_session: Callable[[Any], None] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import DocumentFileError, mark_files_ready
     from src.lib.document_sources.ingestion import _save_processed_json, _save_source_markdown
@@ -1171,11 +1202,18 @@ async def _write(
                 sizes,
                 on_ready_in_session=complete_job_in_session,
             )
+        elif on_ready_in_session is not None:
+            await asyncio.to_thread(
+                mark_files_ready,
+                sizes,
+                on_ready_in_session=lambda session: on_ready_in_session(session, committed_result),
+            )
         else:
             await asyncio.to_thread(mark_files_ready, sizes)
         commit_state.committed = True
         commit_state.result = committed_result
-        _report_add_download_outages(committed_result)
+        if not caller_reports_download_outages:
+            _report_add_download_outages(committed_result)
         try:
             await _after_add(document_id, subject, weaviate_client)
         except Exception as exc:
@@ -1206,6 +1244,8 @@ async def _write(
         copy_ids_by_file = {item.listed.provider_file_id: _listed_copy_ids(item.listed) for item in written}
         text_bytes_by_file = {item.listed.provider_file_id: item.prepared.text_bytes for item in written}
         insert_kwargs: dict[str, Any] = {}
+        if on_insert_in_session is not None:
+            insert_kwargs["on_insert_in_session"] = on_insert_in_session
         if getattr(paper, "reference_source", None) is CurationDocumentReferenceSource.CURATOR_LINK:
             insert_kwargs["expected_curator_link"] = (
                 paper.source_provider or "",
@@ -1474,6 +1514,7 @@ def _insert_rows(
     text_bytes_by_file: Mapping[str, int] | None = None,
     *,
     expected_curator_link: tuple[str, str] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import FileRangeMissingError
     from src.lib.document_sources.file_listing_service import FileListingUnavailable
@@ -1487,6 +1528,10 @@ def _insert_rows(
     max_files = get_document_max_files_per_paper()
     max_text_bytes = get_document_paper_max_text_bytes()
     with SessionLocal() as session, session.begin():
+        # Acquire PdfProcessingJob FOR UPDATE before PDFDocument FOR UPDATE to match
+        # the canonical lock order used by stale recovery, cancellation, and mark_files_ready.
+        if on_insert_in_session is not None:
+            on_insert_in_session(session)
         # Serialize with other writers of the paper's files and curator reference link
         # mutations (which also lock PDFDocument FOR UPDATE).
         session.execute(select(PDFDocument.id).where(PDFDocument.id == document_id).with_for_update())
@@ -1924,7 +1969,22 @@ def start_supplement_add(
         # The paper's name, never its id, names the job; its kind keeps it out of the paper's status.
         return create_job_in_session(
             session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
-            metadata={JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND},
+            metadata={
+                JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND,
+                "supplements": [
+                    {
+                        "provider_file_id": chosen.provider_file_id,
+                        "display_name": None,
+                        "state": SupplementState.ADDING.value,
+                        "reason_code": None,
+                        "observed_at": None,
+                        "file_id": None,
+                        "measured_value": None,
+                        "limit_value": None,
+                    }
+                    for chosen in files
+                ],
+            },
         )
 
 
@@ -2142,7 +2202,9 @@ def _login_expired_entries(
 
 def start_add_wait(
     job_id: str, document_id: str, plan: SupplementPlan, *,
-    resume_entries: list[dict] | None = None, lifetime_ends_at: float | None = None,
+    resume_entries: list[dict] | None = None,
+    resume_outage_counts: dict[str, int] | None = None,
+    lifetime_ends_at: float | None = None,
 ) -> asyncio.Task:
     from src.lib.document_sources import supplement_wait
     from src.lib.document_sources.file_listing_service import list_files_for_paper, list_files_for_paper_from_artifacts
@@ -2158,10 +2220,12 @@ def start_add_wait(
             await supplement_wait.run_supplement_stage(
                 job_id=job_id, document_id=document_id, owner_user_id=plan.owner_user_id,
                 plan=plan, conversion_requested=False, last_answer=None, main_ready_at=started_at,
-                request_for_add=resume_entries is None, resume_entries=resume_entries, lifetime_ends_at=lifetime_ends_at,
+                request_for_add=resume_entries is None, resume_entries=resume_entries,
+                resume_outage_counts=resume_outage_counts, lifetime_ends_at=lifetime_ends_at,
                 provider=provider, weaviate_client=get_connection(caller_reports_failure=True),
                 outcomes=outcomes, list_files=list_files_for_paper,
                 list_files_from_artifacts=list_files_for_paper_from_artifacts, add_files=add_files_to_paper_with_listing,
+                caller_reports_download_outages=True,
             )
         finally:
             await _close_provider(provider)

@@ -3,6 +3,7 @@ import {
   Box,
   Button,
   Checkbox,
+  Divider,
   Menu,
   MenuItem,
   Tooltip,
@@ -12,7 +13,16 @@ import { alpha, useTheme } from '@mui/material/styles'
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
 import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 
-import { fileDisplayLabel, type ViewerFile } from '@/components/pdfViewer/viewerFiles'
+import {
+  fileDisplayLabel,
+  type PendingSupplement,
+  type ViewerFile,
+} from '@/components/pdfViewer/viewerFiles'
+import {
+  formatPendingSupplementsCountLabel,
+  pendingSupplementName,
+  pendingSupplementStateLabel,
+} from '@/features/documents/pendingSupplements'
 
 const DEFAULT_MAX_FILENAME_LENGTH = 28
 
@@ -39,6 +49,8 @@ export interface ChatReadingSummary {
   documentId: string | null
   /** Ready files for the active paper in canonical tab order. */
   readyFiles: ViewerFile[]
+  /** Chosen or uploading supplemental files not readable yet. */
+  pendingSupplements?: PendingSupplement[]
   /** Effective selected ready file IDs in canonical tab order. */
   selectedFileIds: string[]
   /** True once the curator customized Reading for this session & paper. */
@@ -63,6 +75,8 @@ export interface ChatReadingSummary {
 export interface FileReadingMenuProps {
   /** Paper files (non-ready files are ignored; keyed strictly by canonical file_id). */
   files: readonly ViewerFile[]
+  /** Chosen or uploading supplemental files not readable yet. */
+  pendingSupplements?: readonly PendingSupplement[]
   /** Currently ticked canonical file IDs. */
   selectedFileIds: readonly string[]
   /** Called with the updated ordered list of canonical ready file IDs. */
@@ -149,6 +163,7 @@ export function formatReadingTooltip(
   files: readonly ViewerFile[],
   selectedFileIds: readonly string[],
   disabledReason?: string,
+  pendingSupplements?: readonly PendingSupplement[],
 ): string {
   const { selectedFiles } = resolveSelectedReadyFiles(files, selectedFileIds)
   const baseText = selectedFiles.length === 0
@@ -161,11 +176,18 @@ export function formatReadingTooltip(
         ))
         .join(', ')
 
-  return disabledReason ? `${baseText} — ${disabledReason}` : baseText
+  const pendingText = pendingSupplements && pendingSupplements.length > 0
+    ? `Not ready yet (not read by AI): ${pendingSupplements
+        .map((item) => `${pendingSupplementName(item)} (${pendingSupplementStateLabel(item)})`)
+        .join(', ')}`
+    : null
+
+  return [baseText, pendingText, disabledReason].filter(Boolean).join(' — ')
 }
 
 export function FileReadingMenu({
   files,
+  pendingSupplements = [],
   selectedFileIds,
   onChange,
   disabled = false,
@@ -195,11 +217,20 @@ export function FileReadingMenu({
       readyFiles,
       selectedFileIds,
       disabled ? disabledReason : undefined,
+      pendingSupplements,
     ),
-    [disabled, disabledReason, readyFiles, selectedFileIds],
+    [disabled, disabledReason, pendingSupplements, readyFiles, selectedFileIds],
   )
 
   const isEmpty = selectedFiles.length === 0
+  const hasPendingSupplements = pendingSupplements.length > 0
+  const pendingCountLabel = hasPendingSupplements
+    ? formatPendingSupplementsCountLabel(pendingSupplements)
+    : null
+  const showWarningCue = isEmpty || hasPendingSupplements
+  const warningTextColor = theme.palette.mode === 'dark'
+    ? theme.palette.warning.light
+    : theme.palette.warning.dark
   const isButtonDisabled = disabled || readyFiles.length === 0
   const isOpen = Boolean(anchorEl) && !isButtonDisabled
 
@@ -244,46 +275,60 @@ export function FileReadingMenu({
             type="button"
             size={size}
             variant="outlined"
-            color={isEmpty ? 'warning' : 'inherit'}
+            color={showWarningCue ? 'warning' : 'inherit'}
             disabled={isButtonDisabled}
             onClick={handleOpen}
-            aria-label={`${ariaLabel}: ${compactLabel}`}
+            aria-label={
+              pendingCountLabel
+                ? `${ariaLabel}: ${compactLabel}, ${pendingCountLabel}`
+                : `${ariaLabel}: ${compactLabel}`
+            }
             aria-haspopup="menu"
             aria-expanded={isOpen ? 'true' : undefined}
             aria-controls={isOpen ? menuId : undefined}
             data-reading-empty={isEmpty ? 'true' : 'false'}
-            startIcon={isEmpty ? <WarningAmberIcon fontSize="small" /> : undefined}
-            endIcon={<KeyboardArrowDownIcon fontSize="small" />}
+            data-reading-pending-count={String(pendingSupplements.length)}
+            startIcon={showWarningCue ? <WarningAmberIcon sx={{ fontSize: 16 }} /> : undefined}
+            endIcon={<KeyboardArrowDownIcon sx={{ fontSize: 16 }} />}
             sx={{
               textTransform: 'none',
-              fontSize: size === 'small' ? '0.8rem' : '0.875rem',
+              fontSize: size === 'small' ? '0.8125rem' : '0.875rem',
               fontWeight: isEmpty ? 600 : 500,
               lineHeight: 1.25,
               py: size === 'small' ? 0.25 : 0.5,
               px: 1,
-              minHeight: size === 'small' ? 26 : 32,
+              minHeight: size === 'small' ? 28 : 34,
+              '@media (pointer: coarse)': {
+                minHeight: 44,
+              },
               minWidth: 0,
               maxWidth: '100%',
               whiteSpace: 'nowrap',
-              borderColor: isEmpty
-                ? theme.palette.warning.main
+              borderColor: showWarningCue
+                ? alpha(theme.palette.warning.main, isEmpty ? 1 : 0.55)
                 : theme.palette.divider,
               color: isEmpty
-                ? theme.palette.warning.main
+                ? warningTextColor
                 : theme.palette.text.primary,
-              backgroundColor: isEmpty
-                ? alpha(theme.palette.warning.main, 0.1)
+              backgroundColor: showWarningCue
+                ? alpha(
+                    theme.palette.warning.main,
+                    isEmpty
+                      ? 0.1
+                      : (theme.palette.mode === 'dark' ? 0.1 : 0.06),
+                  )
                 : 'transparent',
-              '&:hover': {
-                borderColor: isEmpty
-                  ? theme.palette.warning.dark
-                  : theme.palette.text.secondary,
-                backgroundColor: isEmpty
-                  ? alpha(theme.palette.warning.main, 0.16)
-                  : theme.palette.action.hover,
-              },
               '& .MuiButton-startIcon': {
                 mr: 0.5,
+                color: warningTextColor,
+              },
+              '&:hover': {
+                borderColor: showWarningCue
+                  ? theme.palette.warning.main
+                  : theme.palette.text.secondary,
+                backgroundColor: showWarningCue
+                  ? alpha(theme.palette.warning.main, isEmpty ? 0.16 : 0.14)
+                  : theme.palette.action.hover,
               },
               '& .MuiButton-endIcon': {
                 ml: 0.5,
@@ -300,6 +345,20 @@ export function FileReadingMenu({
             >
               {compactLabel}
             </Box>
+            {pendingCountLabel && (
+              <Box
+                component="span"
+                sx={{
+                  ml: 0.5,
+                  fontSize: '0.75rem',
+                  fontWeight: 600,
+                  color: warningTextColor,
+                  flexShrink: 0,
+                }}
+              >
+                · {pendingCountLabel}
+              </Box>
+            )}
           </Button>
         </Box>
       </Tooltip>
@@ -368,6 +427,65 @@ export function FileReadingMenu({
             </MenuItem>
           )
         })}
+        {hasPendingSupplements && (
+          <Box
+            component="li"
+            role="presentation"
+            data-testid="reading-menu-pending-section"
+            sx={{ listStyle: 'none' }}
+          >
+            <Divider sx={{ my: 0.5 }} />
+            <Box
+              sx={{
+                px: 1.5,
+                py: 0.75,
+                backgroundColor: alpha(
+                  theme.palette.warning.main,
+                  theme.palette.mode === 'dark' ? 0.1 : 0.06,
+                ),
+              }}
+            >
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, mb: 0.5 }}>
+                <WarningAmberIcon sx={{ fontSize: 16, color: warningTextColor, flexShrink: 0 }} />
+                <Typography
+                  variant="caption"
+                  sx={{ fontWeight: 600, color: warningTextColor, lineHeight: 1.3 }}
+                >
+                  Not ready yet (not read by AI)
+                </Typography>
+              </Box>
+              <Box
+                component="ul"
+                aria-label="Pending supplements not ready yet"
+                sx={{ m: 0, pl: 2, display: 'flex', flexDirection: 'column', gap: 0.375 }}
+              >
+                {pendingSupplements.map((item, index) => (
+                  <Box component="li" key={`${pendingSupplementName(item)}-${item.state}-${index}`}>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        display: 'block',
+                        color: 'text.primary',
+                        fontWeight: 500,
+                        overflowWrap: 'anywhere',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {pendingSupplementName(item)}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ display: 'block', lineHeight: 1.2 }}
+                    >
+                      {pendingSupplementStateLabel(item)}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          </Box>
+        )}
       </Menu>
     </>
   )

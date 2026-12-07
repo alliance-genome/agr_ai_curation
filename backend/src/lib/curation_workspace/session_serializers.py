@@ -229,6 +229,7 @@ def _session_document_ref(
     document: PDFDocument | None,
     *,
     viewer_user_id: int | None = None,
+    pending_supplements: Sequence[Any] | None = None,
 ) -> CurationSessionDocumentRef:
     """The session's document with its files, as the viewer's files route lists them."""
 
@@ -238,9 +239,16 @@ def _session_document_ref(
     include_curator_link = _curator_link_visible_to_viewer(document, viewer_user_id)
     base_ref = _document_ref(document, include_curator_link=include_curator_link)
     reference_link = getattr(document, "reference_link", None) if include_curator_link else None
+    file_refs = viewer_file_refs(document)
+    if not include_curator_link:
+        file_refs = [
+            file_ref
+            for file_ref in file_refs
+            if not (file_ref.role == "supplement" and file_ref.status == "pending")
+        ]
     return CurationSessionDocumentRef(
         **base_ref.model_dump(),
-        files=viewer_file_refs(document),
+        files=file_refs,
         reference_title=(
             getattr(reference_link, "reference_title", None)
             if base_ref.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
@@ -249,6 +257,7 @@ def _session_document_ref(
         provider_supplement_count=(
             provider_supplement_count(document) if include_curator_link else 0
         ),
+        pending_supplements=list(pending_supplements or ()) if include_curator_link else [],
     )
 
 
@@ -754,6 +763,8 @@ def _session_summary(
     session: ReviewSessionModel,
     document_map: dict[UUID, PDFDocument],
     user_map: dict[str, User],
+    *,
+    pending_supplements_by_doc: Mapping[UUID, Sequence[Any]] | None = None,
 ) -> CurationSessionSummary:
     session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
     viewer_user_id = session_owner.id if session_owner is not None else None
@@ -764,6 +775,11 @@ def _session_summary(
         document=_session_document_ref(
             document_map.get(session.document_id),
             viewer_user_id=viewer_user_id,
+            pending_supplements=(
+                pending_supplements_by_doc.get(session.document_id)
+                if pending_supplements_by_doc is not None
+                else None
+            ),
         ),
         flow_run_id=session.flow_run_id,
         progress=_session_progress(session),
@@ -786,9 +802,28 @@ def _session_detail(
     user_map: dict[str, User],
 ) -> CurationReviewSession:
     from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
+    from src.lib.document_files.pending_supplements import (
+        collect_extraction_pending_supplements,
+        collect_read_supplement_pending_keys,
+        filter_pending_supplements_read_in_files,
+        pending_supplements_for_documents,
+    )
 
     adapter = load_curation_adapter_registry().get_export_adapter(session.adapter_key)
-    summary = _session_summary(session, document_map, user_map)
+    session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
+    viewer_user_id = session_owner.id if session_owner is not None else None
+    doc = document_map.get(session.document_id)
+    pending_by_doc = (
+        pending_supplements_for_documents(db, (session.document_id,))
+        if doc is not None and _curator_link_visible_to_viewer(doc, viewer_user_id)
+        else {}
+    )
+    summary = _session_summary(
+        session,
+        document_map,
+        user_map,
+        pending_supplements_by_doc=pending_by_doc,
+    )
     latest_submission = _submission_record(session.submissions[-1]) if session.submissions else None
     summary_payload = summary.model_dump()
     summary_payload["adapter"] = _adapter_ref(session)
@@ -799,6 +834,26 @@ def _session_detail(
         if raw_layout is not None
         else None
     )
+    extraction_records = _extraction_records(session)
+    extraction_pending = collect_extraction_pending_supplements(
+        record.metadata for record in extraction_records
+    )
+    persisted_read_keys = collect_read_supplement_pending_keys(
+        record.metadata for record in extraction_records
+    )
+    all_read_files = [
+        entry
+        for record in extraction_records
+        for entry in (record.files_read or ())
+    ]
+    extraction_pending = filter_pending_supplements_read_in_files(
+        db,
+        session.document_id,
+        extraction_pending,
+        all_read_files,
+        document_files=getattr(doc, "files", None) if doc is not None else None,
+        extra_read_keys=persisted_read_keys,
+    )
 
     return CurationReviewSession(
         **summary_payload,
@@ -806,7 +861,8 @@ def _session_detail(
         session_version=session.session_version,
         workspace_layout=workspace_layout,
         execution_receipts=[row.execution_receipt for row in getattr(session, "execution_revisions", [])],
-        extraction_results=_extraction_records(session),
+        extraction_results=extraction_records,
+        extraction_pending_supplements=extraction_pending,
         latest_submission=latest_submission,
         submitted_at=session.submitted_at,
         paused_at=session.paused_at,

@@ -98,6 +98,11 @@ import WorkspaceNoticeStrip, {
   type WorkspaceNoticeItem,
 } from '@/features/curation/workspace/WorkspaceNoticeStrip'
 import {
+  extractPendingSupplementsFromExtractionResults,
+  formatCurationPendingSupplementsWarning,
+} from '@/features/documents/pendingSupplements'
+import { usePaperFiles } from '@/features/documents/usePaperFiles'
+import {
   broadcastDocumentReferenceChanged,
   dispatchDocumentsListInvalidated,
   fetchDocumentSourceProviderConfiguration,
@@ -1325,9 +1330,40 @@ function CurationWorkspacePageContent({
     submissionWipDialogOpen,
   ])
 
+  const initialPendingSupplements = workspace.session.document.pending_supplements ?? []
+  const polledPaperFiles = usePaperFiles(workspace.session.document.document_id, {
+    hasKnownPendingSupplements: initialPendingSupplements.length > 0,
+  })
+  const livePendingSupplements = polledPaperFiles.hasFreshData
+    ? polledPaperFiles.pendingSupplements
+    : initialPendingSupplements
+  const extractionPendingSupplements = useMemo(
+    () => (
+      workspace.session.extraction_pending_supplements !== undefined
+        ? workspace.session.extraction_pending_supplements
+        : extractPendingSupplementsFromExtractionResults(workspace.session.extraction_results)
+    ),
+    [workspace.session.extraction_pending_supplements, workspace.session.extraction_results],
+  )
+  const pendingSupplementsWarning = useMemo(
+    () => formatCurationPendingSupplementsWarning(
+      livePendingSupplements,
+      extractionPendingSupplements,
+    ),
+    [extractionPendingSupplements, livePendingSupplements],
+  )
+
   // Consolidate all workspace alert sources into a single compact notice strip.
   const notices = useMemo<WorkspaceNoticeItem[]>(() => {
     const items: WorkspaceNoticeItem[] = []
+    if (pendingSupplementsWarning) {
+      items.push({
+        id: 'pending-supplements-warning',
+        severity: 'warning',
+        label: 'Supplements',
+        message: pendingSupplementsWarning,
+      })
+    }
     if (runtimeWarning) {
       items.push({ id: 'runtime-warning', severity: 'warning', message: runtimeWarning })
     }
@@ -1379,6 +1415,7 @@ function CurationWorkspacePageContent({
     envelopeRowsQuery.isPending,
     exportError,
     horizontalGridModel,
+    pendingSupplementsWarning,
     referenceSyncWarning,
     runtimeWarning,
     submissionError,
@@ -1424,6 +1461,7 @@ function CurationWorkspacePageContent({
         headerSlot={(
           <WorkspaceHeader
             isPdfVisible={isPdfVisible}
+            livePendingSupplements={livePendingSupplements}
             onShowPdf={showPdf}
             referenceSlot={shouldShowReferenceControl ? (
               <DocumentReferenceControl

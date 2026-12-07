@@ -305,6 +305,14 @@ async def chat_endpoint(
         validation_review = None
         flow_outcome = FlowRunOutcome()
 
+        from contextlib import nullcontext
+        from src.lib.document_files.readable import pending_supplements_snapshot_scope
+
+        pending_ctx = (
+            pending_supplements_snapshot_scope(document_id, prepared_turn.pending_supplements)
+            if document_id and prepared_turn.pending_supplements is not None
+            else nullcontext()
+        )
         with gen_ai_workflow_transaction(
             name="/api/chat",
             workflow="assistant_chat",
@@ -313,7 +321,7 @@ async def chat_endpoint(
             document_present=bool(document_id),
             input_preview=effective_user_message,
         ) as sentry_transaction:
-            with reading_scope(prepared_turn.reading_scope):
+            with reading_scope(prepared_turn.reading_scope), pending_ctx:
                 async with aclosing(_run_resolved_chat_route(
                     route=resolved_route,
                     outcome=flow_outcome,
@@ -456,6 +464,7 @@ async def chat_endpoint(
                         session_id=session_id,
                         trace_id=trace_id,
                         source_kind=CurationExtractionSourceKind.CHAT,
+                        pending_supplements=prepared_turn.pending_supplements,
                         db=db,
                     )
                     _append_preferred_flow_transcript_rows(
@@ -892,8 +901,16 @@ async def chat_stream_endpoint(
             )))
             return events
 
+        from contextlib import nullcontext
+        from src.lib.document_files.readable import pending_supplements_snapshot_scope
+
+        pending_ctx = (
+            pending_supplements_snapshot_scope(document_id, prepared_turn.pending_supplements)
+            if document_id and prepared_turn.pending_supplements is not None
+            else nullcontext()
+        )
         try:
-            with reading_scope(prepared_turn.reading_scope):
+            with reading_scope(prepared_turn.reading_scope), pending_ctx:
                 async with aclosing(_run_resolved_chat_route(
                     route=resolved_route,
                     outcome=flow_outcome,
@@ -1165,6 +1182,7 @@ async def chat_stream_endpoint(
                         document_id=document_id,
                         flow_terminal_events=flow_terminal_events,
                         validation_review=validation_review,
+                        pending_supplements=prepared_turn.pending_supplements,
                     )
                 except ChatHistorySessionNotFoundError:
                     sentry_terminal_status = "session_gone"

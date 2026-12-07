@@ -289,6 +289,7 @@ class PreparedChatStreamTurn:
     user_turn_created: bool
     replay_assistant_turn: ChatMessageRecord | None = None
     reading_scope: ReadingScope | SelectedFilesScope = ReadingScope.ALL_READY_FILES
+    pending_supplements: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -302,6 +303,7 @@ class PreparedExecuteFlowTurn:
     replay_assistant_message: str | None = None
     resume_trace_id: str | None = None
     reading_scope: ReadingScope | SelectedFilesScope = ReadingScope.ALL_READY_FILES
+    pending_supplements: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)

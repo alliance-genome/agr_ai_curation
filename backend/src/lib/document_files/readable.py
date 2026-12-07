@@ -59,10 +59,38 @@ ReadableFingerprint = tuple[SelectedFilesScope | None, tuple[tuple[str, int, int
 _READING_SCOPE: ContextVar[ReadingScope | SelectedFilesScope] = ContextVar(
     "document_reading_scope", default=ReadingScope.ALL_READY_FILES,
 )
+_PENDING_SUPPLEMENTS_SNAPSHOT: ContextVar[tuple[str, tuple[object, ...]] | None] = ContextVar(
+    "document_pending_supplements_snapshot", default=None,
+)
 
 
 def current_reading_scope() -> ReadingScope | SelectedFilesScope:
     return _READING_SCOPE.get()
+
+
+def current_pending_supplements_snapshot(document_id: UUID | str) -> tuple[object, ...] | None:
+    """Return the pending-supplement snapshot captured when this run established its reading scope."""
+    captured = _PENDING_SUPPLEMENTS_SNAPSHOT.get()
+    if captured is None:
+        return None
+    captured_doc_id, items = captured
+    if captured_doc_id != str(UUID(str(document_id))):
+        return None
+    return items
+
+
+@contextmanager
+def pending_supplements_snapshot_scope(
+    document_id: UUID | str,
+    pending: tuple[object, ...] | list[object],
+) -> Iterator[None]:
+    """Bind the scope-lock pending-supplement snapshot for ``document_id`` during an agent run."""
+    normalized_id = str(UUID(str(document_id)))
+    token = _PENDING_SUPPLEMENTS_SNAPSHOT.set((normalized_id, tuple(pending)))
+    try:
+        yield
+    finally:
+        _PENDING_SUPPLEMENTS_SNAPSHOT.reset(token)
 
 
 @contextmanager
@@ -149,6 +177,9 @@ class ReadableFile:
     # for an upload), as the files-read history records them when the file is read.
     converted_artifact_id: str | None
     converted_artifact_sha256: str | None
+    # Opaque document-scoped keys recorded at read time for supplement matching even if
+    # the PDFDocumentFile row is later removed.
+    pending_keys: tuple[str, ...] = ()
 
     def page_of(self, page: int | None) -> int | None:
         """A piece's page as it may be shown or recorded: ``None`` for a file without real pages."""
@@ -272,11 +303,17 @@ def readable_files_in_session(
                 being_added += 1
             continue
         start, end = require_chunk_range(row)
+        row_pending_keys: tuple[str, ...] = ()
+        if row.role != FILE_ROLE_MAIN:
+            from src.lib.document_files.pending_supplements import pending_keys_for_document_file
+
+            row_pending_keys = tuple(sorted(pending_keys_for_document_file(paper_id, row)))
         files.append(ReadableFile(
             str(row.id), row.display_name, row.role, start, end,
             file_kind(row.display_mode, row.source_file_extension), label,
             file_pages_trusted(row.display_mode, row.source_markdown_path),
             row.source_provider_converted_artifact_id, row.source_converted_artifact_sha256,
+            row_pending_keys,
         ))
     converting = False
     if scope is ReadingScope.ALL_READY_FILES:

@@ -28,7 +28,6 @@ export const PDF_JOB_FALLBACK_POLL_INTERVAL_MS = positiveEnvInt(
 export const PDF_PROGRESS_CONNECT_TIMEOUT_MS = positiveEnvInt('VITE_PDF_PROGRESS_CONNECT_TIMEOUT_MS', 5000);
 export const PDF_PROGRESS_TIMEOUT_MS = positiveEnvInt('VITE_PDF_PROGRESS_TIMEOUT_MS', 9000000);
 export const PDF_PROGRESS_POLL_INTERVAL_MS = positiveEnvInt('VITE_PDF_PROGRESS_POLL_INTERVAL_MS', 1000);
-
 export const getSupplementResumeRetryInitialMs = (): number =>
   positiveEnvInt('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', 15000);
 
@@ -40,3 +39,8 @@ export const getSupplementResumeLeaseMs = (): number =>
 
 export const getSupplementResumeTimeoutMs = (): number =>
   positiveEnvInt('VITE_GLOBAL_POLL_TIMEOUT_MS', 15000);
+
+export const PAPER_FILES_PENDING_POLL_INTERVAL_MS = positiveEnvInt(
+  'VITE_PAPER_FILES_PENDING_POLL_INTERVAL_MS',
+  15000,
+);

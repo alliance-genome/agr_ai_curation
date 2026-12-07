@@ -308,4 +308,43 @@ describe('PrepScopeConfirmationDialog', () => {
       expect(screen.queryByRole('dialog', { name: 'Remove record' })).not.toBeInTheDocument()
     })
   })
+
+  it('flags pending and extraction-time unread supplements in the confirmation dialog', () => {
+    const preview: CurationPrepPreview = {
+      ready: true,
+      summary_text: 'Ready to prepare 3 candidates.',
+      candidate_count: 3,
+      unscoped_candidate_count: 0,
+      preparable_candidate_count: 3,
+      extraction_result_count: 1,
+      conversation_message_count: 4,
+      adapter_keys: ['gene'],
+      discussed_adapter_keys: ['gene'],
+      blocking_reasons: [],
+      pending_supplements: [
+        { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
+      ],
+      extraction_pending_supplements: [
+        { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting', pause_reason: null },
+        { pending_key: 'k-s2', display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
+      ],
+    }
+
+    render(
+      <PrepScopeConfirmationDialog
+        open={true}
+        preview={preview}
+        loading={false}
+        submitting={false}
+        error={null}
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    )
+
+    const warning = screen.getByTestId('prep-pending-supplements-warning')
+    expect(warning).toHaveTextContent('Table_S1.pdf')
+    expect(warning).toHaveTextContent('Table_S2.xlsx')
+    expect(screen.getByRole('button', { name: 'Start Prep' })).toBeEnabled()
+  })
 })

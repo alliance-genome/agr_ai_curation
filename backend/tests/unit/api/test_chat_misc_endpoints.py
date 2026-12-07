@@ -665,6 +665,10 @@ def _db_stub(*, commits: list[str] | None = None, rollbacks: list[str] | None = 
     return SimpleNamespace(
         commit=lambda: commits.append("commit") if commits is not None else None,
         rollback=lambda: rollbacks.append("rollback") if rollbacks is not None else None,
+        execute=lambda *_args, **_kwargs: SimpleNamespace(
+            scalars=lambda: SimpleNamespace(all=lambda: []),
+            all=lambda: [],
+        ),
     )
 
 

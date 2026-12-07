@@ -20,6 +20,7 @@ import {
   singleMainPdfFile,
 } from '@/components/pdfViewer/viewerFilesFixtures'
 import { WAITING_FOR_SUPPLEMENTS_STAGE } from '@/features/documents/supplementProgress'
+import { usePaperFiles } from '@/features/documents/usePaperFiles'
 import {
   subscribeDocumentsListInvalidated,
   type PdfProcessingJob,
@@ -3991,6 +3992,350 @@ describe('DocumentFilesSection (Library Remove)', () => {
       expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
       expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
     } finally {
+      unsubscribeViewer()
+    }
+  })
+
+  it.each(['post_admission_first', 'recovery_first'] as const)(
+    'never lets a late post-removal recovery overwrite a confirmed post-admission pending supplement (%s)',
+    async (responseOrder) => {
+      const user = userEvent.setup()
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+      const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+      let paperFilesCalls = 0
+      let resolveRecovery!: (response: Response) => void
+      let resolvePostAdmission!: (response: Response) => void
+
+      const PENDING_PAYLOAD: ViewerFilesPayload = {
+        ...THREE_FILES_AFTER_REMOVAL,
+        pending_supplements: [
+          {
+            pending_key: 'source_file:abc-s1',
+            display_name: 'Supplement_S1.pdf',
+            state: 'waiting',
+            pause_reason: null,
+          },
+        ],
+      }
+
+      stubApi({
+        paperFiles: () => {
+          paperFilesCalls += 1
+          if (paperFilesCalls === 1) {
+            return jsonResponse(FOUR_FILES_PAYLOAD)
+          }
+          if (paperFilesCalls === 2) {
+            // Direct post-removal fetch fails with 503 so recovery GET #3 starts.
+            return jsonResponse({ detail: 'Temporarily unavailable' }, 503)
+          }
+          if (paperFilesCalls === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveRecovery = resolve
+            })
+          }
+          if (paperFilesCalls === 4) {
+            return new Promise<Response>((resolve) => {
+              resolvePostAdmission = resolve
+            })
+          }
+          return jsonResponse(PENDING_PAYLOAD)
+        },
+        onRemovalCheck: () => jsonResponse(removalCheckFor('removable_plain')),
+        onRemoveFile: (fileId) =>
+          jsonResponse({
+            document_id: DOCUMENT_ID,
+            file_id: fileId,
+            removed: true,
+            cleanup_finished: true,
+            ready_file_count: 2,
+          }),
+      })
+
+      function PendingSupplementsProbe() {
+        const { pendingSupplements } = usePaperFiles(DOCUMENT_ID)
+        return (
+          <div data-testid="pending-probe">
+            {pendingSupplements.map((item) => item.display_name).join(',') || 'none'}
+          </div>
+        )
+      }
+
+      try {
+        render(
+          <QueryClientProvider client={client}>
+            <PendingSupplementsProbe />
+            <DocumentFilesSection
+              documentId={DOCUMENT_ID}
+              processingStatus="completed"
+              open
+              providerLabel={PROVIDER}
+              providerShortLabel={PROVIDER_SHORT}
+            />
+          </QueryClientProvider>,
+        )
+
+        const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+        await waitFor(() => expect(removeButton).toBeEnabled())
+        await user.click(removeButton)
+        const dialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+        await user.click(within(dialog).getByRole('button', { name: 'Remove file' }))
+
+        // Recovery GET (#3) is now in flight.
+        await waitFor(() => expect(paperFilesCalls).toBe(3))
+
+        // A cross-tab supplement admission signal arrives while recovery GET #3 is still in flight.
+        act(() => {
+          window.dispatchEvent(
+            new StorageEvent('storage', {
+              key: PAPER_FILES_REFRESH_STORAGE_KEY,
+              newValue: JSON.stringify({
+                documentId: DOCUMENT_ID,
+                timestamp: Date.now(),
+                nonce: `other-tab-${responseOrder}`,
+                senderId: 'other-tab',
+              }),
+            }),
+          )
+        })
+
+        // usePaperFiles bypasses the older in-flight recovery and launches post-admission GET #4.
+        await waitFor(() => expect(paperFilesCalls).toBe(4))
+
+        if (responseOrder === 'post_admission_first') {
+          resolvePostAdmission(jsonResponse(PENDING_PAYLOAD))
+          await waitFor(() => {
+            expect(screen.getByTestId('pending-probe')).toHaveTextContent('Supplement_S1.pdf')
+          })
+          const viewerEventsAfterPostAdmission = viewerEvents.length
+
+          // Now the older recovery GET #3 resolves late with empty pending_supplements.
+          resolveRecovery(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+          await waitFor(() => {
+            expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+          })
+
+          // Late recovery must NOT erase the confirmed pending warning or re-fire a stale viewer update.
+          expect(screen.getByTestId('pending-probe')).toHaveTextContent('Supplement_S1.pdf')
+          const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+          expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
+            'Supplement_S1.pdf',
+          ])
+          expect(viewerEvents).toHaveLength(viewerEventsAfterPostAdmission)
+        } else {
+          resolveRecovery(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+          await waitFor(() => {
+            expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+            expect(viewerEvents.length).toBeGreaterThanOrEqual(1)
+          })
+
+          resolvePostAdmission(jsonResponse(PENDING_PAYLOAD))
+          await waitFor(() => {
+            expect(screen.getByTestId('pending-probe')).toHaveTextContent('Supplement_S1.pdf')
+            expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+          })
+          const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+          expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
+            'Supplement_S1.pdf',
+          ])
+        }
+        expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+      } finally {
+        unsubscribeViewer()
+      }
+    },
+  )
+
+  it.each(['post_removal_succeeds', 'post_removal_503'] as const)(
+    'publishes exactly one viewer update without overwriting cache when a manual refresh overtakes an in-flight post-removal GET (%s)',
+    async (postRemovalOutcome) => {
+      const user = userEvent.setup()
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+      const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+      let paperFilesCalls = 0
+      let resolvePostRemoval!: (response: Response) => void
+      let resolveManualRefresh!: (response: Response) => void
+
+      const MANUAL_NEW_FILE_ID = '55555555-5555-5555-5555-555555555555'
+      const MANUAL_REFRESH_PAYLOAD: ViewerFilesPayload = {
+        ...THREE_FILES_AFTER_REMOVAL,
+        files: [
+          ...THREE_FILES_AFTER_REMOVAL.files,
+          {
+            ...THREE_FILES_AFTER_REMOVAL.files[1]!,
+            file_id: MANUAL_NEW_FILE_ID,
+            display_name: 'Figure_S3_New.pdf',
+            tab_order: 4,
+            content_url: `/api/pdf-viewer/documents/${DOCUMENT_ID}/files/${MANUAL_NEW_FILE_ID}/content`,
+          },
+        ],
+        pending_supplements: [
+          {
+            pending_key: 'source_file:abc-manual',
+            display_name: 'Manual_Refresh_S1.pdf',
+            state: 'waiting',
+            pause_reason: null,
+          },
+        ],
+      }
+
+      stubApi({
+        paperFiles: () => {
+          paperFilesCalls += 1
+          if (paperFilesCalls === 1) {
+            return jsonResponse(FOUR_FILES_PAYLOAD)
+          }
+          if (paperFilesCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolvePostRemoval = resolve
+            })
+          }
+          if (paperFilesCalls === 3) {
+            return new Promise<Response>((resolve) => {
+              resolveManualRefresh = resolve
+            })
+          }
+          return jsonResponse(MANUAL_REFRESH_PAYLOAD)
+        },
+        onRemovalCheck: () => jsonResponse(removalCheckFor('removable_plain')),
+        onRemoveFile: (fileId) =>
+          jsonResponse({
+            document_id: DOCUMENT_ID,
+            file_id: fileId,
+            removed: true,
+            cleanup_finished: true,
+            ready_file_count: 2,
+          }),
+      })
+
+      try {
+        renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT }, client)
+
+        const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+        await waitFor(() => expect(removeButton).toBeEnabled())
+        await user.click(removeButton)
+        const dialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+        await user.click(within(dialog).getByRole('button', { name: 'Remove file' }))
+
+        // Wait until the direct post-removal GET (#2) is in flight.
+        await waitFor(() => expect(paperFilesCalls).toBe(2))
+
+        // Simulate "Refresh details" invalidating paperFilesQueryKey while GET #2 is in flight.
+        act(() => {
+          void client.invalidateQueries({ queryKey: paperFilesQueryKey(DOCUMENT_ID) })
+        })
+        await waitFor(() => expect(paperFilesCalls).toBe(3))
+
+        // Settle manual refresh (#3) first and settle original post-removal (#2) immediately
+        // as #3's JSON body resolves (before React Query flushes #3 into cache) to exercise
+        // the exact microtask gap where the cache still holds pre-removal files.
+        const manualResponse = jsonResponse(MANUAL_REFRESH_PAYLOAD)
+        const originalManualJson = manualResponse.json.bind(manualResponse)
+        manualResponse.json = async () => {
+          const parsed = await originalManualJson()
+          if (postRemovalOutcome === 'post_removal_succeeds') {
+            resolvePostRemoval(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+          } else {
+            resolvePostRemoval(jsonResponse({ detail: 'Temporarily unavailable' }, 503))
+          }
+          return parsed
+        }
+        resolveManualRefresh(manualResponse)
+
+        await waitFor(() => {
+          expect(viewerEvents).toHaveLength(1)
+          expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+        })
+
+        expect(viewerEvents[0]).toMatchObject({
+          documentId: DOCUMENT_ID,
+          refreshOnlyIfOpen: true,
+        })
+        expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+          MANUAL_NEW_FILE_ID,
+        ])
+        const cached = client.getQueryData<ViewerFilesPayload>(paperFilesQueryKey(DOCUMENT_ID))
+        expect(cached?.files.map((file) => file.file_id)).toEqual([
+          MAIN_FILE_ID,
+          PDF_SUPPLEMENT_FILE_ID,
+          THREE_FILES_AFTER_REMOVAL.files[2]!.file_id,
+          MANUAL_NEW_FILE_ID,
+        ])
+        expect(cached?.pending_supplements?.map((item) => item.display_name)).toEqual([
+          'Manual_Refresh_S1.pdf',
+        ])
+        expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+      } finally {
+        unsubscribeViewer()
+      }
+    },
+  )
+
+  it('still emits one viewer refresh if an in-flight recovery GET resolves after the 5-minute TTL', async () => {
+    const user = userEvent.setup()
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+    const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+    const baseNow = Date.now()
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow)
+    let paperFilesCalls = 0
+    let resolveRecovery!: (response: Response) => void
+
+    stubApi({
+      paperFiles: () => {
+        paperFilesCalls += 1
+        if (paperFilesCalls === 1) {
+          return jsonResponse(FOUR_FILES_PAYLOAD)
+        }
+        if (paperFilesCalls === 2) {
+          return jsonResponse({ detail: 'Temporarily unavailable' }, 503)
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRecovery = resolve
+        })
+      },
+      onRemovalCheck: () => jsonResponse(removalCheckFor('removable_plain')),
+      onRemoveFile: (fileId) =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          file_id: fileId,
+          removed: true,
+          cleanup_finished: true,
+          ready_file_count: 2,
+        }),
+    })
+
+    try {
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT }, client)
+
+      const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+      await waitFor(() => expect(removeButton).toBeEnabled())
+      await user.click(removeButton)
+      const dialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+      await user.click(within(dialog).getByRole('button', { name: 'Remove file' }))
+
+      await waitFor(() => expect(paperFilesCalls).toBe(3))
+
+      // Advance clock past PAPER_SOURCE_FILES_STALE_MS while recovery GET #3 is still in flight.
+      dateNowSpy.mockReturnValue(baseNow + PAPER_SOURCE_FILES_STALE_MS + 1)
+      expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(true)
+
+      resolveRecovery(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+
+      await waitFor(() => {
+        expect(viewerEvents).toHaveLength(1)
+        expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+      })
+      expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+        MAIN_FILE_ID,
+        PDF_SUPPLEMENT_FILE_ID,
+      ])
+      expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+    } finally {
+      dateNowSpy.mockRestore()
       unsubscribeViewer()
     }
   })

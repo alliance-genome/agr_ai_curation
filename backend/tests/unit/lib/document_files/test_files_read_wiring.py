@@ -71,6 +71,8 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
     lookups, traced = [], []
     monkeypatch.setattr(results, "files_read_for_result",
                         lambda db, **kwargs: lookups.append(kwargs) or FILES)
+    monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
         document_id=str(uuid4()), adapter_key="reference_adapter", agent_key="gene_extractor",
@@ -91,6 +93,7 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
 
 def test_a_result_without_an_identified_run_records_nothing_and_traces_nothing(monkeypatch):
     traced = []
+    monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
         document_id=str(uuid4()), adapter_key="reference_adapter", agent_key="gene_extractor",
@@ -132,6 +135,7 @@ def test_a_writer_whose_invocation_is_unknown_leaves_the_result_unrecorded():
 
 def test_an_unrecorded_scope_saves_null_files_read(monkeypatch):
     monkeypatch.setattr(results, "files_read_for_result", lambda db, **kwargs: FILES)
+    monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     request = CurationExtractionPersistenceRequest(
         document_id=str(uuid4()), adapter_key="reference_adapter", agent_key="gene_extractor",
         source_kind=CurationExtractionSourceKind.CHAT, trace_id="trace-1", user_id="owner-1",

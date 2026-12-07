@@ -158,7 +158,7 @@ export default function SupplementFilesList({
       <Box component="ul" aria-label={ariaLabel} sx={{ m: 0, pl: compact ? 2 : 2.5 }}>
         {resolved.supplements.map((entry, index) => (
           <SupplementFileRow
-            key={`${entry.provider_file_id ?? 'unrecognized'}-${index}`}
+            key={`${entry.provider_file_id ?? (entry.recognized ? entry.file_id : null) ?? 'unrecognized'}-${index}`}
             entry={entry}
             compact={compact}
             mainReady={mainReady}

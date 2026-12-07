@@ -166,4 +166,53 @@ describe('WorkspaceHeader', () => {
     const metaLine = screen.getByTestId('workspace-metadata-line')
     expect(metaLine.textContent?.trim().endsWith('·')).toBe(false)
   })
+
+  it('shows a pending-supplements status pill for live pending or extraction-time unread supplements', () => {
+    const base = buildSession()
+    const sessionWithLive = {
+      ...base,
+      document: {
+        ...base.document,
+        pending_supplements: [
+          { pending_key: 'k-s1', display_name: 'Table_S1.pdf', state: 'waiting' as const, pause_reason: null },
+        ],
+      },
+    }
+    const { rerender } = renderHeader({ session: sessionWithLive })
+    expect(screen.getByTestId('workspace-pending-supplements-pill')).toHaveTextContent(
+      '1 supplement pending',
+    )
+
+    const sessionWithExtractionPending = {
+      ...base,
+      extraction_results: [
+        {
+          extraction_result_id: 'ext-1',
+          document_id: 'doc-1',
+          adapter_key: 'gene',
+          agent_key: 'gene_extractor',
+          source_kind: 'chat' as const,
+          candidate_count: 1,
+          payload_json: {},
+          created_at: '2026-03-20T12:00:00Z',
+          metadata: {
+            pending_supplements_at_extraction: [
+              { pending_key: 'k-s2', display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
+              { pending_key: 'k-s3', display_name: 'Table_S3.pdf', state: 'adding', pause_reason: null },
+            ],
+          },
+        },
+      ],
+    }
+    rerender(
+      <ThemeProvider theme={theme}>
+        <MemoryRouter>
+          <WorkspaceHeader session={sessionWithExtractionPending} />
+        </MemoryRouter>
+      </ThemeProvider>,
+    )
+    expect(screen.getByTestId('workspace-pending-supplements-pill')).toHaveTextContent(
+      '2 supplements unread at extraction',
+    )
+  })
 })

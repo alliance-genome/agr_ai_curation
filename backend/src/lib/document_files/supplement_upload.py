@@ -706,6 +706,7 @@ def _start_manual_supplement_job(
     owner_user_id: int,
     filename: str,
     upload_mode: str,
+    file_id: UUID | None = None,
     provider_file_id: str | None = None,
     provider: str | None = None,
     expected_reference_curie: str | None = None,
@@ -830,6 +831,19 @@ def _start_manual_supplement_job(
                     "reason_code": None,
                     "observed_at": None,
                     "file_id": None,
+                    "measured_value": None,
+                    "limit_value": None,
+                }
+            ]
+        elif upload_mode == "local_pdfx":
+            metadata["supplements"] = [
+                {
+                    "provider_file_id": None,
+                    "display_name": filename,
+                    "state": SupplementState.ADDING.value,
+                    "reason_code": None,
+                    "observed_at": None,
+                    "file_id": str(file_id) if file_id is not None else None,
                     "measured_value": None,
                     "limit_value": None,
                 }
@@ -1524,6 +1538,7 @@ async def upload_manual_supplement(
                     owner_user_id=owner_user_id,
                     filename=name.filename,
                     upload_mode="local_pdfx",
+                    file_id=file_id,
                 )
                 add_observed_background_task(
                     background_tasks,
@@ -2045,7 +2060,21 @@ async def run_local_pdf_supplement_job(
                 job_id=job_id,
                 document_id=document_id,
                 message=f"Uploaded supplement {request.display_name}.",
-                metadata={"uploaded_file_id": str(file_id)},
+                metadata={
+                    "uploaded_file_id": str(file_id),
+                    "supplements": [
+                        {
+                            "provider_file_id": None,
+                            "display_name": request.display_name,
+                            "state": SupplementState.ADDED.value,
+                            "reason_code": None,
+                            "observed_at": None,
+                            "file_id": str(file_id),
+                            "measured_value": None,
+                            "limit_value": None,
+                        }
+                    ],
+                },
             )
             await asyncio.to_thread(
                 mark_files_ready,

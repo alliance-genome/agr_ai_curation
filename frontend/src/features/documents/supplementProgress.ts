@@ -134,7 +134,7 @@ export function isValidIsoTimestampWithTz(value: unknown): value is string {
 /** One recognized supplement entry from a job's `metadata.supplements[]` (interface I1). */
 export interface RecognizedSupplementProgressEntry {
   recognized: true
-  provider_file_id: string
+  provider_file_id: string | null
   display_name: string | null
   state: SupplementState
   /** Raw backend code (known or future unknown); worded via `supplementOutcomeReasonText`. */
@@ -381,8 +381,13 @@ function parseSupplementEntry(raw: unknown): SupplementProgressEntry {
     }
   }
   const providerFileId = nonEmptyStringOrNull(raw.provider_file_id)
+  const fileId = nonEmptyStringOrNull(raw.file_id)
   const displayName = nonEmptyStringOrNull(raw.display_name)
-  if (providerFileId === null || typeof raw.state !== 'string' || !SUPPLEMENT_STATE_SET.has(raw.state)) {
+  if (
+    (providerFileId === null && fileId === null)
+    || typeof raw.state !== 'string'
+    || !SUPPLEMENT_STATE_SET.has(raw.state)
+  ) {
     return {
       recognized: false,
       provider_file_id: providerFileId,
@@ -397,7 +402,7 @@ function parseSupplementEntry(raw: unknown): SupplementProgressEntry {
     state: raw.state as SupplementState,
     reason_code: nonEmptyStringOrNull(raw.reason_code),
     observed_at: nonEmptyStringOrNull(raw.observed_at),
-    file_id: nonEmptyStringOrNull(raw.file_id),
+    file_id: fileId,
     measured_value: nonNegativeIntegerOrNull(raw.measured_value),
     limit_value: nonNegativeIntegerOrNull(raw.limit_value),
   }

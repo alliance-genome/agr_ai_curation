@@ -644,9 +644,10 @@ class BatchService:
         if flow_name is None:
             flow_name = self.get_flow_name(batch.flow_id)
 
-        # Look up document titles
+        # Look up document titles and pending supplements
         document_ids = [d.document_id for d in batch.documents]
         document_titles = self.get_document_titles(document_ids)
+        pending_supplements_by_doc = self.get_documents_pending_supplements(document_ids)
 
         metadata = self.get_documents_handoff_metadata(batch, batch.documents)
 
@@ -664,6 +665,7 @@ class BatchService:
                 "status": d.status,
                 "selected_file_ids": getattr(d, "selected_file_ids", None),
                 "files_read": getattr(d, "files_read", None),
+                "pending_supplements": pending_supplements_by_doc.get(d.document_id, []),
                 "skip_reason": getattr(d, "skip_reason", None),
                 "result_files": canonical_result_files(d),
                 "output_status": (
@@ -701,6 +703,25 @@ class BatchService:
             documents=document_responses,
         )
 
+    def get_documents_pending_supplements(
+        self,
+        document_ids: list[UUID],
+    ) -> dict[UUID, list[Any]]:
+        """Look up live pending supplements for batch documents in chunks."""
+        from src.lib.document_files.pending_supplements import pending_supplements_for_documents
+
+        if not document_ids:
+            return {}
+        size = get_batch_metadata_chunk_size()
+        result: dict[UUID, list[Any]] = {}
+        for offset in range(0, len(document_ids), size):
+            result.update(
+                pending_supplements_for_documents(
+                    self.db, document_ids[offset : offset + size]
+                )
+            )
+        return result
+
     def get_documents_handoff_metadata(
         self,
         batch: Batch,
@@ -711,11 +732,17 @@ class BatchService:
         These checks protect reference integrity, not scientific judgments.
         Callers must authorize the batch before enrichment.
         """
+        from src.lib.document_files.pending_supplements import (
+            collect_extraction_pending_supplements,
+            serialize_pending_supplements,
+        )
+
         metadata: dict[UUID, dict[str, Any]] = {
             d.id: {
                 "adapter_keys": [],
                 "extraction_result_ids": [],
                 "extraction_result_refs": [],
+                "extraction_pending_supplements": [],
                 "flow_run_id": str(batch.id),
                 "origin_session_id": None,
             }
@@ -754,9 +781,22 @@ class BatchService:
                 adapter_key_by_session_id[i] for i in ids
             ]
 
-        by_document = {d.document_id: d.id for d in completed}
+        extraction_history_statuses = (
+            BatchDocumentStatus.COMPLETED,
+            BatchDocumentStatus.FAILED,
+            BatchDocumentStatus.REVIEW_PENDING,
+            BatchDocumentStatus.REVIEW_EXHAUSTED,
+            BatchDocumentStatus.INTERRUPTED,
+        )
+        completed_batch_doc_ids = {d.id for d in completed}
+        by_document = {
+            d.document_id: d.id
+            for d in documents
+            if d.status in extraction_history_statuses
+        }
         document_ids = list(by_document)
         record = CurationExtractionResultRecord
+        extraction_metadatas_by_batch_doc: dict[UUID, list[Any]] = {}
         for offset in range(0, len(document_ids), size):
             rows = self.db.execute(
                 select(
@@ -767,6 +807,7 @@ class BatchService:
                     record.candidate_count,
                     record.trace_id,
                     record.origin_session_id,
+                    record.extraction_metadata,
                 )
                 .where(
                     record.document_id.in_(document_ids[offset : offset + size]),
@@ -776,18 +817,27 @@ class BatchService:
                 .order_by(record.created_at.asc(), record.id.asc())
             ).all()
             for row in rows:
-                entry = metadata[by_document[row.document_id]]
-                entry["extraction_result_ids"].append(str(row.id))
-                entry["extraction_result_refs"].append(
-                    {
-                        "result_ref": f"extraction-result:{row.id}",
-                        "extraction_result_id": str(row.id),
-                        "adapter_key": row.adapter_key,
-                        "agent_key": row.agent_key,
-                        "candidate_count": row.candidate_count,
-                        "trace_id": row.trace_id,
-                    }
-                )
-                if entry["origin_session_id"] is None and row.origin_session_id:
-                    entry["origin_session_id"] = row.origin_session_id
+                batch_doc_id = by_document[row.document_id]
+                entry = metadata[batch_doc_id]
+                if batch_doc_id in completed_batch_doc_ids:
+                    entry["extraction_result_ids"].append(str(row.id))
+                    entry["extraction_result_refs"].append(
+                        {
+                            "result_ref": f"extraction-result:{row.id}",
+                            "extraction_result_id": str(row.id),
+                            "adapter_key": row.adapter_key,
+                            "agent_key": row.agent_key,
+                            "candidate_count": row.candidate_count,
+                            "trace_id": row.trace_id,
+                        }
+                    )
+                    if entry["origin_session_id"] is None and row.origin_session_id:
+                        entry["origin_session_id"] = row.origin_session_id
+                row_meta = getattr(row, "extraction_metadata", None)
+                if isinstance(row_meta, dict):
+                    extraction_metadatas_by_batch_doc.setdefault(batch_doc_id, []).append(row_meta)
+        for batch_doc_id, metas in extraction_metadatas_by_batch_doc.items():
+            metadata[batch_doc_id]["extraction_pending_supplements"] = (
+                serialize_pending_supplements(collect_extraction_pending_supplements(metas))
+            )
         return metadata

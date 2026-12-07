@@ -155,6 +155,7 @@ def mocked_batch_persistence(monkeypatch):
     monkeypatch.setattr(BatchService, "complete_running_batch", complete)
     monkeypatch.setattr(processor, "_maintain_batch_lease", no_heartbeat)
     monkeypatch.setattr(processor, "_resolve_batch_document_reading_scope", fake_resolve_scope)
+    monkeypatch.setattr(processor, "_capture_document_pending_supplements", lambda *_a, **_kw: ())
     monkeypatch.setattr(
         processor,
         "inaccessible_flow_agent_keys",

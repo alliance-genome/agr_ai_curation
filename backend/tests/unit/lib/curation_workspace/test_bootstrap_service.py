@@ -20,6 +20,7 @@ from src.lib.curation_workspace.models import CurationExtractionResultRecord as 
 from src.models.sql.database import Base
 from src.models.sql.pdf_document import DocumentReferenceLink, PDFDocument
 from src.models.sql.pdf_document import PDFDocumentFile
+from src.models.sql.pdf_processing_job import PdfProcessingJob
 from src.schemas.curation_prep import CurationPrepChatRunResponse
 from src.schemas.curation_workspace import (
     CurationDocumentBootstrapRequest,
@@ -41,6 +42,7 @@ def _compile_jsonb_for_sqlite(_type, _compiler, **_kwargs):
 TEST_TABLES = [
     PDFDocument.__table__,
     PDFDocumentFile.__table__,
+    PdfProcessingJob.__table__,
     DocumentReferenceLink.__table__,
     ExtractionResultModel.__table__,
 ]

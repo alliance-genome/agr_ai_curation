@@ -248,7 +248,9 @@ def test_standalone_template_documents_langfuse_timeout():
 
 def test_query_freshness_default_in_installation_templates():
     for template in (ENV_TEMPLATE_PATH, ENV_EXAMPLE_PATH):
-        assert _load_env_assignments(template)["VITE_QUERY_STALE_TIME_MS"] == "30000"
+        assignments = _load_env_assignments(template)
+        assert assignments["VITE_QUERY_STALE_TIME_MS"] == "30000"
+        assert assignments["VITE_PAPER_FILES_PENDING_POLL_INTERVAL_MS"] == "15000"
 
 
 @pytest.mark.parametrize("compose_path,backend_name,worker_name", [

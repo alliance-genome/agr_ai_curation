@@ -53,9 +53,44 @@ def build_chat_curation_prep_preview(
     db: Session,
 ) -> CurationPrepChatPreviewResponse:
     """Build a curator-facing prep summary for the current chat session."""
+    from uuid import UUID
+
+    from src.lib.document_files.pending_supplements import (
+        collect_extraction_pending_supplements,
+        collect_read_supplement_pending_keys,
+        filter_pending_supplements_read_in_files,
+        pending_supplements_for_document,
+    )
 
     context = _load_chat_prep_context(session_id=session_id, user_id=user_id, db=db)
     blocking_reasons = _build_run_blocking_reasons(context)
+    pending_supplements = []
+    doc_uuid = None
+    if context.extraction_results:
+        try:
+            doc_uuid = UUID(str(context.extraction_results[0].document_id))
+        except ValueError:
+            doc_uuid = None
+        if doc_uuid is not None:
+            pending_supplements = pending_supplements_for_document(db, doc_uuid)
+    extraction_pending_supplements = collect_extraction_pending_supplements(
+        record.metadata for record in context.extraction_results
+    )
+    persisted_read_keys = collect_read_supplement_pending_keys(
+        record.metadata for record in context.extraction_results
+    )
+    all_read_files = [
+        entry
+        for record in context.extraction_results
+        for entry in (record.files_read or ())
+    ]
+    extraction_pending_supplements = filter_pending_supplements_read_in_files(
+        db,
+        doc_uuid,
+        extraction_pending_supplements,
+        all_read_files,
+        extra_read_keys=persisted_read_keys,
+    )
 
     return CurationPrepChatPreviewResponse(
         ready=not blocking_reasons,
@@ -73,6 +108,9 @@ def build_chat_curation_prep_preview(
         blocking_reasons=blocking_reasons,
         pending_records=context.pending_records,
         retired_records=context.retired_records,
+        document_id=str(doc_uuid) if doc_uuid is not None else None,
+        pending_supplements=pending_supplements,
+        extraction_pending_supplements=extraction_pending_supplements,
     )
 
 

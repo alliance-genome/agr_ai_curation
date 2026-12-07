@@ -42,7 +42,21 @@ def db():
             text("""CREATE TABLE extraction_results (
             id uuid PRIMARY KEY, document_id uuid, flow_run_id text, agent_key text,
             adapter_key text, candidate_count integer, trace_id text,
-            origin_session_id text, created_at timestamptz)""")
+            origin_session_id text, created_at timestamptz,
+            metadata jsonb NOT NULL DEFAULT '{}'::jsonb)""")
+        )
+        conn.execute(
+            text("""CREATE TABLE pdf_processing_jobs (
+            id uuid PRIMARY KEY, document_id uuid, status text, current_stage text,
+            cancel_requested boolean NOT NULL DEFAULT false,
+            updated_at timestamptz, started_at timestamptz, created_at timestamptz,
+            metadata_json jsonb)""")
+        )
+        conn.execute(
+            text("""CREATE TABLE pdf_document_files (
+            id uuid PRIMARY KEY, document_id uuid, role text, status text,
+            display_name text, source_provider_source_file_id text,
+            source_provider_pdf_artifact_id text, tab_order integer NOT NULL DEFAULT 0)""")
         )
         with Session(bind=conn) as session:
             yield session
@@ -431,7 +445,8 @@ def test_stream_snapshots_real_sql_delta_ownership_and_corruption(db, sql, monke
     db.flush()
     sql.clear()
     previous = streaming.read_snapshot(row.id, row.user_id, previous)
-    assert len(sql) == 2
+    # Batch + selectin documents + extraction-pending history projection (failed runs can retain saved extractions).
+    assert len(sql) == 3
     assert len(previous.events) == 1
     assert '"status": "failed"' in previous.events[0]
     sql.clear()

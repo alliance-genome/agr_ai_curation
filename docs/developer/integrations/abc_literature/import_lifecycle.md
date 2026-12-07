@@ -451,13 +451,19 @@ completed import job then carries one `left_out` entry per chosen file with
   - a cancel (`import_cancelled`);
   - the job made terminal elsewhere (a dead-wait cancel or a delete): nothing more
     is written then.
-- **Then.** The stage (`adding_supplements`) adds the converted files with one
-  `add_files_to_paper_with_listing` call reusing the stage's last listing (no
-  second `GET /reference` or `show_all`; only converted-text downloads, plus the
-  original PDF download per PDF supplement); its checkpoint stops the add when
-  the job is cancel-requested or no longer active. An expired login in the add
-  ends as `login_expired`, and any other provider error as `source_unavailable`;
-  the job completes and no Sentry event is sent.
+- **Incremental publication.** As soon as any chosen supplement publishes
+  converted text (either in the initial listing or on any subsequent poll), the
+  stage switches briefly to `adding_supplements` and adds each newly ready file
+  one by one in listing order via `add_files_to_paper_with_listing` (reusing the
+  stage's current listing, with global-reference revalidation when wall-clock
+  time elapsed). Each file's ready `PDFDocumentFile` row and its
+  `metadata.supplements` `added` entry commit atomically in the same database
+  transaction, verifying worker ownership and cancellation before committing so
+  viewer tabs, Reading menus, and search see it right away while unconverted
+  siblings remain `waiting`. If a single supplement fails to download or validate,
+  only that file is left out while already-added and waiting siblings continue.
+  Download and optional page-provenance outages are aggregated into at most one
+  Sentry warning per category for the stage (preserving counts across pauses).
 - **HTTP request budget.** At the defaults, a three-hour wait has at most
   179 polling intervals, each with one status read and one artifact listing.
   Including the initial reference and listing reads, a wait with no output
@@ -467,17 +473,24 @@ completed import job then carries one `left_out` entry per chosen file with
   `PROVIDER_OBSERVATION_REASONS`, `SUPPLEMENT_STAGE_REASONS` or the add's own
   codes, with the add's measured and limit values) and
   `metadata.supplement_wait_ends_at`. Every entry ends `added` or `left_out`.
-- **Restart.** A restart or deploy ends the stage; it is not resumed. The stage
-  job stays active until the curator cancels it (finalized at once by the
-  dead-wait rule), a delete ends it, or the stale sweep fails it. The paper
-  stays completed and usable throughout.
-  When the dead-wait cancel or the stale sweep finalizes the stage job, every
-  entry of `metadata.supplements` not yet ended is closed in the same
-  transaction as `left_out`: `import_cancelled` for a cancel,
-  `supplement_stage_failed` for the sweep. Ended entries are kept, so a reader
-  never meets an open entry on an ended job.
-- **Shutdown.** The backend cancels running stages at shutdown, with the same
-  outcome as a restart.
+  Files that already committed as `added` stay readable in the paper even if the
+  curator later cancels the remaining wait.
+- **Pause, restart, and resume.** When curator sign-in expires (`auth_expired`)
+  or a backend restart interrupts a job that still has `waiting` supplements
+  (whether in `waiting_for_supplements` or mid-add in `adding_supplements` with
+  waiting siblings), the job pauses (`paused`) instead of failing its remaining
+  siblings. If a restart occurred during `adding_supplements`, any `adding`
+  entry whose `PDFDocumentFile` already committed `ready` is preserved as `added`
+  and any uncommitted `adding` entry returns to `queued` for re-check on resume.
+  Curators can resume a paused wait in PDF Jobs (under a fresh attempt token)
+  until `DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS` expires, or cancel it
+  at any time (keeping already-added files and closing only unfinished entries
+  as `import_cancelled`). When a non-resumable job is finalized by stale
+  recovery, unfinished entries close as `supplement_stage_failed` while already
+  ended entries are preserved.
+- **Shutdown.** The backend pauses resumable supplement waits on shutdown so
+  curators can resume them after restart without losing already-added files or
+  waiting siblings.
 - **Unexpected failure.** If the stage itself fails, every file still open ends as
   `supplement_stage_failed`, the stage job ends failed with a named message ("The
   main paper is ready, but its supplements could not be added.", approved

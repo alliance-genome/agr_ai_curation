@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import ArrowBackRoundedIcon from '@mui/icons-material/ArrowBackRounded'
 import ContentCopyRoundedIcon from '@mui/icons-material/ContentCopyRounded'
 import PictureInPictureAltRoundedIcon from '@mui/icons-material/PictureInPictureAltRounded'
+import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 import {
   Box,
   Button,
@@ -13,14 +14,21 @@ import {
   Tooltip,
   Typography,
 } from '@mui/material'
+import { alpha } from '@mui/material/styles'
 import { Link as RouterLink } from 'react-router-dom'
 
 import { tactileIconButtonSx } from '@/components/common/buttonStyles'
+import type { PendingSupplement } from '@/components/pdfViewer/viewerFiles'
 import {
   getAdapterLabel,
   getStatusLabel,
 } from '@/features/curation/inventory/inventoryPresentation'
 import type { CurationReviewSession } from '@/features/curation/types'
+import {
+  extractPendingSupplementsFromExtractionResults,
+  formatCurationHeaderPendingLabel,
+  formatCurationPendingSupplementsWarning,
+} from '@/features/documents/pendingSupplements'
 import { MONO_FONT_FAMILY } from '@/theme'
 
 export interface WorkspaceHeaderProps {
@@ -30,6 +38,7 @@ export interface WorkspaceHeaderProps {
   referenceSlot?: ReactNode
   isPdfVisible?: boolean
   onShowPdf?: () => void
+  livePendingSupplements?: readonly PendingSupplement[]
 }
 
 function getPrimaryDocumentId(session: CurationReviewSession): string {
@@ -59,6 +68,7 @@ export default function WorkspaceHeader({
   referenceSlot,
   isPdfVisible = true,
   onShowPdf,
+  livePendingSupplements,
 }: WorkspaceHeaderProps) {
   const [popoverAnchorEl, setPopoverAnchorEl] = useState<HTMLElement | null>(null)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
@@ -79,6 +89,19 @@ export default function WorkspaceHeader({
   const statusLabel = getStatusLabel(session.status)
   const primaryDocId = getPrimaryDocumentId(session)
   const popoverOpen = Boolean(popoverAnchorEl)
+  const resolvedLivePending = livePendingSupplements ?? session.document.pending_supplements ?? []
+  const extractionPending =
+    session.extraction_pending_supplements !== undefined
+      ? session.extraction_pending_supplements
+      : extractPendingSupplementsFromExtractionResults(session.extraction_results)
+  const pendingPillLabel = formatCurationHeaderPendingLabel(
+    resolvedLivePending,
+    extractionPending,
+  )
+  const pendingPillTooltip = formatCurationPendingSupplementsWarning(
+    resolvedLivePending,
+    extractionPending,
+  )
 
   const handleCopySessionId = async () => {
     if (copyTimerRef.current !== null) {
@@ -273,6 +296,37 @@ export default function WorkspaceHeader({
                   {referenceSlot}
                 </Box>
               </>
+            ) : null}
+            {pendingPillLabel && pendingPillTooltip ? (
+              <Tooltip title={pendingPillTooltip} arrow>
+                <Box
+                  component="span"
+                  data-testid="workspace-pending-supplements-pill"
+                  sx={(theme) => ({
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 0.5,
+                    height: 22,
+                    px: 1,
+                    borderRadius: '999px',
+                    fontSize: '0.6875rem',
+                    fontWeight: 500,
+                    cursor: 'default',
+                    whiteSpace: 'nowrap',
+                    color: theme.palette.mode === 'dark'
+                      ? theme.palette.warning.light
+                      : theme.palette.warning.dark,
+                    backgroundColor: alpha(
+                      theme.palette.warning.main,
+                      theme.palette.mode === 'dark' ? 0.14 : 0.1,
+                    ),
+                    border: `1px solid ${alpha(theme.palette.warning.main, 0.3)}`,
+                  })}
+                >
+                  <WarningAmberIcon sx={{ fontSize: 16 }} />
+                  {pendingPillLabel}
+                </Box>
+              </Tooltip>
             ) : null}
           </Stack>
         </Stack>

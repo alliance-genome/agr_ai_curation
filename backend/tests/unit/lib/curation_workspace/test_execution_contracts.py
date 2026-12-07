@@ -79,9 +79,14 @@ def extraction():
 
 
 @pytest.mark.parametrize("existing_row", [False, True])
-def test_identical_payload_under_different_profile_cannot_reuse_result(extraction, existing_row):
+def test_identical_payload_under_different_profile_cannot_reuse_result(
+    extraction, existing_row, monkeypatch
+):
     from src.lib.curation_workspace import extraction_results as results
     from src.schemas.curation_workspace import CurationExtractionPersistenceRequest, CurationExtractionSourceKind
+
+    monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
 
     db, receipt, payload = extraction
     original = deepcopy(payload)

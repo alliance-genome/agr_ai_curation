@@ -1,6 +1,6 @@
 import type { AgentExecutionReceipt } from '../../types/agentExecution'
 import type { EntityTag } from './entityTags/types'
-import type { ViewerFile } from '@/components/pdfViewer/viewerFiles'
+import type { PendingSupplement, ViewerFile } from '@/components/pdfViewer/viewerFiles'
 
 export {
   DOMAIN_ENVELOPE_VALIDATION_STATUSES,
@@ -244,6 +244,7 @@ export interface CurationSessionDocumentRef extends CurationDocumentRef {
   files: ViewerFile[]
   reference_title?: string | null
   provider_supplement_count?: number | null
+  pending_supplements?: PendingSupplement[]
 }
 
 export type CurationDocumentReferenceSource = 'imported' | 'curator_link'
@@ -642,6 +643,7 @@ export interface CurationReviewSession extends CurationSessionSummary {
   session_version: number
   workspace_layout?: CurationWorkspaceLayout | null
   extraction_results: CurationExtractionResultRecord[]
+  extraction_pending_supplements?: PendingSupplement[]
   latest_submission?: CurationSubmissionRecord | null
   submitted_at?: string | null
   paused_at?: string | null

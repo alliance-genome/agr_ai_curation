@@ -510,8 +510,29 @@ def _list_session_summaries(
     offset = (page - 1) * page_size
     session_ids = list(db.scalars(ordered_id_select.offset(offset).limit(page_size)).all())
     sessions = _load_sessions_by_ids(db, session_ids, detailed=False, owner_sub=current_user_id)
+    from src.lib.curation_workspace.session_serializers import _curator_link_visible_to_viewer
+    from src.lib.document_files.pending_supplements import pending_supplements_for_documents
+
     document_map, user_map = _session_context_maps(db, sessions)
-    summaries = [_session_summary(session, document_map, user_map) for session in sessions]
+    owned_doc_ids = [
+        session.document_id
+        for session in sessions
+        if (doc := document_map.get(session.document_id)) is not None
+        and _curator_link_visible_to_viewer(
+            doc,
+            (user_map.get(session.created_by_id).id if session.created_by_id and user_map.get(session.created_by_id) is not None else None),
+        )
+    ]
+    pending_by_doc = pending_supplements_for_documents(db, owned_doc_ids) if owned_doc_ids else {}
+    summaries = [
+        _session_summary(
+            session,
+            document_map,
+            user_map,
+            pending_supplements_by_doc=pending_by_doc,
+        )
+        for session in sessions
+    ]
     return summaries, _page_info(page=page, page_size=page_size, total_items=total_items)
 
 
@@ -950,9 +971,24 @@ def get_next_session(
     session = _load_sessions_by_ids(
         db, [target_session_id], detailed=False, owner_sub=current_user_id
     )[0]
+    from src.lib.curation_workspace.session_serializers import _curator_link_visible_to_viewer
+    from src.lib.document_files.pending_supplements import pending_supplements_for_documents
+
     document_map, user_map = _session_context_maps(db, [session])
+    session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
+    doc = document_map.get(session.document_id)
+    pending_by_doc = (
+        pending_supplements_for_documents(db, (session.document_id,))
+        if doc is not None and _curator_link_visible_to_viewer(doc, session_owner.id if session_owner is not None else None)
+        else {}
+    )
     return CurationNextSessionResponse(
-        session=_session_summary(session, document_map, user_map),
+        session=_session_summary(
+            session,
+            document_map,
+            user_map,
+            pending_supplements_by_doc=pending_by_doc,
+        ),
         queue_context=_queue_context_from_row(
             request=request,
             row=target_row,

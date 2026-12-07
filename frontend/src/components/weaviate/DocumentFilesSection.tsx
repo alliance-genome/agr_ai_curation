@@ -22,7 +22,7 @@ import {
 } from '@mui/icons-material'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
+import { publishPaperFilesRefresh, showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
 import { normalizePdfViewerDocumentUrl } from '@/components/pdfViewer/viewerDocumentUrl'
 import {
   UNNAMED_FILE_LABEL,
@@ -166,6 +166,7 @@ interface PendingViewerRefreshEntry {
 
 interface ActiveViewerRecoveryEntry {
   generation: number
+  fetchOrder: number
   promise: Promise<ViewerFilesPayload>
 }
 
@@ -175,8 +176,16 @@ interface ActiveViewerRecoveryEntry {
  * newer removal, recovery survives dialog close/unmount, and reopening during recovery
  * reuses the same GET.
  */
+interface LatestAppliedPaperFilesEntry {
+  order: number
+  files: ViewerFile[]
+}
+
 let nextViewerRefreshGeneration = 0
+let paperFilesFetchOrderCounter = 0
 const latestViewerRefreshGenerationByDocument = new Map<string, number>()
+const latestAppliedPaperFilesFetchOrderByDocument = new Map<string, LatestAppliedPaperFilesEntry>()
+const minimumFreshFetchOrderByDocument = new Map<string, number>()
 const activeViewerRefreshControllerByDocument = new Map<string, AbortController>()
 const activeViewerRecoveryByDocument = new Map<string, ActiveViewerRecoveryEntry>()
 
@@ -194,6 +203,22 @@ function pruneViewerRefreshGenerationIfIdle(documentId: string): void {
     && !pendingViewerRefreshByDocument.has(documentId)
   ) {
     latestViewerRefreshGenerationByDocument.delete(documentId)
+    latestAppliedPaperFilesFetchOrderByDocument.delete(documentId)
+    minimumFreshFetchOrderByDocument.delete(documentId)
+  }
+}
+
+/**
+ * Mark an external paper-files refresh signal (e.g. supplement admission) so any older
+ * in-flight post-removal recovery GET is bypassed by subsequent `/files` queries.
+ */
+export function markPaperFilesRefreshSignal(documentId: string): void {
+  const order = ++paperFilesFetchOrderCounter
+  if (
+    activeViewerRefreshControllerByDocument.has(documentId)
+    || activeViewerRecoveryByDocument.has(documentId)
+  ) {
+    minimumFreshFetchOrderByDocument.set(documentId, order)
   }
 }
 
@@ -215,6 +240,9 @@ function pruneStalePending404Refreshes(now = Date.now()): void {
 
 function pruneStalePendingViewerRefreshes(now = Date.now()): void {
   for (const [docId, entry] of pendingViewerRefreshByDocument.entries()) {
+    if (activeViewerRecoveryByDocument.get(docId)?.generation === entry.generation) {
+      continue
+    }
     if (now - entry.recordedAt > PAPER_SOURCE_FILES_STALE_MS) {
       pendingViewerRefreshByDocument.delete(docId)
       pruneViewerRefreshGenerationIfIdle(docId)
@@ -291,16 +319,35 @@ function consumePendingViewerRefresh(documentId: string, expectedGeneration: num
 export async function fetchPaperFilesForQuery(
   documentId: string,
   signal?: AbortSignal,
+  options?: { bypassInFlightRecovery?: boolean },
 ): Promise<ViewerFilesPayload> {
   const activeRecovery = activeViewerRecoveryByDocument.get(documentId)
+  const minFreshOrder = minimumFreshFetchOrderByDocument.get(documentId) ?? 0
+  const latestAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId)?.order ?? 0
   if (
-    activeRecovery
+    !options?.bypassInFlightRecovery
+    && activeRecovery
     && latestViewerRefreshGenerationByDocument.get(documentId) === activeRecovery.generation
+    && activeRecovery.fetchOrder >= minFreshOrder
+    && activeRecovery.fetchOrder >= latestAppliedOrder
   ) {
     return await activeRecovery.promise
   }
   const expectedGeneration = latestViewerRefreshGenerationByDocument.get(documentId) ?? 0
+  const fetchOrder = ++paperFilesFetchOrderCounter
   const payload = await fetchViewerFiles(documentId, signal)
+  if (
+    activeViewerRefreshControllerByDocument.has(documentId)
+    || activeViewerRecoveryByDocument.has(documentId)
+  ) {
+    const currentAppliedOrder = latestAppliedPaperFilesFetchOrderByDocument.get(documentId)?.order ?? 0
+    if (fetchOrder > currentAppliedOrder) {
+      latestAppliedPaperFilesFetchOrderByDocument.set(documentId, {
+        order: fetchOrder,
+        files: payload.files,
+      })
+    }
+  }
   if (consumePendingViewerRefresh(documentId, expectedGeneration)) {
     showPaperFilesInViewer(documentId, payload.files, { refreshOnlyIfOpen: true })
   }
@@ -326,6 +373,9 @@ export function clearPendingAddJobIds(): void {
   pendingViewerRefreshByDocument.clear()
   activeViewerRecoveryByDocument.clear()
   latestViewerRefreshGenerationByDocument.clear()
+  latestAppliedPaperFilesFetchOrderByDocument.clear()
+  minimumFreshFetchOrderByDocument.clear()
+  paperFilesFetchOrderCounter = 0
   for (const controller of activeViewerRefreshControllerByDocument.values()) {
     controller.abort()
   }
@@ -2051,6 +2101,11 @@ function ProviderFilesPart({
       setSubmitting(false)
       if (isActivePdfJobStatus(acceptedJob.status)) {
         setRetainedAddJobId(documentId, acceptedJob.job_id)
+        void queryClient.invalidateQueries({
+          queryKey: paperFilesQueryKey(documentId),
+          refetchType: 'none',
+        })
+        publishPaperFilesRefresh(documentId)
       } else {
         pendingAddJobIdsByDocument.delete(documentId)
         await handleTrackedJobFinishedRef.current(documentId)
@@ -2656,20 +2711,44 @@ export default function DocumentFilesSection({
           if (directRefreshController.signal.aborted || !isLatestGeneration()) {
             return
           }
+          const fetchOrder = ++paperFilesFetchOrderCounter
           try {
             const payload = await fetchViewerFiles(targetDocumentId, directRefreshController.signal)
             if (directRefreshController.signal.aborted || !isLatestGeneration()) {
               return
             }
+            const latestApplied = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)
             clearPendingViewerRefresh(targetDocumentId)
+            if (latestApplied && fetchOrder < latestApplied.order) {
+              // A newer manual refresh ("Refresh details") already resolved while this
+              // post-mutation GET was in flight; keep that fresher payload and publish
+              // the viewer notification once directly from its retained file list.
+              showPaperFilesInViewer(
+                targetDocumentId,
+                latestApplied.files,
+                { refreshOnlyIfOpen: true },
+              )
+              return
+            }
+            latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, {
+              order: fetchOrder,
+              files: payload.files,
+            })
             queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), payload)
             showPaperFilesInViewer(targetDocumentId, payload.files, { refreshOnlyIfOpen: true })
           } catch {
-            if (
-              directRefreshController.signal.aborted
-              || !isLatestGeneration()
-              || !options?.invalidateFilesOnFailure
-            ) {
+            if (directRefreshController.signal.aborted || !isLatestGeneration()) {
+              return
+            }
+            const latestApplied = latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)
+            if (latestApplied && fetchOrder < latestApplied.order) {
+              clearPendingViewerRefresh(targetDocumentId)
+              showPaperFilesInViewer(targetDocumentId, latestApplied.files, {
+                refreshOnlyIfOpen: true,
+              })
+              return
+            }
+            if (!options?.invalidateFilesOnFailure) {
               return
             }
             markPendingViewerRefresh(targetDocumentId, refreshGeneration)
@@ -2677,18 +2756,34 @@ export default function DocumentFilesSection({
             // only to `directRefreshController.signal` (never to dialog unmount/close), so
             // closing the dialog mid-recovery still updates cache + open viewer and reopening
             // during recovery awaits the same GET without issuing a duplicate request.
+            const recoveryFetchOrder = ++paperFilesFetchOrderCounter
             const recoveryPromise = Promise.resolve().then(async (): Promise<ViewerFilesPayload> => {
               try {
                 const recoveredPayload = await fetchViewerFiles(
                   targetDocumentId,
                   directRefreshController.signal,
                 )
-                if (!directRefreshController.signal.aborted && isLatestGeneration()) {
-                  clearPendingViewerRefresh(targetDocumentId)
-                  queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), recoveredPayload)
-                  showPaperFilesInViewer(targetDocumentId, recoveredPayload.files, {
-                    refreshOnlyIfOpen: true,
+                if (
+                  !directRefreshController.signal.aborted
+                  && isLatestGeneration()
+                  && recoveryFetchOrder >= (
+                    latestAppliedPaperFilesFetchOrderByDocument.get(targetDocumentId)?.order ?? 0
+                  )
+                ) {
+                  latestAppliedPaperFilesFetchOrderByDocument.set(targetDocumentId, {
+                    order: recoveryFetchOrder,
+                    files: recoveredPayload.files,
                   })
+                  const shouldPublishViewer = consumePendingViewerRefresh(
+                    targetDocumentId,
+                    refreshGeneration,
+                  )
+                  queryClient.setQueryData(paperFilesQueryKey(targetDocumentId), recoveredPayload)
+                  if (shouldPublishViewer) {
+                    showPaperFilesInViewer(targetDocumentId, recoveredPayload.files, {
+                      refreshOnlyIfOpen: true,
+                    })
+                  }
                 }
                 return recoveredPayload
               } finally {
@@ -2700,6 +2795,7 @@ export default function DocumentFilesSection({
             })
             activeViewerRecoveryByDocument.set(targetDocumentId, {
               generation: refreshGeneration,
+              fetchOrder: recoveryFetchOrder,
               promise: recoveryPromise,
             })
 
@@ -2814,6 +2910,7 @@ export default function DocumentFilesSection({
       if (acceptedJob) {
         if (isActivePdfJobStatus(acceptedJob.status)) {
           setRetainedAddJobId(targetDocumentId, acceptedJob.job_id)
+          publishPaperFilesRefresh(targetDocumentId)
         }
         setAcceptedUploadJob(acceptedJob)
         if (!providerLabel) {
