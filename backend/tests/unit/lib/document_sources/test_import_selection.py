@@ -1395,3 +1395,22 @@ def test_any_group_scope_needs_at_least_one_authorized_group(authorized_group_id
         source_artifact_is_authorized(artifact, authorized_group_ids=authorized_group_ids)
         is expected
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_status_poll_scrubs_echoed_curator_token_before_logging(caplog):
+    from unittest.mock import AsyncMock
+    from src.lib.document_sources.import_selection import poll_conversion_status
+    from src.lib.document_sources.models import SourceConversionResult, SourceConversionStatus
+
+    token = "synthetic-curator-bearer"
+    answer = SourceConversionResult(
+        provider="test", status=SourceConversionStatus.FAILED, error_message=f"Refused {token}",
+        per_file_progress=({"detail": token},),
+    )
+    provider = AsyncMock()
+    provider.check_conversion_status.return_value = answer
+    assert await poll_conversion_status(
+        provider, "reference", request_bearer_token=token, job_id="job", document_id="document",
+    ) is answer
+    assert "[REDACTED]" in caplog.text and token not in caplog.text

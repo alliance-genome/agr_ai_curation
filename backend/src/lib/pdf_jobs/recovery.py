@@ -5,10 +5,11 @@ from datetime import datetime, timedelta, timezone
 import logging
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.openai_agents.config import (
+    get_document_supplement_wait_max_lifetime_seconds,
     get_pdf_job_recovery_batch_size,
     get_pdf_job_recovery_interval_seconds,
     get_pdf_job_recovery_timeout_seconds,
@@ -28,6 +29,7 @@ def _report_failure() -> None:
         sanitized_runtime_error("PDF job stale recovery failed"),
         component="pdf_job_recovery",
         operation="reconcile_stale_jobs",
+        include_request=False,
     )
     logger.error("PDF job stale recovery failed", extra={"sentry_skip_event": True})
 
@@ -59,8 +61,16 @@ def reconcile_stale_jobs_once(*, after: UUID | None = None, now: datetime | None
             PdfProcessingJob.updated_at, PdfProcessingJob.started_at, PdfProcessingJob.created_at,
         )
         statement = select(PdfProcessingJob).where(
-            PdfProcessingJob.status.in_(tuple(service._ACTIVE_STATUSES)),
-            activity <= current_time - timedelta(seconds=stale_seconds),
+            or_(
+                and_(PdfProcessingJob.status.in_(service._ACTIVE_STATUSES - {"paused"}),
+                     activity <= current_time - timedelta(seconds=stale_seconds)),
+                PdfProcessingJob.metadata_json["spool_cleanup_pending"].as_boolean().is_(True),
+                and_(PdfProcessingJob.status.in_(("pending", "running", "paused")),
+                     PdfProcessingJob.current_stage == service.WAITING_FOR_SUPPLEMENTS_STAGE,
+                     PdfProcessingJob.metadata_json[service.JOB_KIND_KEY].astext.in_(service._FILE_JOB_KINDS),
+                     PdfProcessingJob.created_at <=
+                     current_time - timedelta(seconds=get_document_supplement_wait_max_lifetime_seconds())),
+            ),
         )
         if after is not None:
             statement = statement.where(PdfProcessingJob.id > after)
@@ -70,6 +80,7 @@ def reconcile_stale_jobs_once(*, after: UUID | None = None, now: datetime | None
             .with_for_update(skip_locked=True)
         ).scalars().all()
         cursor = rows[-1].id if len(rows) == batch_size else None
+        cleanup = []
         for job in rows:
             try:
                 with session.begin_nested():
@@ -77,9 +88,16 @@ def reconcile_stale_jobs_once(*, after: UUID | None = None, now: datetime | None
                         session, job, stale_after_seconds=stale_seconds, now=current_time,
                     )
                     session.flush()
+                    if (job.metadata_json or {}).get("spool_cleanup_pending"):
+                        cleanup.append(job.id)
             except Exception:
                 _report_failure()
         session.commit()
+        for job_id in cleanup:
+            try:
+                service.clean_terminal_wait_spool(session, job_id)
+            except OSError:
+                _report_failure()
         return cursor
     except Exception:
         session.rollback()

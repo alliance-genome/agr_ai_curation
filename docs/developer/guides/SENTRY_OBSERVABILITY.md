@@ -1194,8 +1194,7 @@ supplement left out for the provider's reasons or for time (not converted,
 conversion failed, not converted in time), none for transient listing retries
 that recover, none for ordinary curator or shutdown
 cancellations, and none for a curator login that expired
-(`DocumentSourceLoginExpired`, the curator's own condition; the import fails by
-name). When a terminal provider read outage (`DocumentSourceUnavailable`,
+(`DocumentSourceLoginExpired`, which pauses the supplement wait until the curator signs in). When a terminal provider read outage (`DocumentSourceUnavailable`,
 such as HTTP 5xx, transport failure, or timeout on reference lookup, conversion
 status, or artifact listing) during the initial listing, exhausted polling retries, or pre-add
 revalidation actually leaves one or more chosen files out and the stage

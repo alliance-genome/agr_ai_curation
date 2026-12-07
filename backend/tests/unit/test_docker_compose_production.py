@@ -716,6 +716,7 @@ def test_compose_forwards_provider_import_wait_settings(name, default):
     ("name", "default"),
     [
         # The supplement wait (KANBAN-1976 / ALL-1460, P7b).
+        ("DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS", "86400"),
         ("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "10800"),
         ("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "60"),
         ("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3"),

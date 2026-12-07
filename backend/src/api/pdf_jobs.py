@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 
 from .auth import get_auth_dependency
@@ -20,14 +20,7 @@ from ..services.user_service import principal_from_claims, provision_user_async
 
 router = APIRouter(prefix="/weaviate")
 
-_ALLOWED_STATUS_VALUES = {
-    PdfJobStatus.PENDING.value,
-    PdfJobStatus.RUNNING.value,
-    PdfJobStatus.COMPLETED.value,
-    PdfJobStatus.FAILED.value,
-    PdfJobStatus.CANCEL_REQUESTED.value,
-    PdfJobStatus.CANCELLED.value,
-}
+_ALLOWED_STATUS_VALUES = {status.value for status in PdfJobStatus}
 
 
 def _parse_job_uuid(job_id: str) -> uuid.UUID:
@@ -185,3 +178,33 @@ async def cancel_pdf_job(
         message = "Cancellation requested; background processing termination is best-effort"
 
     return CancelPdfJobResponse(success=True, message=message, job=updated)
+
+
+@router.post("/pdf-jobs/{job_id}/resume", response_model=PdfJobResponse)
+async def resume_pdf_job(
+    request: Request, background_tasks: BackgroundTasks,
+    job_id: str = Path(..., description="PDF processing job UUID"),
+    user: Dict[str, Any] = get_auth_dependency(),
+):
+    """Claim a paused wait and check conversion with the owner's current login."""
+    from ..lib.document_sources.access import build_document_source_request_context, curator_login_expires_at
+    from ..lib.document_sources.models import ProviderBearerKind
+    from ..lib.document_sources.supplement_resume import schedule_resumed_wait
+    from ..lib.pdf_jobs.upload_intake_service import external_document_source_import_enabled
+
+    if not external_document_source_import_enabled():
+        raise HTTPException(503, detail={"error": "document_source_import_disabled"})
+    parsed = _parse_job_uuid(job_id)
+    owner = await _resolve_db_user_id(user)
+    context = await build_document_source_request_context(request=request, user_claims=user)
+    if context.bearer_kind is not ProviderBearerKind.CURATOR or not context.has_curator_token:
+        raise HTTPException(401, "Sign in to resume this supplement wait.")
+    try:
+        claim = await asyncio.to_thread(job_service.claim_paused_wait, job_id=parsed, user_id=owner)
+    except job_service.WaitNotResumable as exc:
+        raise HTTPException(409, str(exc)) from None
+    if claim is None:
+        raise HTTPException(404, "PDF job not found")
+    schedule_resumed_wait(claim, context, curator_login_expires_at(user, context.bearer_kind),
+                          principal_from_claims(user).subject, background_tasks)
+    return claim.job

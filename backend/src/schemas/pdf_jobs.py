@@ -30,15 +30,17 @@ def sanitize_pdf_job_metadata(metadata: Any) -> Any:
     """Strip per-file provider conversion details from curator-visible job metadata."""
     if not isinstance(metadata, Mapping):
         return metadata
-    raw_document_source = metadata.get("document_source")
+    sanitized = dict(metadata)
+    for key in ("uploaded_supplement", "selection_checksums", "wait_attempt", "spool_cleanup_pending"):
+        sanitized.pop(key, None)
+    raw_document_source = sanitized.get("document_source")
     if not isinstance(raw_document_source, Mapping):
-        return dict(metadata)
+        return sanitized
     sanitized_document_source = {
         str(key): value
         for key, value in raw_document_source.items()
         if str(key) in ALLOWED_DOCUMENT_SOURCE_METADATA_KEYS
     }
-    sanitized = dict(metadata)
     sanitized["document_source"] = sanitized_document_source
     return sanitized
 

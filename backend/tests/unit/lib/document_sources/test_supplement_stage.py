@@ -243,6 +243,12 @@ def job(monkeypatch):
         stage.pdf_job_service, "update_progress",
         lambda **kwargs: state.progress.append(kwargs),
     )
+    def pause(*, job_id, reason, supplements):
+        assert job_id == JOB_ID and reason == "auth_expired"
+        state.status = "paused"
+        state.progress.append({"stage": "paused", "metadata": {"supplements": supplements}})
+
+    monkeypatch.setattr(stage.pdf_job_service, "pause_supplement_wait", pause)
     for name in (
         "DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS",
         "DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS",
@@ -466,8 +472,9 @@ async def test_the_login_reserve_ends_the_wait_before_the_limit(job):
     )
 
     assert (client.requests, client.reads) == (0, 9)  # 600 s at 60 s; none at the limit itself
-    assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
-    assert job.progress[-1]["metadata"]["supplement_wait_ends_at"] == stage._iso(1_000_000.0 + 600)
+    assert job.status == "paused"
+    assert _final_entries(job) == {"30": ("waiting", None)}
+    assert job.progress[-2]["metadata"]["supplement_wait_ends_at"] == stage._iso(1_000_000.0 + 600)
 
 
 def _http(status: int):
@@ -485,7 +492,7 @@ def _http(status: int):
     # end the wait; the waiting file is not converted in time; the converted one joins.
     (502, 3, {"20": ("added", None), "30": ("left_out", IN_TIME)}),
     # The login was refused: nothing more can be asked of ABC with it, the add included.
-    (401, 1, {"20": ("left_out", "login_expired"), "30": ("left_out", "login_expired")}),
+    (401, 1, {"20": ("queued", None), "30": ("waiting", None)}),
 ], ids=["abc_502", "login_expired"])
 async def test_failed_reads_end_the_wait_after_the_tolerated_count_a_refused_login_at_once(
     job, status, reads, expected,
@@ -501,7 +508,7 @@ async def test_failed_reads_end_the_wait_after_the_tolerated_count_a_refused_log
 
     assert (client.requests, client.reads) == (0, reads)
     assert _final_entries(job) == expected
-    assert outcomes.ended == ["completed"]
+    assert outcomes.ended == ([] if status == 401 else ["completed"])
 
 
 @pytest.mark.asyncio
@@ -1202,8 +1209,8 @@ async def test_a_stage_whose_login_is_inside_the_reserve_ends_at_once_asking_abc
     )
 
     assert (paper.listings, client.requests, add.calls) == (0, 0, [])
-    assert _final_entries(job) == {"20": ("left_out", "login_expired")}
-    assert outcomes.ended == ["completed"]
+    assert _final_entries(job) == {"20": ("queued", None)}
+    assert job.status == "paused" and not outcomes.ended
 
 
 @pytest.mark.asyncio
@@ -1245,8 +1252,12 @@ async def test_an_abc_failure_inside_the_add_ends_with_a_reason_not_a_stage_fail
         clock=clock, provider=provider, add=_RaisingAdd(error),
     )
 
-    assert _final_entries(job) == {"20": ("left_out", reason)}
-    assert outcomes.ended == ["completed"]
+    if reason == "login_expired":
+        assert job.status == "paused" and not outcomes.ended
+        assert _final_entries(job) == {"20": ("queued", None)}
+    else:
+        assert _final_entries(job) == {"20": ("left_out", reason)}
+        assert outcomes.ended == ["completed"]
 
 
 @pytest.mark.asyncio
@@ -1984,11 +1995,11 @@ async def test_queued_supplement_revalidated_against_latest_poll_before_add_with
     ],
     ids=["401_on_converted_text_download", "401_on_original_pdf_download"],
 )
-async def test_401_during_real_add_ends_all_files_login_expired_without_further_requests(
+async def test_401_during_real_add_pauses_without_further_requests(
     job, monkeypatch, tmp_path, extension, fail_download_n, expected_downloads,
 ):
     """ALL-1751 review: a 401 on either converted-text or original-PDF download during the real
-    add propagates DocumentSourceLoginExpired, ends all unadded files login_expired, and sends
+    add propagates DocumentSourceLoginExpired, pauses all unadded files, and sends
     zero subsequent requests."""
     polls, total, client = await _one_supplement_wait(
         monkeypatch, job, wait=300, poll=60, files=2,
@@ -2004,8 +2015,8 @@ async def test_401_during_real_add_ends_all_files_login_expired_without_further_
     )
     assert total == 1 + 2 + 3 + expected_downloads
     assert _final_entries(job) == {
-        "30": ("left_out", "login_expired"),
-        "32": ("left_out", "login_expired"),
+        "30": ("queued", None),
+        "32": ("queued", None),
     }
 
 
@@ -2032,8 +2043,11 @@ async def test_a_sweep_of_legal_settings_never_exceeds_the_supplement_waits_cap(
         bound = supplement_wait_max_polls(wait_seconds=wait, listing_poll_seconds=poll)
         kinds = [kind for kind, _ in client.calls]
         assert polls + kinds.count("status") <= bound, (wait, poll, polls, bound)
-        assert kinds.count("reference") <= 1
-        assert kinds.count("show_all") <= polls + 1  # only initial listing + polls; never a second show_all
+        # Each retry of the initial listing consumes a poll interval and can
+        # read the reference and artifacts. The first listing is outside the cap.
+        assert kinds.count("reference") <= stage.get_document_source_listing_max_failed_reads()
+        assert kinds.count("show_all") <= polls + kinds.count("reference")
+        assert sum(kinds.count(kind) for kind in ("reference", "show_all", "status")) <= bound + 2
         assert total >= polls
         equal += polls + kinds.count("status") == bound
     assert equal > 0
@@ -2078,8 +2092,8 @@ async def test_login_expired_before_listing_keeps_chosen_display_name_never_prov
 
     entries = job.progress[-1]["metadata"]["supplements"]
     assert [(e["provider_file_id"], e["display_name"], e["reason_code"]) for e in entries] == [
-        ("20", "Table_S20.xlsx", "login_expired"),
-        ("30", None, "login_expired"),
+        ("20", "Table_S20.xlsx", None),
+        ("30", None, None),
     ]
 
 
@@ -2165,7 +2179,7 @@ def test_waiting_message_uses_registered_provider_short_label_without_hardcoding
 
 
 @pytest.mark.asyncio
-async def test_stage_with_initial_listing_failure_leaves_queued_files_out_without_calling_add(job):
+async def test_stage_with_initial_listing_failure_leaves_queued_files_out_without_calling_add(job, monkeypatch):
     """If the stage's initial listing fails with DocumentSourceError, QUEUED files end
     source_unavailable without triggering a fresh listing inside the add."""
     clock = _Clock()
@@ -2185,20 +2199,21 @@ async def test_stage_with_initial_listing_failure_leaves_queued_files_out_withou
             self.listings += 1
             raise DocumentSourceUnavailable("provider unavailable")
 
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "2")
     paper = _UnavailablePaper([])
     add, outcomes = await _stage(
         job, chosen=[_chosen("20", converted_md5=GOOD_TABLE_MD5)], paper=paper, main_ready_at=clock(),
         clock=clock, provider=provider,
     )
 
-    assert paper.listings == 1
+    assert paper.listings == 2
     assert add.calls == []
     assert _final_entries(job) == {"20": ("left_out", "source_unavailable")}
     assert outcomes.ended == ["completed"]
 
 
 @pytest.mark.asyncio
-async def test_poll_reads_use_the_resolved_reference_so_licence_rules_stay_intact(job):
+async def test_poll_reads_use_the_resolved_reference_so_licence_rules_stay_intact(job, monkeypatch):
     """ALL-1751: passing the resolved SourceReference to provider.list_artifacts during polling
     preserves copyright-licence access rules (open access allows no-MOD curators; unset licence
     refuses access)."""
@@ -2240,9 +2255,10 @@ async def test_poll_reads_use_the_resolved_reference_so_licence_rules_stay_intac
         refused_paper.rows = [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB")]
         refused_paper.payloads = {"31": GOOD_TABLE}
 
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "120")
     client2, add2, outcomes2 = await _run(
         chosen=[_chosen("30")], paper=refused_paper, last_answer_payload=RUNNING, clock=clock2,
-        on_read={1: _abc_stores_30_refused}, login_expires_in=900 + 120,
+        on_read={1: _abc_stores_30_refused},
     )
     assert add2.calls == []
     assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
@@ -2607,7 +2623,7 @@ async def test_open_access_reference_revalidated_once_before_add_after_polls(
         assert kinds.count("show_all") == 2
         assert kinds.count("download") == 1
         assert _final_entries(job) == {
-            "20": ("left_out", FileReason.LOGIN_EXPIRED.value),
+            "20": ("queued", None),
             "30": ("left_out", IN_TIME),
         }
     else:
@@ -2673,14 +2689,14 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
     finally:
         await provider.aclose()
 
-    assert outcomes.ended == ["completed"]
+    assert job.status == "paused" and not outcomes.ended
     entries = {
         entry["provider_file_id"]: (entry["display_name"], entry["state"], entry["reason_code"])
         for entry in job.progress[-1]["metadata"]["supplements"]
     }
     assert entries == {
         "20": ("Made_up_S20.xlsx", "left_out", FileReason.FILE_CHANGED_SINCE_LISTED.value),
-        "40": ("Made_up_S40.xlsx", "left_out", FileReason.LOGIN_EXPIRED.value),
+        "40": ("Made_up_S40.xlsx", "queued", None),
     }
     kinds = [kind for kind, _ in client.calls]
     assert (kinds.count("reference"), kinds.count("show_all"), kinds.count("download")) == (1, 1, 3)
@@ -2694,13 +2710,13 @@ async def test_stage_prebuilt_add_401_preserves_earlier_settled_refusal_and_disp
         (
             "initial_show_all_503",
             "initial_listing",
-            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 1},
+            {"chosen_count": 2, "added_count": 0, "unavailable_count": 2, "failed_read_count": 3},
             {"20": ("left_out", "source_unavailable"), "30": ("left_out", IN_TIME)},
         ),
         (
             "initial_reference_502",
             "initial_listing",
-            {"chosen_count": 1, "added_count": 0, "unavailable_count": 1, "failed_read_count": 1},
+            {"chosen_count": 1, "added_count": 0, "unavailable_count": 1, "failed_read_count": 3},
             {"20": ("left_out", "source_unavailable")},
         ),
         (
@@ -2835,7 +2851,8 @@ async def test_terminal_listing_outage_serialized_capture_reports_once_with_fixe
         last_answer = _map_conversion_result(RUNNING, provider="abc_literature")
         conversion_requested = True
         # End the wait after 1 normal poll so only pre-add global reference revalidation fails.
-        login_expires_in = 900 + 90
+        monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "90")
+        login_expires_in = 86400
     else:
         # Poll retries exhaust with 3x 502 AND pre-add global reference revalidation also gets 503.
         client = _HttpAbc(
@@ -2978,6 +2995,7 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
         assert outcomes.ended == ["completed"]
         assert _final_entries(job) == {"30": ("added", None)}
     elif case == "recovered_retry_then_wait_timeout":
+        monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "240")
         paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
         client, _add, outcomes = await _run(
             chosen=[_chosen("30")],
@@ -2986,7 +3004,7 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
             clock=clock,
             read_error=_http(502),
             failing_reads={1, 2},
-            login_expires_in=900 + 240,  # 3 polls total: 2 failed + 1 recovered, then wait ends normally
+            login_expires_in=86400,  # 3 polls total: 2 failed + 1 recovered, then wait ends normally
         )
         assert client.reads == 3
         assert outcomes.ended == ["completed"]
@@ -3002,13 +3020,14 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
         assert outcomes.ended == ["completed"]
         assert _final_entries(job) == {"30": ("left_out", "provider_not_converted")}
     elif case == "expected_non_conversion_wait_limit":
+        monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "180")
         paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
         _client, _add, outcomes = await _run(
             chosen=[_chosen("30")],
             paper=paper,
             last_answer_payload=RUNNING,
             clock=clock,
-            login_expires_in=900 + 180,
+            login_expires_in=86400,
         )
         assert outcomes.ended == ["completed"]
         assert _final_entries(job) == {"30": ("left_out", IN_TIME)}
@@ -3027,8 +3046,8 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
             clock=clock,
             provider=provider,
         )
-        assert outcomes.ended == ["completed"]
-        assert _final_entries(job) == {"20": ("left_out", "login_expired")}
+        assert job.status == "paused" and not outcomes.ended
+        assert _final_entries(job) == {"20": ("queued", None)}
     elif case == "expired_login_after_transient_502":
         paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
 
@@ -3067,8 +3086,8 @@ async def test_listing_outage_stays_quiet_for_recovered_retries_expected_outcome
             sleep=clock.sleep,
         )
         assert client.reads == 2
-        assert outcomes.ended == ["completed"]
-        assert _final_entries(job) == {"30": ("left_out", "login_expired")}
+        assert job.status == "paused" and not outcomes.ended
+        assert _final_entries(job) == {"30": ("waiting", None)}
     elif case == "non_outage_400_listing_error":
         paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
         client, _add, outcomes = await _run(
@@ -3332,6 +3351,7 @@ async def test_supplement_stage_routes_validator_unavailable_to_stage_failure_an
             conversion_requested=False,
             last_answer=None,
             main_ready_at=0.0,
+            clock=lambda: 0.0,
             provider=provider,
             weaviate_client=object(),
             outcomes=outcomes,
@@ -3428,12 +3448,13 @@ async def test_conversion_http_refusals_preserve_settled_reasons(job, monkeypatc
     )
     assert client.requests == 1
     assert paper.listings == 1 and client.reads == 0
-    assert outcomes.ended == ["completed"]
+    assert outcomes.ended == ([] if status == 401 else ["completed"])
     entries = _final_entries(job)
     assert entries["99"] == ("left_out", "file_not_in_reference")
     if status == 401:
         assert add.calls == []
-        assert entries["30"] == entries["50"] == ("left_out", "login_expired")
+        assert entries["30"] == ("waiting", None)
+        assert entries["50"] == ("queued", None)
     else:
         assert [[file.provider_file_id for file in files] for files in add.calls] == [["50"]]
         assert entries["30"] == ("left_out", "access_denied")
@@ -3478,3 +3499,79 @@ async def test_absent_inline_office_job_checks_one_fresh_listing(job, published)
     assert (client.requests, client.status_reads, client.reads) == (0, 1, 1)
     assert outcomes.ended == ["completed"]
     assert _final_entries(job)["30"] == (("added", None) if published else ("left_out", NOT_CONVERTED))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "reason"), [("failed", FAILED), ("not_converted", NOT_CONVERTED)])
+async def test_resume_confirms_terminal_status_and_never_submits(job, status, reason):
+    clock = _Clock()
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _unconverted(30, "pdf")])
+    answer = _answer_payload(status, [_job_entry(30, "supplement", "failed")] if status == "failed" else [])
+    client = _AbcClient([RUNNING, answer, answer], paper=paper)
+    provider = provider_from_fake(client)
+    plan = SupplementPlan(chosen=(_chosen("30"),), request_context=_context(), login_expires_at=None, owner_user_id=7)
+    outcomes, add = _Outcomes(), _Add()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7, plan=plan,
+        resume_entries=stage.queued_entries(plan), conversion_requested=False, last_answer=None,
+        main_ready_at=clock(), provider=provider, weaviate_client=None, outcomes=outcomes,
+        list_files=paper.list_files, list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=add, clock=clock, sleep=clock.sleep,
+    )
+    assert (client.requests, client.status_reads, client.reads) == (0, 3, 3)
+    assert outcomes.ended == ["completed"] and not add.calls
+    assert _final_entries(job) == {"30": ("left_out", reason)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_cap, unavailable_reads, expected_reads, recovered", [
+    pytest.param(6, 1, 2, True, id="one-blip"),
+    pytest.param(2, 1, 1, False, id="request-budget-exhausted"),
+    pytest.param(10, 5, 3, False, id="consecutive-failure-limit"),
+])
+async def test_global_pre_add_retries_transient_reference_read_within_budget(
+    job, monkeypatch, poll_cap, unavailable_reads, expected_reads, recovered,
+):
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "FB"), _unconverted(30, "xlsx")],
+        groups=(), licence_open=True, licence_name="CC BY 4.0",
+    )
+
+    def publish():
+        paper.rows = [_abc_show_all_main_pdf(10, "FB"), *_pair(30, "FB")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    reads = 0
+    original_read = _AbcClient.show_reference
+
+    async def reference_after_blip(self, *args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads <= unavailable_reads:
+            raise DocumentSourceUnavailable("synthetic private upstream error")
+        return await original_read(self, *args, **kwargs)
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3")
+    monkeypatch.setattr(_AbcClient, "show_reference", reference_after_blip)
+    monkeypatch.setattr(stage, "get_document_source_max_polls_per_wait", lambda: poll_cap)
+    reports = []
+    monkeypatch.setattr(stage, "report_runtime_exception", lambda exc, **kwargs: reports.append(kwargs))
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30")], paper=paper, last_answer_payload=RUNNING,
+        clock=_Clock(), on_read={1: publish},
+    )
+    assert reads == expected_reads
+    assert client.reads == (2 if recovered else 1)
+    assert client.requests == 0
+    assert outcomes.ended == ["completed"]
+    if not recovered:
+        assert not add.calls
+        assert _final_entries(job) == {"30": ("left_out", FileReason.SOURCE_UNAVAILABLE.value)}
+        assert len(reports) == 1
+        assert reports[0]["operation"] == "supplement_stage_listing_unavailable"
+        assert reports[0]["context"]["failed_read_count"] == expected_reads
+        assert "synthetic private upstream error" not in repr(reports)
+    else:
+        assert [chosen.provider_file_id for chosen in add.calls[0]] == ["30"]
+        assert _final_entries(job) == {"30": ("added", None)}
+        assert not reports

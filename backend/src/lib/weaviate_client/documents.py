@@ -900,6 +900,15 @@ def _delete_sql_row(user_id: str, document_id: str, *, connection: Any = None) -
                 document_id, pdf_doc.user_id, db_user.id,
             )
             return False
+        # Deleting the paper cascades its job rows, including any outstanding spool cleanup.
+        from src.lib.pdf_jobs.service import unlink_wait_spool
+        from src.models.sql.pdf_processing_job import PdfProcessingJob
+
+        for job_id in db.scalars(select(PdfProcessingJob.id).where(
+            PdfProcessingJob.document_id == pdf_doc.id,
+            PdfProcessingJob.metadata_json["spool_cleanup_pending"].as_boolean().is_(True),
+        )):
+            unlink_wait_spool(job_id)
         cleanup_document_curation_dependencies(db, pdf_doc.id)
         db.delete(pdf_doc)
         db.commit()

@@ -46,16 +46,12 @@ from src.models.sql.pdf_document import (
     PDFDocument,
     PDFDocumentFile,
 )
-from src.models.sql.pdf_processing_job import PdfJobStatus, PdfProcessingJob
+from src.models.sql.pdf_processing_job import PdfProcessingJob
+from src.services.processing_status_policy import ACTIVE_PDF_JOB_STATUSES
 
 logger = logging.getLogger(__name__)
 
 PAPER_STATUS_COMPLETED = "completed"
-_ACTIVE_JOB_STATUSES = (
-    PdfJobStatus.PENDING.value,
-    PdfJobStatus.RUNNING.value,
-    PdfJobStatus.CANCEL_REQUESTED.value,
-)
 
 
 class PaperRowsBusy(RuntimeError):
@@ -134,7 +130,7 @@ def _refuse_unless_removable(
 
     if session.scalar(select(exists().where(
         PdfProcessingJob.document_id == document_id,
-        PdfProcessingJob.status.in_(_ACTIVE_JOB_STATUSES),
+        PdfProcessingJob.status.in_(ACTIVE_PDF_JOB_STATUSES),
     ))):
         raise FileRemovalRefused(409, "import_in_progress")
     if paper.status != PAPER_STATUS_COMPLETED:

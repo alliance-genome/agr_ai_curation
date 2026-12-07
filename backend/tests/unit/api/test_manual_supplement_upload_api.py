@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -519,9 +520,10 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
         "add_observed_background_task",
         lambda _bg, fn, req, **_kw: scheduled.append((fn, req)),
     )
+    original_upload = _make_xlsx_bytes()
     resp_202 = client.post(
         f"/api/weaviate/documents/{doc_id}/files/upload",
-        files={"file": ("Table_S1.xlsx", _make_xlsx_bytes(), "application/octet-stream")},
+        files={"file": ("Table_S1.xlsx", original_upload, "application/octet-stream")},
         data={"save_to_provider": "true"},
     )
     assert resp_202.status_code == 202
@@ -532,6 +534,9 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert len(scheduled) == 1
     assert scheduled[0][0] is upload_mod.run_provider_uploaded_supplement_job
     assert scheduled[0][1].provider_file_id == "77001"
+    original_md5 = hashlib.md5(original_upload).hexdigest()
+    assert scheduled[0][1].uploaded_md5 == original_md5
+    assert updated_jobs[-1]["metadata"]["uploaded_supplement"]["uploaded_md5"] == original_md5
 
     # 4. Upstream 201 for non-provider-converted .csv -> 201 ready locally WITH provider provenance!
     csv_provider = _FakeUploadProvider(returned_artifact_id="77002")
@@ -591,18 +596,8 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     assert never_called_provider.upload_calls == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "published", "reason"), [
-    (SourceConversionStatus.RUNNING, True, None),
-    (SourceConversionStatus.NOT_CONVERTED, True, None),
-    (SourceConversionStatus.NOT_CONVERTED, False, "provider_not_converted"),
-    (SourceConversionStatus.FAILED, False, "provider_conversion_failed"),
-    (DocumentSourceUnavailable("private-token-and-filename"), False, "source_unavailable"),
-    (DocumentSourceUnavailable("private-token-and-filename"), True, None),
-])
-async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_status(
-    monkeypatch, tmp_path, status, published, reason
-) -> None:
+@pytest.fixture
+def provider_upload(monkeypatch, tmp_path):
     doc_id = uuid4()
     file_id = uuid4()
     job_id = uuid4()
@@ -644,6 +639,9 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
         provider_id = "example_literature"
 
         def __init__(self) -> None:
+            self.expected_token = "curator-jwt"
+            self.status = SourceConversionStatus.RUNNING
+            self.publish_on_read = 1
             self.conversion_requests: list[str] = []
             self.status_calls = 0
             self.list_calls = 0
@@ -651,7 +649,7 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
 
         async def request_conversion(self, reference: Any, *, wait: bool = False, request_bearer_token: str | None = None):
             assert wait is False
-            assert request_bearer_token == "curator-jwt"
+            assert request_bearer_token == self.expected_token
             self.conversion_requests.append(str(reference))
             return SourceConversionResult(
                 provider=self.provider_id,
@@ -661,19 +659,19 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
             )
 
         async def check_conversion_status(self, reference, *, request_bearer_token=None):
-            assert request_bearer_token == "curator-jwt"
+            assert request_bearer_token == self.expected_token
             assert reference.reference_curie == "REF:101"
             self.status_calls += 1
-            if isinstance(status, DocumentSourceUnavailable):
-                raise status
-            return SourceConversionResult(provider=self.provider_id, status=status)
+            if isinstance(self.status, DocumentSourceUnavailable):
+                raise self.status
+            return SourceConversionResult(provider=self.provider_id, status=self.status)
 
         async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
             return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
 
         async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
             self.list_calls += 1
-            if self.list_calls == 1 or not published:
+            if self.publish_on_read is None or self.list_calls < self.publish_on_read:
                 return [source_artifact]
             return [source_artifact, converted_artifact]
 
@@ -740,53 +738,154 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
     async def _noop_sleep(_seconds: float) -> None:
         return None
 
-    await upload_mod.run_provider_uploaded_supplement_job(
-        upload_mod.ProviderUploadedSupplementJobRequest(
-            job_id=job_id,
-            document_id=doc_id,
-            file_id=file_id,
-            user_id="user-sub-7",
-            owner_user_id=7,
-            display_name="Table_S1.xlsx",
-            file_extension="xlsx",
-            reference_curie="REF:101",
-            provider_file_id="88001",
-            uploaded_md5="b" * 32,
-            context=DocumentSourceRequestContext(
-                ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
-            ),
+    request = upload_mod.ProviderUploadedSupplementJobRequest(
+        job_id=job_id,
+        document_id=doc_id,
+        file_id=file_id,
+        user_id="user-sub-7",
+        owner_user_id=7,
+        display_name="Table_S1.xlsx",
+        file_extension="xlsx",
+        reference_curie="REF:101",
+        provider_file_id="88001",
+        uploaded_md5="b" * 32,
+        context=DocumentSourceRequestContext(
+            ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
         ),
-        provider_factory=lambda: provider,
-        weaviate_client_factory=lambda: object(),
-        sleep=_noop_sleep,
     )
 
-    assert provider.conversion_requests == ["REF:101"]
-    assert provider.status_calls == 1
+    async def run(*, resuming=True, job_request=request, sleep=_noop_sleep, **kwargs):
+        await upload_mod.run_provider_uploaded_supplement_job(
+            job_request, resume_attempt="second-attempt" if resuming else None,
+            provider_factory=lambda: provider, weaviate_client_factory=lambda: object(),
+            sleep=sleep, **kwargs,
+        )
+
+    return SimpleNamespace(
+        run=run, provider=provider, request=request, inserted_rows=inserted_rows,
+        failures=failures, reports=reports, stored_pieces=stored_pieces,
+        marked_ready=marked_ready, after_add_calls=after_add_calls,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "published", "reason"), [
+    (SourceConversionStatus.RUNNING, True, None),
+    (SourceConversionStatus.NOT_CONVERTED, True, None),
+    (SourceConversionStatus.NOT_CONVERTED, False, "provider_not_converted"),
+    (SourceConversionStatus.FAILED, False, "provider_conversion_failed"),
+    (DocumentSourceUnavailable("private-token-and-filename"), False, "source_unavailable"),
+    (DocumentSourceUnavailable("private-token-and-filename"), True, None),
+])
+@pytest.mark.parametrize("resuming", [False, True])
+async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_status(
+    provider_upload, status, published, reason, resuming
+) -> None:
+    provider = provider_upload.provider
+    provider.status = status
+    provider.publish_on_read = (1 if resuming else 2) if published else None
+    await provider_upload.run(resuming=resuming)
+    confirmed = resuming and not published and status in (SourceConversionStatus.FAILED, SourceConversionStatus.NOT_CONVERTED)
+    assert provider.conversion_requests == ([] if resuming else ["REF:101"])
+    assert provider.status_calls == (2 if confirmed else 1)
     assert provider.closed is True
-    assert provider.list_calls == 2
+    assert provider.list_calls == (provider.status_calls if resuming else 2)
     if isinstance(status, DocumentSourceUnavailable) and not published:
-        assert [kw["operation"] for _, kw in reports] == ["manual_supplement_conversion_poll_unavailable"]
-        assert "private-token-and-filename" not in repr(reports)
+        assert [kw["operation"] for _, kw in provider_upload.reports] == ["manual_supplement_conversion_poll_unavailable"]
+        assert "private-token-and-filename" not in repr(provider_upload.reports)
     else:
-        assert not reports
+        assert not provider_upload.reports
     if reason:
-        assert [failure["metadata"]["error_code"] for failure in failures] == [reason]
-        assert not inserted_rows
+        assert [failure["metadata"]["error_code"] for failure in provider_upload.failures] == [reason]
+        assert not provider_upload.inserted_rows
         return
-    assert not failures
-    assert len(inserted_rows) == 1
-    row = inserted_rows[0]
+    assert not provider_upload.failures
+    assert len(provider_upload.inserted_rows) == 1
+    row = provider_upload.inserted_rows[0]
     assert row.source_provider_source_file_id == "88001"
     assert row.source_provider_converted_artifact_id == "88002"
     assert row.source_file_extension == "xlsx"
     assert row.display_mode == "text"
     assert row.page_count is None
-    assert len(stored_pieces) == 1
-    assert all(el["metadata"]["page_number"] is None for el in stored_pieces[0].elements)
-    assert len(marked_ready) == 1
-    assert file_id in marked_ready[0]
-    assert after_add_calls == [doc_id]
+    assert len(provider_upload.stored_pieces) == 1
+    assert all(el["metadata"]["page_number"] is None for el in provider_upload.stored_pieces[0].elements)
+    assert len(provider_upload.marked_ready) == 1
+    assert provider_upload.request.file_id in provider_upload.marked_ready[0]
+    assert provider_upload.after_add_calls == [provider_upload.request.document_id]
+
+
+@pytest.mark.asyncio
+async def test_download_auth_expiry_pauses_and_resumes_with_original_pdf(provider_upload, monkeypatch, tmp_path):
+    provider = provider_upload.provider
+    original_download = provider.download_artifact
+    tokens = []
+
+    async def download(artifact_id, *, request_bearer_token, max_bytes):
+        tokens.append(request_bearer_token)
+        if request_bearer_token == "curator-jwt":
+            raise DocumentSourceLoginExpired("Sign in again")
+        return await original_download(artifact_id, request_bearer_token=request_bearer_token, max_bytes=max_bytes)
+
+    pauses = []
+    monkeypatch.setattr(provider, "download_artifact", download)
+    monkeypatch.setattr(upload_mod.pdf_job_service, "pause_supplement_wait", lambda **kw: pauses.append(kw))
+    monkeypatch.setattr(upload_mod, "_clean_provider_upload_spool", lambda job_id: None)
+    pdf = _make_pdf_bytes(1)
+    spool = tmp_path / "upload.pdf"
+    spool.write_bytes(pdf)
+    request = replace(
+        provider_upload.request, spooled_pdf_path=spool, pdf_sha256=hashlib.sha256(pdf).hexdigest(),
+        pdf_size=len(pdf), pdf_page_count=1, file_extension="pdf",
+    )
+    await provider_upload.run(job_request=request, resuming=False)
+    assert pauses == [{"job_id": request.job_id, "reason": "auth_expired"}]
+    assert spool.read_bytes() == pdf
+    assert not provider_upload.failures and not provider_upload.inserted_rows
+
+    provider.expected_token = "renewed-curator-token"
+    fresh = replace(request.context, curator_token=provider.expected_token)
+    await provider_upload.run(job_request=replace(request, context=fresh))
+    assert tokens == ["curator-jwt", "renewed-curator-token"]
+    assert provider.conversion_requests == ["REF:101"]
+    assert provider.status_calls == 1
+    assert len(provider_upload.marked_ready) == 1
+    assert (tmp_path / provider_upload.inserted_rows[0].file_path).read_bytes() == pdf
+    assert not provider_upload.reports
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published_at_deadline", [False, True])
+async def test_resume_at_deadline_uses_final_listing_without_confirming_cached_status(
+    provider_upload, monkeypatch, published_at_deadline,
+):
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS", "10")
+    monkeypatch.setenv("DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS", "60")
+    now = 0
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    provider = provider_upload.provider
+    provider.status = SourceConversionStatus.NOT_CONVERTED
+    provider.publish_on_read = 2 if published_at_deadline else None
+    await provider_upload.run(clock=lambda: now, sleep=advance)
+    assert now == 10
+    assert (provider.conversion_requests, provider.status_calls, provider.list_calls) == ([], 1, 2)
+    if published_at_deadline:
+        assert len(provider_upload.marked_ready) == 1
+        assert not provider_upload.failures
+    else:
+        assert [f["metadata"]["error_code"] for f in provider_upload.failures] == ["not_converted_in_time"]
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_replacement_source_under_same_provider_id(provider_upload):
+    request = replace(provider_upload.request, uploaded_md5="e" * 32)
+    await provider_upload.run(job_request=request)
+    assert provider_upload.provider.conversion_requests == []
+    assert [f["metadata"]["error_code"] for f in provider_upload.failures] == ["file_changed_since_listed"]
+    assert not provider_upload.inserted_rows
 
 
 @pytest.mark.asyncio

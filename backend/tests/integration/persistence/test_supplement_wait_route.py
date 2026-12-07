@@ -147,6 +147,7 @@ class _Abc:
         self.rows = [self.main, self.supplement]
         self.conversion_requests: list[str] = []  # "main" or "stage", by when it was sent
         self.status_checks = []
+        self.expected_bearer = "made-up-token"
         self.stage_reads = 0
         self.stage_requests: list[str] = []
         self.main_ready = False
@@ -183,7 +184,7 @@ class _Abc:
                     self.abc_stores_the_supplement_text()
             return httpx.Response(200, json=list(self.rows))
         if path == f"/reference/referencefile/conversion_request/{REFERENCE}":
-            assert request.headers["authorization"] == "Bearer made-up-token"
+            assert request.headers["authorization"] == f"Bearer {self.expected_bearer}"
             if request.url.params.get("dry_run") != "true":
                 self.conversion_requests.append("stage" if self.main_ready else "main")
                 return httpx.Response(202, json=_answer([_entry(10, "main", "pending"), _entry(30, "supplement", "pending")]))
@@ -687,3 +688,63 @@ async def test_identifier_conversion_login_refused_stops_all_further_provider_ca
     assert set(job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at"}
     entry, = job.metadata_json["supplements"]
     assert (entry["state"], entry["reason_code"]) == ("left_out", "login_expired")
+
+
+@pytest.mark.asyncio
+async def test_resume_after_401_checks_status_with_fresh_token_and_downloads_once(owner, monkeypatch, tmp_path, caplog):
+    from fastapi import HTTPException
+    from src.api import pdf_jobs
+
+    owner_id, subject = owner
+    abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}")
+    original = abc.handle
+    fresh = "made-up-resume-token"
+
+    fresh_timeout = False
+
+    def refuse_old_token(request):
+        nonlocal fresh_timeout
+        if request.headers.get("authorization") == f"Bearer {fresh}" and not fresh_timeout:
+            fresh_timeout = True
+            raise httpx.ReadTimeout("Temporary listing timeout", request=request)
+        if abc.main_ready and request.headers.get("authorization") == "Bearer made-up-token":
+            return httpx.Response(401)
+        return original(request)
+
+    monkeypatch.setattr("src.lib.pdf_jobs.upload_intake_service.external_document_source_import_enabled", lambda: True)
+    monkeypatch.setattr(abc, "handle", refuse_old_token)
+    document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
+    stage = job_service.get_active_job_for_document(document_id=document_id)
+    assert stage.status == "paused" and stage.metadata["pause_reason"] == "auth_expired"
+    with SessionLocal() as db:
+        stored_selection = db.get(PdfProcessingJob, stage.job_id).metadata_json["selection_checksums"]
+        assert stored_selection["30"]["md5"] == abc.supplement["md5sum"]
+    assert "selection_checksums" not in stage.metadata
+    assert _main_job(document_id).status == "completed"
+    monkeypatch.setattr("src.lib.document_sources.registry.get_configured_document_source_provider", abc.provider)
+    monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **kwargs: None)
+    request = Request({"type": "http", "headers": [(b"cookie", f"auth_token={fresh}".encode())]})
+    claims = {"sub": subject, "groups": ["made-up-staff"], "exp": int(time.time()) + 86400}
+    monkeypatch.setattr(pdf_jobs, "_resolve_db_user_id", AsyncMock(return_value=owner_id + 1))
+    with pytest.raises(HTTPException) as denied:
+        await pdf_jobs.resume_pdf_job(request, BackgroundTasks(), stage.job_id, claims)
+    assert denied.value.status_code == 404
+    monkeypatch.setattr(pdf_jobs, "_resolve_db_user_id", AsyncMock(return_value=owner_id))
+    abc.expected_bearer = fresh
+    resumed = await pdf_jobs.resume_pdf_job(request, BackgroundTasks(), stage.job_id, claims)
+    assert resumed.status == "pending"
+    with pytest.raises(HTTPException) as duplicate:
+        await pdf_jobs.resume_pdf_job(request, BackgroundTasks(), stage.job_id, claims)
+    assert duplicate.value.status_code == 409
+    await asyncio.wait_for(asyncio.gather(*supplement_wait._stage_tasks), 30)
+    assert fresh_timeout
+    assert abc.status_checks == ["stage", "stage"] and abc.conversion_requests == ["main"]
+    with SessionLocal() as db:
+        paper = db.get(PDFDocument, document_id)
+        assert [(f.role, f.status) for f in paper.files if f.role == "supplement"] == [("supplement", "ready")]
+        rows = db.scalars(select(PdfProcessingJob).where(PdfProcessingJob.document_id == document_id)).all()
+        assert all(row.status == "completed" for row in rows)
+        stored = repr([[getattr(row, col.name) for col in row.__table__.columns] for row in rows])
+    for token in (fresh, "made-up-token"):
+        assert token not in stored and token not in caplog.text
+        assert all(token.encode() not in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())

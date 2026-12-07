@@ -130,7 +130,7 @@ async def test_the_paper_reads_completed_after_every_ending_of_its_stage(owner, 
 
 
 @pytest.mark.asyncio
-async def test_after_a_restart_the_sweep_ends_the_wait_and_the_paper_stays_usable(owner, monkeypatch):
+async def test_after_a_restart_the_sweep_pauses_the_wait_and_the_paper_stays_usable(owner, monkeypatch):
     from src.lib.pdf_jobs.recovery import reconcile_stale_jobs_once
 
     owner_id, _ = owner
@@ -145,10 +145,14 @@ async def test_after_a_restart_the_sweep_ends_the_wait_and_the_paper_stays_usabl
         cursor = reconcile_stale_jobs_once(after=cursor)
 
     with SessionLocal() as db:
-        assert db.get(PdfProcessingJob, stage.job_id).status == "failed"
+        job = db.get(PdfProcessingJob, stage.job_id)
+        assert job.status == "paused"
+        assert job.metadata_json["pause_reason"] == "backend_restart"
     assert await _status(paper, owner, monkeypatch) == "completed"
     assert _main_file_status(paper) == "ready"
-    # The one-active-job rule no longer holds the paper.
+    with pytest.raises(job_service.ActiveJobExistsError):
+        job_service.create_job(document_id=paper.id, user_id=owner_id, filename=paper.filename)
+    assert job_service.request_cancel(job_id=stage.job_id, user_id=owner_id).status == "cancelled"
     job_service.create_job(document_id=paper.id, user_id=owner_id, filename=paper.filename)
 
 

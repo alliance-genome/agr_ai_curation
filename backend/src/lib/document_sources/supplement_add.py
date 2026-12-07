@@ -1918,7 +1918,8 @@ def start_supplement_add(
             return create_job_in_session(
                 session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
                 current_stage=WAITING_FOR_SUPPLEMENTS_STAGE,
-                metadata={JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND, "supplements": queued_entries(wait_plan)},
+                metadata={JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND, "supplements": queued_entries(wait_plan),
+                          "selection_checksums": wait_plan.selection_checksums()},
             )
         # The paper's name, never its id, names the job; its kind keeps it out of the paper's status.
         return create_job_in_session(
@@ -2033,8 +2034,13 @@ async def _close_provider(provider: DocumentSourceProvider | None) -> None:
 def _write_job_terminal_state(write: Callable[[], Any]) -> None:
     """Persist a terminal job status without leaking raw DB errors or masking other outcomes."""
 
+    from src.lib.pdf_jobs.service import WaitAttemptEnded
+
     try:
         write()
+    except WaitAttemptEnded:
+        # The current worker owns subsequent writes for this job.
+        return
     except Exception as exc:
         _report_supplement_failure(
             exc,
@@ -2134,13 +2140,15 @@ def _login_expired_entries(
     return entries
 
 
-async def _run_add_with_wait(request: SupplementAddJobRequest, plan: SupplementPlan) -> None:
+def start_add_wait(
+    job_id: str, document_id: str, plan: SupplementPlan, *,
+    resume_entries: list[dict] | None = None, lifetime_ends_at: float | None = None,
+) -> asyncio.Task:
     from src.lib.document_sources import supplement_wait
     from src.lib.document_sources.file_listing_service import list_files_for_paper, list_files_for_paper_from_artifacts
     from src.lib.document_sources.registry import get_configured_document_source_provider
     from src.lib.weaviate_client.connection import get_connection
 
-    job_id = str(request.job_id)
     outcomes = supplement_wait.SupplementJobOutcomes(job_id)
     started_at = time.time()
 
@@ -2148,16 +2156,17 @@ async def _run_add_with_wait(request: SupplementAddJobRequest, plan: SupplementP
         provider = get_configured_document_source_provider()
         try:
             await supplement_wait.run_supplement_stage(
-                job_id=job_id, document_id=str(request.document_id), owner_user_id=request.owner_user_id,
+                job_id=job_id, document_id=document_id, owner_user_id=plan.owner_user_id,
                 plan=plan, conversion_requested=False, last_answer=None, main_ready_at=started_at,
-                request_for_add=True, provider=provider, weaviate_client=get_connection(caller_reports_failure=True),
+                request_for_add=resume_entries is None, resume_entries=resume_entries, lifetime_ends_at=lifetime_ends_at,
+                provider=provider, weaviate_client=get_connection(caller_reports_failure=True),
                 outcomes=outcomes, list_files=list_files_for_paper,
                 list_files_from_artifacts=list_files_for_paper_from_artifacts, add_files=add_files_to_paper_with_listing,
             )
         finally:
             await _close_provider(provider)
 
-    await supplement_wait.start_supplement_stage(job_id=job_id, run=run, outcomes=outcomes)
+    return supplement_wait.start_supplement_stage(job_id=job_id, run=run, outcomes=outcomes)
 
 
 @costed_document_processing
@@ -2172,7 +2181,7 @@ async def run_supplement_add_job(request: SupplementAddJobRequest) -> None:
     from src.lib.weaviate_client.connection import get_connection
 
     if request.wait_plan is not None:
-        await _run_add_with_wait(request, request.wait_plan)
+        await start_add_wait(str(request.job_id), str(request.document_id), request.wait_plan)
         return
 
     job_id = request.job_id

@@ -97,6 +97,7 @@ from src.lib.document_sources.models import (
     SourceArtifactFormat,
     SourceConversionFileStatus,
     SourceConversionResult,
+    SourceConversionStatus,
     SourceSupplementUploadResult,
 )
 from src.lib.document_sources.registry import (
@@ -134,6 +135,7 @@ from src.lib.openai_agents.config import (
     get_document_supplement_listing_poll_seconds,
     get_document_supplement_upload_max_bytes,
     get_document_supplement_wait_timeout_seconds,
+    get_document_supplement_wait_max_lifetime_seconds,
 )
 from src.lib.pdf_jobs import service as pdf_job_service
 from src.lib.pdf_jobs.upload_intake_service import external_document_source_import_enabled
@@ -154,6 +156,7 @@ from src.models.sql.pdf_document import (
     PDFDocumentFile,
 )
 from src.models.sql.pdf_processing_job import PdfJobStatus, PdfProcessingJob
+from src.services.processing_status_policy import ACTIVE_PDF_JOB_STATUSES
 from src.models.strategy import ChunkingStrategy
 from src.schemas.pdf_jobs import PdfJobResponse
 from src.schemas.viewer_files import ViewerFileRef
@@ -163,11 +166,6 @@ logger = logging.getLogger(__name__)
 
 PAPER_STATUS_COMPLETED = "completed"
 _UPLOAD_READ_CHUNK_BYTES = 65_536
-_ACTIVE_JOB_STATUSES = (
-    PdfJobStatus.PENDING.value,
-    PdfJobStatus.RUNNING.value,
-    PdfJobStatus.CANCEL_REQUESTED.value,
-)
 _ASSESSMENT_REFUSAL_MESSAGES: dict[FileReason, str] = {
     FileReason.TOO_LARGE: "Converted supplement text exceeds the maximum allowed size.",
     FileReason.INVALID_TEXT: "Supplement text contains invalid characters or could not be decoded as UTF-8.",
@@ -409,7 +407,7 @@ def _load_paper_upload_snapshot(
                 select(
                     exists().where(
                         PdfProcessingJob.document_id == document_id,
-                        PdfProcessingJob.status.in_(_ACTIVE_JOB_STATUSES),
+                        PdfProcessingJob.status.in_(ACTIVE_PDF_JOB_STATUSES),
                     )
                 )
             )
@@ -1745,46 +1743,39 @@ async def upload_manual_supplement(
             display_name=name.filename,
             state=SupplementState.QUEUED,
         )
-        updated_job = await asyncio.to_thread(
-            pdf_job_service.update_progress,
-            job_id=UUID(reserved_job.job_id),
-            document_id=document_id,
-            metadata={"supplements": [queued_entry]},
-        )
-        effective_job = updated_job if updated_job is not None else reserved_job
-
+        job_id = UUID(reserved_job.job_id)
         if provider_converts:
             file_id = uuid.uuid4()
-            spooled_pdf_path: Path | None = None
+            uploaded = {
+                "file_id": str(file_id),
+                "file_extension": name.extension,
+                "reference_curie": provider_options.reference_curie,
+                "uploaded_md5": raw_md5,
+                "pdf_sha256": validated_pdf.sha256 if validated_pdf else None,
+                "pdf_size": validated_pdf.size if validated_pdf else None,
+                "pdf_page_count": validated_pdf.page_count if validated_pdf else None,
+            }
+            spooled_pdf_path = None
             if name.extension == "pdf":
-                assert validated_pdf is not None
-                spooled_pdf_path = await _write_spooled_pdf_shielded(
-                    spooled_provider_paths,
-                    file_id,
-                    content,
-                )
+                spooled_pdf_path = await _write_spooled_pdf_shielded(spooled_provider_paths, job_id, content)
+            effective_job = await asyncio.to_thread(
+                pdf_job_service.update_progress, job_id=job_id, document_id=document_id,
+                stage=pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
+                metadata={"supplements": [queued_entry], "uploaded_supplement": uploaded, "upload_mode": "provider_conversion"},
+            )
+            worker_request = ProviderUploadedSupplementJobRequest(
+                job_id=job_id, document_id=document_id, file_id=file_id, user_id=owner_subject,
+                owner_user_id=owner_user_id, display_name=name.filename, file_extension=name.extension,
+                reference_curie=provider_options.reference_curie, provider_file_id=provider_file_id,
+                uploaded_md5=uploaded["uploaded_md5"], context=context,
+                spooled_pdf_path=spooled_pdf_path,
+                pdf_sha256=uploaded["pdf_sha256"], pdf_size=uploaded["pdf_size"], pdf_page_count=uploaded["pdf_page_count"],
+            )
             add_observed_background_task(
-                background_tasks,
-                run_provider_uploaded_supplement_job,
-                ProviderUploadedSupplementJobRequest(
-                    job_id=UUID(effective_job.job_id),
-                    document_id=document_id,
-                    file_id=file_id,
-                    user_id=owner_subject,
-                    owner_user_id=owner_user_id,
-                    display_name=name.filename,
-                    file_extension=name.extension,
-                    reference_curie=provider_options.reference_curie,
-                    provider_file_id=provider_file_id,
-                    uploaded_md5=normalize_md5(uploaded_artifact.md5sum) or raw_md5,
-                    context=context,
-                    spooled_pdf_path=spooled_pdf_path,
-                    pdf_sha256=validated_pdf.sha256 if validated_pdf is not None else None,
-                    pdf_size=validated_pdf.size if validated_pdf is not None else None,
-                    pdf_page_count=validated_pdf.page_count if validated_pdf is not None else None,
-                ),
+                background_tasks, run_provider_uploaded_supplement_job, worker_request,
+                lifetime_ends_at=reserved_job.created_at.timestamp() + get_document_supplement_wait_max_lifetime_seconds(),
                 task_name="manual_supplement_provider_conversion",
-                tags={"document_id": str(document_id), "job_id": effective_job.job_id},
+                tags={"document_id": str(document_id), "job_id": reserved_job.job_id},
             )
             job_handed_off = True
             return ManualSupplementUploadResult(
@@ -1798,11 +1789,11 @@ async def upload_manual_supplement(
                 job=effective_job,
             )
 
+        await asyncio.to_thread(pdf_job_service.update_progress, job_id=job_id, document_id=document_id,
+                                metadata={"supplements": [queued_entry]})
         if converted_md is None:
             raise ManualSupplementUploadError(
-                422,
-                "provider_conversion_required",
-                "This file format cannot be indexed without upstream conversion.",
+                422, "provider_conversion_required", "This file format cannot be indexed without upstream conversion.",
             )
         weaviate_client = resolve_weaviate()
         job_handed_off = True
@@ -1815,7 +1806,7 @@ async def upload_manual_supplement(
             provider_upload=upload_result,
             raw_content_md5=raw_md5,
             weaviate_client=weaviate_client,
-            reserved_job=effective_job,
+            reserved_job=reserved_job,
             pre_prepared=pre_prepared,
         )
         return ManualSupplementUploadResult(
@@ -2224,12 +2215,19 @@ def _supplement_job_entry(
     }
 
 
+def _clean_provider_upload_spool(job_id: UUID) -> None:
+    with SessionLocal() as session:
+        pdf_job_service.clean_terminal_wait_spool(session, job_id)
+
+
 @costed_document_processing
 async def run_provider_uploaded_supplement_job(
     request: ProviderUploadedSupplementJobRequest,
     *,
     provider_factory: Callable[[], DocumentSourceProvider] | None = None,
     weaviate_client_factory: Callable[[], Any] | None = None,
+    resume_attempt: str | None = None,
+    lifetime_ends_at: float | None = None,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], Any] = asyncio.sleep,
 ) -> None:
@@ -2254,6 +2252,9 @@ async def run_provider_uploaded_supplement_job(
     planned_paths = [markdown_path, processed_path] + ([pdf_path] if pdf_path else [])
 
     provider: DocumentSourceProvider | None = None
+    attempt_token = pdf_job_service.wait_attempt.set(resume_attempt)
+    resumed = resume_attempt is not None
+    waiting = True
     write_started = False
     committed = False
 
@@ -2307,45 +2308,29 @@ async def run_provider_uploaded_supplement_job(
 
     try:
         if not token:
-            await fail_with_reason(
-                FileReason.LOGIN_EXPIRED,
-                "Your sign-in is required before conversion can continue.",
-            )
-            return
+            raise DocumentSourceLoginExpired("Curator sign-in required")
         provider = resolve_provider()
         await checkpoint(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE)
 
-        try:
-            conversion_answer: SourceConversionResult = await provider.request_conversion(
-                request.reference_curie,
-                wait=False,
-                request_bearer_token=token,
-            )
-        except DocumentSourceLoginExpired:
-            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
+        if lifetime_ends_at is None:
+            lifetime_ends_at = clock() + get_document_supplement_wait_max_lifetime_seconds()
+        if clock() >= lifetime_ends_at:
+            await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
             return
-        except DocumentSourceError:
-            await fail_with_reason(
-                FileReason.SOURCE_UNAVAILABLE,
-                "The upstream document source could not start conversion for this supplement.",
-            )
-            return
+        conversion_answer: SourceConversionResult | None = None
+        if not resumed:
+            try:
+                conversion_answer = await provider.request_conversion(
+                    request.reference_curie, wait=False, request_bearer_token=token,
+                )
+            except DocumentSourceLoginExpired:
+                raise
+            except DocumentSourceError:
+                await fail_with_reason(FileReason.SOURCE_UNAVAILABLE,
+                                       "The upstream document source could not start conversion for this supplement.")
+                return
 
-        try:
-            resolved_reference = await provider.resolve_reference(
-                request.reference_curie,
-                request_bearer_token=token,
-            )
-        except DocumentSourceLoginExpired:
-            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
-            return
-        except DocumentSourceError:
-            await fail_with_reason(
-                FileReason.SOURCE_UNAVAILABLE,
-                "The upstream document source could not resolve this reference.",
-            )
-            return
-
+        resolved_reference = None
         poll_seconds = get_document_supplement_listing_poll_seconds()
         max_failed_reads = get_document_source_listing_max_failed_reads()
         deadline = clock() + min(
@@ -2357,10 +2342,17 @@ async def run_provider_uploaded_supplement_job(
         converted_artifact: SourceArtifact | None = None
         artifacts: list[SourceArtifact] = []
 
-        poll_status = False
+        deadline = min(deadline, lifetime_ends_at)
+        poll_status = resumed
+        confirming = False
         while True:
             await checkpoint(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE)
+            if clock() >= lifetime_ends_at:
+                await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
+                return
             try:
+                if resolved_reference is None:
+                    resolved_reference = await provider.resolve_reference(request.reference_curie, request_bearer_token=token)
                 poll_answer = None
                 if poll_status and clock() < deadline:
                     poll_answer = await poll_conversion_status(
@@ -2384,9 +2376,11 @@ async def run_provider_uploaded_supplement_job(
                     raise poll_answer
                 failed_reads = 0
             except DocumentSourceLoginExpired:
-                await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
-                return
+                raise
             except DocumentSourceError as exc:
+                if resolved_reference is None and not isinstance(exc, DocumentSourceUnavailable):
+                    await fail_with_reason(FileReason.SOURCE_UNAVAILABLE, "The upstream document source could not resolve this reference.")
+                    return
                 failed_reads += 1
                 remaining = deadline - clock()
                 if isinstance(exc, DocumentSourceUnavailable) and (failed_reads >= max_failed_reads or remaining <= 0):
@@ -2410,6 +2404,18 @@ async def run_provider_uploaded_supplement_job(
                 await sleep(min(poll_seconds, remaining))
                 continue
 
+            if conversion_answer is None or (resumed and poll_answer is None):
+                await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
+                return
+            if resumed and conversion_answer.status in (SourceConversionStatus.FAILED, SourceConversionStatus.NOT_CONVERTED) and not confirming:
+                confirming = True
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
+                    return
+                await sleep(min(poll_seconds, remaining))
+                continue
+            confirming = False
             file_statuses = provider.conversion_file_statuses(conversion_answer)
             if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:
                 await fail_with_reason(
@@ -2433,7 +2439,17 @@ async def run_provider_uploaded_supplement_job(
                 return
             await sleep(min(poll_seconds, remaining))
 
+        if clock() >= lifetime_ends_at:
+            await fail_with_reason(FileReason.NOT_CONVERTED_IN_TIME, "The supplement wait expired.")
+            return
+        waiting = False
         await checkpoint(pdf_job_service.ADDING_SUPPLEMENTS_STAGE)
+        if normalize_md5(source_artifact.md5sum) != request.uploaded_md5:
+            await fail_with_reason(
+                FileReason.FILE_CHANGED_SINCE_LISTED,
+                "The upstream source file no longer matches the uploaded supplement.",
+            )
+            return
         expected_converted_md5 = normalize_md5(converted_artifact.md5sum)
         if not expected_converted_md5:
             await fail_with_reason(
@@ -2465,8 +2481,7 @@ async def run_provider_uploaded_supplement_job(
                 use=_assess,
             )
         except DocumentSourceLoginExpired:
-            await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired while downloading converted text.")
-            return
+            raise
         except DocumentSourceError:
             await fail_with_reason(FileReason.SOURCE_DOWNLOAD_FAILED, "Could not download converted supplement text.")
             return
@@ -2510,13 +2525,13 @@ async def run_provider_uploaded_supplement_job(
             and source_artifact.artifact_format is SourceArtifactFormat.PDF
         ):
             provenance_artifact = page_provenance_artifact_for_converted_text(
-                provider,
+                provider=provider,
                 source_artifact=source_artifact,
                 converted_artifact=converted_artifact,
                 artifacts=artifacts,
                 conversion_result=conversion_answer,
                 authorized_group_ids=authorized_groups,
-                require_source_binding=False,
+                bearer_kind=request.context.bearer_kind,
             )
             if provenance_artifact is not None:
                 page_provenance_raw, _is_outage = await _download_page_provenance(
@@ -2605,7 +2620,7 @@ async def run_provider_uploaded_supplement_job(
             source_markdown_path=markdown_path,
             source_provider_source_file_id=source_artifact.artifact_id,
             source_provider_converted_artifact_id=converted_artifact.artifact_id,
-            source_md5=normalize_md5(source_artifact.md5sum) or request.uploaded_md5,
+            source_md5=request.uploaded_md5,
             source_converted_artifact_sha256=markdown_sha256,
             source_file_class=str(
                 converted_artifact.metadata.get("file_class") or converted_artifact.role.value
@@ -2687,7 +2702,14 @@ async def run_provider_uploaded_supplement_job(
                 level="warning",
                 extra_context={"document_id": str(document_id)},
             )
+    except pdf_job_service.WaitAttemptEnded:
+        return
     except asyncio.CancelledError:
+        if waiting:
+            await asyncio.to_thread(_write_job_terminal_state, lambda: pdf_job_service.pause_supplement_wait(
+                job_id=job_id, reason="backend_restart",
+            ))
+            raise
         if write_started and not committed:
             await _drain_after_cancel(
                 _undo(document_id, subject, [file_id], planned_paths, caller_reports_failure=True),
@@ -2731,10 +2753,9 @@ async def run_provider_uploaded_supplement_job(
     except DocumentSourceLoginExpired:
         await _rollback_safely()
         if not committed:
-            await fail_with_reason(
-                FileReason.LOGIN_EXPIRED,
-                "Your sign-in expired before the uploaded supplement finished processing.",
-            )
+            await asyncio.to_thread(_write_job_terminal_state, lambda: pdf_job_service.pause_supplement_wait(
+                job_id=job_id, reason="auth_expired",
+            ))
     except ManualSupplementUploadError as refused:
         await _rollback_safely()
         if not committed:
@@ -2774,16 +2795,18 @@ async def run_provider_uploaded_supplement_job(
             extra_context={"document_id": str(document_id)},
         )
     finally:
+        pdf_job_service.wait_attempt.reset(attempt_token)
         await _drain_after_cancel(
             _close_provider(provider),
             operation="manual_provider_supplement_provider_cleanup_failed",
             message="Provider-converted supplement provider cleanup failed",
         )
-        await _drain_after_cancel(
-            asyncio.to_thread(_safe_unlink, request.spooled_pdf_path),
-            operation="manual_provider_supplement_spool_cleanup_failed",
-            message="Provider-converted supplement spool cleanup failed",
-        )
+        if request.spooled_pdf_path is not None:
+            await _drain_after_cancel(
+                asyncio.to_thread(_clean_provider_upload_spool, job_id),
+                operation="manual_provider_supplement_spool_cleanup_failed",
+                message="Provider-converted supplement spool cleanup failed",
+            )
 
 
 __all__ = [

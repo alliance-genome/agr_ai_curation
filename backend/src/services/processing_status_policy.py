@@ -45,6 +45,7 @@ ACTIVE_PDF_JOB_STATUSES = frozenset(
     {
         PdfJobStatus.PENDING.value,
         PdfJobStatus.RUNNING.value,
+        PdfJobStatus.PAUSED.value,
         PdfJobStatus.CANCEL_REQUESTED.value,
     }
 )

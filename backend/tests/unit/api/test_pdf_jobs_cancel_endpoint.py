@@ -56,3 +56,24 @@ async def test_a_job_that_was_already_terminal_still_says_so(monkeypatch, status
     response = await _cancel(monkeypatch, before=status, after=status)
 
     assert response.message == f"Job already terminal ({status}); no cancellation needed"
+
+
+@pytest.mark.asyncio
+async def test_resume_requires_a_curator_bearer_before_claiming(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from fastapi import BackgroundTasks, HTTPException, Request
+    from src.lib.document_sources.access import DocumentSourceRequestContext
+    from src.lib.document_sources.models import ProviderBearerKind
+
+    monkeypatch.setattr("src.lib.pdf_jobs.upload_intake_service.external_document_source_import_enabled", lambda: True)
+    monkeypatch.setattr(api, "_resolve_db_user_id", AsyncMock(return_value=7))
+    monkeypatch.setattr("src.lib.document_sources.access.build_document_source_request_context",
+                        AsyncMock(return_value=DocumentSourceRequestContext((), (), ProviderBearerKind.CURATOR)))
+    claim = Mock()
+    monkeypatch.setattr(api.job_service, "claim_paused_wait", claim)
+    with pytest.raises(HTTPException) as error:
+        await api.resume_pdf_job(Request({"type": "http", "headers": []}), BackgroundTasks(), str(uuid4()), {"sub": "user"})
+    assert error.value.status_code == 401
+    claim.assert_not_called()
+    assert api._normalize_status_filters(["paused"]) == ["paused"]
