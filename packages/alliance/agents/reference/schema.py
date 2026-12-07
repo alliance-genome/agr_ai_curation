@@ -35,7 +35,7 @@ class ReferenceValidationResult(DomainValidatorResultBase):
             ),
         ),
         candidate_label_fields=("title",),
-        candidate_detail_fields=("short_citation", "cross_references"),
+        candidate_detail_fields=("title", "short_citation", "cross_references"),
     )
 
     reference_id: Optional[int | str] = Field(

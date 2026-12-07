@@ -71,6 +71,7 @@ class AlleleResultEnvelope(DomainValidatorResultBase):
             ValidatorPacketCandidateList(
                 field_name="allele_candidates",
                 identity_fields=("allele_id",),
+                omits_excluded=True,
             ),
         ),
     )

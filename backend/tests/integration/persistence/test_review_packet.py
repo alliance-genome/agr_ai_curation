@@ -1036,3 +1036,57 @@ def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(p
         fact = store.read_fact(item.scope, item.aid, completion_id)
         exact = json.loads(reads.read(item.scope, item.ep, fact_id=completion_id, sha256=fact["sha256"])["content"])
         assert expected_check(exact)
+
+
+def test_unverified_saved_result_schema_digest_preserves_full_extra_fields(planned):
+    from dataclasses import replace
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from src.lib.validation_history import runtime
+
+    item = planned
+    job = replace(item.plan.initial_jobs[0], history_episode_id=item.ep)
+    gene_schema = resolve_output_schema("GeneResultEnvelope")
+    payload = _result_payload(job.request, status="resolved")
+    payload["validator_agent"] = {"package_id": "agr.alliance", "agent_id": "gene_validation"}
+    gene_result = gene_schema.model_validate({
+        **payload,
+        "resolved_values": {"curie": "WB:WBGene00001234"},
+        "resolved_objects": [{"gene_id": "WB:WBGene00001234", "symbol": "daf-16"}],
+        "candidates": [
+            {
+                "value": "WB:WBGene00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
+                "details": {"scientific_assessment": {"disposition": "selected", "explanation": "Exact match."}},
+            },
+            {
+                "value": "WB:WBGene00009991", "label": "daf-18", "object_type": "Gene", "score": 0.2,
+                "details": {"scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
+            },
+        ],
+        "gene_candidates": [
+            {"gene_id": "WB:WBGene00001234", "symbol": "daf-16"},
+            {"gene_id": "WB:WBGene00009991", "symbol": "daf-18"},
+        ],
+    })
+    invocation = runtime.begin_jobs(item.plan.history_binding, [job], operation_id="drifted-schema", receipt={})
+    [completion_id] = runtime.complete_jobs(item.plan.history_binding, invocation, [gene_result])
+    with store.SessionLocal.begin() as db:
+        store._append(
+            db,
+            item.aid,
+            operation_id="candidate:" + completion_id,
+            kind="candidate",
+            parent_id=completion_id,
+            body={
+                "request": job.request.model_dump(mode="json"),
+                "result": gene_result.model_dump(mode="json"),
+                "result_schema": {"key": "GeneResultEnvelope", "sha256": "0" * 64},
+            },
+        )
+    page = reads.review_packet(item.scope, item.ep)
+    answer = next(entry for record in page["records"] for entry in record["review"]
+                  if entry.get("review") == "validator_answer")
+    assert [row["gene_id"] for row in answer["additional_fields"]["gene_candidates"]] == [
+        "WB:WBGene00001234",
+        "WB:WBGene00009991",
+    ]
+    assert "gene_candidates_other_count" not in answer["additional_fields"]

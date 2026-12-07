@@ -203,6 +203,7 @@ def test_custom_project_agnostic_packet_contract_trims_without_domain_hardcoding
                     "label": "Part A",
                     "object_type": "Entity",
                     "assessment": {"disposition": "selected", "explanation": "Candidate assessment."},
+                    "details": {"source_record_ref": "vr:scope:PART:A", "source_call_id": "call-1"},
                 }
             ],
             "candidates_other_count": 1,
@@ -440,6 +441,90 @@ def test_resolved_duplicate_id_across_lookups_keeps_only_selected_row_and_multi_
     assert multi_answer["additional_fields"]["ontology_term_candidates_other_count"] == 1
 
 
+def test_resolved_allele_aligns_non_excluded_rows_and_drops_plausible_duplicate_id():
+    validator_agent = {"package_id": "agr.alliance", "agent_id": "allele_validation"}
+    result = {
+        "status": "resolved",
+        "validator_agent": validator_agent,
+        "resolved_values": {"allele_id": "MGI:1"},
+        "resolved_objects": [{"allele_id": "MGI:1", "symbol": "a1"}],
+        "candidates": [
+            _candidate("MGI:1", label="a1", disposition="selected"),
+            _candidate("MGI:1", label="a1-alt", disposition="plausible"),
+            _candidate("MGI:2", label="b2", disposition="excluded"),
+        ],
+        "allele_candidates": [
+            {"allele_id": "MGI:1", "symbol": "a1", "match_type": "exact"},
+            {"allele_id": "MGI:1", "symbol": "a1-alt", "match_type": "synonym"},
+        ],
+    }
+    answer = _packet_answer(
+        _attempt([_evidence()], binding_id="allele_validation", validator_agent=validator_agent),
+        {"state": "completed", "result": result},
+        _PacketEvidence(),
+    )
+    assert answer["additional_fields"]["allele_candidates"] == [
+        {"allele_id": "MGI:1", "symbol": "a1", "match_type": "exact"}
+    ]
+    assert answer["additional_fields"]["allele_candidates_other_count"] == 1
+
+
+def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identity_values():
+    gene_agent = {"package_id": "agr.alliance", "agent_id": "gene_validation"}
+    gene_result = {
+        "status": "resolved",
+        "validator_agent": gene_agent,
+        "resolved_values": {"symbol": "WB:WBGene00009999"},
+        "resolved_objects": [],
+        "candidates": [
+            {"value": "WB:WBGene00001234", "label": "WB:WBGene00009999", "details": {}},
+            {"value": "WB:WBGene00009999", "label": "other-gene", "details": {}},
+        ],
+        "gene_candidates": [
+            {"gene_id": "WB:WBGene00001234", "symbol": "WB:WBGene00009999"},
+            {"gene_id": "WB:WBGene00009999", "symbol": "other-gene"},
+        ],
+    }
+    gene_answer = _packet_answer(
+        _attempt([_evidence()], binding_id="gene_validation", validator_agent=gene_agent),
+        {"state": "completed", "result": gene_result},
+        _PacketEvidence(),
+    )
+    assert len(gene_answer["additional_fields"]["gene_candidates"]) == 2
+    assert "gene_candidates_other_count" not in gene_answer["additional_fields"]
+
+    cond_agent = {"package_id": "agr.alliance", "agent_id": "experimental_condition_validation"}
+    cond_result = {
+        "status": "resolved",
+        "validator_agent": cond_agent,
+        "resolved_values": {},
+        "resolved_objects": [],
+        "candidates": [],
+        "component_validations": [
+            {
+                "component_type": "unit",
+                "status": "resolved",
+                "resolved_values": {"term_name": "42"},
+                "candidates": [
+                    {"value": "7", "label": "42", "details": {"source_record": {"raw": "R" * 200}}},
+                    {"value": "42", "label": "unrelated", "details": {"source_record": {"raw": "S" * 200}}},
+                ],
+                "lookup_attempts": [],
+                "explanation": "Matched term_name 42 without explicit identity field.",
+            }
+        ],
+    }
+    cond_answer = _packet_answer(
+        _attempt([_evidence()], binding_id="experimental_condition", validator_agent=cond_agent),
+        {"state": "completed", "result": cond_result},
+        _PacketEvidence(),
+    )
+    comp = cond_answer["additional_fields"]["component_validations"][0]
+    assert [c["value"] for c in comp["candidates"]] == ["7", "42"]
+    assert "candidates_other_count" not in comp
+    assert "source_record" not in str(comp)
+
+
 def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_duplicate_list():
     validator_agent = {"package_id": "agr.alliance", "agent_id": "reference_validation"}
     ref_one = {
@@ -467,16 +552,24 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         "cross_references": ["PMID:27528225"],
         "source": "literature_es",
     }
+    ref_four = {
+        "reference_id": 101000000924194,
+        "curie": "AGRKB:101000000924194",
+        "title": "Distinct full paper title when label is short citation",
+        "short_citation": "Lee 2020",
+        "cross_references": ["PMID:27528226"],
+        "source": "literature_es",
+    }
     result = {
         "status": "unresolved",
         "validator_agent": validator_agent,
         "resolved_values": {},
         "resolved_objects": [],
         "missing_expected_fields": ["curie"],
-        "explanation": "Three candidate references matched the title query.",
+        "explanation": "Four candidate references matched the title query.",
         "match_type": "ambiguous",
         "source": "literature_es",
-        "ambiguity": {"query": "Helicobacter pylori", "candidate_count": 3, "source": "literature_es"},
+        "ambiguity": {"query": "Helicobacter pylori", "candidate_count": 4, "source": "literature_es"},
         "candidates": [
             # Compact-runtime shape: details.source_record
             _candidate(
@@ -508,8 +601,17 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
                 "matched_fields": {},
                 "details": {},
             },
+            # Candidate whose label holds short_citation while title is distinct
+            {
+                "value": ref_four["curie"],
+                "label": ref_four["short_citation"],
+                "object_type": "Reference",
+                "score": 0.63,
+                "matched_fields": {},
+                "details": {},
+            },
         ],
-        "candidate_references": [ref_one, ref_two, ref_three],
+        "candidate_references": [ref_one, ref_two, ref_three, ref_four],
     }
     answer = _packet_answer(
         _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
@@ -549,7 +651,38 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
             "short_citation": "Lee K et al., 2005",
             "cross_references": ["PMID:27528225"],
         },
+        {
+            "value": "AGRKB:101000000924194",
+            "label": "Lee 2020",
+            "object_type": "Reference",
+            "score": 0.63,
+            "title": "Distinct full paper title when label is short citation",
+            "short_citation": "Lee 2020",
+            "cross_references": ["PMID:27528226"],
+        },
     ]
+
+    # Ambiguous multi-row correspondence (two distinct rows sharing one CURIE vs one candidate)
+    # must preserve candidate_references rather than silently discarding a row.
+    ambiguous_correspondence = {
+        "status": "unresolved",
+        "validator_agent": validator_agent,
+        "resolved_values": {},
+        "resolved_objects": [],
+        "candidates": [
+            {"value": "AGRKB:1", "label": None, "object_type": "Reference", "details": {}},
+        ],
+        "candidate_references": [
+            {"curie": "AGRKB:1", "title": "First observation", "short_citation": "A 2020"},
+            {"curie": "AGRKB:1", "title": "Second observation", "short_citation": "B 2021"},
+        ],
+    }
+    preserved = _packet_answer(
+        _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
+        {"state": "completed", "result": ambiguous_correspondence},
+        _PacketEvidence(),
+    )
+    assert preserved["additional_fields"]["candidate_references"] == ambiguous_correspondence["candidate_references"]
 
 
 def test_experimental_condition_component_validations_strip_source_records_and_trim_resolved_components():
@@ -694,9 +827,7 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
     assert result == original, "saved completion dict must stay untouched"
 
     serialized = str(answer)
-    assert "source_record" not in serialized
-    assert "source_record_ref" not in serialized
-    assert "source_call_id" not in serialized
+    assert "'source_record'" not in serialized and '"source_record"' not in serialized
     assert "lookup_attempts" not in serialized
     assert "Should never appear in packet evidence." not in str(evidence.entries)
     for blob in ("X" * 100, "Y" * 100, "Z" * 100, "W" * 100, "V" * 100, "U" * 100, "T" * 100):
@@ -714,6 +845,10 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
                 "explanation": "Exact condition class match.",
                 "evidence": ["E1"],
             },
+            "details": {
+                "source_record_ref": "vr:scope:ZECO:0000105",
+                "source_call_id": "call-1",
+            },
         }
     ]
     assert class_comp["candidates_other_count"] == 2
@@ -721,6 +856,10 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
     assert chem_comp["selected_inputs"]["evidence_quotes"] == ["E2"]
     assert [c["value"] for c in chem_comp["candidates"]] == ["CHEBI:26710", "CHEBI:99999"]
     assert chem_comp["candidates"][0]["assessment"]["evidence"] == ["E2"]
+    assert chem_comp["candidates"][0]["details"] == {
+        "source_record_ref": "vr:scope:CHEBI:26710",
+        "source_call_id": "call-1",
+    }
     assert "candidates_other_count" not in chem_comp
 
     assert unit_comp["candidates"] == [{"value": "42", "label": "mM", "object_type": "VocabularyTerm"}]

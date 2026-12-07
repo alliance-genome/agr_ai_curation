@@ -70,6 +70,7 @@ class ValidatorPacketCandidateList:
     field_name: str
     identity_fields: tuple[str, ...]
     duplicates_top_level: bool = True
+    omits_excluded: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class ValidatorPacketComponentList:
     status_field: str = "status"
     candidates_field: str = "candidates"
     resolved_values_field: str = "resolved_values"
+    resolved_identity_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,13 @@ def _validate_packet_contract(cls: type["DomainValidatorResultBase"]) -> None:
             "resolved_values_field",
         ):
             _require_identifier(getattr(spec, attr), f"component_lists.{attr}")
+        for id_field in spec.resolved_identity_fields:
+            _require_identifier(id_field, "component_lists.resolved_identity_fields")
+        if len(set(spec.resolved_identity_fields)) != len(spec.resolved_identity_fields):
+            raise ValueError(
+                f"{cls.__name__} packet contract resolved_identity_fields for "
+                f"'{spec.field_name}' must be unique"
+            )
         if spec.field_name in base_fields:
             raise ValueError(
                 f"{cls.__name__} packet contract field '{spec.field_name}' "

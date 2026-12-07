@@ -473,7 +473,15 @@ def _candidate_detail_value(candidate, key, extra_row=None):
     return None
 
 
-def _compact_candidate(candidate, evidence, *, label_fields=(), detail_fields=(), extra_row=None):
+def _compact_candidate(
+    candidate,
+    evidence,
+    *,
+    label_fields=(),
+    detail_fields=(),
+    extra_row=None,
+    keep_non_source_details=False,
+):
     if not isinstance(candidate, dict):
         return candidate
     item = {key: candidate[key] for key in ("value", "label", "object_type", "score", "matched_fields")
@@ -487,7 +495,7 @@ def _compact_candidate(candidate, evidence, *, label_fields=(), detail_fields=()
     for key in detail_fields:
         if key not in item:
             value = _candidate_detail_value(candidate, key, extra_row)
-            if _filled(value):
+            if _filled(value) and not (key in label_fields and value == item.get("label")):
                 item[key] = evidence.inline(value)
     details = candidate.get("details")
     assessment = details.get("scientific_assessment") if isinstance(details, dict) else None
@@ -498,13 +506,32 @@ def _compact_candidate(candidate, evidence, *, label_fields=(), detail_fields=()
                                       for identity in assessment.pop("evidence_record_ids")]
         if assessment:
             item["assessment"] = assessment
+    if keep_non_source_details and isinstance(details, dict):
+        kept_details = {
+            key: evidence.inline(value)
+            for key, value in details.items()
+            if key not in ("source_record", "scientific_assessment") and _filled(value)
+        }
+        if kept_details:
+            item["details"] = kept_details
     return item
 
 
-def _rows_align_with_candidates(rows, top_candidates, identity_fields):
-    if not isinstance(top_candidates, list) or len(rows) != len(top_candidates):
+def _aligned_candidate_indices(top_candidates, spec):
+    if not isinstance(top_candidates, list):
+        return []
+    if spec.omits_excluded and all(_candidate_disposition(candidate) is not None for candidate in top_candidates):
+        return [
+            (index, candidate) for index, candidate in enumerate(top_candidates)
+            if _candidate_disposition(candidate) != "excluded"
+        ]
+    return list(enumerate(top_candidates))
+
+
+def _rows_align_with_candidates(rows, candidates, identity_fields):
+    if not isinstance(candidates, list) or len(rows) != len(candidates):
         return False
-    for row, candidate in zip(rows, top_candidates):
+    for row, candidate in zip(rows, candidates):
         candidate_id = _scalar_identity(candidate.get("value")) if isinstance(candidate, dict) else None
         if candidate_id is None or candidate_id not in _row_identities(row, identity_fields):
             return False
@@ -519,29 +546,35 @@ def _extra_rows_for_candidates(result, contract, top_candidates):
         rows = result.get(spec.field_name)
         if not isinstance(rows, list) or not rows:
             continue
-        if _rows_align_with_candidates(rows, top_candidates, spec.identity_fields):
-            for index, row in enumerate(rows):
+        aligned = _aligned_candidate_indices(top_candidates, spec)
+        if _rows_align_with_candidates(rows, [candidate for _, candidate in aligned], spec.identity_fields):
+            for (index, _), row in zip(aligned, rows):
                 if matched[index] is None and isinstance(row, dict):
                     matched[index] = row
             continue
         by_id = {}
+        ambiguous = set()
         for row in rows:
             for identity in _row_identities(row, spec.identity_fields):
-                by_id.setdefault(identity, row)
+                if identity in by_id:
+                    ambiguous.add(identity)
+                else:
+                    by_id[identity] = row
         for index, candidate in enumerate(top_candidates):
             if matched[index] is not None or not isinstance(candidate, dict):
                 continue
             candidate_id = _scalar_identity(candidate.get("value"))
-            if candidate_id is not None and candidate_id in by_id:
+            if candidate_id is not None and candidate_id in by_id and candidate_id not in ambiguous:
                 matched[index] = by_id[candidate_id]
     return matched
 
 
 def _chosen_candidate_list_rows(result, rows, spec):
     top_candidates = result.get("candidates") or []
-    if (_rows_align_with_candidates(rows, top_candidates, spec.identity_fields)
-            and all(_candidate_disposition(candidate) is not None for candidate in top_candidates)):
-        chosen = [row for row, candidate in zip(rows, top_candidates)
+    aligned = [candidate for _, candidate in _aligned_candidate_indices(top_candidates, spec)]
+    if (_rows_align_with_candidates(rows, aligned, spec.identity_fields)
+            and all(_candidate_disposition(candidate) is not None for candidate in aligned)):
+        chosen = [row for row, candidate in zip(rows, aligned)
                   if _candidate_disposition(candidate) == "selected"]
         if chosen:
             return chosen
@@ -557,32 +590,38 @@ def _chosen_candidate_list_rows(result, rows, spec):
     if not chosen_ids:
         chosen_ids.update(_row_identities(result.get("resolved_values"), spec.identity_fields))
         chosen_ids.update(_row_identities(result, spec.identity_fields))
-    if not chosen_ids and isinstance(result.get("resolved_values"), dict):
-        for value in result["resolved_values"].values():
-            identity = _scalar_identity(value)
-            if identity is not None:
-                chosen_ids.add(identity)
     if not chosen_ids:
         return None
     chosen = [row for row in rows if _row_identities(row, spec.identity_fields) & chosen_ids]
     return chosen or None
 
 
-def _unresolved_list_covered_by_candidates(rows, top_candidates, identity_fields):
+def _unresolved_list_covered_by_candidates(rows, top_candidates, spec):
+    from collections import Counter
+
     if not top_candidates:
         return False
-    top_ids = {
+    aligned = [candidate for _, candidate in _aligned_candidate_indices(top_candidates, spec)]
+    if _rows_align_with_candidates(rows, aligned, spec.identity_fields):
+        return True
+    top_id_counts = Counter(
         identity for candidate in top_candidates
         if isinstance(candidate, dict)
         for identity in (_scalar_identity(candidate.get("value")),)
         if identity is not None
-    }
-    if not top_ids:
+    )
+    if not top_id_counts:
         return False
+    claimed = set()
     for row in rows:
-        identities = _row_identities(row, identity_fields)
-        if not identities or not (identities & top_ids):
+        identities = _row_identities(row, spec.identity_fields)
+        matching = [
+            identity for identity in identities
+            if top_id_counts.get(identity, 0) == 1 and identity not in claimed
+        ]
+        if len(matching) != 1:
             return False
+        claimed.add(matching[0])
     return True
 
 
@@ -605,27 +644,53 @@ def _compact_component_entry(component, spec, evidence):
     if component.get(spec.status_field) == "resolved":
         chosen = [candidate for candidate in raw_candidates
                   if _candidate_disposition(candidate) == "selected"]
-        if not chosen and isinstance(component.get(spec.resolved_values_field), dict):
-            resolved_ids = {
-                identity for value in component[spec.resolved_values_field].values()
-                for identity in (_scalar_identity(value),)
-                if identity is not None
-            }
+        if not chosen and spec.resolved_identity_fields:
+            resolved_ids = _row_identities(component.get(spec.resolved_values_field), spec.resolved_identity_fields)
             if resolved_ids:
                 chosen = [
                     candidate for candidate in raw_candidates
                     if isinstance(candidate, dict) and _scalar_identity(candidate.get("value")) in resolved_ids
                 ]
         if chosen:
-            updated[spec.candidates_field] = [_compact_candidate(candidate, evidence) for candidate in chosen]
+            updated[spec.candidates_field] = [
+                _compact_candidate(candidate, evidence, keep_non_source_details=True)
+                for candidate in chosen
+            ]
             other_count = len(raw_candidates) - len(chosen)
             if other_count > 0:
                 updated[f"{spec.candidates_field}_other_count"] = other_count
         else:
-            updated[spec.candidates_field] = [_compact_candidate(candidate, evidence) for candidate in raw_candidates]
+            updated[spec.candidates_field] = [
+                _compact_candidate(candidate, evidence, keep_non_source_details=True)
+                for candidate in raw_candidates
+            ]
     else:
-        updated[spec.candidates_field] = [_compact_candidate(candidate, evidence) for candidate in raw_candidates]
+        updated[spec.candidates_field] = [
+            _compact_candidate(candidate, evidence, keep_non_source_details=True)
+            for candidate in raw_candidates
+        ]
     return updated
+
+
+def _verified_schema_from_descriptor(descriptor):
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from src.schemas.domain_validator import (
+        DomainValidatorResultBase,
+        is_domain_validator_result_schema,
+    )
+
+    if (not isinstance(descriptor, dict)
+            or set(descriptor) != {"key", "sha256"}
+            or not isinstance(descriptor["key"], str)
+            or not isinstance(descriptor["sha256"], str)):
+        return DomainValidatorResultBase
+    key = descriptor["key"]
+    schema = DomainValidatorResultBase if key == "DomainValidatorResultBase" else resolve_output_schema(key)
+    if schema is None or not is_domain_validator_result_schema(schema):
+        return DomainValidatorResultBase
+    if store.canonical(schema.model_json_schema())[0] != descriptor["sha256"]:
+        return DomainValidatorResultBase
+    return schema
 
 
 def _resolve_result_schema(result, attempt=None):
@@ -717,7 +782,7 @@ def _packet_result(result, evidence, *, attempt=None, result_schema=None):
                 additional[field_name] = evidence.inline(rows)
         else:
             if (spec.duplicates_top_level and view.get("candidates")
-                    and _unresolved_list_covered_by_candidates(rows, top_candidates, spec.identity_fields)):
+                    and _unresolved_list_covered_by_candidates(rows, top_candidates, spec)):
                 continue
             additional[field_name] = evidence.inline(rows)
     for field_name, spec in component_specs.items():
@@ -816,6 +881,8 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                     for index, item in enumerate(original)}
     uncertain = {fact.parent_id for fact in db.scalars(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "review_uncertainty"))}
+    candidates_by_completion = {fact.parent_id: fact for fact in db.scalars(select(ValidationFact).where(
+        ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "candidate"))}
     grouped, global_blockers = {}, Counter()
     for _, row in rows:
         if row.get("decision_unit_id") is None:
@@ -957,19 +1024,13 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                             ValidationFact.parent_id == attempt.id))
                         frozen = store._content(db, attempt)
                         completion_body = store._content(db, completion)
-                        schema = _resolve_result_schema(completion_body.get("result") or {}, attempt=frozen)
-                        if schema is None:
-                            candidate_fact = db.scalar(select(ValidationFact).where(
-                                ValidationFact.artifact_id == ep.artifact_id,
-                                ValidationFact.kind == "candidate",
-                                ValidationFact.parent_id == completion.id,
-                            ))
-                            if candidate_fact is not None:
-                                schema_key = (store._content(db, candidate_fact).get("result_schema") or {}).get("key")
-                                if isinstance(schema_key, str):
-                                    from src.lib.config.schema_discovery import resolve_output_schema
-
-                                    schema = resolve_output_schema(schema_key)
+                        candidate_fact = candidates_by_completion.get(completion.id)
+                        if candidate_fact is not None:
+                            schema = _verified_schema_from_descriptor(
+                                store._content(db, candidate_fact).get("result_schema")
+                            )
+                        else:
+                            schema = _resolve_result_schema(completion_body.get("result") or {}, attempt=frozen)
                         entry = _packet_answer(frozen, completion_body, evidence, result_schema=schema)
                         if frozen["input"].get("prerequisites"):
                             entry["prerequisites"] = prerequisite_refs(frozen["input"]["prerequisites"])
