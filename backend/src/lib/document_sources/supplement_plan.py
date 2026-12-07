@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.lib.document_sources.access import DocumentSourceRequestContext
+from src.lib.document_sources.file_reasons import FileReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,3 +34,4 @@ class SupplementPlan:
     # claims; ``None`` for the development machine reader, which has no curator login.
     login_expires_at: float | None
     owner_user_id: int
+    conversion_refusal: FileReason | None = None

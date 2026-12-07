@@ -14,6 +14,7 @@ from sqlalchemy import exists, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from src.lib.document_sources.file_reasons import FileReason
+from src.lib.exceptions import PDFCancellationError
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.openai_agents.config import (
     get_document_source_dead_wait_polls,
@@ -984,32 +985,39 @@ def conversion_requests_sent(job: PdfJobResponse | None) -> dict[str, str]:
     return dict((job.metadata or {}).get(CONVERSION_REQUESTS_KEY) or {})
 
 
-def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> None:
-    """Record, before sending it, that the job sends this conversion request."""
+def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> bool:
+    """Claim a request under the job lock. Only a live, uncancelled owner can send it."""
     if which not in CONVERSION_REQUEST_KINDS:
         raise ValueError(f"Unknown conversion request kind: {which}")
     session = SessionLocal()
     try:
         job = session.execute(
             select(PdfProcessingJob).where(PdfProcessingJob.id == _to_uuid(job_id)).with_for_update()
-        ).scalar_one()
+        ).scalar_one_or_none()
+        if job is None or job.status not in _ACTIVE_STATUSES:
+            return False
+        if job.cancel_requested or job.status == PdfJobStatus.CANCEL_REQUESTED.value:
+            raise PDFCancellationError("Processing cancelled by user request")
         metadata = dict(job.metadata_json or {})
         requests = dict(metadata.get(CONVERSION_REQUESTS_KEY) or {})
+        if which in requests:
+            return False
         requests[which] = datetime.now(timezone.utc).isoformat()
         metadata[CONVERSION_REQUESTS_KEY] = requests
         job.metadata_json = metadata
         session.commit()
+        return True
     finally:
         session.close()
 
 
 def is_waiting_supplement_stage(job: PdfJobResponse | None) -> bool:
-    """Whether ``job`` is a new paper's supplement stage that only waits for the provider."""
+    """Whether ``job`` is waiting for supplements and can be ended for deletion."""
     return (
         job is not None
         and job.status in _ACTIVE_STATUSES
         and job.current_stage == WAITING_FOR_SUPPLEMENTS_STAGE
-        and (job.metadata or {}).get(JOB_KIND_KEY) == SUPPLEMENT_WAIT_JOB_KIND
+        and (job.metadata or {}).get(JOB_KIND_KEY) in _FILE_JOB_KINDS
     )
 
 
@@ -1039,7 +1047,7 @@ def end_supplement_wait_for_delete(
         ).scalar_one_or_none()
         if (
             job is None
-            or (job.metadata_json or {}).get(JOB_KIND_KEY) != SUPPLEMENT_WAIT_JOB_KIND
+            or (job.metadata_json or {}).get(JOB_KIND_KEY) not in _FILE_JOB_KINDS
             or job.current_stage != WAITING_FOR_SUPPLEMENTS_STAGE
         ):
             session.rollback()

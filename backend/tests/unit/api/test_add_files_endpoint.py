@@ -73,7 +73,8 @@ async def test_an_add_starts_one_job_and_queues_the_add(monkeypatch, wired):
     background = BackgroundTasks()
 
     assert await _call(background) is job
-    (document_id, owner_id, files), = started
+    (document_id, owner_id, files, wait_plan), = started
+    assert wait_plan is None
     assert str(document_id) == DOCUMENT_ID and owner_id == 7
     assert files == (supplement_add.ChosenFile("20", "md5-20", "md5-21"),)
     (task,) = background.tasks
@@ -159,3 +160,19 @@ async def test_an_empty_list_is_the_typed_no_files_chosen(monkeypatch, wired):
             user={"sub": "owner-subject"},
         )
     assert (raised.value.status_code, raised.value.detail["error"]) == (422, "no_files_chosen")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,kind", [(False, ProviderBearerKind.CURATOR), (True, ProviderBearerKind.SERVICE)])
+async def test_unconverted_add_requires_enabled_curator_login(monkeypatch, wired, enabled, kind):
+    from dataclasses import replace
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", str(enabled).lower())
+    wired["value"] = replace(_context(), bearer_kind=kind)
+    monkeypatch.setattr(supplement_add, "start_supplement_add", lambda *_: pytest.fail("unexpected add job"))
+    with pytest.raises(HTTPException) as raised:
+        await documents.add_files_to_paper_endpoint(
+            AddFilesRequest(files=[{"provider_file_id": "20", "md5": "md5-20", "converted_md5": None}]),
+            BackgroundTasks(), _request(), document_id=DOCUMENT_ID, user={"sub": "owner-subject"},
+        )
+    assert (raised.value.status_code, raised.value.detail["error"]) == (422, "file_not_tickable")

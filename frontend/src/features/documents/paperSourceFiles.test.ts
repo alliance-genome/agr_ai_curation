@@ -86,10 +86,30 @@ describe('paperSourceFiles', () => {
     expect(recognized(nullMd5Listing.files[0]).md5).toBeNull()
   })
 
-  it('refuses a tickable supplement with an empty converted_md5', () => {
+  it('accepts an unconverted supplement offered for adding to a paper', () => {
+    const listing = parsePaperSourceListing({
+      ...fileListingFixture,
+      files: [{ ...fileListingFixture.files[3], tickable: true, not_tickable_reason: null }],
+    })
+    expect(recognized(listing.files[0])).toMatchObject({
+      provider_file_id: '40',
+      status: 'no_converted_text',
+      tickable: true,
+      converted_md5: null,
+    })
+  })
+
+  it.each([null, ''])('refuses a tickable ready supplement with converted_md5 %j', (converted_md5) => {
     expect(() => parsePaperSourceListing({
       ...fileListingFixture,
-      files: [{ ...fileListingFixture.files[1], converted_md5: '' }],
+      files: [{ ...fileListingFixture.files[1], converted_md5 }],
+    })).toThrow(PaperSourceFilesContractError)
+  })
+
+  it.each([0, 4, 5])('rejects a tickable per-paper main, large or unsupported file (fixture row %i)', (index) => {
+    expect(() => parsePaperSourceListing({
+      ...fileListingFixture,
+      files: [{ ...fileListingFixture.files[index], tickable: true, not_tickable_reason: null }],
     })).toThrow(PaperSourceFilesContractError)
   })
 

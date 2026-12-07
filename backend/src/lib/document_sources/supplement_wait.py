@@ -10,9 +10,8 @@ size limits) is not known here.
 ``run_supplement_stage`` is the supplement stage of an import (KANBAN-1976 /
 ALL-1460, P7b): after the main paper is ready, it waits for the provider to
 convert the chosen supplements, then adds the converted ones in one write. The
-wait only reads the provider's file listing: it never sends the conversion
-request (the import's main phase sent it once), so it can never start or
-restart a provider job. ``start_supplement_stage`` runs it as its own in-process
+poll loop only reads the provider's listing. An Add Files job may first
+request conversion once for its revalidated selection. ``start_supplement_stage`` runs it as its own in-process
 task, so the next paper of the request starts meanwhile.
 """
 
@@ -29,6 +28,7 @@ from uuid import UUID
 
 from src.lib.document_sources.file_listing import FileListing, FileListingError
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
+from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices, request_supplement_conversion
 from src.lib.document_sources.supplement_plan import SupplementPlan
 from src.lib.document_sources.models import (
     DocumentSourceError,
@@ -55,6 +55,8 @@ from src.lib.openai_agents.config import (
 )
 from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.pdf_jobs import service as pdf_job_service
+from src.models.pipeline import ProcessingStage
+from src.models.sql.pdf_processing_job import PdfJobStatus
 from src.services.processing_status_policy import TERMINAL_PDF_JOB_STATUSES
 
 logger = logging.getLogger(__name__)
@@ -135,8 +137,32 @@ class StageOutcomes(Protocol):
     async def failed(self, message: str) -> None: ...
 
 
-class _JobNoLongerActive(Exception):
-    """The job was made terminal outside this stage; the stage writes nothing more."""
+@dataclass(frozen=True, slots=True)
+class SupplementJobOutcomes:
+    job_id: str
+
+    async def completed(self) -> bool:
+        completed_job = await asyncio.to_thread(
+            pdf_job_service.mark_completed, job_id=self.job_id,
+            message="Supplements finished",
+        )
+        return completed_job is not None and completed_job.status == PdfJobStatus.COMPLETED.value
+
+    async def cancelled(self) -> None:
+        await asyncio.to_thread(
+            pdf_job_service.mark_cancelled, job_id=self.job_id,
+            reason="Processing cancelled by user request",
+        )
+
+    async def failed(self, message: str) -> None:
+        await asyncio.to_thread(
+            pdf_job_service.mark_failed, job_id=self.job_id,
+            message=message, stage=ProcessingStage.FAILED.value,
+        )
+
+
+class _StopStage(Exception):
+    """The job ended elsewhere or another worker already owns its conversion request."""
 
 
 _FINAL_STATES = frozenset({SupplementState.ADDED, SupplementState.LEFT_OUT})
@@ -332,7 +358,7 @@ class _Stage:
             pdf_job_service.get_job_by_id, job_id=self.job_id, reconcile_stale=False
         )
         if job is None or job.status in TERMINAL_PDF_JOB_STATUSES:
-            raise _JobNoLongerActive()
+            raise _StopStage()
         if job.cancel_requested:
             raise PDFCancellationError("Processing cancelled by user request")
 
@@ -377,6 +403,34 @@ class _Stage:
         ]:
             self.leave_out(provider_file_id, reason)
 
+    async def request_chosen_conversion(
+        self, provider: DocumentSourceProvider, listing: FileListing,
+    ) -> SourceConversionResult | None:
+        """Revalidate an Add Files selection before its one reference-wide request."""
+        choices, refused = reconcile_waiting_choices(self.plan.chosen, listing)
+        for file_id, reason in refused.items():
+            self.leave_out(file_id, reason)
+        for item in choices:
+            entry = self.entries[item.provider_file_id]
+            if entry.state is SupplementState.WAITING and item.converted_md5 is not None:
+                entry.converted_md5 = item.converted_md5
+                entry.state = SupplementState.QUEUED
+        waiting = self.ids_in(SupplementState.WAITING)
+        if not waiting or self.clock() >= self.wait_ends_at:
+            return None
+        await self.checkpoint()
+        assert listing.reference is not None
+        claimed = await asyncio.to_thread(
+            pdf_job_service.record_provider_conversion_request, job_id=self.job_id, which="on_demand_sent_at",
+        )
+        if not claimed:
+            raise _StopStage()
+        answer, refusal = await request_supplement_conversion(provider, listing.reference, self.plan.request_context)
+        if refusal is not None:
+            for file_id in waiting:
+                self.leave_out(file_id, refusal)
+        return answer
+
     def apply(self, classified: Mapping[str, str], listing: FileListing) -> None:
         listed = {item.provider_file_id: item for item in listing.files}
         for provider_file_id, outcome in classified.items():
@@ -403,14 +457,15 @@ async def run_supplement_stage(
     list_files: Callable[..., Awaitable[FileListing]],
     list_files_from_artifacts: Callable[..., Awaitable[FileListing]],
     add_files: Callable[..., Awaitable[Any]],
+    request_for_add: bool = False,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
     """Wait for the provider to convert the chosen supplements, then add the converted ones.
 
     Runs under its own job (the paper is already ``completed``; its status never
-    depends on this). It never sends the provider's conversion request (Chris,
-    23 Nov 2026): if the main phase's last answer was already final, it classifies
+    depends on this). Add Files can request conversion once before polling.
+    If the provider's last answer was already final, the stage classifies
     the chosen files once from it; otherwise it reads the provider's read-only
     file listing every ``DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS`` and ends at the
     first of: every chosen file converted; the wait limit (from
@@ -435,11 +490,14 @@ async def run_supplement_stage(
             md5=chosen.md5,
         )
 
+    if plan.conversion_refusal is not None:
+        for file_id in stage.ids_in(SupplementState.WAITING):
+            stage.leave_out(file_id, plan.conversion_refusal)
+
     try:
         await stage.checkpoint()
         time_used_up = clock() >= stage.wait_ends_at
-        if time_used_up and stage.login_ended():
-            # Inside the login's reserve, or past it: ask the provider nothing.
+        if plan.conversion_refusal is FileReason.LOGIN_EXPIRED or (time_used_up and stage.login_ended()):
             stage.end_unfinished(FileReason.LOGIN_EXPIRED)
             await stage.record(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE, "Supplements finished")
             await outcomes.completed()
@@ -449,15 +507,21 @@ async def run_supplement_stage(
         outage = _ListingOutage()
         initial_listing_unavailable = False
         revalidation_unavailable = False
-        try:
-            listing = await list_files(
-                UUID(document_id),
-                owner_user_id=owner_user_id,
-                provider=provider,
-                context=plan.request_context,
-                conversion_result=last_answer,
-                caller_reports_download_outages=True,
+
+        async def read_listing(answer: SourceConversionResult | None) -> FileListing:
+            return await list_files(
+                UUID(document_id), owner_user_id=owner_user_id, provider=provider,
+                context=plan.request_context, conversion_result=answer, caller_reports_download_outages=True,
             )
+
+        try:
+            listing = await read_listing(last_answer)
+            if request_for_add:
+                last_answer = await stage.request_chosen_conversion(provider, listing)
+                if last_answer is not None:
+                    conversion_requested = True
+                    listing = await read_listing(last_answer)
+                time_used_up = clock() >= stage.wait_ends_at
         except DocumentSourceLoginExpired:
             listing = None
             stage.end_unfinished(FileReason.LOGIN_EXPIRED)
@@ -511,7 +575,7 @@ async def run_supplement_stage(
                 # Nothing asked the provider to convert them in this import, or the
                 # paper's files cannot be listed: they are not converted.
                 waiting = stage.ids_in(SupplementState.WAITING)
-                if initial_listing_unavailable and conversion_requested and last_answer is not None:
+                if initial_listing_unavailable and (request_for_add or (conversion_requested and last_answer is not None)):
                     outage.record(
                         phase=_OUTAGE_PHASE_INITIAL_LISTING,
                         left_out_ids=waiting,
@@ -655,8 +719,8 @@ async def run_supplement_stage(
         await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Supplements finished")
         if await outcomes.completed():
             _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
-    except _JobNoLongerActive:
-        logger.info("Supplement stage of job %s ended: the job was finalized elsewhere", job_id)
+    except _StopStage:
+        logger.info("Supplement stage worker for job %s stopped", job_id)
     except PDFCancellationError:
         stage.end_unfinished(FileReason.IMPORT_CANCELLED)
         await stage.record(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE, "Cancelled")
@@ -990,7 +1054,7 @@ async def _run_guarded(
         slots = _slots()
         try:
             await _wait_for_slot(slots, job_id=job_id)
-        except _JobNoLongerActive:
+        except _StopStage:
             return
         except PDFCancellationError:
             await outcomes.cancelled()
@@ -1047,7 +1111,7 @@ async def _wait_for_slot(
                 pdf_job_service.get_job_by_id, job_id=job_id, reconcile_stale=False
             )
             if job is None or job.status in TERMINAL_PDF_JOB_STATUSES:
-                raise _JobNoLongerActive()
+                raise _StopStage()
             if job.cancel_requested:
                 raise PDFCancellationError("Processing cancelled by user request")
             await asyncio.to_thread(

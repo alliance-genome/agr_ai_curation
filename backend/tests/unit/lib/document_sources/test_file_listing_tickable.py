@@ -229,14 +229,16 @@ async def test_a_converted_text_that_did_not_pass_its_check_is_not_tickable():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", [ListingRoute.IDENTIFIER, ListingRoute.PAPER])
 @pytest.mark.parametrize("bearer_kind", [CURATOR, SERVICE])
-async def test_a_converted_main_never_makes_an_unconverted_file_tickable(route, bearer_kind):
-    """No request asks the provider for supplements of a converted paper (P7d is not part of P6f)."""
-
-    listing, _ = await _listing(_wb_rows(_main_text(11)), route=route, bearer_kind=bearer_kind)
-    unconverted = {item.provider_file_id: item for item in listing.files if item.provider_file_id in {"30", "40"}}
-    assert [item.tickable for item in unconverted.values()] == [False, False]
-    assert unconverted["30"].not_tickable_reason is FileReason.PROVIDER_NOT_CONVERTED_YET
-    assert unconverted["40"].not_tickable_reason is FileReason.PROVIDER_NOT_CONVERTED_YET
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_unconverted_tickability_on_a_converted_main(route, bearer_kind, enabled, monkeypatch):
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", str(enabled).lower())
+    listing, client = await _listing(_wb_rows(_main_text(11)), route=route, bearer_kind=bearer_kind)
+    expected = enabled and bearer_kind is CURATOR
+    for item in listing.files:
+        if item.provider_file_id in {"30", "40"}:
+            assert item.tickable is expected
+            assert item.not_tickable_reason is (None if expected else FileReason.PROVIDER_NOT_CONVERTED_YET)
+    assert all(name != "request_referencefile_conversion" for name, _ in client.calls)
 
 
 @pytest.mark.asyncio
@@ -535,3 +537,17 @@ async def test_a_main_text_still_running_keeps_the_paper_importable():
         not_in_library,
     )
     assert reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [ListingRoute.IDENTIFIER, ListingRoute.PAPER])
+async def test_ready_paper_requires_provider_conversion_capability_only_for_waiting_files(route, monkeypatch):
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    monkeypatch.setattr("src.lib.document_sources.registry.get_document_source_provider_capabilities",
+                        lambda provider_id: {"conversion_requests": False})
+    listing, client = await _listing(_wb_rows(_main_text(11)), route=route)
+    rows = {row.provider_file_id: row for row in listing.files}
+    assert rows["20"].tickable
+    assert not rows["30"].tickable
+    assert rows["30"].not_tickable_reason is FileReason.PROVIDER_NOT_CONVERTED_YET
+    assert all(name != "request_referencefile_conversion" for name, _ in client.calls)

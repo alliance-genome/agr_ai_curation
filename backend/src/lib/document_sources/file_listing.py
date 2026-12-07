@@ -460,26 +460,8 @@ def _authorized(artifact: SourceArtifact, groups: tuple[str, ...]) -> bool:
 def will_ask_provider(
     decision: ReferenceImportDecision, *, bearer_kind: ProviderBearerKind, route: ListingRoute,
 ) -> bool:
-    """Whether the import or add chosen from this listing asks the provider to convert the paper.
-
-    Interface I9 (signature ``(decision, *, bearer_kind, route)``): other parts read
-    it as "the import will ask the provider", so it never encodes a tick policy. It is
-    read from the decision ``decide_reference_import(..., allow_conversion_request=False)``
-    made, never re-derived from the artifacts, and is true only when that decision
-    reached its own conversion request:
-    - a curator's own login only: a machine login (``SERVICE``) never asks, and its
-      branch is also ``READY`` with no converted text, so it is checked here;
-    - ``READY`` only: a main text the provider lists as failed (``CONVERSION_FAILED``)
-      returns before any request. A main text listed as running (``CONVERSION_RUNNING``)
-      returns before the decision's request too and is excluded on purpose (plan M1),
-      although the import of such a paper then polls with the same request;
-    - before an import (``IDENTIFIER``) with no converted main text. A main text the
-      provider does not count as main text (ABC's legacy ``_tei`` rows) is no main
-      text, as in the import. An add from an imported paper (``PAPER``) sends no request.
-
-    P7d adds its one condition (its setting on: also true with a converted main, on both
-    routes) before the last line.
-    """
+    """Whether choosing an unconverted supplement can request conversion on this route."""
+    from src.lib.openai_agents.config import get_document_source_request_supplement_conversion
 
     reference = decision.reference
     if (
@@ -490,7 +472,14 @@ def will_ask_provider(
         or not (reference.reference_curie or reference.reference_id)
     ):
         return False
-    return route is ListingRoute.IDENTIFIER and decision.selected.converted_artifact is None
+    if decision.selected.converted_artifact is None:
+        return route is ListingRoute.IDENTIFIER
+    from src.lib.document_sources.registry import get_document_source_provider_capabilities
+
+    return (
+        get_document_source_request_supplement_conversion()
+        and get_document_source_provider_capabilities(decision.provider).get("conversion_requests", False)
+    )
 
 
 async def list_reference_files(
@@ -538,7 +527,7 @@ async def list_reference_files(
         raise FileListingError("Resolved reference belongs to another provider")
     if provider_observations and route is not ListingRoute.PAPER:
         raise FileListingError("Provider observations belong to the per-paper listing only")
-    if (find_paper_in_library is None) != (route is not ListingRoute.IDENTIFIER):
+    if find_paper_in_library is not None and route is not ListingRoute.IDENTIFIER:
         raise FileListingError("Only the identifier listing checks the curator's Library")
     groups = tuple(authorized_group_ids)
     in_paper = set(files_in_paper)
@@ -838,9 +827,11 @@ async def _paper_refusal(
 
     if route is not ListingRoute.IDENTIFIER:
         return None, None
-    assert find_paper_in_library is not None
     if not decision.can_import:
         return FileReason.PAPER_NOT_IMPORTABLE, None
+    if find_paper_in_library is None:
+        # Import revalidation has already performed the authoritative duplicate check.
+        return None, None
     existing = await find_paper_in_library(decision)
     if existing is not None:
         return FileReason.PAPER_ALREADY_IN_LIBRARY, existing

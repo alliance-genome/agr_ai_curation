@@ -858,10 +858,12 @@ class UploadExecutionService:
             # itself (recorded on the job), or here when the import did not need to.
             # Each request is recorded before it is sent, so it is never repeated.
             if requested_at is None:
-                await asyncio.to_thread(
+                claimed = await asyncio.to_thread(
                     pdf_job_service.record_provider_conversion_request,
                     job_id=request.job_id, which="on_demand_sent_at",
                 )
+                if not claimed:
+                    return
                 requested_at = time.time()
                 last_result = await provider.request_conversion(
                     request.reference, wait=False, request_bearer_token=curator_token,
@@ -1027,10 +1029,12 @@ class UploadExecutionService:
                     # so at a deadline of at most an hour it falls inside ABC's
                     # one-hour failure hold and reports a failure rather than
                     # starting a new job (see DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS).
-                    await asyncio.to_thread(
+                    claimed = await asyncio.to_thread(
                         pdf_job_service.record_provider_conversion_request,
                         job_id=request.job_id, which="end_sent_at",
                     )
+                    if not claimed:
+                        return
                     sent["end_sent_at"] = "sent"
                     if time.time() + request_timeout_seconds >= wait_ends_at:
                         # The record write took the room: recorded, never sent.
@@ -1563,30 +1567,7 @@ class UploadExecutionService:
         if stage_job is not None:
             stage_job_id = str(stage_job.job_id)
 
-            class _Outcomes:
-                async def completed(self) -> bool:
-                    completed_job = await asyncio.to_thread(
-                        pdf_job_service.mark_completed, job_id=stage_job_id,
-                        message="Supplements finished",
-                    )
-                    return (
-                        completed_job is not None
-                        and completed_job.status == PdfJobStatus.COMPLETED.value
-                    )
-
-                async def cancelled(self) -> None:
-                    await asyncio.to_thread(
-                        pdf_job_service.mark_cancelled, job_id=stage_job_id,
-                        reason="Processing cancelled by user request",
-                    )
-
-                async def failed(self, failure_message: str) -> None:
-                    await asyncio.to_thread(
-                        pdf_job_service.mark_failed, job_id=stage_job_id,
-                        message=failure_message, stage=ProcessingStage.FAILED.value,
-                    )
-
-            outcomes = _Outcomes()
+            outcomes = supplement_wait.SupplementJobOutcomes(stage_job_id)
             main_ready_at = time.time()
 
             async def run() -> None:
@@ -2011,11 +1992,14 @@ def _refuse_if_login_expired(
     keeps for adding files.
     """
     # Only an import with chosen supplements: an ordinary import behaves as it always did.
-    if request.supplements is None or request.login_expires_at is None:
+    if request.supplements is None:
         return
     from src.lib.openai_agents.config import get_document_supplement_add_reserve_seconds
 
-    if time.time() >= request.login_expires_at - get_document_supplement_add_reserve_seconds():
+    if request.supplements.conversion_refusal is FileReason.LOGIN_EXPIRED or (
+        request.login_expires_at is not None
+        and time.time() >= request.login_expires_at - get_document_supplement_add_reserve_seconds()
+    ):
         from src.lib.document_sources.models import LOGIN_EXPIRED_MESSAGE
 
         raise DocumentSourceLoginExpired(LOGIN_EXPIRED_MESSAGE)

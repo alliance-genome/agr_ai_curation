@@ -19,7 +19,7 @@ class ChosenFileRequest(BaseModel):
     provider_file_id: str = Field(min_length=1, max_length=64)
     # The original's MD5 and the converted text's MD5, as listed; a change since is refused per file.
     md5: str | None = Field(default=None, max_length=64)
-    converted_md5: str = Field(min_length=1, max_length=64)
+    converted_md5: str | None = Field(min_length=1, max_length=64)
 
 
 class AddFilesRequest(BaseModel):
