@@ -1206,7 +1206,7 @@ async def _write(
         copy_ids_by_file = {item.listed.provider_file_id: _listed_copy_ids(item.listed) for item in written}
         text_bytes_by_file = {item.listed.provider_file_id: item.prepared.text_bytes for item in written}
         insert_kwargs: dict[str, Any] = {}
-        if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        if getattr(paper, "reference_source", None) is CurationDocumentReferenceSource.CURATOR_LINK:
             insert_kwargs["expected_curator_link"] = (
                 paper.source_provider or "",
                 paper.source_provider_reference_curie or "",
