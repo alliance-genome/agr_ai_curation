@@ -250,7 +250,7 @@ it('auto-resumes paused supplement waits on any visible tab, respects 401 backof
 
 it('allows at most one in-flight overflow paused-job discovery scan across repeated global polling ticks', async () => {
   vi.stubEnv('VITE_GLOBAL_POLL_INTERVAL_MS', '1000');
-  vi.stubEnv('VITE_SUPPLEMENT_RESUME_TIMEOUT_MS', '60000');
+  vi.stubEnv('VITE_GLOBAL_POLL_TIMEOUT_MS', '60000');
   let overflowCalls = 0;
   let resolveOverflow!: (res: Response) => void;
   handler = async (url) => {

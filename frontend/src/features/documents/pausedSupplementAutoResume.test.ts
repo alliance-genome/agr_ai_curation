@@ -668,4 +668,44 @@ describe('pausedSupplementAutoResume', () => {
     await expect(promise).resolves.toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('schedules and runs a bounded retry when a timeout aborts a stalled response body read', async () => {
+    vi.stubEnv('VITE_GLOBAL_POLL_TIMEOUT_MS', '4000');
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '5000');
+
+    let calls = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 503,
+          json: () =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(Object.assign(new Error('Body read aborted'), { name: 'AbortError' }));
+              });
+            }),
+        } as unknown as Response;
+      }
+      return jsonResponse(makeResumedJob('job-body-timeout'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onResumed = vi.fn();
+    autoResumePausedSupplementJobs([makePausedJob({ job_id: 'job-body-timeout' })], {
+      userId: 'user-1',
+      onResumed,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Timeout aborts body read at 4000ms -> schedules 5000ms retry -> succeeds at 9000ms.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onResumed).toHaveBeenCalledTimes(1);
+  });
 });

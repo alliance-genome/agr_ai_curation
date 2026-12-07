@@ -1855,7 +1855,18 @@ export const resumePdfJob = async (
       credentials: 'include',
       signal: options?.signal,
     });
-    const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = (await response.json()) as Record<string, unknown> | null;
+    } catch (jsonError) {
+      if (
+        options?.signal?.aborted
+        || (typeof jsonError === 'object' && jsonError !== null && 'name' in jsonError && jsonError.name === 'AbortError')
+      ) {
+        throw jsonError;
+      }
+      payload = null;
+    }
     const rawDetail = payload?.detail;
     const detailObject =
       rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)
@@ -1891,7 +1902,10 @@ export const resumePdfJob = async (
       message: detailMessage,
     };
   } catch (error) {
-    if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError') {
+    if (
+      options?.signal?.aborted
+      || (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')
+    ) {
       throw error;
     }
     return {

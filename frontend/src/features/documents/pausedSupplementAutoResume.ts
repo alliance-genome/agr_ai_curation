@@ -692,7 +692,7 @@ async function runSingleJobResume(
   try {
     if (!holdsExclusiveLock && wroteStorageLease) {
       // When navigator.locks is unavailable, verify our localStorage claim survived one
-      // macrotask so two tabs interleaving between getItem and setItem pick a single winner.
+      // microtask so two tabs interleaving between getItem and setItem pick a single winner.
       await yieldFallbackLeaseSettle(controller.signal);
       if (
         generation !== resetGeneration
