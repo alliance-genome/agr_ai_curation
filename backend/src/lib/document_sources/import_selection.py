@@ -236,8 +236,8 @@ async def select_checksum_import_candidate(
         )
     if bearer_kind is ProviderBearerKind.SERVICE:
         # No provider conversion or reference-level text under a machine reader:
-        # parse the exact uploaded (authorized) PDF instead, while preserving
-        # the matched main paper's provenance (including PMID/DOI).
+        # parse the exact uploaded (authorized) PDF instead, preserving paper
+        # provenance (including PMID/DOI) only when the match is a main paper PDF.
         source_only_candidate = ChecksumImportCandidate(source_artifact=source_artifact)
         return _decision(
             provider=provider.provider_id,
@@ -248,7 +248,9 @@ async def select_checksum_import_candidate(
             source_artifacts=authorized_sources,
             message="No converted Markdown is bound to the authorized source PDF",
             metadata={"text_source": "local_pdf"},
-            preserve_source_provenance=True,
+            preserve_source_provenance=provider.is_reference_source_artifact(
+                source_artifact
+            ),
         )
     if any(
         artifact.status is SourceArtifactStatus.RUNNING

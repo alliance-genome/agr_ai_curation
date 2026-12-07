@@ -3634,7 +3634,11 @@ async def test_service_reader_local_pdf_checksum_match_preserves_pmid_and_doi(tm
 
 
 @pytest.mark.asyncio
-async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(tmp_path):
+@pytest.mark.parametrize("file_class", ["supplement", "htp_supplement"])
+async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(
+    tmp_path,
+    file_class: str,
+):
     from agr_ai_curation_alliance.document_sources.abc_literature import (
         ABCLiteratureDocumentSourceProvider,
     )
@@ -3660,7 +3664,7 @@ async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(t
             "reference_id": 101,
             "reference_curie": "AGRKB:101",
             "display_name": "supplement.pdf",
-            "file_class": "supplement",
+            "file_class": file_class,
             "file_publication_status": "final",
             "file_extension": "pdf",
             "md5sum": FAKE_UPLOAD_MD5,
@@ -3709,4 +3713,5 @@ async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(t
     assert len(dispatch.calls) == 1
     record = session.added[0]
     assert record.source_provider is None
+    assert record.source_provider_reference_curie is None
     assert record.source_external_ids is None

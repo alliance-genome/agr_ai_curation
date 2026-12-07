@@ -95,6 +95,14 @@ class FakeChecksumProvider:
     def is_main_text_artifact(self, artifact: SourceArtifact) -> bool:
         return _fake_is_main_text_artifact(artifact, provider_id=self.provider_id)
 
+    def is_reference_source_artifact(self, artifact: SourceArtifact) -> bool:
+        return (
+            artifact.role is SourceArtifactRole.SOURCE_PDF
+            and artifact.artifact_format is SourceArtifactFormat.PDF
+            and str(artifact.metadata.get("file_class") or "main").strip().casefold()
+            == "main"
+        )
+
     def checksum_match_uses_local_pdf(self, source_artifact: SourceArtifact) -> bool:
         return False
 
