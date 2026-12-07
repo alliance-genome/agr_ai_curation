@@ -289,6 +289,11 @@ describe('weaviate service', () => {
                 md5: null,
                 converted_md5: 'converted-md5-22',
               },
+              {
+                provider_file_id: '40',
+                md5: 'original-md5-40',
+                converted_md5: null,
+              },
             ],
           },
           { signal: controller.signal },
@@ -313,6 +318,11 @@ describe('weaviate service', () => {
                 provider_file_id: '22',
                 md5: null,
                 converted_md5: 'converted-md5-22',
+              },
+              {
+                provider_file_id: '40',
+                md5: 'original-md5-40',
+                converted_md5: null,
               },
             ],
           }),

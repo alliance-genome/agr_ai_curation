@@ -81,17 +81,12 @@ export interface PaperSourceFileCheck {
 
 /** A file is either tickable with no reason, or not tickable with one (checked when parsed). */
 export type PaperSourceFileTickability =
-  | { tickable: true; not_tickable_reason: null; converted_md5: string }
-  | { tickable: false; not_tickable_reason: NotTickableReasonCode; converted_md5: string | null }
+  | { tickable: true; not_tickable_reason: null }
+  | { tickable: false; not_tickable_reason: NotTickableReasonCode }
 
 export type PaperSourceFile = PaperSourceFileFields & PaperSourceFileTickability
 
-/** On the identifier listing, the main paper and unconverted supplements can be tickable without converted text. */
-export type IdentifierSourceFileTickability =
-  | { tickable: true; not_tickable_reason: null; converted_md5: string | null }
-  | { tickable: false; not_tickable_reason: NotTickableReasonCode; converted_md5: string | null }
-
-export type IdentifierSourceFile = PaperSourceFileFields & IdentifierSourceFileTickability
+export type IdentifierSourceFile = PaperSourceFile
 
 interface PaperSourceFileFields {
   recognized: true
@@ -100,6 +95,7 @@ interface PaperSourceFileFields {
   file_role: (typeof FILE_ROLES)[number] | null
   /** The original file's MD5 as listed by the provider; null when unavailable. */
   md5: string | null
+  converted_md5: string | null
   category: (typeof CATEGORIES)[number] | null
   status: (typeof FILE_STATUSES)[number]
   in_this_paper: boolean
@@ -233,9 +229,7 @@ function parseCheck(value: unknown): PaperSourceFileCheck {
 
 type ListingRoute = 'paper' | 'identifier'
 
-function parseFile(value: unknown, route: 'paper'): PaperSourceListedFile
-function parseFile(value: unknown, route: 'identifier'): IdentifierSourceListedFile
-function parseFile(value: unknown, route: ListingRoute = 'paper'): PaperSourceListedFile | IdentifierSourceListedFile {
+function parseFile(value: unknown, route: ListingRoute): PaperSourceListedFile {
   if (!isRecord(value)) {
     throw new PaperSourceFilesContractError('A listed file must be an object')
   }
@@ -254,14 +248,10 @@ function parseFile(value: unknown, route: ListingRoute = 'paper'): PaperSourceLi
   const md5 = stringOrNull(value.md5, 'md5')
   const convertedMd5 = stringOrNull(value.converted_md5, 'converted_md5')
   const status = oneOf(value.status, FILE_STATUSES, 'status')
-  if (route === 'paper') {
-    if (value.tickable && fileRole === 'main') {
-      throw new PaperSourceFilesContractError('The per-paper listing never offers the main file for adding')
-    }
-    if (value.tickable && (convertedMd5 === null || convertedMd5.length === 0)) {
-      throw new PaperSourceFilesContractError('A supplement that can be added must have converted text')
-    }
-  } else if (value.tickable && fileRole !== 'main') {
+  if (route === 'paper' && value.tickable && fileRole === 'main') {
+    throw new PaperSourceFilesContractError('The per-paper listing never offers the main file for adding')
+  }
+  if (value.tickable && fileRole !== 'main') {
     if (status === 'ready' && (convertedMd5 === null || convertedMd5.length === 0)) {
       throw new PaperSourceFilesContractError('A converted supplement that can be chosen must have converted text')
     }
@@ -275,6 +265,7 @@ function parseFile(value: unknown, route: ListingRoute = 'paper'): PaperSourceLi
     display_name: displayName,
     file_role: fileRole,
     md5,
+    converted_md5: convertedMd5,
     category: oneOfOrNull(value.category, CATEGORIES, 'category'),
     status,
     in_this_paper: value.in_this_paper,
@@ -288,28 +279,11 @@ function parseFile(value: unknown, route: ListingRoute = 'paper'): PaperSourceLi
           observed_at: observation.observed_at as string,
         }
     const parsedCheck = parseCheck(value.check)
-    if (route === 'paper') {
-      let tickability: PaperSourceFileTickability
-      if (tickable && reason === null && convertedMd5 !== null && convertedMd5.length > 0) {
-        tickability = { tickable: true, not_tickable_reason: null, converted_md5: convertedMd5 }
-      } else if (!tickable && reason !== null) {
-        tickability = { tickable: false, not_tickable_reason: reason, converted_md5: convertedMd5 }
-      } else {
-        throw new PaperSourceFilesContractError('A listed file must be either tickable or give a reason, not both or neither')
-      }
-      return {
-        recognized: true,
-        ...known,
-        ...tickability,
-        last_provider_observation: parsedObservation,
-        check: parsedCheck,
-      }
-    }
-    let tickability: IdentifierSourceFileTickability
+    let tickability: PaperSourceFileTickability
     if (tickable && reason === null) {
-      tickability = { tickable: true, not_tickable_reason: null, converted_md5: convertedMd5 }
+      tickability = { tickable: true, not_tickable_reason: null }
     } else if (!tickable && reason !== null) {
-      tickability = { tickable: false, not_tickable_reason: reason, converted_md5: convertedMd5 }
+      tickability = { tickable: false, not_tickable_reason: reason }
     } else {
       throw new PaperSourceFilesContractError('A listed file must be either tickable or give a reason, not both or neither')
     }

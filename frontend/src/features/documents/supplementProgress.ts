@@ -177,11 +177,11 @@ export interface ChosenSupplementInput {
   display_name?: string | null
 }
 
-/** One converted file sent with `POST /api/weaviate/documents/{document_id}/files`. */
+/** One selected file sent with `POST /api/weaviate/documents/{document_id}/files`. */
 export interface AddPaperFileInput {
   provider_file_id: string
   md5: string | null
-  converted_md5: string
+  converted_md5: string | null
 }
 
 /** Request payload for `POST /api/weaviate/documents/{document_id}/files`. */
