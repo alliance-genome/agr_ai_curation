@@ -1,9 +1,8 @@
 """Unit tests for auth API endpoint handlers and edge paths."""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import importlib
-import json
 import logging
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -14,6 +13,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
+from auth_runtime.browser import REFRESH_COOKIE_NAME, SESSION_COOKIE_NAME, install_session_refresh_middleware
 
 auth_api = importlib.import_module("src.api.auth")
 TokenSet = importlib.import_module("auth_runtime.base").TokenSet
@@ -42,7 +42,17 @@ def _assert_logout_cookie_expired(set_cookie_headers, cookie_name):
 
 
 def _assert_logout_cookies_expired(set_cookie_headers):
-    _assert_logout_cookie_expired(set_cookie_headers, "auth_token")
+    _assert_logout_cookie_expired(set_cookie_headers, SESSION_COOKIE_NAME)
+    _assert_logout_cookie_expired(set_cookie_headers, REFRESH_COOKIE_NAME)
+
+
+@pytest.fixture
+def logout_client():
+    app = FastAPI()
+    install_session_refresh_middleware(app, get_secure_cookies_fn=lambda: True)
+    app.include_router(auth_api.router)
+    with TestClient(app, base_url="https://app.example.org", follow_redirects=False) as client:
+        yield client
 
 
 @pytest.fixture(autouse=True)
@@ -70,19 +80,36 @@ def test_get_provider_or_503_caches_success(monkeypatch):
     assert calls["count"] == 1
 
 
-def test_get_provider_or_503_hides_initialization_error(monkeypatch, caplog):
-    def _factory():
-        raise RuntimeError("issuer metadata unavailable")
+@pytest.mark.parametrize("method,path", [("POST", "/api/auth/logout"), ("GET", "/api/auth/logout/redirect")])
+@pytest.mark.parametrize("report_fails", [False, True])
+def test_logout_cached_provider_failure(logout_client, monkeypatch, caplog, method, path, report_fails):
+    factory = Mock(side_effect=ValueError("sensitive-provider-credential"))
+    report = Mock(side_effect=RuntimeError("sensitive-report-error") if report_fails else None)
+    monkeypatch.setattr(auth_api, "create_auth_provider", factory)
+    monkeypatch.setattr(auth_api, "report_runtime_exception", report)
 
-    monkeypatch.setattr(auth_api, "create_auth_provider", _factory)
-    caplog.set_level(logging.ERROR, logger=auth_api.logger.name)
+    for _ in range(2):
+        for name in (SESSION_COOKIE_NAME, REFRESH_COOKIE_NAME):
+            logout_client.cookies.set(name, f"sensitive-{name}", domain="app.example.org", path="/")
+        response = logout_client.request(method, path)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Authentication not configured"}
+        _assert_logout_cookies_expired(response.headers.get_list("set-cookie"))
+        assert not logout_client.cookies
 
-    with pytest.raises(HTTPException) as exc:
-        auth_api._get_provider_or_503()
-
-    assert exc.value.status_code == 503
-    assert exc.value.detail == "Authentication not configured"
-    assert "issuer metadata unavailable" in caplog.text
+    factory.assert_called_once_with()
+    report.assert_called_once()
+    reported, = report.call_args.args
+    assert str(reported) == "Authentication provider operation failed"
+    assert reported.__cause__ is None and reported.__context__ is None
+    assert report.call_args.kwargs == {
+        "component": "authentication", "operation": "auth_configuration", "level": "error",
+        "context": {"error_type": "ValueError"}, "include_request": False,
+    }
+    assert "sensitive-" not in caplog.text
+    auth_logs = [record for record in caplog.records if record.name == auth_api.logger.name]
+    assert len(auth_logs) == 1
+    assert auth_logs[0].sentry_skip_event is True
 
 
 @pytest.mark.asyncio
@@ -332,53 +359,36 @@ async def test_get_user_from_cookie_impl_rejects_principal_missing_subject(monke
     assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-@pytest.mark.asyncio
-async def test_logout_success_clears_cookies_and_returns_provider_logout_url(monkeypatch):
+def test_logout_success_clears_cookies_and_returns_provider_logout_url(monkeypatch, logout_client):
     class _Provider:
         redirect_uri = "https://issuer.example.org/callback"
 
         def get_logout_url(self, redirect_uri):
             return f"https://issuer.example.org/logout?redirect={redirect_uri}"
 
-    async def _direct_threadpool(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
-    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
-
-    result = await auth_api.logout(
-        request=_request(base_url="https://app.example.org/"),
-    )
-    payload = json.loads(result.body)
+    logout_client.cookies.set(SESSION_COOKIE_NAME, "session", domain="app.example.org", path="/")
+    result = logout_client.post("/api/auth/logout")
+    payload = result.json()
     assert payload["status"] == "logged_out"
     assert "issuer.example.org/logout" in payload["logout_url"]
-    set_cookie_headers = result.headers.getlist("set-cookie")
+    set_cookie_headers = result.headers.get_list("set-cookie")
     _assert_logout_cookies_expired(set_cookie_headers)
 
 
-def test_logout_endpoint_allows_missing_auth_cookie(monkeypatch):
+def test_logout_endpoint_allows_missing_auth_cookie(monkeypatch, logout_client):
     class _Provider:
         redirect_uri = "https://issuer.example.org/callback"
 
         def get_logout_url(self, redirect_uri):
             return f"https://issuer.example.org/logout?redirect={redirect_uri}"
-
-    async def _direct_threadpool(func, *args, **kwargs):
-        return func(*args, **kwargs)
 
     monkeypatch.delenv("TESTING_API_KEY", raising=False)
     monkeypatch.setattr(auth_api, "is_dev_mode", lambda: False)
     monkeypatch.setattr(auth_api, "is_auth_configured", lambda: True)
-    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
-    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
 
-    app = FastAPI()
-    app.include_router(auth_api.router)
-    client = TestClient(app)
-
-    response = client.post("/api/auth/logout")
+    response = logout_client.post("/api/auth/logout")
     assert response.status_code == 200
     assert response.json()["status"] == "logged_out"
     assert "issuer.example.org/logout" in response.json()["logout_url"]
@@ -386,33 +396,26 @@ def test_logout_endpoint_allows_missing_auth_cookie(monkeypatch):
     _assert_logout_cookies_expired(set_cookie_headers)
 
 
-@pytest.mark.asyncio
-async def test_logout_redirect_clears_cookies_and_redirects_to_provider_logout_url(monkeypatch):
+def test_logout_redirect_clears_cookies_and_redirects_to_provider_logout_url(monkeypatch, logout_client):
     class _Provider:
         redirect_uri = "https://issuer.example.org/callback"
 
         def get_logout_url(self, redirect_uri):
             return f"https://issuer.example.org/logout?redirect={redirect_uri}"
 
-    async def _direct_threadpool(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
-    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
 
-    response = await auth_api.logout_redirect(_request(base_url="https://app.example.org/"))
+    response = logout_client.get("/api/auth/logout/redirect")
     assert response.status_code == 302
     assert (
         str(response.headers["location"])
         == "https://issuer.example.org/logout?redirect=https://issuer.example.org/"
     )
-    set_cookie_headers = response.headers.getlist("set-cookie")
+    set_cookie_headers = response.headers.get_list("set-cookie")
     _assert_logout_cookies_expired(set_cookie_headers)
 
 
-@pytest.mark.asyncio
-async def test_logout_redirect_uses_app_root_when_provider_has_no_logout_url(monkeypatch):
+def test_logout_redirect_uses_app_root_when_provider_has_no_logout_url(monkeypatch, logout_client):
     captured = {}
 
     class _Provider:
@@ -422,18 +425,13 @@ async def test_logout_redirect_uses_app_root_when_provider_has_no_logout_url(mon
             captured["redirect_uri"] = redirect_uri
             return None
 
-    async def _direct_threadpool(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(auth_api, "get_secure_cookies", lambda: False)
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _Provider())
-    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
 
-    response = await auth_api.logout_redirect(_request(base_url="https://app.example.org/"))
+    response = logout_client.get("/api/auth/logout/redirect")
     assert response.status_code == 302
     assert captured["redirect_uri"] == "https://login.example.org/"
     assert str(response.headers["location"]) == "https://app.example.org/"
-    set_cookie_headers = response.headers.getlist("set-cookie")
+    set_cookie_headers = response.headers.get_list("set-cookie")
     _assert_logout_cookies_expired(set_cookie_headers)
 
 
@@ -555,7 +553,7 @@ async def test_discovery_http_failure_reporting_preserves_response(
     assert reported.__context__ is None
     assert report.call_args.kwargs == {
         "component": "authentication", "operation": operation, "level": "error",
-        "context": {"error_type": "OIDCProviderResponseError"},
+        "context": {"error_type": "OIDCProviderResponseError"}, "include_request": True,
     }
     assert "sensitive" not in str(report.call_args)
     assert "sensitive" not in caplog.text
@@ -598,10 +596,8 @@ async def test_malformed_token_response_is_reported_at_callback(monkeypatch, id_
     assert report.call_args.kwargs["context"]["error_type"] == "OIDCProviderResponseError"
 
 
-@pytest.mark.asyncio
-async def test_logout_reports_provider_failures_without_leaking_tokens_and_clears_cookies(monkeypatch):
-    from unittest.mock import Mock
-    from auth_runtime.browser import REFRESH_COOKIE_NAME, encrypt_refresh_token
+def test_logout_reports_provider_failures_without_leaking_tokens_and_clears_cookies(monkeypatch, logout_client):
+    from auth_runtime.browser import encrypt_refresh_token
 
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_KEY", "test-logout-report-key")
     encrypted_refresh = encrypt_refresh_token("sensitive-refresh-secret")
@@ -614,19 +610,14 @@ async def test_logout_reports_provider_failures_without_leaking_tokens_and_clear
         def get_logout_url(self, _redirect_uri):
             raise RuntimeError("sensitive-logout-url-error")
 
-    async def _direct_threadpool(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
     report = Mock()
     monkeypatch.setattr(auth_api, "_get_provider_or_503", lambda: _FailingProvider())
-    monkeypatch.setattr(auth_api, "run_in_threadpool", _direct_threadpool)
     monkeypatch.setattr(auth_api, "report_runtime_exception", report)
 
-    res = await auth_api.logout(_request(cookies={REFRESH_COOKIE_NAME: encrypted_refresh}))
+    logout_client.cookies.set(REFRESH_COOKIE_NAME, encrypted_refresh, domain="app.example.org", path="/")
+    res = logout_client.post("/api/auth/logout")
     assert res.status_code == 200
-    set_cookies = [v.decode() for k, v in res.raw_headers if k == b"set-cookie"]
-    _assert_logout_cookie_expired(set_cookies, "auth_token")
-    _assert_logout_cookie_expired(set_cookies, REFRESH_COOKIE_NAME)
+    _assert_logout_cookies_expired(res.headers.get_list("set-cookie"))
 
     operations = [call.kwargs["operation"] for call in report.call_args_list]
     assert operations == ["auth_logout_revoke", "auth_logout"]
