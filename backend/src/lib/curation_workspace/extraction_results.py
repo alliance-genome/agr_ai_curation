@@ -1050,7 +1050,9 @@ def _emit_files_read_trace(payload: _FilesReadTracePayload) -> None:
                 component="extraction_results",
                 operation="files_read_trace_failed",
                 level="warning",
-                context={"error_type": type(exc).__name__},
+                context={"type": type(exc).__name__},
+                fingerprint=["files_read_trace_failed", type(exc).__name__],
+                include_request=False,
             )
         except Exception:
             pass

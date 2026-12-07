@@ -945,17 +945,75 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
         finally:
             default_engine.dispose()
 
-        # 6) Trace emission failure never turns a committed DB transaction into a failure or drops later events.
+        # 6) Trace emission failure never turns a committed DB transaction into a failure or drops later events,
+        #    and reports a sanitized Sentry event omitting request metadata while preserving the exception type.
+        from src.lib.observability import sentry
+
         traced.clear()
         call_count = 0
+        captured_sentry = []
+
+        class _Scope:
+            def __init__(self):
+                self.level = None
+                self.fingerprint = None
+                self.tags = {}
+                self.contexts = {}
+                self.processors = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def add_event_processor(self, processor):
+                self.processors.append(processor)
+
+            def set_level(self, level):
+                self.level = level
+
+            def set_tag(self, key, value):
+                self.tags[key] = value
+
+            def set_context(self, key, value):
+                self.contexts[key] = value
+
+        active_scope = {}
+
+        class _FakeSentrySDK:
+            @staticmethod
+            def new_scope():
+                scope = _Scope()
+                active_scope["current"] = scope
+                return scope
+
+            @staticmethod
+            def capture_exception(exc):
+                scope = active_scope["current"]
+                event = {
+                    "level": scope.level,
+                    "fingerprint": scope.fingerprint,
+                    "tags": dict(scope.tags),
+                    "contexts": dict(scope.contexts),
+                    "request": {"url": "https://example.org/api/chat/stream?doc=secret_filename.xlsx"},
+                    "exception": {"values": [{"type": type(exc).__name__, "value": str(exc)}]},
+                }
+                hint = {"exc_info": (type(exc), exc, exc.__traceback__)}
+                for processor in scope.processors:
+                    event = processor(event, hint)
+                captured_sentry.append(sentry.before_send(event, hint))
+                return "evt-1"
 
         def _flaky_writer(**kwargs):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise RuntimeError("unresolvable ~user path")
+                raise OSError("unresolvable ~user path secret_filename.xlsx")
             traced.append(kwargs)
 
+        monkeypatch.setenv("SENTRY_CONTENT_REDACTION_ENABLED", "true")
+        monkeypatch.setitem(sys.modules, "sentry_sdk", _FakeSentrySDK)
         monkeypatch.setattr(results, "write_extraction_trace_event", _flaky_writer)
         with local_session() as db:
             db.execute(text("SELECT 1"))
@@ -971,6 +1029,10 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
                 "output_summary": {"extraction_result_id": "second-succeeds", "files_read": FILES[:1]},
             }
         ]
+        assert len(captured_sentry) == 1
+        assert "request" not in captured_sentry[0]
+        assert captured_sentry[0]["contexts"]["runtime_exception"]["type"] == "OSError"
+        assert "secret_filename.xlsx" not in json.dumps(captured_sentry[0])
 
         # 7) Abandoned connections with queued events are garbage-collected cleanly (no retained pool checkout).
         import gc
