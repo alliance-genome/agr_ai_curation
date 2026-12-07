@@ -73,6 +73,18 @@ MINIO_IMAGE = (
     "docker.io/rustfs/rustfs:1.0.7@sha256:"
     "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
 )
+POSTGRES_IMAGE = (
+    "docker.io/postgres:16.16@sha256:"
+    "ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a"
+)
+POSTGRES_TEST_IMAGE = (
+    "docker.io/postgres:16.16-alpine@sha256:"
+    "f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+)
+REDIS_IMAGE = (
+    "docker.io/redis:7.4.12-alpine@sha256:"
+    "7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+)
 
 spec = importlib.util.spec_from_file_location("production_compose_preflight", PREFLIGHT_PATH)
 assert spec and spec.loader
@@ -1041,6 +1053,8 @@ def _safe_rendered_config(*, include_local_s3: bool = False) -> dict:
         }
     )
     services["weaviate"]["image"] = "example.invalid/weaviate:1.31.18@sha256:" + "a" * 64
+    services["postgres"]["image"] = "example.invalid/postgres:16.16@sha256:" + "a" * 64
+    services["redis"]["image"] = "example.invalid/redis:7.4.12-alpine@sha256:" + "a" * 64
     services["backend"]["environment"]["WEAVIATE_EXPECTED_VERSION"] = "1.31.18"
     services["weaviate"]["environment"] = {
         "AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED": "false",
@@ -2276,3 +2290,58 @@ def test_effective_production_contract_rejects_local_minio_endpoint_without_cred
         "must both be set when targeting the local minio service" in error
         for error in errors
     )
+
+
+def test_postgres_and_redis_images_are_pinned_by_exact_version_and_digest():
+    prod_compose = _load_compose()
+    dev_compose = _load_dev_compose()
+    test_compose = _load_test_compose()
+
+    assert prod_compose["services"]["postgres"]["image"] == POSTGRES_IMAGE
+    assert dev_compose["services"]["postgres"]["image"] == POSTGRES_IMAGE
+    assert test_compose["services"]["postgres-test"]["image"] == POSTGRES_TEST_IMAGE
+
+    assert prod_compose["services"]["redis"]["image"] == REDIS_IMAGE
+    assert dev_compose["services"]["redis"]["image"] == REDIS_IMAGE
+    assert test_compose["services"]["redis-test"]["image"] == REDIS_IMAGE
+
+
+@pytest.mark.parametrize(
+    ("service", "bad_image", "expected_error"),
+    [
+        (
+            "postgres",
+            "docker.io/postgres@sha256:be01cf82fc7dbba824acf0a82e150b4b360f3ff93c6631d7844af431e841a95c",
+            "postgres.image must name an exact version tag and digest",
+        ),
+        (
+            "postgres",
+            "docker.io/postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+            "postgres.image must name an exact version tag and digest",
+        ),
+        (
+            "redis",
+            "docker.io/redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99",
+            "redis.image must name an exact version tag and digest",
+        ),
+        (
+            "redis",
+            "docker.io/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+            "redis.image must name an exact version tag and digest",
+        ),
+        (
+            "redis",
+            "docker.io/redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+            "redis.image must name an exact version tag and digest",
+        ),
+    ],
+)
+def test_effective_production_contract_rejects_untagged_or_floating_postgres_and_redis(
+    service, bad_image, expected_error
+):
+    config = _safe_rendered_config(include_local_s3=False)
+    config["services"][service]["image"] = bad_image
+
+    errors = production_preflight.validate_config(config)
+
+    assert any(expected_error in error for error in errors)

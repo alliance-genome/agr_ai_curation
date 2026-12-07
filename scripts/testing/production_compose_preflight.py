@@ -42,6 +42,14 @@ FRONTEND_BUILD_METADATA_PATH = "/usr/share/nginx/html/build-metadata.json"
 # The search index image names its engine version and its digest, so the pinned
 # version is readable and the bytes are fixed.
 WEAVIATE_IMAGE_PATTERN = re.compile(r".+/weaviate:(?P<version>\d+\.\d+\.\d+)@sha256:[0-9a-f]{64}$")
+# PostgreSQL and Redis production images must name an exact version tag and digest
+# so digest-only or floating major/minor tags cannot pass preflight.
+POSTGRES_IMAGE_PATTERN = re.compile(
+    r"(?:.+/)?postgres:(?P<version>\d+\.\d+(?:-[A-Za-z0-9._-]+)?)@sha256:[0-9a-f]{64}$"
+)
+REDIS_IMAGE_PATTERN = re.compile(
+    r"(?:.+/)?redis:(?P<version>\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)@sha256:[0-9a-f]{64}$"
+)
 # Services that connect to the search index and check its engine version at startup.
 WEAVIATE_VERSION_CHECKED_SERVICES = ("backend", "benchmark_worker")
 LANGFUSE_SERVICES = ("langfuse", "langfuse-worker")
@@ -288,6 +296,22 @@ def validate_config(
                     f"{service_name}.WEAVIATE_EXPECTED_VERSION must equal the weaviate image "
                     f"version {pinned_version}"
                 )
+
+    if "postgres" in services:
+        postgres_image = str(services["postgres"].get("image", ""))
+        if POSTGRES_IMAGE_PATTERN.fullmatch(postgres_image) is None:
+            errors.append(
+                "postgres.image must name an exact version tag and digest "
+                "(postgres:<major.minor>@sha256:<digest>)"
+            )
+
+    if "redis" in services:
+        redis_image = str(services["redis"].get("image", ""))
+        if REDIS_IMAGE_PATTERN.fullmatch(redis_image) is None:
+            errors.append(
+                "redis.image must name an exact version tag and digest "
+                "(redis:<major.minor.patch>[-variant]@sha256:<digest>)"
+            )
 
     for service_name in INTERNAL_DATA_SERVICES:
         if services.get(service_name, {}).get("ports"):
