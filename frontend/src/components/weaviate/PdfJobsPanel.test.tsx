@@ -712,4 +712,116 @@ describe('PdfJobsPanel', () => {
     fireEvent.click(cancelButton);
     expect(onCancelJob).toHaveBeenCalledWith('job-add-pending');
   });
+
+  it('displays Paused status, suppresses stale wait deadline, counts as active, and supports instant Cancel', () => {
+    const onCancelJob = vi.fn().mockResolvedValue(undefined);
+    const pausedJob: PdfProcessingJob = {
+      ...buildJobs(1)[0],
+      job_id: 'job-paused-wait',
+      filename: 'paused-paper.pdf',
+      status: 'paused',
+      current_stage: WAITING_FOR_SUPPLEMENTS_STAGE,
+      progress_percentage: 25,
+      message: 'Sign in to resume waiting for supplements.',
+      metadata: {
+        ...supplementWaitMetadataFixture.mixed_waiting,
+        pause_reason: 'auth_expired',
+      },
+    };
+
+    render(
+      <PdfJobsPanel
+        jobs={[pausedJob]}
+        onCancelJob={onCancelJob}
+        providerShortLabel="ABC"
+      />,
+    );
+
+    expect(screen.getByText('1 active')).toBeInTheDocument();
+    expect(screen.getByText('Paused')).toBeInTheDocument();
+    expect(screen.getByText('25% • Paused — open AI Curation to continue')).toBeInTheDocument();
+    // Stale pre-pause deadline must not be displayed while paused.
+    expect(screen.queryByText(/has until/)).not.toBeInTheDocument();
+    // Supplement rows remain visible.
+    expect(screen.getByText('Pending_S2.docx')).toBeInTheDocument();
+
+    const cancelButton = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancelButton).toBeEnabled();
+    fireEvent.click(cancelButton);
+    expect(onCancelJob).toHaveBeenCalledWith('job-paused-wait');
+  });
+
+  it('shows Retry / Add in Library on completed or terminal supplement jobs with left-out files and omits it when all files were added', () => {
+    const onOpenPaperFiles = vi.fn();
+    const completedWithLeftOut: PdfProcessingJob = {
+      ...buildJobs(1)[0],
+      job_id: 'job-left-out',
+      document_id: 'doc-retry-1',
+      filename: 'resumed-paper.pdf',
+      status: 'completed',
+      current_stage: 'completed',
+      progress_percentage: 100,
+      message: 'Supplements finished',
+      metadata: {
+        job_kind: 'supplement_wait',
+        supplements: [
+          {
+            provider_file_id: 'supp-1',
+            display_name: 'Failed_S1.pdf',
+            state: 'left_out',
+            reason_code: 'provider_conversion_failed',
+          },
+          {
+            provider_file_id: 'supp-2',
+            display_name: 'NotReady_S2.pdf',
+            state: 'left_out',
+            reason_code: 'provider_not_converted',
+          },
+        ],
+      },
+    };
+    const completedAllAdded: PdfProcessingJob = {
+      ...buildJobs(1)[0],
+      job_id: 'job-all-added',
+      document_id: 'doc-added-2',
+      filename: 'done-paper.pdf',
+      status: 'completed',
+      current_stage: 'completed',
+      progress_percentage: 100,
+      message: 'Supplements finished',
+      metadata: {
+        job_kind: 'supplement_wait',
+        supplements: [
+          {
+            provider_file_id: 'supp-3',
+            display_name: 'Good_S3.pdf',
+            state: 'added',
+            file_id: 'file-good-3',
+          },
+        ],
+      },
+    };
+
+    render(
+      <PdfJobsPanel
+        jobs={[completedWithLeftOut, completedAllAdded]}
+        onOpenPaperFiles={onOpenPaperFiles}
+        providerShortLabel="ABC"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Expand PDF jobs/i }));
+
+    expect(screen.getByText('ABC tried and could not convert this file.')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'ABC has not converted this file. You can add it later from the Library once ABC shows it as converted.',
+      ),
+    ).toBeInTheDocument();
+
+    const retryButtons = screen.getAllByRole('button', { name: 'Retry / Add in Library' });
+    expect(retryButtons).toHaveLength(1);
+    fireEvent.click(retryButtons[0]);
+    expect(onOpenPaperFiles).toHaveBeenCalledWith('doc-retry-1');
+  });
 });

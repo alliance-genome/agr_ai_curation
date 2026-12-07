@@ -3,6 +3,17 @@ import type { BatchListResponse, BatchLookupResponse, BatchSummary, BatchTermina
 import { getEnvVar } from '../../utils/env';
 import { buildPdfTerminalNotification, type PdfTerminalNotificationJob } from '../documents/pdfTerminalNotifications';
 import { PDF_JOB_LIMIT, PDF_JOB_WINDOW_DAYS } from '../documents/documentIntakeConfig';
+import {
+  autoResumePausedSupplementJobs,
+  discoverPausedSupplementJobs,
+  markVisibleTabReturn,
+  subscribePausedSupplementResumeEvents,
+} from '../documents/pausedSupplementAutoResume';
+import { isPausedSupplementWaitJob } from '../documents/supplementProgress';
+
+type GlobalPolledPdfJob = PdfTerminalNotificationJob & {
+  updated_at?: string | null;
+};
 
 export interface BatchCounts { running_count: number; pending_documents: number }
 export const BatchCountsContext = createContext<BatchCounts | null>(null);
@@ -40,6 +51,39 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     const controllers = new Set<AbortController>();
     const busy = new Set<string>();
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    const resumeController = new AbortController();
+    let latestPausedJobs: GlobalPolledPdfJob[] = [];
+    let overflowScanInFlight = false;
+    let lastHistoryHadOverflow = false;
+    const runOverflowPausedDiscovery = () => {
+      if (overflowScanInFlight || !valid() || !visible()) {
+        return;
+      }
+      overflowScanInFlight = true;
+      void discoverPausedSupplementJobs({ signal: resumeController.signal })
+        .then((allPaused) => {
+          if (!valid() || !visible() || allPaused.length === 0) {
+            return;
+          }
+          latestPausedJobs = allPaused;
+          autoResumePausedSupplementJobs(allPaused, {
+            userId,
+            signal: resumeController.signal,
+          });
+        })
+        .catch(() => {
+          // Best-effort overflow paused-job discovery; next visible poll retries.
+        })
+        .finally(() => {
+          overflowScanInFlight = false;
+        });
+    };
+    const unsubscribeResume = subscribePausedSupplementResumeEvents((event) => {
+      const targetJobId = event.type === 'resumed' ? event.job.job_id : event.jobId;
+      if (latestPausedJobs.some((job) => job.job_id === targetJobId)) {
+        latestPausedJobs = latestPausedJobs.filter((job) => job.job_id !== targetJobId);
+      }
+    });
 
     const flush = () => {
       if (!valid() || !visible()) return;
@@ -138,12 +182,30 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
       }
       if (current.current.pathname.replace(/\/+$/, '') !== '/weaviate/add-literature') {
         const query = new URLSearchParams({ window_days: String(PDF_JOB_WINDOW_DAYS), limit: String(PDF_JOB_LIMIT), offset: '0' });
-        task<{ jobs: PdfTerminalNotificationJob[] }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
+        task<{ jobs: GlobalPolledPdfJob[]; total?: number }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
+          const pausedJobs: GlobalPolledPdfJob[] = [];
           for (const job of data.jobs) {
+            if (isPausedSupplementWaitJob(job)) {
+              pausedJobs.push(job);
+            }
             const notification = buildPdfTerminalNotification(job);
             if (!notification || pdfSeen.has(notification.key)) continue;
             pdfSeen.add(notification.key);
             if (pdfSeeded) pending.push({ kind: 'pdf', notification });
+          }
+          latestPausedJobs = pausedJobs;
+          if (pausedJobs.length > 0) {
+            autoResumePausedSupplementJobs(pausedJobs, {
+              userId,
+              signal: resumeController.signal,
+            });
+          }
+          const hasMoreHistoryPages =
+            (typeof data.total === 'number' && data.total > data.jobs.length)
+            || data.jobs.length >= PDF_JOB_LIMIT;
+          lastHistoryHadOverflow = hasMoreHistoryPages;
+          if (hasMoreHistoryPages) {
+            runOverflowPausedDiscovery();
           }
           pdfSeeded = true;
           flush();
@@ -155,16 +217,37 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     let resume: ReturnType<typeof setTimeout> | undefined;
     const wake = () => {
       clearTimeout(resume);
-      if (visible()) resume = setTimeout(tick, 0);
+      if (visible()) {
+        markVisibleTabReturn();
+        resume = setTimeout(tick, 0);
+      }
+    };
+    const onFocus = () => {
+      if (!valid() || !visible()) return;
+      if (current.current.pathname.replace(/\/+$/, '') === '/weaviate/add-literature') return;
+      markVisibleTabReturn();
+      if (latestPausedJobs.length > 0) {
+        autoResumePausedSupplementJobs(latestPausedJobs, {
+          userId,
+          signal: resumeController.signal,
+        });
+      }
+      if (lastHistoryHadOverflow) {
+        runOverflowPausedDiscovery();
+      }
     };
     wake();
     const interval = setInterval(tick, intervalMs);
     document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', onFocus);
     return () => {
       alive = false;
       clearInterval(interval);
       clearTimeout(resume);
       document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', onFocus);
+      unsubscribeResume();
+      resumeController.abort();
       for (const timer of timers) clearTimeout(timer);
       for (const controller of controllers) controller.abort();
     };

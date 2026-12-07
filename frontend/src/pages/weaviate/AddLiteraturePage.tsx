@@ -60,6 +60,12 @@ import {
   PDF_JOB_WINDOW_DAYS,
 } from '@/features/documents/documentIntakeConfig';
 import { buildPdfTerminalNotification } from '@/features/documents/pdfTerminalNotifications';
+import {
+  autoResumePausedSupplementJobs,
+  discoverPausedSupplementJobs,
+  markVisibleTabReturn,
+  subscribePausedSupplementResumeEvents,
+} from '@/features/documents/pausedSupplementAutoResume';
 import { emitGlobalToast } from '@/lib/globalNotifications';
 import PdfJobsPanel from '../../components/weaviate/PdfJobsPanel';
 import {
@@ -548,6 +554,7 @@ const AddLiteraturePage: React.FC = () => {
   const [uploadMessage, setUploadMessage] = React.useState<string | null>(null);
   const [jobs, setJobs] = React.useState<PdfProcessingJob[]>([]);
   const [jobsLoading, setJobsLoading] = React.useState(false);
+  const [resumeConflictMessages, setResumeConflictMessages] = React.useState<Record<string, string>>({});
   const [providerPresentation, setProviderPresentation] =
     React.useState<DocumentSourceProviderMetadata | null>(null);
   const [providerPresentationError, setProviderPresentationError] =
@@ -564,6 +571,9 @@ const AddLiteraturePage: React.FC = () => {
   const listingRequestVersionRef = React.useRef<Record<string, number>>({});
   const jobsEventSourceRef = React.useRef<EventSource | null>(null);
   const jobsPollingRef = React.useRef<number | null>(null);
+  const latestJobsRef = React.useRef<PdfProcessingJob[]>([]);
+  const resumeAbortControllerRef = React.useRef<AbortController | null>(null);
+  const overflowScanInFlightRef = React.useRef(false);
   const seenTerminalNotificationsRef = React.useRef<Set<string>>(new Set());
   const seededTerminalNotificationsRef = React.useRef(false);
   const isWorking = pendingAction !== null;
@@ -867,13 +877,85 @@ const AddLiteraturePage: React.FC = () => {
 
   const applyJobsUpdate = React.useCallback(
     (nextJobs: PdfProcessingJob[]) => {
+      latestJobsRef.current = nextJobs;
       setJobs((previousJobs) => (areJobsEquivalent(previousJobs, nextJobs) ? previousJobs : nextJobs));
+      setResumeConflictMessages((previous) => {
+        if (Object.keys(previous).length === 0) {
+          return previous;
+        }
+        const pausedIds = new Set(
+          nextJobs.filter((job) => job.status === 'paused').map((job) => job.job_id),
+        );
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [jobId, msg] of Object.entries(previous)) {
+          if (pausedIds.has(jobId)) {
+            next[jobId] = msg;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
       notifyTerminalJobTransitions(nextJobs);
     },
     [notifyTerminalJobTransitions],
   );
 
+  const replaceSingleJob = React.useCallback(
+    (updatedJob: PdfProcessingJob) => {
+      if (updatedJob.status !== 'paused') {
+        setResumeConflictMessages((previous) => {
+          if (!Object.prototype.hasOwnProperty.call(previous, updatedJob.job_id)) {
+            return previous;
+          }
+          const next = { ...previous };
+          delete next[updatedJob.job_id];
+          return next;
+        });
+      }
+      setJobs((previousJobs) => {
+        const index = previousJobs.findIndex((candidate) => candidate.job_id === updatedJob.job_id);
+        if (index === -1) {
+          return previousJobs;
+        }
+        const nextJobs = previousJobs.slice();
+        nextJobs[index] = updatedJob;
+        latestJobsRef.current = nextJobs;
+        return areJobsEquivalent(previousJobs, nextJobs) ? previousJobs : nextJobs;
+      });
+      notifyTerminalJobTransitions([updatedJob]);
+    },
+    [notifyTerminalJobTransitions],
+  );
+
+  const runOverflowPausedDiscovery = React.useCallback((ownerSignal: AbortSignal | undefined) => {
+    if (
+      !ownerSignal
+      || ownerSignal.aborted
+      || document.visibilityState === 'hidden'
+      || overflowScanInFlightRef.current
+    ) {
+      return;
+    }
+    overflowScanInFlightRef.current = true;
+    void discoverPausedSupplementJobs({ signal: ownerSignal })
+      .then((allPaused) => {
+        if (ownerSignal.aborted || document.visibilityState === 'hidden' || allPaused.length === 0) {
+          return;
+        }
+        autoResumePausedSupplementJobs(allPaused, { signal: ownerSignal });
+      })
+      .catch(() => {
+        // Best-effort overflow paused-job discovery.
+      })
+      .finally(() => {
+        overflowScanInFlightRef.current = false;
+      });
+  }, []);
+
   const refreshJobs = React.useCallback(async (silent = false) => {
+    const ownerSignal = resumeAbortControllerRef.current?.signal;
     if (!silent) {
       setJobsLoading(true);
     }
@@ -884,15 +966,82 @@ const AddLiteraturePage: React.FC = () => {
         limit: PDF_JOB_LIMIT,
         offset: 0,
       });
+      if (ownerSignal?.aborted) {
+        return;
+      }
       applyJobsUpdate(payload.jobs);
+      const hasMoreHistoryPages =
+        (typeof payload.total === 'number' && payload.total > payload.jobs.length)
+        || payload.jobs.length >= PDF_JOB_LIMIT;
+      if (hasMoreHistoryPages && document.visibilityState !== 'hidden') {
+        runOverflowPausedDiscovery(ownerSignal ?? resumeAbortControllerRef.current?.signal);
+      }
     } catch (error) {
       console.error('Error fetching PDF jobs:', error);
     } finally {
-      if (!silent) {
+      if (!silent && !ownerSignal?.aborted) {
         setJobsLoading(false);
       }
     }
-  }, [applyJobsUpdate]);
+  }, [applyJobsUpdate, runOverflowPausedDiscovery]);
+
+  const triggerPausedAutoResume = React.useCallback(
+    (candidateJobs: PdfProcessingJob[]) => {
+      const ownerSignal = resumeAbortControllerRef.current?.signal;
+      if (ownerSignal?.aborted) {
+        return;
+      }
+      autoResumePausedSupplementJobs(candidateJobs, {
+        signal: ownerSignal,
+      });
+    },
+    [],
+  );
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    resumeAbortControllerRef.current = controller;
+    const unsubscribe = subscribePausedSupplementResumeEvents((event) => {
+      if (event.type === 'resumed') {
+        replaceSingleJob(event.job);
+      } else {
+        if (event.message.trim()) {
+          setResumeConflictMessages((previous) => ({
+            ...previous,
+            [event.jobId]: event.message.trim(),
+          }));
+        }
+        void refreshJobs(true);
+      }
+    });
+    const handleReturnToVisibleTab = () => {
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+      markVisibleTabReturn();
+      if (latestJobsRef.current.length > 0) {
+        triggerPausedAutoResume(latestJobsRef.current);
+      }
+      runOverflowPausedDiscovery(controller.signal);
+    };
+    document.addEventListener('visibilitychange', handleReturnToVisibleTab);
+    window.addEventListener('focus', handleReturnToVisibleTab);
+    return () => {
+      controller.abort();
+      if (resumeAbortControllerRef.current === controller) {
+        resumeAbortControllerRef.current = null;
+      }
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleReturnToVisibleTab);
+      window.removeEventListener('focus', handleReturnToVisibleTab);
+    };
+  }, [refreshJobs, replaceSingleJob, runOverflowPausedDiscovery, triggerPausedAutoResume]);
+
+  React.useEffect(() => {
+    if (jobs.length > 0) {
+      triggerPausedAutoResume(jobs);
+    }
+  }, [jobs, triggerPausedAutoResume]);
 
   React.useEffect(() => {
     const startJobsPolling = () => {
@@ -953,6 +1102,9 @@ const AddLiteraturePage: React.FC = () => {
   const handleCancelJob = React.useCallback(async (jobId: string) => {
     try {
       const response = await cancelPdfJob(jobId);
+      if (response.job) {
+        replaceSingleJob(response.job);
+      }
       emitGlobalToast({ message: response.message, severity: 'info' });
       await refreshJobs(true);
     } catch (error) {
@@ -962,7 +1114,14 @@ const AddLiteraturePage: React.FC = () => {
         severity: 'error',
       });
     }
-  }, [refreshJobs]);
+  }, [refreshJobs, replaceSingleJob]);
+
+  const handleOpenPaperFiles = React.useCallback(
+    (documentId: string) => {
+      navigate(`${libraryDocumentPath(documentId)}?section=files`);
+    },
+    [navigate],
+  );
 
   const handleResolve = React.useCallback(() => {
     const requestVersion = intakeGenerationRef.current + 1;
@@ -1740,6 +1899,8 @@ const AddLiteraturePage: React.FC = () => {
             jobs={jobs}
             loading={jobsLoading}
             onCancelJob={handleCancelJob}
+            onOpenPaperFiles={handleOpenPaperFiles}
+            resumeConflictMessages={resumeConflictMessages}
             providerShortLabel={providerPresentation?.shortLabel}
             providerLabel={providerPresentation?.displayLabel}
           />

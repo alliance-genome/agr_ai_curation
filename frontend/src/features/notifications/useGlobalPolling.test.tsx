@@ -3,6 +3,7 @@ import { act, cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import BatchNavIcon from '../../components/BatchNavIcon';
+import { resetPausedSupplementAutoResumeState } from '../documents/pausedSupplementAutoResume';
 import { BatchCountsContext, useGlobalPolling } from './useGlobalPolling';
 
 const publish = vi.fn();
@@ -22,12 +23,14 @@ async function visibility(value: 'visible' | 'hidden') { await act(async () => {
 const standard = async (url: string) => response(url.includes('running-count') ? { running_count: 42, pending_documents: 123 } : url.includes('pdf-jobs') ? { jobs: [] } : url.includes('lookup') ? { batches: [], unavailable_ids: [] } : page());
 beforeEach(() => {
   vi.useFakeTimers(); publish.mockReset(); requests = [];
+  localStorage.clear();
+  resetPausedSupplementAutoResumeState();
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
   handler = standard;
   vi.stubGlobal('fetch', vi.fn((input, init) => { const url = String(input); requests.push({ url, init }); return handler(url, init); }));
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { cleanup(); resetPausedSupplementAutoResumeState(); localStorage.clear(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe('shared global polling', () => {
   it('shares exact counts with the real badge on batch pages and navigation makes no requests', async () => {
@@ -197,4 +200,83 @@ it.each(['invalid', '0', '-1', '2.5'])('rejects invalid cadence %s instead of ma
   vi.stubEnv('VITE_GLOBAL_POLL_INTERVAL_MS', value);
   expect(() => render(<Owner />)).toThrow('Global polling settings must be positive');
   expect(requests).toHaveLength(0);
+});
+
+it('auto-resumes paused supplement waits on any visible tab, respects 401 backoff until return, and cleans up timers on unmount', async () => {
+  vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '10000');
+  const pausedJob = {
+    job_id: 'job-global-paused-1',
+    document_id: 'doc-1',
+    status: 'paused',
+    updated_at: '2026-12-07T10:00:00Z',
+    metadata: { job_kind: 'supplement_wait', pause_reason: 'auth_expired' },
+  };
+  let resumeCalls = 0;
+  handler = async (url, init) => {
+    if (url.endsWith('/api/weaviate/pdf-jobs/job-global-paused-1/resume') && init?.method === 'POST') {
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
+        return new Response(JSON.stringify({ detail: 'Sign in to resume this supplement wait.' }), { status: 401 });
+      }
+      return response({ ...pausedJob, status: 'pending', message: 'Resuming supplement wait' });
+    }
+    if (url.includes('/api/weaviate/pdf-jobs')) {
+      return response({ jobs: resumeCalls >= 2 ? [{ ...pausedJob, status: 'pending' }] : [pausedJob] });
+    }
+    return standard(url);
+  };
+
+  const view = render(<Owner path="/weaviate/documents" />);
+  await tick();
+  expect(resumeCalls).toBe(1);
+
+  // Subsequent poll ticks while unauthenticated must NOT hammer /resume before tab return.
+  await tick(10000);
+  await tick(10000);
+  expect(resumeCalls).toBe(1);
+
+  // Returning to the visible tab after backoff retries /resume and succeeds.
+  await visibility('hidden');
+  await visibility('visible');
+  await tick();
+  expect(resumeCalls).toBe(2);
+
+  view.unmount();
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('allows at most one in-flight overflow paused-job discovery scan across repeated global polling ticks', async () => {
+  vi.stubEnv('VITE_GLOBAL_POLL_INTERVAL_MS', '1000');
+  vi.stubEnv('VITE_GLOBAL_POLL_TIMEOUT_MS', '60000');
+  let overflowCalls = 0;
+  let resolveOverflow!: (res: Response) => void;
+  handler = async (url) => {
+    if (url.includes('/api/weaviate/pdf-jobs') && url.includes('status=paused')) {
+      overflowCalls += 1;
+      return await new Promise<Response>((resolve) => {
+        resolveOverflow = resolve;
+      });
+    }
+    if (url.includes('/api/weaviate/pdf-jobs')) {
+      return response({ jobs: [{ job_id: 'job-completed-1', status: 'completed' }], total: 100 });
+    }
+    return standard(url);
+  };
+
+  const view = render(<Owner path="/weaviate/documents" />);
+  await tick();
+  expect(overflowCalls).toBe(1);
+
+  // Three more ticks while the first filtered scan is still pending must NOT pile up duplicate scans.
+  await tick(1000);
+  await tick(1000);
+  await tick(1000);
+  expect(overflowCalls).toBe(1);
+
+  resolveOverflow(response({ jobs: [], total: 0 }));
+  await tick();
+  view.unmount();
 });

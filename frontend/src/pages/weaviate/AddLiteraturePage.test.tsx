@@ -1,10 +1,11 @@
 import { act } from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, screen, within } from '../../test/test-utils';
+import { fireEvent, screen, waitFor, within } from '../../test/test-utils';
 import { render, userEvent } from '../../test/test-utils';
 import fileListingFixture from '@/test/fixtures/supplements/file_listing.json';
 import { uploadPdfDocument } from '@/features/documents/pdfUploadFlow';
 import { WAITING_FOR_SUPPLEMENTS_STAGE } from '@/features/documents/supplementProgress';
+import { resetPausedSupplementAutoResumeState } from '@/features/documents/pausedSupplementAutoResume';
 import { emitGlobalToast } from '@/lib/globalNotifications';
 import supplementWaitMetadataFixture from '@/test/fixtures/supplements/supplement_wait_metadata.json';
 import { formatSupplementWaitEndTime } from '../../components/weaviate/paperFileReasonText';
@@ -137,6 +138,9 @@ describe('AddLiteraturePage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockEventSources.length = 0;
+    localStorage.clear();
+    resetPausedSupplementAutoResumeState();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.mocked(uploadPdfDocument).mockResolvedValue('mock-doc-uploaded');
     vi.stubGlobal('EventSource', MockEventSource);
     stubRoutedFetch();
@@ -1782,6 +1786,326 @@ describe('AddLiteraturePage', () => {
         resolvers[2]?.(buildIdentifierListingFromFixture());
       });
       expect(screen.queryByRole('list', { name: 'Files for PMID:101' })).not.toBeInTheDocument();
+    });
+
+    it('shows paused status while hidden, auto-resumes on visible tab return, supports instant Cancel, and navigates to Library Files for Retry / Add', async () => {
+      const user = userEvent.setup();
+      const pausedJob = {
+        job_id: 'job-paused-lit-1',
+        document_id: 'doc-paused-lit-1',
+        user_id: 7,
+        filename: 'long-wait-paper.pdf',
+        status: 'paused',
+        current_stage: WAITING_FOR_SUPPLEMENTS_STAGE,
+        progress_percentage: 40,
+        message: 'Sign in to resume waiting for supplements.',
+        cancel_requested: false,
+        error_message: null,
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+          pause_reason: 'auth_expired',
+        },
+        created_at: '2026-12-07T09:00:00Z',
+        updated_at: '2026-12-07T10:00:00Z',
+        completed_at: null,
+      };
+      const resumedJob = {
+        ...pausedJob,
+        status: 'pending',
+        message: 'Resuming supplement wait',
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+        },
+        updated_at: '2026-12-07T10:05:00Z',
+      };
+      const cancelledJob = {
+        ...pausedJob,
+        status: 'cancelled',
+        current_stage: 'cancelled',
+        cancel_requested: true,
+        message: 'Processing cancelled by user request',
+        updated_at: '2026-12-07T10:06:00Z',
+        completed_at: '2026-12-07T10:06:00Z',
+      };
+      const completedLeftOutJob = {
+        ...pausedJob,
+        job_id: 'job-left-out-lit-2',
+        document_id: 'doc-left-out-2',
+        filename: 'needs-retry-paper.pdf',
+        status: 'completed',
+        current_stage: 'completed',
+        progress_percentage: 100,
+        message: 'Supplements finished',
+        metadata: {
+          job_kind: 'supplement_wait',
+          supplements: [
+            {
+              provider_file_id: 'supp-failed-1',
+              display_name: 'Failed_S1.pdf',
+              state: 'left_out',
+              reason_code: 'provider_conversion_failed',
+            },
+          ],
+        },
+        completed_at: '2026-12-07T10:10:00Z',
+      };
+
+      let currentJobs: unknown[] = [pausedJob, completedLeftOutJob];
+      let resumeCalls = 0;
+      let cancelCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return okJson({
+            provider: 'abc_literature',
+            import_enabled: true,
+            presentation: {
+              display_label: 'ABC Literature',
+              short_label: 'ABC',
+              identifier_help_label: 'Use ABC identifiers.',
+              identifier_examples: ['PMID:123'],
+            },
+          });
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-paused-lit-1/resume') && init?.method === 'POST') {
+          resumeCalls += 1;
+          currentJobs = [resumedJob, completedLeftOutJob];
+          return okJson(resumedJob);
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-paused-lit-1/cancel') && init?.method === 'POST') {
+          cancelCalls += 1;
+          currentJobs = [cancelledJob, completedLeftOutJob];
+          return okJson({
+            success: true,
+            message: 'Import cancelled. It had already stopped running, so it was ended now.',
+            job: cancelledJob,
+          });
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return okJson({ jobs: currentJobs, total: currentJobs.length, limit: 50, offset: 0 });
+        }
+        return okJson(defaultImportResponse);
+      }));
+
+      // Start hidden so paused UI renders without immediately firing auto-resume.
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      render(<AddLiteraturePage />);
+
+      expect(await screen.findByText('40% • Paused — open AI Curation to continue')).toBeInTheDocument();
+      expect(screen.getByText('Paused')).toBeInTheDocument();
+      expect(resumeCalls).toBe(0);
+
+      // Instant Cancel is enabled on paused jobs, and Retry / Add in Library opens Files section.
+      const retryButton = screen.getByRole('button', { name: 'Retry / Add in Library' });
+      await user.click(retryButton);
+      expect(mockNavigate).toHaveBeenCalledWith('/weaviate/documents/doc-left-out-2?section=files');
+
+      // Return to visible tab -> automatic read-only resume fires once and updates card to Pending.
+      await act(async () => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(await screen.findByText('40% • Resuming supplement wait')).toBeInTheDocument();
+      expect(resumeCalls).toBe(1);
+
+      // Clicking Cancel immediately cancels and updates UI.
+      const cancelButtons = screen.getAllByRole('button', { name: 'Cancel' });
+      await user.click(cancelButtons[0]);
+      expect(await screen.findByText('Cancelled')).toBeInTheDocument();
+      expect(cancelCalls).toBe(1);
+    });
+
+    it('recovers automatically after a transient 503 while SSE is quiet and surfaces a permanent 409 recovery instruction beside Cancel', async () => {
+      vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '30');
+      vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_MAX_MS', '120');
+
+      const transientJob = {
+        job_id: 'job-transient-503',
+        document_id: 'doc-transient-503',
+        user_id: 7,
+        filename: 'recover-paper.pdf',
+        status: 'paused',
+        current_stage: WAITING_FOR_SUPPLEMENTS_STAGE,
+        progress_percentage: 20,
+        message: 'Supplement wait interrupted. Resume to check conversion status.',
+        cancel_requested: false,
+        error_message: null,
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+          pause_reason: 'backend_restart',
+        },
+        created_at: '2026-12-07T09:00:00Z',
+        updated_at: '2026-12-07T10:00:00Z',
+        completed_at: null,
+      };
+      const resumedTransientJob = {
+        ...transientJob,
+        status: 'pending',
+        message: 'Resuming supplement wait',
+        metadata: { ...supplementWaitMetadataFixture.mixed_waiting },
+        updated_at: '2026-12-07T10:01:00Z',
+      };
+      const permanent409Job = {
+        ...transientJob,
+        job_id: 'job-preupgrade-409',
+        document_id: 'doc-preupgrade-409',
+        filename: 'legacy-wait.pdf',
+      };
+
+      let transientAttempts = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return okJson(defaultProviderConfiguration);
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-transient-503/resume') && init?.method === 'POST') {
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            return new Response(JSON.stringify({ detail: 'Upstream busy' }), { status: 503 });
+          }
+          return okJson(resumedTransientJob);
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-preupgrade-409/resume') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              detail: 'The original selection is unavailable. Cancel this wait and select the files again.',
+            }),
+            { status: 409 },
+          );
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return okJson({
+            jobs: [transientAttempts >= 2 ? resumedTransientJob : transientJob, permanent409Job],
+            total: 2,
+            limit: 50,
+            offset: 0,
+          });
+        }
+        return okJson(defaultImportResponse);
+      }));
+
+      render(<AddLiteraturePage />);
+
+      // Transient 503 recovers automatically after cooldown even though SSE emitted nothing.
+      expect(await screen.findByText('20% • Resuming supplement wait')).toBeInTheDocument();
+      expect(transientAttempts).toBe(2);
+
+      // Permanent 409 displays the backend's recovery instruction beside Cancel.
+      expect(
+        await screen.findByText(
+          '20% • The original selection is unavailable. Cancel this wait and select the files again.',
+        ),
+      ).toBeInTheDocument();
+      vi.unstubAllEnvs();
+    });
+
+    it('discovers older paused jobs on visible return after a hidden initial load and ignores late history responses after unmount', async () => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      const olderPausedJob = {
+        job_id: 'job-older-paused-page2',
+        document_id: 'doc-older-paused',
+        filename: 'older-paused.pdf',
+        status: 'paused',
+        current_stage: 'waiting_for_supplements',
+        progress_percentage: 20,
+        message: 'Sign in to resume waiting for supplements.',
+        cancel_requested: false,
+        error_message: null,
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+          pause_reason: 'auth_expired',
+        },
+        created_at: '2026-12-07T08:00:00Z',
+        updated_at: '2026-12-07T09:00:00Z',
+        completed_at: null,
+      };
+      const resumedOlderJob = {
+        ...olderPausedJob,
+        status: 'pending',
+        message: 'Resuming supplement wait',
+        updated_at: '2026-12-07T10:05:00Z',
+      };
+
+      let filteredDiscoveryCalls = 0;
+      let resumeOlderCalls = 0;
+      let releaseSecondHistory: ((res: Response) => void) | null = null;
+      let historyCalls = 0;
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return okJson(defaultProviderConfiguration);
+        }
+        if (url.includes('/api/weaviate/pdf-jobs') && url.includes('status=paused')) {
+          filteredDiscoveryCalls += 1;
+          return okJson({ jobs: [olderPausedJob], total: 1, limit: 50, offset: 0 });
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-older-paused-page2/resume') && init?.method === 'POST') {
+          resumeOlderCalls += 1;
+          return okJson(resumedOlderJob);
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          historyCalls += 1;
+          if (historyCalls === 2) {
+            return await new Promise<Response>((resolve) => {
+              releaseSecondHistory = resolve;
+            });
+          }
+          return okJson({
+            jobs: [
+              {
+                ...olderPausedJob,
+                job_id: 'job-completed-newest',
+                document_id: 'doc-newest',
+                filename: 'newest.pdf',
+                status: 'completed',
+                current_stage: 'completed',
+                progress_percentage: 100,
+              },
+            ],
+            total: 100,
+            limit: 50,
+            offset: 0,
+          });
+        }
+        return okJson(defaultImportResponse);
+      }));
+
+      const view = render(<AddLiteraturePage />);
+      await waitFor(() => {
+        expect(historyCalls).toBe(1);
+      });
+      // Initial hidden load must NOT call filtered discovery or resume.
+      expect(filteredDiscoveryCalls).toBe(0);
+      expect(resumeOlderCalls).toBe(0);
+
+      // Returning visible triggers filtered discovery and resumes the older paused job on page 2.
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => {
+        expect(filteredDiscoveryCalls).toBe(1);
+        expect(resumeOlderCalls).toBe(1);
+      });
+      view.unmount();
+
+      // Mount a second instance whose initial history fetch resolves AFTER unmount:
+      // the late response must NOT kick off filtered discovery or call resume without a signal.
+      const secondView = render(<AddLiteraturePage />);
+      await waitFor(() => {
+        expect(historyCalls).toBe(2);
+        expect(releaseSecondHistory).not.toBeNull();
+      });
+      secondView.unmount();
+      releaseSecondHistory!(okJson({
+        jobs: [{ ...olderPausedJob, job_id: 'job-completed-after-unmount', status: 'completed' }],
+        total: 100,
+        limit: 50,
+        offset: 0,
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(filteredDiscoveryCalls).toBe(1);
+      expect(resumeOlderCalls).toBe(1);
     });
   });
 });

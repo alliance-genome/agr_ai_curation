@@ -6,6 +6,7 @@ import DocumentDetail from './DocumentDetail';
 
 const mockNavigate = vi.fn();
 const mockParams = { id: 'doc-123' as string | undefined };
+let mockSearchParams = new URLSearchParams();
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual('react-router-dom');
@@ -13,6 +14,7 @@ vi.mock('react-router-dom', async () => {
     ...actual,
     useNavigate: () => mockNavigate,
     useParams: () => mockParams,
+    useSearchParams: () => [mockSearchParams, vi.fn()] as const,
   };
 });
 
@@ -31,6 +33,7 @@ const mockFetch = vi.fn();
 describe('DocumentDetail page', () => {
   beforeEach(() => {
     mockParams.id = 'doc-123';
+    mockSearchParams = new URLSearchParams();
     mockNavigate.mockReset();
     mockDialog.mockReset();
     mockFetch.mockReset();
@@ -52,6 +55,14 @@ describe('DocumentDetail page', () => {
     expect(screen.getByTestId('document-details-dialog')).toBeInTheDocument();
     expect(mockDialog.mock.lastCall![0].documentId).toBe('doc-123');
     expect(mockDialog.mock.lastCall![0].open).toBe(true);
+    expect(mockDialog.mock.lastCall![0].focusSection).toBeNull();
+  });
+
+  it('focuses the Files section when section=files query param is present', () => {
+    mockSearchParams = new URLSearchParams('section=files');
+    render(<DocumentDetail />);
+
+    expect(mockDialog.mock.lastCall![0].focusSection).toBe('files');
   });
 
   it('navigates back when dialog close handler is triggered', () => {

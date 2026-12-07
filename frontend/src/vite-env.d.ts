@@ -29,6 +29,9 @@ interface ImportMetaEnv {
   readonly VITE_PDF_JOB_WINDOW_DAYS: string;
   readonly VITE_PDF_JOB_LIMIT: string;
   readonly VITE_PDF_JOB_FALLBACK_POLL_INTERVAL_MS: string;
+  readonly VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS?: string;
+  readonly VITE_SUPPLEMENT_RESUME_RETRY_MAX_MS?: string;
+  readonly VITE_SUPPLEMENT_RESUME_LEASE_MS?: string;
 }
 
 interface ImportMeta {

@@ -28,7 +28,9 @@ import {
   LISTING_REFUSAL_TEXT,
   NOT_TICKABLE_REASON_TEXT,
   OBSERVATION_TEXT,
+  PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT,
   QUEUED_AFTER_MAIN_READY_TEXT,
+  RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT,
   SUPPLEMENT_OUTCOME_REASON_TEXT,
   SUPPLEMENT_STATE_TEXT,
   TRY_AGAIN_BUTTON_TEXT,
@@ -58,10 +60,12 @@ import {
   removeFileDialogTitle,
   resolveProviderShortLabel,
   resolveSupplementProviderShortLabel,
+  retryLeftOutFilesButtonText,
   sourceFileStatusText,
   supplementOutcomeReasonText,
   supplementStateText,
   supplementWaitEndsText,
+  unconvertedLibrarySupplementText,
   unconvertedTickableSupplementText,
   uploadedPaperFilesText,
 } from './paperFileReasonText'
@@ -207,6 +211,39 @@ describe('approved supplement screen texts (N1–N29, N33–N44, N46–N47, Card
     expect(unconvertedTickableSupplementText('Genome Archive')).toBe(
       'Not converted by Genome Archive yet. If you choose it, the import asks Genome Archive to convert it; the main paper does not wait for it.',
     )
+    expect(unconvertedLibrarySupplementText('ABC Literature')).toBe(
+      'Not converted by ABC Literature yet. If you add it, AI Curation asks ABC Literature to convert it.',
+    )
+    expect(
+      sourceFileStatusText(
+        {
+          recognized: true,
+          provider_file_id: 'supp-unconverted',
+          display_name: 'S3.pdf',
+          file_role: 'supplement',
+          md5: 'a'.repeat(32),
+          converted_md5: null,
+          category: 'convertible',
+          status: 'no_converted_text',
+          in_this_paper: false,
+          tickable: true,
+          not_tickable_reason: null,
+          last_provider_observation: null,
+          check: {
+            status: 'not_checked',
+            reason: null,
+            measured_value: null,
+            limit_value: null,
+            few_characters_count: null,
+          },
+        },
+        'ABC Literature',
+      ),
+    ).toBe('Not converted by ABC Literature yet. If you add it, AI Curation asks ABC Literature to convert it.')
+    expect(PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT).toBe('Paused — open AI Curation to continue')
+    expect(RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT).toBe('Retry / Add in Library')
+    expect(retryLeftOutFilesButtonText(1)).toBe('Retry 1 file')
+    expect(retryLeftOutFilesButtonText(3)).toBe('Retry 3 files')
     expect(importWithSupplementsButtonText(1)).toBe('Import with 1 supplement')
     expect(importWithSupplementsButtonText(4)).toBe('Import with 4 supplements')
     expect(ADD_LITERATURE_TEXT.openInLibraryToAddFiles).toBe('Open it in the Library to add its files.')

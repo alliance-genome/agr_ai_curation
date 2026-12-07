@@ -27,6 +27,12 @@ export const SUPPLEMENT_JOB_KINDS = [
 ] as const
 export type SupplementJobKind = (typeof SUPPLEMENT_JOB_KINDS)[number]
 
+export const PAUSE_REASONS = [
+  'auth_expired',
+  'backend_restart',
+] as const
+export type PauseReason = (typeof PAUSE_REASONS)[number]
+
 export const WAITING_FOR_SUPPLEMENTS_STAGE = 'waiting_for_supplements' as const
 export const ADDING_SUPPLEMENTS_STAGE = 'adding_supplements' as const
 
@@ -76,6 +82,7 @@ export type SupplementOutcomeReasonCode = (typeof SUPPLEMENT_OUTCOME_REASON_CODE
 
 const SUPPLEMENT_STATE_SET: ReadonlySet<string> = new Set(SUPPLEMENT_STATES)
 const SUPPLEMENT_JOB_KIND_SET: ReadonlySet<string> = new Set(SUPPLEMENT_JOB_KINDS)
+const PAUSE_REASON_SET: ReadonlySet<string> = new Set(PAUSE_REASONS)
 const SUPPLEMENT_OUTCOME_REASON_SET: ReadonlySet<string> = new Set(SUPPLEMENT_OUTCOME_REASON_CODES)
 
 const ISO_8601_WITH_TZ_RE =
@@ -444,6 +451,55 @@ export function getJobSupplementProgress(
 /** True when at least one recognized supplement entry is still waiting for provider conversion. */
 export function hasWaitingSupplements(progress: SupplementJobProgress | null | undefined): boolean {
   return Boolean(progress?.supplements.some((entry) => entry.recognized && entry.state === 'waiting'))
+}
+
+/** True when at least one recognized supplement entry finished left out (not added). */
+export function hasLeftOutSupplements(progress: SupplementJobProgress | null | undefined): boolean {
+  return Boolean(progress?.supplements.some((entry) => entry.recognized && entry.state === 'left_out'))
+}
+
+/** True when the job is a supplement add or supplement wait job (distinct from main-paper import). */
+export function isSupplementFileJob(
+  job: { metadata?: Record<string, unknown> | null } | null | undefined,
+): boolean {
+  const rawKind = job?.metadata?.job_kind
+  return typeof rawKind === 'string' && SUPPLEMENT_JOB_KIND_SET.has(rawKind)
+}
+
+/** Return the recognized pause reason recorded on a paused supplement wait, or null. */
+export function getJobPauseReason(
+  job: { metadata?: Record<string, unknown> | null } | null | undefined,
+): PauseReason | null {
+  const rawReason = job?.metadata?.pause_reason
+  return typeof rawReason === 'string' && PAUSE_REASON_SET.has(rawReason)
+    ? (rawReason as PauseReason)
+    : null
+}
+
+/** True when the job is a paused supplement wait eligible for read-only resume. */
+export function isPausedSupplementWaitJob(
+  job: { status?: string | null; metadata?: Record<string, unknown> | null } | null | undefined,
+): boolean {
+  return job?.status === 'paused' && isSupplementFileJob(job)
+}
+
+/**
+ * True ONLY while a job is actively running in `waiting_for_supplements` without a cancel
+ * request — the sole state where `metadata.supplement_wait_ends_at` reflects a live deadline
+ * rather than a stale pre-pause or terminal timestamp.
+ */
+export function isActivelyWaitingForSupplementsJob(
+  job: {
+    status?: string | null
+    cancel_requested?: boolean | null
+    current_stage?: string | null
+  } | null | undefined,
+): boolean {
+  return (
+    job?.status === 'running'
+    && !job.cancel_requested
+    && job.current_stage === WAITING_FOR_SUPPLEMENTS_STAGE
+  )
 }
 
 /**

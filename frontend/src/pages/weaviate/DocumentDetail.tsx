@@ -1,5 +1,5 @@
 import React from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Box, Button, Stack } from '@mui/material';
 import DocumentDetailsDialog from '../../components/weaviate/DocumentDetailsDialog';
 import { useDeleteDocument, useReembedDocument } from '../../services/weaviate';
@@ -8,7 +8,9 @@ const navigateBackPath = '/weaviate/documents';
 
 const DocumentDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const focusSection = searchParams.get('section') === 'files' ? 'files' : null;
   const [dialogOpen, setDialogOpen] = React.useState(true);
   const [setupError, setSetupError] = React.useState<string | null>(null);
   const { mutateAsync: deleteDocument } = useDeleteDocument();
@@ -53,6 +55,7 @@ const DocumentDetailPage: React.FC = () => {
       <DocumentDetailsDialog
         open={dialogOpen}
         documentId={id}
+        focusSection={focusSection}
         onClose={handleClose}
         onDelete={handleDelete}
         onReembed={handleReembed}

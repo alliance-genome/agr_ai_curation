@@ -340,6 +340,7 @@ export interface PdfExtractionWakeResponse {
 export type PdfJobStatus =
   | 'pending'
   | 'running'
+  | 'paused'
   | 'completed'
   | 'failed'
   | 'cancel_requested'
@@ -348,11 +349,15 @@ export type PdfJobStatus =
 export const ACTIVE_PDF_JOB_STATUSES: readonly PdfJobStatus[] = [
   'pending',
   'running',
+  'paused',
   'cancel_requested',
 ];
 
 export const isActivePdfJobStatus = (status: PdfJobStatus | string | null | undefined): boolean =>
-  status === 'pending' || status === 'running' || status === 'cancel_requested';
+  status === 'pending'
+  || status === 'running'
+  || status === 'paused'
+  || status === 'cancel_requested';
 
 /**
  * Structured refusal error raised by `POST /api/weaviate/documents/{document_id}/files`.
@@ -1825,6 +1830,90 @@ export const fetchPdfJob = async (
 
 export const cancelPdfJob = async (jobId: string): Promise<CancelPdfJobResponse> => {
   return fetchApi<CancelPdfJobResponse>(`/pdf-jobs/${jobId}/cancel`, { method: 'POST' });
+};
+
+export type ResumePdfJobResult =
+  | { kind: 'resumed'; job: PdfProcessingJob }
+  | { kind: 'unauthorized'; message: string }
+  | { kind: 'conflict'; message: string }
+  | { kind: 'not_found'; message: string }
+  | { kind: 'import_disabled'; message: string }
+  | { kind: 'transient_error'; status: number | null; message: string };
+
+/**
+ * Invoke `POST /api/weaviate/pdf-jobs/{job_id}/resume` without triggering global 401
+ * session-redirect side effects so background visible-tab auto-resume handles auth/backoff cleanly.
+ */
+export const resumePdfJob = async (
+  jobId: string,
+  options?: { signal?: AbortSignal },
+): Promise<ResumePdfJobResult> => {
+  const url = `${API_BASE_URL}/pdf-jobs/${encodeURIComponent(jobId)}/resume`;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      signal: options?.signal,
+    });
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = (await response.json()) as Record<string, unknown> | null;
+    } catch (jsonError) {
+      if (
+        options?.signal?.aborted
+        || (typeof jsonError === 'object' && jsonError !== null && 'name' in jsonError && jsonError.name === 'AbortError')
+      ) {
+        throw jsonError;
+      }
+      payload = null;
+    }
+    const rawDetail = payload?.detail;
+    const detailObject =
+      rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)
+        ? (rawDetail as Record<string, unknown>)
+        : null;
+    const detailMessage =
+      typeof rawDetail === 'string'
+        ? rawDetail
+        : typeof detailObject?.message === 'string'
+          ? detailObject.message
+          : typeof payload?.message === 'string'
+            ? payload.message
+            : `HTTP ${response.status}`;
+
+    if (response.ok && payload && typeof payload.job_id === 'string') {
+      return { kind: 'resumed', job: payload as unknown as PdfProcessingJob };
+    }
+    if (response.status === 401) {
+      return { kind: 'unauthorized', message: detailMessage };
+    }
+    if (response.status === 409) {
+      return { kind: 'conflict', message: detailMessage };
+    }
+    if (response.status === 404) {
+      return { kind: 'not_found', message: detailMessage };
+    }
+    if (response.status === 503 && detailObject?.error === 'document_source_import_disabled') {
+      return { kind: 'import_disabled', message: detailMessage };
+    }
+    return {
+      kind: 'transient_error',
+      status: response.status,
+      message: detailMessage,
+    };
+  } catch (error) {
+    if (
+      options?.signal?.aborted
+      || (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError')
+    ) {
+      throw error;
+    }
+    return {
+      kind: 'transient_error',
+      status: null,
+      message: error instanceof Error ? error.message : 'Failed to resume supplement wait',
+    };
+  }
 };
 
 export const usePdfJobs = (
