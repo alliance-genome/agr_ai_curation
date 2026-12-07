@@ -1182,13 +1182,23 @@ const BatchPage: React.FC = () => {
 
   const runPendingRefreshInFlightRef = useRef<boolean>(false);
   const runPendingRefreshTrailingBatchIdRef = useRef<string | null>(null);
+  const runRefreshSignalSeqByBatchRef = useRef<Record<string, number>>({});
+  const [unconfirmedRunRefreshBatchId, setUnconfirmedRunRefreshBatchId] = useState<string | null>(null);
 
-  const refreshBatchPendingSupplements = useCallback(async (batchId: string) => {
+  const refreshBatchPendingSupplements = useCallback(async (
+    batchId: string,
+    options?: { fromRefreshSignal?: boolean },
+  ) => {
+    if (options?.fromRefreshSignal) {
+      runRefreshSignalSeqByBatchRef.current[batchId] = (runRefreshSignalSeqByBatchRef.current[batchId] ?? 0) + 1;
+      setUnconfirmedRunRefreshBatchId(batchId);
+    }
     if (runPendingRefreshInFlightRef.current) {
       runPendingRefreshTrailingBatchIdRef.current = batchId;
       return;
     }
     runPendingRefreshInFlightRef.current = true;
+    const requestSignalSeq = runRefreshSignalSeqByBatchRef.current[batchId] ?? 0;
     try {
       const res = await fetch(`/api/batches/${batchId}`, { credentials: 'include' });
       if (!res.ok || !isMountedRef.current || activeBatchIdRef.current !== batchId) {
@@ -1233,6 +1243,9 @@ const BatchPage: React.FC = () => {
           }),
         };
       });
+      if ((runRefreshSignalSeqByBatchRef.current[batchId] ?? 0) <= requestSignalSeq) {
+        setUnconfirmedRunRefreshBatchId((prev) => (prev === batchId ? null : prev));
+      }
     } catch (error) {
       if (!isMountedRef.current || activeBatchIdRef.current !== batchId) {
         return;
@@ -2331,18 +2344,23 @@ const BatchPage: React.FC = () => {
 
   useEffect(() => {
     if (batchState.status === 'setup' || !activeBatchId || !runDocIdsKey) {
+      setUnconfirmedRunRefreshBatchId(null);
       return;
     }
     const runDocIdSet = new Set(runDocIdsKey.split('\0'));
     return onPaperFilesRefresh((signal) => {
       if (runDocIdSet.has(signal.documentId)) {
-        void refreshBatchPendingSupplements(activeBatchId);
+        void refreshBatchPendingSupplements(activeBatchId, { fromRefreshSignal: true });
       }
     });
   }, [activeBatchId, batchState.status, refreshBatchPendingSupplements, runDocIdsKey]);
 
+  const hasUnconfirmedRunRefresh = Boolean(
+    activeBatchId && unconfirmedRunRefreshBatchId === activeBatchId,
+  );
+
   useEffect(() => {
-    if (batchState.status === 'setup' || !activeBatchId || !runPendingDocIdsKey) {
+    if (batchState.status === 'setup' || !activeBatchId || (!runPendingDocIdsKey && !hasUnconfirmedRunRefresh)) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -2351,7 +2369,7 @@ const BatchPage: React.FC = () => {
     return () => {
       window.clearInterval(timer);
     };
-  }, [activeBatchId, batchState.status, refreshBatchPendingSupplements, runPendingDocIdsKey]);
+  }, [activeBatchId, batchState.status, hasUnconfirmedRunRefresh, refreshBatchPendingSupplements, runPendingDocIdsKey]);
 
   const setupPendingPapersCount = isSetup
     ? batchState.documents.filter(

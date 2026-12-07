@@ -243,31 +243,6 @@ def union_files_read(
     return _with_removed(db, read, document_id=document_id)
 
 
-def read_pending_keys_for_result(
-    db: Session,
-    *,
-    owner_id: str,
-    run_id: str,
-    document_id: str,
-    invocation_ids: list[str] | None,
-) -> list[str]:
-    """Return sorted opaque supplement pending keys captured at read time for this result."""
-    keys: set[str] = set()
-    for payload in _rows(db, owner_id=owner_id, run_id=run_id, invocation_ids=invocation_ids):
-        payload_document_id, files = _validated_payload(payload)
-        if payload_document_id != document_id:
-            continue
-        for entry in files:
-            if not isinstance(entry, dict):
-                continue
-            raw_keys = entry.get("pending_keys")
-            if isinstance(raw_keys, list):
-                for key in raw_keys:
-                    if isinstance(key, str) and key.strip():
-                        keys.add(key.strip())
-    return sorted(keys)
-
-
 __all__ = [
     "FILES_READ_KIND",
     "FilesReadIntegrityError",

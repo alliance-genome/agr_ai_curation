@@ -242,6 +242,9 @@ class _DummyDB:
     def execute(self, *_args, **_kwargs):
         return _DummyEmptyResult()
 
+    def scalar(self, *_args, **_kwargs):
+        return None
+
     def commit(self):
         self.commit_calls += 1
 

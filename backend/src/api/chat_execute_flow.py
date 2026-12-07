@@ -135,10 +135,12 @@ def _extract_execute_flow_runtime_scope_snapshot(
     if not isinstance(runtime_state, dict):
         return None, None, False
 
-    saved_doc_id = str(runtime_state.get(_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY) or "").strip() or None
-    current_doc_id = str(flow_document_id) if flow_document_id is not None else None
-    if saved_doc_id is not None and saved_doc_id != current_doc_id:
-        return None, None, True
+    if _EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY in runtime_state:
+        raw_saved_doc = runtime_state.get(_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY)
+        saved_doc_id = str(raw_saved_doc).strip() or None if raw_saved_doc is not None else None
+        current_doc_id = str(flow_document_id) if flow_document_id is not None else None
+        if saved_doc_id != current_doc_id:
+            return None, None, True
     if flow_document_id is None:
         return None, None, False
 
@@ -175,6 +177,7 @@ def _build_execute_flow_runtime_payload(
     flow_run_id: str,
     trace_id: Optional[str],
     document_id: UUID | str | None = None,
+    include_document_id: bool = False,
     pinned_file_ids: Sequence[str] | None = None,
     pending_supplements: Sequence[Any] | None = None,
 ) -> Dict[str, Any]:
@@ -193,8 +196,10 @@ def _build_execute_flow_runtime_payload(
     normalized_trace_id = str(trace_id or "").strip() or None
     if normalized_trace_id is not None:
         runtime_state[_EXECUTE_FLOW_RUNTIME_TRACE_ID_KEY] = normalized_trace_id
-    if document_id is not None:
-        runtime_state[_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY] = str(document_id)
+    if include_document_id or document_id is not None:
+        runtime_state[_EXECUTE_FLOW_RUNTIME_DOCUMENT_ID_KEY] = (
+            str(document_id) if document_id is not None else None
+        )
     if pinned_file_ids is not None:
         runtime_state[_EXECUTE_FLOW_RUNTIME_PINNED_FILE_IDS_KEY] = sorted(str(fid) for fid in pinned_file_ids)
     if pending_supplements is not None:
@@ -676,6 +681,17 @@ def _prepare_execute_flow_turn(
             role="user",
         )
         if existing_user_turn is not None:
+            restored_scope, restored_pending, doc_mismatch = (
+                _extract_execute_flow_runtime_scope_snapshot(
+                    existing_user_turn.payload_json,
+                    flow_document_id=flow_document_id,
+                )
+            )
+            if doc_mismatch:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Retried flow turn document does not match the original request.",
+                )
             replay = _build_execute_flow_turn_replay(
                 repository.list_messages_for_turn(
                     session_id=session_id,
@@ -701,17 +717,6 @@ def _prepare_execute_flow_turn(
                     replay_events=replay_events,
                     replay_assistant_message=replay_assistant_message,
                     resume_trace_id=stored_trace_id,
-                )
-            restored_scope, restored_pending, doc_mismatch = (
-                _extract_execute_flow_runtime_scope_snapshot(
-                    existing_user_turn.payload_json,
-                    flow_document_id=flow_document_id,
-                )
-            )
-            if doc_mismatch:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Retried flow turn document does not match the original request.",
                 )
             if restored_scope is not None or restored_pending is not None:
                 stored_flow_run_id, stored_trace_id = _extract_execute_flow_runtime_identifiers(
@@ -822,6 +827,7 @@ def _prepare_execute_flow_turn(
             flow_run_id=flow_run_id,
             trace_id=None,
             document_id=flow_document_id,
+            include_document_id=True,
             pinned_file_ids=pinned_file_ids_for_turn,
             pending_supplements=scope_pending_supplements,
         ),
@@ -1126,6 +1132,25 @@ async def execute_flow_endpoint(
             else None
         )
         if expected_run_id is not None and active_executable_run.run_id == expected_run_id:
+            try:
+                existing_turn = repository.get_message_by_turn_id(
+                    session_id=request.session_id,
+                    user_auth_sub=user_id,
+                    turn_id=request.turn_id,
+                    role="user",
+                )
+            except ChatHistorySessionNotFoundError:
+                existing_turn = None
+            if existing_turn is not None:
+                _, _, doc_mismatch = _extract_execute_flow_runtime_scope_snapshot(
+                    existing_turn.payload_json,
+                    flow_document_id=request.document_id,
+                )
+                if doc_mismatch:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Retried flow turn document does not match the original request.",
+                    )
             return StreamingResponse(
                 executable_run_manager.observe(
                     active_executable_run,

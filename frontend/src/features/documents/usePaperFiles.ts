@@ -82,19 +82,44 @@ export function usePaperFiles(
     docId: normalizedDocumentId,
     seq: normalizedDocumentId ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0) : 0,
   })
+  const refreshSignalStateRef = useRef<{
+    docId: string | null
+    latestSignalSeq: number
+    confirmedSignalSeq: number
+  }>({
+    docId: normalizedDocumentId,
+    latestSignalSeq: 0,
+    confirmedSignalSeq: 0,
+  })
   if (mountNetworkFetchSeqRef.current.docId !== normalizedDocumentId) {
     mountNetworkFetchSeqRef.current = {
       docId: normalizedDocumentId,
       seq: normalizedDocumentId ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0) : 0,
     }
   }
+  if (refreshSignalStateRef.current.docId !== normalizedDocumentId) {
+    refreshSignalStateRef.current = {
+      docId: normalizedDocumentId,
+      latestSignalSeq: 0,
+      confirmedSignalSeq: 0,
+    }
+  }
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(normalizedDocumentId ?? ''),
     queryFn: async ({ signal }) => {
+      const requestSignalSeq = refreshSignalStateRef.current.docId === normalizedDocumentId
+        ? refreshSignalStateRef.current.latestSignalSeq
+        : 0
       const payload = await fetchPaperFilesForQuery(normalizedDocumentId!, signal)
       paperFilesNetworkFetchCounter += 1
       paperFilesNetworkFetchSeqByDoc.set(normalizedDocumentId!, paperFilesNetworkFetchCounter)
+      if (refreshSignalStateRef.current.docId === normalizedDocumentId) {
+        refreshSignalStateRef.current.confirmedSignalSeq = Math.max(
+          refreshSignalStateRef.current.confirmedSignalSeq,
+          requestSignalSeq,
+        )
+      }
       return payload
     },
     enabled: Boolean(normalizedDocumentId),
@@ -111,6 +136,14 @@ export function usePaperFiles(
         && normalizedDocumentId
         && (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0)
           <= mountNetworkFetchSeqRef.current.seq
+      ) {
+        return PAPER_FILES_PENDING_POLL_INTERVAL_MS
+      }
+      if (
+        normalizedDocumentId
+        && refreshSignalStateRef.current.docId === normalizedDocumentId
+        && refreshSignalStateRef.current.latestSignalSeq
+          > refreshSignalStateRef.current.confirmedSignalSeq
       ) {
         return PAPER_FILES_PENDING_POLL_INTERVAL_MS
       }
@@ -172,6 +205,9 @@ export function usePaperFiles(
     const unsubscribeCrossTabRefresh = onPaperFilesRefresh((signal) => {
       if (signal.documentId !== normalizedDocumentId) {
         return
+      }
+      if (refreshSignalStateRef.current.docId === normalizedDocumentId) {
+        refreshSignalStateRef.current.latestSignalSeq += 1
       }
       void queryClient.invalidateQueries({
         queryKey: paperFilesQueryKey(normalizedDocumentId),
