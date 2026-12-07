@@ -966,7 +966,12 @@ def test_batch_processor_marks_doc_failed_preserves_saved_work_and_isolates_pape
             pass
 
         def execute(self, *_a, **_kw):
-            return Mock()
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+                all=lambda: [],
+                scalar_one_or_none=lambda: None,
+                rowcount=1,
+            )
 
         def close(self):
             pass
@@ -1425,7 +1430,12 @@ def test_end_to_end_flow_and_batch_preserve_saved_file_and_review_session_on_bud
             pass
 
         def execute(self, *_a, **_kw):
-            return Mock()
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+                all=lambda: [],
+                scalar_one_or_none=lambda: None,
+                rowcount=1,
+            )
 
         def close(self):
             pass

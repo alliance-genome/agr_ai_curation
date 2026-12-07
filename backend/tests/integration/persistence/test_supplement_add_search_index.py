@@ -1100,7 +1100,10 @@ async def test_the_papers_status_stays_completed_during_and_after_an_add_that_ad
     paper = await asyncio.to_thread(_paper, owner_id, index, main_end=2)
     job = await asyncio.to_thread(supplement_add.start_supplement_add, paper, owner_id, [_chosen(20)])
     assert job.filename == f"{PREFIX}{paper}.pdf"  # the paper's name, never its id
-    assert job.metadata == {"job_kind": "supplement_add"}
+    assert job.metadata["job_kind"] == "supplement_add"
+    assert len(job.metadata["supplements"]) == 1
+    assert job.metadata["supplements"][0]["provider_file_id"] == "20"
+    assert job.metadata["supplements"][0]["state"] == "adding"
 
     assert await _reported_status(paper, monkeypatch) == ("completed", "completed")  # while the add's job is active
     pdf_job_service.mark_failed(job_id=job.job_id, message="None of the chosen files could be added.", stage="failed")
