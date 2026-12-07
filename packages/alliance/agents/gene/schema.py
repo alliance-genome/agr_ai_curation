@@ -1,12 +1,14 @@
 """Gene validation agent schema."""
 
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from pydantic import Field, StrictStr
 
 from src.schemas.domain_validator import (
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
 )
 
 
@@ -55,6 +57,14 @@ class GeneResultEnvelope(DomainValidatorResultBase):
     """Canonical result schema for Alliance gene validator agents."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="gene_candidates",
+                identity_fields=("gene_id",),
+            ),
+        ),
+    )
 
     gene_candidates: list[GeneCandidateDetail] = Field(
         default_factory=list,

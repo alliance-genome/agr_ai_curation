@@ -1,6 +1,6 @@
 """Composite experimental condition validation agent schema."""
 
-from typing import Any, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 
 from pydantic import Field, StrictBool, StrictStr
 
@@ -10,6 +10,8 @@ from src.schemas.domain_validator import (
     ValidatorAgentRef,
     ValidatorCandidate,
     ValidatorLookupAttempt,
+    ValidatorPacketComponentList,
+    ValidatorPacketContract,
 )
 
 
@@ -108,6 +110,13 @@ class ExperimentalConditionValidationResult(DomainValidatorResultBase):
     """Canonical result schema for composite experimental condition validators."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        component_lists=(
+            ValidatorPacketComponentList(
+                field_name="component_validations",
+            ),
+        ),
+    )
 
     condition_id: Optional[StrictStr] = Field(
         default=None,

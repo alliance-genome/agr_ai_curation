@@ -1,12 +1,14 @@
 """Controlled vocabulary validation agent schema."""
 
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from src.schemas.domain_validator import (
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
 )
 
 
@@ -50,6 +52,14 @@ class ControlledVocabularyValidationResult(DomainValidatorResultBase):
     """Canonical result schema for Alliance controlled vocabulary validators."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="controlled_vocabulary_candidates",
+                identity_fields=("internal_id",),
+            ),
+        ),
+    )
 
     controlled_vocabulary_candidates: list[ControlledVocabularyCandidateDetail] = Field(
         default_factory=list,

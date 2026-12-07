@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal, Optional, get_args, get_origin
 
 from pydantic import (
     BaseModel,
@@ -60,6 +61,149 @@ class ValidatorOutputProjection(DomainValidatorBaseModel):
         if len(set(value)) != len(value):
             raise ValueError("projection entries must be unique")
         return value
+
+
+@dataclass(frozen=True)
+class ValidatorPacketCandidateList:
+    """Package-owned extra candidate list trimmed in compact review packets."""
+
+    field_name: str
+    identity_fields: tuple[str, ...]
+    duplicates_top_level: bool = True
+
+
+@dataclass(frozen=True)
+class ValidatorPacketComponentList:
+    """Package-owned component validation list trimmed in compact review packets."""
+
+    field_name: str
+    status_field: str = "status"
+    candidates_field: str = "candidates"
+    resolved_values_field: str = "resolved_values"
+
+
+@dataclass(frozen=True)
+class ValidatorPacketContract:
+    """Optional package-owned rules for trimming validator candidates in review packets."""
+
+    candidate_lists: tuple[ValidatorPacketCandidateList, ...] = ()
+    component_lists: tuple[ValidatorPacketComponentList, ...] = ()
+    candidate_label_fields: tuple[str, ...] = ()
+    candidate_detail_fields: tuple[str, ...] = ()
+
+
+def _list_element_type(annotation: Any) -> Any:
+    if get_origin(annotation) is list:
+        args = get_args(annotation)
+        return args[0] if len(args) == 1 else None
+    return None
+
+
+def _require_identifier(value: object, label: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or not value.isidentifier()
+    ):
+        raise ValueError(f"{label} must be a non-empty valid identifier")
+
+
+def _validate_packet_contract(cls: type["DomainValidatorResultBase"]) -> None:
+    contract = cls.__packet_contract__
+    if not isinstance(contract, ValidatorPacketContract):
+        raise TypeError(
+            f"{cls.__name__}.__packet_contract__ must be a ValidatorPacketContract"
+        )
+    base_fields = set(DomainValidatorResultBase.model_fields)
+    seen_fields: set[str] = set()
+    for spec in contract.candidate_lists:
+        _require_identifier(spec.field_name, "candidate_lists.field_name")
+        if spec.field_name in base_fields:
+            raise ValueError(
+                f"{cls.__name__} packet contract field '{spec.field_name}' "
+                "must be a validator-specific field"
+            )
+        if spec.field_name in seen_fields:
+            raise ValueError(
+                f"{cls.__name__} packet contract declares duplicate field "
+                f"'{spec.field_name}'"
+            )
+        seen_fields.add(spec.field_name)
+        field_info = cls.model_fields.get(spec.field_name)
+        if field_info is None or get_origin(field_info.annotation) is not list:
+            raise ValueError(
+                f"{cls.__name__} packet contract field '{spec.field_name}' "
+                "must name a list field"
+            )
+        if not spec.identity_fields:
+            raise ValueError(
+                f"{cls.__name__} packet contract field '{spec.field_name}' "
+                "requires identity_fields"
+            )
+        for id_field in spec.identity_fields:
+            _require_identifier(id_field, "candidate_lists.identity_fields")
+        if len(set(spec.identity_fields)) != len(spec.identity_fields):
+            raise ValueError(
+                f"{cls.__name__} packet contract identity_fields for "
+                f"'{spec.field_name}' must be unique"
+            )
+        element_type = _list_element_type(field_info.annotation)
+        if isinstance(element_type, type) and issubclass(element_type, BaseModel):
+            unknown = sorted(set(spec.identity_fields) - set(element_type.model_fields))
+            if unknown:
+                raise ValueError(
+                    f"{cls.__name__} packet contract identity_fields for "
+                    f"'{spec.field_name}' are not declared by "
+                    f"{element_type.__name__}: {', '.join(unknown)}"
+                )
+    for spec in contract.component_lists:
+        for attr in (
+            "field_name",
+            "status_field",
+            "candidates_field",
+            "resolved_values_field",
+        ):
+            _require_identifier(getattr(spec, attr), f"component_lists.{attr}")
+        if spec.field_name in base_fields:
+            raise ValueError(
+                f"{cls.__name__} packet contract field '{spec.field_name}' "
+                "must be a validator-specific field"
+            )
+        if spec.field_name in seen_fields:
+            raise ValueError(
+                f"{cls.__name__} packet contract declares duplicate field "
+                f"'{spec.field_name}'"
+            )
+        seen_fields.add(spec.field_name)
+        field_info = cls.model_fields.get(spec.field_name)
+        if field_info is None or get_origin(field_info.annotation) is not list:
+            raise ValueError(
+                f"{cls.__name__} packet contract field '{spec.field_name}' "
+                "must name a list field"
+            )
+        element_type = _list_element_type(field_info.annotation)
+        if isinstance(element_type, type) and issubclass(element_type, BaseModel):
+            required = {
+                spec.status_field,
+                spec.candidates_field,
+                spec.resolved_values_field,
+            }
+            unknown = sorted(required - set(element_type.model_fields))
+            if unknown:
+                raise ValueError(
+                    f"{cls.__name__} packet contract component fields for "
+                    f"'{spec.field_name}' are not declared by "
+                    f"{element_type.__name__}: {', '.join(unknown)}"
+                )
+    for group_name in ("candidate_label_fields", "candidate_detail_fields"):
+        values = getattr(contract, group_name)
+        for name in values:
+            _require_identifier(name, group_name)
+        if len(set(values)) != len(values):
+            raise ValueError(
+                f"{cls.__name__} packet contract {group_name} must be unique"
+            )
 
 
 class ValidatorAgentRef(DomainValidatorBaseModel):
@@ -253,6 +397,13 @@ class ValidatorFieldResolution(DomainValidatorBaseModel):
 
 class DomainValidatorResultBase(DomainValidatorBaseModel):
     """Dispatcher-required base shape for agent-backed domain validators."""
+
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract()
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        _validate_packet_contract(cls)
 
     # Set only by the program-owned compact assembler, never accepted from JSON.
     # Composite completeness concerns the values actually decided, not absent

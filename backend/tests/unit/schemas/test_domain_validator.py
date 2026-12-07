@@ -1,13 +1,20 @@
 """Tests for shared domain validator result contracts."""
 
+from typing import ClassVar
+
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from src.schemas.domain_validator import (
+    DomainValidatorBaseModel,
     DomainValidatorResultBase,
     ValidationTarget,
     ValidatorAgentRef,
+    ValidatorCandidate,
     ValidatorOutputProjection,
+    ValidatorPacketCandidateList,
+    ValidatorPacketComponentList,
+    ValidatorPacketContract,
     is_domain_validator_result_schema,
 )
 
@@ -221,3 +228,72 @@ def test_validator_output_projection_requires_explicit_safe_field_names():
     ):
         with pytest.raises(ValidationError):
             ValidatorOutputProjection.model_validate(invalid)
+
+
+def test_validator_packet_contract_validates_declared_fields_without_changing_json_schema():
+    class SampleRow(DomainValidatorBaseModel):
+        item_id: str
+
+    class SampleComponent(DomainValidatorBaseModel):
+        status: str
+        candidates: list[ValidatorCandidate] = Field(default_factory=list)
+        resolved_values: dict = Field(default_factory=dict)
+
+    class PlainResult(DomainValidatorResultBase):
+        item_candidates: list[SampleRow] = Field(default_factory=list)
+        parts: list[SampleComponent] = Field(default_factory=list)
+
+    class ContractedResult(DomainValidatorResultBase):
+        __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+            candidate_lists=(
+                ValidatorPacketCandidateList(
+                    field_name="item_candidates",
+                    identity_fields=("item_id",),
+                ),
+            ),
+            component_lists=(ValidatorPacketComponentList(field_name="parts"),),
+            candidate_label_fields=("title",),
+            candidate_detail_fields=("short_citation",),
+        )
+
+        item_candidates: list[SampleRow] = Field(default_factory=list)
+        parts: list[SampleComponent] = Field(default_factory=list)
+
+    plain_schema = PlainResult.model_json_schema()
+    contracted_schema = ContractedResult.model_json_schema()
+    plain_schema["title"] = contracted_schema["title"] = "SameTitle"
+    assert plain_schema == contracted_schema, "ClassVar packet contract never alters JSON schema"
+
+    with pytest.raises(ValueError, match="must name a list field"):
+        class UnknownCandidateList(DomainValidatorResultBase):
+            __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+                candidate_lists=(
+                    ValidatorPacketCandidateList(field_name="missing_list", identity_fields=("item_id",)),
+                ),
+            )
+
+    with pytest.raises(ValueError, match="not declared by SampleRow"):
+        class UnknownIdentityField(DomainValidatorResultBase):
+            __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+                candidate_lists=(
+                    ValidatorPacketCandidateList(field_name="item_candidates", identity_fields=("wrong_id",)),
+                ),
+            )
+
+            item_candidates: list[SampleRow] = Field(default_factory=list)
+
+    with pytest.raises(ValueError, match="must be a validator-specific field"):
+        class BaseFieldNotAllowed(DomainValidatorResultBase):
+            __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+                candidate_lists=(
+                    ValidatorPacketCandidateList(field_name="candidates", identity_fields=("value",)),
+                ),
+            )
+
+    with pytest.raises(ValueError, match="not declared by SampleRow"):
+        class BadComponentModel(DomainValidatorResultBase):
+            __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+                component_lists=(ValidatorPacketComponentList(field_name="parts"),),
+            )
+
+            parts: list[SampleRow] = Field(default_factory=list)

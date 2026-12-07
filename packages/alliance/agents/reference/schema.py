@@ -1,10 +1,14 @@
 """Reference validation agent schema."""
 
-from typing import Any, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 
 from pydantic import Field
 
-from src.schemas.domain_validator import DomainValidatorResultBase
+from src.schemas.domain_validator import (
+    DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
+)
 
 
 ReferenceMatchType = Literal[
@@ -22,6 +26,17 @@ COMPACT_VALIDATOR_RUNTIME = ("agr.alliance", "agr_ai_curation_alliance.compact_a
 
 class ReferenceValidationResult(DomainValidatorResultBase):
     """Canonical result schema for Alliance reference validator agents."""
+
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="candidate_references",
+                identity_fields=("curie", "reference_id"),
+            ),
+        ),
+        candidate_label_fields=("title",),
+        candidate_detail_fields=("short_citation", "cross_references"),
+    )
 
     reference_id: Optional[int | str] = Field(
         default=None,

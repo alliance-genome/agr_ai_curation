@@ -830,3 +830,209 @@ async def test_real_sdk_loop_reads_the_packet_once_and_saves_once_with_progress(
     lines = [event["details"]["friendlyName"] for event in events
              if event.get("details", {}).get("reviewPhase") == "supervisor_review"]
     assert lines == ["Supervisor review: reviewing 20 records", "Supervisor review: saving 20 decisions"]
+
+
+@pytest.mark.parametrize("planned", [{"shape": "three"}], indirect=True)
+def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(planned):
+    from dataclasses import replace
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from src.lib.domain_packs.materialization import ValidatorResultMaterializationInput
+    from src.lib.validation_history import runtime
+    from src.lib.validation_history.candidates import retain_candidates
+
+    item = planned
+    jobs = [replace(job, history_episode_id=item.ep) for job in item.plan.initial_jobs]
+    assert len(jobs) == 3
+
+    gene_schema = resolve_output_schema("GeneResultEnvelope")
+    ref_schema = resolve_output_schema("ReferenceValidationResult")
+    cond_schema = resolve_output_schema("ExperimentalConditionValidationResult")
+
+    def base_for(job, agent_id, *, status="resolved"):
+        payload = _result_payload(job.request, status=status)
+        payload["validator_agent"] = {"package_id": "agr.alliance", "agent_id": agent_id}
+        return payload
+
+    gene_result = gene_schema.model_validate({
+        **base_for(jobs[0], "gene_validation", status="resolved"),
+        "resolved_values": {"curie": "WB:WBGene00001234"},
+        "resolved_objects": [{"gene_id": "WB:WBGene00001234", "symbol": "daf-16"}],
+        "candidates": [
+            {
+                "value": "WB:WBGene00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
+                "matched_fields": {"symbol": "daf-16"},
+                "details": {"source_record": {"gene_id": "WB:WBGene00001234", "raw": "G" * 300},
+                            "scientific_assessment": {"disposition": "selected", "explanation": "Exact match."}},
+            },
+            {
+                "value": "WB:WBGene00009991", "label": "daf-18", "object_type": "Gene", "score": 0.3,
+                "matched_fields": {},
+                "details": {"source_record": {"gene_id": "WB:WBGene00009991", "raw": "H" * 300},
+                            "scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
+            },
+            {
+                "value": "WB:WBGene00009992", "label": "daf-2", "object_type": "Gene", "score": 0.2,
+                "matched_fields": {},
+                "details": {"source_record": {"gene_id": "WB:WBGene00009992", "raw": "I" * 300},
+                            "scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
+            },
+        ],
+        "gene_candidates": [
+            {"gene_id": "WB:WBGene00001234", "symbol": "daf-16", "species": "Caenorhabditis elegans"},
+            {"gene_id": "WB:WBGene00009991", "symbol": "daf-18", "species": "Caenorhabditis elegans"},
+            {"gene_id": "WB:WBGene00009992", "symbol": "daf-2", "species": "Caenorhabditis elegans"},
+        ],
+    })
+
+    ref_one = {
+        "reference_id": 101000000924191, "curie": "AGRKB:101000000924191",
+        "title": "Suppressed Helicobacter pylori study", "short_citation": "Hahm KB et al., 1997",
+        "cross_references": ["PMID:27528223"], "source": "literature_es",
+    }
+    ref_two = {
+        "reference_id": 101000000924192, "curie": "AGRKB:101000000924192",
+        "title": "Second Helicobacter pylori study", "short_citation": "Smith J et al., 2001",
+        "cross_references": ["PMID:27528224"], "source": "literature_es",
+    }
+    ref_result = ref_schema.model_validate({
+        **base_for(jobs[1], "reference_validation", status="unresolved"),
+        "resolved_values": {},
+        "resolved_objects": [],
+        "missing_expected_fields": ["curie"],
+        "match_type": "ambiguous",
+        "source": "literature_es",
+        "ambiguity": {"query": "Helicobacter pylori", "candidate_count": 2, "source": "literature_es"},
+        "candidates": [
+            {
+                "value": ref_one["curie"], "label": ref_one["title"], "object_type": "Reference", "score": 0.9,
+                "matched_fields": {"title": ref_one["title"]},
+                "details": {"source_record": ref_one,
+                            "scientific_assessment": {"disposition": "plausible", "explanation": "Title matches."}},
+            },
+            {
+                "value": ref_two["curie"], "label": ref_two["title"], "object_type": "Reference", "score": 0.7,
+                "matched_fields": {},
+                "details": {"source_record": ref_two,
+                            "scientific_assessment": {"disposition": "plausible", "explanation": "Close title."}},
+            },
+        ],
+        "candidate_references": [ref_one, ref_two],
+    })
+
+    cond_result = cond_schema.model_validate({
+        **base_for(jobs[2], "experimental_condition_validation", status="unresolved"),
+        "resolved_values": {},
+        "resolved_objects": [],
+        "missing_expected_fields": ["curie"],
+        "candidates": [],
+        "unresolved_components": ["condition_chemical"],
+        "component_validations": [
+            {
+                "component_type": "condition_class",
+                "field_path": "condition_class",
+                "required": True,
+                "status": "resolved",
+                "selected_inputs": {"condition_class_name": "chemical treatment"},
+                "resolved_values": {"curie": "ZECO:0000105"},
+                "missing_expected_fields": [],
+                "candidates": [
+                    {
+                        "value": "ZECO:0000105", "label": "chemical treatment", "object_type": "OntologyTerm",
+                        "score": 1.0, "matched_fields": {},
+                        "details": {"source_record": {"raw_db": "CLASS_RAW_" + "A" * 350},
+                                    "scientific_assessment": {"disposition": "selected", "explanation": "Exact match."}},
+                    },
+                    {
+                        "value": "ZECO:0000111", "label": "biological treatment", "object_type": "OntologyTerm",
+                        "score": 0.1, "matched_fields": {},
+                        "details": {"source_record": {"raw_db": "CLASS_ALT_" + "B" * 350},
+                                    "scientific_assessment": {"disposition": "excluded", "explanation": "Wrong class."}},
+                    },
+                ],
+                "lookup_attempts": [],
+                "explanation": "Resolved condition class.",
+            },
+            {
+                "component_type": "condition_chemical",
+                "field_path": "condition_chemical",
+                "required": True,
+                "status": "unresolved",
+                "selected_inputs": {"condition_chemical_name": "ethanol"},
+                "resolved_values": {},
+                "missing_expected_fields": ["curie"],
+                "candidates": [
+                    {
+                        "value": "CHEBI:16236", "label": "ethanol", "object_type": "OntologyTerm",
+                        "score": 0.85, "matched_fields": {},
+                        "details": {"source_record": {"raw_db": "CHEM_RAW_" + "C" * 350},
+                                    "scientific_assessment": {"disposition": "plausible", "explanation": "Close match."}},
+                    },
+                    {
+                        "value": "CHEBI:30879", "label": "alcohol", "object_type": "OntologyTerm",
+                        "score": 0.5, "matched_fields": {},
+                        "details": {"source_record": {"raw_db": "CHEM_ALT_" + "D" * 350},
+                                    "scientific_assessment": {"disposition": "plausible", "explanation": "Broader class."}},
+                    },
+                ],
+                "lookup_attempts": [],
+                "explanation": "Ambiguous chemical.",
+            },
+        ],
+    })
+
+    results = [gene_result, ref_result, cond_result]
+    invocation = runtime.begin_jobs(item.plan.history_binding, jobs, operation_id="trim-packet", receipt={})
+    completion_ids = runtime.complete_jobs(item.plan.history_binding, invocation, results)
+    retain_candidates(
+        item.plan.envelope,
+        [ValidatorResultMaterializationInput(job.match, job.request, res)
+         for job, res in zip(jobs, results, strict=True)],
+        scope=item.scope,
+        source_envelope_revision=1,
+    )
+
+    page = reads.review_packet(item.scope, item.ep)
+    packet_text = json.dumps(page)
+    assert "CLASS_RAW_" not in packet_text and "CLASS_ALT_" not in packet_text
+    assert "CHEM_RAW_" not in packet_text and "CHEM_ALT_" not in packet_text
+    assert "WB:WBGene00009991" not in packet_text and "WB:WBGene00009992" not in packet_text
+
+    answers = [entry for record in page["records"] for entry in record["review"]
+               if entry.get("review") == "validator_answer"]
+    gene_answer = next(a for a in answers if a.get("status") == "resolved")
+    ref_answer = next(a for a in answers if "ambiguity" in (a.get("additional_fields") or {}))
+    cond_answer = next(a for a in answers if "component_validations" in (a.get("additional_fields") or {}))
+
+    assert [row["gene_id"] for row in gene_answer["additional_fields"]["gene_candidates"]] == ["WB:WBGene00001234"]
+    assert gene_answer["additional_fields"]["gene_candidates_other_count"] == 2
+
+    assert "candidate_references" not in ref_answer["additional_fields"]
+    assert [(c["value"], c["label"], c["short_citation"], c["score"]) for c in ref_answer["candidates"]] == [
+        ("AGRKB:101000000924191", "Suppressed Helicobacter pylori study", "Hahm KB et al., 1997", 0.9),
+        ("AGRKB:101000000924192", "Second Helicobacter pylori study", "Smith J et al., 2001", 0.7),
+    ]
+    assert ref_answer["candidates"][0]["cross_references"] == ["PMID:27528223"]
+
+    class_comp, chem_comp = cond_answer["additional_fields"]["component_validations"]
+    assert [c["value"] for c in class_comp["candidates"]] == ["ZECO:0000105"]
+    assert class_comp["candidates_other_count"] == 1
+    assert [c["value"] for c in chem_comp["candidates"]] == ["CHEBI:16236", "CHEBI:30879"]
+    assert "candidates_other_count" not in chem_comp
+
+    # Saved history remains completely untouched for exact reads.
+    for completion_id, expected_check in zip(
+        completion_ids,
+        [
+            lambda body: len(body["result"]["gene_candidates"]) == 3,
+            lambda body: len(body["result"]["candidate_references"]) == 2,
+            lambda body: (
+                len(body["result"]["component_validations"][0]["candidates"]) == 2
+                and "CLASS_RAW_" in body["result"]["component_validations"][0]["candidates"][0]["details"]["source_record"]["raw_db"]
+                and "CHEM_RAW_" in body["result"]["component_validations"][1]["candidates"][0]["details"]["source_record"]["raw_db"]
+            ),
+        ],
+        strict=True,
+    ):
+        fact = store.read_fact(item.scope, item.aid, completion_id)
+        exact = json.loads(reads.read(item.scope, item.ep, fact_id=completion_id, sha256=fact["sha256"])["content"])
+        assert expected_check(exact)
