@@ -24,7 +24,7 @@ from src.schemas.benchmark_sources import (
     BenchmarkSourcePreparationRequest,
 )
 
-from .document_inputs import decode_frozen_document
+from .document_inputs import decode_frozen_document, validate_frozen_document
 from .models import BenchmarkInputReference, FrozenStrictModel, ResolvedBenchmarkPlan
 
 _RESOLVER_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -371,7 +371,7 @@ class BenchmarkInputResolverCatalog:
             try:
                 await asyncio.wait_for(
                     run_text_cleanup(
-                        decode_frozen_document, verified.content.encode("utf-8"),
+                        validate_frozen_document, verified.content.encode("utf-8"),
                         content_type=verified.metadata.content_type, log_id=verified.digest,
                     ),
                     timeout=self._timeout_seconds,

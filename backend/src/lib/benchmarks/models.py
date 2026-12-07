@@ -86,10 +86,20 @@ class BenchmarkExecutionTarget(FrozenStrictModel):
         return result
 
 
+# PostgreSQL text and JSONB cannot store NUL in snapshot metadata or a case selection.
+BenchmarkFileMetadataText = Annotated[str, Field(min_length=1, pattern=r"^[^\x00]+$")]
+BenchmarkReadingScope = Annotated[
+    Literal["all", "main_only", "supplements_only"]
+    | Annotated[tuple[BenchmarkFileMetadataText, ...], Field(min_length=1, strict=False)],
+    Field(exclude_if=lambda scope: scope == "all"),
+]
+
+
 class BenchmarkSuiteCase(FrozenStrictModel):
     case_id: str = Field(min_length=1, max_length=128, pattern=_IDENTIFIER_PATTERN)
     target: BenchmarkExecutionTarget
     input: BenchmarkInputReference
+    reading_scope: BenchmarkReadingScope = "all"
     user_query: str | None = Field(default=None, min_length=1)
 
 
@@ -334,6 +344,7 @@ class ResolvedBenchmarkCase(FrozenStrictModel):
     case_id: str
     target: BenchmarkExecutionTarget
     input: BenchmarkInputReference
+    reading_scope: BenchmarkReadingScope = "all"
     user_query: str | None = Field(default=None, min_length=1)
 
 
@@ -344,6 +355,7 @@ class ResolvedBenchmarkCell(BenchmarkSourceRevisions):
     repetition: int = Field(ge=1)
     target: BenchmarkExecutionTarget
     input: BenchmarkInputReference
+    reading_scope: BenchmarkReadingScope = "all"
     user_query: str | None = Field(default=None, min_length=1)
     routes: Mapping[str, BenchmarkSuiteRoute]
 

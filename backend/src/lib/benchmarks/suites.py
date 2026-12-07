@@ -258,7 +258,8 @@ def resolve_suite(
 
     resolved_cases = tuple(
         ResolvedBenchmarkCase(
-            case_id=case.case_id, target=case.target, input=case.input, user_query=case.user_query
+            case_id=case.case_id, target=case.target, input=case.input, user_query=case.user_query,
+            reading_scope=case.reading_scope,
         )
         for case in suite.cases
     )
@@ -282,6 +283,8 @@ def resolve_suite(
                         for slot, route in cell_routes.items()
                     },
                 }
+                if case.reading_scope != "all":
+                    identity["reading_scope"] = case.reading_scope
                 if target.source_execution_receipts:
                     identity["source_execution_receipts"] = {
                         slot: receipt.model_dump(mode="json")
@@ -311,6 +314,7 @@ def resolve_suite(
                         target=case.target,
                         input=case.input,
                         user_query=case.user_query,
+                        reading_scope=case.reading_scope,
                         routes=cell_routes,
                         source_execution_receipts=target.source_execution_receipts,
                         flow_snapshot=target.flow_snapshot,

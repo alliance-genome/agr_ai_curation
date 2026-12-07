@@ -97,7 +97,7 @@ def test_upload_preserves_exact_bytes_and_server_generated_provenance(transfer, 
 def test_upload_decodes_on_cleanup_worker_and_owns_sql_on_a_separate_thread(transfer, monkeypatch):
     client, _ = transfer
     threads = {}
-    decode = api.decode_frozen_document
+    decode = api.validate_frozen_document
 
     def track_decode(*args, **kwargs):
         threads["decode"] = threading.current_thread()
@@ -113,7 +113,7 @@ def test_upload_decodes_on_cleanup_worker_and_owns_sql_on_a_separate_thread(tran
         def __exit__(self, *args):
             threads["close"] = threading.current_thread()
 
-    monkeypatch.setattr(api, "decode_frozen_document", track_decode)
+    monkeypatch.setattr(api, "validate_frozen_document", track_decode)
     monkeypatch.setattr(api, "SessionLocal", TrackedSession)
     response = client.post("/api/v1/benchmarks/sources/snapshots", content=b"paper", headers={
         "Content-Type": "text/markdown", "X-Benchmark-Content-Digest": digest(b"paper"),
@@ -261,3 +261,43 @@ def test_transfer_openapi_describes_raw_body_and_binary_download(transfer):
     assert any(item["name"] == "X-Benchmark-Content-Digest" for item in upload["parameters"])
     download = paths["/api/v1/benchmarks/sources/snapshots/{snapshot_id}/content"]["get"]
     assert "application/octet-stream" in download["responses"]["200"]["content"]
+
+
+def test_bundle_upload_preserves_member_content_and_rejects_checksum_drift(transfer):
+    from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE
+    from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
+
+    client, captured = transfer
+    files = [{"file_id": str(i), "file_name": role, "role": role, "content_type": "text/plain",
+              "content": text, "checksum": digest(text.encode()), "text_preparation_version": TEXT_PREPARATION_VERSION}
+             for i, (role, text) in enumerate([("main", "main"), ("supplement", "text α\r\n")])]
+
+    def post():
+        raw = json.dumps({"files": files}, ensure_ascii=False, indent=2).encode()
+        return client.post("/api/v1/benchmarks/sources/snapshots", content=raw, headers={
+            "Content-Type": BUNDLE_MEDIA_TYPE, "X-Benchmark-Content-Digest": digest(raw),
+        }), raw
+
+    response, content = post()
+    assert response.status_code == 200, response.text
+    assert captured[0].content.encode() == content
+    files[1]["content"] = "changed"
+    response, _ = post()
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "checksum_mismatch"
+    assert len(captured) == 1
+
+
+@pytest.mark.parametrize("field", ["file_id", "file_name", "text_preparation_version"])
+def test_bundle_rejects_metadata_that_jsonb_cannot_store(transfer, field):
+    from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE
+
+    client, captured = transfer
+    member = {"file_id": "opaque", "file_name": "paper", "role": "main", "content_type": "text/plain",
+              "content": "paper", "checksum": digest(b"paper"), "text_preparation_version": "2"}
+    member[field] += "\x00"
+    content = json.dumps({"files": [member]}).encode()
+    response = client.post("/api/v1/benchmarks/sources/snapshots", content=content, headers={
+        "Content-Type": BUNDLE_MEDIA_TYPE, "X-Benchmark-Content-Digest": digest(content),
+    })
+    assert response.status_code == 422 and not captured

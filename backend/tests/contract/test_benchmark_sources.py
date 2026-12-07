@@ -90,3 +90,22 @@ def test_benchmark_document_conversion_openapi_contract():
     assert "X-Benchmark-Curator-Authorization" not in {
         parameter["name"] for parameter in status.get("parameters", ())
     }
+
+
+def test_bundle_upload_and_conversion_composition_contract():
+    from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE
+
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(conversions_router)
+    schema = app.openapi()
+    routes = schema["paths"]
+    prefix = "/api/v1/benchmarks/sources"
+    assert BUNDLE_MEDIA_TYPE in routes[prefix + "/snapshots"]["post"]["requestBody"]["content"]
+    compose = routes[prefix + "/document-conversions/bundles"]["post"]
+    assert compose["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith(
+        "/FrozenBenchmarkInputSnapshot"
+    )
+    member = compose["requestBody"]["content"]["application/json"]["schema"]["properties"]["files"]["items"]
+    assert set(member["required"]) == {"snapshot_id", "file_id", "file_name", "role"}
+    assert member["properties"]["role"]["enum"] == ["main", "supplement"]

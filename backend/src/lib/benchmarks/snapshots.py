@@ -26,6 +26,7 @@ from src.lib.openai_agents.config import (
 from src.models.sql.benchmark import BenchmarkInputSnapshot
 from src.models.sql.database import SessionLocal
 
+from .document_inputs import BUNDLE_MEDIA_TYPE, FrozenDocumentBundle
 from .input_resolvers import (
     BenchmarkInputResolverCatalog,
     BenchmarkSourceRequestContext,
@@ -346,6 +347,13 @@ class BenchmarkSnapshotRepository:
         if existing is not None:
             self.read_verified(existing.id, owner_subject=owner_subject)
             return existing
+        provenance = source.provenance.model_dump(mode="json")
+        if source.metadata.content_type == BUNDLE_MEDIA_TYPE:
+            try:
+                bundle = FrozenDocumentBundle.model_validate_json(content)
+            except ValueError:
+                raise BenchmarkSourceError("invalid_reference", "Invalid frozen bundle manifest") from None
+            provenance["files"] = [file.model_dump(exclude={"content"}) for file in bundle.files]
         blob_reference = self.store.put(digest=source.digest, content=content)
         values = dict(
             id=uuid4(),
@@ -355,7 +363,7 @@ class BenchmarkSnapshotRepository:
             content_bytes=len(content),
             resolver_id=source.resolver,
             source_reference=source.reference,
-            sanitized_provenance=source.provenance.model_dump(mode="json"),
+            sanitized_provenance=provenance,
             owner_subject=owner_subject,
             service_principal=service_principal,
             blob_reference=blob_reference,

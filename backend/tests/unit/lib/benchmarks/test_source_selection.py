@@ -94,14 +94,14 @@ async def test_discovery_navigates_paper_then_artifact_without_preparation(monke
 async def test_prepare_derives_and_verifies_exact_returned_pins(monkeypatch):
     from src.lib.benchmarks import input_resolvers
 
-    decode = input_resolvers.decode_frozen_document
+    decode = input_resolvers.validate_frozen_document
     decode_threads = []
 
     def track_decode(*args, **kwargs):
         decode_threads.append(threading.current_thread().name)
         return decode(*args, **kwargs)
 
-    monkeypatch.setattr(input_resolvers, "decode_frozen_document", track_decode)
+    monkeypatch.setattr(input_resolvers, "validate_frozen_document", track_decode)
     markdown = "# Results\n\nSynthetic α paper.\r\n"
     resolver, catalog, context = setup(Resolver(markdown, "text/markdown"))
     source = await catalog.prepare(BenchmarkSourcePreparationRequest(resolver="test_source", reference="artifact-1"),

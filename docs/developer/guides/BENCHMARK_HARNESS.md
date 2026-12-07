@@ -78,6 +78,51 @@ route verifies the caller-supplied digest and document format and stores the
 original bytes without normalization. Repeating the same owner/content-type/
 content combination reuses the immutable receipt.
 
+### Freezing a paper with supplements
+
+To combine completed conversions or previously uploaded files, send their
+snapshot UUIDs to `POST /api/v1/benchmarks/sources/document-conversions/bundles`.
+The service principal must own every snapshot. Supply the main file first,
+then the supplements in reading order.
+
+```json
+{
+  "files": [
+    {"snapshot_id": "d7537374-bf64-43ca-aef2-554f7e69454d", "file_id": "paper/31", "file_name": "Paper", "role": "main"},
+    {"snapshot_id": "51fd1205-560b-475f-92ef-dfb521805d10", "file_id": "table-A", "file_name": "Table A", "role": "supplement"}
+  ]
+}
+```
+
+The returned snapshot uses `application/vnd.benchmark.document-bundle+json`.
+Its `sanitized_provenance.files` lists the ordered file metadata. The content
+endpoint returns the same manifest with each member's exact UTF-8 `content`.
+For a direct upload, use that media type on `POST /sources/snapshots` with the
+SHA-256 header for the complete body. Each member supplies a unique opaque
+`file_id`, `file_name`, `role`, `content_type`, `content`, `checksum`
+(`sha256:` plus the lowercase digest of its UTF-8 content), and
+`text_preparation_version`. A file whose conversion promises one top-level
+title can declare `single_title_required: true`. The composition endpoint
+fills in checksums, media types, and the current preparation version.
+
+Use the bundle's snapshot UUID, version, and digest with the
+`frozen_snapshot` resolver. On first preparation, the worker verifies the
+pinned version, runs the shared R1–R7 checks on each file, and enforces
+`DOCUMENT_MAX_FILES_PER_PAPER` and `DOCUMENT_PAPER_MAX_TEXT_BYTES` across
+the whole paper. R3 (few characters) is advisory. A refusal fails the cell
+before indexing begins. Its failure includes a reason code and, for a specific
+file, the zero-based index in the manifest. Later arms use the same prepared
+receipt and verify every file's identity, bytes and chunk range.
+
+A suite case may set `reading_scope` to `"all"` (the default),
+`"main_only"`, `"supplements_only"`, or an array such as `["table-A"]`.
+List entries refer to the manifest's opaque IDs. An empty list, an unknown
+ID, or a supplements-only request without supplements fails. Filtering applies
+to target execution after the complete bundle has passed preparation.
+Existing single-file inputs use their original format. Previously completed
+preparations, including receipts predating text preparation versions, are
+verified and reused.
+
 ### Converting papers into frozen documents
 
 `POST /api/v1/benchmarks/sources/document-conversions` turns a paper into

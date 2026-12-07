@@ -271,7 +271,9 @@ assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_DOWNLOAD_
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_LISTING_CHECK_LIMIT"]) == "20"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES"]) == "512"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_MAX_FILES_PER_PAPER"]) == "20"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_MAX_FILES_PER_PAPER"]) == "20"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_PAPER_MAX_TEXT_BYTES"]) == "2000000"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_PAPER_MAX_TEXT_BYTES"]) == "2000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_MAX_PDF_BYTES"]) == "20000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SUPPLEMENT_UPLOAD_MAX_BYTES"]) == "20000000"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SUPPLEMENT_ZIP_MAX_UNCOMPRESSED_BYTES"]) == "50000000"
@@ -282,6 +284,7 @@ assert str(config["services"]["backend"]["environment"]["DOCUMENT_SUPPLEMENT_MAX
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS"]) == "200"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS"]) == "60"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW"]) == "200"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW"]) == "200"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS"]) == "10"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS"]) == "30"
 assert str(config["services"]["backend"]["environment"]["DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS"]) == "3600"
@@ -332,7 +335,7 @@ PY
 # Exercise the environment created by a fresh `make setup` and the effective
 # development Compose interpolation, without starting containers.
 # Omit these settings so this render exercises their Compose defaults.
-grep -Ev -e "${operational_settings}" -e '^(VITE_BATCH_STREAM_RECONNECT_|EXTRACTION_FANOUT_|MAX_PARALLEL_VALIDATORS=|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=)' "${repo_root}/.env.example" >"${development_env_file}"
+grep -Ev -e "${operational_settings}" -e '^(VITE_BATCH_STREAM_RECONNECT_|EXTRACTION_FANOUT_|MAX_PARALLEL_VALIDATORS=|DOCUMENT_MAIN_MAX_CONVERTED_TEXT_BYTES=|DOCUMENT_FILE_LISTING_CHECK_LIMIT=|DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES=|DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS=|DOCUMENT_MAX_FILES_PER_PAPER=|DOCUMENT_PAPER_MAX_TEXT_BYTES=|DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW=)' "${repo_root}/.env.example" >"${development_env_file}"
 cat >>"${development_env_file}" <<'ENV'
 SENTRY_DEV_DSN=http://dev-public-key@dev-ingest.example.internal/3
 SENTRY_ENVIRONMENT=dev
@@ -395,6 +398,13 @@ envfile_only_backend_env = envfile_only_services["backend"]["environment"]
 assert envfile_only_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "false"
 assert override_services["trace_review_backend"]["environment"]["SENTRY_ALLOW_INSECURE_DSN"] == "true"
 for service in ("backend", "benchmark_worker"):
+    for setting, default, overridden in (
+        ("DOCUMENT_MAX_FILES_PER_PAPER", "20", "11"),
+        ("DOCUMENT_PAPER_MAX_TEXT_BYTES", "2000000", "1500000"),
+        ("DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW", "200", "150"),
+    ):
+        assert str(services[service]["environment"][setting]) == default
+        assert str(override_services[service]["environment"][setting]) == overridden
     assert str(services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "8"
     assert str(override_services[service]["environment"]["MAX_PARALLEL_VALIDATORS"]) == "2"
     assert str(services[service]["environment"]["AGR_PACKAGE_ENV_BOOTSTRAP_MODE"]) == "dynamic"
@@ -570,7 +580,9 @@ assert str(backend_env["DOCUMENT_FILE_DOWNLOAD_CONCURRENCY"]) == "7"
 assert str(backend_env["DOCUMENT_FILE_LISTING_CHECK_LIMIT"]) == "9"
 assert str(backend_env["DOCUMENT_FILE_LISTING_CURSOR_CACHE_MAX_ENTRIES"]) == "64"
 assert str(backend_env["DOCUMENT_MAX_FILES_PER_PAPER"]) == "11"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_MAX_FILES_PER_PAPER"]) == "11"
 assert str(backend_env["DOCUMENT_PAPER_MAX_TEXT_BYTES"]) == "1500000"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_PAPER_MAX_TEXT_BYTES"]) == "1500000"
 assert str(backend_env["DOCUMENT_FILE_MAX_PDF_BYTES"]) == "12000000"
 assert str(backend_env["DOCUMENT_SUPPLEMENT_UPLOAD_MAX_BYTES"]) == "15000000"
 assert str(backend_env["DOCUMENT_SUPPLEMENT_ZIP_MAX_UNCOMPRESSED_BYTES"]) == "40000000"
@@ -581,6 +593,7 @@ assert str(backend_env["DOCUMENT_SUPPLEMENT_MAX_TABLE_ROWS"]) == "5000"
 assert str(backend_env["DOCUMENT_SUPPLEMENT_MAX_TABLE_COLUMNS"]) == "120"
 assert str(backend_env["DOCUMENT_SOURCE_UPLOAD_TIMEOUT_SECONDS"]) == "45"
 assert str(backend_env["DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW"]) == "150"
+assert str(config["services"]["benchmark_worker"]["environment"]["DOCUMENT_FILE_FEW_CHARACTERS_NOTE_BELOW"]) == "150"
 assert str(backend_env["DOCUMENT_FILE_PIECE_COUNT_LOCK_WAIT_SECONDS"]) == "25"
 assert str(backend_env["DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS"]) == "45"
 assert str(backend_env["DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS"]) == "5400"

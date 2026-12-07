@@ -187,3 +187,43 @@ def test_snapshot_metadata_deduplicates_per_owner_and_blob_across_owners(
             )
             db.commit()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_compose_owned_snapshots_and_resolve_exact_bundle(monkeypatch, tmp_path):
+    from src.lib.benchmarks.document_conversions import freeze_snapshot_bundle
+    from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE, FrozenDocumentBundle, SnapshotBundleSelection
+    from src.lib.benchmarks.input_resolvers import BenchmarkSourceError
+
+    owner = f"bundle:{uuid4()}"
+    monkeypatch.setenv("BENCHMARK_SNAPSHOT_STORE_BACKEND", "filesystem")
+    monkeypatch.setenv("BENCHMARK_SNAPSHOT_STORE_PATH", str(tmp_path))
+    try:
+        with SessionLocal.begin() as session:
+            repo = BenchmarkSnapshotRepository(session, FileSystemBenchmarkSnapshotStore(tmp_path))
+            ids = [repo.freeze_input(_materialized(json.dumps([{"text": text}]).encode()),
+                                     owner_subject=owner, service_principal="test").id
+                   for text in ("Main", "Appendix", "Tables")]
+        selection = SnapshotBundleSelection.model_validate({"files": [
+            {"file_id": str(i), "file_name": name, "snapshot_id": key, "role": role}
+            for i, name, key, role in zip((9, 7, 1), ("paper", "appendix", "tables"), ids,
+                                          ("main", "supplement", "supplement"), strict=True)
+        ]})
+        with pytest.raises(BenchmarkSourceError, match="not found"):
+            freeze_snapshot_bundle(selection, owner_subject="other", service_principal="test")
+        receipt = freeze_snapshot_bundle(selection, owner_subject=owner, service_principal="test")
+        assert receipt == freeze_snapshot_bundle(selection, owner_subject=owner, service_principal="test")
+        assert receipt.content_type == BUNDLE_MEDIA_TYPE
+        reference = str(receipt.snapshot_id)
+        resolved = await FrozenBenchmarkSnapshotResolver().materialize(BenchmarkInputReference(
+            resolver="frozen_snapshot", reference=reference, version=receipt.source_version, digest=receipt.digest,
+        ), reference, max_bytes=10000, request_context=BenchmarkSourceRequestContext(principal_subject=owner))
+        assert hashlib.sha256(resolved.content.encode()).hexdigest() == receipt.digest.removeprefix("sha256:")
+        manifest = FrozenDocumentBundle.model_validate_json(resolved.content)
+        assert [f.file_id for f in manifest.files] == ["9", "7", "1"]
+        assert [f.content for f in manifest.files] == [json.dumps([{"text": text}]) for text in
+                                                       ("Main", "Appendix", "Tables")]
+        assert [f.model_dump(exclude={"content"}) for f in manifest.files] == receipt.sanitized_provenance["files"]
+    finally:
+        with SessionLocal.begin() as session:
+            session.execute(delete(BenchmarkInputSnapshot).where(BenchmarkInputSnapshot.owner_subject == owner))

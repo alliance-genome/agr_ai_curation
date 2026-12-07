@@ -30,3 +30,19 @@ def test_catalog_and_jobs_share_v2_plan_and_suite_contracts():
     header_names = {parameter["name"] for parameter in preview["parameters"] if parameter["in"] == "header"}
     assert header_names == {"X-Benchmark-Curator-Authorization"}
     assert set(document["paths"]["/api/v1/benchmarks/plans/validate"]) == {"post"}
+
+
+def test_case_reading_scope_contract():
+    app = FastAPI()
+    app.include_router(catalog_router)
+    app.include_router(jobs_router)
+    schemas = app.openapi()["components"]["schemas"]
+    for name in ("BenchmarkSuiteCase", "ResolvedBenchmarkCase", "ResolvedBenchmarkCell"):
+        case = schemas[name]
+        scope = case["properties"]["reading_scope"]
+        assert scope["default"] == "all"
+        assert "reading_scope" not in case["required"]
+        modes, files = scope["anyOf"]
+        assert modes["enum"] == ["all", "main_only", "supplements_only"]
+        assert files["type"] == "array" and files["minItems"] == 1
+        assert files["items"]["type"] == "string"

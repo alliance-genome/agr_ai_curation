@@ -31,9 +31,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.config import get_app_version
-from src.lib.benchmarks.document_inputs import decode_frozen_document
+from src.lib.benchmarks.document_inputs import (
+    BUNDLE_MEDIA_TYPE, FrozenBundleFile, FrozenDocumentBundle, SnapshotBundleSelection,
+    decode_frozen_document,
+)
 from src.lib.benchmarks.execution_context import BenchmarkCuratorContext
 from src.lib.benchmarks.input_resolvers import (
+    BenchmarkSourceError,
     BenchmarkSourceMetadata,
     BenchmarkSourceProvenance,
     MaterializedBenchmarkInput,
@@ -42,6 +46,7 @@ from src.lib.benchmarks.observability import sanitized_benchmark_error
 from src.lib.benchmarks.snapshots import (
     BenchmarkSnapshotError,
     BenchmarkSnapshotRepository,
+    FrozenBenchmarkInputSnapshot,
     configured_benchmark_snapshot_store,
 )
 from src.lib.document_sources.figure_metadata import normalize_provider_figure_metadata_sidecar
@@ -63,10 +68,12 @@ from src.lib.document_sources.models import (
 from src.lib.document_sources.registry import get_configured_document_source_provider
 from src.lib.exceptions import ConfigurationError, PDFCancellationError, PDFParsingError
 from src.lib.observability.runtime import report_runtime_exception
+from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
 from src.lib.pipeline.text_cleanup import run_text_cleanup
 from src.lib.openai_agents.config import (
     get_benchmark_document_conversion_stale_seconds,
     get_benchmark_max_input_bytes,
+    get_document_max_files_per_paper,
 )
 from src.lib.pipeline.pdfx_parser import (
     PDFX_FAILURE_DETAILS_KEY,
@@ -999,6 +1006,57 @@ async def _convert_source_main_text(
             source_access=_source_access(selected.source_artifact),
         ),
     )
+
+
+def freeze_snapshot_bundle(
+    selection: SnapshotBundleSelection, *, owner_subject: str, service_principal: str,
+) -> FrozenBenchmarkInputSnapshot:
+    """Compose verified, owner-scoped conversion outputs or uploaded snapshots in caller order."""
+    if len(selection.files) > get_document_max_files_per_paper():
+        raise BenchmarkSourceError("paper_file_limit", "Bundle exceeds the paper file limit")
+    maximum = get_benchmark_max_input_bytes()
+    remaining = maximum
+    files = []
+    with SessionLocal() as session:
+        snapshots = BenchmarkSnapshotRepository(session, configured_benchmark_snapshot_store())
+        for member in selection.files:
+            row = session.scalar(select(BenchmarkInputSnapshot).where(
+                BenchmarkInputSnapshot.id == member.snapshot_id,
+                BenchmarkInputSnapshot.owner_subject == owner_subject,
+            ))
+            if row is None:
+                raise BenchmarkSourceError("missing_source", "A selected snapshot was not found")
+            if row.content_type == BUNDLE_MEDIA_TYPE:
+                raise BenchmarkSourceError("invalid_document", "A bundle member must be a single file")
+            if row.content_bytes > remaining:
+                raise BenchmarkSourceError("oversize_payload", "Bundle exceeds the snapshot byte limit")
+            content = snapshots.read_verified(row.id, owner_subject=owner_subject, max_bytes=remaining)
+            remaining -= len(content)
+            try:
+                file = FrozenBundleFile(
+                    **member.model_dump(exclude={"snapshot_id"}), checksum=row.digest,
+                    content_type=row.content_type, content=content.decode("utf-8"),
+                    text_preparation_version=TEXT_PREPARATION_VERSION,
+                )
+            except ValueError:
+                raise BenchmarkSourceError("invalid_document", "Unsupported bundle member") from None
+            files.append(file)
+        manifest = FrozenDocumentBundle(files=tuple(files)).model_dump_json()
+        encoded = manifest.encode()
+        if len(encoded) > maximum:
+            raise BenchmarkSourceError("oversize_payload", "Bundle exceeds the snapshot byte limit")
+        digest = _sha256(encoded)
+        provenance = BenchmarkSourceProvenance(
+            resolver="document_bundle", reference=digest, version="1", digest=digest,
+        )
+        source = MaterializedBenchmarkInput(
+            **provenance.model_dump(), content=manifest, provenance=provenance,
+            metadata=BenchmarkSourceMetadata(content_type=BUNDLE_MEDIA_TYPE, content_bytes=len(encoded)),
+        )
+        row = snapshots.freeze_input(source, owner_subject=owner_subject, service_principal=service_principal)
+        receipt = snapshots.receipt(row)
+        session.commit()
+        return receipt
 
 
 def _report(operation: str, exc: BaseException) -> None:

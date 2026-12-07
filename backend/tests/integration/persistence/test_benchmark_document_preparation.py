@@ -664,3 +664,108 @@ async def test_blocked_checkpoint_sql_allows_heartbeat_timeout_and_fences_late_w
             session.execute(delete(BenchmarkJob).where(BenchmarkJob.id == job_id))
             session.execute(delete(BenchmarkInputSnapshot).where(BenchmarkInputSnapshot.id == snapshot_id))
             session.commit()
+
+
+@pytest.mark.asyncio
+async def test_bundle_worker_reads_verified_file_ranges_and_detects_drift(monkeypatch, tmp_path):
+    from src.lib.benchmarks.document_inputs import BUNDLE_MEDIA_TYPE, BenchmarkDocumentError
+    from src.lib.benchmarks.worker import _bounded_failure
+    from src.lib.document_files.readable import resolve_readable_files
+    from src.lib.document_sources.file_assessment import FileCheckLimits
+    from src.lib.pipeline.text_preparation import TEXT_PREPARATION_VERSION
+    from src.models.sql.pdf_document import PDFDocumentFile
+
+    subject = f"bundle-{uuid4()}"
+    document_id = uuid4()
+    with SessionLocal.begin() as session:
+        user = User(auth_sub=subject, is_active=True)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+    curator = BenchmarkCuratorContext(subject=subject, auth_provider="oidc", db_user_id=user_id, active_groups=())
+    monkeypatch.setattr(preparation, "get_pdf_storage_path", lambda: str(tmp_path))
+    monkeypatch.setattr(preparation, "current_file_check_limits", lambda: FileCheckLimits(
+        max_bytes=1000, few_characters_below=10, row_token_limit=1000, count_tokens=len, token_encoding="test",
+    ))
+    monkeypatch.setattr(preparation, "create_document", AsyncMock(return_value={"success": True}))
+    monkeypatch.setattr("src.lib.pipeline.hierarchy_resolution.resolve_document_hierarchy",
+                        AsyncMock(side_effect=lambda elements: (elements, {})))
+    monkeypatch.setattr("src.lib.pipeline.figure_locator_resolution.resolve_figure_locators",
+                        AsyncMock(side_effect=lambda chunks, **kwargs: chunks))
+    monkeypatch.setattr("src.lib.pipeline.store.store_to_weaviate", AsyncMock())
+    monkeypatch.setattr("src.lib.pipeline.store.store_added_file_pieces", AsyncMock())
+    monkeypatch.setattr("src.lib.pipeline.store.update_document_metadata", AsyncMock())
+
+    ids = ["paper/9", "../opaque", "table:seven"]
+    members = []
+    for order, file_id in enumerate(ids):
+        content = f"Distinct text from file {order}."
+        members.append(dict(
+            file_id=file_id, file_name=f"../display-{order}", role="main" if order == 0 else "supplement",
+            checksum="sha256:" + hashlib.sha256(content.encode()).hexdigest(), content_type="text/plain",
+            content=content, text_preparation_version=TEXT_PREPARATION_VERSION,
+        ))
+    raw = json.dumps({"files": members}).encode()
+    try:
+        receipt = await preparation.prepare_frozen_document(
+            document_id=document_id, curator=curator, weaviate_client=object(), stage_checkpoint=AsyncMock(),
+            content=raw, content_type=BUNDLE_MEDIA_TYPE, snapshot_digest="sha256:" + hashlib.sha256(raw).hexdigest(),
+        )
+        preparation.verify_prepared_document(receipt, curator)
+        assert [f.file_id for f in receipt.files] == ids
+        assert [f.chunk_index_start for f in receipt.files] == [0, 1, 2]
+        assert all(f.chunk_index_end == f.chunk_index_start for f in receipt.files)
+        assert receipt.chunk_count == 3
+        for member, file in zip(members, receipt.files, strict=True):
+            assert file.source_path == f"benchmark_documents/{document_id}/{file.document_file_id}/source"
+            assert (tmp_path / file.source_path).read_text() == member["content"]
+            assert file.checksum == member["checksum"]
+            assert file.file_name == member["file_name"]
+            assert file.text_preparation_version == TEXT_PREPARATION_VERSION
+
+        monkeypatch.setattr("src.lib.benchmarks.worker.prepare_job_document",
+                            AsyncMock(return_value=(receipt, curator)))
+        monkeypatch.setattr("src.lib.benchmarks.worker.authorize_benchmark_curator", AsyncMock())
+        worker = BenchmarkWorker()
+        cell = BenchmarkCell(id=uuid4(), job_id=uuid4(), input_snapshot_id=uuid4(), attempt_count=1,
+                             input_digest=receipt.snapshot_digest)
+        _, plan = _plan_with_input_digest(raw)
+
+        async def execute(resolved, runtime, run_id):
+            readable = resolve_readable_files(runtime["document_id"], runtime["user_id"])
+            return [index for index in range(receipt.chunk_count) if readable.contains(index)]
+
+        for scope, expected in [
+            ("all", [0, 1, 2]), ("main_only", [0]), ("supplements_only", [1, 2]),
+            (("table:seven", "paper/9"), [0, 2]),
+        ]:
+            case = plan.cells[0].model_copy(update={"reading_scope": scope})
+            assert await worker._execute_authorized_target(execute, case, "run", cell) == expected
+        assert len(resolve_readable_files(str(document_id), subject).files) == 3
+        for scope in [(), ("missing",), ("paper/9", "missing")]:
+            target = AsyncMock()
+            with pytest.raises(BenchmarkDocumentError, match="invalid_file_selection"):
+                await worker._execute_authorized_target(
+                    target, plan.cells[0].model_copy(update={"reading_scope": scope}), "run", cell,
+                )
+            target.assert_not_awaited()
+        with pytest.raises(BenchmarkDocumentError, match="no_supplements") as failure:
+            benchmark_runtime.resolve_benchmark_reading_scope("supplements_only", receipt.model_copy(
+                update={"files": receipt.files[:1]},
+            ))
+        assert _bounded_failure("configuration_error", failure.value)["reason"] == "no_supplements"
+        for path in (receipt.files[1].source_path, receipt.files[2].processed_json_path):
+            artifact = tmp_path / path
+            original = artifact.read_bytes()
+            artifact.write_bytes(b"changed")
+            with pytest.raises(ValueError, match="integrity verification"):
+                preparation.verify_prepared_document(receipt, curator)
+            artifact.write_bytes(original)
+        with SessionLocal.begin() as session:
+            session.get(PDFDocumentFile, receipt.files[2].document_file_id).status = "failed"
+        with pytest.raises(ValueError, match="differs from its frozen receipt"):
+            preparation.verify_prepared_document(receipt, curator)
+    finally:
+        with SessionLocal.begin() as session:
+            session.execute(delete(PDFDocument).where(PDFDocument.id == document_id))
+            session.execute(delete(User).where(User.id == user_id))
