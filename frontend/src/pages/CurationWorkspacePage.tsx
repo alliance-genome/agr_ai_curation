@@ -761,36 +761,74 @@ function CurationWorkspacePageContent({
     await refreshWorkspace(activeCandidateId)
   }, [autosave, activeCandidateId, refreshWorkspace])
 
+  const referenceSyncSeqRef = useRef(0)
+  const appliedReferenceSyncSeqRef = useRef(0)
+  const latestSessionRef = useRef({
+    sessionId: workspace.session.session_id,
+    version: workspace.session.session_version,
+  })
+  if (latestSessionRef.current.sessionId !== workspace.session.session_id) {
+    latestSessionRef.current = {
+      sessionId: workspace.session.session_id,
+      version: workspace.session.session_version,
+    }
+    appliedReferenceSyncSeqRef.current = referenceSyncSeqRef.current
+  } else {
+    latestSessionRef.current.version = Math.max(
+      latestSessionRef.current.version,
+      workspace.session.session_version,
+    )
+  }
+
   const documentReferenceActions = useMemo<DocumentReferenceActions>(() => ({
     find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
     link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
     unlink: () => unlinkDocumentReference(workspace.session.session_id),
     refreshProviderSupplementCount: async () => {
-      const refreshed = await fetchCurationWorkspace(workspace.session.session_id)
+      const requestSessionId = workspace.session.session_id
+      const seq = ++referenceSyncSeqRef.current
+      const refreshed = await fetchCurationWorkspace(requestSessionId)
+      if (
+        latestSessionRef.current.sessionId !== requestSessionId
+        || seq < appliedReferenceSyncSeqRef.current
+        || refreshed.session.session_version < latestSessionRef.current.version
+      ) {
+        return undefined
+      }
+      appliedReferenceSyncSeqRef.current = seq
+      latestSessionRef.current.version = Math.max(
+        latestSessionRef.current.version,
+        refreshed.session.session_version,
+      )
       const refreshedDoc = refreshed.session.document
       const freshCount = refreshedDoc.provider_supplement_count ?? 0
       // Merge refreshed document reference fields + supplement count and monotonic session_version
       // so in-flight drafts are preserved while any relink/unlink made elsewhere is reflected before confirming.
-      setWorkspace((current) => ({
-        ...current,
-        session: {
-          ...current.session,
-          session_version: Math.max(
-            current.session.session_version,
-            refreshed.session.session_version,
-          ),
-          document: {
-            ...current.session.document,
-            pmid: refreshedDoc.pmid,
-            doi: refreshedDoc.doi,
-            citation_label: refreshedDoc.citation_label,
-            reference_curie: refreshedDoc.reference_curie,
-            reference_source: refreshedDoc.reference_source,
-            reference_title: refreshedDoc.reference_title,
-            provider_supplement_count: freshCount,
+      setWorkspace((current) => {
+        if (refreshed.session.session_version < current.session.session_version) {
+          return current
+        }
+        return {
+          ...current,
+          session: {
+            ...current.session,
+            session_version: Math.max(
+              current.session.session_version,
+              refreshed.session.session_version,
+            ),
+            document: {
+              ...current.session.document,
+              pmid: refreshedDoc.pmid,
+              doi: refreshedDoc.doi,
+              citation_label: refreshedDoc.citation_label,
+              reference_curie: refreshedDoc.reference_curie,
+              reference_source: refreshedDoc.reference_source,
+              reference_title: refreshedDoc.reference_title,
+              provider_supplement_count: freshCount,
+            },
           },
-        },
-      }))
+        }
+      })
       if (
         (refreshedDoc.reference_curie ?? null) !== (workspaceDocument.reference_curie ?? null)
         || (refreshedDoc.reference_source ?? null) !== (workspaceDocument.reference_source ?? null)
@@ -877,33 +915,51 @@ function CurationWorkspacePageContent({
       }
       // Fetch fresh session metadata and merge only document reference fields plus monotonic
       // session_version so pending or in-flight candidate edits and drafts are never overwritten.
+      const seq = ++referenceSyncSeqRef.current
       void fetchCurationWorkspace(currentSessionId)
         .then((refreshed) => {
           if (!active) {
             return
           }
+          if (
+            latestSessionRef.current.sessionId !== currentSessionId
+            || seq < appliedReferenceSyncSeqRef.current
+            || refreshed.session.session_version < latestSessionRef.current.version
+          ) {
+            return
+          }
+          appliedReferenceSyncSeqRef.current = seq
+          latestSessionRef.current.version = Math.max(
+            latestSessionRef.current.version,
+            refreshed.session.session_version,
+          )
           setReferenceSyncWarning(null)
           const refreshedDoc = refreshed.session.document
-          setWorkspace((current) => ({
-            ...current,
-            session: {
-              ...current.session,
-              session_version: Math.max(
-                current.session.session_version,
-                refreshed.session.session_version,
-              ),
-              document: {
-                ...current.session.document,
-                pmid: refreshedDoc.pmid,
-                doi: refreshedDoc.doi,
-                citation_label: refreshedDoc.citation_label,
-                reference_curie: refreshedDoc.reference_curie,
-                reference_source: refreshedDoc.reference_source,
-                reference_title: refreshedDoc.reference_title,
-                provider_supplement_count: refreshedDoc.provider_supplement_count,
+          setWorkspace((current) => {
+            if (refreshed.session.session_version < current.session.session_version) {
+              return current
+            }
+            return {
+              ...current,
+              session: {
+                ...current.session,
+                session_version: Math.max(
+                  current.session.session_version,
+                  refreshed.session.session_version,
+                ),
+                document: {
+                  ...current.session.document,
+                  pmid: refreshedDoc.pmid,
+                  doi: refreshedDoc.doi,
+                  citation_label: refreshedDoc.citation_label,
+                  reference_curie: refreshedDoc.reference_curie,
+                  reference_source: refreshedDoc.reference_source,
+                  reference_title: refreshedDoc.reference_title,
+                  provider_supplement_count: refreshedDoc.provider_supplement_count,
+                },
               },
-            },
-          }))
+            }
+          })
         })
         .catch((error: unknown) => {
           logger.warn('Failed to refresh document reference after cross-tab update', {

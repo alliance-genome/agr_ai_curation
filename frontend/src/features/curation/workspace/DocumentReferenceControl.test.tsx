@@ -653,6 +653,60 @@ describe('DocumentReferenceControl', () => {
     expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
   })
 
+  it('discards a late 0 count check after a newer parent count arrives while unlink dialog is open', async () => {
+    let resolveOpeningCheck!: (value: number) => void
+    const refreshProviderSupplementCount = vi.fn(
+      () => new Promise<number>((resolve) => { resolveOpeningCheck = resolve }),
+    )
+    const { rerender } = render(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 0,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    await screen.findByText('Unlink this paper?')
+    expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1)
+
+    // Before the opening GET resolves, a background supplement add finishes and parent passes count 1.
+    rerender(
+      <DocumentReferenceControl
+        document={{
+          title: 'Example Paper',
+          reference_curie: 'SOURCE:42',
+          reference_source: 'curator_link',
+          provider_supplement_count: 1,
+        }}
+        importEnabled={true}
+        presentation={presentation}
+        actions={{ ...mockActions, refreshProviderSupplementCount }}
+        onChanged={vi.fn()}
+      />,
+    )
+
+    expect(await screen.findByTestId('unlink-provider-supplements-warning')).toHaveTextContent(
+      /1 supplemental file from Fixture Source is attached/i,
+    )
+
+    // Now the stale opening GET resolves with 0; it must NOT hide the warning.
+    resolveOpeningCheck(0)
+    await waitFor(() => {
+      expect(screen.getByTestId('unlink-provider-supplements-warning')).toHaveTextContent(
+        /1 supplemental file from Fixture Source is attached/i,
+      )
+    })
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeEnabled()
+  })
+
   it('dismisses an open unlink confirmation if the document is relinked to another reference', async () => {
     const { rerender } = render(
       <DocumentReferenceControl

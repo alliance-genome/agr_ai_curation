@@ -3778,3 +3778,30 @@ async def test_add_files_to_paper_rejects_unlinked_first_snapshot_before_listing
     assert exc.value.code == "not_imported_from_provider"
     list_called.assert_not_awaited()
     assert storage.inserted == []
+
+
+@pytest.mark.asyncio
+async def test_add_files_to_paper_reports_paper_reference_incomplete_when_provider_set_but_curie_missing(
+    monkeypatch, storage
+):
+    """Preserve paper_reference_incomplete when source_provider is present but CURIE is missing."""
+    _, provider = _provider(ROWS, GOOD)
+    monkeypatch.setattr(
+        supplement_add,
+        "_paper_state",
+        lambda *_: _paper(
+            source_provider="abc_literature",
+            source_provider_reference_id="101",
+            source_provider_reference_curie=None,
+            reference_source=None,
+        ),
+    )
+    list_called = AsyncMock(side_effect=AssertionError("list_files_for_paper must not run"))
+    monkeypatch.setattr(file_listing_service, "list_files_for_paper", list_called)
+
+    with pytest.raises(file_listing_service.FileListingUnavailable) as exc:
+        await _add(provider, [_chosen(20)])
+
+    assert exc.value.code == "paper_reference_incomplete"
+    list_called.assert_not_awaited()
+    assert storage.inserted == []

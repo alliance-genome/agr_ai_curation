@@ -306,8 +306,10 @@ async def add_files_to_paper(
 
     _validate_chosen_files(files)
     paper = await _prepare_paper_for_add(document_id, owner_user_id)
-    if not (paper.source_provider or "").strip() or not (paper.source_provider_reference_curie or "").strip():
+    if not (paper.source_provider or "").strip():
         raise FileListingUnavailable("not_imported_from_provider")
+    if not (paper.source_provider_reference_curie or "").strip():
+        raise FileListingUnavailable("paper_reference_incomplete")
     if (
         paper.reference_source is not CurationDocumentReferenceSource.CURATOR_LINK
         and not paper.source_provider_reference_id

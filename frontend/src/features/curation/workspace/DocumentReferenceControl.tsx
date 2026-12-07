@@ -339,7 +339,8 @@ export default function DocumentReferenceControl({
   }, [dialog, isImported, isUnlinking, reference, unlinkTargetReference])
 
   // Keep an open unlink confirmation synced if a newer document supplement count arrives from the parent
-  // (for example, when a supplement add or removal finishes while the dialog is open).
+  // (for example, when a supplement add or removal finishes while the dialog is open), and invalidate
+  // any earlier in-flight opening check so a late response cannot overwrite the newer count.
   useEffect(() => {
     if (dialog !== 'unlink') {
       propCountBaselineRef.current = propProviderSupplementCount
@@ -347,6 +348,8 @@ export default function DocumentReferenceControl({
     }
     if (propProviderSupplementCount !== propCountBaselineRef.current) {
       propCountBaselineRef.current = propProviderSupplementCount
+      unlinkCheckSeqRef.current += 1
+      setIsCheckingUnlinkSupplements(false)
       setCheckedProviderSupplementCount(propProviderSupplementCount)
       setUnlinkSupplementCheckFailed(false)
     }
