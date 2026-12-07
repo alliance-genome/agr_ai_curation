@@ -10,10 +10,33 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from src.schemas.profile_validator_mapping import ValidatorCapabilityRef
+
 CUSTOM_BINDING_SEPARATOR = "--custom--"
 
 
+def split_custom_validator_ref(ref: ValidatorCapabilityRef) -> tuple[ValidatorCapabilityRef, UUID] | None:
+    base, separator, suffix = ref.binding_id.rpartition(CUSTOM_BINDING_SEPARATOR)
+    if not separator:
+        return None
+    return ref.model_copy(update={"binding_id": base}), UUID(suffix)
+
+
+def custom_validator_ref(base: ValidatorCapabilityRef, revision_id: UUID) -> ValidatorCapabilityRef:
+    return base.model_copy(update={"binding_id": f"{base.binding_id}{CUSTOM_BINDING_SEPARATOR}{revision_id}"})
+
+
+def pinned_validator_capability(base, *, agent_id, agent_key, name, revision_id, fingerprint):
+    ref = custom_validator_ref(base.ref, revision_id)
+    pin = {"agent_id": str(agent_id), "agent_key": agent_key,
+           "revision_id": str(revision_id), "fingerprint": fingerprint}
+    binding = replace(base.binding, binding_id=ref.binding_id, display_name=name, batch_enabled=False,
+                      raw={**base.binding.raw, "custom_validator": pin})
+    return replace(base, ref=ref, binding=binding)
+
+
 def custom_validator_capabilities(packaged, *, user_id, active_group_ids, references=(), db=None):
+    from src.lib.agent_studio.catalog_service import SavedToolUnavailable, authorized_revision_tool_ids, has_tool_binding
     from src.lib.agent_studio.custom_agent_service import list_custom_agents_visible_to_user
     from src.lib.agent_studio.execution_revision_service import get_execution_revision, ExecutionRevisionNotFoundError
     from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
@@ -32,15 +55,17 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                       if agent.execution_revision_id is not None}
         # Previously saved pins stay exact even after the custom head advances.
         for ref in references:
-            if CUSTOM_BINDING_SEPARATOR not in ref.binding_id:
-                continue
             try:
-                revision_id = UUID(ref.binding_id.rsplit(CUSTOM_BINDING_SEPARATOR, 1)[1])
+                parts = split_custom_validator_ref(ref)
             except ValueError:
                 continue
-            revision = session.get(AgentExecutionRevision, revision_id)
-            if revision is not None:
-                candidates.add((revision.agent_id, revision.id))
+            if parts is None:
+                continue
+            revision_id = parts[1]
+            agent_id = session.scalar(select(AgentExecutionRevision.agent_id).where(
+                AgentExecutionRevision.id == revision_id))
+            if agent_id is not None:
+                candidates.add((agent_id, revision_id))
         for agent_id, revision_id in candidates:
             try:
                 revision, saved = get_execution_revision(session, agent_id, revision_id, user_id,
@@ -52,6 +77,11 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                 continue
             if not is_domain_validator_result_schema(resolve_output_schema(schema_key)):
                 continue
+            try:
+                tools = authorized_revision_tool_ids(session, saved, list(active_group_ids))
+                tools_available = all(has_tool_binding(tool) for tool in tools)
+            except SavedToolUnavailable:
+                tools_available = False
             agent = session.get(Agent, agent_id)
             for capability in by_binding.values():
                 source = capability.binding
@@ -61,13 +91,12 @@ def custom_validator_capabilities(packaged, *, user_id, active_group_ids, refere
                     continue
                 if schema_key != definition.output_schema:
                     continue
-                binding_id = capability.ref.binding_id + CUSTOM_BINDING_SEPARATOR + str(revision.id)
-                pin = {"agent_id": str(agent_id), "agent_key": agent.agent_key,
-                       "revision_id": str(revision.id), "fingerprint": revision.fingerprint}
-                binding = replace(source, binding_id=binding_id, display_name=agent.name,
-                                  batch_enabled=False, raw={**source.raw, "custom_validator": pin})
-                result.append(replace(capability, ref=capability.ref.model_copy(update={"binding_id": binding_id}),
-                                      binding=binding))
+                custom = pinned_validator_capability(
+                    capability, agent_id=agent_id, agent_key=agent.agent_key, name=agent.name,
+                    revision_id=revision.id, fingerprint=revision.fingerprint)
+                if not tools_available:
+                    custom = replace(custom, available=False, unavailable_reason="Validator tools are unavailable")
+                result.append(custom)
     return result
 
 

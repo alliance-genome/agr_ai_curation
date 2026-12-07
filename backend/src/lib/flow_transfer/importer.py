@@ -19,8 +19,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.lib.agent_studio.custom_agent_service import custom_agent_name_exists, make_custom_agent_id
-from src.lib.agent_studio.execution_revision_service import insert_imported_execution_revision
-from src.lib.agent_studio.profile_mapping_service import (persist_capability_references,
+from src.lib.agent_studio.custom_profile_validators import (custom_validator_ref, pinned_validator_capability,
+                                                            split_custom_validator_ref)
+from src.lib.agent_studio.execution_revision_service import (ExecutionRevisionNotFoundError, get_execution_revision,
+                                                              insert_imported_execution_revision)
+from src.lib.agent_studio.profile_mapping_service import (ProfileMappingError, ReusableCapability, capability_catalog,
+                                                          persist_capability_references,
                                                           validate_profile_mappings)
 from src.lib.agent_studio.runtime_validation import agent_runtime_compatibility_errors
 from src.lib.benchmarks.saved_flows import flow_summary
@@ -29,6 +33,7 @@ from src.lib.flows.execution_revisions import (flow_execution_revision_findings,
                                                resolve_flow_execution_revisions)
 from src.lib.flows.flow_service import save_flow_definition
 from src.lib.flows.repin import move_layouts
+from src.lib.flows.validation_attachments import FlowValidationAttachmentError, reconcile_revision_attachments
 from src.models.sql.agent import Agent
 from src.models.sql.agent_execution_revision import AgentExecutionRevision
 from src.models.sql.benchmark_flow_import import BenchmarkFlowImport
@@ -38,9 +43,9 @@ from src.models.sql.generic_extraction_profile import (
     GenericExtractionProfileRevision as ProfileRevision,
 )
 from src.models.sql.user import User
-from src.schemas.agent_execution_revision import AgentExecutionSnapshot
+from src.schemas.agent_execution_revision import AgentExecutionSnapshot, GenericProfilePin
 from src.schemas.flows import FLOW_NAME_MAX_CHARS, FlowDefinition
-from src.schemas.generic_extraction_profile import normalize_profile_contract
+from src.schemas.generic_extraction_profile import GenericProfileContract, canonical_json, normalize_profile_contract
 
 from .bundle import BundleAgent, BundleProfileRevision, CheckedBundle
 from .ids import DerivedKind, derived_id
@@ -141,29 +146,80 @@ def unchanged_import(db: Session, ctx: ImportContext, checked: CheckedBundle) ->
     flow = db.get(CurationFlow, latest.flow_id)
     if flow is None or not flow.is_active or flow_summary(flow).revision != latest.flow_revision:
         return None
+    _authorize_imported_steps(db, ctx, checked, check_mappings=True)
     return ImportResult(outcome="unchanged", flow_id=latest.flow_id, version=latest.version)
 
 
+def _authorize_imported_steps(db: Session, ctx: ImportContext, checked: CheckedBundle, *,
+                              check_mappings: bool) -> None:
+    for agent_id, revision_id in set(checked.pins.values()):
+        try:
+            _, saved = get_execution_revision(db, _derived(ctx, "agent", agent_id),
+                _derived(ctx, "agent_revision", revision_id), ctx.user_id, active_group_ids=ctx.groups)
+        except ExecutionRevisionNotFoundError:
+            raise ImportRefused("step_unavailable", "execution revision access") from None
+        pin = saved.output_contract.generic_profile_ref
+        if check_mappings and pin is not None:
+            row = db.get(ProfileRevision, pin.profile_revision_id)
+            try:
+                validate_profile_mappings(row.contract, active_group_ids=ctx.groups, user_id=ctx.user_id, db=db)
+            except ProfileMappingError:
+                raise ImportRefused("step_unavailable", "output structure checks") from None
+
+
+def _remap_profile_mappings(db: Session, ctx: ImportContext, contract: GenericProfileContract,
+                            checked: CheckedBundle) -> list[ReusableCapability]:
+    """Verify the source fingerprint against the installed binding, then pin its authorized local copy."""
+    custom = []
+    for mapping in contract.validator_mappings:
+        parts = split_custom_validator_ref(mapping.capability_ref)
+        if parts is not None:
+            base_ref, revision_id = parts
+            local_ref = custom_validator_ref(base_ref, _derived(ctx, "agent_revision", revision_id))
+            custom.append((mapping, base_ref, revision_id, local_ref))
+    if not custom:
+        return validate_profile_mappings(contract, active_group_ids=ctx.groups, user_id=ctx.user_id, db=db)
+    catalog = capability_catalog(db=db, active_group_ids=ctx.groups, user_id=ctx.user_id,
+                                 references=[local_ref for _, _, _, local_ref in custom])
+    by_ref = {cap.key(): cap for cap in catalog}
+    for mapping, base_ref, revision_id, local_ref in custom:
+        base = by_ref.get(canonical_json(base_ref.model_dump()))
+        local = by_ref.get(canonical_json(local_ref.model_dump()))
+        if base is None or local is None or not local.available:
+            raise ImportRefused("step_unavailable", "validator revision unavailable")
+        agent, revision = checked.validators[revision_id]
+        source = pinned_validator_capability(base, agent_id=agent.source_agent_id,
+            agent_key=agent.source_agent_key, name=agent.name, revision_id=revision_id,
+            fingerprint=revision.fingerprint)
+        if source.ref != mapping.capability_ref or source.fingerprint() != mapping.capability_fingerprint:
+            raise ImportRefused("cannot_run", "validator capability fingerprint")
+        mapping.capability_ref = local.ref
+        mapping.capability_fingerprint = local.fingerprint()
+    return validate_profile_mappings(contract, active_group_ids=ctx.groups, capabilities=catalog)
+
+
 def _import_profile_revision(db: Session, ctx: ImportContext, profile_id: UUID, revision_id: UUID,
-                             revision: BundleProfileRevision) -> None:
+                             revision: BundleProfileRevision, checked: CheckedBundle) -> GenericProfilePin:
     parsed = normalize_profile_contract(revision.contract)
+    try:
+        capabilities = _remap_profile_mappings(db, ctx, parsed, checked)
+    except ProfileMappingError:
+        raise ImportRefused("cannot_run", "output structure checks") from None
+    pin = GenericProfilePin(profile_id=profile_id, profile_revision_id=revision_id,
+                            revision=revision.revision, fingerprint=parsed.fingerprint())
     existing = db.get(ProfileRevision, revision_id)
     if existing is not None:
-        if existing.profile_id != profile_id or existing.fingerprint != parsed.fingerprint():
+        if ((existing.profile_id, existing.revision, existing.fingerprint)
+                != (pin.profile_id, pin.revision, pin.fingerprint)):
             raise ImportConflict("output structure revision")
-        return
+        return pin
     taken = db.execute(select(ProfileRevision.id).where(
         ProfileRevision.profile_id == profile_id, ProfileRevision.revision == revision.revision,
     )).scalar_one_or_none()
     if taken is not None:
         raise ImportConflict("output structure revision number")
-    try:
-        capabilities = validate_profile_mappings(parsed, active_group_ids=ctx.groups,
-                                                 user_id=ctx.user_id)
-    except ValueError:
-        raise ImportRefused("cannot_run", "output structure checks") from None
     row = ProfileRevision(id=revision_id, profile_id=profile_id, revision=revision.revision,
-                          fingerprint=parsed.fingerprint(), contract=parsed.model_dump(mode="json"),
+                          fingerprint=pin.fingerprint, contract=parsed.model_dump(mode="json"),
                           creator_id=ctx.user_id)
     db.add(row)
     db.flush()
@@ -171,12 +227,13 @@ def _import_profile_revision(db: Session, ctx: ImportContext, profile_id: UUID, 
         persist_capability_references(db, row, capabilities)
     except ValueError:
         raise ImportRefused("cannot_run", "output structure check versions") from None
+    return pin
 
 
 def _import_profiles(db: Session, ctx: ImportContext,
-                     checked: CheckedBundle) -> dict[UUID, tuple[UUID, UUID]]:
-    """Source output structure revision id -> (copy's profile id, copy's revision id)."""
-    pins: dict[UUID, tuple[UUID, UUID]] = {}
+                     checked: CheckedBundle) -> dict[UUID, GenericProfilePin]:
+    """Source output structure revision id -> complete destination pin."""
+    pins: dict[UUID, GenericProfilePin] = {}
     for profile in checked.bundle.profiles:
         profile_id = _derived(ctx, "profile", profile.source_profile_id)
         newest = max(profile.revisions, key=lambda item: item.revision)
@@ -191,8 +248,8 @@ def _import_profiles(db: Session, ctx: ImportContext,
             raise ImportConflict("output structure owner")
         for revision in profile.revisions:
             revision_id = _derived(ctx, "profile_revision", revision.source_revision_id)
-            _import_profile_revision(db, ctx, profile_id, revision_id, revision)
-            pins[revision.source_revision_id] = (profile_id, revision_id)
+            pins[revision.source_revision_id] = _import_profile_revision(
+                db, ctx, profile_id, revision_id, revision, checked)
         if newest.revision > row.head_revision:
             row.head_revision = newest.revision
             row.name, row.description = contract.name, contract.description
@@ -202,13 +259,13 @@ def _import_profiles(db: Session, ctx: ImportContext,
 
 
 def _rewritten(saved: AgentExecutionSnapshot,
-               profile_pins: dict[UUID, tuple[UUID, UUID]]) -> AgentExecutionSnapshot:
+               profile_pins: dict[UUID, GenericProfilePin]) -> AgentExecutionSnapshot:
     """The same snapshot pinned to the copy's output structure; its fingerprint changes."""
     data = saved.model_dump(mode="json")
     ref = data["output_contract"].get("generic_profile_ref")
     if ref is not None:
-        profile_id, revision_id = profile_pins[UUID(ref["profile_revision_id"])]
-        ref["profile_id"], ref["profile_revision_id"] = str(profile_id), str(revision_id)
+        pin = profile_pins[UUID(ref["profile_revision_id"])]
+        data["output_contract"]["generic_profile_ref"] = pin.model_dump(mode="json")
     return AgentExecutionSnapshot.model_validate(data)
 
 
@@ -230,7 +287,7 @@ def _require_runtime_compatibility(
 
 
 def _import_agent(db: Session, ctx: ImportContext, agent: BundleAgent, checked: CheckedBundle,
-                  profile_pins: dict[UUID, tuple[UUID, UUID]],
+                  profile_pins: dict[UUID, GenericProfilePin],
                   models_by_id: dict[str, ModelDefinition]) -> None:
     agent_id = _derived(ctx, "agent", agent.source_agent_id)
     key = make_custom_agent_id(agent_id)
@@ -286,9 +343,19 @@ def import_dependencies(db: Session, ctx: ImportContext, checked: CheckedBundle)
     models_by_id = index_models(list_models())  # replaced ids resolve to their entry (ALL-1708)
     for saved in checked.snapshots.values():
         _require_runtime_compatibility(saved, models_by_id)
-    profile_pins = _import_profiles(db, ctx, checked)
+    # Order revisions, not whole agents: one agent may also have a profile-bound revision.
+    remaining = []
     for agent in checked.bundle.agents:
+        validators = [rev for rev in agent.revisions if rev.source_revision_id in checked.validators]
+        if validators:
+            _import_agent(db, ctx, agent.model_copy(update={"revisions": validators}), checked, {}, models_by_id)
+        steps = [rev for rev in agent.revisions if rev.source_revision_id not in checked.validators]
+        if steps:
+            remaining.append(agent.model_copy(update={"revisions": steps}))
+    profile_pins = _import_profiles(db, ctx, checked)
+    for agent in remaining:
         _import_agent(db, ctx, agent, checked, profile_pins, models_by_id)
+    _authorize_imported_steps(db, ctx, checked, check_mappings=False)
     db.flush()
 
 
@@ -309,6 +376,7 @@ def import_flow(db: Session, ctx: ImportContext, checked: CheckedBundle) -> Impo
     source = checked.bundle.flow
     definition = FlowDefinition.model_validate(deepcopy(source.definition))
     pins = []
+    retargeted = set()
     for node in definition.nodes:
         if node.id not in checked.pins:
             continue
@@ -321,8 +389,15 @@ def import_flow(db: Session, ctx: ImportContext, checked: CheckedBundle) -> Impo
                "agent_revision_id": str(node.data.agent_revision_id)}
         ref = checked.snapshots[source_revision].output_contract.generic_profile_ref
         if ref is not None:
+            copied_id = _derived(ctx, "profile_revision", ref.profile_revision_id)
             pin["source_profile_revision_id"] = str(ref.profile_revision_id)
-            pin["profile_revision_id"] = str(_derived(ctx, "profile_revision", ref.profile_revision_id))
+            pin["profile_revision_id"] = str(copied_id)
+            if node.data.validation_attachments:
+                copied = db.get(ProfileRevision, copied_id)
+                if copied is None:
+                    raise ImportRefused("step_unavailable", "output structure revision")
+                if copied.fingerprint != ref.fingerprint:
+                    retargeted.add(node.id)
         pins.append(pin)
     resolved = resolve_flow_execution_revisions(db, definition, user_id=ctx.user_id,
                                                 active_group_ids=ctx.groups)
@@ -337,6 +412,14 @@ def import_flow(db: Session, ctx: ImportContext, checked: CheckedBundle) -> Impo
         move_layouts(definition, resolved.projection_catalogs, checked.receipts)
     except ValueError:
         raise ImportRefused("fields_need_choosing", "layout") from None
+    # Saved attachment IDs include the profile fingerprint. Retain the curator's
+    # selections using the same reconciliation as an exact revision change in Flows.
+    if retargeted:
+        try:
+            definition = reconcile_revision_attachments(
+                definition, entries_by_node=resolved.entries_by_node, retargeted_node_ids=frozenset(retargeted), db=db)
+        except FlowValidationAttachmentError:
+            raise ImportRefused("cannot_run", "validator attachment") from None
     flow_id = _derived(ctx, "flow", source.source_flow_id)
     flow = db.get(CurationFlow, flow_id)
     if flow is not None and flow.user_id != ctx.user_id:

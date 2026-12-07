@@ -41,7 +41,7 @@ from src.schemas.flows import FlowDefinition
 from src.schemas.generic_extraction_profile import GenericProfileContract
 from .test_agent_execution_revision_persistence import builder_policies, execution_db  # noqa: F401
 from .test_benchmark_flow_import_migration import run_flow_import_migration
-from .test_flow_export import profile_bound
+from .test_flow_export import evaluate, profile_bound, share
 from .test_generic_profile_persistence import profile_db  # noqa: F401
 from .test_retired_model_conversion import make_agent, make_flow, receipt, world  # noqa: F401
 
@@ -474,3 +474,276 @@ def test_a_selected_fields_layout_follows_the_copied_step(resolver, builder_poli
     assert selected["schema_fingerprint"] == current != before["schema_fingerprint"]
     assert flow_execution_revision_findings(db, copy.flow_definition, user_id=2,
                                             active_group_ids=[]) == []
+
+
+def _validator_revision(db, validator, *, groups=(), tools=(), temperature=0.0):
+    from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
+
+    template = get_agent_definition_for_package("agr.alliance", "allele_validation")
+    assert template is not None
+    original = AgentExecutionSnapshot.model_validate(head(db, validator).snapshot)
+    saved = original.model_copy(update={
+        "template_source": canonical_system_agent_key(template), "allowed_group_ids": list(groups),
+        "tool_ids": list(tools), "model_temperature": temperature,
+        "output_contract": AgentOutputContract(output_state="structured_extraction",
+            output_mode="domain", output_schema_key=template.output_schema),
+    })
+    return append_execution_revision(db, validator, saved, user_id=1,
+                                     expected_revision_id=validator.execution_revision_id)
+
+
+def _mapped_contract(db, validator=None, *, groups=()):
+    from src.lib.agent_studio.profile_mapping_service import capability_catalog
+
+    binding_id = "allele_mention_reference_validation"
+    if validator is not None:
+        binding_id += f"--custom--{validator.execution_revision_id}"
+    capability = next(cap for cap in capability_catalog(db=db, user_id=1, active_group_ids=groups)
+                      if cap.ref.binding_id == binding_id)
+    return GenericProfileContract.model_validate({
+        "name": "Records", "semantic_class": "record",
+        "fields": [{"key": key, "nullable": True, "value_schema": {"kind": "string"}}
+                   for key in ("mention", "identifier")],
+        "validator_mappings": [{"mapping_id": "validator_1", "capability_ref": capability.ref.model_dump(),
+            "capability_fingerprint": capability.fingerprint(), "inputs": {"mention": {"field_path": "attributes.mention"}},
+            "outputs": {"curie": "attributes.identifier"},
+            "policy": {"unresolved": "requires_curator_review", "blocks_readiness": True}}],
+    })
+
+
+@pytest.fixture
+def signed_import(resolver, committed_import, monkeypatch):
+    from datetime import datetime, timezone
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.lib.flow_transfer.config import FlowExportConfig
+    from src.lib.flow_transfer.signing import sign_bundle
+
+    _, _, commits = committed_import
+    key = Ed25519PrivateKey.generate()
+    export_config = FlowExportConfig(signer=key, issuer=ISSUER, bearer_client_ids=("test",))
+    monkeypatch.setattr(api, "_config", lambda: FlowImportConfig(public_key=key.public_key(), issuer=ISSUER))
+    monkeypatch.setenv("BENCHMARK_API_ENABLED", "true")
+    # The same authenticated subject has different database IDs in the two deployments.
+    curator = BenchmarkCuratorContext(subject="sub-1", auth_provider="oidc", auth_issuer=CURATOR_ISS,
+                                      db_user_id=2, active_groups=())
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[api.require_benchmark_curator] = lambda: curator
+    with TestClient(app) as client:
+        def post(bundle):
+            resolver.commit()
+            commits.clear()
+            signature = sign_bundle(bundle, config=export_config, now=datetime.now(timezone.utc))
+            return client.post("/api/v1/benchmarks/flow-imports", json={"bundle": bundle, "signature": signature})
+
+        yield post, commits
+
+
+def _mapped_finder(db, name, contract, groups=()):
+    finder = make_agent(db, name)
+    service.update_custom_agent(db, finder, expected_revision_id=finder.execution_revision_id,
+                                new_generic_profile=contract, active_group_ids=list(groups))
+    return finder
+
+
+@pytest.mark.usefixtures("builder_policies")
+def test_custom_validator_closure_import_and_history(resolver, signed_import, monkeypatch):
+    from types import SimpleNamespace
+    from src.lib.agent_studio.custom_profile_validators import build_custom_validator_agent
+    from src.lib.benchmarks.source_revisions import benchmark_source_revisions
+    from src.lib.openai_agents import langfuse_client
+    from src.lib.openai_agents.benchmark_routing import benchmark_route_plan
+    from src.lib.agent_studio.profile_conformance import ResolvedGenericProfile
+    from src.lib.domain_packs.profile_validation import compile_profile_validation
+    from src.lib.flows.validation_attachments import domain_pack_validation_registries
+    from src.schemas.agent_execution_revision import AgentExecutionReceipt, GenericProfileRevisionDraft
+
+    db = resolver
+    post, commits = signed_import
+
+    def run(checked):
+        response = post(checked.bundle.model_dump(mode="json"))
+        assert response.status_code == 200
+        return api.FlowImportOutcome.model_validate(response.json())
+
+    validator = make_agent(db, "Custom validator")
+    older = _validator_revision(db, validator)
+    contract = _mapped_contract(db, validator)
+    finder = _mapped_finder(db, "Finder", contract)
+    source = make_flow(db, [(finder, head(db, finder))])
+    importer.save_flow_definition(db, source, FlowDefinition.model_validate(source.flow_definition), active_group_ids=[])
+    [selection] = source.flow_definition["nodes"][1]["data"]["validation_attachments"]
+    assert selection["enabled"]
+    newer = _validator_revision(db, validator, temperature=0.25)
+    checked = exported(db, source)
+    assert set(checked.snapshots) == {finder.execution_revision_id, older.id}
+    first = run(checked)
+    assert (first.outcome, first.version) == ("imported", 1)
+    assert first.runnable, first.run_problem
+    curator = BenchmarkCuratorContext(subject="sub-1", auth_provider="oidc", auth_issuer=CURATOR_ISS,
+                                      db_user_id=2, active_groups=())
+    contracts = api.saved_flow_contracts(db, curator, first.flow_id)
+    [frozen_stage] = [stage for stage in contracts.stages if stage.role == "validation"]
+    assert run(checked).outcome == "unchanged" and not commits
+
+    def copied_receipt():
+        db.expire_all()
+        flow = db.get(CurationFlow, first.flow_id)
+        return AgentExecutionReceipt.model_validate(flow.flow_definition["nodes"][1]["data"]["execution_receipt"])
+
+    def verify_compilation(execution, source_revision):
+        pin = execution.output_contract.generic_profile_ref
+        row = db.get(GenericExtractionProfileRevision, pin.profile_revision_id)
+        profile = ResolvedGenericProfile(pin, GenericProfileContract.model_validate(row.contract))
+        compiled = compile_profile_validation(execution, profile,
+            domain_pack_validation_registries()["generic"].domain_pack, user_id=2, db=db)
+        assert not compiled.unavailable
+        [cap] = compiled.capabilities
+        [mapping] = profile.contract.validator_mappings
+        assert mapping.policy.blocks_readiness
+        assert mapping.capability_fingerprint == cap.fingerprint()
+        assert mapping.capability_fingerprint != contract.validator_mappings[0].capability_fingerprint
+        assert pin.fingerprint == row.fingerprint == profile.contract.fingerprint()
+        copied_id = derived_id("agent_revision", source_revision.id, export_issuer=ISSUER, importer_sub="sub-1")
+        assert mapping.capability_ref.binding_id.endswith(f"--custom--{copied_id}")
+        [binding] = compiled.registry.bindings
+        assert binding.raw["custom_validator"]["revision_id"] == str(copied_id)
+        assert binding.raw["custom_validator"]["fingerprint"] == db.get(AgentExecutionRevision, copied_id).fingerprint
+        return binding.raw["custom_validator"]
+
+    frozen = copied_receipt()
+    verify_compilation(frozen, older)
+    base = checked.snapshots[finder.execution_revision_id].output_contract.generic_profile_ref
+    service.update_custom_agent(db, finder, expected_revision_id=finder.execution_revision_id,
+        revise_generic_profile=GenericProfileRevisionDraft(base=base, contract=_mapped_contract(db, validator)))
+    definition = deepcopy(source.flow_definition)
+    definition["nodes"][1]["data"].update(agent_revision_id=str(finder.execution_revision_id),
+                                           execution_receipt=receipt(finder, head(db, finder)),
+                                           validation_attachments=[], validation_groups=[])
+    source.flow_definition = definition
+    db.flush()
+    updated = run(exported(db, source))
+    assert (updated.outcome, updated.version, updated.flow_id) == ("updated", 2, first.flow_id)
+    assert updated.runnable
+    verify_compilation(copied_receipt(), newer)
+    old_pin = verify_compilation(frozen, older)
+    # Build the validator a job frozen at version 1 would dispatch, after updating the copy.
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-not-a-credential")
+    monkeypatch.setattr(langfuse_client, "log_agent_config", lambda **kwargs: None)
+    slot = frozen_stage.route_slot
+    assert slot is not None and frozen_stage.execution_receipt is not None and frozen_stage.default_route is not None
+    with benchmark_source_revisions({slot: frozen_stage.execution_receipt}), benchmark_route_plan(
+        {slot: frozen_stage.default_route},
+    ):
+        built = build_custom_validator_agent(old_pin, SimpleNamespace(
+            user_id="2", document_id=None, authenticated_groups=[]), benchmark_slot=slot)
+    assert built.execution_receipt == frozen_stage.execution_receipt.model_dump(mode="json")
+
+
+@pytest.mark.usefixtures("builder_policies")
+def test_packaged_validator_import_preserves_capability_identity(resolver, committed_import):
+    from src.lib.config.agent_loader import canonical_system_agent_key, get_agent_definition_for_package
+
+    db = resolver
+    template = get_agent_definition_for_package("agr.alliance", "allele_validation")
+    assert template is not None
+    db.add(Agent(agent_key=canonical_system_agent_key(template), visibility="system", name=template.name,
+                 instructions="Packaged validator", model_id="gpt-6.1-sol", output_schema_key=template.output_schema))
+    db.flush()
+    contract = _mapped_contract(db)
+    finder = _mapped_finder(db, "Finder", contract)
+    source = make_flow(db, [(finder, head(db, finder))])
+    checked = exported(db, source)
+    assert not checked.validators and len(checked.bundle.agents) == 1
+    run, _, _ = committed_import
+    result = run(checked)
+    assert result.outcome == "imported" and result.runnable
+    [record] = db.scalars(sa.select(BenchmarkFlowImport)).all()
+    copied = db.get(GenericExtractionProfileRevision, UUID(record.pins[0]["profile_revision_id"]))
+    assert copied.contract == contract.model_dump(mode="json") and copied.fingerprint == contract.fingerprint()
+
+
+@pytest.mark.usefixtures("builder_policies")
+def test_shared_validator_must_be_accessible_to_exporting_curator(resolver):
+    db = resolver
+    validator = make_agent(db, "Private validator")
+    pin = _validator_revision(db, validator)
+    contract = _mapped_contract(db, validator)
+    finders = [_mapped_finder(db, name, contract) for name in ("First", "Second")]
+    flow = make_flow(db, [(agent, head(db, agent)) for agent in finders])
+    share(db, flow, *finders)
+    denied = evaluate(db, flow, user_id=2)
+    assert denied.reason == "step_unavailable" and denied.bundle is None
+    share(db, validator)
+    checked = exported(db, flow, owner=2)
+    assert len(checked.bundle.profiles) == 2
+    assert list(checked.validators) == [pin.id]
+
+
+@pytest.mark.usefixtures("builder_policies")
+@pytest.mark.parametrize("failure,expected", [
+    ("missing", (400, "invalid_bundle")),
+    ("source_fingerprint", (200, "cannot_run")),
+    ("group_denied", (200, "step_unavailable")),
+    ("tool_denied", (200, "step_unavailable")),
+    ("tool_revoked_after_import", (200, "step_unavailable")),
+])
+def test_custom_validator_import_refusal_leaves_no_dependencies(
+    resolver, signed_import, failure, expected,
+):
+    from src.models.sql.profile_validator_capability import (
+        ProfileValidatorCapability, ProfileValidatorCapabilityReference,
+    )
+
+    db = resolver
+    post, commits = signed_import
+    groups = ("FB",) if failure == "group_denied" else ()
+    validator = make_agent(db, "Private validator")
+    tools = []
+    policy = None
+    if failure in {"tool_denied", "tool_revoked_after_import"}:
+        from src.models.sql.tool_policy import ToolPolicy
+        policy = ToolPolicy(tool_key="agr_curation_query", display_name="Query", category="Test",
+                            allow_attach=True, allow_execute=True, curator_visible=True)
+        db.add(policy)
+        tools.append(policy.tool_key)
+    _validator_revision(db, validator, groups=groups, tools=tools)
+    finder = _mapped_finder(db, "Finder", _mapped_contract(db, validator, groups=groups), groups)
+    flow = make_flow(db, [(finder, head(db, finder))])
+    bundle = exported(db, flow, groups=groups).bundle.model_dump(mode="json")
+    previous_flow = None
+    if failure == "tool_revoked_after_import":
+        imported = post(bundle).json()
+        assert imported["outcome"] == "imported"
+        previous_flow = imported["flow_id"]
+    if policy is not None:
+        policy.allow_execute = False
+        db.flush()
+        assert evaluate(db, flow).reason == "step_unavailable"
+    elif failure == "missing":
+        bundle["agents"] = [agent for agent in bundle["agents"] if agent["source_agent_id"] != str(validator.id)]
+    elif failure == "source_fingerprint":
+        # A self-consistent signed profile whose pinned capability differs from the installed binding.
+        profile = bundle["profiles"][0]["revisions"][0]
+        profile["contract"]["validator_mappings"][0]["capability_fingerprint"] = "sha256:" + "0" * 64
+        profile["fingerprint"] = GenericProfileContract.model_validate(profile["contract"]).fingerprint()
+        step = next(agent for agent in bundle["agents"] if agent["source_agent_id"] == str(finder.id))["revisions"][0]
+        output = step["snapshot"]["output_contract"]
+        output["generic_profile_ref"]["fingerprint"] = profile["fingerprint"]
+        step["fingerprint"] = AgentExecutionSnapshot.model_validate(step["snapshot"]).fingerprint()
+        bundle["flow"]["definition"]["nodes"][1]["data"]["execution_receipt"].update(
+            fingerprint=step["fingerprint"], output_contract=output)
+    models = (Agent, AgentExecutionRevision, GenericExtractionProfile, GenericExtractionProfileRevision,
+              ProfileValidatorCapability, ProfileValidatorCapabilityReference, CurationFlow, BenchmarkFlowImport)
+    before = [count(db, model) for model in models]
+    response = post(bundle)
+    assert response.status_code == expected[0]
+    if response.status_code == 400:
+        assert response.json()["detail"] == {"code": expected[1]}
+    else:
+        result = response.json()
+        assert (result["outcome"], result["reason"], result["flow_id"]) == ("refused", expected[1], previous_flow)
+    assert validator.name not in response.text and str(validator.id) not in response.text
+    assert not commits
+    assert [count(db, model) for model in models] == before

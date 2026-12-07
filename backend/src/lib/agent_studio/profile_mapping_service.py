@@ -193,14 +193,15 @@ def capability_issues(capability: ReusableCapability, active_group_ids: Iterable
 
 def validate_profile_mappings(
     contract: GenericProfileContract | dict[str, Any], *, active_group_ids: Iterable[str] = (),
-    capabilities: Iterable[ReusableCapability] | None = None, user_id: int | None = None,
+    capabilities: Iterable[ReusableCapability] | None = None, user_id: int | None = None, db=None,
 ) -> list[ReusableCapability]:
     """Validate complete mappings without persisting or executing any validator."""
     profile = normalize_profile_contract(contract)
     if not profile.validator_mappings:
         return []
     groups = tuple(active_group_ids or ())
-    catalog = list(capabilities) if capabilities is not None else capability_catalog(active_group_ids=groups, user_id=user_id, references=[m.capability_ref for m in profile.validator_mappings])
+    catalog = list(capabilities) if capabilities is not None else capability_catalog(
+        active_group_ids=groups, user_id=user_id, references=[m.capability_ref for m in profile.validator_mappings], db=db)
     by_key = {capability.key(): capability for capability in catalog}
     issues, selected, writes = [], [], []
     limit = get_generic_profile_max_issues()

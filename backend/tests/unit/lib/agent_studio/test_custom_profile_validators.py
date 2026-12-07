@@ -13,6 +13,7 @@ from tests.unit.lib.agent_studio.test_profile_mappings import fixture
 
 @pytest.fixture
 def catalog(monkeypatch):
+    monkeypatch.setattr("src.lib.config.groups_loader.get_valid_group_ids", lambda: ["GROUP_A"])
     from src.lib.agent_studio import custom_agent_service, execution_revision_service
     from src.lib.config import agent_loader, schema_discovery
     from src.models.sql import database
@@ -20,10 +21,11 @@ def catalog(monkeypatch):
     base = replace(base, binding=replace(base.binding, validator_agent=ValidatorAgentRef('example', 'lookup')))
     agent = SimpleNamespace(id=uuid4(), execution_revision_id=uuid4(), agent_key='ca_example', name='My lookup')
     revision = SimpleNamespace(id=agent.execution_revision_id, agent_id=agent.id, fingerprint='sha256:' + 'a' * 64)
-    saved = SimpleNamespace(template_source='lookup', output_contract=SimpleNamespace(output_mode='domain', output_schema_key='validator_result'))
+    saved = SimpleNamespace(tool_ids=[], group_tool_policy={}, template_source='lookup', output_contract=SimpleNamespace(output_mode='domain', output_schema_key='validator_result'))
     definition = SimpleNamespace(output_schema='validator_result')
     db = MagicMock()
-    db.get.side_effect = lambda model, key: revision if key == revision.id else agent
+    db.get.return_value = agent
+    db.scalar.return_value = agent.id
     monkeypatch.setattr(database, 'SessionLocal', lambda: MagicMock(__enter__=lambda _: db, __exit__=lambda *_: None))
     visible = MagicMock(return_value=[agent])
     authorize = MagicMock(return_value=(revision, saved))

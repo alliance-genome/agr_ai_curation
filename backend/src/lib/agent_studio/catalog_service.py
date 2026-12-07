@@ -2592,6 +2592,20 @@ class SavedToolUnavailable(ValueError):
     """Current tool policy denies execution of a tool in the saved revision."""
 
 
+def authorized_revision_tool_ids(db, saved, active_group_ids: list[str] | None) -> list[str]:
+    """Apply the pinned execution path's group selection and current database tool policy."""
+    from sqlalchemy import select
+    from src.models.sql.tool_policy import ToolPolicy
+
+    selected = resolve_group_tool_policy(saved.tool_ids, saved.group_tool_policy, active_group_ids).tool_ids
+    if selected:
+        executable = db.scalars(select(ToolPolicy.tool_key).where(
+            ToolPolicy.tool_key.in_(selected), ToolPolicy.allow_execute.is_(True)))
+        if set(selected).difference(executable):
+            raise SavedToolUnavailable("A saved tool is no longer available for execution")
+    return selected
+
+
 def _get_db_agent_row(agent_id: str, kwargs: Dict[str, Any]) -> Optional[Any]:
     """Look up an active agent row by key from the unified agents table."""
     from sqlalchemy.exc import OperationalError, TimeoutError as DatabaseTimeoutError
@@ -2670,7 +2684,6 @@ def _get_pinned_agent_by_id(agent_id: str, *, _benchmark_slot: str | None = None
     from uuid import UUID
     from sqlalchemy import select
     from src.models.sql.agent import Agent as DBAgent
-    from src.models.sql.tool_policy import ToolPolicy
     from src.models.sql.database import SessionLocal
     from src.lib.agent_studio.execution_revision_service import get_execution_revision
     from src.schemas.agent_execution_revision import AgentExecutionReceipt
@@ -2704,17 +2717,7 @@ def _get_pinned_agent_by_id(agent_id: str, *, _benchmark_slot: str | None = None
         )
         if expected_receipt is not None and AgentExecutionReceipt.model_validate(expected_receipt) != receipt:
             raise ValueError("Executable agent receipt does not match the authorized revision")
-        selected_tools = resolve_group_tool_policy(
-            saved.tool_ids, saved.group_tool_policy,
-            kwargs.get("authenticated_groups"),
-        ).tool_ids
-        if selected_tools:
-            policies = db.execute(
-                select(ToolPolicy).where(ToolPolicy.tool_key.in_(selected_tools))
-            ).scalars().all()
-            executable = {policy.tool_key for policy in policies if policy.allow_execute}
-            if set(selected_tools) - executable:
-                raise SavedToolUnavailable("A saved tool is no longer available for execution")
+        authorized_revision_tool_ids(db, saved, kwargs.get("authenticated_groups"))
         resolved_profile = None
         if saved.output_contract.generic_profile_ref is not None:
             from src.lib.agent_studio.execution_revision_service import get_execution_profile_revision

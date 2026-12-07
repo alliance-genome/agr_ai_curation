@@ -60,12 +60,12 @@ def custom_node(node_id: str, *, agent_id: UUID, agent_key: str, revision_id: UU
 
 
 def make_bundle(*, with_agent: bool = True, with_profile: bool = False,
-                flow_id: UUID | None = None) -> dict:
+                flow_id: UUID | None = None, profile_contract: dict | None = None) -> dict:
     nodes, edges, agents, profiles = [task_node()], [], [], []
     if with_agent:
         contract = {"output_state": "none"}
         if with_profile:
-            parsed = normalize_profile_contract(PROFILE_CONTRACT)
+            parsed = normalize_profile_contract(PROFILE_CONTRACT if profile_contract is None else profile_contract)
             profile_id, profile_revision_id = uuid4(), uuid4()
             contract = {
                 "output_state": "structured_extraction", "output_mode": "profile_bound_generic",
