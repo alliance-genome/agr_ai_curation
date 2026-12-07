@@ -206,6 +206,10 @@ class _FakeDocumentSourceProvider:
         _ = artifact
         return (0,)
 
+    def validate_markdown(self, markdown: str) -> list[str]:
+        _ = markdown
+        return []
+
 
 @pytest.mark.asyncio
 async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
@@ -389,7 +393,6 @@ async def test_upload_intake_ready_provider_markdown_runs_generic_ingestion(
         "update_document_status_detailed",
         lambda *_args, **_kwargs: pytest.fail("document status should not fail-sync on success"),
     )
-    monkeypatch.setattr(ingestion_module, "_validate_provider_markdown", lambda _markdown: [])
     monkeypatch.setattr(ingestion_module, "_require_owned_document", _require_owned_document)
     monkeypatch.setattr(ingestion_module, "_save_source_markdown", _save_source_markdown)
     monkeypatch.setattr(ingestion_module, "_save_processed_json", _save_processed_json)

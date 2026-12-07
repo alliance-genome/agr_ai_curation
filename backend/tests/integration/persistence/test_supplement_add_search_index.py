@@ -180,6 +180,9 @@ class _Provider:
     async def download_artifact(self, artifact_id, *, request_bearer_token, max_bytes):
         return self.payloads[artifact_id]
 
+    def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+        return ()
+
 
 def _artifact(artifact_id, role, artifact_format, *, md5sum, **metadata) -> SourceArtifact:
     return SourceArtifact(

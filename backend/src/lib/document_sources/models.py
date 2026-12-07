@@ -83,6 +83,24 @@ class DocumentSourceUploadRejected(DocumentSourceError):
         self.can_retry_local_only = can_retry_local_only
 
 
+class DocumentSourceIngestionError(DocumentSourceError):
+    """Raised when provider-backed Markdown cannot be ingested safely."""
+
+
+class DocumentSourceMarkdownValidationError(DocumentSourceIngestionError):
+    """Raised when provider-backed Markdown content fails validation."""
+
+
+class DocumentSourceMarkdownValidatorUnavailable(DocumentSourceError):
+    """Raised when a provider's Markdown validator is missing or fails operationally.
+
+    Distinct from ``DocumentSourceMarkdownValidationError`` (and not a subclass
+    of ``DocumentSourceIngestionError``) so callers route missing or broken
+    validator dependencies to operational failure reporting instead of telling
+    curators their file is corrupt.
+    """
+
+
 class SourceAccessScope(str, Enum):
     """Who may import a provider artifact.
 
@@ -345,6 +363,17 @@ class DocumentSourceProvider(Protocol):
         """Whether this original's converted text starts with exactly one top-level title.
 
         When true the file checks require exactly one top-level title.
+        """
+        raise NotImplementedError
+
+    def validate_markdown(self, markdown: str) -> Sequence[str]:
+        """Validate provider-converted Markdown and return non-blocking warnings.
+
+        Raise ``DocumentSourceMarkdownValidationError`` when the Markdown
+        content itself fails provider validation and should be refused. Raise
+        ``DocumentSourceMarkdownValidatorUnavailable`` when the provider's
+        validator dependency is missing or fails operationally so callers do
+        not misclassify a broken validator as corrupt file content.
         """
         raise NotImplementedError
 

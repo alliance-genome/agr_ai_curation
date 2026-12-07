@@ -12,11 +12,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from uuid import UUID
 
 from src.lib.document_files.service import main_file_id, mark_file_failed, mark_file_pending
-from src.lib.document_sources.models import DocumentSourceError
+from src.lib.document_sources.models import (
+    DocumentSourceIngestionError,
+    DocumentSourceMarkdownValidationError,
+    DocumentSourceMarkdownValidatorUnavailable,
+    DocumentSourceProvider,
+)
 from src.lib.document_sources.figure_metadata import (
     apply_provider_figure_page_provenance,
     render_provider_figure_metadata_appendix,
@@ -40,19 +45,19 @@ from src.models.strategy import ChunkingStrategy
 logger = logging.getLogger(__name__)
 
 
-# These provider schema findings describe recoverable document structure. The
-# modern Markdown parser can still produce useful pipeline elements, so retain
-# the diagnostics without rejecting the entire document. Unknown/future
-# validator errors remain blocking by default.
-_NON_BLOCKING_PROVIDER_MARKDOWN_RULES = frozenset({"S01", "S02", "S07"})
+MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE = "Markdown validation is temporarily unavailable"
 
 
-class DocumentSourceIngestionError(DocumentSourceError):
-    """Raised when provider-backed Markdown cannot be ingested safely."""
-
-
-class DocumentSourceMarkdownValidationError(DocumentSourceIngestionError):
-    """Raised when provider-backed Markdown fails validation."""
+def _sanitized_validator_unavailable(
+    message: str,
+) -> DocumentSourceMarkdownValidatorUnavailable:
+    """Build a chain-free operational error so raw validator text never leaks."""
+    try:
+        raise DocumentSourceMarkdownValidatorUnavailable(message) from None
+    except DocumentSourceMarkdownValidatorUnavailable as sanitized:
+        sanitized.__context__ = None
+        sanitized.__cause__ = None
+        return sanitized
 
 
 class _DocumentHierarchyError(RuntimeError):
@@ -197,6 +202,7 @@ def provider_markdown_to_pipeline_elements(
     markdown: str,
     provider_figure_metadata: tuple[Mapping[str, Any], ...] = (),
     *,
+    provider: DocumentSourceProvider,
     page_provenance: MergedPageProvenance | bytes | str | None = None,
     expected_pdf_sha256: str | None = None,
     context_id: str | None = None,
@@ -207,7 +213,7 @@ def provider_markdown_to_pipeline_elements(
     storage or indexing side effects.
     """
 
-    warnings = _validate_provider_markdown(markdown)
+    warnings = _validate_provider_markdown(provider, markdown)
     resolved_provenance = resolve_provider_page_provenance(
         page_provenance,
         markdown=markdown,
@@ -248,6 +254,7 @@ async def ingest_provider_markdown_document(
     request: ProviderMarkdownIngestionRequest,
     *,
     weaviate_client: Any,
+    provider: DocumentSourceProvider,
 ) -> ProviderMarkdownIngestionResult:
     """Validate and ingest provider Markdown without invoking PDFX."""
 
@@ -289,6 +296,7 @@ async def ingest_provider_markdown_document(
                 provider_markdown_to_pipeline_elements,
                 markdown,
                 request.provider_figure_metadata,
+                provider=provider,
                 page_provenance=request.page_provenance_raw,
                 expected_pdf_sha256=request.expected_pdf_sha256,
                 context_id=document_id,
@@ -299,6 +307,7 @@ async def ingest_provider_markdown_document(
                 provider_markdown_to_pipeline_elements,
                 markdown,
                 request.provider_figure_metadata,
+                provider=provider,
                 log_id=document_id,
             )
         stages_completed.append(ProcessingStage.PARSING)
@@ -374,7 +383,10 @@ async def ingest_provider_markdown_document(
             status="failed",
             error_message=_safe_error_message(exc),
         )
-        if isinstance(exc, DocumentSourceIngestionError):
+        if isinstance(
+            exc,
+            (DocumentSourceIngestionError, DocumentSourceMarkdownValidatorUnavailable),
+        ):
             raise
         raise DocumentSourceIngestionError("Provider Markdown ingestion failed") from exc
 
@@ -592,41 +604,40 @@ async def finalize_new_paper(
     )
 
 
-def _validate_provider_markdown(markdown: str) -> list[str]:
+def _validate_provider_markdown(
+    provider: DocumentSourceProvider,
+    markdown: str,
+) -> list[str]:
+    unavailable: DocumentSourceMarkdownValidatorUnavailable | None = None
+    materialized: list[str] = []
     try:
-        from agr_abc_document_parsers import validate_markdown
-    except ModuleNotFoundError as exc:  # pragma: no cover - environment guard
-        raise DocumentSourceMarkdownValidationError(
-            "Markdown validator package is unavailable"
-        ) from exc
-
-    result = validate_markdown(markdown)
-    errors = getattr(result, "errors", None) or []
-    non_blocking_errors = [
-        error
-        for error in errors
-        if str(getattr(error, "rule_id", "")).strip()
-        in _NON_BLOCKING_PROVIDER_MARKDOWN_RULES
-    ]
-    blocking_errors = [error for error in errors if error not in non_blocking_errors]
-    if blocking_errors:
-        diagnostics = "; ".join(
-            _validation_issue_message(error) for error in blocking_errors
+        warnings = provider.validate_markdown(markdown)
+        if not isinstance(warnings, Sequence) or isinstance(
+            warnings, (str, bytes, bytearray)
+        ):
+            raise TypeError(
+                "Provider Markdown validator must return a sequence of warning strings"
+            )
+        materialized = []
+        for warning in warnings:
+            if not isinstance(warning, str):
+                raise TypeError(
+                    "Provider Markdown validator warnings must be strings"
+                )
+            materialized.append(warning)
+    except DocumentSourceMarkdownValidationError:
+        raise
+    except DocumentSourceMarkdownValidatorUnavailable:
+        unavailable = _sanitized_validator_unavailable(
+            "Provider Markdown validator is unavailable"
         )
-        raise DocumentSourceMarkdownValidationError(
-            f"Provider Markdown failed schema validation: {diagnostics}"
+    except Exception as exc:
+        unavailable = _sanitized_validator_unavailable(
+            f"Provider Markdown validator failed unexpectedly ({type(exc).__name__})"
         )
-    warnings = getattr(result, "warnings", None) or []
-    diagnostics = [
-        _validation_issue_message(issue)
-        for issue in [*non_blocking_errors, *warnings]
-    ]
-    if non_blocking_errors:
-        logger.warning(
-            "Provider Markdown has recoverable schema findings: %s",
-            "; ".join(diagnostics),
-        )
-    return diagnostics
+    if unavailable is not None:
+        raise unavailable
+    return materialized
 
 
 _IMAGE_ASSET_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
@@ -741,20 +752,6 @@ def _prepare_element_markdown_with_source_offsets(
     # need padding.
     line_offsets = base_offsets + [None] * (total_lines - len(base_offsets))
     return element_markdown, line_offsets
-
-
-def _validation_issue_message(issue: object) -> str:
-    rule_id = getattr(issue, "rule_id", None)
-    message = getattr(issue, "message", None)
-    line = getattr(issue, "line", None)
-    parts = []
-    if rule_id:
-        parts.append(str(rule_id))
-    if line:
-        parts.append(f"line {line}")
-    if message:
-        parts.append(str(message))
-    return ": ".join(parts) if parts else str(issue)
 
 
 def _require_ingestable_provenance(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1090,6 +1087,8 @@ def _require_positive_int(field_name: str, value: int) -> int:
 def _safe_error_message(exc: Exception) -> str:
     if isinstance(exc, DocumentSourceMarkdownValidationError):
         return str(exc)
+    if isinstance(exc, DocumentSourceMarkdownValidatorUnavailable):
+        return MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
     if isinstance(exc, DocumentSourceIngestionError):
         return str(exc)
     return "Provider Markdown ingestion failed"

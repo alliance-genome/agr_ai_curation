@@ -3748,3 +3748,141 @@ async def test_resolve_reference_keeps_4xx_as_generic_document_source_error() ->
     with pytest.raises(DocumentSourceError, match="ABC Literature reference lookup failed") as caught:
         await provider.resolve_reference("AGRKB:101")
     assert not isinstance(caught.value, DocumentSourceUnavailable)
+
+
+def test_validate_markdown_accepts_abc_s01_s02_s07_findings_as_warnings(caplog) -> None:
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    with caplog.at_level("WARNING", logger="agr_ai_curation_alliance.document_sources.abc_literature"):
+        warnings = provider.validate_markdown(
+            "## Methods\n\nText.\n\n# First title\n\n# Second title\n\n"
+            "| allele | source |\n| a1 | paper |\n"
+        )
+
+    assert any(message.startswith("S01:") for message in warnings)
+    assert any(message.startswith("S02:") for message in warnings)
+    assert any(message.startswith("S07:") for message in warnings)
+    assert caplog.records
+    assert all(getattr(record, "sentry_skip_event", False) for record in caplog.records)
+
+
+def test_validate_markdown_rejects_blocking_abc_rule_as_validation_error(monkeypatch) -> None:
+    import agr_abc_document_parsers
+    from types import SimpleNamespace
+    from src.lib.document_sources.models import (
+        DocumentSourceIngestionError,
+        DocumentSourceMarkdownValidationError,
+    )
+
+    unknown_issue = SimpleNamespace(
+        rule_id="S99",
+        line=12,
+        message="Unsafe future structural condition",
+    )
+    monkeypatch.setattr(
+        agr_abc_document_parsers,
+        "validate_markdown",
+        lambda _markdown: SimpleNamespace(errors=[unknown_issue], warnings=[]),
+    )
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    with pytest.raises(
+        DocumentSourceMarkdownValidationError,
+        match="S99: line 12: Unsafe future structural condition",
+    ) as caught:
+        provider.validate_markdown("# Title\n")
+    assert isinstance(caught.value, DocumentSourceIngestionError)
+
+
+def test_validate_markdown_missing_package_raises_validator_unavailable(monkeypatch) -> None:
+    import builtins
+    from src.lib.document_sources.models import (
+        DocumentSourceIngestionError,
+        DocumentSourceMarkdownValidationError,
+        DocumentSourceMarkdownValidatorUnavailable,
+    )
+
+    real_import = builtins.__import__
+
+    def _missing_parser(name, *args, **kwargs):
+        if name == "agr_abc_document_parsers":
+            raise ModuleNotFoundError("No module named 'agr_abc_document_parsers'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_parser)
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as caught:
+        provider.validate_markdown("# Title\n")
+
+    assert not isinstance(caught.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(caught.value, DocumentSourceIngestionError)
+    assert "ModuleNotFoundError" in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+def test_validate_markdown_runtime_crash_raises_chain_free_validator_unavailable(monkeypatch) -> None:
+    import agr_abc_document_parsers
+    from src.lib.document_sources.models import (
+        DocumentSourceIngestionError,
+        DocumentSourceMarkdownValidationError,
+        DocumentSourceMarkdownValidatorUnavailable,
+    )
+
+    monkeypatch.setattr(
+        agr_abc_document_parsers,
+        "validate_markdown",
+        lambda _markdown: (_ for _ in ()).throw(
+            RuntimeError("raw unpublished manuscript text")
+        ),
+    )
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as caught:
+        provider.validate_markdown("# Title\n")
+
+    assert not isinstance(caught.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(caught.value, DocumentSourceIngestionError)
+    assert "RuntimeError" in str(caught.value)
+    assert "raw unpublished manuscript text" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "malformed_factory",
+    [
+        lambda: None,
+        lambda: __import__("types").SimpleNamespace(errors=None, warnings=[]),
+        lambda: __import__("types").SimpleNamespace(errors=[], warnings=None),
+        lambda: __import__("types").SimpleNamespace(errors="bad", warnings=[]),
+        lambda: __import__("types").SimpleNamespace(errors=[None], warnings=[]),
+        lambda: __import__("types").SimpleNamespace(errors=[], warnings=[None]),
+    ],
+)
+def test_validate_markdown_malformed_parser_result_raises_validator_unavailable(
+    monkeypatch,
+    malformed_factory,
+) -> None:
+    import agr_abc_document_parsers
+    from src.lib.document_sources.models import (
+        DocumentSourceIngestionError,
+        DocumentSourceMarkdownValidationError,
+        DocumentSourceMarkdownValidatorUnavailable,
+    )
+
+    monkeypatch.setattr(
+        agr_abc_document_parsers,
+        "validate_markdown",
+        lambda _markdown: malformed_factory(),
+    )
+    provider = provider_from_fake(FakeABCLiteratureClient())
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as caught:
+        provider.validate_markdown("# Title\n")
+
+    assert not isinstance(caught.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(caught.value, DocumentSourceIngestionError)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None

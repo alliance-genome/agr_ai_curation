@@ -3520,3 +3520,77 @@ async def test_undo_deleted_paper_reports_sanitized_file_cleanup_error_without_m
         if record.levelno >= logging.ERROR and not getattr(record, "sentry_skip_event", False)
     ]
     assert promotable_errors == []
+
+
+@pytest.mark.asyncio
+async def test_supplement_add_uses_custom_provider_markdown_policy_without_abc_validator(
+    monkeypatch, storage
+):
+    """Caller 2: supplement addition routes validation through provider.validate_markdown."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidationError
+
+    _, provider = _provider(ROWS, GOOD)
+    validated: list[str] = []
+
+    def _reject_custom(markdown: str) -> list[str]:
+        validated.append(markdown)
+        raise DocumentSourceMarkdownValidationError("CUSTOM-E1: rejected by custom provider")
+
+    monkeypatch.setattr(provider, "validate_markdown", _reject_custom)
+    _paper_lookup(monkeypatch)
+
+    result = await _add(provider, [_chosen(20)])
+
+    assert len(validated) == 1
+    assert _by_id(result)["20"].outcome == "left_out"
+    assert _by_id(result)["20"].reason_code is FileReason.MARKDOWN_INVALID
+    assert storage.inserted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_supplement_add_job_routes_validator_unavailable_to_operational_failure(
+    monkeypatch, storage, report_fails: bool
+):
+    """Caller 2: missing/broken validator fails job operationally (add_failed + Sentry), not markdown_invalid."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidatorUnavailable
+
+    _, provider = _provider(ROWS, GOOD)
+    monkeypatch.setattr(
+        provider,
+        "validate_markdown",
+        Mock(
+            side_effect=DocumentSourceMarkdownValidatorUnavailable(
+                "ABC Markdown validator package is unavailable (ModuleNotFoundError)"
+            )
+        ),
+    )
+    _paper_lookup(monkeypatch)
+    monkeypatch.setattr(
+        "src.lib.document_sources.registry.get_configured_document_source_provider",
+        lambda: provider,
+    )
+    monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **_kwargs: object())
+    monkeypatch.setattr("src.lib.pdf_jobs.service.is_cancel_requested", lambda **_: False)
+    monkeypatch.setattr("src.lib.pdf_jobs.service.update_progress", lambda **_: None)
+    completed: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    monkeypatch.setattr("src.lib.pdf_jobs.service.mark_completed", lambda **kwargs: completed.append(kwargs))
+    monkeypatch.setattr("src.lib.pdf_jobs.service.mark_failed", lambda **kwargs: failed.append(kwargs))
+    report = Mock(side_effect=RuntimeError("sentry down") if report_fails else None)
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", report)
+
+    await supplement_add.run_supplement_add_job(_job_request())
+
+    assert completed == []
+    assert len(failed) == 1
+    assert failed[0]["stage"] == "failed"
+    assert failed[0]["metadata"] == {"error_code": "add_failed"}
+    assert FileReason.MARKDOWN_INVALID.value not in str(failed[0])
+    assert storage.inserted == []
+    report.assert_called_once()
+    assert report.call_args.kwargs["component"] == "document_files"
+    assert report.call_args.kwargs["operation"] == "supplement_add_failed"
+    assert report.call_args.kwargs["context"] == {
+        "exception_type": "DocumentSourceMarkdownValidatorUnavailable"
+    }

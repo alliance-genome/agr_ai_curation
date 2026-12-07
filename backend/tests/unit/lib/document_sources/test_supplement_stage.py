@@ -3231,3 +3231,98 @@ async def test_production_outcomes_completed_gates_listing_outage_on_persisted_s
 
     assert len(captured_outcomes) == 1
     assert await captured_outcomes[0].completed() is expected_reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_supplement_stage_routes_validator_unavailable_to_stage_failure_and_sentry(
+    monkeypatch,
+    tmp_path,
+    report_fails: bool,
+) -> None:
+    """Caller 2 (wait stage): validator outage must fail the stage and report to Sentry, never complete."""
+    from src.lib.document_sources import file_listing_service, supplement_add
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidatorUnavailable
+    from tests.unit.lib.document_sources.test_file_listing import _Store
+
+    abc = _HttpAbc(
+        ids=(20,),
+        extension="xlsx",
+        converts_at=lambda _poll: None,
+        fails=lambda *_args: False,
+    )
+    abc.converted = [20]
+    store = _Store()
+    _install_fake_add_storage(monkeypatch, store, tmp_path)
+    provider = abc.provider()
+    monkeypatch.setattr(
+        provider,
+        "validate_markdown",
+        lambda _md: (_ for _ in ()).throw(
+            DocumentSourceMarkdownValidatorUnavailable("ABC validator missing")
+        ),
+    )
+
+    progress_updates: list[dict] = []
+    monkeypatch.setattr(stage.pdf_job_service, "is_cancel_requested", lambda **_k: False)
+    monkeypatch.setattr(
+        stage.pdf_job_service,
+        "get_job_by_id",
+        lambda **_k: SimpleNamespace(status="running", cancel_requested=False),
+    )
+    monkeypatch.setattr(
+        stage.pdf_job_service,
+        "update_progress",
+        lambda **kwargs: progress_updates.append(kwargs),
+    )
+
+    report_calls: list[dict] = []
+
+    def _report(exc, **kwargs):
+        report_calls.append({"exc": exc, **kwargs})
+        if report_fails:
+            raise RuntimeError("sentry down")
+        return True
+
+    monkeypatch.setattr(stage, "report_runtime_exception", _report)
+
+    outcomes = _Outcomes()
+    plan = SupplementPlan(
+        chosen=(_chosen("20", converted_md5=GOOD_TABLE_MD5),),
+        request_context=_context(),
+        login_expires_at=None,
+        owner_user_id=7,
+    )
+
+    async def _run() -> None:
+        await stage.run_supplement_stage(
+            job_id=JOB_ID,
+            document_id=DOCUMENT_ID,
+            owner_user_id=7,
+            plan=plan,
+            conversion_requested=False,
+            last_answer=None,
+            main_ready_at=0.0,
+            provider=provider,
+            weaviate_client=object(),
+            outcomes=outcomes,
+            list_files=file_listing_service.list_files_for_paper,
+            list_files_from_artifacts=file_listing_service.list_files_for_paper_from_artifacts,
+            add_files=supplement_add.add_files_to_paper_with_listing,
+        )
+
+    task = stage.start_supplement_stage(job_id=JOB_ID, run=_run, outcomes=outcomes)
+    await task
+
+    assert outcomes.ended == [f"failed: {stage.SUPPLEMENT_STAGE_FAILED_MESSAGE}"]
+    assert progress_updates
+    last_entries = progress_updates[-1]["metadata"]["supplements"]
+    assert last_entries[0]["reason_code"] == FileReason.SUPPLEMENT_STAGE_FAILED.value
+    assert last_entries[0]["reason_code"] != FileReason.SOURCE_UNAVAILABLE.value
+    assert last_entries[0]["reason_code"] != FileReason.MARKDOWN_INVALID.value
+    assert len(report_calls) == 1
+    assert report_calls[0]["component"] == "document_sources"
+    assert report_calls[0]["operation"] == "supplement_stage"
+    assert report_calls[0]["tags"] == {
+        "failure_type": "DocumentSourceMarkdownValidatorUnavailable"
+    }

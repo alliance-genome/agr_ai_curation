@@ -266,7 +266,8 @@ def _search_index(monkeypatch):
     )
 
 
-async def _main_ingestion(request, *, weaviate_client):
+async def _main_ingestion(request, *, weaviate_client, provider=None):
+    _ = (weaviate_client, provider)
     """Stands in for the main paper's Markdown ingestion (hierarchy model and vector storage):
     writes the rows the real ingestion leaves: the main file's piece range (three made-up
     pieces), the file ready and the paper completed."""
@@ -290,8 +291,8 @@ async def _import_with_a_chosen_supplement(abc: _Abc, subject: str, monkeypatch,
         "src.lib.document_sources.access.get_groups_for_provider_groups", lambda groups: ["WB"],
     )
 
-    async def _ingest(request, *, weaviate_client):
-        result = await _main_ingestion(request, weaviate_client=weaviate_client)
+    async def _ingest(request, *, weaviate_client, provider=None):
+        result = await _main_ingestion(request, weaviate_client=weaviate_client, provider=provider)
         abc.main_ready = True  # every later ABC request comes from the supplement stage
         return result
 

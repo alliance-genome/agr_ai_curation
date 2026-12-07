@@ -13,6 +13,8 @@ import pytest
 from src.lib.document_sources.ingestion import (
     DocumentSourceIngestionError,
     DocumentSourceMarkdownValidationError,
+    DocumentSourceMarkdownValidatorUnavailable,
+    MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE,
     ProviderMarkdownIngestionRequest,
     ingest_provider_markdown_document,
 )
@@ -32,36 +34,114 @@ from src.models.pipeline import ProcessingStage
 from src.models.strategy import ChunkingStrategy
 
 
-def test_provider_markdown_structural_findings_are_non_blocking_warnings() -> None:
-    warnings = ingestion._validate_provider_markdown(
-        "## Methods\n\nText.\n\n# First title\n\n# Second title\n\n"
-        "| allele | source |\n| a1 | paper |\n"
+class _FakeMarkdownProvider:
+    """Neutral document-source provider test double for Markdown validation."""
+
+    provider_id = "example_source"
+
+    def __init__(self, validate_fn=None):
+        self._validate_fn = validate_fn
+        self.validated: list[str] = []
+
+    def validate_markdown(self, markdown: str):
+        self.validated.append(markdown)
+        if self._validate_fn is not None:
+            return self._validate_fn(markdown)
+        return ()
+
+
+def test_provider_markdown_validation_delegates_to_provider_policy() -> None:
+    provider = _FakeMarkdownProvider(
+        validate_fn=lambda _md: ("CUSTOM-W1: advisory note",)
     )
 
-    assert any(message.startswith("S01:") for message in warnings)
-    assert any(message.startswith("S02:") for message in warnings)
-    assert any(message.startswith("S07:") for message in warnings)
-
-
-def test_provider_markdown_unknown_validation_error_remains_blocking(monkeypatch) -> None:
-    import agr_abc_document_parsers
-
-    unknown_issue = SimpleNamespace(
-        rule_id="S99",
-        line=12,
-        message="Unsafe future structural condition",
+    elements, warnings = ingestion.provider_markdown_to_pipeline_elements(
+        "# Title\n\nBody text.\n",
+        provider=provider,
     )
-    monkeypatch.setattr(
-        agr_abc_document_parsers,
-        "validate_markdown",
-        lambda _markdown: SimpleNamespace(errors=[unknown_issue], warnings=[]),
+
+    assert provider.validated == ["# Title\n\nBody text.\n"]
+    assert warnings == ["CUSTOM-W1: advisory note"]
+    assert elements
+
+
+def test_provider_markdown_content_error_propagates_as_validation_error() -> None:
+    provider = _FakeMarkdownProvider(
+        validate_fn=lambda _md: (_ for _ in ()).throw(
+            DocumentSourceMarkdownValidationError("CUSTOM-E1: invalid syntax")
+        )
     )
 
     with pytest.raises(
         DocumentSourceMarkdownValidationError,
-        match="S99: line 12: Unsafe future structural condition",
+        match="CUSTOM-E1: invalid syntax",
     ):
-        ingestion._validate_provider_markdown("# Title\n")
+        ingestion.provider_markdown_to_pipeline_elements(
+            "# Title\n",
+            provider=provider,
+        )
+
+
+def test_provider_markdown_validator_crash_raises_chain_free_unavailable_error() -> None:
+    provider = _FakeMarkdownProvider(
+        validate_fn=lambda _md: (_ for _ in ()).throw(
+            RuntimeError("sensitive raw manuscript snippet")
+        )
+    )
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as exc_info:
+        ingestion.provider_markdown_to_pipeline_elements(
+            "# Title\n",
+            provider=provider,
+        )
+
+    assert not isinstance(exc_info.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(exc_info.value, DocumentSourceIngestionError)
+    assert "RuntimeError" in str(exc_info.value)
+    assert "sensitive raw manuscript snippet" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+
+
+def test_provider_markdown_validator_unavailable_is_sanitized_at_core_boundary() -> None:
+    def _raise_chained(_md: str):
+        raise DocumentSourceMarkdownValidatorUnavailable(
+            "secret provider diagnostic text"
+        ) from RuntimeError("secret dependency exception text")
+
+    provider = _FakeMarkdownProvider(validate_fn=_raise_chained)
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as exc_info:
+        ingestion.provider_markdown_to_pipeline_elements("# Title\n", provider=provider)
+
+    assert "secret provider diagnostic text" not in str(exc_info.value)
+    assert "secret dependency exception text" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "bad_return",
+    [
+        lambda _md: None,
+        lambda _md: "bare warning string",
+        lambda _md: b"bytes warning",
+        lambda _md: ["valid warning", None],
+        lambda _md: (item for item in (_ for _ in ()).throw(RuntimeError("iter boom"))),
+    ],
+)
+def test_provider_markdown_malformed_warning_return_raises_validator_unavailable(
+    bad_return,
+) -> None:
+    provider = _FakeMarkdownProvider(validate_fn=bad_return)
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as exc_info:
+        ingestion.provider_markdown_to_pipeline_elements("# Title\n", provider=provider)
+
+    assert not isinstance(exc_info.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(exc_info.value, DocumentSourceIngestionError)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
 
 
 def _source_provenance(*, markdown="# Results\n\nText.\n", **overrides):
@@ -123,6 +203,7 @@ async def test_ingestion_rejects_missing_or_inconsistent_artifact_identity(monke
                 markdown="# Results\n\nText.\n", source_provenance=_source_provenance(**overrides),
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
     owned.assert_not_awaited()
 
@@ -389,6 +470,7 @@ async def test_ingest_provider_markdown_document_runs_pipeline(monkeypatch):
             ),
         ),
         weaviate_client=object(),
+        provider=_FakeMarkdownProvider(),
     )
 
     assert result.processing_result.success is True
@@ -438,6 +520,7 @@ async def test_ingest_provider_markdown_document_requires_access_scope(monkeypat
                 source_provenance=_source_provenance(access_scope=None),
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
 
     status_mock.assert_not_awaited()
@@ -462,6 +545,7 @@ async def test_ingest_provider_markdown_document_rejects_unknown_access_scope(
                 source_provenance=_source_provenance(access_scope=access_scope),
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
 
     status_mock.assert_not_awaited()
@@ -771,6 +855,7 @@ async def test_ingest_provider_markdown_document_indexes_provider_figure_metadat
             provider_figure_metadata=(provider_metadata,),
         ),
         weaviate_client=object(),
+        provider=_FakeMarkdownProvider(),
     )
 
     assert result.processing_result.success is True
@@ -891,6 +976,7 @@ async def test_ingest_provider_markdown_document_requires_restricted_group_ids(m
                 source_provenance=_source_provenance(access_group_ids=[]),
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
 
     status_mock.assert_not_awaited()
@@ -902,12 +988,10 @@ async def test_ingest_provider_markdown_document_marks_validation_failure(monkey
     monkeypatch.setattr(ingestion, "_sync_sql_document_status", status_mock)
     monkeypatch.setattr(ingestion, "_require_owned_document", AsyncMock())
     steps = _patch_file_steps(monkeypatch)
-    monkeypatch.setattr(
-        ingestion,
-        "_validate_provider_markdown",
-        lambda _markdown: (_ for _ in ()).throw(
+    provider = _FakeMarkdownProvider(
+        validate_fn=lambda _markdown: (_ for _ in ()).throw(
             DocumentSourceMarkdownValidationError("bad markdown")
-        ),
+        )
     )
 
     with pytest.raises(DocumentSourceMarkdownValidationError, match="bad markdown"):
@@ -920,6 +1004,7 @@ async def test_ingest_provider_markdown_document_marks_validation_failure(monkey
                 source_provenance=_source_provenance(),
             ),
             weaviate_client=object(),
+            provider=provider,
         )
 
     assert status_mock.await_args_list[-1].kwargs == {
@@ -929,6 +1014,46 @@ async def test_ingest_provider_markdown_document_marks_validation_failure(monkey
         "error_message": "bad markdown",
     }
     steps.failed.assert_called_once_with(FILE_ID, error_message="bad markdown")
+
+
+@pytest.mark.asyncio
+async def test_ingest_provider_markdown_document_propagates_validator_unavailable(monkeypatch):
+    status_mock = AsyncMock()
+    monkeypatch.setattr(ingestion, "_sync_sql_document_status", status_mock)
+    monkeypatch.setattr(ingestion, "_require_owned_document", AsyncMock())
+    steps = _patch_file_steps(monkeypatch)
+    provider = _FakeMarkdownProvider(
+        validate_fn=lambda _markdown: (_ for _ in ()).throw(
+            DocumentSourceMarkdownValidatorUnavailable(
+                "Provider Markdown validator package is unavailable"
+            )
+        )
+    )
+
+    with pytest.raises(DocumentSourceMarkdownValidatorUnavailable) as exc_info:
+        await ingest_provider_markdown_document(
+            ProviderMarkdownIngestionRequest(
+                document_id="doc-1",
+                user_id="user-1",
+                document_owner_user_id=42,
+                markdown="# Results\n\nText.\n",
+                source_provenance=_source_provenance(),
+            ),
+            weaviate_client=object(),
+            provider=provider,
+        )
+
+    assert not isinstance(exc_info.value, DocumentSourceMarkdownValidationError)
+    assert not isinstance(exc_info.value, DocumentSourceIngestionError)
+    assert status_mock.await_args_list[-1].kwargs == {
+        "user_id": "user-1",
+        "owner_user_id": 42,
+        "status": "failed",
+        "error_message": MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE,
+    }
+    steps.failed.assert_called_once_with(
+        FILE_ID, error_message=MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
+    )
 
 
 @pytest.mark.asyncio
@@ -961,6 +1086,7 @@ async def test_ingest_provider_markdown_document_checks_owner_before_file_writes
                 source_provenance=_source_provenance(),
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
 
     save_markdown_mock.assert_not_awaited()
@@ -1079,7 +1205,7 @@ async def test_import_and_frozen_preparation_share_one_responsive_cleanup_worker
     loop = asyncio.get_running_loop()
     threads = {}
 
-    def slow_clean_up(text, figure_metadata):
+    def slow_clean_up(text, figure_metadata, *, provider):
         threads["import"] = threading.get_ident()
         loop.call_soon_threadsafe(import_started.set)
         assert text == markdown
@@ -1138,7 +1264,9 @@ async def test_import_and_frozen_preparation_share_one_responsive_cleanup_worker
     # Supply the import's cost context so timing excludes its unrelated SQL lookup.
     with cost_scope({"run_id": "test-run", "activity": "background"}):
         work = asyncio.gather(
-            ingest_provider_markdown_document(request, weaviate_client=object()),
+            ingest_provider_markdown_document(
+                request, weaviate_client=object(), provider=_FakeMarkdownProvider()
+            ),
             prepare_during_import(),
         )
         (result, receipt), longest_stall = await run_and_measure_longest_loop_stall(work)
@@ -1272,6 +1400,7 @@ async def test_provider_markdown_with_page_provenance_handles_images_and_figure_
     elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
         markdown,
         (figure_entry,),
+        provider=_FakeMarkdownProvider(),
         page_provenance=provenance_raw,
         expected_pdf_sha256=hashlib.sha256(b"pdf-bytes").hexdigest(),
         context_id="doc-prov-1",
@@ -1374,6 +1503,7 @@ async def test_ingest_provider_markdown_falls_back_to_pageless_on_invalid_or_mis
                 page_provenance_raw=bad_provenance,
             ),
             weaviate_client=object(),
+            provider=_FakeMarkdownProvider(),
         )
 
     assert result.processing_result.success is True
@@ -1397,6 +1527,7 @@ def test_provider_page_provenance_rejects_mismatched_pdf_sha256(caplog) -> None:
         elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
             markdown,
             (),
+            provider=_FakeMarkdownProvider(),
             page_provenance=provenance_raw,
             expected_pdf_sha256=expected_pdf_sha,
             context_id="doc-pdf-mismatch",
@@ -1426,6 +1557,7 @@ def test_strip_image_assets_preserves_crlf_boundary_and_appendix_alignment() -> 
     elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
         markdown,
         (figure_entry,),
+        provider=_FakeMarkdownProvider(),
         page_provenance=provenance_raw,
         expected_pdf_sha256=hashlib.sha256(b"pdf-bytes").hexdigest(),
         context_id="doc-crlf",
@@ -1452,6 +1584,7 @@ def test_provider_page_provenance_fails_closed_when_expected_pdf_sha256_missing(
         elements, _warnings = ingestion.provider_markdown_to_pipeline_elements(
             markdown,
             (),
+            provider=_FakeMarkdownProvider(),
             page_provenance=provenance_raw,
             expected_pdf_sha256=None,
             context_id="doc-missing-pdf-sha",

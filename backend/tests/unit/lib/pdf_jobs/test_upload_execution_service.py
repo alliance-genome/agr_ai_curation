@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, get_type_hints
+from typing import Any, cast, get_type_hints
 from unittest.mock import ANY, AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -213,6 +213,9 @@ class _Provider:
         if self.provider_id != "abc_literature":
             return (int(artifact.metadata.get("provider_rank", 0)),)
         return (0,) if "_nxml" in display_name else (1,)
+
+    def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+        return ()
 
     def conversion_progress_percentage(self, result):
         if result.status in {
@@ -699,7 +702,7 @@ async def test_execute_provider_markdown_downloads_with_curator_token_and_marks_
     progress_updates = []
     completed_events = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -786,7 +789,7 @@ async def test_execute_provider_markdown_passes_downloaded_figure_metadata_to_in
     }
     ingestion_calls = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -893,7 +896,7 @@ async def test_execute_provider_markdown_discovers_figure_metadata_from_source_p
     ]
     ingestion_calls = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -1045,7 +1048,7 @@ async def test_execute_provider_conversion_polls_then_ingests_main_markdown(monk
     ingested = []
     sql_selections = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append({"request": request, "weaviate_client": weaviate_client})
 
     async def _sync_selection(self, request, converted_artifact):
@@ -1547,7 +1550,7 @@ async def test_execute_provider_markdown_does_not_fallback_for_denied_figure_met
     }
     ingestion_calls = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -2195,7 +2198,7 @@ async def test_execute_provider_markdown_times_out_and_marks_failed(monkeypatch,
     failed_events = []
     sql_failures = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         with request.receipt.observe_stage("figure_locator"):
             request.receipt.record_figure_locator_batch_count(3)
             await asyncio.sleep(10)
@@ -3221,7 +3224,7 @@ async def test_provider_timeout_waits_for_storage_before_terminal_job(monkeypatc
         properties.update(kwargs)
         return {"success": True}
 
-    async def ingest(request, *, weaviate_client):
+    async def ingest(request, *, weaviate_client, provider=None):
         await store.store_to_weaviate(
             [{"chunk_index": 0, "content": "paper"}], request.document_id,
             weaviate_client, request.user_id, chunk_range=(0, 0),
@@ -3442,7 +3445,7 @@ async def test_main_import_that_abc_converts_in_eleven_minutes_completes(monkeyp
     monkeypatch.setattr(processing_receipt, "time", SimpleNamespace(monotonic=clock.time))
     ingested = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         del weaviate_client
         with request.receipt.observe_stage("figure_locator"):
             request.receipt.record_figure_locator_batch_count(2)
@@ -3812,7 +3815,7 @@ async def test_an_iteration_in_flight_when_its_job_was_finalized_writes_nothing(
     async def _select(self, request, converted_artifact):
         selections.append(converted_artifact.artifact_id)
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append(request.document_id)
 
     provider.list_artifacts = _read
@@ -3980,7 +3983,7 @@ async def test_a_ready_main_paper_completes_its_import_job_and_its_supplements_g
 
     completed, started, handoffs = [], [], []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         return None
 
     def _complete_and_handoff(**kwargs):
@@ -4032,7 +4035,7 @@ async def test_no_stage_starts_when_the_paper_became_busy_or_was_deleted_meanwhi
 
     completed, started, handoffs = [], [], []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         return None
 
     def _busy_atomic(**kwargs):
@@ -4139,7 +4142,7 @@ async def test_complete_main_paper_marks_stage_job_failed_if_launch_raises(monke
     completed, failed, reported = [], [], []
     sql_failures = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         del request, weaviate_client
         return None
 
@@ -4353,7 +4356,7 @@ async def test_execute_provider_markdown_deadline_during_commit_launches_stage_a
     committed = False
     started, failed, sql_failures = [], [], []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         del request, weaviate_client
         return None
 
@@ -4423,7 +4426,7 @@ async def test_late_worker_after_cancel_never_starts_supplement_stage(monkeypatc
 
     completed, started = [], []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         return None
 
     def _already_cancelled(**kwargs):
@@ -4837,7 +4840,7 @@ async def test_the_next_paper_of_a_request_starts_while_the_first_waits_for_its_
     completed, ingested = [], []
     stage_may_end = asyncio.Event()
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append(request.document_id)
 
     async def _slow_stage(**kwargs):
@@ -5233,7 +5236,7 @@ async def test_main_paper_converted_text_size_boundaries(
     failed = []
     sql_failures = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append((request, weaviate_client))
         return None
 
@@ -5440,7 +5443,7 @@ async def test_main_paper_streamed_abc_download_stops_reading_past_limit(
     failed = []
     sql_failures = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append(request)
         return None
 
@@ -5598,7 +5601,7 @@ async def test_execute_provider_markdown_downloads_and_forwards_page_provenance(
     }
     ingestion_calls = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -5649,7 +5652,7 @@ async def test_execute_provider_markdown_continues_pageless_when_provenance_down
     provider.download_errors = {"prov-missing": DocumentSourceArtifactNotFound("missing")}
     ingestion_calls = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingestion_calls.append({"request": request, "weaviate_client": weaviate_client})
 
     service = UploadExecutionService(
@@ -5748,7 +5751,7 @@ async def test_execute_provider_conversion_forwards_discovered_page_provenance(m
 
     ingested = []
 
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
         ingested.append(request)
 
     completed = []
@@ -6102,3 +6105,124 @@ async def test_sidecar_rediscovery_forwards_source_reference_to_list_artifacts()
     assert provider.list_artifact_calls == [
         {"reference": open_reference, "request_bearer_token": "curator-token"}
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_execute_provider_markdown_passes_provider_and_routes_validator_unavailable(
+    monkeypatch,
+    report_fails: bool,
+) -> None:
+    """Caller 1: main-paper import passes provider, sanitizes validator outages, and keeps SQL guard intact."""
+    from src.lib.document_sources import ingestion as ingestion_module
+    from src.lib.document_sources.ingestion import (
+        DocumentSourceMarkdownValidatorUnavailable,
+        MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE,
+    )
+
+    tracker = _Tracker()
+    provider = _Provider(payload=b"# Title\n\nBody.\n")
+    secret_msg = "sensitive-provider-secret-value"
+    secret_cause = "sensitive-dependency-cause-value"
+    seen_providers: list[Any] = []
+    reported_calls: list[dict[str, Any]] = []
+    failed = AsyncMock()
+    fail_main_file = AsyncMock()
+    ingestion_sql_sync = AsyncMock()
+    file_mark_failed = Mock()
+
+    def _raise_unsanitized_unavailable(_markdown: str):
+        raise DocumentSourceMarkdownValidatorUnavailable(secret_msg) from RuntimeError(
+            secret_cause
+        )
+
+    provider.validate_markdown = _raise_unsanitized_unavailable  # type: ignore[method-assign]
+
+    async def _ingest(request, *, weaviate_client, provider=None):
+        seen_providers.append(provider)
+        return await ingestion_module.ingest_provider_markdown_document(
+            request,
+            weaviate_client=weaviate_client,
+            provider=provider,
+        )
+
+    service = UploadExecutionService(
+        pipeline_tracker=tracker,
+        document_source_provider_factory=lambda: provider,
+        provider_markdown_ingestion_fn=_ingest,
+    )
+    monkeypatch.setattr(service_module, "get_connection", lambda: "weaviate-client")
+    monkeypatch.setattr(service_module.pdf_job_service, "get_job_by_id", lambda **_kwargs: None)
+    monkeypatch.setattr(service_module.pdf_job_service, "is_cancel_requested", lambda **_kwargs: False)
+    monkeypatch.setattr(service_module.pdf_job_service, "update_progress", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        service_module,
+        "update_document_status_detailed",
+        AsyncMock(return_value={"success": True}),
+    )
+    monkeypatch.setattr(service_module, "_fail_main_file", fail_main_file)
+    monkeypatch.setattr(ingestion_module, "_require_owned_document", AsyncMock())
+    monkeypatch.setattr(ingestion_module, "main_file_id", lambda _doc_id: uuid4())
+    monkeypatch.setattr(ingestion_module, "mark_file_pending", lambda _file_id: None)
+    monkeypatch.setattr(ingestion_module, "mark_file_failed", file_mark_failed)
+    monkeypatch.setattr(ingestion_module, "_sync_sql_document_status", ingestion_sql_sync)
+    monkeypatch.setattr(
+        "src.lib.observability.background_tasks.importlib.import_module",
+        lambda name: (_ for _ in ()).throw(RuntimeError("sentry down"))
+        if report_fails and name == "sentry_sdk"
+        else __import__(name),
+    )
+
+    def _capture(exc, *, task_name, request, failure_stage):
+        reported_calls.append(
+            {"exc": exc, "task_name": task_name, "failure_stage": failure_stage}
+        )
+        return service_module.report_background_task_exception(
+            exc, task_name=task_name
+        )
+
+    monkeypatch.setattr(service, "_report_execution_failure", _capture)
+    monkeypatch.setattr(service, "_mark_failed_and_sync_tracker", failed)
+
+    await service._execute_provider_markdown_unbounded(
+        ProviderMarkdownExecutionRequest(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            document_id="doc-validator-down",
+            job_id="job-validator-down",
+            user_id="user-1",
+            owner_user_id=42,
+            filename="paper.pdf",
+            converted_artifact_id="markdown-1",
+            curator_token="curator-token",
+            source_provenance={"provider": "fake_provider", "access_scope": "global"},
+            file_path=Path("/tmp/paper.pdf"),
+        )
+    )
+
+    assert seen_providers == [provider]
+    assert len(reported_calls) == 1
+    captured_exc = reported_calls[0]["exc"]
+    assert isinstance(captured_exc, DocumentSourceMarkdownValidatorUnavailable)
+    assert captured_exc.__cause__ is None
+    assert captured_exc.__context__ is None
+    assert secret_msg not in str(captured_exc)
+    assert secret_cause not in str(captured_exc)
+    assert reported_calls[0]["task_name"] == "pdf_jobs.execute_provider_markdown"
+    assert reported_calls[0]["failure_stage"] == "provider_markdown"
+    # Real _sync_provider_markdown_sql_failure must NOT overwrite ingestion's sanitized SQL message.
+    fail_main_file.assert_not_awaited()
+    assert [call.kwargs["status"] for call in ingestion_sql_sync.await_args_list] == [
+        "processing",
+        "failed",
+    ]
+    assert (
+        ingestion_sql_sync.await_args_list[-1].kwargs["error_message"]
+        == MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
+    )
+    file_mark_failed.assert_called_once()
+    assert file_mark_failed.call_args.kwargs["error_message"] == MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
+    failed.assert_awaited_once()
+    assert failed.await_args.kwargs["message"] == MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
+    assert "corrupt" not in failed.await_args.kwargs["message"].lower()
+    assert "schema validation" not in failed.await_args.kwargs["message"].lower()
+    assert provider.closed is True

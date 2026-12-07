@@ -30,6 +30,8 @@ from src.lib.document_sources.import_selection import (
 )
 from src.lib.document_sources.ingestion import (
     DocumentSourceIngestionError,
+    DocumentSourceMarkdownValidatorUnavailable,
+    MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE,
     ProviderMarkdownIngestionRequest,
     ingest_provider_markdown_document,
 )
@@ -1302,6 +1304,7 @@ class UploadExecutionService:
                     receipt=receipt,
                 ),
                 weaviate_client=connection,
+                provider=provider,
             )
             validation_warnings = list(
                 getattr(ingestion_result, "validation_warnings", None) or []
@@ -1360,9 +1363,14 @@ class UploadExecutionService:
                 )
             else:
                 await self._sync_provider_markdown_sql_failure(request, exc)
+                failure_message = (
+                    MARKDOWN_VALIDATOR_UNAVAILABLE_MESSAGE
+                    if isinstance(exc, DocumentSourceMarkdownValidatorUnavailable)
+                    else str(exc)
+                )
                 await self._mark_failed_and_sync_tracker(
                     request,
-                    message=str(exc),
+                    message=failure_message,
                     stage=ProcessingStage.FAILED.value,
                     observability_receipt=receipt.to_dict() if receipt else None,
                     supplement_failure_reason=(
@@ -1817,7 +1825,10 @@ class UploadExecutionService:
         request: ProviderMarkdownExecutionRequest,
         exc: Exception,
     ) -> None:
-        if isinstance(exc, DocumentSourceIngestionError):
+        if isinstance(
+            exc,
+            (DocumentSourceIngestionError, DocumentSourceMarkdownValidatorUnavailable),
+        ):
             return
         try:
             from src.lib.document_sources.ingestion import _sync_sql_document_status

@@ -668,6 +668,9 @@ async def test_run_provider_uploaded_supplement_job_triggers_conversion_and_inge
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
 
+        def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+            return ()
+
         def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
             return {}
 
@@ -807,6 +810,9 @@ async def test_run_provider_uploaded_supplement_job_rejects_converted_md5_mismat
 
         def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
             return True
+
+        def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+            return ()
 
         def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
             return {}
@@ -1123,3 +1129,244 @@ def _make_one_shot_reader(payload: bytes):
 
 async def _noop_checkpoint(_stage: str) -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_run_provider_uploaded_supplement_job_routes_markdown_invalid_refusal(
+    monkeypatch,
+) -> None:
+    """Caller 3: invalid Markdown content from provider.validate_markdown refuses file as markdown_invalid."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidationError
+
+    doc_id = uuid4()
+    job_id = uuid4()
+    file_id = uuid4()
+    converted_md = b"# Table S1\n\n## Sheet 1\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+    converted_md5 = hashlib.md5(converted_md).hexdigest()
+
+    source_artifact = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="88011",
+        role=SourceArtifactRole.SOURCE_SUPPLEMENT,
+        artifact_format=SourceArtifactFormat.UNKNOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1",
+        md5sum="c" * 32,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "supplement", "file_extension": "xlsx"},
+    )
+    converted_artifact = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="88012",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1_merged",
+        md5sum=converted_md5,
+        parent_artifact_id="88011",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
+    )
+    validated: list[str] = []
+
+    class _RejectingProvider:
+        provider_id = "fake_provider"
+
+        async def request_conversion(self, _ref: Any, *, wait: bool = False, request_bearer_token: str | None = None):
+            return SourceConversionResult(
+                provider=self.provider_id,
+                status=SourceConversionStatus.CONVERTED,
+                reference_curie="REF:101",
+                job_id="conv-reject",
+            )
+
+        async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
+            return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
+
+        async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
+            return [source_artifact, converted_artifact]
+
+        def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
+            return artifact.role is SourceArtifactRole.CONVERTED_TEXT
+
+        def supplement_text_artifact_sort_key(self, _artifact: SourceArtifact) -> tuple[int, ...]:
+            return (0,)
+
+        def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
+            return True
+
+        def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
+            return {}
+
+        async def download_artifact(self, _artifact_id: str, *, request_bearer_token: str | None = None, max_bytes: int | None = None) -> bytes:
+            return converted_md
+
+        def validate_markdown(self, markdown: str) -> tuple[str, ...]:
+            validated.append(markdown)
+            raise DocumentSourceMarkdownValidationError("CUSTOM-E1: malformed markdown")
+
+        async def aclose(self) -> None:
+            return None
+
+    failed_calls: list[dict[str, Any]] = []
+    report_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *_a, **_kw: _noop_checkpoint)
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_failed", lambda **kwargs: failed_calls.append(kwargs))
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: report_calls.append({"exc": exc, **kwargs}),
+    )
+
+    await upload_mod.run_provider_uploaded_supplement_job(
+        upload_mod.ProviderUploadedSupplementJobRequest(
+            job_id=job_id,
+            document_id=doc_id,
+            file_id=file_id,
+            user_id="user-sub-7",
+            owner_user_id=7,
+            display_name="Table_S1.xlsx",
+            file_extension="xlsx",
+            reference_curie="REF:101",
+            provider_file_id="88011",
+            uploaded_md5="c" * 32,
+            context=DocumentSourceRequestContext(
+                ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+            ),
+        ),
+        provider_factory=_RejectingProvider,
+        weaviate_client_factory=lambda: object(),
+    )
+
+    assert validated == [converted_md.decode("utf-8")]
+    assert len(failed_calls) == 1
+    assert failed_calls[0]["metadata"]["error_code"] == "markdown_invalid"
+    assert report_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_run_provider_uploaded_supplement_job_routes_validator_unavailable_operationally(
+    monkeypatch,
+    report_fails: bool,
+) -> None:
+    """Caller 3: missing/broken validator reports manual_provider_supplement_failed, NOT markdown_invalid."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidatorUnavailable
+
+    doc_id = uuid4()
+    job_id = uuid4()
+    file_id = uuid4()
+    converted_md = b"# Table S1\n\n## Sheet 1\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+    converted_md5 = hashlib.md5(converted_md).hexdigest()
+
+    source_artifact = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="88021",
+        role=SourceArtifactRole.SOURCE_SUPPLEMENT,
+        artifact_format=SourceArtifactFormat.UNKNOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1",
+        md5sum="d" * 32,
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "supplement", "file_extension": "xlsx"},
+    )
+    converted_artifact = SourceArtifact(
+        provider="fake_provider",
+        artifact_id="88022",
+        role=SourceArtifactRole.CONVERTED_TEXT,
+        artifact_format=SourceArtifactFormat.MARKDOWN,
+        status=SourceArtifactStatus.AVAILABLE,
+        reference_id="101",
+        reference_curie="REF:101",
+        display_name="Table_S1_merged",
+        md5sum=converted_md5,
+        parent_artifact_id="88021",
+        access_policy=SourceAccessPolicy(scope=SourceAccessScope.RESTRICTED, group_ids=("ORG_A",)),
+        metadata={"file_class": "converted_merged_supplement", "file_extension": "md"},
+    )
+
+    class _UnavailableValidatorProvider:
+        provider_id = "fake_provider"
+
+        async def request_conversion(self, _ref: Any, *, wait: bool = False, request_bearer_token: str | None = None):
+            return SourceConversionResult(
+                provider=self.provider_id,
+                status=SourceConversionStatus.CONVERTED,
+                reference_curie="REF:101",
+                job_id="conv-unavail",
+            )
+
+        async def resolve_reference(self, identifier: str, *, request_bearer_token: str | None = None):
+            return SourceReference(provider=self.provider_id, reference_id="101", reference_curie=identifier)
+
+        async def list_artifacts(self, _ref: Any, *, request_bearer_token: str | None = None):
+            return [source_artifact, converted_artifact]
+
+        def is_listed_converted_supplement_text(self, artifact: SourceArtifact) -> bool:
+            return artifact.role is SourceArtifactRole.CONVERTED_TEXT
+
+        def supplement_text_artifact_sort_key(self, _artifact: SourceArtifact) -> tuple[int, ...]:
+            return (0,)
+
+        def converted_text_has_single_title(self, _original: SourceArtifact) -> bool:
+            return True
+
+        def conversion_file_statuses(self, _result: SourceConversionResult) -> dict[str, SourceConversionFileStatus]:
+            return {}
+
+        async def download_artifact(self, _artifact_id: str, *, request_bearer_token: str | None = None, max_bytes: int | None = None) -> bytes:
+            return converted_md
+
+        def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+            raise DocumentSourceMarkdownValidatorUnavailable("Validator dependency missing")
+
+        async def aclose(self) -> None:
+            return None
+
+    failed_calls: list[dict[str, Any]] = []
+    report_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(upload_mod, "_cancel_checkpoint", lambda *_a, **_kw: _noop_checkpoint)
+    monkeypatch.setattr(upload_mod, "current_file_check_limits", _fake_limits)
+    monkeypatch.setattr(upload_mod.pdf_job_service, "mark_failed", lambda **kwargs: failed_calls.append(kwargs))
+
+    def _report(exc, **kwargs):
+        report_calls.append({"exc": exc, **kwargs})
+        if report_fails:
+            raise RuntimeError("sentry down")
+        return True
+
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", _report)
+
+    await upload_mod.run_provider_uploaded_supplement_job(
+        upload_mod.ProviderUploadedSupplementJobRequest(
+            job_id=job_id,
+            document_id=doc_id,
+            file_id=file_id,
+            user_id="user-sub-7",
+            owner_user_id=7,
+            display_name="Table_S1.xlsx",
+            file_extension="xlsx",
+            reference_curie="REF:101",
+            provider_file_id="88021",
+            uploaded_md5="d" * 32,
+            context=DocumentSourceRequestContext(
+                ("org-a-curators",), ("ORG_A",), ProviderBearerKind.CURATOR, "curator-jwt"
+            ),
+        ),
+        provider_factory=_UnavailableValidatorProvider,
+        weaviate_client_factory=lambda: object(),
+    )
+
+    assert len(failed_calls) == 1
+    assert failed_calls[0]["metadata"] == {"error_code": "provider_supplement_upload_failed"}
+    assert "markdown_invalid" not in str(failed_calls[0])
+    assert len(report_calls) == 1
+    assert report_calls[0]["component"] == "document_files"
+    assert report_calls[0]["operation"] == "manual_provider_supplement_failed"
+    assert report_calls[0]["context"]["exception_type"] == "DocumentSourceMarkdownValidatorUnavailable"

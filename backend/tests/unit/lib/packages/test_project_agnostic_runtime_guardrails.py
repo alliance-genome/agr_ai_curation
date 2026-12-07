@@ -1173,6 +1173,37 @@ def test_generic_runtime_does_not_ship_alliance_literature_client():
     assert not (REPO_ROOT / "backend/src/lib/literature/__init__.py").exists()
 
 
+def test_core_backend_does_not_import_abc_markdown_validator_or_rules():
+    """Core backend must route Markdown validation through DocumentSourceProvider."""
+    src_root = REPO_ROOT / "backend/src"
+    provider_ingestion_roots = (
+        src_root / "lib/document_sources",
+        src_root / "lib/document_files",
+        src_root / "lib/pdf_jobs",
+        src_root / "lib/benchmarks/document_conversions.py",
+    )
+    abc_rule_pattern = re.compile(r"""["'](?:S01|S02|S07)["']""")
+    violations: list[str] = []
+
+    for path in sorted(src_root.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT)
+        text = path.read_text(encoding="utf-8")
+        if "agr_abc_document_parsers" in text and "validate_markdown" in text:
+            violations.append(f"{rel}: imports validate_markdown from agr_abc_document_parsers")
+        if abc_rule_pattern.search(text):
+            violations.append(f"{rel}: hardcodes ABC Markdown rule exception S01/S02/S07")
+
+    for root in provider_ingestion_roots:
+        paths = [root] if root.is_file() else sorted(root.rglob("*.py"))
+        for path in paths:
+            rel = path.relative_to(REPO_ROOT)
+            text = path.read_text(encoding="utf-8")
+            if "agr_abc_document_parsers" in text:
+                violations.append(f"{rel}: directly references agr_abc_document_parsers")
+
+    assert violations == []
+
+
 def test_generic_flow_recipe_sources_do_not_hardcode_domain_metadata():
     violations = []
     for relative_path in sorted(GENERIC_FLOW_RECIPE_SOURCE_GUARD_PATHS):
