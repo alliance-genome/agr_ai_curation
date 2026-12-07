@@ -44,6 +44,7 @@ from agr_ai_curation_alliance.domain_packs.generic.values import extractor_paylo
 
 from .agr_curation import (
     AgrQueryResult,
+    JsonPatchValue,
     _BUILDER_LIST_DEFAULT_LIMIT,
     _builder_candidate_list,
     _builder_finalization_summary,
@@ -51,6 +52,7 @@ from .agr_curation import (
     _ok,
     _search_builder_candidates,
     get_builder_patch_max_updates,
+    patch_updates_for_trace,
 )
 from .builder_finalization import finalize_builder_extraction
 from .builder_rationale import document_rationale_arg, normalize_rationale
@@ -269,7 +271,7 @@ class GenericStageInput(_StrictToolModel):
 
 class GenericPatchUpdateInput(_StrictToolModel):
     field_path: StrictStr
-    value: Any = None
+    value: JsonPatchValue = None
     evidence_record_ids: Optional[List[StrictStr]] = None
 
     @field_validator("value")
@@ -700,7 +702,7 @@ def _set_nested_patch_value(payload: dict[str, Any], field_path: str, value: Any
 def _patch_generic_object_impl(
     candidate_id: str,
     updates: Annotated[
-        List[Mapping[str, Any]],
+        List[GenericPatchUpdateInput],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:
@@ -713,10 +715,14 @@ def _patch_generic_object_impl(
 
     workspace = get_active_extraction_builder_workspace()
     profile = getattr(workspace, "generic_profile", None)
+    trace_updates = patch_updates_for_trace(updates)
+    if profile is not None:
+        trace_updates = [
+            {"field_path": update.get("field_path")} for update in trace_updates if isinstance(update, Mapping)
+        ]
     attempted_query = _attempt_query(
         "patch_generic_object", candidate_id=candidate_id,
-        updates=([{ "field_path": update.get("field_path") } for update in updates or [] if isinstance(update, Mapping)]
-                 if profile is not None else list(updates or [])),
+        updates=trace_updates,
     )
     _emit_generic_builder_event(
         "generic_builder.patch_requested", action="patch", input_summary=attempted_query

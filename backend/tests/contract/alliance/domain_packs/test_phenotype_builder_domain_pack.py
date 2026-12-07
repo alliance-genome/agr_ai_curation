@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from tests.validation_history_unit_support import result_with_history_receipt
 
+import json
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -1206,6 +1207,52 @@ def test_patch_phenotype_keeps_the_species_context_complete(monkeypatch):
         ],
     )
     assert mouse.status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_public_phenotype_patch_applies_species_corrections_through_finalization(monkeypatch):
+    from agents.tool_context import ToolContext
+    from src.lib.openai_agents.streaming_tools import _build_run_state_bound_tool
+
+    tools, workspace = _builder_tools_with_workspace(monkeypatch)
+    staged = tools._stage_phenotype_observation_impl(
+        **_stage_kwargs(subject_label="mutant", subject_type="agm")
+    )
+    assert staged.status == "ok", staged
+    candidate_id = staged.data["candidate_id"]
+    updates = [
+        {"field_path": "data_provider", "string_value": "ZFIN"},
+        {"field_path": "term_taxon_id", "string_value": "NCBITaxon:7955"},
+        {"field_path": "subject_taxon", "string_value": "NCBITaxon:7955"},
+    ]
+    patch = _build_run_state_bound_tool(
+        tools._patch_phenotype_observation_impl, tools.patch_phenotype_observation,
+        builder_workspace=workspace, evidence_records=_evidence_records(), active_groups=(),
+    )
+    assert patch.params_json_schema == tools.patch_phenotype_observation.params_json_schema
+    arguments = json.dumps({
+        "candidate_id": candidate_id, "pending_ref_id": "phenotype-annotation-1", "updates": updates,
+    })
+    events = []
+    monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **event: events.append(event))
+    result = await patch.on_invoke_tool(
+        ToolContext(context=None, tool_name=patch.name, tool_call_id="species-patch", tool_arguments=arguments),
+        arguments,
+    )
+    assert result.status == "ok", result
+    requested = next(event for event in events if event["event_type"] == "phenotype_builder.patch_requested")
+    assert requested["input_summary"]["updates"] == updates
+
+    monkeypatch.setattr(tools, "get_active_evidence_records_snapshot", _evidence_records)
+    finalized = tools._finalize_phenotype_extraction_impl([candidate_id])
+    assert finalized.status == "ok", finalized
+    annotation = next(
+        obj["payload"] for obj in workspace.finalization.payload["curatable_objects"]
+        if obj["object_type"] == PHENOTYPE_OBJECT_TYPE
+    )
+    assert annotation["data_provider"]["mention"] == "ZFIN"
+    assert annotation["phenotype_terms"][0]["ontology_lookup_hint"]["taxon_id"] == "NCBITaxon:7955"
+    assert annotation["phenotype_annotation_subject"]["proposed_taxon"] == "NCBITaxon:7955"
 
 
 # --- Review S1 (integration-2): the subject kind is exactly what the subject check routes on ------

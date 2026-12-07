@@ -16,6 +16,7 @@ from copy import deepcopy
 from typing import Optional, List, Dict, Any, Tuple, Literal, Annotated, Sequence, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, field_validator, model_validator
+from typing_extensions import TypeAliasType
 from agr_ai_curation_runtime.function_tools import function_tool
 
 from agr_ai_curation_runtime.agr_lookup import (
@@ -82,6 +83,14 @@ _ALLELE_FUZZY_SIMILARITY_THRESHOLD = float(
 )
 
 
+# Generic and GO patches accept arbitrary JSON. A recursive alias exposes the
+# value types to the tool caller, including the items in nested lists and objects.
+JsonPatchValue = TypeAliasType(
+    "JsonPatchValue",
+    str | bool | int | float | None | list["JsonPatchValue"] | dict[str, "JsonPatchValue"],
+)
+
+
 def get_builder_patch_max_updates() -> int:
     """Maximum field updates accepted by a single builder patch_* tool call.
 
@@ -115,6 +124,16 @@ def validate_builder_patch_updates(updates: Sequence[Any]) -> Sequence[Any]:
             f"(configured by {_BUILDER_PATCH_MAX_UPDATES_ENV})"
         )
     return updates
+
+
+def patch_updates_for_trace(
+    updates: Sequence[BaseModel | Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Record only supplied fields for both SDK models and direct dictionary calls."""
+    return [
+        update.model_dump(mode="json", exclude_unset=True) if isinstance(update, BaseModel) else update
+        for update in updates or []
+    ]
 
 
 class AgrQueryResult(BaseModel):

@@ -66,6 +66,7 @@ from .agr_curation import (
     _search_builder_candidates,
     _ok,
     get_builder_patch_max_updates,
+    patch_updates_for_trace,
     validate_builder_patch_updates,
 )
 from .builder_finalization import finalize_builder_extraction
@@ -755,7 +756,7 @@ def _patch_disease_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
     updates: Annotated[
-        List[Mapping[str, Any]],
+        List[DiseasePatchUpdateInput],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:
@@ -770,7 +771,7 @@ def _patch_disease_observation_impl(
         "patch_disease_observation",
         candidate_id=candidate_id,
         pending_ref_id=pending_ref_id,
-        updates=list(updates or []),
+        updates=patch_updates_for_trace(updates),
     )
     _emit_disease_builder_event(
         "disease_builder.patch_requested", action="patch", input_summary=attempted_query

@@ -160,7 +160,8 @@ def test_profile_stage_patch_and_materialization_share_contract(profile, record,
     from agr_ai_curation_alliance.domain_packs.generic import materialize_generic_builder_state
     from src.lib.openai_agents import extraction_builder_workspace as builder
 
-    monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_: None)
+    events = []
+    monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **event: events.append(event))
     monkeypatch.setattr(builder, "write_extraction_trace_event", lambda **_: None)
     workspace = builder.ExtractionBuilderWorkspace(
         run_id="profile-test", agent_id="ca_test", generic_profile=profile,
@@ -179,10 +180,15 @@ def test_profile_stage_patch_and_materialization_share_contract(profile, record,
         # The intermediate replacement lacks required fields, but the entire
         # atomic edit restores them. Only its final value should be validated.
         atomic = tools._patch_generic_object_impl(candidate_id, [
-            {"field_path": "attributes", "value": {}},
+            tools.GenericPatchUpdateInput(field_path="attributes", value={}),
             *[{"field_path": "attributes." + key, "value": value} for key, value in record.items()],
         ])
         assert atomic.status == "ok", atomic
+        requested = next(event for event in events if event["event_type"] == "generic_builder.patch_requested")
+        assert requested["input_summary"]["updates"] == [
+            {"field_path": "attributes"},
+            *[{"field_path": "attributes." + key} for key in record],
+        ]
         patch = tools._patch_generic_object_impl(candidate_id, [
             {"field_path": "attributes.sources[0].identifier", "value": None},
         ])

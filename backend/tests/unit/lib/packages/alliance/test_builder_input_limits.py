@@ -1,8 +1,9 @@
-"""Unit tests for Alliance builder per-record input limits and BUILDER_PATCH_MAX_UPDATES."""
+"""Contract tests for Alliance builder input limits and published patch schemas."""
 
 from __future__ import annotations
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from agr_ai_curation_alliance.tools.agr_curation import (
@@ -20,6 +21,7 @@ from agr_ai_curation_alliance.tools.allele_builder_tools import (
     AllelePatchInput,
     AllelePatchUpdateInput,
     AlleleStageInput,
+    patch_allele_observation,
 )
 from agr_ai_curation_alliance.tools.disease_builder_tools import (
     ConditionRelationInput as DiseaseConditionRelationInput,
@@ -29,19 +31,23 @@ from agr_ai_curation_alliance.tools.disease_builder_tools import (
     EvidenceCodeInput,
     ExperimentalConditionInput as DiseaseConditionInput,
     WithGeneInput,
+    patch_disease_observation,
 )
 from agr_ai_curation_alliance.tools.gene_builder_tools import (
     GenePatchInput,
     GenePatchUpdateInput,
     GeneStageInput,
+    patch_gene_mention_evidence,
 )
 from agr_ai_curation_alliance.tools.generic_builder_tools import (
     GenericPatchInput,
     GenericPatchUpdateInput,
+    patch_generic_object,
 )
 from agr_ai_curation_alliance.tools.go_builder_tools import (
     GOPatchInput,
     GOPatchUpdateInput,
+    patch_go_recommendation,
 )
 from agr_ai_curation_alliance.tools.phenotype_builder_tools import (
     ConditionRelationInput as PhenotypeConditionRelationInput,
@@ -49,6 +55,7 @@ from agr_ai_curation_alliance.tools.phenotype_builder_tools import (
     PhenotypePatchInput,
     PhenotypePatchUpdateInput,
     PhenotypeStageInput,
+    patch_phenotype_observation,
 )
 from src.lib.openai_agents.config import (
     get_builder_patch_max_updates as get_backend_builder_patch_max_updates,
@@ -471,3 +478,50 @@ def test_all_seven_patch_tool_schemas_advertise_builder_patch_max_updates(monkey
     finally:
         monkeypatch.delenv("BUILDER_PATCH_MAX_UPDATES", raising=False)
         importlib.reload(agr_curation)
+
+
+@pytest.mark.parametrize(
+    "tool,update_model",
+    [
+        (patch_allele_observation, AllelePatchUpdateInput),
+        (patch_disease_observation, DiseasePatchUpdateInput),
+        (patch_gene_mention_evidence, GenePatchUpdateInput),
+        (patch_generic_object, GenericPatchUpdateInput),
+        (patch_go_recommendation, GOPatchUpdateInput),
+        (patch_phenotype_observation, PhenotypePatchUpdateInput),
+    ],
+)
+def test_patch_tool_publishes_update_model(tool, update_model):
+    schema = tool.params_json_schema
+    Draft202012Validator.check_schema(schema)
+    items = schema["properties"]["updates"]["items"]
+    assert items == {"$ref": f"#/$defs/{update_model.__name__}"}
+    expected = update_model.model_json_schema()
+    nested = expected.pop("$defs", {})
+    assert schema["$defs"][update_model.__name__] == expected
+    for name, field_schema in expected["properties"].items():
+        assert {"type", "anyOf", "$ref"}.intersection(field_schema), name
+    for name, definition in nested.items():
+        assert schema["$defs"][name] == definition
+
+
+@pytest.mark.parametrize(
+    "tool,update_model,update",
+    [
+        (patch_generic_object, GenericPatchUpdateInput, {
+            "field_path": "attributes", "value": {"details": ["007", 2.5, False, None, {"count": 2}]},
+        }),
+        (patch_go_recommendation, GOPatchUpdateInput, {
+            "field_path": "go_term", "value": {"mention": "kinase activity", "proposed_curie": None},
+        }),
+    ],
+)
+def test_patch_value_schema_describes_arbitrary_json(tool, update_model, update):
+    schema = tool.params_json_schema
+    value_ref = schema["$defs"][update_model.__name__]["properties"]["value"]["$ref"]
+    branches = schema["$defs"][value_ref.removeprefix("#/$defs/")]["anyOf"]
+    assert {branch["type"] for branch in branches} == {
+        "string", "boolean", "integer", "number", "null", "array", "object",
+    }
+    Draft202012Validator(schema).validate({"candidate_id": "c1", "updates": [update]})
+    assert update_model.model_validate(update).value == update["value"]

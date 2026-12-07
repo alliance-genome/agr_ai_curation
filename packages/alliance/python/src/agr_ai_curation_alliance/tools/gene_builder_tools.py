@@ -59,6 +59,7 @@ from .agr_curation import (
     AgrQueryResult,
     _builder_finalization_summary,
     get_builder_patch_max_updates,
+    patch_updates_for_trace,
     validate_builder_patch_updates,
     _builder_summary,
     _builder_candidate_list,
@@ -384,7 +385,7 @@ def _patch_gene_mention_evidence_impl(
     candidate_id: str,
     pending_ref_id: str,
     updates: Annotated[
-        List[Mapping[str, Any]],
+        List[GenePatchUpdateInput],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:
@@ -399,7 +400,7 @@ def _patch_gene_mention_evidence_impl(
         "patch_gene_mention_evidence",
         candidate_id=candidate_id,
         pending_ref_id=pending_ref_id,
-        updates=list(updates or []),
+        updates=patch_updates_for_trace(updates),
     )
     _emit_gene_builder_event(
         "gene_builder.patch_requested", action="patch", input_summary=attempted_query
