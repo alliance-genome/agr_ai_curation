@@ -393,13 +393,28 @@ class _Stage:
         )
         return job is None or job.status in TERMINAL_PDF_JOB_STATUSES or job.status == PdfJobStatus.PAUSED.value
 
-    async def record(self, stage: str, message: str, *, error_code: str | None = None) -> None:
+    async def record(
+        self,
+        stage: str,
+        message: str,
+        *,
+        error_code: str | None = None,
+        outage_counts: Mapping[str, int] | None = None,
+    ) -> None:
         metadata: dict[str, Any] = {
             "supplements": [entry.as_metadata() for entry in self.entries.values()],
             "supplement_wait_ends_at": _iso(self.wait_ends_at),
         }
         if error_code is not None:
             metadata["error_code"] = error_code
+        if outage_counts:
+            clean_counts = {
+                str(k): int(v)
+                for k, v in outage_counts.items()
+                if isinstance(k, str) and isinstance(v, int) and v > 0
+            }
+            if clean_counts:
+                metadata["outage_counts"] = clean_counts
         updated = await asyncio.to_thread(
             pdf_job_service.update_progress,
             job_id=self.job_id,
@@ -554,6 +569,7 @@ async def run_supplement_stage(
         0, int((resume_outage_counts or {}).get("download_unavailable_count", 0))
     )
     outage_counts: dict[str, int] = {
+        "download_unavailable_count": prior_download_unavailable_count,
         "provenance_unavailable_count": max(
             0, int((resume_outage_counts or {}).get("provenance_unavailable_count", 0))
         ),
@@ -940,8 +956,16 @@ async def _add_ready_supplements(
                     supplements=snapshot,
                 )
 
+            def _verify_insert_in_session(session: Any) -> None:
+                pdf_job_service.verify_supplement_attempt_in_session(
+                    session,
+                    job_id=stage.job_id,
+                    document_id=document_id,
+                )
+
             add_kwargs["caller_reports_download_outages"] = True
             add_kwargs["outage_sink"] = outage_counts
+            add_kwargs["on_insert_in_session"] = _verify_insert_in_session
             add_kwargs["on_ready_in_session"] = _record_ready_in_session
         try:
             result = await add_files(
@@ -989,7 +1013,12 @@ async def _add_ready_supplements(
             # The provider failed while adding this supplement: leave only this
             # supplement out so already-added and still-waiting siblings continue.
             if isinstance(exc, DocumentSourceUnavailable) and download_unavailable_ids is not None:
-                download_unavailable_ids.add(entry.provider_file_id)
+                if entry.provider_file_id not in download_unavailable_ids:
+                    download_unavailable_ids.add(entry.provider_file_id)
+                    if outage_counts is not None:
+                        outage_counts["download_unavailable_count"] = (
+                            outage_counts.get("download_unavailable_count", 0) + 1
+                        )
             stage.leave_out(entry.provider_file_id, FileReason.SOURCE_UNAVAILABLE)
         else:
             for outcome in result.files:
@@ -1006,7 +1035,12 @@ async def _add_ready_supplements(
                         and download_unavailable_ids is not None
                         and outcome.reason_code is FileReason.SOURCE_UNAVAILABLE
                     ):
-                        download_unavailable_ids.add(outcome.provider_file_id)
+                        if outcome.provider_file_id not in download_unavailable_ids:
+                            download_unavailable_ids.add(outcome.provider_file_id)
+                            if outage_counts is not None:
+                                outage_counts["download_unavailable_count"] = (
+                                    outage_counts.get("download_unavailable_count", 0) + 1
+                                )
                     stage.leave_out(
                         outcome.provider_file_id,
                         outcome.reason_code,
@@ -1019,6 +1053,7 @@ async def _add_ready_supplements(
         await stage.record(
             pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
             _waiting_message(stage, provider_id=getattr(provider, "provider_id", None)),
+            outage_counts=outage_counts,
         )
     return None
 

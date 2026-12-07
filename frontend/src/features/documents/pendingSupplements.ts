@@ -216,12 +216,15 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
     return null
   }
   const record = raw as Record<string, unknown>
-  if (typeof record.state !== 'string' || !VALID_STATES.has(record.state)) {
-    return null
-  }
   const pendingKey = typeof record.pending_key === 'string'
     ? (record.pending_key.trim() || null)
     : null
+  if (!pendingKey) {
+    return null
+  }
+  if (typeof record.state !== 'string' || !VALID_STATES.has(record.state)) {
+    return null
+  }
   const displayName = typeof record.display_name === 'string'
     ? (record.display_name.trim() || null)
     : null
@@ -233,7 +236,7 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
       ? (record.pause_reason as PendingSupplementPauseReason)
       : null
   return {
-    ...(pendingKey !== null ? { pending_key: pendingKey } : {}),
+    pending_key: pendingKey,
     display_name: displayName,
     state,
     pause_reason: pauseReason,
@@ -243,7 +246,6 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
 export function extractPendingSupplementsFromExtractionResults(
   extractionResults: ReadonlyArray<{
     metadata?: Record<string, unknown> | null
-    files_read?: ReadonlyArray<{ role?: string | null; file_name?: string | null }> | null
   }> | null | undefined,
 ): PendingSupplement[] {
   if (!extractionResults || extractionResults.length === 0) {
@@ -251,98 +253,26 @@ export function extractPendingSupplementsFromExtractionResults(
   }
   const ordered: PendingSupplement[] = []
   const indexByKey = new Map<string, number>()
-  const legacySeenNamed = new Set<string>()
-  const legacyUnnamedMaxByKey = new Map<
-    string,
-    { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }
-  >()
-  const readSupplementNames = new Set<string>()
 
   for (const result of extractionResults) {
-    if (Array.isArray(result.files_read)) {
-      for (const fileEntry of result.files_read) {
-        if (fileEntry?.role === 'supplement' && typeof fileEntry.file_name === 'string') {
-          const trimmed = fileEntry.file_name.trim()
-          if (trimmed) {
-            readSupplementNames.add(trimmed)
-          }
-        }
-      }
-    }
     const rawList = result.metadata?.[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY]
     if (!Array.isArray(rawList)) {
       continue
     }
-    const legacyUnnamedInResult = new Map<
-      string,
-      { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }
-    >()
     for (const rawEntry of rawList) {
       const parsed = parseMetadataPendingEntry(rawEntry)
-      if (!parsed) {
+      if (!parsed?.pending_key) {
         continue
       }
-      if (parsed.pending_key) {
-        const existingIdx = indexByKey.get(parsed.pending_key)
-        if (existingIdx === undefined) {
-          indexByKey.set(parsed.pending_key, ordered.length)
-          ordered.push(parsed)
-        } else if (ordered[existingIdx]!.display_name === null && parsed.display_name !== null) {
-          ordered[existingIdx] = { ...ordered[existingIdx]!, display_name: parsed.display_name }
-        }
-        continue
-      }
-      if (parsed.display_name !== null) {
-        if (!legacySeenNamed.has(parsed.display_name)) {
-          legacySeenNamed.add(parsed.display_name)
-          ordered.push(parsed)
-        }
-      } else {
-        const key = `${parsed.state}:${parsed.pause_reason ?? ''}`
-        const existing = legacyUnnamedInResult.get(key)
-        if (existing) {
-          existing.count += 1
-        } else {
-          legacyUnnamedInResult.set(key, {
-            state: parsed.state,
-            pause_reason: parsed.pause_reason,
-            count: 1,
-          })
-        }
-      }
-    }
-    for (const [key, entry] of legacyUnnamedInResult.entries()) {
-      const prev = legacyUnnamedMaxByKey.get(key)
-      if (!prev || entry.count > prev.count) {
-        legacyUnnamedMaxByKey.set(key, entry)
+      const existingIdx = indexByKey.get(parsed.pending_key)
+      if (existingIdx === undefined) {
+        indexByKey.set(parsed.pending_key, ordered.length)
+        ordered.push(parsed)
+      } else if (ordered[existingIdx]!.display_name === null && parsed.display_name !== null) {
+        ordered[existingIdx] = { ...ordered[existingIdx]!, display_name: parsed.display_name }
       }
     }
   }
 
-  for (const entry of legacyUnnamedMaxByKey.values()) {
-    for (let i = 0; i < entry.count; i += 1) {
-      ordered.push({
-        display_name: null,
-        state: entry.state,
-        pause_reason: entry.pause_reason,
-      })
-    }
-  }
-
-  if (readSupplementNames.size === 0) {
-    return ordered
-  }
-  const nameCounts = new Map<string, number>()
-  for (const item of ordered) {
-    if (item.display_name) {
-      nameCounts.set(item.display_name, (nameCounts.get(item.display_name) ?? 0) + 1)
-    }
-  }
-  return ordered.filter(
-    (item) => !(
-      item.display_name
-      && nameCounts.get(item.display_name) === 1
-      && readSupplementNames.has(item.display_name)
-    ),
-  )
+  return ordered
 }

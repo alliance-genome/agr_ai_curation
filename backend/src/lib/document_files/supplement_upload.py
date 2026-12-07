@@ -2060,7 +2060,21 @@ async def run_local_pdf_supplement_job(
                 job_id=job_id,
                 document_id=document_id,
                 message=f"Uploaded supplement {request.display_name}.",
-                metadata={"uploaded_file_id": str(file_id)},
+                metadata={
+                    "uploaded_file_id": str(file_id),
+                    "supplements": [
+                        {
+                            "provider_file_id": None,
+                            "display_name": request.display_name,
+                            "state": SupplementState.ADDED.value,
+                            "reason_code": None,
+                            "observed_at": None,
+                            "file_id": str(file_id),
+                            "measured_value": None,
+                            "limit_value": None,
+                        }
+                    ],
+                },
             )
             await asyncio.to_thread(
                 mark_files_ready,

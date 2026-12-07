@@ -643,6 +643,7 @@ export interface CurationReviewSession extends CurationSessionSummary {
   session_version: number
   workspace_layout?: CurationWorkspaceLayout | null
   extraction_results: CurationExtractionResultRecord[]
+  extraction_pending_supplements?: PendingSupplement[]
   latest_submission?: CurationSubmissionRecord | null
   submitted_at?: string | null
   paused_at?: string | null

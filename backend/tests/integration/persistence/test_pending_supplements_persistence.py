@@ -5,15 +5,19 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
+import asyncio
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import delete, select, update
 
+from src.api.chat_common import _persist_extraction_candidates, ExtractionEnvelopeCandidate
+from src.api.chat_execute_flow import _prepare_execute_flow_turn
 from src.api.pdf_viewer import list_document_files
 from src.lib.batch import streaming as batch_streaming
 from src.lib.batch.service import BatchService
+from src.lib.chat_history_repository import ChatHistoryRepository
 from src.lib.curation_workspace.curation_prep_invocation import build_chat_curation_prep_preview
 from src.lib.curation_workspace.extraction_results import persist_extraction_result
 from src.lib.curation_workspace.models import (
@@ -24,19 +28,27 @@ from src.lib.curation_workspace.session_serializers import _load_documents, _loa
 from src.lib.document_files.pending_supplements import (
     PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
     collect_extraction_pending_supplements,
+    filter_pending_supplements_read_in_files,
     pending_key_for_provider_file,
     pending_supplements_for_document,
 )
-from src.lib.document_files.readable import pending_supplements_snapshot_scope
+from src.lib.document_files.readable import (
+    SelectedFilesScope,
+    pending_supplements_snapshot_scope,
+)
+from src.lib.document_sources import supplement_add
 from src.schemas.viewer_files import PendingSupplementRef
 from src.lib.pdf_jobs import service as job_service
+from src.models.sql.chat_session import ChatSession
 from src.models.sql.curation_flow import CurationFlow
 from src.models.sql.batch import Batch, BatchDocument, BatchDocumentStatus, BatchStatus
 from src.models.sql.database import SessionLocal
 from src.models.sql.pdf_document import (
     DISPLAY_MODE_TEXT,
     FILE_ROLE_SUPPLEMENT,
+    FILE_STATUS_FAILED,
     FILE_STATUS_PENDING,
+    FILE_STATUS_READY,
     PDFDocument,
     PDFDocumentFile,
 )
@@ -77,6 +89,7 @@ def owner(monkeypatch):
             db.execute(delete(BatchDocument).where(BatchDocument.document_id.in_(doc_ids)))
             db.execute(delete(Batch).where(Batch.user_id == owner_id))
             db.execute(delete(CurationFlow).where(CurationFlow.user_id == owner_id))
+            db.execute(delete(ChatSession).where(ChatSession.user_auth_sub == auth_sub))
             db.execute(delete(PDFDocument).where(PDFDocument.id.in_(doc_ids)))
 
 
@@ -392,6 +405,21 @@ def test_review_session_hides_pending_supplements_of_foreign_owned_paper(owner):
             )
         )
         db.add(
+            PDFDocumentFile(
+                id=uuid4(),
+                document_id=paper.id,
+                role=FILE_ROLE_SUPPLEMENT,
+                display_name="Owner_Pending_Row.pdf",
+                status=FILE_STATUS_PENDING,
+                tab_order=1,
+                display_mode=DISPLAY_MODE_TEXT,
+                file_path=f"owner/{paper.id}/owner-pending-row.pdf",
+                file_hash="d" * 64,
+                file_size=123,
+                source_provider_source_file_id="pf-secret-row",
+            )
+        )
+        db.add(
             ReviewSessionModel(
                 id=foreign_session_id,
                 status=CurationSessionStatus.NEW,
@@ -409,6 +437,11 @@ def test_review_session_hides_pending_supplements_of_foreign_owned_paper(owner):
         user_map = _load_users(db, [auth_sub, other_auth_sub])
         detail = _session_detail(db, review_row, doc_map, user_map)
         assert detail.document.pending_supplements == []
+        assert all(
+            not (f.role == FILE_ROLE_SUPPLEMENT and f.status == FILE_STATUS_PENDING)
+            for f in detail.document.files
+        )
+        assert all(f.display_name != "Owner_Pending_Row.pdf" for f in detail.document.files)
 
 
 def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restart_recovery(owner):
@@ -533,9 +566,34 @@ def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restar
             )
             assert PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY not in saved_empty.extraction_result.metadata
 
-    # 4) Stale recovery during adding_supplements with a waiting sibling pauses cleanly instead of failing.
+    # 4) Stale recovery during adding_supplements with a waiting sibling pauses cleanly,
+    #    excludes the stale mixed job from pending metadata beforehand, marks the interrupted
+    #    pending PDFDocumentFile row failed, and allows resume preparation to reclaim it
+    #    instead of skipping as already_in_paper.
+    interrupted_file_id = uuid4()
     with SessionLocal.begin() as db:
         db.execute(delete(PdfProcessingJob).where(PdfProcessingJob.document_id == paper.id))
+        db.execute(
+            delete(PDFDocumentFile).where(
+                PDFDocumentFile.document_id == paper.id,
+                PDFDocumentFile.role == FILE_ROLE_SUPPLEMENT,
+            )
+        )
+        db.add(
+            PDFDocumentFile(
+                id=interrupted_file_id,
+                document_id=paper.id,
+                role=FILE_ROLE_SUPPLEMENT,
+                display_name="S1.xlsx",
+                status=FILE_STATUS_PENDING,
+                tab_order=1,
+                display_mode=DISPLAY_MODE_TEXT,
+                file_path=f"{auth_sub}/{paper.id}/{interrupted_file_id}.md",
+                file_hash="e" * 64,
+                file_size=100,
+                source_provider_source_file_id="pf-a",
+            )
+        )
         mixed_job = PdfProcessingJob(
             document_id=paper.id,
             user_id=owner_id,
@@ -560,6 +618,11 @@ def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restar
         )
         db.add(mixed_job)
         db.flush()
+
+        # Before stale reconciliation runs, the stale mixed job is inactive in BOTH outline and pending metadata.
+        assert job_service.supplement_wait_active(db, paper.id) is False
+        assert pending_supplements_for_document(db, paper.id) == []
+
         reconciled = job_service._reconcile_stale_job(
             db,
             mixed_job,
@@ -572,8 +635,18 @@ def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restar
         assert mixed_job.metadata_json["pause_reason"] == "backend_restart"
         states = {e["provider_file_id"]: e["state"] for e in mixed_job.metadata_json["supplements"]}
         assert states == {"pf-a": "queued", "pf-b": "waiting"}
+        interrupted_row = db.get(PDFDocumentFile, interrupted_file_id)
+        assert interrupted_row is not None
+        assert interrupted_row.status == FILE_STATUS_FAILED
 
-    # 5) Lossless pending_key deduplication keeps distinct same-named files and collapses state changes.
+    # Preparing the paper for resume reclaims the failed leftover and no longer sees pf-a as already in paper.
+    prepared_paper = asyncio.run(supplement_add._prepare_paper_for_add(paper.id, owner_id))
+    assert "pf-a" not in prepared_paper.live_provider_file_ids
+    with SessionLocal() as db:
+        assert db.get(PDFDocumentFile, interrupted_file_id) is None
+
+    # 5) Lossless pending_key deduplication keeps distinct same-named files, ignores keyless
+    #    entries, and collapses state changes.
     k1 = pending_key_for_provider_file(paper.id, "pf-same-1")
     k2 = pending_key_for_provider_file(paper.id, "pf-same-2")
     k_unnamed = pending_key_for_provider_file(paper.id, "pf-unnamed")
@@ -582,6 +655,7 @@ def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restar
             PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY: [
                 {"pending_key": k1, "display_name": "S1.xlsx", "state": "waiting", "pause_reason": None},
                 {"pending_key": k2, "display_name": "S1.xlsx", "state": "waiting", "pause_reason": None},
+                {"display_name": "Keyless_Ignored.xlsx", "state": "waiting", "pause_reason": None},
                 {"pending_key": k_unnamed, "display_name": None, "state": "waiting", "pause_reason": None},
             ]
         },
@@ -593,3 +667,191 @@ def test_scope_lock_snapshot_cancelled_row_exclusion_local_pdfx_and_mixed_restar
     ])
     assert len(merged) == 3
     assert [m.pending_key for m in merged] == [k1, k2, k_unnamed]
+
+
+def test_round2_guards_attempt_token_duplicate_names_flow_pin_and_deferred_snapshot(owner):
+    owner_id, auth_sub = owner
+    paper = _make_paper(owner_id)
+
+    # 1) verify_supplement_attempt_in_session rejects stale attempt tokens and cancel_requested under lock.
+    job_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.add(
+            PdfProcessingJob(
+                id=job_id,
+                document_id=paper.id,
+                user_id=owner_id,
+                filename=paper.filename,
+                status=PdfJobStatus.RUNNING.value,
+                current_stage=job_service.ADDING_SUPPLEMENTS_STAGE,
+                progress_percentage=25,
+                message="Adding",
+                cancel_requested=False,
+                metadata_json={
+                    job_service.JOB_KIND_KEY: job_service.SUPPLEMENT_WAIT_JOB_KIND,
+                    "wait_attempt": "attempt-new",
+                    "supplements": [
+                        {"provider_file_id": "pf-1", "display_name": "Table.xlsx", "state": "waiting", "file_id": None},
+                    ],
+                },
+            )
+        )
+
+    with SessionLocal.begin() as db:
+        tok_new = job_service.wait_attempt.set("attempt-new")
+        try:
+            job_service.verify_supplement_attempt_in_session(
+                db, job_id=job_id, document_id=paper.id
+            )
+        finally:
+            job_service.wait_attempt.reset(tok_new)
+
+        tok_old = job_service.wait_attempt.set("attempt-old")
+        try:
+            with pytest.raises(job_service.WaitAttemptEnded):
+                job_service.verify_supplement_attempt_in_session(
+                    db, job_id=job_id, document_id=paper.id
+                )
+        finally:
+            job_service.wait_attempt.reset(tok_old)
+
+        db.execute(
+            update(PdfProcessingJob)
+            .where(PdfProcessingJob.id == job_id)
+            .values(cancel_requested=True)
+        )
+        tok_cancel = job_service.wait_attempt.set("attempt-new")
+        try:
+            with pytest.raises(job_service.PDFCancellationError):
+                job_service.verify_supplement_attempt_in_session(
+                    db, job_id=job_id, document_id=paper.id
+                )
+        finally:
+            job_service.wait_attempt.reset(tok_cancel)
+
+    # Re-enable job for flow-turn snapshot & scope-pin checks.
+    with SessionLocal.begin() as db:
+        db.execute(
+            update(PdfProcessingJob)
+            .where(PdfProcessingJob.id == job_id)
+            .values(cancel_requested=False)
+        )
+        flow = CurationFlow(
+            user_id=owner_id,
+            name="Pin Scope Test Flow",
+            flow_definition={"version": "1.0", "entry_node_id": "n1", "nodes": [], "edges": []},
+            execution_count=0,
+        )
+        db.add(flow)
+        db.flush()
+        flow_id = flow.id
+
+    # 2) _prepare_execute_flow_turn carries pending_supplements on newly created turns AND
+    #    pins SelectedFilesScope to currently ready files without mutating saved Reading prefs.
+    with SessionLocal() as db:
+        flow_row = db.get(CurationFlow, flow_id)
+        assert flow_row is not None
+        repo = ChatHistoryRepository(db)
+        prepared = _prepare_execute_flow_turn(
+            db=db,
+            repository=repo,
+            flow=flow_row,
+            session_id=f"flow-sess-{uuid4()}",
+            user_id=auth_sub,
+            user_message="Run flow",
+            requested_turn_id=None,
+            active_document_id=paper.id,
+            flow_document_id=paper.id,
+        )
+        assert prepared.pending_supplements is not None
+        assert [p.display_name for p in prepared.pending_supplements] == ["Table.xlsx"]
+        assert isinstance(prepared.reading_scope, SelectedFilesScope)
+        assert prepared.reading_scope.document_id == str(paper.id)
+        assert len(prepared.reading_scope.file_ids) == 1
+        session_row = db.scalars(
+            select(ChatSession).where(ChatSession.user_auth_sub == auth_sub)
+        ).first()
+        assert session_row is not None
+        assert session_row.reading_customized is False
+
+    # 3) Deferred _persist_extraction_candidates preserves passed pending_supplements outside any ContextVar.
+    captured_pending = [
+        PendingSupplementRef(
+            pending_key=pending_key_for_provider_file(paper.id, "pf-deferred"),
+            display_name="Deferred_Supp.xlsx",
+            state="waiting",
+            pause_reason=None,
+        )
+    ]
+    deferred_session_id = f"deferred-sess-{uuid4()}"
+    with SessionLocal.begin() as db:
+        _persist_extraction_candidates(
+            candidates=[
+                ExtractionEnvelopeCandidate(
+                    adapter_key="gene",
+                    agent_key="gene_extractor",
+                    candidate_count=1,
+                    payload_json={"items": []},
+                    metadata={},
+                    files_read_unrecorded=True,
+                )
+            ],
+            document_id=str(paper.id),
+            user_id=auth_sub,
+            session_id=deferred_session_id,
+            trace_id=None,
+            source_kind=CurationExtractionSourceKind.CHAT,
+            pending_supplements=captured_pending,
+            db=db,
+        )
+    with SessionLocal() as db:
+        rec = db.scalars(
+            select(CurationExtractionResultRecord).where(
+                CurationExtractionResultRecord.origin_session_id == deferred_session_id
+            )
+        ).first()
+        assert rec is not None
+        assert [
+            item["display_name"]
+            for item in (rec.extraction_metadata or {}).get(PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY, [])
+        ] == ["Deferred_Supp.xlsx"]
+
+    # 4) Duplicate-named supplements: reading ready Table.xlsx (pf-ready) does NOT hide
+    #    still-pending Table.xlsx (pf-still-pending), while reading pf-ready DOES remove pf-ready.
+    ready_dup_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.add(
+            PDFDocumentFile(
+                id=ready_dup_id,
+                document_id=paper.id,
+                role=FILE_ROLE_SUPPLEMENT,
+                display_name="Table.xlsx",
+                status=FILE_STATUS_READY,
+                tab_order=1,
+                display_mode=DISPLAY_MODE_TEXT,
+                file_path=f"owner/{paper.id}/{ready_dup_id}.md",
+                file_hash="f" * 64,
+                file_size=50,
+                source_provider_source_file_id="pf-ready",
+            )
+        )
+    pending_dup_still = PendingSupplementRef(
+        pending_key=pending_key_for_provider_file(paper.id, "pf-still-pending"),
+        display_name="Table.xlsx",
+        state="waiting",
+        pause_reason=None,
+    )
+    pending_dup_read = PendingSupplementRef(
+        pending_key=pending_key_for_provider_file(paper.id, "pf-ready"),
+        display_name="Table.xlsx",
+        state="waiting",
+        pause_reason=None,
+    )
+    with SessionLocal() as db:
+        filtered = filter_pending_supplements_read_in_files(
+            db,
+            paper.id,
+            [pending_dup_still, pending_dup_read],
+            [{"role": FILE_ROLE_SUPPLEMENT, "file_id": str(ready_dup_id), "file_name": "Table.xlsx"}],
+        )
+        assert [item.pending_key for item in filtered] == [pending_dup_still.pending_key]

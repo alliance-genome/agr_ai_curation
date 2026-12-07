@@ -197,8 +197,8 @@ describe('WorkspaceHeader', () => {
           created_at: '2026-03-20T12:00:00Z',
           metadata: {
             pending_supplements_at_extraction: [
-              { display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
-              { display_name: 'Table_S3.pdf', state: 'adding', pause_reason: null },
+              { pending_key: 'k-s2', display_name: 'Table_S2.xlsx', state: 'waiting', pause_reason: null },
+              { pending_key: 'k-s3', display_name: 'Table_S3.pdf', state: 'adding', pause_reason: null },
             ],
           },
         },

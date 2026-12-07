@@ -642,10 +642,29 @@ def _prepare_execute_flow_turn(
             detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
         )
     scope_pending_supplements = None
+    effective_reading_scope = resolved_reading.scope
     if flow_document_id is not None:
+        from src.lib.chat_reading_files import list_ready_paper_files
         from src.lib.document_files.pending_supplements import pending_supplements_for_document
+        from src.lib.document_files.readable import ReadingScope, SelectedFilesScope
 
         scope_pending_supplements = tuple(pending_supplements_for_document(db, flow_document_id))
+        if (
+            scope_pending_supplements
+            and effective_reading_scope is ReadingScope.ALL_READY_FILES
+        ):
+            ready_file_ids = frozenset(
+                item.file_id
+                for item in list_ready_paper_files(
+                    db,
+                    document_id=flow_document_id,
+                    user_auth_sub=user_id,
+                )
+            )
+            effective_reading_scope = SelectedFilesScope(
+                str(flow_document_id),
+                ready_file_ids,
+            )
 
     user_turn = repository.append_message(
         session_id=session_id,
@@ -670,7 +689,8 @@ def _prepare_execute_flow_turn(
             flow_run_id=flow_run_id,
             effective_user_message=effective_user_message,
             replay_events=[],
-            reading_scope=resolved_reading.scope,
+            reading_scope=effective_reading_scope,
+            pending_supplements=scope_pending_supplements,
         )
 
     effective_user_message = user_turn.message.content
@@ -747,7 +767,7 @@ def _prepare_execute_flow_turn(
         effective_user_message=effective_user_message,
         replay_events=[],
         resume_trace_id=stored_trace_id,
-        reading_scope=resolved_reading.scope,
+        reading_scope=effective_reading_scope,
         pending_supplements=scope_pending_supplements,
     )
 

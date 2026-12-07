@@ -2404,5 +2404,155 @@ describe('BatchPage', () => {
         { document_id: 'doc-1', selected_file_ids: ['f-main', 'f-supp1'] },
       ])
     })
+
+    it('retains untouched paper B shortcut when customizing paper A so B selects its first ready supplement', async () => {
+      let docBFetchCount = 0
+      const submittedBodies: Array<{ documents: Array<{ document_id: string; selected_file_ids: string[] }> }> = []
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [{
+              id: 'flow-1', user_id: 7, name: 'Evidence Flow', description: 'Flow 1',
+              step_count: 2, execution_count: 1, last_executed_at: null,
+              created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+            }],
+            total: 1, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          submittedBodies.push(JSON.parse(String(init.body)))
+          return Promise.resolve(jsonResponse({
+            id: 'batch-shortcut',
+            flow_id: 'flow-1',
+            flow_name: 'Evidence Flow',
+            status: 'pending',
+            total_documents: 2,
+            completed_documents: 0,
+            failed_documents: 0,
+            skipped_documents: 0,
+            review_pending_documents: 0,
+            review_exhausted_documents: 0,
+            interrupted_documents: 0,
+            created_at: '2026-04-03T00:00:00Z',
+            started_at: null,
+            completed_at: null,
+            documents: [
+              { id: 'bd-a', document_id: 'doc-a', document_title: 'Paper A', position: 0, status: 'pending', selected_file_ids: ['a-main'], files_read: null, result_files: [] },
+              { id: 'bd-b', document_id: 'doc-b', document_title: 'Paper B', position: 1, status: 'pending', selected_file_ids: ['b-supp1'], files_read: null, result_files: [] },
+            ],
+          }))
+        }
+        if (url === '/api/flows/flow-1/validate-batch') {
+          return Promise.resolve(jsonResponse({ valid: true, errors: [] }))
+        }
+        if (url === '/api/batches' || url.startsWith('/api/batches?status=terminal') || url.startsWith('/api/batches?status=active')) {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        if (url === '/api/pdf-viewer/documents/doc-a/files') {
+          return Promise.resolve(jsonResponse({
+            document_id: 'doc-a',
+            files: [
+              {
+                file_id: 'a-main', role: 'main', display_name: 'a.pdf', display_mode: 'local_pdf',
+                status: 'ready', tab_order: 0, page_count: 8,
+                content_url: '/api/pdf-viewer/documents/doc-a/files/a-main/content',
+                download_url: '/api/weaviate/documents/doc-a/files/a-main/download', text_url: null,
+              },
+              {
+                file_id: 'a-supp1', role: 'supplement', display_name: 'A_S1.xlsx', display_mode: 'text',
+                status: 'ready', tab_order: 1, page_count: null, content_url: null,
+                download_url: '/api/weaviate/documents/doc-a/files/a-supp1/download',
+                text_url: '/api/pdf-viewer/documents/doc-a/files/a-supp1/text',
+              },
+            ],
+            pending_supplements: [],
+          }))
+        }
+        if (url === '/api/pdf-viewer/documents/doc-b/files') {
+          docBFetchCount += 1
+          if (docBFetchCount === 1) {
+            return Promise.resolve(jsonResponse({
+              document_id: 'doc-b',
+              files: [{
+                file_id: 'b-main', role: 'main', display_name: 'b.pdf', display_mode: 'local_pdf',
+                status: 'ready', tab_order: 0, page_count: 6,
+                content_url: '/api/pdf-viewer/documents/doc-b/files/b-main/content',
+                download_url: '/api/weaviate/documents/doc-b/files/b-main/download', text_url: null,
+              }],
+              pending_supplements: [
+                { pending_key: 'k-b1', display_name: 'B_S1.xlsx', state: 'waiting', pause_reason: null },
+              ],
+            }))
+          }
+          return Promise.resolve(jsonResponse({
+            document_id: 'doc-b',
+            files: [
+              {
+                file_id: 'b-main', role: 'main', display_name: 'b.pdf', display_mode: 'local_pdf',
+                status: 'ready', tab_order: 0, page_count: 6,
+                content_url: '/api/pdf-viewer/documents/doc-b/files/b-main/content',
+                download_url: '/api/weaviate/documents/doc-b/files/b-main/download', text_url: null,
+              },
+              {
+                file_id: 'b-supp1', role: 'supplement', display_name: 'B_S1.xlsx', display_mode: 'text',
+                status: 'ready', tab_order: 1, page_count: null, content_url: null,
+                download_url: '/api/weaviate/documents/doc-b/files/b-supp1/download',
+                text_url: '/api/pdf-viewer/documents/doc-b/files/b-supp1/text',
+              },
+            ],
+            pending_supplements: [],
+          }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([
+        { id: 'doc-a', title: 'Paper A' },
+        { id: 'doc-b', title: 'Paper B' },
+      ])
+
+      expect(await screen.findByRole('button', { name: 'Reading: Both files' })).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: 'Reading: Main paper, 1 pending' })).toBeInTheDocument()
+
+      // Apply "Supplements" shortcut across both papers, then customize Paper A.
+      fireEvent.click(screen.getByRole('button', { name: 'Supplements' }))
+      const paperAMenuBtn = await screen.findByRole('button', { name: 'Reading: A_S1.xlsx' })
+      fireEvent.click(paperAMenuBtn)
+      fireEvent.click(await screen.findByText('a.pdf'))
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+      // Paper B's first supplement now finishes converting; Paper B must still honor "Supplements"!
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: 'agr:paper-files-refresh',
+            newValue: JSON.stringify({
+              documentId: 'doc-b',
+              timestamp: Date.now(),
+              nonce: 'refresh-b',
+              senderId: 'other-tab',
+            }),
+          }),
+        )
+      })
+
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /pending/i })).not.toBeInTheDocument()
+      })
+
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Curation flow' }))
+      fireEvent.click(await screen.findByRole('option', { name: 'Evidence Flow' }))
+      const startBtn = await screen.findByRole('button', { name: 'Run batch' })
+      await waitFor(() => expect(startBtn).toBeEnabled())
+      fireEvent.click(startBtn)
+
+      await waitFor(() => expect(submittedBodies.length).toBe(1))
+      expect(submittedBodies[0]!.documents).toEqual([
+        { document_id: 'doc-a', selected_file_ids: ['a-main', 'a-supp1'] },
+        { document_id: 'doc-b', selected_file_ids: ['b-supp1'] },
+      ])
+    })
   })
 })

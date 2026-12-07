@@ -166,6 +166,7 @@ def _stub_stream_turn_persistence(monkeypatch):
         document_id: str | None = None,
         flow_terminal_events=None,
         validation_review=None,
+        pending_supplements=None,
         failure_message=None,
         failure_state="turn_failed",
     ):
@@ -176,6 +177,7 @@ def _stub_stream_turn_persistence(monkeypatch):
             session_id=session_id,
             trace_id=trace_id,
             source_kind=chat.CurationExtractionSourceKind.CHAT,
+            pending_supplements=pending_supplements,
         )
         return _assistant_record(
             session_id=session_id,

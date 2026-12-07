@@ -83,6 +83,7 @@ import { safeGetJson, safeRemoveItem, safeSetJson } from '@/lib/browserStorage';
 import FileReadingMenu, { getReadyViewerFiles } from '@/components/documents/FileReadingMenu';
 import { onPaperFilesRefresh } from '@/components/pdfViewer/pdfEvents';
 import {
+  ViewerFilesContractError,
   fetchViewerFiles,
   parsePendingSupplements,
   type PendingSupplement,
@@ -632,8 +633,10 @@ const BatchPage: React.FC = () => {
   const [selectedFileIdsByDocId, setSelectedFileIdsByDocId] = useState<Record<string, string[]>>({});
   const [clearedBySupplementsOnlyDocIds, setClearedBySupplementsOnlyDocIds] = useState<Set<string>>(() => new Set());
   const [activeReadingShortcut, setActiveReadingShortcut] = useState<BatchReadingShortcut | null>('all');
-  const activeReadingShortcutRef = useRef<BatchReadingShortcut | null>('all');
+  const defaultReadingShortcutRef = useRef<BatchReadingShortcut>('all');
+  const shortcutByDocIdRef = useRef<Record<string, BatchReadingShortcut>>({});
   const customizedDocIdsRef = useRef<Set<string>>(new Set());
+  const trailingBackgroundFetchDocIdsRef = useRef<Set<string>>(new Set());
   const [isStartingBatch, setIsStartingBatch] = useState(false);
 
   // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
@@ -689,6 +692,7 @@ const BatchPage: React.FC = () => {
     isMountedRef.current = true;
     const controllers = fileFetchControllersRef.current;
     const requestedIds = requestedFileDocIdsRef.current;
+    const trailingBackgroundIds = trailingBackgroundFetchDocIdsRef.current;
     return () => {
       isMountedRef.current = false;
       for (const controller of controllers.values()) {
@@ -696,6 +700,7 @@ const BatchPage: React.FC = () => {
       }
       controllers.clear();
       requestedIds.clear();
+      trailingBackgroundIds.clear();
       invalidatePendingRecentBatchRequest();
     };
   }, [invalidatePendingRecentBatchRequest]);
@@ -705,9 +710,12 @@ const BatchPage: React.FC = () => {
     const existingController = fileFetchControllersRef.current.get(docId);
     if (existingController) {
       if (background) {
-        // Skip overlapping background polls instead of aborting an in-flight request.
+        // Queue one trailing background refresh so an admission/completion signal
+        // arriving during an in-flight GET is never lost.
+        trailingBackgroundFetchDocIdsRef.current.add(docId);
         return;
       }
+      trailingBackgroundFetchDocIdsRef.current.delete(docId);
       existingController.abort();
     }
     const controller = new AbortController();
@@ -743,13 +751,13 @@ const BatchPage: React.FC = () => {
           error: null,
         },
       }));
-      const activeShortcut = activeReadingShortcutRef.current;
+      const docShortcut = shortcutByDocIdRef.current[docId] ?? defaultReadingShortcutRef.current;
       const isCustomized = customizedDocIdsRef.current.has(docId);
       setSelectedFileIdsByDocId((prev) => {
-        if (!isCustomized && activeShortcut !== null) {
+        if (!isCustomized) {
           return {
             ...prev,
-            [docId]: selectFileIdsForShortcut(readyFiles, activeShortcut),
+            [docId]: selectFileIdsForShortcut(readyFiles, docShortcut),
           };
         }
         return {
@@ -757,7 +765,7 @@ const BatchPage: React.FC = () => {
           [docId]: reconcileSelectedFileIds(readyFiles, prev[docId]),
         };
       });
-      if (!isCustomized && activeShortcut === 'supplements_only') {
+      if (!isCustomized && docShortcut === 'supplements_only') {
         const nextIds = selectFileIdsForShortcut(readyFiles, 'supplements_only');
         setClearedBySupplementsOnlyDocIds((prev) => {
           const shouldBeCleared = nextIds.length === 0;
@@ -797,6 +805,13 @@ const BatchPage: React.FC = () => {
     } finally {
       if (fileFetchControllersRef.current.get(docId) === controller) {
         fileFetchControllersRef.current.delete(docId);
+        if (
+          trailingBackgroundFetchDocIdsRef.current.delete(docId)
+          && isMountedRef.current
+          && requestedFileDocIdsRef.current.has(docId)
+        ) {
+          void loadDocumentFiles(docId, { background: true });
+        }
       }
     }
   }, []);
@@ -812,8 +827,10 @@ const BatchPage: React.FC = () => {
       }
       fileFetchControllersRef.current.clear();
       requestedFileDocIdsRef.current.clear();
+      trailingBackgroundFetchDocIdsRef.current.clear();
       customizedDocIdsRef.current.clear();
-      activeReadingShortcutRef.current = 'all';
+      shortcutByDocIdRef.current = {};
+      defaultReadingShortcutRef.current = 'all';
       return;
     }
 
@@ -831,9 +848,24 @@ const BatchPage: React.FC = () => {
         requestedFileDocIdsRef.current.delete(docId);
       }
     }
+    for (const docId of Array.from(trailingBackgroundFetchDocIdsRef.current)) {
+      if (!currentSet.has(docId)) {
+        trailingBackgroundFetchDocIdsRef.current.delete(docId);
+      }
+    }
     for (const docId of Array.from(customizedDocIdsRef.current)) {
       if (!currentSet.has(docId)) {
         customizedDocIdsRef.current.delete(docId);
+      }
+    }
+    for (const docId of Object.keys(shortcutByDocIdRef.current)) {
+      if (!currentSet.has(docId)) {
+        delete shortcutByDocIdRef.current[docId];
+      }
+    }
+    for (const docId of currentIds) {
+      if (!customizedDocIdsRef.current.has(docId) && !(docId in shortcutByDocIdRef.current)) {
+        shortcutByDocIdRef.current[docId] = defaultReadingShortcutRef.current;
       }
     }
 
@@ -886,7 +918,8 @@ const BatchPage: React.FC = () => {
 
   const handleDocumentReadingChange = useCallback((docId: string, nextSelectedIds: string[]) => {
     customizedDocIdsRef.current.add(docId);
-    activeReadingShortcutRef.current = null;
+    delete shortcutByDocIdRef.current[docId];
+    defaultReadingShortcutRef.current = 'all';
     setActiveReadingShortcut(null);
     setSelectedFileIdsByDocId((prev) => ({
       ...prev,
@@ -903,19 +936,22 @@ const BatchPage: React.FC = () => {
   const handleApplyReadingShortcut = useCallback((shortcut: BatchReadingShortcut) => {
     const nextSelections: Record<string, string[]> = {};
     const nextClearedBySupplementsOnly = new Set<string>();
+    const nextShortcutsByDoc: Record<string, BatchReadingShortcut> = {};
 
     for (const doc of batchState.documents) {
       const fileState = filesByDocId[doc.document_id];
       const readyFiles = fileState?.status === 'ready' ? fileState.readyFiles : [];
       const nextIds = selectFileIdsForShortcut(readyFiles, shortcut);
       nextSelections[doc.document_id] = nextIds;
+      nextShortcutsByDoc[doc.document_id] = shortcut;
       if (shortcut === 'supplements_only' && nextIds.length === 0) {
         nextClearedBySupplementsOnly.add(doc.document_id);
       }
     }
 
     customizedDocIdsRef.current.clear();
-    activeReadingShortcutRef.current = shortcut;
+    defaultReadingShortcutRef.current = shortcut;
+    shortcutByDocIdRef.current = nextShortcutsByDoc;
     setActiveReadingShortcut(shortcut);
     setSelectedFileIdsByDocId(nextSelections);
     setClearedBySupplementsOnlyDocIds(nextClearedBySupplementsOnly);
@@ -1098,6 +1134,90 @@ const BatchPage: React.FC = () => {
     });
   }, [replaceAuditEvents]);
 
+  const runPendingRefreshInFlightRef = useRef<boolean>(false);
+  const runPendingRefreshTrailingBatchIdRef = useRef<string | null>(null);
+
+  const refreshBatchPendingSupplements = useCallback(async (batchId: string) => {
+    if (runPendingRefreshInFlightRef.current) {
+      runPendingRefreshTrailingBatchIdRef.current = batchId;
+      return;
+    }
+    runPendingRefreshInFlightRef.current = true;
+    try {
+      const res = await fetch(`/api/batches/${batchId}`, { credentials: 'include' });
+      if (!res.ok || !isMountedRef.current || activeBatchIdRef.current !== batchId) {
+        return;
+      }
+      const payload = await res.json();
+      const docs = Array.isArray(payload?.documents) ? payload.documents : null;
+      if (!docs) {
+        return;
+      }
+      const pendingByDocId = new Map<string, {
+        pending_supplements: PendingSupplement[];
+        extraction_pending_supplements: PendingSupplement[];
+      }>();
+      for (const item of docs) {
+        if (!item || typeof item.document_id !== 'string') continue;
+        pendingByDocId.set(item.document_id, {
+          pending_supplements: parsePendingSupplements(item.pending_supplements),
+          extraction_pending_supplements: parsePendingSupplements(
+            item.extraction_pending_supplements,
+          ),
+        });
+      }
+      if (pendingByDocId.size === 0 || !isMountedRef.current) {
+        return;
+      }
+      setBatchState((prev) => {
+        if (activeBatchIdRef.current !== batchId) return prev;
+        return {
+          ...prev,
+          documents: prev.documents.map((doc) => {
+            const refreshed = pendingByDocId.get(doc.document_id);
+            if (!refreshed) return doc;
+            return {
+              ...doc,
+              pending_supplements: refreshed.pending_supplements,
+              extraction_pending_supplements:
+                refreshed.extraction_pending_supplements.length > 0
+                  ? refreshed.extraction_pending_supplements
+                  : doc.extraction_pending_supplements,
+            };
+          }),
+        };
+      });
+    } catch (error) {
+      if (!isMountedRef.current || activeBatchIdRef.current !== batchId) {
+        return;
+      }
+      if (error instanceof ViewerFilesContractError) {
+        console.error('Failed to parse batch pending supplements:', error);
+        addAuditEvent({
+          type: 'SUPERVISOR_ERROR',
+          timestamp: new Date(),
+          sessionId: batchId,
+          details: {
+            error: error.message,
+            context: 'Batch pending supplements refresh failed',
+          },
+        });
+        setSnackbar({ open: true, message: error.message, severity: 'error' });
+      }
+    } finally {
+      runPendingRefreshInFlightRef.current = false;
+      const trailingBatchId = runPendingRefreshTrailingBatchIdRef.current;
+      runPendingRefreshTrailingBatchIdRef.current = null;
+      if (
+        trailingBatchId
+        && isMountedRef.current
+        && activeBatchIdRef.current === trailingBatchId
+      ) {
+        void refreshBatchPendingSupplements(trailingBatchId);
+      }
+    }
+  }, [addAuditEvent]);
+
   useEffect(() => {
     if (batchState.status !== 'running' || !activeBatchId) return;
     const batchId = activeBatchId;
@@ -1169,6 +1289,13 @@ const BatchPage: React.FC = () => {
               data.skip_reason,
               `DOCUMENT_STATUS event for ${docId}`,
             );
+            const hasExtractionPendingSupplements = Object.prototype.hasOwnProperty.call(
+              data,
+              'extraction_pending_supplements',
+            );
+            const parsedExtractionPendingSupplements = hasExtractionPendingSupplements
+              ? parsePendingSupplements(data.extraction_pending_supplements)
+              : undefined;
             const setAside = readBatchSetAside(docStatus, data.review_details, docId);
 
             // Reconnects repeat durable document statuses. Use the same audit ID on replay.
@@ -1246,17 +1373,8 @@ const BatchPage: React.FC = () => {
                     files_read: Object.prototype.hasOwnProperty.call(data, 'files_read')
                       ? (parsedFilesRead ?? null)
                       : d.files_read,
-                    extraction_pending_supplements: Object.prototype.hasOwnProperty.call(
-                      data,
-                      'extraction_pending_supplements',
-                    )
-                      ? (() => {
-                          try {
-                            return parsePendingSupplements(data.extraction_pending_supplements);
-                          } catch {
-                            return d.extraction_pending_supplements;
-                          }
-                        })()
+                    extraction_pending_supplements: hasExtractionPendingSupplements
+                      ? parsedExtractionPendingSupplements
                       : d.extraction_pending_supplements,
                     skip_reason: Object.prototype.hasOwnProperty.call(data, 'skip_reason')
                       ? (parsedSkipReason ?? null)
@@ -1334,54 +1452,9 @@ const BatchPage: React.FC = () => {
               documents: applyDocumentProvenance(prev.documents, provenance),
             }));
             stop();
-            // Quietly refresh terminal batch pending-supplement metadata so live and
+            // Refresh terminal batch pending-supplement metadata so live and
             // historical warnings reflect post-run readiness accurately.
-            void fetch(`/api/batches/${batchId}`, { credentials: 'include' })
-              .then(async (res) => {
-                if (!res.ok || !isMountedRef.current) return;
-                const payload = await res.json();
-                const docs = Array.isArray(payload?.documents) ? payload.documents : null;
-                if (!docs) return;
-                const pendingByDocId = new Map<string, {
-                  pending_supplements: PendingSupplement[];
-                  extraction_pending_supplements: PendingSupplement[];
-                }>();
-                for (const item of docs) {
-                  if (!item || typeof item.document_id !== 'string') continue;
-                  try {
-                    pendingByDocId.set(item.document_id, {
-                      pending_supplements: parsePendingSupplements(item.pending_supplements),
-                      extraction_pending_supplements: parsePendingSupplements(
-                        item.extraction_pending_supplements,
-                      ),
-                    });
-                  } catch {
-                    // Ignore malformed fields in background refresh.
-                  }
-                }
-                if (pendingByDocId.size === 0 || !isMountedRef.current) return;
-                setBatchState((prev) => {
-                  if (activeBatchIdRef.current !== batchId) return prev;
-                  return {
-                    ...prev,
-                    documents: prev.documents.map((doc) => {
-                      const refreshed = pendingByDocId.get(doc.document_id);
-                      if (!refreshed) return doc;
-                      return {
-                        ...doc,
-                        pending_supplements: refreshed.pending_supplements,
-                        extraction_pending_supplements:
-                          refreshed.extraction_pending_supplements.length > 0
-                            ? refreshed.extraction_pending_supplements
-                            : doc.extraction_pending_supplements,
-                      };
-                    }),
-                  };
-                });
-              })
-              .catch(() => {
-                // Keep SSE-hydrated completion state on background refresh errors.
-              });
+            void refreshBatchPendingSupplements(batchId);
             // Show toast notification
             if (status === 'cancelled') {
               setSnackbar({
@@ -1492,7 +1565,7 @@ const BatchPage: React.FC = () => {
       }
       return false;
     });
-  }, [activeBatchId, batchState.status, addAuditEvent]);
+  }, [activeBatchId, batchState.status, addAuditEvent, refreshBatchPendingSupplements]);
 
   // Auto-resume running batch on mount
   useEffect(() => {
@@ -2195,6 +2268,40 @@ const BatchPage: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [batchState.status, loadDocumentFiles, setupPendingDocIdsKey]);
+
+  const runDocIdsKey = batchState.status !== 'setup' && activeBatchId
+    ? batchState.documents.map((doc) => doc.document_id).join('\0')
+    : '';
+  const runPendingDocIdsKey = batchState.status !== 'setup' && activeBatchId
+    ? batchState.documents
+        .filter((doc) => (doc.pending_supplements?.length ?? 0) > 0)
+        .map((doc) => doc.document_id)
+        .join('\0')
+    : '';
+
+  useEffect(() => {
+    if (batchState.status === 'setup' || !activeBatchId || !runDocIdsKey) {
+      return;
+    }
+    const runDocIdSet = new Set(runDocIdsKey.split('\0'));
+    return onPaperFilesRefresh((signal) => {
+      if (runDocIdSet.has(signal.documentId)) {
+        void refreshBatchPendingSupplements(activeBatchId);
+      }
+    });
+  }, [activeBatchId, batchState.status, refreshBatchPendingSupplements, runDocIdsKey]);
+
+  useEffect(() => {
+    if (batchState.status === 'setup' || !activeBatchId || !runPendingDocIdsKey) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshBatchPendingSupplements(activeBatchId);
+    }, PAPER_FILES_PENDING_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeBatchId, batchState.status, refreshBatchPendingSupplements, runPendingDocIdsKey]);
 
   const setupPendingPapersCount = isSetup
     ? batchState.documents.filter(

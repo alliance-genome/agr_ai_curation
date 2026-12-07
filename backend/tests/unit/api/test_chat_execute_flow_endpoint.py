@@ -222,6 +222,14 @@ class _DummyFlowQuery:
         return self._flow
 
 
+class _DummyEmptyResult:
+    def all(self):
+        return []
+
+    def scalars(self):
+        return self
+
+
 class _DummyDB:
     def __init__(self, flow):
         self._flow = flow
@@ -230,6 +238,9 @@ class _DummyDB:
 
     def query(self, _model):
         return _DummyFlowQuery(self._flow)
+
+    def execute(self, *_args, **_kwargs):
+        return _DummyEmptyResult()
 
     def commit(self):
         self.commit_calls += 1

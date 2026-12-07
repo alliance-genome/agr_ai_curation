@@ -90,9 +90,10 @@ export default function WorkspaceHeader({
   const primaryDocId = getPrimaryDocumentId(session)
   const popoverOpen = Boolean(popoverAnchorEl)
   const resolvedLivePending = livePendingSupplements ?? session.document.pending_supplements ?? []
-  const extractionPending = extractPendingSupplementsFromExtractionResults(
-    session.extraction_results,
-  )
+  const extractionPending =
+    session.extraction_pending_supplements !== undefined
+      ? session.extraction_pending_supplements
+      : extractPendingSupplementsFromExtractionResults(session.extraction_results)
   const pendingPillLabel = formatCurationHeaderPendingLabel(
     resolvedLivePending,
     extractionPending,

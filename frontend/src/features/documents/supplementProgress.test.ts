@@ -227,6 +227,57 @@ describe('supplementProgress parser (interface I1)', () => {
     expect(getJobPauseReason(nonSupplementPaused)).toBeNull()
   })
 
+  it('recognizes local PDF supplement upload entries identified by file_id without provider_file_id', () => {
+    const parsed = parseSupplementJobProgress({
+      job_kind: 'supplement_add',
+      upload_mode: 'local_pdfx',
+      supplements: [
+        {
+          provider_file_id: null,
+          file_id: 'f-local-1',
+          display_name: 'Uploaded_S1.pdf',
+          state: 'adding',
+        },
+        {
+          provider_file_id: null,
+          file_id: 'f-local-2',
+          display_name: 'Uploaded_S2.pdf',
+          state: 'added',
+        },
+      ],
+    })
+
+    expect(parsed).toEqual({
+      job_kind: 'supplement_add',
+      current_stage: null,
+      supplement_wait_ends_at: null,
+      supplements: [
+        {
+          recognized: true,
+          provider_file_id: null,
+          display_name: 'Uploaded_S1.pdf',
+          state: 'adding',
+          reason_code: null,
+          observed_at: null,
+          file_id: 'f-local-1',
+          measured_value: null,
+          limit_value: null,
+        },
+        {
+          recognized: true,
+          provider_file_id: null,
+          display_name: 'Uploaded_S2.pdf',
+          state: 'added',
+          reason_code: null,
+          observed_at: null,
+          file_id: 'f-local-2',
+          measured_value: null,
+          limit_value: null,
+        },
+      ],
+    })
+  })
+
   it('validates supplement_wait_ends_at strictly as an ISO-8601 timestamp with timezone', () => {
     for (const valid of [
       '2026-11-24T15:30:00+00:00',

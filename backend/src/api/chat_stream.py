@@ -464,6 +464,7 @@ async def chat_endpoint(
                         session_id=session_id,
                         trace_id=trace_id,
                         source_kind=CurationExtractionSourceKind.CHAT,
+                        pending_supplements=prepared_turn.pending_supplements,
                         db=db,
                     )
                     _append_preferred_flow_transcript_rows(
@@ -1181,6 +1182,7 @@ async def chat_stream_endpoint(
                         document_id=document_id,
                         flow_terminal_events=flow_terminal_events,
                         validation_review=validation_review,
+                        pending_supplements=prepared_turn.pending_supplements,
                     )
                 except ChatHistorySessionNotFoundError:
                     sentry_terminal_status = "session_gone"

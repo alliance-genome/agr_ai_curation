@@ -389,8 +389,10 @@ def _reconcile_interrupted_adding_entries(session, job: PdfProcessingJob) -> Non
     """Reconcile any ``adding`` supplement entries before pausing a mixed add/wait job.
 
     If a supplement finished committing its ready ``PDFDocumentFile`` row before the crash,
-    preserve it as ``added`` with its ``file_id``; otherwise move it back to ``queued`` so
-    resume re-checks and adds it cleanly alongside its still-``waiting`` siblings.
+    preserve it as ``added`` with its ``file_id``. Otherwise mark any uncommitted pending
+    reservation row for that supplement as ``failed`` (so resume's existing failed-leftover
+    cleanup reclaims its partial artifacts instead of skipping it as ``already_in_paper``)
+    and move the entry back to ``queued``.
     """
     metadata = job.metadata_json if isinstance(job.metadata_json, dict) else None
     if not metadata:
@@ -400,23 +402,28 @@ def _reconcile_interrupted_adding_entries(session, job: PdfProcessingJob) -> Non
         isinstance(entry, dict) and entry.get("state") == "adding" for entry in entries
     ):
         return
-    ready_rows = session.execute(
-        select(
-            PDFDocumentFile.id,
-            PDFDocumentFile.source_provider_source_file_id,
-            PDFDocumentFile.source_provider_pdf_artifact_id,
-        ).where(
+    # Lock the paper row so leftover reservation status updates serialize with file writers.
+    session.execute(select(PDFDocument.id).where(PDFDocument.id == job.document_id).with_for_update())
+    existing_rows = session.execute(
+        select(PDFDocumentFile).where(
             PDFDocumentFile.document_id == job.document_id,
             PDFDocumentFile.role == FILE_ROLE_SUPPLEMENT,
-            PDFDocumentFile.status == FILE_STATUS_READY,
+            PDFDocumentFile.status.in_((FILE_STATUS_READY, FILE_STATUS_PENDING)),
         )
-    ).all()
+    ).scalars().all()
     ready_by_provider: dict[str, str] = {}
-    for file_id, source_id, pdf_artifact_id in ready_rows:
-        if source_id:
-            ready_by_provider[source_id] = str(file_id)
-        if pdf_artifact_id:
-            ready_by_provider[pdf_artifact_id] = str(file_id)
+    pending_by_provider: dict[str, list[PDFDocumentFile]] = {}
+    for row in existing_rows:
+        if row.status == FILE_STATUS_READY:
+            if row.source_provider_source_file_id:
+                ready_by_provider[row.source_provider_source_file_id] = str(row.id)
+            if row.source_provider_pdf_artifact_id:
+                ready_by_provider[row.source_provider_pdf_artifact_id] = str(row.id)
+        elif row.status == FILE_STATUS_PENDING:
+            if row.source_provider_source_file_id:
+                pending_by_provider.setdefault(row.source_provider_source_file_id, []).append(row)
+            if row.source_provider_pdf_artifact_id:
+                pending_by_provider.setdefault(row.source_provider_pdf_artifact_id, []).append(row)
 
     updated_entries: list[dict] = []
     for entry in entries:
@@ -429,6 +436,10 @@ def _reconcile_interrupted_adding_entries(session, job: PdfProcessingJob) -> Non
             if ready_file_id is not None:
                 updated_entries.append({**entry, "state": "added", "file_id": ready_file_id})
             else:
+                if isinstance(provider_file_id, str):
+                    for pending_row in pending_by_provider.get(provider_file_id, ()):
+                        pending_row.status = FILE_STATUS_FAILED
+                        pending_row.error_message = "Interrupted before supplement add completed"
                 updated_entries.append({**entry, "state": "queued"})
         else:
             updated_entries.append(entry)
@@ -470,6 +481,22 @@ def pause_supplement_wait(
             _finalize_cancelled(session, job, now=now)
         elif not _expire_wait(job, now):
             _pause_wait(job, reason)
+
+
+def verify_supplement_attempt_in_session(
+    session,
+    *,
+    job_id: UUID | str,
+    document_id: UUID | str,
+) -> None:
+    """Verify attempt ownership and non-cancellation under the job-row lock before reserving rows."""
+    job = session.get(PdfProcessingJob, _to_uuid(job_id), with_for_update=True)
+    expected_doc = _to_uuid(document_id)
+    if job is None or job.document_id != expected_doc or job.status in _TERMINAL_STATUSES:
+        raise WaitAttemptEnded()
+    if job.cancel_requested or job.status == PdfJobStatus.CANCEL_REQUESTED.value:
+        raise PDFCancellationError("Processing cancelled by user request")
+    _require_current_attempt(job)
 
 
 def record_supplement_added_in_session(
@@ -525,7 +552,7 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
         entries = metadata.get("supplements")
         checksums = metadata.get("selection_checksums", {})
         uploaded = metadata.get("uploaded_supplement")
-        raw_outage_counts = metadata.pop("outage_counts", None)
+        raw_outage_counts = metadata.get("outage_counts")
         outage_counts = (
             {
                 str(k): int(v)
@@ -1662,6 +1689,14 @@ def _has_waiting_supplement_entries(job: PdfProcessingJob) -> bool:
     return any(isinstance(entry, dict) and entry.get("state") == "waiting" for entry in entries)
 
 
+def is_stale_adding_supplement_job(job: PdfProcessingJob, *, now: datetime) -> bool:
+    """Whether a job in ``adding_supplements`` has exceeded the stale-inactivity bound."""
+    if job.current_stage != ADDING_SUPPLEMENTS_STAGE:
+        return False
+    stale_seconds = _stale_timeout_seconds()
+    return stale_seconds > 0 and (now - _last_activity_timestamp(job)).total_seconds() > stale_seconds
+
+
 def supplement_wait_active(session, document_id: UUID | str) -> bool:
     """Whether a living import is waiting for the provider to convert this paper's supplements.
 
@@ -1670,8 +1705,8 @@ def supplement_wait_active(session, document_id: UUID | str) -> bool:
     first heartbeat) or polling (``running``), whose last activity is recent by
     the same test as the dead-wait cancel — or currently in ``adding_supplements``
     for an already-converted supplement while other chosen supplements are still
-    in ``waiting``. A job asked to stop, or ended by any route, does not count.
-    Uses the caller's session; never cached.
+    in ``waiting`` and the adding worker is still live. A job asked to stop, or
+    ended by any route, does not count. Uses the caller's session; never cached.
     """
     job = session.execute(
         select(PdfProcessingJob).where(
@@ -1684,12 +1719,7 @@ def supplement_wait_active(session, document_id: UUID | str) -> bool:
         return False
     now = datetime.now(timezone.utc)
     if job.current_stage == ADDING_SUPPLEMENTS_STAGE:
-        if not _has_waiting_supplement_entries(job):
-            return False
-        stale_seconds = _stale_timeout_seconds()
-        if stale_seconds > 0 and (now - _last_activity_timestamp(job)).total_seconds() > stale_seconds:
-            return False
-        return True
+        return _has_waiting_supplement_entries(job) and not is_stale_adding_supplement_job(job, now=now)
     return not _polling_stopped(job, now=now)
 
 

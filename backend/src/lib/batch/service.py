@@ -781,7 +781,18 @@ class BatchService:
                 adapter_key_by_session_id[i] for i in ids
             ]
 
-        by_document = {d.document_id: d.id for d in completed}
+        extraction_history_statuses = (
+            BatchDocumentStatus.COMPLETED,
+            BatchDocumentStatus.REVIEW_PENDING,
+            BatchDocumentStatus.REVIEW_EXHAUSTED,
+            BatchDocumentStatus.INTERRUPTED,
+        )
+        completed_batch_doc_ids = {d.id for d in completed}
+        by_document = {
+            d.document_id: d.id
+            for d in documents
+            if d.status in extraction_history_statuses
+        }
         document_ids = list(by_document)
         record = CurationExtractionResultRecord
         extraction_metadatas_by_batch_doc: dict[UUID, list[Any]] = {}
@@ -807,19 +818,20 @@ class BatchService:
             for row in rows:
                 batch_doc_id = by_document[row.document_id]
                 entry = metadata[batch_doc_id]
-                entry["extraction_result_ids"].append(str(row.id))
-                entry["extraction_result_refs"].append(
-                    {
-                        "result_ref": f"extraction-result:{row.id}",
-                        "extraction_result_id": str(row.id),
-                        "adapter_key": row.adapter_key,
-                        "agent_key": row.agent_key,
-                        "candidate_count": row.candidate_count,
-                        "trace_id": row.trace_id,
-                    }
-                )
-                if entry["origin_session_id"] is None and row.origin_session_id:
-                    entry["origin_session_id"] = row.origin_session_id
+                if batch_doc_id in completed_batch_doc_ids:
+                    entry["extraction_result_ids"].append(str(row.id))
+                    entry["extraction_result_refs"].append(
+                        {
+                            "result_ref": f"extraction-result:{row.id}",
+                            "extraction_result_id": str(row.id),
+                            "adapter_key": row.adapter_key,
+                            "agent_key": row.agent_key,
+                            "candidate_count": row.candidate_count,
+                            "trace_id": row.trace_id,
+                        }
+                    )
+                    if entry["origin_session_id"] is None and row.origin_session_id:
+                        entry["origin_session_id"] = row.origin_session_id
                 row_meta = getattr(row, "extraction_metadata", None)
                 if isinstance(row_meta, dict):
                     extraction_metadatas_by_batch_doc.setdefault(batch_doc_id, []).append(row_meta)

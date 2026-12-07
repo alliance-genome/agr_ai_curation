@@ -1338,8 +1338,12 @@ function CurationWorkspacePageContent({
     ? polledPaperFiles.pendingSupplements
     : initialPendingSupplements
   const extractionPendingSupplements = useMemo(
-    () => extractPendingSupplementsFromExtractionResults(workspace.session.extraction_results),
-    [workspace.session.extraction_results],
+    () => (
+      workspace.session.extraction_pending_supplements !== undefined
+        ? workspace.session.extraction_pending_supplements
+        : extractPendingSupplementsFromExtractionResults(workspace.session.extraction_results)
+    ),
+    [workspace.session.extraction_pending_supplements, workspace.session.extraction_results],
   )
   const pendingSupplementsWarning = useMemo(
     () => formatCurationPendingSupplementsWarning(

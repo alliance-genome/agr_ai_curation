@@ -120,7 +120,11 @@ def pending_supplements_for_documents(
     now: datetime | None = None,
 ) -> dict[UUID, list[PendingSupplementRef]]:
     """Return live pending supplements for each requested document in two batch queries."""
-    from src.lib.pdf_jobs.service import _POLLING_STAGES, _polling_stopped
+    from src.lib.pdf_jobs.service import (
+        _POLLING_STAGES,
+        _polling_stopped,
+        is_stale_adding_supplement_job,
+    )
 
     parsed_ids: list[UUID] = []
     seen_ids: set[UUID] = set()
@@ -164,8 +168,10 @@ def pending_supplements_for_documents(
         is_cancelled = bool(job.cancel_requested) or job.status == PdfJobStatus.CANCEL_REQUESTED.value
         is_dead_poll = (
             job.status in (PdfJobStatus.PENDING.value, PdfJobStatus.RUNNING.value)
-            and job.current_stage in _POLLING_STAGES
-            and _polling_stopped(job, now=current_time)
+            and (
+                (job.current_stage in _POLLING_STAGES and _polling_stopped(job, now=current_time))
+                or is_stale_adding_supplement_job(job, now=current_time)
+            )
         )
         if is_cancelled or is_dead_poll:
             excluded_docs.add(job.document_id)
@@ -289,7 +295,12 @@ def serialize_pending_supplements(items: Sequence[PendingSupplementRef]) -> list
 def extract_pending_supplements_from_metadata(
     metadata: Mapping[str, Any] | None,
 ) -> list[PendingSupplementRef]:
-    """Parse stored extraction-time pending supplements defensively from metadata."""
+    """Parse stored extraction-time pending supplements from metadata.
+
+    Stored snapshot entries always carry a non-empty opaque ``pending_key``; older
+    extractions omit the field altogether. Entries missing ``pending_key`` or an
+    allowed state are ignored.
+    """
     if not isinstance(metadata, Mapping):
         return []
     raw = metadata.get(PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY)
@@ -299,13 +310,16 @@ def extract_pending_supplements_from_metadata(
     for entry in raw:
         if not isinstance(entry, Mapping):
             continue
+        pending_key = _clean_optional_str(entry.get("pending_key"))
+        if not pending_key:
+            continue
         state = entry.get("state")
         if not isinstance(state, str) or state not in _VALID_PENDING_STATES:
             continue
         pause_reason = _normalize_pause_reason(entry.get("pause_reason")) if state == "paused" else None
         parsed.append(
             PendingSupplementRef(
-                pending_key=_clean_optional_str(entry.get("pending_key")),
+                pending_key=pending_key,
                 display_name=_clean_display_name(entry.get("display_name")),
                 state=state,  # type: ignore[arg-type]
                 pause_reason=pause_reason,
@@ -319,92 +333,91 @@ def collect_extraction_pending_supplements(
 ) -> list[PendingSupplementRef]:
     """Union extraction-time pending supplements across multiple extraction results.
 
-    When entries carry an opaque ``pending_key``, deduplication is lossless: two distinct
-    files with the same filename remain two entries, and one file seen in two different
-    states (for example ``waiting`` then ``adding``) collapses to a single entry. Legacy
-    entries without ``pending_key`` fall back to name/state deduplication.
+    Deduplicates strictly by opaque ``pending_key``: two distinct files with the same
+    filename remain two entries, and one file seen in two different states collapses to
+    a single entry.
     """
     ordered: list[PendingSupplementRef] = []
     index_by_key: dict[str, int] = {}
-    legacy_named_seen: set[str] = set()
-    legacy_unnamed_max: dict[tuple[str, str | None], int] = {}
-    legacy_unnamed_order: list[tuple[str, str | None]] = []
 
     for metadata in metadatas:
-        legacy_unnamed_in_result: dict[tuple[str, str | None], int] = {}
         for item in extract_pending_supplements_from_metadata(metadata):
-            if item.pending_key:
-                existing_idx = index_by_key.get(item.pending_key)
-                if existing_idx is None:
-                    index_by_key[item.pending_key] = len(ordered)
-                    ordered.append(item)
-                elif ordered[existing_idx].display_name is None and item.display_name is not None:
-                    ordered[existing_idx] = ordered[existing_idx].model_copy(
-                        update={"display_name": item.display_name}
-                    )
+            if not item.pending_key:
                 continue
-            if item.display_name is not None:
-                if item.display_name not in legacy_named_seen:
-                    legacy_named_seen.add(item.display_name)
-                    ordered.append(item)
-            else:
-                legacy_key = (item.state, item.pause_reason)
-                legacy_unnamed_in_result[legacy_key] = legacy_unnamed_in_result.get(legacy_key, 0) + 1
-        for legacy_key, count in legacy_unnamed_in_result.items():
-            if legacy_key not in legacy_unnamed_max:
-                legacy_unnamed_order.append(legacy_key)
-                legacy_unnamed_max[legacy_key] = count
-            else:
-                legacy_unnamed_max[legacy_key] = max(legacy_unnamed_max[legacy_key], count)
-
-    for state, pause_reason in legacy_unnamed_order:
-        for _ in range(legacy_unnamed_max[(state, pause_reason)]):
-            ordered.append(
-                PendingSupplementRef(
-                    pending_key=None,
-                    display_name=None,
-                    state=state,  # type: ignore[arg-type]
-                    pause_reason=pause_reason,  # type: ignore[arg-type]
+            existing_idx = index_by_key.get(item.pending_key)
+            if existing_idx is None:
+                index_by_key[item.pending_key] = len(ordered)
+                ordered.append(item)
+            elif ordered[existing_idx].display_name is None and item.display_name is not None:
+                ordered[existing_idx] = ordered[existing_idx].model_copy(
+                    update={"display_name": item.display_name}
                 )
-            )
     return ordered
 
 
 def filter_pending_supplements_read_in_files(
+    session: Session | None,
+    document_id: UUID | str | None,
     pending: Sequence[PendingSupplementRef],
     files_read: Sequence[Mapping[str, Any] | Any] | None,
+    *,
+    document_files: Sequence[PDFDocumentFile] | None = None,
 ) -> list[PendingSupplementRef]:
-    """Remove extraction-pending entries that were clearly read by another input result.
+    """Remove extraction-pending entries whose exact document-scoped file was read.
 
-    Only drops an entry when its non-empty ``display_name`` matches a supplement in
-    ``files_read`` and that display name is unique among ``pending`` so duplicate
-    filenames cannot mask a sibling that remained unread.
+    Matches only by opaque ``pending_key`` derived from ``files_read`` supplement
+    ``file_id``s (and their ``PDFDocumentFile`` provider IDs when ``document_files``
+    or ``session`` is available). Never matches by ``display_name``, so reading one
+    ``Table.xlsx`` cannot hide a different ``Table.xlsx`` that remained unread.
     """
-    if not pending or not files_read:
+    if not pending or not files_read or document_id is None:
         return list(pending)
-    read_supplement_names: set[str] = set()
+    try:
+        doc_uuid = document_id if isinstance(document_id, UUID) else UUID(str(document_id))
+    except ValueError:
+        return list(pending)
+
+    read_file_uuids: list[UUID] = []
+    seen_file_uuids: set[UUID] = set()
+    read_keys: set[str] = set()
     for entry in files_read:
         role = entry.get("role") if isinstance(entry, Mapping) else getattr(entry, "role", None)
         if role != FILE_ROLE_SUPPLEMENT:
             continue
-        file_name = (
-            entry.get("file_name") if isinstance(entry, Mapping) else getattr(entry, "file_name", None)
+        raw_file_id = (
+            entry.get("file_id") if isinstance(entry, Mapping) else getattr(entry, "file_id", None)
         )
-        cleaned = _clean_display_name(file_name)
-        if cleaned:
-            read_supplement_names.add(cleaned)
-    if not read_supplement_names:
+        if not raw_file_id:
+            continue
+        try:
+            file_uuid = raw_file_id if isinstance(raw_file_id, UUID) else UUID(str(raw_file_id))
+        except ValueError:
+            continue
+        if file_uuid not in seen_file_uuids:
+            seen_file_uuids.add(file_uuid)
+            read_file_uuids.append(file_uuid)
+        read_keys.add(pending_key_for_local_file(doc_uuid, file_uuid))
+
+    if not read_file_uuids:
         return list(pending)
-    name_counts: dict[str, int] = {}
-    for item in pending:
-        if item.display_name:
-            name_counts[item.display_name] = name_counts.get(item.display_name, 0) + 1
+
+    if document_files is not None:
+        for row in document_files:
+            row_id = getattr(row, "id", None)
+            if row_id in seen_file_uuids:
+                read_keys.update(pending_keys_for_document_file(doc_uuid, row))
+    elif session is not None:
+        rows = session.execute(
+            select(PDFDocumentFile).where(
+                PDFDocumentFile.document_id == doc_uuid,
+                PDFDocumentFile.id.in_(read_file_uuids),
+            )
+        ).scalars().all()
+        for row in rows:
+            read_keys.update(pending_keys_for_document_file(doc_uuid, row))
+
     return [
         item
         for item in pending
-        if not (
-            item.display_name
-            and name_counts.get(item.display_name, 0) == 1
-            and item.display_name in read_supplement_names
-        )
+        if not item.pending_key or item.pending_key not in read_keys
     ]

@@ -277,6 +277,7 @@ async def _run_curation_prep_impl(
             persistence_context=persistence_context,
             document_id=document_id,
             primary_extraction_result=primary_extraction_result,
+            db=db,
         ),
         db=db,
     )
@@ -674,6 +675,7 @@ def _build_persistence_request(
     persistence_context: CurationPrepPersistenceContext,
     document_id: str,
     primary_extraction_result: CurationExtractionResultRecord,
+    db: Session | None = None,
 ) -> CurationExtractionPersistenceRequest:
     from src.lib.document_files.pending_supplements import (
         PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
@@ -703,7 +705,10 @@ def _build_persistence_request(
         for entry in (record.files_read or ())
     ]
     extraction_pending = filter_pending_supplements_read_in_files(
-        extraction_pending, all_read_files
+        db,
+        document_id,
+        extraction_pending,
+        all_read_files,
     )
     if extraction_pending:
         prep_metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(

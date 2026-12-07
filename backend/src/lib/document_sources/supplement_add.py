@@ -447,6 +447,7 @@ async def add_files_to_paper_with_listing(
     display_names: dict[str, str | None] | None = None,
     caller_reports_download_outages: bool = False,
     outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
     on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     """Add the chosen converted supplements using a listing the caller already holds.
@@ -506,6 +507,7 @@ async def add_files_to_paper_with_listing(
         display_names=display_names,
         caller_reports_download_outages=caller_reports_download_outages,
         outage_sink=outage_sink,
+        on_insert_in_session=on_insert_in_session,
         on_ready_in_session=on_ready_in_session,
     )
     if not result.added and not caller_reports_download_outages:
@@ -531,6 +533,7 @@ async def _add_files_using_listing(
     display_names: dict[str, str | None] | None = None,
     caller_reports_download_outages: bool = False,
     outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
     on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     from src.lib.openai_agents.config import (
@@ -575,6 +578,7 @@ async def _add_files_using_listing(
             complete_job_id=complete_job_id,
             caller_reports_download_outages=caller_reports_download_outages,
             outage_sink=outage_sink,
+            on_insert_in_session=on_insert_in_session,
             on_ready_in_session=on_ready_in_session,
         )
     finally:
@@ -607,6 +611,7 @@ async def _check_and_write(
     complete_job_id: UUID | None = None,
     caller_reports_download_outages: bool = False,
     outage_sink: dict[str, int] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
     on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> None:
     from src.lib.openai_agents.config import get_document_file_max_pdf_bytes
@@ -750,6 +755,7 @@ async def _check_and_write(
             outcomes=outcomes,
             complete_job_id=complete_job_id,
             caller_reports_download_outages=caller_reports_download_outages,
+            on_insert_in_session=on_insert_in_session,
             on_ready_in_session=on_ready_in_session,
         )
         for item in accepted:
@@ -1147,6 +1153,7 @@ async def _write(
     outcomes: Mapping[str, FileOutcome],
     complete_job_id: UUID | None = None,
     caller_reports_download_outages: bool = False,
+    on_insert_in_session: Callable[[Any], None] | None = None,
     on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import DocumentFileError, mark_files_ready
@@ -1237,6 +1244,8 @@ async def _write(
         copy_ids_by_file = {item.listed.provider_file_id: _listed_copy_ids(item.listed) for item in written}
         text_bytes_by_file = {item.listed.provider_file_id: item.prepared.text_bytes for item in written}
         insert_kwargs: dict[str, Any] = {}
+        if on_insert_in_session is not None:
+            insert_kwargs["on_insert_in_session"] = on_insert_in_session
         if getattr(paper, "reference_source", None) is CurationDocumentReferenceSource.CURATOR_LINK:
             insert_kwargs["expected_curator_link"] = (
                 paper.source_provider or "",
@@ -1505,6 +1514,7 @@ def _insert_rows(
     text_bytes_by_file: Mapping[str, int] | None = None,
     *,
     expected_curator_link: tuple[str, str] | None = None,
+    on_insert_in_session: Callable[[Any], None] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import FileRangeMissingError
     from src.lib.document_sources.file_listing_service import FileListingUnavailable
@@ -1521,6 +1531,8 @@ def _insert_rows(
         # Serialize with other writers of the paper's files and curator reference link
         # mutations (which also lock PDFDocument FOR UPDATE).
         session.execute(select(PDFDocument.id).where(PDFDocument.id == document_id).with_for_update())
+        if on_insert_in_session is not None:
+            on_insert_in_session(session)
         if expected_curator_link is not None:
             expected_provider, expected_curie = expected_curator_link
             current_link = session.execute(

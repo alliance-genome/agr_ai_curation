@@ -64,6 +64,7 @@ def build_chat_curation_prep_preview(
     context = _load_chat_prep_context(session_id=session_id, user_id=user_id, db=db)
     blocking_reasons = _build_run_blocking_reasons(context)
     pending_supplements = []
+    doc_uuid = None
     if context.extraction_results:
         try:
             doc_uuid = UUID(str(context.extraction_results[0].document_id))
@@ -80,7 +81,10 @@ def build_chat_curation_prep_preview(
         for entry in (record.files_read or ())
     ]
     extraction_pending_supplements = filter_pending_supplements_read_in_files(
-        extraction_pending_supplements, all_read_files
+        db,
+        doc_uuid,
+        extraction_pending_supplements,
+        all_read_files,
     )
 
     return CurationPrepChatPreviewResponse(

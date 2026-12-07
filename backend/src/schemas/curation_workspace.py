@@ -2008,6 +2008,13 @@ class CurationReviewSession(CurationSessionSummary):
         default_factory=list,
         description="Extraction envelopes that seeded or influenced this session",
     )
+    extraction_pending_supplements: list[PendingSupplementRef] = Field(
+        default_factory=list,
+        description=(
+            "Supplements that were still pending at extraction time and were not "
+            "read by any extraction result feeding this session"
+        ),
+    )
     latest_submission: Optional[CurationSubmissionRecord] = Field(
         default=None,
         description="Latest preview, export, or submission record for the session",

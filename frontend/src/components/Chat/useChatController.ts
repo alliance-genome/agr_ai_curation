@@ -213,6 +213,11 @@ export function useChatController({
   } | null>(null)
   const [prepDialogOpen, setPrepDialogOpen] = useState(false)
   const [prepPreview, setPrepPreview] = useState<CurationPrepPreview | null>(null)
+  const prepPreviewBaselineRef = useRef<{
+    documentId: string | null
+    networkFetchSeq: number
+  } | null>(null)
+  const paperFilesNetworkFetchSeqRef = useRef<number>(0)
   const [isLoadingPrepPreview, setIsLoadingPrepPreview] = useState(false)
   const [isPreparingCuration, setIsPreparingCuration] = useState(false)
   const [prepDialogError, setPrepDialogError] = useState<string | null>(null)
@@ -304,6 +309,7 @@ export function useChatController({
   const normalizedSessionId = normalizeOptionalText(propSessionId)
   const [sessionIdCopied, setSessionIdCopied] = useState(false)
   const paperFiles = usePaperFiles(activeDocument?.id ?? null)
+  paperFilesNetworkFetchSeqRef.current = paperFiles.networkFetchSeq
 
   const activeDocumentId = activeDocument?.id ?? null
   const paperFilesErrorMessage = paperFiles.isError
@@ -1735,12 +1741,20 @@ export function useChatController({
 
     setPrepDialogOpen(true)
     setPrepDialogError(null)
+    prepPreviewBaselineRef.current = null
     setPrepPreview(null)
     setIsLoadingPrepPreview(true)
 
     try {
       const preview = await fetchCurationPrepPreview(propSessionId)
+      prepPreviewBaselineRef.current = {
+        documentId: activeDocumentIdRef.current,
+        networkFetchSeq: paperFilesNetworkFetchSeqRef.current,
+      }
       setPrepPreview(preview)
+      if ((preview.pending_supplements?.length ?? 0) > 0 && activeDocumentIdRef.current) {
+        paperFiles.refetch()
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to load curation scope.'
       setPrepDialogError(message)
@@ -1756,6 +1770,7 @@ export function useChatController({
 
     setPrepDialogOpen(false)
     setPrepDialogError(null)
+    prepPreviewBaselineRef.current = null
     setPrepPreview(null)
     setIsLoadingPrepPreview(false)
   }
@@ -1766,8 +1781,15 @@ export function useChatController({
     }
     setPrepDialogError(null)
     const preview = await fetchCurationPrepPreview(propSessionId)
+    prepPreviewBaselineRef.current = {
+      documentId: activeDocumentIdRef.current,
+      networkFetchSeq: paperFilesNetworkFetchSeqRef.current,
+    }
     setPrepPreview(preview)
-  }, [propSessionId])
+    if ((preview.pending_supplements?.length ?? 0) > 0 && activeDocumentIdRef.current) {
+      paperFiles.refetch()
+    }
+  }, [paperFiles.refetch, propSessionId])
 
   const handleConfirmPrep = useCallback(async () => {
     if (!propSessionId || !prepPreview) {
@@ -2378,7 +2400,11 @@ export function useChatController({
           ? [UNSUPPORTED_CURATION_REVIEW_MESSAGE]
           : prepPreview.blocking_reasons,
         pending_supplements:
-          activeDocumentId && !paperFiles.isLoading && !paperFiles.isError
+          activeDocumentId
+          && prepPreviewBaselineRef.current?.documentId === activeDocumentId
+          && !paperFiles.isLoading
+          && !paperFiles.isError
+          && paperFiles.networkFetchSeq > prepPreviewBaselineRef.current.networkFetchSeq
             ? paperFiles.pendingSupplements
             : (prepPreview.pending_supplements ?? paperFiles.pendingSupplements),
       }

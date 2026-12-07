@@ -18,6 +18,9 @@ import {
 } from '@/components/weaviate/DocumentFilesSection'
 import { PAPER_FILES_PENDING_POLL_INTERVAL_MS } from '@/features/documents/documentIntakeConfig'
 
+let paperFilesNetworkFetchCounter = 0
+const paperFilesNetworkFetchSeqByDoc = new Map<string, number>()
+
 function viewerFileListsMatch(
   existing: readonly ViewerFile[] | undefined,
   next: readonly ViewerFile[],
@@ -55,6 +58,7 @@ export interface UsePaperFilesResult {
   files: ViewerFile[]
   readyFiles: ViewerFile[]
   pendingSupplements: PendingSupplement[]
+  networkFetchSeq: number
   isLoading: boolean
   isFetching: boolean
   hasFreshData: boolean
@@ -77,7 +81,12 @@ export function usePaperFiles(
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(normalizedDocumentId ?? ''),
-    queryFn: ({ signal }) => fetchPaperFilesForQuery(normalizedDocumentId!, signal),
+    queryFn: async ({ signal }) => {
+      const payload = await fetchPaperFilesForQuery(normalizedDocumentId!, signal)
+      paperFilesNetworkFetchCounter += 1
+      paperFilesNetworkFetchSeqByDoc.set(normalizedDocumentId!, paperFilesNetworkFetchCounter)
+      return payload
+    },
     enabled: Boolean(normalizedDocumentId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -171,10 +180,15 @@ export function usePaperFiles(
       ? new Error(String(filesQuery.error))
       : null
 
+  const networkFetchSeq = normalizedDocumentId && filesQuery.data
+    ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0)
+    : 0
+
   return {
     files,
     readyFiles,
     pendingSupplements,
+    networkFetchSeq,
     isLoading: Boolean(normalizedDocumentId) && filesQuery.isPending,
     isFetching: Boolean(normalizedDocumentId) && filesQuery.isFetching,
     hasFreshData: Boolean(normalizedDocumentId) && filesQuery.isFetchedAfterMount && !filesQuery.isError,

@@ -239,9 +239,16 @@ def _session_document_ref(
     include_curator_link = _curator_link_visible_to_viewer(document, viewer_user_id)
     base_ref = _document_ref(document, include_curator_link=include_curator_link)
     reference_link = getattr(document, "reference_link", None) if include_curator_link else None
+    file_refs = viewer_file_refs(document)
+    if not include_curator_link:
+        file_refs = [
+            file_ref
+            for file_ref in file_refs
+            if not (file_ref.role == "supplement" and file_ref.status == "pending")
+        ]
     return CurationSessionDocumentRef(
         **base_ref.model_dump(),
-        files=viewer_file_refs(document),
+        files=file_refs,
         reference_title=(
             getattr(reference_link, "reference_title", None)
             if base_ref.reference_source is CurationDocumentReferenceSource.CURATOR_LINK
@@ -795,7 +802,11 @@ def _session_detail(
     user_map: dict[str, User],
 ) -> CurationReviewSession:
     from src.lib.curation_workspace.adapter_registry import load_curation_adapter_registry
-    from src.lib.document_files.pending_supplements import pending_supplements_for_documents
+    from src.lib.document_files.pending_supplements import (
+        collect_extraction_pending_supplements,
+        filter_pending_supplements_read_in_files,
+        pending_supplements_for_documents,
+    )
 
     adapter = load_curation_adapter_registry().get_export_adapter(session.adapter_key)
     session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
@@ -822,6 +833,22 @@ def _session_detail(
         if raw_layout is not None
         else None
     )
+    extraction_records = _extraction_records(session)
+    extraction_pending = collect_extraction_pending_supplements(
+        record.metadata for record in extraction_records
+    )
+    all_read_files = [
+        entry
+        for record in extraction_records
+        for entry in (record.files_read or ())
+    ]
+    extraction_pending = filter_pending_supplements_read_in_files(
+        db,
+        session.document_id,
+        extraction_pending,
+        all_read_files,
+        document_files=getattr(doc, "files", None) if doc is not None else None,
+    )
 
     return CurationReviewSession(
         **summary_payload,
@@ -829,7 +856,8 @@ def _session_detail(
         session_version=session.session_version,
         workspace_layout=workspace_layout,
         execution_receipts=[row.execution_receipt for row in getattr(session, "execution_revisions", [])],
-        extraction_results=_extraction_records(session),
+        extraction_results=extraction_records,
+        extraction_pending_supplements=extraction_pending,
         latest_submission=latest_submission,
         submitted_at=session.submitted_at,
         paused_at=session.paused_at,

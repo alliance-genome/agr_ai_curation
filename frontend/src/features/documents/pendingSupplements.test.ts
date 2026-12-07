@@ -93,18 +93,17 @@ describe('pendingSupplements helpers', () => {
     expect(paused).toContain('Resume the wait in PDF Jobs to finish adding them.')
   })
 
-  it('deduplicates losslessly on pending_key and omits files read by a later extraction result', () => {
+  it('deduplicates losslessly on pending_key, ignores keyless entries, and never drops by filename', () => {
     const extracted = extractPendingSupplementsFromExtractionResults([
       {
         metadata: {
           pending_supplements_at_extraction: [
             { pending_key: 'k-same-1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
             { pending_key: 'k-same-2', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
-            { pending_key: 'k-later-read', display_name: 'Figure_S2.pdf', state: 'waiting', pause_reason: null },
+            { display_name: 'Keyless_Invalid.xlsx', state: 'waiting', pause_reason: null },
             { pending_key: 'k-unnamed', display_name: null, state: 'waiting', pause_reason: null },
           ],
         },
-        files_read: [{ role: 'main', file_name: 'paper.pdf' }],
       },
       {
         metadata: {
@@ -112,10 +111,6 @@ describe('pendingSupplements helpers', () => {
             { pending_key: 'k-unnamed', display_name: null, state: 'adding', pause_reason: null },
           ],
         },
-        files_read: [
-          { role: 'main', file_name: 'paper.pdf' },
-          { role: 'supplement', file_name: 'Figure_S2.pdf' },
-        ],
       },
     ])
 

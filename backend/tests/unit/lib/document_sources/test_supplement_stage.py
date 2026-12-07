@@ -1615,7 +1615,7 @@ def _install_fake_add_storage(monkeypatch, store, tmp_path):
 
     monkeypatch.setattr(ingestion, "_save_source_markdown", _save_md)
     monkeypatch.setattr(ingestion, "_save_processed_json", _save_json)
-    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None):
+    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None, on_insert_in_session=None):
         inserted.extend(rows)
         return {}
 
@@ -2452,7 +2452,7 @@ async def test_stage_catches_file_removal_unfinished_cleanly_without_stage_failu
             ),
         )
     else:
-        def _race_removed(doc_id, _rows, _copy_ids=None, _text_bytes=None):
+        def _race_removed(doc_id, _rows, _copy_ids=None, _text_bytes=None, on_insert_in_session=None):
             raise supplement_add.FileRemovalUnfinished(doc_id)
 
         monkeypatch.setattr(supplement_add, "_insert_rows", _race_removed)
