@@ -64,9 +64,10 @@ settings from the same private `~/.agr_ai_curation/.env` file used for
 interpolation:
 
 ```bash
-SENTRY_DEV_DSN=<development project private/VPC DSN>
+SENTRY_DEV_DSN=<development project HTTPS DSN>
 SENTRY_ENVIRONMENT=dev
 SENTRY_RELEASE=<exact deployed git SHA>
+SENTRY_ALLOW_INSECURE_DSN=false
 SENTRY_LOG_EVENT_LEVEL=ERROR
 SENTRY_TRACES_SAMPLE_RATE=
 SENTRY_PROFILES_SAMPLE_RATE=
@@ -222,16 +223,20 @@ Current backend routing uses:
 - production: `ai-curation-backend-prod`.
 
 The runtime secret `ai-curation/sentry/runtime` stores the project metadata.
-Application hosts should use the private VPC DSN field for their environment;
-do not point dev at the production DSN or production at the dev DSN.
+Application hosts (dev, production backend, TraceReview, and durable benchmark
+resolvers) should use the HTTPS DSN field (`dsn_https`, targeting
+`https://sentry.alliancegenome.org/<project_id>`) for their environment with
+`SENTRY_ALLOW_INSECURE_DSN=false`; do not point dev at the production DSN or
+production at the dev DSN.
 
 If `SENTRY_ENVIRONMENT` is blank, backend setup falls back to `APP_ENV`, then
 `ENVIRONMENT`, then `local`. If `SENTRY_RELEASE` is blank, setup falls back to
 `GIT_SHA`.
 
-`http://` DSNs are rejected unless `SENTRY_ALLOW_INSECURE_DSN=true`. Use that
-only for tightly scoped dev/VPC smoke testing while TLS or a private transport
-path is being finished.
+`http://` DSNs are rejected unless `SENTRY_ALLOW_INSECURE_DSN=true`. Leave
+`SENTRY_ALLOW_INSECURE_DSN=false` (the default) in production and dev; use
+`true` only for tightly scoped local or private-transport smoke testing when
+TLS is unavailable.
 
 `RUNTIME_OBSERVABILITY_TAG_VALUE_MAX_CHARS` and
 `RUNTIME_OBSERVABILITY_CONTEXT_VALUE_MAX_CHARS` apply to
@@ -1494,8 +1499,10 @@ client. Configure `TRACE_REVIEW_SENTRY_DSN`,
 deployment environment. The application and standalone Compose files pass these
 settings to TraceReview, which uses its own DSN and content policy. A blank
 TraceReview DSN disables reporting. A configured DSN requires
-HTTPS by default. The shared `SENTRY_ALLOW_INSECURE_DSN=true` setting permits
-HTTP for private transports and synthetic tests. Invalid DSNs and core SDK
+HTTPS by default (production uses `https://sentry.alliancegenome.org` with
+`SENTRY_ALLOW_INSECURE_DSN=false`). The shared `SENTRY_ALLOW_INSECURE_DSN=true`
+setting permits HTTP only for isolated local/private smoke tests. Invalid DSNs
+and core SDK
 initialization failures stop TraceReview startup with a sanitized error.
 
 Only explicit score, search, extraction, analysis, session, configured
