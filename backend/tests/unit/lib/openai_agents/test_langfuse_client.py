@@ -269,6 +269,35 @@ def test_export_failure_result_survives_reporter_outage(monkeypatch, report, cap
     assert not getattr(caplog.records[-1], "sentry_skip_event", False)
 
 
+def test_langfuse_exporter_normalizes_url_join_and_applies_max_batch_size(monkeypatch):
+    from src.lib.observability.langfuse_exporter import LangfuseSpanExporter
+
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://example.invalid/langfuse/")
+    monkeypatch.setenv("LANGFUSE_OTEL_TRACES_EXPORT_PATH", "/api/public/otel/v1/traces/")
+    monkeypatch.delenv("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", raising=False)
+
+    exporter = LangfuseSpanExporter("http://ignored.invalid/", "pub", "sec")
+    try:
+        assert exporter._endpoint == "https://example.invalid/langfuse/api/public/otel/v1/traces"
+        assert exporter._max_request_size == 67108864
+    finally:
+        exporter.shutdown()
+
+    monkeypatch.setenv("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", "33554432")
+    custom = LangfuseSpanExporter("http://ignored.invalid/", "pub", "sec")
+    try:
+        assert custom._max_request_size == 33554432
+    finally:
+        custom.shutdown()
+
+    monkeypatch.setenv("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", "0")
+    unlimited = LangfuseSpanExporter("http://ignored.invalid/", "pub", "sec")
+    try:
+        assert unlimited._max_request_size == 0
+    finally:
+        unlimited.shutdown()
+
+
 def test_create_trace_success_and_failures(monkeypatch):
     class FakeClient:
         def trace(self, **kwargs):

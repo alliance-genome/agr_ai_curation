@@ -1785,6 +1785,11 @@ def get_langfuse_timeout() -> int:
     return int(_get_env("LANGFUSE_TIMEOUT", "5"))
 
 
+def get_langfuse_otel_max_batch_size_bytes() -> int:
+    """Maximum serialized OTLP trace batch size in bytes (0 disables the cap)."""
+    return _get_nonnegative_env_int("LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES", 67108864)
+
+
 def get_sentry_content_redaction_enabled() -> bool:
     """Filter curator/document content in Sentry events; credentials are always scrubbed."""
     return _get_env_bool("SENTRY_CONTENT_REDACTION_ENABLED", False)
