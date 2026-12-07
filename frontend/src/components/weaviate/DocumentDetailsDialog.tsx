@@ -336,7 +336,11 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
     find: (identifier) => findLibraryDocumentReference(documentId ?? '', identifier),
     link: (identifier) => linkLibraryDocumentReference(documentId ?? '', identifier),
     unlink: () => unlinkLibraryDocumentReference(documentId ?? ''),
-  }), [documentId]);
+    refreshProviderSupplementCount: async () => {
+      const result = await refetch({ throwOnError: true });
+      return result?.data?.document.referenceLink?.providerSupplementCount;
+    },
+  }), [documentId, refetch]);
 
   const handleReferenceChanged = React.useCallback(async () => {
     if (!documentId) {
@@ -363,10 +367,11 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
       queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(documentId) }),
-      queryClient.invalidateQueries({
-        queryKey: paperSourceFilesQueryKey(documentId),
-        refetchType: 'none',
-      }),
+      queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(documentId) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(documentId) });
+        }),
     ]);
 
     const results = await Promise.allSettled([
@@ -398,10 +403,11 @@ const DocumentDetailsDialog: React.FC<DocumentDetailsDialogProps> = ({
       void queryClient.invalidateQueries({
         queryKey: paperUploadOptionsQueryKey(documentId),
       });
-      void queryClient.invalidateQueries({
-        queryKey: paperSourceFilesQueryKey(documentId),
-        refetchType: 'none',
-      });
+      void queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(documentId) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(documentId) });
+        });
       void refetch();
     });
   }, [documentId, open, queryClient, refetch]);

@@ -107,7 +107,15 @@ import {
 
 /** Query keys, shared with the dialog's "Refresh details". */
 export const paperFilesQueryKey = (documentId: string) => ['paper-files', documentId] as const
-export const paperSourceFilesQueryKey = (documentId: string) => ['paper-source-files', documentId] as const
+export const paperSourceFilesQueryKey = (
+  documentId: string,
+  provider?: string | null,
+  referenceKey?: string | null,
+) => (
+  provider !== undefined || referenceKey !== undefined
+    ? (['paper-source-files', documentId, provider ?? null, referenceKey ?? null] as const)
+    : (['paper-source-files', documentId] as const)
+)
 export const paperActiveJobsQueryKey = (documentId: string) => ['paper-active-jobs', documentId] as const
 export const documentSourceProviderConfigQueryKey = () =>
   ['document-source-provider-configuration'] as const
@@ -1164,6 +1172,7 @@ function ProviderFilesPart({
   documentId,
   provider,
   providerShortLabel,
+  providerReferenceKey,
   processingStatus,
   open,
   onFilesChanged,
@@ -1178,6 +1187,7 @@ function ProviderFilesPart({
   documentId: string
   provider: string
   providerShortLabel?: string | null
+  providerReferenceKey?: string | null
   processingStatus: string | null
   open: boolean
   onFilesChanged?: () => void
@@ -1263,7 +1273,7 @@ function ProviderFilesPart({
   }, [removalResetSeq])
 
   const listingQuery = useQuery({
-    queryKey: paperSourceFilesQueryKey(documentId),
+    queryKey: paperSourceFilesQueryKey(documentId, provider, providerReferenceKey),
     queryFn: ({ signal }) => fetchPaperSourceFiles(documentId, signal),
     enabled: open,
     retry: false,
@@ -2262,6 +2272,7 @@ export default function DocumentFilesSection({
         queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
         queryClient.invalidateQueries({ queryKey: ['documents'] }),
         queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
+        queryClient.invalidateQueries({ queryKey: ['curation-workspace'], refetchType: 'none' }),
       ])
     },
     [queryClient],
@@ -2338,6 +2349,7 @@ export default function DocumentFilesSection({
         queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(targetDocumentId) }),
         queryClient.invalidateQueries({ queryKey: ['documents'] }),
         queryClient.invalidateQueries({ queryKey: ['document', targetDocumentId] }),
+        queryClient.invalidateQueries({ queryKey: ['curation-workspace'], refetchType: 'none' }),
       ]).then(() => {
         dispatchDocumentsListInvalidated(notifyFilesChanged)
       })
@@ -2824,6 +2836,7 @@ export default function DocumentFilesSection({
             documentId={documentId}
             provider={providerLabel}
             providerShortLabel={providerShortLabel}
+            providerReferenceKey={providerReferenceKey}
             processingStatus={processingStatus}
             open={open}
             onFilesChanged={onFilesChanged}

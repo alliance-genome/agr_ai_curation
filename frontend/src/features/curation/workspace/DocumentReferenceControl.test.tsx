@@ -248,6 +248,75 @@ describe('DocumentReferenceControl', () => {
     )
   })
 
+  it('refreshes provider supplement count on opening the unlink dialog so stale 0 still shows the warning', async () => {
+    let resolveRefresh!: (count: number) => void
+    const refreshProviderSupplementCount = vi.fn(
+      () => new Promise<number>((resolve) => { resolveRefresh = resolve }),
+    )
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl(
+      {
+        reference_curie: 'SOURCE:2',
+        reference_source: 'curator_link',
+        provider_supplement_count: 0,
+      },
+      true,
+      {
+        actions: {
+          ...mockActions,
+          refreshProviderSupplementCount,
+        },
+      },
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    expect(await screen.findByText('Checking attached supplemental files...')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Unlink this paper' })).toBeDisabled()
+
+    resolveRefresh(2)
+
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      '2 supplemental files from Fixture Source are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.',
+    )
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    expect(refreshProviderSupplementCount).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows a non-blocking fallback warning if checking attached supplements fails when opening unlink', async () => {
+    const refreshProviderSupplementCount = vi.fn().mockRejectedValue(new Error('network blip'))
+    mockActions.unlink.mockResolvedValue({ status: 'unlinked', message: 'Unlinked.' })
+    const { onChanged } = renderControl(
+      {
+        reference_curie: 'SOURCE:2',
+        reference_source: 'curator_link',
+        provider_supplement_count: 0,
+      },
+      true,
+      {
+        actions: {
+          ...mockActions,
+          refreshProviderSupplementCount,
+        },
+      },
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unlink' }))
+    const warning = await screen.findByTestId('unlink-provider-supplements-warning')
+    expect(warning).toHaveTextContent(
+      'Could not verify whether supplemental files from Fixture Source are attached. Any attached supplemental files will stay on this paper after unlinking unless you remove them manually.',
+    )
+    const confirmButton = screen.getByRole('button', { name: 'Unlink this paper' })
+    expect(confirmButton).toBeEnabled()
+    fireEvent.click(confirmButton)
+
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+  })
+
   it('locks the identifier during Find and links the identifier that was found', async () => {
     let finishFind: (value: unknown) => void = () => {}
     mockActions.find.mockReturnValue(new Promise((resolve) => { finishFind = resolve }))

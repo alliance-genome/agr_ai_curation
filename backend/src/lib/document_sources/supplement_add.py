@@ -302,7 +302,7 @@ async def add_files_to_paper(
     job that must commit ``completed`` in the same Postgres transaction as its ready files.
     """
 
-    from src.lib.document_sources.file_listing_service import list_files_for_paper
+    from src.lib.document_sources.file_listing_service import FileListingUnavailable, list_files_for_paper
 
     _validate_chosen_files(files)
     paper = await _prepare_paper_for_add(document_id, owner_user_id)
@@ -310,6 +310,11 @@ async def add_files_to_paper(
         document_id, owner_user_id=owner_user_id, provider=provider, context=request_context,
         caller_reports_download_outages=True,
     )
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        expected_curie = (paper.source_provider_reference_curie or "").strip().upper()
+        listed_curie = (listing.reference_curie or "").strip().upper()
+        if not expected_curie or listed_curie != expected_curie:
+            raise FileListingUnavailable("paper_reference_mismatch")
     return await _add_files_using_listing(
         document_id,
         owner_user_id,
@@ -1191,8 +1196,16 @@ async def _write(
         ]
         copy_ids_by_file = {item.listed.provider_file_id: _listed_copy_ids(item.listed) for item in written}
         text_bytes_by_file = {item.listed.provider_file_id: item.prepared.text_bytes for item in written}
+        insert_kwargs: dict[str, Any] = {}
+        if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+            insert_kwargs["expected_curator_link"] = (
+                paper.source_provider or "",
+                paper.source_provider_reference_curie or "",
+            )
         skipped = await _finish_mutation(
-            asyncio.to_thread(_insert_rows, document_id, rows, copy_ids_by_file, text_bytes_by_file)
+            asyncio.to_thread(
+                _insert_rows, document_id, rows, copy_ids_by_file, text_bytes_by_file, **insert_kwargs,
+            )
         )
         if not isinstance(skipped, Mapping):
             raise TypeError("_insert_rows must return a mapping of skipped provider file ids")
@@ -1450,19 +1463,39 @@ def _insert_rows(
     rows: list[PDFDocumentFile],
     copy_ids_by_file: Mapping[str, tuple[str, ...]] | None = None,
     text_bytes_by_file: Mapping[str, int] | None = None,
+    *,
+    expected_curator_link: tuple[str, str] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import FileRangeMissingError
+    from src.lib.document_sources.file_listing_service import FileListingUnavailable
     from src.lib.openai_agents.config import (
         get_document_max_files_per_paper,
         get_document_paper_max_text_bytes,
     )
     from src.models.sql.database import SessionLocal
+    from src.models.sql.pdf_document import DocumentReferenceLink
 
     max_files = get_document_max_files_per_paper()
     max_text_bytes = get_document_paper_max_text_bytes()
     with SessionLocal() as session, session.begin():
-        # Serialize with other writers of the paper's files (range reservation locks it too).
+        # Serialize with other writers of the paper's files and curator reference link
+        # mutations (which also lock PDFDocument FOR UPDATE).
         session.execute(select(PDFDocument.id).where(PDFDocument.id == document_id).with_for_update())
+        if expected_curator_link is not None:
+            expected_provider, expected_curie = expected_curator_link
+            current_link = session.execute(
+                select(DocumentReferenceLink).where(DocumentReferenceLink.document_id == document_id)
+            ).scalar_one_or_none()
+            if (
+                current_link is None
+                or (current_link.provider or "").strip().lower() != expected_provider.strip().lower()
+            ):
+                raise FileListingUnavailable("not_imported_from_provider")
+            if (
+                not expected_curie.strip()
+                or (current_link.reference_curie or "").strip().upper() != expected_curie.strip().upper()
+            ):
+                raise FileListingUnavailable("paper_reference_mismatch")
         existing = session.execute(
             select(
                 PDFDocumentFile.id,

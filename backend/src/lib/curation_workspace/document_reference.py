@@ -100,7 +100,12 @@ def effective_document_reference(document: Any) -> EffectiveDocumentReference | 
 
 
 def provider_supplement_count(document: Any) -> int:
-    """Count live provider-sourced supplemental files attached to a document."""
+    """Count live supplements backed by provider-converted artifacts on a document.
+
+    Locally converted curator uploads saved to the provider only carry
+    ``source_provider_source_file_id`` and are not counted as supplements pulled
+    from the provider.
+    """
 
     files = getattr(document, "files", None) or ()
     return sum(
@@ -108,14 +113,7 @@ def provider_supplement_count(document: Any) -> int:
         for file_row in files
         if getattr(file_row, "role", None) == FILE_ROLE_SUPPLEMENT
         and getattr(file_row, "status", None) not in (FILE_STATUS_REMOVED, FILE_STATUS_FAILED)
-        and any(
-            getattr(file_row, field, None)
-            for field in (
-                "source_provider_source_file_id",
-                "source_provider_converted_artifact_id",
-                "source_provider_pdf_artifact_id",
-            )
-        )
+        and bool(getattr(file_row, "source_provider_converted_artifact_id", None))
     )
 
 

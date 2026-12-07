@@ -107,8 +107,11 @@ def storage(monkeypatch):
 
     monkeypatch.setattr(ingestion, "_save_source_markdown", save_markdown)
     monkeypatch.setattr(ingestion, "_save_processed_json", save_json)
-    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None):
+    def _fake_insert(_doc, rows, _copy_ids=None, _text_bytes=None, *, expected_curator_link=None):
         record.inserted.extend(rows)
+        if not hasattr(record, "expected_curator_links"):
+            record.expected_curator_links = []
+        record.expected_curator_links.append(expected_curator_link)
         return {}
 
     monkeypatch.setattr(supplement_add, "_insert_rows", _fake_insert)
@@ -3648,6 +3651,7 @@ async def test_curator_linked_upload_pulls_abc_supplements_enforcing_caps_access
     assert storage.inserted[0].role == "supplement"
     assert storage.inserted[0].source_provider_source_file_id == "20"
     assert storage.inserted[0].source_access_group_ids == ["WB"]
+    assert storage.expected_curator_links == [("abc_literature", "AGRKB:101")]
     assert all(name in ("show_reference", "show_referencefiles", "download_referencefile") for name, _ in client.calls)
 
     monkeypatch.setenv("DOCUMENT_PAPER_MAX_TEXT_BYTES", "50")

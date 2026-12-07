@@ -765,7 +765,27 @@ function CurationWorkspacePageContent({
     find: (identifier) => findDocumentReference(workspace.session.session_id, identifier),
     link: (identifier) => linkDocumentReference(workspace.session.session_id, identifier),
     unlink: () => unlinkDocumentReference(workspace.session.session_id),
-  }), [workspace.session.session_id])
+    refreshProviderSupplementCount: async () => {
+      const refreshed = await fetchCurationWorkspace(workspace.session.session_id)
+      const freshCount = refreshed.session.document.provider_supplement_count ?? 0
+      // Update only document supplement count and monotonic session_version so in-flight drafts are preserved.
+      setWorkspace((current) => ({
+        ...current,
+        session: {
+          ...current.session,
+          session_version: Math.max(
+            current.session.session_version,
+            refreshed.session.session_version,
+          ),
+          document: {
+            ...current.session.document,
+            provider_supplement_count: freshCount,
+          },
+        },
+      }))
+      return freshCount
+    },
+  }), [setWorkspace, workspace.session.session_id])
 
   const [referenceSyncWarning, setReferenceSyncWarning] = useState<string | null>(null)
 
@@ -784,10 +804,11 @@ function CurationWorkspacePageContent({
       queryClient.invalidateQueries({ queryKey: ['curation-flow-run-sessions'] }),
       queryClient.invalidateQueries({ queryKey: ['curation-next-session'] }),
       queryClient.invalidateQueries({ queryKey: paperUploadOptionsQueryKey(workspaceDocument.document_id) }),
-      queryClient.invalidateQueries({
-        queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id),
-        refetchType: 'none',
-      }),
+      queryClient
+        .cancelQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+        .then(() => {
+          queryClient.removeQueries({ queryKey: paperSourceFilesQueryKey(workspaceDocument.document_id) })
+        }),
     ])
     const results = await Promise.allSettled([
       invalidationsPromise,

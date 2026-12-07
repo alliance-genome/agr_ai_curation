@@ -4,6 +4,7 @@ import {
   Alert,
   Button,
   Chip,
+  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -40,6 +41,8 @@ export interface DocumentReferenceActions {
   find: (identifier: string) => Promise<CurationDocumentReferenceResult>
   link: (identifier: string) => Promise<CurationDocumentReferenceResult>
   unlink: () => Promise<CurationDocumentReferenceResult>
+  /** Optional read-only check run when opening the unlink dialog to fetch the latest provider supplement count. */
+  refreshProviderSupplementCount?: () => Promise<number | null | undefined>
 }
 
 export interface DocumentReferenceControlProps {
@@ -266,6 +269,10 @@ function LinkDialog({
   )
 }
 
+function normalizeCount(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0
+}
+
 export default function DocumentReferenceControl({
   actions,
   disabled = false,
@@ -280,19 +287,19 @@ export default function DocumentReferenceControl({
   const [dialog, setDialog] = useState<'link' | 'unlink' | null>(null)
   const [unlinkError, setUnlinkError] = useState<string | null>(null)
   const [isUnlinking, setIsUnlinking] = useState(false)
+  const [isCheckingUnlinkSupplements, setIsCheckingUnlinkSupplements] = useState(false)
+  const [checkedProviderSupplementCount, setCheckedProviderSupplementCount] = useState<number | null>(null)
+  const [unlinkSupplementCheckFailed, setUnlinkSupplementCheckFailed] = useState(false)
   const [refreshFailureReason, setRefreshFailureReason] = useState<'saved' | 'conflict' | null>(null)
   const mountedRef = useRef(true)
+  const unlinkCheckSeqRef = useRef(0)
   const label = presentation?.displayLabel ?? 'the literature source'
   const shortLabel = resolveProviderShortLabelFromMetadata(presentation)
   const reference = document.reference_curie ?? null
   const isImported = document.reference_source === 'imported'
-  const rawProviderSupplementCount = document.provider_supplement_count
+  const propProviderSupplementCount = normalizeCount(document.provider_supplement_count)
   const providerSupplementCount =
-    typeof rawProviderSupplementCount === 'number'
-    && Number.isInteger(rawProviderSupplementCount)
-    && rawProviderSupplementCount > 0
-      ? rawProviderSupplementCount
-      : 0
+    checkedProviderSupplementCount !== null ? checkedProviderSupplementCount : propProviderSupplementCount
   const canChange = importEnabled && !isImported
   const refreshFailureMessage =
     refreshFailureReason === 'saved'
@@ -314,10 +321,59 @@ export default function DocumentReferenceControl({
       (dialog === 'link' && (Boolean(reference) || isImported))
       || (dialog === 'unlink' && (!reference || isImported))
     ) {
+      unlinkCheckSeqRef.current += 1
       setDialog(null)
       setUnlinkError(null)
+      setIsCheckingUnlinkSupplements(false)
+      setCheckedProviderSupplementCount(null)
+      setUnlinkSupplementCheckFailed(false)
     }
   }, [dialog, isImported, reference])
+
+  const openUnlinkDialog = useCallback(() => {
+    const seq = ++unlinkCheckSeqRef.current
+    setUnlinkError(null)
+    setCheckedProviderSupplementCount(null)
+    setUnlinkSupplementCheckFailed(false)
+    setDialog('unlink')
+    const refreshCount = actions.refreshProviderSupplementCount
+    if (!refreshCount) {
+      setIsCheckingUnlinkSupplements(false)
+      return
+    }
+    setIsCheckingUnlinkSupplements(true)
+    void Promise.resolve(refreshCount())
+      .then((freshCount) => {
+        if (!mountedRef.current || unlinkCheckSeqRef.current !== seq) {
+          return
+        }
+        if (freshCount === undefined || freshCount === null) {
+          setCheckedProviderSupplementCount(null)
+        } else {
+          setCheckedProviderSupplementCount(normalizeCount(freshCount))
+        }
+        setUnlinkSupplementCheckFailed(false)
+      })
+      .catch(() => {
+        if (!mountedRef.current || unlinkCheckSeqRef.current !== seq) {
+          return
+        }
+        setUnlinkSupplementCheckFailed(true)
+      })
+      .finally(() => {
+        if (mountedRef.current && unlinkCheckSeqRef.current === seq) {
+          setIsCheckingUnlinkSupplements(false)
+        }
+      })
+  }, [actions])
+
+  const closeUnlinkDialog = useCallback(() => {
+    unlinkCheckSeqRef.current += 1
+    setDialog(null)
+    setIsCheckingUnlinkSupplements(false)
+    setCheckedProviderSupplementCount(null)
+    setUnlinkSupplementCheckFailed(false)
+  }, [])
 
   // Distinguish post-commit refresh failures from rejected 409 conflict refreshes.
   const refreshHeader = useCallback(async (reason: 'saved' | 'conflict') => {
@@ -386,7 +442,7 @@ export default function DocumentReferenceControl({
       <Dialog
         fullWidth
         maxWidth="xs"
-        onClose={isUnlinking ? undefined : () => setDialog(null)}
+        onClose={isUnlinking ? undefined : closeUnlinkDialog}
         open={dialog === 'unlink' && Boolean(reference) && !isImported}
       >
         <DialogTitle>Unlink this paper?</DialogTitle>
@@ -395,11 +451,22 @@ export default function DocumentReferenceControl({
             <DialogContentText variant="body2">
               This removes the link to {reference}. The curated records stay as they are.
             </DialogContentText>
-            {providerSupplementCount > 0 ? (
+            {isCheckingUnlinkSupplements ? (
+              <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                <CircularProgress size={14} />
+                <Typography variant="body2" color="text.secondary">
+                  Checking attached supplemental files...
+                </Typography>
+              </Stack>
+            ) : providerSupplementCount > 0 ? (
               <Alert severity="warning" data-testid="unlink-provider-supplements-warning">
                 {providerSupplementCount === 1
                   ? `1 supplemental file from ${label} is attached to this paper. It will stay on this paper after unlinking unless you remove it manually.`
                   : `${providerSupplementCount.toLocaleString('en-US')} supplemental files from ${label} are attached to this paper. They will stay on this paper after unlinking unless you remove them manually.`}
+              </Alert>
+            ) : unlinkSupplementCheckFailed ? (
+              <Alert severity="warning" data-testid="unlink-provider-supplements-warning">
+                {`Could not verify whether supplemental files from ${label} are attached. Any attached supplemental files will stay on this paper after unlinking unless you remove them manually.`}
               </Alert>
             ) : null}
             {unlinkError ? <Alert severity="warning">{unlinkError}</Alert> : null}
@@ -408,14 +475,14 @@ export default function DocumentReferenceControl({
         <DialogActions>
           <Button
             disabled={isUnlinking}
-            onClick={() => setDialog(null)}
+            onClick={closeUnlinkDialog}
             sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
           >
             Cancel
           </Button>
           <Button
-            color={providerSupplementCount > 0 ? 'warning' : 'primary'}
-            disabled={isUnlinking}
+            color={providerSupplementCount > 0 || unlinkSupplementCheckFailed ? 'warning' : 'primary'}
+            disabled={isUnlinking || isCheckingUnlinkSupplements}
             onClick={() => void handleUnlink()}
             sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             variant="contained"
@@ -488,10 +555,7 @@ export default function DocumentReferenceControl({
         {canUnlink ? (
           <Button
             disabled={disabled}
-            onClick={() => {
-              setUnlinkError(null)
-              setDialog('unlink')
-            }}
+            onClick={openUnlinkDialog}
             size="small"
             sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
             variant="outlined"
@@ -555,10 +619,7 @@ export default function DocumentReferenceControl({
       {reference && canChange && document.reference_source === 'curator_link' ? (
         <Button
           disabled={disabled}
-          onClick={() => {
-            setUnlinkError(null)
-            setDialog('unlink')
-          }}
+          onClick={openUnlinkDialog}
           size="small"
           sx={{ minWidth: 0, py: 0, fontSize: '0.72rem', whiteSpace: 'nowrap', flexShrink: 0 }}
         >
