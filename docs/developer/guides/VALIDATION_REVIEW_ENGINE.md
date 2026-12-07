@@ -233,8 +233,8 @@ equal; any other copy keeps its own fields and points at the first entry with
   and strip raw `source_record` payloads from component-level candidates while
   preserving each candidate's assessment and non-`source_record` detail fields.
   When a saved `candidate` recipe records a `result_schema` descriptor, the packet
-  verifies its schema digest before applying that schema's contract (preserving
-  full extra fields if unverified). A dependent
+  verifies its schema digest before applying that schema's contract; completions
+  without a verified saved descriptor preserve full extra fields. A dependent
   answer's `prerequisites` lists each selection it used and the answer or source that
   selection chose, as exact references for `read_validation_history`. An item decided
   before shows `earlier_decision` (`earlier_decisions` per component). Complete

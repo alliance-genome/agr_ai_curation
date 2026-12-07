@@ -1038,7 +1038,7 @@ def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(p
         assert expected_check(exact)
 
 
-def test_unverified_saved_result_schema_digest_preserves_full_extra_fields(planned):
+def test_unverified_or_missing_saved_result_schema_preserves_full_extra_fields(planned):
     from dataclasses import replace
     from src.lib.config.schema_discovery import resolve_output_schema
     from src.lib.validation_history import runtime
@@ -1069,6 +1069,18 @@ def test_unverified_saved_result_schema_digest_preserves_full_extra_fields(plann
     })
     invocation = runtime.begin_jobs(item.plan.history_binding, [job], operation_id="drifted-schema", receipt={})
     [completion_id] = runtime.complete_jobs(item.plan.history_binding, invocation, [gene_result])
+
+    # Completion with no saved candidate recipe yet must not trim via the live agent schema.
+    before_recipe = reads.review_packet(item.scope, item.ep)
+    before_answer = next(entry for record in before_recipe["records"] for entry in record["review"]
+                         if entry.get("review") == "validator_answer")
+    assert [row["gene_id"] for row in before_answer["additional_fields"]["gene_candidates"]] == [
+        "WB:WBGene00001234",
+        "WB:WBGene00009991",
+    ]
+    assert "gene_candidates_other_count" not in before_answer["additional_fields"]
+
+    # Completion whose saved candidate recipe carries a drifted schema digest must also preserve full fields.
     with store.SessionLocal.begin() as db:
         store._append(
             db,

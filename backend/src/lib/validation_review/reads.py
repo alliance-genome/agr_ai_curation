@@ -539,9 +539,17 @@ def _rows_align_with_candidates(rows, candidates, identity_fields):
 
 
 def _extra_rows_for_candidates(result, contract, top_candidates):
+    from collections import Counter
+
     if not (contract.candidate_label_fields or contract.candidate_detail_fields) or not top_candidates:
         return [None] * len(top_candidates)
     matched = [None] * len(top_candidates)
+    top_id_counts = Counter(
+        identity for candidate in top_candidates
+        if isinstance(candidate, dict)
+        for identity in (_scalar_identity(candidate.get("value")),)
+        if identity is not None
+    )
     for spec in contract.candidate_lists:
         rows = result.get(spec.field_name)
         if not isinstance(rows, list) or not rows:
@@ -564,7 +572,8 @@ def _extra_rows_for_candidates(result, contract, top_candidates):
             if matched[index] is not None or not isinstance(candidate, dict):
                 continue
             candidate_id = _scalar_identity(candidate.get("value"))
-            if candidate_id is not None and candidate_id in by_id and candidate_id not in ambiguous:
+            if (candidate_id is not None and top_id_counts.get(candidate_id) == 1
+                    and candidate_id in by_id and candidate_id not in ambiguous):
                 matched[index] = by_id[candidate_id]
     return matched
 
@@ -625,6 +634,17 @@ def _unresolved_list_covered_by_candidates(rows, top_candidates, spec):
     return True
 
 
+def _component_identity_fields(component, spec):
+    if spec.component_key_field is not None and spec.resolved_identity_fields_by_key:
+        component_key = component.get(spec.component_key_field)
+        if isinstance(component_key, str):
+            by_key = dict(spec.resolved_identity_fields_by_key)
+            if component_key in by_key:
+                return by_key[component_key]
+        return ()
+    return spec.resolved_identity_fields
+
+
 def _compact_component_entry(component, spec, evidence):
     if not isinstance(component, dict):
         return evidence.inline(component)
@@ -644,13 +664,15 @@ def _compact_component_entry(component, spec, evidence):
     if component.get(spec.status_field) == "resolved":
         chosen = [candidate for candidate in raw_candidates
                   if _candidate_disposition(candidate) == "selected"]
-        if not chosen and spec.resolved_identity_fields:
-            resolved_ids = _row_identities(component.get(spec.resolved_values_field), spec.resolved_identity_fields)
-            if resolved_ids:
-                chosen = [
-                    candidate for candidate in raw_candidates
-                    if isinstance(candidate, dict) and _scalar_identity(candidate.get("value")) in resolved_ids
-                ]
+        if not chosen:
+            identity_fields = _component_identity_fields(component, spec)
+            if identity_fields:
+                resolved_ids = _row_identities(component.get(spec.resolved_values_field), identity_fields)
+                if resolved_ids:
+                    chosen = [
+                        candidate for candidate in raw_candidates
+                        if isinstance(candidate, dict) and _scalar_identity(candidate.get("value")) in resolved_ids
+                    ]
         if chosen:
             updated[spec.candidates_field] = [
                 _compact_candidate(candidate, evidence, keep_non_source_details=True)
@@ -672,7 +694,7 @@ def _compact_component_entry(component, spec, evidence):
     return updated
 
 
-def _verified_schema_from_descriptor(descriptor):
+def _verified_schema_from_descriptor(descriptor, cache=None):
     from src.lib.config.schema_discovery import resolve_output_schema
     from src.schemas.domain_validator import (
         DomainValidatorResultBase,
@@ -684,12 +706,16 @@ def _verified_schema_from_descriptor(descriptor):
             or not isinstance(descriptor["key"], str)
             or not isinstance(descriptor["sha256"], str)):
         return DomainValidatorResultBase
+    cache_key = (descriptor["key"], descriptor["sha256"])
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     key = descriptor["key"]
     schema = DomainValidatorResultBase if key == "DomainValidatorResultBase" else resolve_output_schema(key)
-    if schema is None or not is_domain_validator_result_schema(schema):
-        return DomainValidatorResultBase
-    if store.canonical(schema.model_json_schema())[0] != descriptor["sha256"]:
-        return DomainValidatorResultBase
+    if (schema is None or not is_domain_validator_result_schema(schema)
+            or store.canonical(schema.model_json_schema())[0] != descriptor["sha256"]):
+        schema = DomainValidatorResultBase
+    if cache is not None:
+        cache[cache_key] = schema
     return schema
 
 
@@ -881,8 +907,12 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                     for index, item in enumerate(original)}
     uncertain = {fact.parent_id for fact in db.scalars(select(ValidationFact).where(
         ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "review_uncertainty"))}
-    candidates_by_completion = {fact.parent_id: fact for fact in db.scalars(select(ValidationFact).where(
-        ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "candidate"))}
+    candidate_schemas = dict(db.execute(
+        select(ValidationFact.parent_id, ValidationBody.content["result_schema"])
+        .join(ValidationBody, ValidationBody.sha256 == ValidationFact.body_sha)
+        .where(ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "candidate")
+    ).all())
+    verified_schemas = {}
     grouped, global_blockers = {}, Counter()
     for _, row in rows:
         if row.get("decision_unit_id") is None:
@@ -1024,13 +1054,9 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                             ValidationFact.parent_id == attempt.id))
                         frozen = store._content(db, attempt)
                         completion_body = store._content(db, completion)
-                        candidate_fact = candidates_by_completion.get(completion.id)
-                        if candidate_fact is not None:
-                            schema = _verified_schema_from_descriptor(
-                                store._content(db, candidate_fact).get("result_schema")
-                            )
-                        else:
-                            schema = _resolve_result_schema(completion_body.get("result") or {}, attempt=frozen)
+                        schema = _verified_schema_from_descriptor(
+                            candidate_schemas.get(completion.id), cache=verified_schemas
+                        )
                         entry = _packet_answer(frozen, completion_body, evidence, result_schema=schema)
                         if frozen["input"].get("prerequisites"):
                             entry["prerequisites"] = prerequisite_refs(frozen["input"]["prerequisites"])

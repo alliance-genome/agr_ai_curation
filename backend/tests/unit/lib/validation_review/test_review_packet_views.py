@@ -504,13 +504,13 @@ def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identit
             {
                 "component_type": "unit",
                 "status": "resolved",
-                "resolved_values": {"term_name": "42"},
+                "resolved_values": {"term_name": "42", "abbreviation": "42"},
                 "candidates": [
                     {"value": "7", "label": "42", "details": {"source_record": {"raw": "R" * 200}}},
                     {"value": "42", "label": "unrelated", "details": {"source_record": {"raw": "S" * 200}}},
                 ],
                 "lookup_attempts": [],
-                "explanation": "Matched term_name 42 without explicit identity field.",
+                "explanation": "Matched unit without internal_id; abbreviation belongs to data_provider only.",
             }
         ],
     }
@@ -683,6 +683,29 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         _PacketEvidence(),
     )
     assert preserved["additional_fields"]["candidate_references"] == ambiguous_correspondence["candidate_references"]
+
+    # Reverse ambiguity (two top-level candidates sharing one CURIE vs one extra row):
+    # neither candidate should receive cues from the single extra row, and the extra row stays preserved.
+    reverse_ambiguous = {
+        "status": "unresolved",
+        "validator_agent": validator_agent,
+        "resolved_values": {},
+        "resolved_objects": [],
+        "candidates": [
+            {"value": "AGRKB:1", "label": "First label", "score": 0.9, "object_type": "Reference", "details": {}},
+            {"value": "AGRKB:1", "label": "Second label", "score": 0.4, "object_type": "Reference", "details": {}},
+        ],
+        "candidate_references": [
+            {"curie": "AGRKB:1", "title": "Second observation title", "short_citation": "B 2021"},
+        ],
+    }
+    reverse_preserved = _packet_answer(
+        _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
+        {"state": "completed", "result": reverse_ambiguous},
+        _PacketEvidence(),
+    )
+    assert all("short_citation" not in c and "title" not in c for c in reverse_preserved["candidates"])
+    assert reverse_preserved["additional_fields"]["candidate_references"] == reverse_ambiguous["candidate_references"]
 
 
 def test_experimental_condition_component_validations_strip_source_records_and_trim_resolved_components():

@@ -82,6 +82,8 @@ class ValidatorPacketComponentList:
     candidates_field: str = "candidates"
     resolved_values_field: str = "resolved_values"
     resolved_identity_fields: tuple[str, ...] = ()
+    component_key_field: str | None = None
+    resolved_identity_fields_by_key: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -174,6 +176,35 @@ def _validate_packet_contract(cls: type["DomainValidatorResultBase"]) -> None:
                 f"{cls.__name__} packet contract resolved_identity_fields for "
                 f"'{spec.field_name}' must be unique"
             )
+        if spec.component_key_field is not None:
+            _require_identifier(spec.component_key_field, "component_lists.component_key_field")
+        if spec.resolved_identity_fields_by_key and spec.component_key_field is None:
+            raise ValueError(
+                f"{cls.__name__} packet contract resolved_identity_fields_by_key for "
+                f"'{spec.field_name}' requires component_key_field"
+            )
+        seen_keys: set[str] = set()
+        for comp_key, id_fields in spec.resolved_identity_fields_by_key:
+            if not isinstance(comp_key, str) or not comp_key or comp_key != comp_key.strip():
+                raise ValueError("component_lists.resolved_identity_fields_by_key keys must be non-empty strings")
+            if comp_key in seen_keys:
+                raise ValueError(
+                    f"{cls.__name__} packet contract duplicate component key '{comp_key}' "
+                    f"in '{spec.field_name}'"
+                )
+            seen_keys.add(comp_key)
+            if not id_fields:
+                raise ValueError(
+                    f"{cls.__name__} packet contract component key '{comp_key}' "
+                    f"in '{spec.field_name}' requires identity fields"
+                )
+            for id_field in id_fields:
+                _require_identifier(id_field, "component_lists.resolved_identity_fields_by_key")
+            if len(set(id_fields)) != len(id_fields):
+                raise ValueError(
+                    f"{cls.__name__} packet contract identity fields for component key "
+                    f"'{comp_key}' in '{spec.field_name}' must be unique"
+                )
         if spec.field_name in base_fields:
             raise ValueError(
                 f"{cls.__name__} packet contract field '{spec.field_name}' "
@@ -198,6 +229,8 @@ def _validate_packet_contract(cls: type["DomainValidatorResultBase"]) -> None:
                 spec.candidates_field,
                 spec.resolved_values_field,
             }
+            if spec.component_key_field is not None:
+                required.add(spec.component_key_field)
             unknown = sorted(required - set(element_type.model_fields))
             if unknown:
                 raise ValueError(

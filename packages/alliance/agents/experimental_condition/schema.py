@@ -114,7 +114,16 @@ class ExperimentalConditionValidationResult(DomainValidatorResultBase):
         component_lists=(
             ValidatorPacketComponentList(
                 field_name="component_validations",
-                resolved_identity_fields=("curie", "chebi_id", "internal_id", "abbreviation"),
+                component_key_field="component_type",
+                resolved_identity_fields_by_key=(
+                    ("condition_class", ("curie",)),
+                    ("condition_id", ("curie",)),
+                    ("condition_chemical", ("curie", "chebi_id")),
+                    ("condition_taxon", ("curie",)),
+                    ("unit", ("internal_id",)),
+                    ("quantity", ("internal_id",)),
+                    ("data_provider", ("abbreviation",)),
+                ),
             ),
         ),
     )
