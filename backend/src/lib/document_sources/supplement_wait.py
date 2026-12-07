@@ -28,7 +28,7 @@ from uuid import UUID
 
 from src.lib.document_sources.file_listing import FileListing, FileListingError
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
-from src.lib.document_sources.import_selection import read_conversion_status
+from src.lib.document_sources.import_selection import poll_conversion_status
 from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices, request_supplement_conversion
 from src.lib.document_sources.supplement_plan import SupplementPlan
 from src.lib.document_sources.models import (
@@ -784,9 +784,11 @@ async def _poll_until_done(
             break
         waiting = set(stage.ids_in(SupplementState.WAITING))
         try:
-            last_answer = await read_conversion_status(
+            poll_answer = await poll_conversion_status(
                 provider, resolved_reference, request_bearer_token=token, job_id=stage.job_id, document_id=document_id,
             )
+            if not isinstance(poll_answer, DocumentSourceUnavailable):
+                last_answer = poll_answer
             artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
             latest_artifacts = artifacts
             new_texts = {
@@ -796,7 +798,10 @@ async def _poll_until_done(
                 and artifact.parent_artifact_id in waiting
                 and artifact.artifact_id not in seen_texts
             }
-            if new_texts or last_answer.status is not SourceConversionStatus.RUNNING:
+            if new_texts or (
+                isinstance(poll_answer, SourceConversionResult)
+                and poll_answer.status is not SourceConversionStatus.RUNNING
+            ):
                 listing = await list_files_from_artifacts(
                     UUID(document_id),
                     owner_user_id=owner_user_id,
@@ -809,7 +814,12 @@ async def _poll_until_done(
                 )
                 latest_artifacts = None
                 seen_texts |= new_texts
-            stage.apply_answer(provider, last_answer, listing)
+            if isinstance(poll_answer, DocumentSourceUnavailable):
+                stage.apply(_converted_in(listing, waiting), listing)
+                if stage.ids_in(SupplementState.WAITING):
+                    raise poll_answer
+            else:
+                stage.apply_answer(provider, poll_answer, listing)
         except DocumentSourceLoginExpired:
             for file_id in waiting:
                 stage.leave_out(file_id, FileReason.LOGIN_EXPIRED)

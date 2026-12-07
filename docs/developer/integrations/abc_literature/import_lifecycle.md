@@ -287,8 +287,11 @@ Configured knobs:
 - `DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS`: individual provider HTTP timeout.
 - `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS`: failed status or listing polls in
   a row after which a wait ends, for both the main paper's wait and the
-  supplement wait (default 3, minimum 1; owner, 23 Nov 2026). A good read resets
-  the count; a refused login still ends the wait at once.
+  supplement wait (default 3, minimum 1; owner, 23 Nov 2026). If the status
+  endpoint is temporarily unavailable, the wait still checks the listing for
+  authorized output. Published files can proceed. For files still missing,
+  that poll counts as one failure. A successful poll resets the count.
+  A refused login ends the wait immediately.
 - `DOCUMENT_SOURCE_DEAD_WAIT_POLLS`: missed polls after which a cancel
   finalizes a provider wait that no task is polling (default 3, minimum 2,
   checked at start-up; see Cancellation).
@@ -442,9 +445,9 @@ completed import job then carries one `left_out` entry per chosen file with
     (default 900 s);
   - ABC refusing the login (`login_expired`; nothing more is asked, the add
     included);
-  - `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` (default 3) failed listing reads
-    in a row; a failed read is tried again at the next interval and a good one
-    resets the count (the converted files still join);
+  - `DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` (default 3) consecutive polls
+    with a status or listing read failure while chosen files are still missing
+    (the converted files still join);
   - a cancel (`import_cancelled`);
   - the job made terminal elsewhere (a dead-wait cancel or a delete): nothing more
     is written then.

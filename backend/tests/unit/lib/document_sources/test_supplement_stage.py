@@ -419,6 +419,24 @@ async def test_a_failure_in_the_main_phases_final_answer_is_still_reported_at_on
 
 
 @pytest.mark.asyncio
+async def test_status_outage_adds_newly_listed_supplement_and_exhausts_retries_for_missing_file(job):
+    paper = _Paper([_unconverted(30, "pdf"), _unconverted(40, "pdf")], payloads={"31": GOOD_TABLE})
+
+    def publish_first_supplement():
+        paper.rows = [*_pair(30, "WB"), _unconverted(40, "pdf")]
+
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("40")], paper=paper, last_answer_payload=RUNNING,
+        clock=_Clock(), abc_answers=[_http(503)], on_read={1: publish_first_supplement},
+    )
+
+    assert (client.requests, client.status_reads, client.reads) == (0, 3, 3)
+    assert [file.provider_file_id for file in add.calls[0]] == ["30"]
+    assert _final_entries(job) == {"30": ("added", None), "40": ("left_out", IN_TIME)}
+    assert outcomes.ended == ["completed"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_dry_run_ends_the_wait_for_that_file_and_keeps_ready_files(job):
     clock = _Clock()
     paper = _Paper([_abc_show_all_main_pdf(10, "WB"), *_pair(20, "WB"), _unconverted(30, "pdf")],

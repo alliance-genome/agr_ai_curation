@@ -62,6 +62,8 @@ class _Abc:
             if request.url.params.get("dry_run") == "true":
                 self.status_reads += 1
             answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            if isinstance(answer, httpx.Response):
+                return answer
             return httpx.Response(202 if answer["status"] == "running" else 200, json=answer)
         if path == SHOW_ALL_PATH:
             if self.show_all_reads in self.failing_reads:
@@ -206,6 +208,38 @@ async def test_a_paper_abc_converts_is_imported_with_no_further_conversion_reque
     assert abc.show_all_reads >= 3
     assert ingested == ["doc-1"]
     assert job.ended == [("completed", "Processing completed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_status_outage_still_checks_listing_for_main_text(monkeypatch, quiet, published):
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "1")
+    abc = _Abc(answers=[httpx.Response(503)], main_after=2 if published else None)
+    job = _Job(metadata=_sent_at_import()).install(monkeypatch)
+    ingested = []
+
+    await _service(abc, ingested).execute_provider_conversion(_request())
+
+    assert (abc.conversion_requests, abc.status_reads, abc.show_all_reads) == (0, 1, 2)
+    if published:
+        assert ingested == ["doc-1"]
+        assert job.ended == [("completed", "Processing completed")]
+    else:
+        assert ingested == []
+        assert job.ended == [("failed", "ABC Literature conversion status unavailable")]
+
+
+@pytest.mark.asyncio
+async def test_login_refused_by_status_stops_before_listing_main_text(monkeypatch, quiet):
+    abc = _Abc(answers=[httpx.Response(401)], main_after=2)
+    job = _Job(metadata=_sent_at_import()).install(monkeypatch)
+    ingested = []
+
+    await _service(abc, ingested).execute_provider_conversion(_request())
+
+    assert (abc.conversion_requests, abc.status_reads, abc.show_all_reads) == (0, 1, 1)
+    assert ingested == []
+    assert job.ended == [("failed", "ABC Literature conversion request failed")]
 
 
 @pytest.mark.asyncio

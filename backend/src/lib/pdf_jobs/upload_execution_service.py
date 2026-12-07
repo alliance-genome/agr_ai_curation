@@ -27,7 +27,7 @@ from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
     conversion_page_provenance_status,
     log_provider_conversion_details,
-    read_conversion_status,
+    poll_conversion_status,
 )
 from src.lib.document_sources.ingestion import (
     DocumentSourceIngestionError,
@@ -44,6 +44,7 @@ from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
+    DocumentSourceUnavailable,
     ProviderBearerKind,
     SourceArtifact,
     SourceConversionResult,
@@ -881,11 +882,14 @@ class UploadExecutionService:
                 # re-send the conversion request, which can start or restart a job.
                 selected_sidecars: dict[str, str | None] = {}
                 try:
+                    poll_answer = None
                     if poll_status and time.time() < wait_ends_at:
-                        last_result = await read_conversion_status(
+                        poll_answer = await poll_conversion_status(
                             provider, request.reference, request_bearer_token=curator_token,
                             job_id=request.job_id, document_id=request.document_id,
                         )
+                        if not isinstance(poll_answer, DocumentSourceUnavailable):
+                            last_result = poll_answer
                     poll_status = True
                     # This listing follows the status read, confirming a possible completion race.
                     (
@@ -898,6 +902,8 @@ class UploadExecutionService:
                         conversion_result=last_result,
                         sidecars_out=selected_sidecars,
                     )
+                    if selected_artifact is None and isinstance(poll_answer, DocumentSourceUnavailable):
+                        raise poll_answer
                 except DocumentSourceLoginExpired:
                     raise
                 except DocumentSourceError:

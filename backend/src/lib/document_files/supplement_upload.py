@@ -73,7 +73,7 @@ from src.lib.document_sources.file_listing import (
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
 from src.lib.document_sources.import_selection import (
     page_provenance_artifact_for_converted_text,
-    read_conversion_status,
+    poll_conversion_status,
 )
 from src.lib.document_sources.ingestion import (
     DocumentSourceMarkdownValidationError,
@@ -2361,14 +2361,27 @@ async def run_provider_uploaded_supplement_job(
         while True:
             await checkpoint(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE)
             try:
+                poll_answer = None
                 if poll_status and clock() < deadline:
-                    conversion_answer = await read_conversion_status(
+                    poll_answer = await poll_conversion_status(
                         provider, resolved_reference, request_bearer_token=token,
                         job_id=str(job_id), document_id=str(document_id),
                     )
+                    if not isinstance(poll_answer, DocumentSourceUnavailable):
+                        conversion_answer = poll_answer
                 poll_status = True
                 # The fresh listing confirms availability for this upload, including a just-published file.
                 artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
+                source_artifact, converted_artifact = _find_converted_artifact_for_source(
+                    provider,
+                    artifacts,
+                    provider_file_id=request.provider_file_id,
+                    authorized_group_ids=authorized_groups,
+                )
+                if source_artifact is not None and converted_artifact is not None:
+                    break
+                if isinstance(poll_answer, DocumentSourceUnavailable):
+                    raise poll_answer
                 failed_reads = 0
             except DocumentSourceLoginExpired:
                 await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
@@ -2396,15 +2409,6 @@ async def run_provider_uploaded_supplement_job(
                     return
                 await sleep(min(poll_seconds, remaining))
                 continue
-
-            source_artifact, converted_artifact = _find_converted_artifact_for_source(
-                provider,
-                artifacts,
-                provider_file_id=request.provider_file_id,
-                authorized_group_ids=authorized_groups,
-            )
-            if source_artifact is not None and converted_artifact is not None:
-                break
 
             file_statuses = provider.conversion_file_statuses(conversion_answer)
             if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:

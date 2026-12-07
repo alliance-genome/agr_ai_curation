@@ -1195,9 +1195,9 @@ conversion failed, not converted in time), none for transient listing retries
 that recover, none for ordinary curator or shutdown
 cancellations, and none for a curator login that expired
 (`DocumentSourceLoginExpired`, the curator's own condition; the import fails by
-name). When a terminal provider listing outage (`DocumentSourceUnavailable`,
-such as HTTP 5xx, transport failure, or timeout on reference lookup or artifact
-listing) during the initial listing, exhausted polling retries, or pre-add
+name). When a terminal provider read outage (`DocumentSourceUnavailable`,
+such as HTTP 5xx, transport failure, or timeout on reference lookup, conversion
+status, or artifact listing) during the initial listing, exhausted polling retries, or pre-add
 revalidation actually leaves one or more chosen files out and the stage
 completes normally, it reports once at level `warning` under component
 `document_sources` and operation `supplement_stage_listing_unavailable` with

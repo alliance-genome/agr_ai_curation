@@ -598,6 +598,7 @@ def test_upload_endpoint_save_to_provider_handles_422_401_convertible_and_raw_fo
     (SourceConversionStatus.NOT_CONVERTED, False, "provider_not_converted"),
     (SourceConversionStatus.FAILED, False, "provider_conversion_failed"),
     (DocumentSourceUnavailable("private-token-and-filename"), False, "source_unavailable"),
+    (DocumentSourceUnavailable("private-token-and-filename"), True, None),
 ])
 async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_status(
     monkeypatch, tmp_path, status, published, reason
@@ -763,12 +764,11 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
     assert provider.conversion_requests == ["REF:101"]
     assert provider.status_calls == 1
     assert provider.closed is True
-    if isinstance(status, DocumentSourceUnavailable):
-        assert provider.list_calls == 1
+    assert provider.list_calls == 2
+    if isinstance(status, DocumentSourceUnavailable) and not published:
         assert [kw["operation"] for _, kw in reports] == ["manual_supplement_conversion_poll_unavailable"]
         assert "private-token-and-filename" not in repr(reports)
     else:
-        assert provider.list_calls == 2
         assert not reports
     if reason:
         assert [failure["metadata"]["error_code"] for failure in failures] == [reason]
