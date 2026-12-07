@@ -292,6 +292,7 @@ def _build_evidence_record_from_tool_event(event: Dict[str, Any]) -> Optional[Di
         tool_name=tool_name,
         tool_input=internal_payload.get("tool_input"),
         tool_output=internal_payload.get("tool_output"),
+        report_drops=False,
     )
 
 

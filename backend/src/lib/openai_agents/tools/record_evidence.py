@@ -36,7 +36,10 @@ from src.lib.openai_agents.evidence_spans import (
 from src.lib.openai_agents.evidence_summary import (
     build_evidence_record_id,
     evidence_record_status,
+    validate_evidence_summary_fields,
 )
+from src.schemas.domain_envelope import validate_field_path_syntax
+from src.schemas.evidence_workspace import EvidenceIntegrityError, project_to_provenance
 from src.lib.openai_agents.tools.evidence_workspace import (
     find_active_evidence_record,
     find_evidence_record_in_records,
@@ -479,7 +482,7 @@ def _build_envelope_target_fields(
     if normalized_object_type:
         target["object_type"] = normalized_object_type
     if normalized_field_path:
-        target["field_path"] = normalized_field_path
+        target["field_path"] = validate_field_path_syntax(normalized_field_path)
     if normalized_validation_finding_id:
         target["validation_finding_id"] = normalized_validation_finding_id
 
@@ -753,6 +756,25 @@ def _create_canonical_evidence_recorder(
                 "target_requires_field_path": True,
                 "supplied_target": supplied_target,
             }
+        if normalized_field_path:
+            try:
+                validate_field_path_syntax(normalized_field_path)
+            except ValueError as exc:
+                return {
+                    "status": "invalid_arguments",
+                    "error_code": "invalid_tool_arguments",
+                    "saved": False,
+                    "argument_errors": [
+                        {
+                            "field": "field_path",
+                            "message": str(exc),
+                        }
+                    ],
+                    "message": (
+                        f"Nothing was saved. Invalid field_path: {exc}. "
+                        "Provide a valid dotted/indexed field path or omit field_path."
+                    ),
+                }
         return None
 
     async def record_evidence(
@@ -789,6 +811,32 @@ def _create_canonical_evidence_recorder(
 
         normalized_entity = str(entity or "").strip()
         normalized_evidence_record_id = _optional_output_string(evidence_record_id)
+        if not normalized_entity:
+            return _log_record_evidence_result(
+                {
+                    "status": "invalid_arguments",
+                    "error_code": "invalid_tool_arguments",
+                    "saved": False,
+                    "entity": normalized_entity,
+                    **(
+                        {"evidence_record_id": normalized_evidence_record_id}
+                        if normalized_evidence_record_id
+                        else {}
+                    ),
+                    "argument_errors": [
+                        {
+                            "field": "entity",
+                            "message": "entity must be a non-empty string.",
+                        }
+                    ],
+                    "message": (
+                        "Nothing was saved. Call record_evidence again with a non-empty "
+                        "entity label and selections as chunk_index/span_index pairs."
+                    ),
+                },
+                document_id=document_id,
+                verification_method="invalid_entity",
+            )
         target_argument_error = _target_argument_error(
             object_id=object_id,
             pending_ref_id=pending_ref_id,
@@ -1140,6 +1188,22 @@ def _create_canonical_evidence_recorder(
         ):
             payload["figure_reference"] = figure_references[0]
 
+        _, invalid_summary_fields = validate_evidence_summary_fields(payload)
+        if invalid_summary_fields:
+            invalid_fields_csv = ",".join(invalid_summary_fields)
+            logger.error(
+                "Refusing to emit verified record_evidence payload failing summary validation: "
+                "invalid_fields=%s has_file_id=%s document=%s",
+                invalid_fields_csv,
+                bool(str(payload.get("file_id") or "").strip()),
+                document_id[:8],
+                extra={"sentry_skip_event": True},
+            )
+            raise EvidenceIntegrityError(
+                "Verified record_evidence payload failed summary validation: "
+                + invalid_fields_csv
+            )
+
         payload["evidence_record_id"] = (
             normalized_evidence_record_id
             or build_evidence_record_id(
@@ -1174,6 +1238,39 @@ def _create_canonical_evidence_recorder(
             if revision_history:
                 payload["evidence_revision_history"] = revision_history
             payload["updated_at"] = _now_iso()
+
+        canonical_projection_detail: str | None = None
+        try:
+            project_to_provenance(payload, strict=True)
+        except EvidenceIntegrityError as exc:
+            cause = exc.__cause__
+            if exc.unknown_fields:
+                canonical_projection_detail = "unknown_fields"
+            elif isinstance(cause, ValidationError):
+                failed_fields = sorted(
+                    {
+                        str(err["loc"][0])
+                        for err in cause.errors(include_url=False, include_input=False)
+                        if err.get("loc")
+                    }
+                )
+                canonical_projection_detail = ",".join(failed_fields) or "schema_validation"
+            else:
+                canonical_projection_detail = "canonical_projection"
+        if canonical_projection_detail is not None:
+            logger.error(
+                "Refusing to emit verified record_evidence payload failing canonical projection: "
+                "detail=%s document=%s",
+                canonical_projection_detail,
+                document_id[:8],
+                extra={"sentry_skip_event": True},
+            )
+            raise EvidenceIntegrityError(
+                "Verified record_evidence payload failed canonical projection: "
+                + canonical_projection_detail
+            )
+
+        if existing_record is not None:
             if defer_source_updates:
                 from src.lib.openai_agents.document_references import stage_evidence_update
                 stage_evidence_update(existing_record, payload)

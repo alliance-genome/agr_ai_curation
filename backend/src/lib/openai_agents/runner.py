@@ -2579,7 +2579,10 @@ async def _run_agent_with_owned_resources(
         structured_result = finalization.payload
         if not full_response:
             full_response = str(getattr(result, "final_output", "") or "Extraction finalized.")
-    elif hasattr(result, "final_output"):
+    elif hasattr(result, "final_output") and not (
+        structured_finalization_state.required
+        and structured_finalization_state.accepted_payload is not None
+    ):
         final_output = result.final_output
         if final_output:
             if hasattr(final_output, "model_dump"):
@@ -2588,6 +2591,7 @@ async def _run_agent_with_owned_resources(
                     workspace=builder_workspace,
                     candidate_id="runner_structured_result",
                     evidence_records=evidence_records,
+                    reported_drop_ids=structured_finalization_state.reported_recorded_drop_ids,
                 )
             elif isinstance(final_output, dict):
                 structured_result = stage_extraction_payload(
@@ -2595,6 +2599,7 @@ async def _run_agent_with_owned_resources(
                     workspace=builder_workspace,
                     candidate_id="runner_structured_result",
                     evidence_records=evidence_records,
+                    reported_drop_ids=structured_finalization_state.reported_recorded_drop_ids,
                 )
             if not full_response:
                 full_response = str(final_output)
@@ -2606,6 +2611,7 @@ async def _run_agent_with_owned_resources(
                 workspace=builder_workspace,
                 candidate_id="runner_structured_result",
                 evidence_records=evidence_records,
+                reported_drop_ids=structured_finalization_state.reported_recorded_drop_ids,
             )
             if not full_response:
                 full_response = json.dumps(

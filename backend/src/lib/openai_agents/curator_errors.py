@@ -56,6 +56,7 @@ _EVENT_CATEGORIES = {
     "PayloadContractViolation": "context_limit",
     "StablePromptContextError": "provider_configuration",
     "SpecialistOutputError": "invalid_result",
+    "EvidenceIntegrityError": "invalid_result",
     "StructuredFinalizationFailed": "invalid_result",
     "BuilderFinalizationMissing": "invalid_result",
     "MissingEvidenceRecords": "invalid_result",

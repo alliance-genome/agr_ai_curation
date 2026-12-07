@@ -487,6 +487,9 @@ async def document_reference_scope(document_id: str, user_id: str, *, tool_name:
     except DocumentReadError:
         raise
     except Exception as exc:
+        from src.schemas.evidence_workspace import EvidenceIntegrityError
+        if isinstance(exc, EvidenceIntegrityError):
+            raise
         raise DocumentReadError("document_reference") from exc
     finally:
         if token is not None:
