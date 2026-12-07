@@ -386,6 +386,59 @@ def test_flow_persistence_defers_files_read_events_until_outer_commit_and_skips_
 
         persist_idempotent_extraction_results([req_a, req_b_existing])
         assert traced == []
+
+        # 6) Failed post-commit refresh on a self-managed idempotent save still emits once across call + retry.
+        req_c = _request(
+            document_id=str(source_document.id),
+            payload=_payload("decapentaplegic", "step-c"),
+        ).model_copy(
+            update={
+                "idempotency_key": f"flow-extraction:files-read-c:{uuid4()}",
+                "trace_id": "trace-flow-files-read",
+            }
+        )
+        try:
+            original_session_local = extraction_results_module.SessionLocal
+
+            def _session_with_failing_refresh():
+                real_session = original_session_local()
+                real_session.refresh = lambda _record: (_ for _ in ()).throw(
+                    RuntimeError("post-commit refresh failed")
+                )
+                return real_session
+
+            monkeypatch.setattr(
+                extraction_results_module,
+                "SessionLocal",
+                _session_with_failing_refresh,
+            )
+            with pytest.raises(RuntimeError, match="post-commit refresh failed"):
+                persist_idempotent_extraction_results([req_c])
+
+            monkeypatch.setattr(
+                extraction_results_module,
+                "SessionLocal",
+                original_session_local,
+            )
+            retried_c = persist_idempotent_extraction_results([req_c])[0].extraction_result
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-flow-files-read",
+                    "output_summary": {
+                        "extraction_result_id": retried_c.extraction_result_id,
+                        "files_read": files_read,
+                    },
+                }
+            ]
+        finally:
+            with SessionLocal() as cleanup_c:
+                cleanup_c.execute(
+                    delete(ExtractionResultModel).where(
+                        ExtractionResultModel.idempotency_key == req_c.idempotency_key
+                    )
+                )
+                cleanup_c.commit()
     finally:
         with SessionLocal() as cleanup_session:
             cleanup_session.execute(

@@ -717,6 +717,61 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
             assert traced == []
         finally:
             db.close()
+
+        # 4) Sessions joined into an external connection transaction wait for the connection's commit/rollback.
+        from sqlalchemy.orm import Session as OrmSession
+
+        for join_mode in ("conditional_savepoint", "create_savepoint"):
+            traced.clear()
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-rb-{join_mode}", "trace-4", FILES),
+                    )
+                    joined_db.commit()
+                    assert traced == []
+                ext_tx.rollback()
+                assert traced == []
+
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-ok-{join_mode}", "trace-4", FILES),
+                    )
+                    joined_db.commit()
+                    assert traced == []
+                try:
+                    with conn.begin_nested():
+                        with OrmSession(bind=conn, join_transaction_mode=join_mode) as nested_db:
+                            nested_db.execute(text("SELECT 1"))
+                            results._defer_trace_files_read(
+                                nested_db,
+                                _stub_record(f"ext-sp-rb-{join_mode}", "trace-4", FILES),
+                            )
+                            nested_db.commit()
+                        assert traced == []
+                        raise RuntimeError("abort external savepoint")
+                except RuntimeError:
+                    pass
+                assert traced == []
+                ext_tx.commit()
+
+            assert traced == [
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-4",
+                    "output_summary": {
+                        "extraction_result_id": f"ext-ok-{join_mode}",
+                        "files_read": FILES,
+                    },
+                }
+            ]
     finally:
         engine.dispose()
 
@@ -740,13 +795,21 @@ def test_persist_helpers_do_not_emit_files_read_on_flush_or_failed_commit(monkey
             return False
 
     class _FakeSession:
-        def __init__(self, *, fail_commit: bool = False, existing_rows_by_call=None):
+        def __init__(
+            self,
+            *,
+            fail_commit: bool = False,
+            fail_refresh: bool = False,
+            existing_rows_by_call=None,
+        ):
             self.fail_commit = fail_commit
+            self.fail_refresh = fail_refresh
             self.existing_rows_by_call = list(existing_rows_by_call or [])
+            self.added_records = []
             self.rollback_calls = 0
 
-        def add(self, _record):
-            pass
+        def add(self, record):
+            self.added_records.append(record)
 
         def execute(self, _statement):
             rows = self.existing_rows_by_call.pop(0) if self.existing_rows_by_call else []
@@ -758,7 +821,9 @@ def test_persist_helpers_do_not_emit_files_read_on_flush_or_failed_commit(monkey
             )
 
         def flush(self):
-            pass
+            for record in self.added_records:
+                if getattr(record, "id", None) is None:
+                    record.id = uuid4()
 
         def begin_nested(self):
             return _NestedTx()
@@ -766,9 +831,15 @@ def test_persist_helpers_do_not_emit_files_read_on_flush_or_failed_commit(monkey
         def commit(self):
             if self.fail_commit:
                 raise RuntimeError("commit failed")
+            for record in self.added_records:
+                if getattr(record, "id", None) is None:
+                    record.id = uuid4()
 
         def refresh(self, record):
-            record.id = uuid4()
+            if self.fail_refresh:
+                raise RuntimeError("refresh failed")
+            if getattr(record, "id", None) is None:
+                record.id = uuid4()
             record.created_at = datetime.now(timezone.utc)
 
         def rollback(self):
@@ -882,7 +953,42 @@ def test_persist_helpers_do_not_emit_files_read_on_flush_or_failed_commit(monkey
     assert conflict_session.rollback_calls == 1
     assert traced == []
 
+    # Self-managed commit emits immediately even if post-commit refresh subsequently fails.
+    for label, call in (
+        ("single", lambda: results.persist_extraction_result(base_request)),
+        ("bulk", lambda: results.persist_extraction_results([base_request])),
+        (
+            "inline",
+            lambda: results.persist_inline_validated_extraction_result(
+                payload_json=inline_payload,
+                document_id=doc_id,
+                agent_key="gene",
+                adapter_key="gene",
+                tool_name="ask_gene_specialist",
+                source_kind=CurationExtractionSourceKind.CHAT,
+                trace_id="trace-1",
+                user_id="owner-1",
+            ),
+        ),
+        ("idempotent", lambda: results.persist_idempotent_extraction_results([first])),
+    ):
+        traced.clear()
+        refresh_fail_session = _FakeSession(fail_refresh=True)
+        monkeypatch.setattr(results, "SessionLocal", lambda _s=refresh_fail_session: _s)
+        with pytest.raises(RuntimeError, match="refresh failed"):
+            call()
+        assert len(traced) == 1, f"expected post-commit trace emission for {label}"
+        assert traced[0] == {
+            "event_type": "extraction.files_read",
+            "trace_id": "trace-1",
+            "output_summary": {
+                "extraction_result_id": str(refresh_fail_session.added_records[0].id),
+                "files_read": FILES,
+            },
+        }
+
     # Self-managed commit emits exactly once with the persisted record id.
+    traced.clear()
     ok_session = _FakeSession()
     monkeypatch.setattr(results, "SessionLocal", lambda: ok_session)
     saved = results.persist_extraction_result(base_request).extraction_result

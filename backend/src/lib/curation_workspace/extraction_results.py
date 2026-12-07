@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from uuid import UUID
+from weakref import WeakKeyDictionary, WeakSet
 
 from sqlalchemy import event, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import ValidationError
@@ -336,8 +338,8 @@ def persist_extraction_result(
         session.add(record)
         if owns_session:
             session.commit()
+            _emit_or_defer_after_session_commit(session, (record,))
             session.refresh(record)
-            _trace_files_read(record)
         else:
             session.flush()
             session.refresh(record)
@@ -465,8 +467,8 @@ def persist_inline_validated_extraction_result(
 
         if owns_session:
             session.commit()
+            _emit_or_defer_after_session_commit(session, (record,))
             session.refresh(record)
-            _trace_files_read(record)
         else:
             session.refresh(record)
             _defer_trace_files_read(session, record)
@@ -509,16 +511,13 @@ def persist_extraction_results(
 
         if owns_session:
             session.commit()
+            _emit_or_defer_after_session_commit(session, records)
+            for record in records:
+                session.refresh(record)
         else:
             session.flush()
-
-        for record in records:
-            session.refresh(record)
-
-        if owns_session:
             for record in records:
-                _trace_files_read(record)
-        else:
+                session.refresh(record)
             for record in records:
                 _defer_trace_files_read(session, record)
 
@@ -628,13 +627,10 @@ def persist_idempotent_extraction_results(
 
         if owns_session:
             session.commit()
+            _emit_or_defer_after_session_commit(session, created_records)
 
         for record in authoritative_records:
             session.refresh(record)
-
-        if owns_session:
-            for record in created_records:
-                _trace_files_read(record)
 
         return [
             CurationExtractionPersistenceResponse(
@@ -1008,6 +1004,10 @@ def _files_read(
 
 _PENDING_FILES_READ_TRACE_KEY = "_extraction_files_read_pending_traces"
 _FILES_READ_TRACE_LISTENERS_KEY = "_extraction_files_read_trace_listeners"
+_PENDING_CONNECTION_FILES_READ_TRACES: WeakKeyDictionary[
+    Connection, list[tuple[Any, _FilesReadTracePayload]]
+] = WeakKeyDictionary()
+_CONNECTION_FILES_READ_LISTENERS: WeakSet[Connection] = WeakSet()
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1038,109 @@ def _emit_files_read_trace(payload: _FilesReadTracePayload) -> None:
             "files_read": payload.files_read,
         },
     )
+
+
+def _active_external_connection(session: Session) -> Connection | None:
+    bind = session.get_bind(mapper=CurationExtractionResultRecordModel)
+    if isinstance(bind, Connection) and bind.in_transaction():
+        return bind
+    return None
+
+
+def _discard_pending_connection_traces(connection: Connection, transaction: Any) -> None:
+    pending = _PENDING_CONNECTION_FILES_READ_TRACES.get(connection)
+    if not pending:
+        return
+    remaining = [
+        (entry_tx, payload)
+        for entry_tx, payload in pending
+        if entry_tx is not transaction
+    ]
+    if remaining:
+        _PENDING_CONNECTION_FILES_READ_TRACES[connection] = remaining
+    else:
+        _PENDING_CONNECTION_FILES_READ_TRACES.pop(connection, None)
+
+
+def _ensure_connection_files_read_trace_listeners(connection: Connection) -> None:
+    if connection in _CONNECTION_FILES_READ_LISTENERS:
+        return
+    _CONNECTION_FILES_READ_LISTENERS.add(connection)
+
+    @event.listens_for(connection, "commit")
+    def _on_connection_commit(committed_connection: Connection) -> None:
+        root = committed_connection.get_transaction()
+        pending = _PENDING_CONNECTION_FILES_READ_TRACES.pop(committed_connection, None) or []
+        for entry_tx, payload in pending:
+            if entry_tx is root:
+                _emit_files_read_trace(payload)
+
+    @event.listens_for(connection, "rollback")
+    def _on_connection_rollback(rolled_back_connection: Connection) -> None:
+        _PENDING_CONNECTION_FILES_READ_TRACES.pop(rolled_back_connection, None)
+
+    @event.listens_for(connection, "release_savepoint")
+    def _on_connection_release_savepoint(
+        released_connection: Connection,
+        _name: str,
+        _context: Any,
+    ) -> None:
+        nested = released_connection.get_nested_transaction()
+        if nested is None:
+            return
+        pending = _PENDING_CONNECTION_FILES_READ_TRACES.get(released_connection)
+        if not pending:
+            return
+        parent = getattr(nested, "_previous_nested", None) or released_connection.get_transaction()
+        _PENDING_CONNECTION_FILES_READ_TRACES[released_connection] = [
+            (parent if entry_tx is nested else entry_tx, payload)
+            for entry_tx, payload in pending
+        ]
+
+    @event.listens_for(connection, "rollback_savepoint")
+    def _on_connection_rollback_savepoint(
+        rolled_back_connection: Connection,
+        _name: str,
+        _context: Any,
+    ) -> None:
+        nested = rolled_back_connection.get_nested_transaction()
+        if nested is not None:
+            _discard_pending_connection_traces(rolled_back_connection, nested)
+
+
+def _defer_trace_payloads_on_connection(
+    connection: Connection,
+    payloads: Sequence[_FilesReadTracePayload],
+) -> None:
+    transaction = connection.get_nested_transaction() or connection.get_transaction()
+    if transaction is None:
+        return
+    _ensure_connection_files_read_trace_listeners(connection)
+    pending = _PENDING_CONNECTION_FILES_READ_TRACES.setdefault(connection, [])
+    for payload in payloads:
+        pending.append((transaction, payload))
+
+
+def _emit_or_defer_after_session_commit(
+    session: Any,
+    records: Sequence[CurationExtractionResultRecordModel],
+) -> None:
+    payloads = [
+        payload
+        for record in records
+        if (payload := _files_read_trace_payload(record)) is not None
+    ]
+    if not payloads:
+        return
+
+    if isinstance(session, Session):
+        connection = _active_external_connection(session)
+        if connection is not None:
+            _defer_trace_payloads_on_connection(connection, payloads)
+            return
+
+    for payload in payloads:
+        _emit_files_read_trace(payload)
 
 
 def _discard_pending_files_read_traces(session: Session, transaction: Any) -> None:
@@ -1075,9 +1178,21 @@ def _ensure_files_read_trace_listeners(session: Session) -> None:
 
         root = committed_session.get_transaction()
         pending = committed_session.info.pop(_PENDING_FILES_READ_TRACE_KEY, None) or []
-        for entry_tx, payload in pending:
-            if entry_tx is root:
-                _emit_files_read_trace(payload)
+        committed_payloads = [
+            payload
+            for entry_tx, payload in pending
+            if entry_tx is root
+        ]
+        if not committed_payloads:
+            return
+
+        connection = _active_external_connection(committed_session)
+        if connection is not None:
+            _defer_trace_payloads_on_connection(connection, committed_payloads)
+            return
+
+        for payload in committed_payloads:
+            _emit_files_read_trace(payload)
 
     @event.listens_for(session, "after_rollback")
     def _on_after_rollback(rolled_back_session: Session) -> None:

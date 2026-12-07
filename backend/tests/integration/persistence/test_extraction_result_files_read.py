@@ -590,3 +590,37 @@ def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_
         assert reloaded.created_new is False
         assert reloaded.extraction_result_id == committed_inline.extraction_result_id
         assert traced == []
+
+    # Sessions joined into an external connection transaction defer until the external connection commits.
+    from sqlalchemy.orm import Session as OrmSession
+    from src.models.sql.database import engine
+
+    for join_mode in ("conditional_savepoint", "create_savepoint"):
+        traced.clear()
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, expire_on_commit=False, join_transaction_mode=join_mode) as joined_db:
+                persist_extraction_result(req, db=joined_db)
+                joined_db.commit()
+                assert traced == []
+            ext_tx.rollback()
+            assert traced == []
+
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, expire_on_commit=False, join_transaction_mode=join_mode) as joined_db:
+                joined_saved = persist_extraction_result(req, db=joined_db).extraction_result
+                joined_db.commit()
+                assert traced == []
+            ext_tx.commit()
+
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": run_id,
+                "output_summary": {
+                    "extraction_result_id": joined_saved.extraction_result_id,
+                    "files_read": expected_files,
+                },
+            }
+        ]
