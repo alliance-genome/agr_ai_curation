@@ -443,13 +443,22 @@ class _FakeSourceProvider:
 
     provider_id = "example_source"
 
-    def __init__(self, artifacts=(), downloads=None, resolve_error=None, download_error=None):
+    def __init__(
+        self,
+        artifacts=(),
+        downloads=None,
+        resolve_error=None,
+        download_error=None,
+        validate_fn=None,
+    ):
         self.artifacts = list(artifacts)
         self.downloads = dict(downloads or {})
         self.resolve_error = resolve_error
         self.download_error = download_error
+        self._validate_fn = validate_fn
         self.tokens: list[Any] = []
         self.downloaded: list[str] = []
+        self.validated: list[str] = []
         self.conversion_requests = 0
         self.closed = False
 
@@ -487,6 +496,12 @@ class _FakeSourceProvider:
         return (0,)
 
     def provider_metadata_artifacts_for_source(self, source_artifact, artifacts):
+        return ()
+
+    def validate_markdown(self, markdown):
+        self.validated.append(markdown)
+        if self._validate_fn is not None:
+            return self._validate_fn(markdown)
         return ()
 
     async def aclose(self):
@@ -1135,3 +1150,72 @@ async def test_real_polling_continues_after_reported_reader_write_failure(monkey
         await service.run(row.id, authorized_group_ids=())
     assert report.call_count == 1
     assert report.call_args.kwargs["operation"] == "document_conversion_reader_progress"
+
+
+@pytest.mark.asyncio
+async def test_source_main_text_routes_validation_through_provider_policy():
+    """Caller 4: benchmark conversion invokes provider.validate_markdown and rejects invalid content."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidationError
+
+    row = _source_row()
+    provider = _FakeSourceProvider(
+        artifacts=[_source_pdf(), _main_text()],
+        downloads={"md-1": MAIN_TEXT.encode("utf-8"), "pdf-1": PDF_BYTES},
+        validate_fn=lambda _md: (_ for _ in ()).throw(
+            DocumentSourceMarkdownValidationError("CUSTOM-E1: invalid content")
+        ),
+    )
+    service, repository, recorder = _service(row)
+    parser_patch, _parsers = _parser_patch()
+
+    with parser_patch, _provider_patch(provider), patch(
+        f"{_SERVICE_MODULE}.report_runtime_exception"
+    ) as report:
+        await service.run(row.id, authorized_group_ids=("group-alpha",))
+
+    assert provider.validated == [MAIN_TEXT]
+    assert recorder.frozen == []
+    assert repository.succeeded == []
+    assert repository.failed == [("invalid_document", "The converted document has no usable text.")]
+    report.assert_not_called()
+    assert provider.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_fails", [False, True])
+async def test_source_main_text_validator_unavailable_reports_operational_error(
+    report_fails: bool,
+):
+    """Caller 4: missing/broken validator becomes source_unavailable + Sentry report, not invalid_document."""
+    from src.lib.document_sources.models import DocumentSourceMarkdownValidatorUnavailable
+
+    row = _source_row()
+    provider = _FakeSourceProvider(
+        artifacts=[_source_pdf(), _main_text()],
+        downloads={"md-1": MAIN_TEXT.encode("utf-8"), "pdf-1": PDF_BYTES},
+        validate_fn=lambda _md: (_ for _ in ()).throw(
+            DocumentSourceMarkdownValidatorUnavailable("Validator package missing")
+        ),
+    )
+    service, repository, recorder = _service(row)
+    parser_patch, _parsers = _parser_patch()
+
+    with parser_patch, _provider_patch(provider), patch(
+        f"{_SERVICE_MODULE}.report_runtime_exception",
+        side_effect=RuntimeError("sentry down") if report_fails else None,
+    ) as report:
+        await service.run(row.id, authorized_group_ids=("group-alpha",))
+
+    assert provider.validated == [MAIN_TEXT]
+    assert recorder.frozen == []
+    assert repository.succeeded == []
+    assert repository.failed == [
+        ("source_unavailable", "The configured document source could not provide this paper.")
+    ]
+    report.assert_called_once()
+    assert report.call_args.kwargs == {
+        "component": "benchmark_document_conversion",
+        "operation": "document_conversion_source",
+    }
+    assert "DocumentSourceMarkdownValidatorUnavailable" in str(report.call_args.args[0])
+    assert provider.closed

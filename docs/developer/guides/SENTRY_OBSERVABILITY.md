@@ -1111,10 +1111,18 @@ events):
 - `supplement_add_internal_invariant_failed` (error): internal invariant
   `SupplementAddError` (`stored_file_path_mismatch`, `owner_without_subject`).
 - `supplement_add_failed` (error): unexpected job failures, including provider
-  acquisition/initialization failures, Weaviate connection failures (via
+  acquisition/initialization failures, unavailable or broken provider Markdown
+  validators (`DocumentSourceMarkdownValidatorUnavailable`, rather than a
+  `markdown_invalid` file refusal), Weaviate connection failures (via
   `caller_reports_failure=True`), upstream timeouts, post-commit errors, or
   failures during cancellation, reported once without re-raising raw exceptions
-  into background-task auto-capture.
+  into background-task auto-capture. Main-paper imports, post-import supplement
+  waits, provider-converted manual supplement uploads, and benchmark source
+  conversions likewise route `DocumentSourceMarkdownValidatorUnavailable`
+  through their existing sanitized operational failure owners
+  (`pdf_jobs.execute_provider_markdown`, `supplement_stage`,
+  `manual_provider_supplement_failed`, and `document_conversion_source`) rather
+  than classifying the document as invalid content or completing silently.
 - `supplement_add_job_status_write_failed` (error): failed durable `pdf_jobs`
   terminal status write (`mark_failed` or `mark_cancelled`), sanitized so raw
   SQLAlchemy parameters never escape to background-task auto-capture, primary

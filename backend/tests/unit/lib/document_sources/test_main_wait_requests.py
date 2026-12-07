@@ -173,7 +173,8 @@ def quiet(monkeypatch):
 
 
 def _service(abc: _Abc, ingested: list):
-    async def _ingest(request, *, weaviate_client):
+    async def _ingest(request, *, weaviate_client, provider=None):
+        _ = (weaviate_client, provider)
         ingested.append(request.document_id)
         return SimpleNamespace(validation_warnings=[])
 

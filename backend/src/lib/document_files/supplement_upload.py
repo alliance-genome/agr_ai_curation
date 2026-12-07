@@ -2517,6 +2517,7 @@ async def run_provider_uploaded_supplement_job(
                     provider_markdown_to_pipeline_elements,
                     markdown_text,
                     (),
+                    provider=provider,
                     page_provenance=page_provenance_raw,
                     expected_pdf_sha256=request.pdf_sha256,
                     context_id=request.provider_file_id,
@@ -2527,6 +2528,7 @@ async def run_provider_uploaded_supplement_job(
                     provider_markdown_to_pipeline_elements,
                     markdown_text,
                     (),
+                    provider=provider,
                     log_id=request.provider_file_id,
                 )
         except DocumentSourceMarkdownValidationError:

@@ -18,6 +18,8 @@ from src.lib.document_sources.models import (
     DocumentSourceArtifactTooLarge,
     DocumentSourceConfigError,
     DocumentSourceError,
+    DocumentSourceMarkdownValidationError,
+    DocumentSourceMarkdownValidatorUnavailable,
     DocumentSourceUnavailable,
     DocumentSourceUploadRejected,
     DocumentSourceReferenceNotFound,
@@ -130,7 +132,47 @@ _REFERENCE_NOT_FOUND_MESSAGE = (
     "Check the publication identifier or upload the PDF."
 )
 
+# These ABC schema findings describe recoverable document structure. The modern
+# Markdown parser can still produce useful pipeline elements, so retain the
+# diagnostics without rejecting the entire document. Unknown/future validator
+# errors remain blocking by default.
+_NON_BLOCKING_MARKDOWN_RULES = frozenset({"S01", "S02", "S07"})
+
 logger = logging.getLogger(__name__)
+
+
+def _validated_issue_parts(issue: object) -> tuple[str, str, int | None]:
+    rule_id = getattr(issue, "rule_id", None)
+    message = getattr(issue, "message", None)
+    line = getattr(issue, "line", None)
+    if (
+        not isinstance(rule_id, str)
+        or not rule_id.strip()
+        or not isinstance(message, str)
+        or not message.strip()
+        or (line is not None and (isinstance(line, bool) or not isinstance(line, int)))
+    ):
+        raise TypeError("ABC Markdown validator returned malformed issue entry")
+    return rule_id.strip(), message, line
+
+
+def _validation_issue_message(issue: object) -> str:
+    rule_id, message, line = _validated_issue_parts(issue)
+    parts = [rule_id]
+    if line:
+        parts.append(f"line {line}")
+    parts.append(message)
+    return ": ".join(parts)
+
+
+def _validator_unavailable(message: str) -> DocumentSourceMarkdownValidatorUnavailable:
+    """Build a chain-free operational error so raw validator text never leaks."""
+    try:
+        raise DocumentSourceMarkdownValidatorUnavailable(message) from None
+    except DocumentSourceMarkdownValidatorUnavailable as sanitized:
+        sanitized.__context__ = None
+        sanitized.__cause__ = None
+        return sanitized
 
 
 def _canonical_publication_identifier(identifier: str) -> str:
@@ -329,6 +371,84 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
 
         extension = str(original.metadata.get("file_extension") or "").strip().lower()
         return extension in _OFFICE_SUPPLEMENT_EXTENSIONS
+
+    def validate_markdown(self, markdown: str) -> list[str]:
+        """Validate ABC-converted Markdown with ``agr_abc_document_parsers``.
+
+        Rules ``S01``, ``S02``, and ``S07`` describe recoverable document
+        structure and are returned as non-blocking warnings. Any other
+        validation error raises ``DocumentSourceMarkdownValidationError``.
+        Missing or failing validator dependencies raise
+        ``DocumentSourceMarkdownValidatorUnavailable`` so callers never
+        misclassify an operational failure as corrupt file content.
+        """
+
+        unavailable: DocumentSourceMarkdownValidatorUnavailable | None = None
+        try:
+            from agr_abc_document_parsers import (
+                validate_markdown as abc_validate_markdown,
+            )
+        except ImportError as exc:
+            unavailable = _validator_unavailable(
+                f"ABC Markdown validator package is unavailable ({type(exc).__name__})"
+            )
+        if unavailable is not None:
+            raise unavailable
+
+        try:
+            result = abc_validate_markdown(markdown)
+            raw_errors = result.errors
+            raw_warnings = result.warnings
+            if (
+                not isinstance(raw_errors, Sequence)
+                or isinstance(raw_errors, (str, bytes, bytearray))
+                or not isinstance(raw_warnings, Sequence)
+                or isinstance(raw_warnings, (str, bytes, bytearray))
+            ):
+                raise TypeError("ABC Markdown validator returned invalid result")
+            errors = list(raw_errors)
+            warnings = list(raw_warnings)
+            non_blocking_errors = []
+            blocking_errors = []
+            for error in errors:
+                rule_id, _message, _line = _validated_issue_parts(error)
+                if rule_id in _NON_BLOCKING_MARKDOWN_RULES:
+                    non_blocking_errors.append(error)
+                else:
+                    blocking_errors.append(error)
+            for warning in warnings:
+                _validated_issue_parts(warning)
+            blocking_diagnostics = (
+                "; ".join(_validation_issue_message(error) for error in blocking_errors)
+                if blocking_errors
+                else ""
+            )
+            diagnostics = (
+                []
+                if blocking_errors
+                else [
+                    _validation_issue_message(issue)
+                    for issue in [*non_blocking_errors, *warnings]
+                ]
+            )
+        except Exception as exc:
+            unavailable = _validator_unavailable(
+                f"ABC Markdown validator failed unexpectedly ({type(exc).__name__})"
+            )
+        if unavailable is not None:
+            raise unavailable
+
+        if blocking_errors:
+            raise DocumentSourceMarkdownValidationError(
+                f"Provider Markdown failed schema validation: {blocking_diagnostics}"
+            )
+        if non_blocking_errors:
+            logger.warning(
+                "Provider Markdown has recoverable schema findings: %s",
+                "; ".join(diagnostics),
+                extra={"sentry_skip_event": True},
+            )
+        return diagnostics
 
     def reference_source_artifact_sort_key(
         self,

@@ -117,7 +117,7 @@ async def test_its_pieces_come_from_abcs_text_without_pages(monkeypatch, pdf_sto
 
     (row,) = pdf_store["storage"].inserted
     saved = pdf_store["storage"].saved_json[row.id]
-    expected, _ = provider_markdown_to_pipeline_elements(PDF_TEXT.decode())
+    expected, _ = provider_markdown_to_pipeline_elements(PDF_TEXT.decode(), provider=provider)
     assert [element["text"] for element in saved] == [element["text"] for element in expected]
     ((_, chunks),) = pdf_store["storage"].stored
     assert chunks and all(chunk.page_number is None for chunk in chunks)

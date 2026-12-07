@@ -106,6 +106,12 @@ async def test_a_main_paper_imported_from_converted_text_stores_no_page(owner_id
         client.collections.get("PDFDocument").with_tenant(TEST_TENANT_NAME).data.insert(
             uuid=document_id, properties={"filename": "made-up.pdf", "processingStatus": "processing",
                                           "embeddingStatus": "pending", "chunkCount": 0, "vectorCount": 0})
+    class _FakeProvider:
+        provider_id = "abc_literature"
+
+        def validate_markdown(self, _markdown: str) -> tuple[str, ...]:
+            return ()
+
     markdown = "# Made-up title\n\n## Abstract\n\nMade-up abstract.\n\n## Results\n\nMade-up result.\n"
     await ingestion.ingest_provider_markdown_document(
         ingestion.ProviderMarkdownIngestionRequest(
@@ -116,6 +122,7 @@ async def test_a_main_paper_imported_from_converted_text_stores_no_page(owner_id
                                "access_scope": "global"},
         ),
         weaviate_client=index,
+        provider=_FakeProvider(),
     )
 
     readable = await asyncio.to_thread(resolve_readable_files, str(document_id), TEST_USER_ID)

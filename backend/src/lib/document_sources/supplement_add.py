@@ -634,6 +634,7 @@ async def _check_and_write(
                 prepared = await _prepare(
                     listed,
                     markdown,
+                    provider=provider,
                     document_id=document_id,
                     display_name=storage_name,
                     page_provenance=page_provenance_raw,
@@ -901,6 +902,7 @@ async def _prepare(
     listed: ListedFile,
     markdown: str,
     *,
+    provider: DocumentSourceProvider,
     document_id: UUID,
     display_name: str,
     page_provenance: bytes | str | None = None,
@@ -923,6 +925,7 @@ async def _prepare(
                 provider_markdown_to_pipeline_elements,
                 markdown,
                 (),
+                provider=provider,
                 page_provenance=page_provenance,
                 expected_pdf_sha256=expected_pdf_sha256,
                 context_id=listed.provider_file_id,
@@ -933,6 +936,7 @@ async def _prepare(
                 provider_markdown_to_pipeline_elements,
                 markdown,
                 (),
+                provider=provider,
                 log_id=listed.provider_file_id,
             )
     except DocumentSourceMarkdownValidationError:

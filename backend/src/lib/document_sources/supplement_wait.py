@@ -33,6 +33,7 @@ from src.lib.document_sources.supplement_plan import SupplementPlan
 from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceLoginExpired,
+    DocumentSourceMarkdownValidatorUnavailable,
     DocumentSourceProvider,
     DocumentSourceUnavailable,
     SourceAccessScope,
@@ -629,6 +630,8 @@ async def run_supplement_stage(
                     if entry is not None and cleaned_name is not None:
                         entry.display_name = cleaned_name
                 stage.end_unfinished(FileReason.LOGIN_EXPIRED)
+            except DocumentSourceMarkdownValidatorUnavailable:
+                raise
             except DocumentSourceError:
                 # The provider failed during the add (its listing or downloads):
                 # the add wrote nothing; the files are left out.

@@ -977,7 +977,9 @@ async def _convert_source_main_text(
     try:
         elements, _warnings = await run_text_cleanup(
             provider_markdown_to_pipeline_elements,
-            markdown_bytes.decode("utf-8"), tuple(figure_entries),
+            markdown_bytes.decode("utf-8"),
+            tuple(figure_entries),
+            provider=provider,
             log_id=converted.artifact_id,
         )
     except UnicodeDecodeError:
