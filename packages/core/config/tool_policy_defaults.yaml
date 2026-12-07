@@ -1,3 +1,10 @@
+# Studio callables use the current tab and resource scope. They cannot be attached to an agent.
+studio_callable: &studio_callable
+  category: Agent Studio
+  curator_visible: true
+  allow_attach: false
+  allow_execute: true
+
 tool_policies:
   record_evidence:
     display_name: Record Evidence
@@ -169,3 +176,58 @@ tool_policies:
     allow_attach: false
     allow_execute: true
     config: {}
+
+  get_available_agents: {<<: *studio_callable, display_name: Get Available Agents}
+  get_chat_conversation: {<<: *studio_callable, display_name: Get Chat Conversation}
+  get_chat_turn: {<<: *studio_callable, display_name: Get Chat Turn}
+  get_current_flow: {<<: *studio_callable, display_name: Get Current Flow}
+  get_current_flow_instructions: {<<: *studio_callable, display_name: Get Current Flow Instructions}
+  get_current_flow_node: {<<: *studio_callable, display_name: Get Current Flow Node}
+  get_current_flow_projection_plan: {<<: *studio_callable, display_name: Get Current Flow Projection Plan}
+  get_current_flow_topology: {<<: *studio_callable, display_name: Get Current Flow Topology}
+  get_current_flow_validation_schedule: {<<: *studio_callable, display_name: Get Current Flow Validation Schedule}
+  get_current_flow_validation_warnings: {<<: *studio_callable, display_name: Get Current Flow Validation Warnings}
+  get_domain_envelope_review_history: {<<: *studio_callable, display_name: Get Domain Envelope Review History}
+  get_domain_envelope_review_rows: {<<: *studio_callable, display_name: Get Domain Envelope Review Rows}
+  get_domain_envelope_state: {<<: *studio_callable, display_name: Get Domain Envelope State}
+  get_domain_pack_validation_plan: {<<: *studio_callable, display_name: Get Domain Pack Validation Plan}
+  get_evidence_revisions: {<<: *studio_callable, display_name: Get Evidence Revisions}
+  get_export_submission_readiness: {<<: *studio_callable, display_name: Get Export Submission Readiness}
+  get_extraction_diagnostic_report: {<<: *studio_callable, display_name: Get Extraction Diagnostic Report}
+  get_extraction_timeline: {<<: *studio_callable, display_name: Get Extraction Timeline}
+  get_flow_templates: {<<: *studio_callable, display_name: Get Flow Templates}
+  get_prompt: {<<: *studio_callable, display_name: Get Prompt}
+  get_service_logs: {<<: *studio_callable, display_name: Get Service Logs}
+  get_studio_capability_detail: {<<: *studio_callable, display_name: Get Studio Capability Detail}
+  get_tool_call_detail: {<<: *studio_callable, display_name: Get Tool Call Detail}
+  get_tool_calls_page: {<<: *studio_callable, display_name: Get Tool Calls Page}
+  get_tool_calls_summary: {<<: *studio_callable, display_name: Get Tool Calls Summary}
+  get_tool_details: {<<: *studio_callable, display_name: Get Tool Details}
+  get_tool_inventory: {<<: *studio_callable, display_name: Get Tool Inventory}
+  get_trace_conversation: {<<: *studio_callable, display_name: Get Trace Conversation}
+  get_trace_costs: {<<: *studio_callable, display_name: Get Trace Costs}
+  get_trace_duplicates: {<<: *studio_callable, display_name: Get Trace Duplicates}
+  get_trace_model_live_context: {<<: *studio_callable, display_name: Get Trace Model Live Context}
+  get_trace_payload: {<<: *studio_callable, display_name: Get Trace Payload}
+  get_trace_payloads: {<<: *studio_callable, display_name: Get Trace Payloads}
+  get_trace_reconstruction: {<<: *studio_callable, display_name: Get Trace Reconstruction}
+  get_trace_summary: {<<: *studio_callable, display_name: Get Trace Summary}
+  get_trace_tree: {<<: *studio_callable, display_name: Get Trace Tree}
+  get_trace_view: {<<: *studio_callable, display_name: Get Trace View}
+  inspect_saved_studio_resource: {<<: *studio_callable, display_name: Inspect Saved Studio Resource}
+  inspect_workshop_profile: {<<: *studio_callable, display_name: Inspect Workshop Profile}
+  list_domain_envelopes: {<<: *studio_callable, display_name: List Domain Envelopes}
+  list_recent_chats: {<<: *studio_callable, display_name: List Recent Chats}
+  propose_flow_draft_update: {<<: *studio_callable, display_name: Propose Flow Draft Update}
+  propose_workshop_draft_update: {<<: *studio_callable, display_name: Propose Workshop Draft Update}
+  read_source_file: {<<: *studio_callable, display_name: Read Source File}
+  read_studio_guide: {<<: *studio_callable, display_name: Read Studio Guide}
+  refresh_workshop_prompt: {<<: *studio_callable, display_name: Refresh Workshop Prompt}
+  report_tool_failure: {<<: *studio_callable, display_name: Report Tool Failure}
+  request_workshop_action: {<<: *studio_callable, display_name: Request Workshop Action}
+  search_chat_history: {<<: *studio_callable, display_name: Search Chat History}
+  search_codebase: {<<: *studio_callable, display_name: Search Codebase}
+  search_studio_capabilities: {<<: *studio_callable, display_name: Search Studio Capabilities}
+  search_traces: {<<: *studio_callable, display_name: Search Traces}
+  submit_prompt_suggestion: {<<: *studio_callable, display_name: Submit Prompt Suggestion}
+  validate_flow: {<<: *studio_callable, display_name: Validate Flow}

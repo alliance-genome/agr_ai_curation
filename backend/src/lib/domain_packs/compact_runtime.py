@@ -7,6 +7,7 @@ The model-facing view applies only the package-neutral agr_lookup envelope view.
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from pydantic import BaseModel
 from pydantic import create_model
 
 from agr_ai_curation_runtime.agr_lookup import lookup_model_view
+from src.lib.agent_studio.tool_policy_service import require_registered_tool_policies
 from src.lib.domain_packs.compact_decisions import (
     CanonicalValidatorRecord, DecisionContract, ValidatorDecisionWorkspace,
 )
@@ -130,6 +132,10 @@ class CompactValidatorRuntime:
                     raise ValueError("Single-request lookup scope is supplied by the runtime")
                 request_ids = list(self.contracts)
             if "lookup_ref" in view:
+                # Paging a captured response skips the underlying registered callable.
+                policy_key = getattr(tool, "registered_tool_policy_key", None)
+                if policy_key is not None:
+                    await asyncio.to_thread(require_registered_tool_policies, (policy_key,))
                 stored = self._lookup_views.get(view.pop("lookup_ref"))
                 if stored is None:
                     raise ValueError("Unknown lookup_ref for this validator run")

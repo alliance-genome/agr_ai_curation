@@ -1133,6 +1133,8 @@ def _build_tool_efficiency_instruction(agent: Agent, input_text: str) -> str:
 
 def _adapt_tools_with_provider_adapter(tools: List[Any], adapter_key: str) -> List[Any]:
     """Replace package-declared tools with provider-specific adapter factories."""
+    from src.lib.agent_studio.tool_policy_service import preserve_registered_tool_policy
+
     adapter_factories = _tool_provider_adapter_factories(adapter_key)
     if not adapter_factories:
         return list(tools)
@@ -1149,7 +1151,7 @@ def _adapt_tools_with_provider_adapter(tools: List[Any], adapter_key: str) -> Li
             raise ValueError("This provider adapter cannot preserve the profile-specific tool contract")
 
         adapter = adapter_factory()
-        adapted.append(adapter)
+        adapted.append(preserve_registered_tool_policy(tool, adapter))
     return adapted
 
 
@@ -3392,6 +3394,8 @@ def _build_run_state_bound_tool(
 
     from agr_ai_curation_runtime.function_tools import function_tool
 
+    from src.lib.agent_studio.tool_policy_service import preserve_registered_tool_policy
+
     tool_name = getattr(existing_tool, "name", None) or raw_func.__name__
 
     @function_tool(
@@ -3414,8 +3418,9 @@ def _build_run_state_bound_tool(
 
     if hasattr(existing_tool, "profile_bound_schema"):
         from src.lib.agent_studio.profile_tools import preserve_profile_tool_contract
-        return preserve_profile_tool_contract(_run_state_bound, existing_tool)
-    return _run_state_bound
+        _run_state_bound = preserve_profile_tool_contract(_run_state_bound, existing_tool)
+
+    return preserve_registered_tool_policy(existing_tool, _run_state_bound)
 
 
 def _bind_run_state_into_tools(

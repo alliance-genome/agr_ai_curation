@@ -86,3 +86,28 @@ def patch_loki_async_client(monkeypatch):
         )
 
     return _patch
+
+
+@pytest.fixture
+def registered_policy_db(tmp_path, monkeypatch):
+    """Seed the real binding policy-key lookup for tests that resolve SDK tools."""
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    from src.lib.agent_studio import tool_policy_service
+    from src.lib.config.tool_policy_defaults_loader import load_tool_policy_defaults
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'tool-policies.sqlite'}")
+    sessions = sessionmaker(bind=engine)
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE tool_policies (tool_key TEXT PRIMARY KEY)"))
+        connection.execute(
+            text("INSERT INTO tool_policies (tool_key) VALUES (:key)"),
+            [{"key": key} for key in load_tool_policy_defaults()],
+        )
+    monkeypatch.setattr(tool_policy_service, "database", SimpleNamespace(SessionLocal=sessions))
+    try:
+        yield sessions
+    finally:
+        engine.dispose()

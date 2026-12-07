@@ -1,13 +1,18 @@
-"""Tool policy cache service for Agent Workshop Tool Library."""
+"""Tool Library policy cache and durable policy checks for agent bindings."""
 
+import asyncio
+from collections.abc import Collection
+from copy import copy
 import logging
 import os
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.models.sql import database
 from src.models.sql.tool_policy import ToolPolicy
 
 logger = logging.getLogger(__name__)
@@ -96,3 +101,34 @@ def get_tool_policy_cache() -> ToolPolicyCacheService:
     if _tool_policy_service is None:
         _tool_policy_service = ToolPolicyCacheService()
     return _tool_policy_service
+
+
+def require_registered_tool_policies(tool_ids: Collection[str]) -> None:
+    """Check row existence for agent bindings, including hidden system helpers."""
+    if not tool_ids:
+        return
+    with database.SessionLocal() as db:
+        present = db.scalars(select(ToolPolicy.tool_key).where(ToolPolicy.tool_key.in_(tool_ids)))
+        missing = set(tool_ids).difference(present)
+    if missing:
+        raise ValueError(f"Missing ToolPolicy for registered tool(s): {', '.join(sorted(missing))}")
+
+
+def guard_registered_tool(tool: Any, policy_key: str) -> Any:
+    """Recheck the concrete binding's policy before executing its current handler."""
+    guarded = copy(tool)
+    invoke = tool.on_invoke_tool
+
+    async def authorized_invoke(context, arguments):
+        await asyncio.to_thread(require_registered_tool_policies, (policy_key,))
+        return await invoke(context, arguments)
+
+    guarded.on_invoke_tool = authorized_invoke
+    guarded.registered_tool_policy_key = policy_key
+    return guarded
+
+
+def preserve_registered_tool_policy(original: Any, rebuilt: Any) -> Any:
+    """Carry the binding's authorization across replacement of its SDK callable."""
+    key = getattr(original, "registered_tool_policy_key", None)
+    return guard_registered_tool(rebuilt, key) if key is not None else rebuilt

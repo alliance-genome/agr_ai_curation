@@ -65,6 +65,7 @@ from .models import (
     AgentCapability,
     DataSourceInfo,
 )
+from .tool_policy_service import guard_registered_tool, require_registered_tool_policies
 from .flow_agent_policy import flow_palette_show_in_palette
 from .agent_identity import (
     require_canonical_agent_identity,
@@ -1413,8 +1414,9 @@ def resolve_tools(tool_ids: List[str], execution_context: ToolExecutionContext) 
         if instance is None:
             raise ValueError(f"Tool '{tool_id}' resolver returned no tool instance")
 
-        resolved_tools.append(instance)
+        resolved_tools.append(guard_registered_tool(instance, tool_id))
 
+    require_registered_tool_policies(seen_tool_ids)
     return resolved_tools
 
 
@@ -2725,14 +2727,16 @@ def _get_pinned_agent_by_id(agent_id: str, *, _benchmark_slot: str | None = None
                 active_group_ids=list(kwargs.get("authenticated_groups") or []),
             )
             resolved_profile = ResolvedGenericProfile(pin, normalize_profile_contract(profile_revision.contract))
-        built = _create_db_agent(head, execution_snapshot=saved, resolved_profile=resolved_profile,
-                                 _benchmark_slot=_benchmark_slot, **kwargs)
-        if built is None:
-            raise ValueError("Executable agent revision could not be built")
-        built.execution_revision_id = str(revision.id)
-        built.execution_revision = revision.revision
-        built.execution_receipt = receipt.model_dump(mode="json")
-        return built
+
+    # Binding resolution opens a fresh policy session. Release the revision read first.
+    built = _create_db_agent(head, execution_snapshot=saved, resolved_profile=resolved_profile,
+                             _benchmark_slot=_benchmark_slot, **kwargs)
+    if built is None:
+        raise ValueError("Executable agent revision could not be built")
+    built.execution_revision_id = str(receipt.agent_revision_id)
+    built.execution_revision = receipt.revision
+    built.execution_receipt = receipt.model_dump(mode="json")
+    return built
 
 
 def _merge_registry_required_params(

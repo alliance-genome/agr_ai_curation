@@ -422,9 +422,14 @@ def test_profile_rejects_malformed_stage_and_direct_workspace_mutations(profile,
 
 
 @pytest.mark.asyncio
-async def test_final_profile_tool_schema_and_callable_survive_run_state_rebinding(profile, record, monkeypatch):
+async def test_final_profile_tool_schema_and_callable_survive_run_state_rebinding(
+    profile, record, monkeypatch, registered_policy_db,
+):
     import json
     from types import SimpleNamespace
+
+    from sqlalchemy import text
+    from src.lib.agent_studio.tool_policy_service import guard_registered_tool
     from agr_ai_curation_alliance.tools import generic_builder_tools as tools
     from src.lib.agent_studio.profile_tools import profile_bound_tool, assert_profile_tool_contract
     from src.lib.openai_agents import extraction_builder_workspace as builder
@@ -432,7 +437,8 @@ async def test_final_profile_tool_schema_and_callable_survive_run_state_rebindin
 
     monkeypatch.setattr(tools, "write_extraction_trace_event", lambda **_: None)
     monkeypatch.setattr(builder, "write_extraction_trace_event", lambda **_: None)
-    stage = profile_bound_tool(tools._stage_generic_object_impl, tools.stage_generic_object, profile)
+    registered = guard_registered_tool(tools.stage_generic_object, "stage_generic_object")
+    stage = profile_bound_tool(tools._stage_generic_object_impl, registered, profile)
     patch = profile_bound_tool(tools._patch_generic_object_impl, tools.patch_generic_object, profile)
     workspace = builder.ExtractionBuilderWorkspace(run_id="bound", agent_id="ca_test", generic_profile=profile)
     agent = SimpleNamespace(tools=[stage, patch])
@@ -471,6 +477,11 @@ async def test_final_profile_tool_schema_and_callable_survive_run_state_rebindin
     assert workspace.candidates[candidate_id].staged_fields["attributes"] == record
     assert json.loads(await final.on_invoke_tool(context, "not json"))["status"] == "error"
     assert_profile_tool_contract(agent.tools[1])
+    with registered_policy_db.begin() as db:
+        db.execute(text("DELETE FROM tool_policies WHERE tool_key = 'stage_generic_object'"))
+    with pytest.raises(ValueError, match="Missing ToolPolicy.*stage_generic_object"):
+        await final.on_invoke_tool(context, json.dumps(args))
+    assert len(workspace.candidates) == 1
 
 
 def test_profile_configuration_narrows_installed_builder_without_adding_tools(profile, monkeypatch):

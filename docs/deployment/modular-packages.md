@@ -392,6 +392,13 @@ Use `runtime/config/providers.yaml`, `runtime/config/models.yaml`, and
 `runtime/config/tool_policy_defaults.yaml` for deployment-local overrides. Use a
 custom package when you want a reusable bundle that can move across installs.
 
+Each registered agent binding and Agent Studio callable needs a row in
+`tool_policies`. Ship its policy default and an insert-only Alembic backfill
+when adding a tool to an existing installation. Studio checks current visibility,
+execution permission and group access at declaration and invocation. Agent
+bindings also require a current policy row when resolved and when called.
+Studio-only callables use `allow_attach: false`.
+
 Hosted tool search (ALL-1280) uses two more package exports. `tool_namespaces`
 declares namespaces (`id`, one description of at most 160 characters, `owner`);
 tools join one with `metadata.namespace` in the package `tools/bindings.yaml`.
