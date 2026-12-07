@@ -92,7 +92,7 @@ def _wb_rows(*main_text_rows: dict[str, Any], content: bytes = GOOD_TABLE) -> li
 
 async def _listing(
     rows, *, bearer_kind=CURATOR, route=ListingRoute.IDENTIFIER, in_paper=(),
-    observations=None, payloads=None, library_paper=None,
+    observations=None, payloads=None, library_paper=None, main_is_local_upload=False,
 ):
     async def library(_decision):
         return library_paper
@@ -109,6 +109,7 @@ async def _listing(
         limits=_limits(), check_limit=20, load_stored=store.load, save_assessment=store.save,
         route=route, provider_observations=observations or {},
         find_paper_in_library=library if route is ListingRoute.IDENTIFIER else None,
+        main_is_local_upload=main_is_local_upload,
     )
     return listing, client
 
@@ -174,6 +175,20 @@ async def test_on_the_per_paper_listing_a_main_file_is_never_tickable():
     assert _tick(listing)["10"] == (False, FileReason.MAIN_DIFFERS_FROM_PAPER)
     payload = {item["provider_file_id"]: item for item in listing_to_payload(listing)["files"]}
     assert payload["10"]["not_tickable_reason"] == "main_differs_from_paper"
+
+    # Curator-linked local upload: keeps the curator's uploaded PDF as main rather than
+    # claiming the provider's main file changed, while supplements stay tickable.
+    listing, _ = await _listing(
+        _wb_rows(_main_text(11)),
+        route=ListingRoute.PAPER,
+        in_paper=(),
+        main_is_local_upload=True,
+    )
+    ticks = _tick(listing)
+    assert ticks["10"] == (False, FileReason.MAIN_IS_UPLOADED_PDF)
+    assert ticks["20"] == (True, None)
+    payload = {item["provider_file_id"]: item for item in listing_to_payload(listing)["files"]}
+    assert payload["10"]["not_tickable_reason"] == "main_is_uploaded_pdf"
 
 
 @pytest.mark.asyncio

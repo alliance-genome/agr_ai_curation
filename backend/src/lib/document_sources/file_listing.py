@@ -501,6 +501,7 @@ async def list_reference_files(
     conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
+    main_is_local_upload: bool = False,
 ) -> FileListing:
     """List one resolved reference's files for one curator.
 
@@ -572,7 +573,11 @@ async def list_reference_files(
             # The main paper is always part of an import; it is never added twice. On the
             # per-paper listing it is never added at all: the paper already has its main.
             tickable=paper_reason is None and route is not ListingRoute.PAPER,
-            not_tickable_reason=paper_reason or _main_not_tickable_reason(route, main_in_paper=main_in_paper),
+            not_tickable_reason=paper_reason or _main_not_tickable_reason(
+                route,
+                main_in_paper=main_in_paper,
+                main_is_local_upload=main_is_local_upload,
+            ),
             last_provider_observation=None,
             source_artifact=source,
             converted_artifact=converted,
@@ -907,11 +912,18 @@ def visible_supplement_candidates(
     return openable, not_shown
 
 
-def _main_not_tickable_reason(route: ListingRoute, *, main_in_paper: bool) -> FileReason | None:
+def _main_not_tickable_reason(
+    route: ListingRoute,
+    *,
+    main_in_paper: bool,
+    main_is_local_upload: bool = False,
+) -> FileReason | None:
     """Why the provider's main file cannot be ticked, or ``None`` (identifier listing only)."""
 
     if route is not ListingRoute.PAPER:
         return None
+    if main_is_local_upload:
+        return FileReason.MAIN_IS_UPLOADED_PDF
     # ABC's current main is the paper's stored main, or another file (the provider replaced it).
     return FileReason.ALREADY_IN_PAPER if main_in_paper else FileReason.MAIN_DIFFERS_FROM_PAPER
 

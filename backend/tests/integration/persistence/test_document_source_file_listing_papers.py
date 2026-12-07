@@ -67,13 +67,15 @@ def captured(monkeypatch):
 
     async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
                      owner_user_id, expected_reference_id=None, expected_reference_curie=None,
-                     caller_reports_download_outages=False, conversion_result=None):
+                     caller_reports_download_outages=False, conversion_result=None,
+                     main_is_local_upload=False):
         assert conversion_result is None
         calls.update(
             lookup=lookup, files=set(files_in_paper), expected=expected_reference_id,
             expected_curie=expected_reference_curie, route=route.value,
             observations=dict(provider_observations),
             caller_reports_download_outages=caller_reports_download_outages,
+            main_is_local_upload=main_is_local_upload,
         )
         return FileListing(
             provider=PROVIDER, reference_id="55", reference_curie="MADEUP:55", main_status="ready",
@@ -98,6 +100,7 @@ async def test_an_imported_paper_is_listed_by_its_curie_with_its_file_ids(owners
     assert captured == {
         "lookup": "MADEUP:55", "files": {"10", "11"}, "expected": "55", "expected_curie": None,
         "route": "paper", "observations": {}, "caller_reports_download_outages": False,
+        "main_is_local_upload": False,
     }
 
 
@@ -153,6 +156,7 @@ async def test_curator_linked_upload_lists_provider_files_and_stays_owner_privat
         "route": "paper",
         "observations": {},
         "caller_reports_download_outages": False,
+        "main_is_local_upload": True,
     }
 
 

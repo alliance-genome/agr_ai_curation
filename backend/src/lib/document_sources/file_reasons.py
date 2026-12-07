@@ -49,6 +49,9 @@ class FileReason(str, Enum):
     # Per-paper listing only: the provider's main file is not the main this paper was made
     # from (the provider replaced it). A paper's main is never added; listing code only.
     MAIN_DIFFERS_FROM_PAPER = "main_differs_from_paper"
+    # Per-paper listing only: this paper is a curator-linked local upload whose uploaded PDF
+    # stays private as the paper's main file (never swapped for the provider's main file).
+    MAIN_IS_UPLOADED_PDF = "main_is_uploaded_pdf"
 
     # What the provider last told an import about a chosen file (P7b writes, P6f reads).
     # The provider's answer was final and the file had neither converted text nor a failure.
@@ -128,6 +131,7 @@ NOT_TICKABLE_REASONS: frozenset[FileReason] = frozenset({
     FileReason.PAPER_ALREADY_IN_LIBRARY,
     FileReason.PDF_SUPPLEMENT_NOT_SUPPORTED_YET,
     FileReason.MAIN_DIFFERS_FROM_PAPER,
+    FileReason.MAIN_IS_UPLOADED_PDF,
 })
 
 PROVIDER_OBSERVATION_REASONS: frozenset[FileReason] = frozenset({

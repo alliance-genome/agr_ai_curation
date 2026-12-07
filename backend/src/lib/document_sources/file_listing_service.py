@@ -153,6 +153,7 @@ async def _list_resolved(
     conversion_result: SourceConversionResult | None = None,
     check_unchecked: bool = True,
     caller_reports_download_outages: bool = False,
+    main_is_local_upload: bool = False,
 ) -> FileListing:
     from src.lib.openai_agents.config import get_document_file_listing_check_limit
 
@@ -190,6 +191,7 @@ async def _list_resolved(
         conversion_result=conversion_result,
         check_unchecked=check_unchecked,
         caller_reports_download_outages=caller_reports_download_outages,
+        main_is_local_upload=main_is_local_upload,
     )
 
 
@@ -206,6 +208,7 @@ async def _list(
     expected_reference_curie: str | None = None,
     conversion_result: SourceConversionResult | None = None,
     caller_reports_download_outages: bool = False,
+    main_is_local_upload: bool = False,
 ) -> FileListing:
     token = (context.curator_token or "").strip()
     if not token:
@@ -226,6 +229,7 @@ async def _list(
         expected_reference_curie=expected_reference_curie,
         conversion_result=conversion_result,
         caller_reports_download_outages=caller_reports_download_outages,
+        main_is_local_upload=main_is_local_upload,
     )
 
 
@@ -415,6 +419,8 @@ async def list_files_for_paper(
     extra_kwargs: dict[str, Any] = {}
     if expected_reference_curie is not None:
         extra_kwargs["expected_reference_curie"] = expected_reference_curie
+    if paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK:
+        extra_kwargs["main_is_local_upload"] = True
     return await _list(
         provider, lookup_curie, context, paper.file_ids,
         route=ListingRoute.PAPER, provider_observations=paper.provider_observations,
@@ -473,4 +479,5 @@ async def list_files_for_paper_from_artifacts(
         conversion_result=conversion_result,
         check_unchecked=check_unchecked,
         caller_reports_download_outages=caller_reports_download_outages,
+        main_is_local_upload=paper.reference_source is CurationDocumentReferenceSource.CURATOR_LINK,
     )

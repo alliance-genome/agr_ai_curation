@@ -133,6 +133,15 @@ describe('paperFileReasonText: one table for every code', () => {
     }
   })
 
+  it('words a curator-linked uploaded main PDF from its code, with or without converted text', () => {
+    const main = { ...PAPER_LISTING.files[0], in_this_paper: false, tickable: false, not_tickable_reason: 'main_is_uploaded_pdf' }
+    for (const converted of [{}, { converted_text_id: null, converted_md5: null }]) {
+      const [file] = parsePaperSourceListing({ ...PAPER_LISTING, files: [{ ...main, ...converted }] }).files
+
+      expect(sourceFileStatusText(file!, 'P')).toBe('This paper uses your uploaded PDF as its main file')
+    }
+  })
+
   it('refuses a main file offered for adding', () => {
     expect(() => parsePaperSourceListing({
       ...PAPER_LISTING,

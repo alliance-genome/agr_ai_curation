@@ -2216,6 +2216,26 @@ describe('DocumentFilesSection (Library Files + Add)', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
   })
 
+  it('words the provider main paper as kept local upload on curator-linked papers without a checkbox', async () => {
+    const main = {
+      ...fileListingFixture.files[0],
+      in_this_paper: false,
+      tickable: false,
+      not_tickable_reason: 'main_is_uploaded_pdf',
+      converted_text_id: null,
+      converted_md5: null,
+    }
+    stubApi({ listing: { status: 200, payload: listingWith([main]) } })
+    renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT })
+
+    const list = await screen.findByRole('list', { name: 'Files in ABC Literature not in this paper' })
+    const row = within(list).getByRole('listitem')
+    expect(row).toHaveTextContent('Main paper')
+    expect(row).toHaveTextContent('This paper uses your uploaded PDF as its main file')
+    expect(row).not.toHaveTextContent(/different main file/i)
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  })
+
   it('treats retired pdf_supplement_not_supported_yet on a listing as unrecognized (ALL-1738 item 1)', async () => {
     const pdf = {
       ...fileListingFixture.files[1],

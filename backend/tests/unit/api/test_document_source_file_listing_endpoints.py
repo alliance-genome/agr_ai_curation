@@ -676,13 +676,15 @@ async def test_curator_linked_upload_lists_by_curie_and_rejects_merged_curie_mis
 
     async def listed(provider, lookup, context, files_in_paper, *, route, provider_observations,
                      owner_user_id, expected_reference_id=None, expected_reference_curie=None,
-                     caller_reports_download_outages=False, conversion_result=None):
+                     caller_reports_download_outages=False, conversion_result=None,
+                     main_is_local_upload=False):
         captured.update(
             lookup=lookup,
             files=files_in_paper,
             expected_id=expected_reference_id,
             expected_curie=expected_reference_curie,
             route=route,
+            main_is_local_upload=main_is_local_upload,
         )
         return EMPTY
 
@@ -696,6 +698,7 @@ async def test_curator_linked_upload_lists_by_curie_and_rejects_merged_curie_mis
         "expected_id": None,
         "expected_curie": "MADEUP:55",
         "route": ListingRoute.PAPER,
+        "main_is_local_upload": True,
     }
 
     # Missing CURIE on a curator link fails closed as paper_reference_incomplete.
