@@ -805,7 +805,33 @@ def test_abc_outage_reports_one_sanitized_event(monkeypatch, sentry_events, phas
         assert result.submission_state is not None
         assert result.submission_state["reconcile_reason"] == reason
 
-    (event,) = sentry_events
+    _assert_one_sanitized_event(sentry_events, phase, reason)
+
+
+@pytest.mark.parametrize("status_code", [202, 204])
+def test_unexpected_write_acknowledgment_reports_one_sanitized_event(
+    monkeypatch, sentry_events, status_code
+):
+    _enable_abc_env(monkeypatch)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"mod_corpus_associations": [{"mod_abbreviation": "WB", "corpus": True}]}
+            )
+        return httpx.Response(status_code)
+
+    result = _mock_adapter(handler).submit(
+        payload=_canonical_payload(), auth_context=_wb_auth_context(), idempotency_key="private-key"
+    )
+    assert result.status is CurationSubmissionStatus.PENDING
+    assert result.submission_state is not None
+    assert result.submission_state["http_status"] == status_code
+    _assert_one_sanitized_event(sentry_events, "write", "unexpected_success_status")
+
+
+def _assert_one_sanitized_event(events, phase, reason):
+    (event,) = events
     assert event["tags"]["phase"] == phase
     assert event["tags"]["failure_type"] == reason
     assert event["fingerprint"] == ["abc_direct_submission", phase, reason]
@@ -815,7 +841,7 @@ def test_abc_outage_reports_one_sanitized_event(monkeypatch, sentry_events, phas
     serialized = json.dumps(event)
     for private_value in (
         REFERENCE_CURIE, SECRET_TOKEN, ABC_BASE_URL, "private-key", "candidate-1", "session-1",
-        "private note", "ATP:0000041",
+        "private note", "Confirmed expression in body wall muscle.", "ATP:0000041",
         "private transport details", "private upstream message", "private non-JSON body",
         "private response data",
     ):
@@ -946,8 +972,9 @@ def test_execute_submission_blocks_before_persisting_when_preflight_fails(
     assert db_session.scalars(select(SubmissionModel)).all() == []
 
 
-def test_retry_after_timeout_preserves_intervening_abc_edit(
-    db_session, monkeypatch, caplog, runtime_capture
+@pytest.mark.parametrize("write_status", [None, 202, 204], ids=["timeout", "202", "204"])
+def test_retry_after_uncertain_write_preserves_intervening_abc_edit(
+    db_session, monkeypatch, caplog, runtime_capture, write_status
 ):
     _enable_abc_env(monkeypatch)
     runtime_capture.side_effect = RuntimeError("capture unavailable")
@@ -966,7 +993,9 @@ def test_retry_after_timeout_preserves_intervening_abc_edit(
             write_count += 1
             abc_tag.update(json.loads(request.content))
             if write_count == 1:
-                raise httpx.ReadTimeout("ABC timed out after writing", request=request)
+                if write_status is None:
+                    raise httpx.ReadTimeout("ABC timed out after writing", request=request)
+                return httpx.Response(write_status)
             return httpx.Response(
                 200,
                 json=_abc_validate_response_body(
@@ -1018,7 +1047,7 @@ def test_retry_after_timeout_preserves_intervening_abc_edit(
             first.submission.submission_id,
             CurationSubmissionRetryRequest(
                 submission_id=first.submission.submission_id,
-                reason="Reconcile timed-out ABC write",
+                reason="Reconcile uncertain ABC write",
             ),
             actor_claims=ACTOR_CLAIMS,
             auth_context=_wb_auth_context(),

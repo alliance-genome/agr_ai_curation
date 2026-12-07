@@ -41,7 +41,8 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 _OutageReason = Literal[
-    "timeout", "transport_error", "upstream_http_error", "invalid_json", "invalid_body", "missing_tag_id"
+    "timeout", "transport_error", "upstream_http_error", "invalid_json", "invalid_body",
+    "missing_tag_id", "unexpected_success_status",
 ]
 
 _DEFAULT_TIMEOUT_SECONDS = 20.0
@@ -633,6 +634,17 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                         "mod_abbreviation": canonical.mod_abbreviation,
                     },
                 ),
+            )
+
+        if response.is_success:
+            return _pending_uncertain_result(
+                payload=payload,
+                transport_key=self.transport_key,
+                idempotency_key=idempotency_key,
+                canonical=canonical,
+                message=f"ABC acknowledged the write with an unexpected HTTP {status_code} response.",
+                reason="unexpected_success_status",
+                http_status=status_code,
             )
 
         if status_code == 401:
