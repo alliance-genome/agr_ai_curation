@@ -514,12 +514,12 @@ def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_
                 "pending_ref_id": "gene-notch",
                 "payload": {
                     "mention": "notch",
-                    "gene_symbol": "N",
-                    "primary_external_id": "FB:FBgn0004647",
-                    "taxon": "NCBITaxon:7227",
-                    "resolution_state": "resolved",
-                    "lookup_outcome": "matched",
-                    "validator_explanation": None,
+                    "gene_symbol": None,
+                    "primary_external_id": None,
+                    "taxon": None,
+                    "resolution_state": "unresolved",
+                    "lookup_outcome": "not_validated",
+                    "validator_explanation": "Not validated yet.",
                 },
                 "evidence_record_ids": [],
             }
