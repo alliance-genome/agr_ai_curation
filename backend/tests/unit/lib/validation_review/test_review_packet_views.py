@@ -5,7 +5,13 @@ from typing import Any, ClassVar
 import pytest
 from pydantic import Field
 
-from src.lib.validation_review.reads import _PacketEvidence, _packet_answer
+from src.lib.config.schema_discovery import resolve_output_schema
+from src.lib.validation_history import store
+from src.lib.validation_review.reads import (
+    _PacketEvidence,
+    _packet_answer,
+    _verified_schema_from_descriptor,
+)
 from src.schemas.domain_validator import (
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
@@ -51,7 +57,12 @@ def test_rgd_shaped_policy_verdict_is_inline_in_the_answer():
         "component_checks": [{"name": "aspect", "lookup_attempts": [{"query": {"x": 1}}], "status": "resolved"}],
         "proposed_qualifiers": [],
     }
-    answer = _packet_answer(_attempt([record]), {"state": "completed", "result": result}, evidence)
+    answer = _packet_answer(
+        _attempt([record]),
+        {"state": "completed", "result": result},
+        evidence,
+        result_schema=DomainValidatorResultBase,
+    )
     assert answer["additional_fields"] == {
         "decision": "curator_review_required",
         "policy_violations": ["Evidence comes from a cited paper, not this study."],
@@ -249,16 +260,25 @@ def test_custom_project_agnostic_packet_contract_trims_without_domain_hardcoding
     assert "B" * 100 not in str(unresolved_answer)
 
 
+def _verified_schema(name: str):
+    schema = resolve_output_schema(name)
+    assert schema is not None
+    descriptor = {"key": name, "sha256": store.canonical(schema.model_json_schema())[0]}
+    verified = _verified_schema_from_descriptor(descriptor)
+    assert verified is schema
+    return verified
+
+
 @pytest.mark.parametrize(
-    ("agent_id", "list_field", "id_field", "chosen_id", "other_id", "extra_verdict"),
+    ("schema_name", "list_field", "id_field", "chosen_id", "other_id", "extra_verdict"),
     [
-        ("gene_validation", "gene_candidates", "gene_id", "WB:WBGene00001234", "WB:WBGene00009999", {}),
+        ("GeneResultEnvelope", "gene_candidates", "gene_id", "GENE:00001234", "GENE:00009999", {}),
         (
-            "allele_validation",
+            "AlleleResultEnvelope",
             "allele_candidates",
             "allele_id",
-            "MGI:3689906",
-            "MGI:9999999",
+            "ALLELE:3689906",
+            "ALLELE:9999999",
             {
                 "search_summary": {
                     "discovered_count": 3,
@@ -271,16 +291,16 @@ def test_custom_project_agnostic_packet_contract_trims_without_domain_hardcoding
             },
         ),
         (
-            "agm_validation",
+            "AgmValidationResult",
             "agm_candidates",
             "agm_id",
-            "MGI:AGM1",
-            "MGI:AGM2",
+            "AGM:1",
+            "AGM:2",
             {"unresolved_explanations": ["Secondary note."]},
         ),
-        ("ontology_term_validation", "ontology_term_candidates", "curie", "ZP:0000123", "ZP:0000999", {}),
+        ("OntologyTermValidationResult", "ontology_term_candidates", "curie", "ZP:0000123", "ZP:0000999", {}),
         (
-            "controlled_vocabulary_validation",
+            "ControlledVocabularyValidationResult",
             "controlled_vocabulary_candidates",
             "internal_id",
             101,
@@ -288,27 +308,28 @@ def test_custom_project_agnostic_packet_contract_trims_without_domain_hardcoding
             {},
         ),
         (
-            "data_provider_validation",
+            "DataProviderValidationResult",
             "data_provider_candidates",
             "abbreviation",
-            "MGI",
-            "RGD",
+            "PROV_A",
+            "PROV_B",
             {"mismatch_explanations": ["Taxon checked."]},
         ),
         (
-            "reference_validation",
+            "ReferenceValidationResult",
             "candidate_references",
             "curie",
-            "AGRKB:101000000924191",
-            "AGRKB:101000000999999",
+            "REFKB:101000000924191",
+            "REFKB:101000000999999",
             {"source": "literature_es", "match_type": "exact_identifier"},
         ),
     ],
 )
-def test_alliance_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_unresolved(
-    agent_id, list_field, id_field, chosen_id, other_id, extra_verdict,
+def test_packaged_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_unresolved(
+    schema_name, list_field, id_field, chosen_id, other_id, extra_verdict,
 ):
-    validator_agent = {"package_id": "agr.alliance", "agent_id": agent_id}
+    schema = _verified_schema(schema_name)
+    validator_agent = {"package_id": "fixture.pkg", "agent_id": schema_name}
     chosen_row = {id_field: chosen_id, "label": "Chosen", "detail": "chosen-detail"}
     other_row = {id_field: other_id, "label": "Other", "detail": "other-detail"}
 
@@ -321,16 +342,17 @@ def test_alliance_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_
         "candidates": [
             _candidate(chosen_id, label="Chosen", disposition="selected"),
             _candidate(other_id, label="Other", disposition="plausible"),
-            *([_candidate("MGI:EXCLUDED", label="Excluded", disposition="excluded")]
-              if agent_id == "allele_validation" else []),
+            *([_candidate("ALLELE:EXCLUDED", label="Excluded", disposition="excluded")]
+              if schema_name == "AlleleResultEnvelope" else []),
         ],
         list_field: [chosen_row, other_row],
         **extra_verdict,
     }
     resolved_answer = _packet_answer(
-        _attempt([_evidence()], binding_id=agent_id, validator_agent=validator_agent),
+        _attempt([_evidence()], binding_id=schema_name, validator_agent=validator_agent),
         {"state": "completed", "result": resolved_result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert "candidates" not in resolved_answer
     assert resolved_answer["additional_fields"][list_field] == [chosen_row]
@@ -345,9 +367,10 @@ def test_alliance_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_
         list_field: [chosen_row],
     }
     single_answer = _packet_answer(
-        _attempt([_evidence()], binding_id=agent_id, validator_agent=validator_agent),
+        _attempt([_evidence()], binding_id=schema_name, validator_agent=validator_agent),
         {"state": "completed", "result": single_resolved},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert single_answer["additional_fields"][list_field] == [chosen_row]
     assert f"{list_field}_other_count" not in single_answer["additional_fields"]
@@ -366,9 +389,10 @@ def test_alliance_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_
         **extra_verdict,
     }
     unresolved_answer = _packet_answer(
-        _attempt([_evidence()], binding_id=agent_id, validator_agent=validator_agent),
+        _attempt([_evidence()], binding_id=schema_name, validator_agent=validator_agent),
         {"state": "completed", "result": unresolved_result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert [c["value"] for c in unresolved_answer["candidates"]] == [str(chosen_id), str(other_id)]
     assert list_field not in (unresolved_answer.get("additional_fields") or {})
@@ -378,15 +402,17 @@ def test_alliance_extra_candidate_lists_trim_on_resolved_and_drop_duplicates_on_
     # Fail-safe: unresolved with empty top-level candidates keeps the extra list.
     no_top_candidates = {**unresolved_result, "candidates": []}
     preserved_answer = _packet_answer(
-        _attempt([_evidence()], binding_id=agent_id, validator_agent=validator_agent),
+        _attempt([_evidence()], binding_id=schema_name, validator_agent=validator_agent),
         {"state": "completed", "result": no_top_candidates},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert preserved_answer["additional_fields"][list_field] == [chosen_row, other_row]
 
 
 def test_resolved_duplicate_id_across_lookups_keeps_only_selected_row_and_multi_term_keeps_all_selected():
-    validator_agent = {"package_id": "agr.alliance", "agent_id": "ontology_term_validation"}
+    schema = _verified_schema("OntologyTermValidationResult")
+    validator_agent = {"package_id": "fixture.pkg", "agent_id": "ontology_term_validation"}
     duplicate_id_result = {
         "status": "resolved",
         "validator_agent": validator_agent,
@@ -407,6 +433,7 @@ def test_resolved_duplicate_id_across_lookups_keeps_only_selected_row_and_multi_
         _attempt([_evidence()], binding_id="ontology_term", validator_agent=validator_agent),
         {"state": "completed", "result": duplicate_id_result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert dup_answer["additional_fields"]["ontology_term_candidates"] == [
         {"curie": "GO:0005634", "label": "nucleus", "match_type": "exact_label"}
@@ -433,6 +460,7 @@ def test_resolved_duplicate_id_across_lookups_keeps_only_selected_row_and_multi_
         _attempt([_evidence()], binding_id="ontology_term", validator_agent=validator_agent),
         {"state": "completed", "result": multi_term_result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert [row["curie"] for row in multi_answer["additional_fields"]["ontology_term_candidates"]] == [
         "GO:0005634",
@@ -442,81 +470,87 @@ def test_resolved_duplicate_id_across_lookups_keeps_only_selected_row_and_multi_
 
 
 def test_resolved_allele_aligns_non_excluded_rows_and_drops_plausible_duplicate_id():
-    validator_agent = {"package_id": "agr.alliance", "agent_id": "allele_validation"}
+    schema = _verified_schema("AlleleResultEnvelope")
+    validator_agent = {"package_id": "fixture.pkg", "agent_id": "allele_validation"}
     result = {
         "status": "resolved",
         "validator_agent": validator_agent,
-        "resolved_values": {"allele_id": "MGI:1"},
-        "resolved_objects": [{"allele_id": "MGI:1", "symbol": "a1"}],
+        "resolved_values": {"allele_id": "ALLELE:1"},
+        "resolved_objects": [{"allele_id": "ALLELE:1", "symbol": "a1"}],
         "candidates": [
-            _candidate("MGI:1", label="a1", disposition="selected"),
-            _candidate("MGI:1", label="a1-alt", disposition="plausible"),
-            _candidate("MGI:2", label="b2", disposition="excluded"),
+            _candidate("ALLELE:1", label="a1", disposition="selected"),
+            _candidate("ALLELE:1", label="a1-alt", disposition="plausible"),
+            _candidate("ALLELE:2", label="b2", disposition="excluded"),
         ],
         "allele_candidates": [
-            {"allele_id": "MGI:1", "symbol": "a1", "match_type": "exact"},
-            {"allele_id": "MGI:1", "symbol": "a1-alt", "match_type": "synonym"},
+            {"allele_id": "ALLELE:1", "symbol": "a1", "match_type": "exact"},
+            {"allele_id": "ALLELE:1", "symbol": "a1-alt", "match_type": "synonym"},
         ],
     }
     answer = _packet_answer(
         _attempt([_evidence()], binding_id="allele_validation", validator_agent=validator_agent),
         {"state": "completed", "result": result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert answer["additional_fields"]["allele_candidates"] == [
-        {"allele_id": "MGI:1", "symbol": "a1", "match_type": "exact"}
+        {"allele_id": "ALLELE:1", "symbol": "a1", "match_type": "exact"}
     ]
     assert answer["additional_fields"]["allele_candidates_other_count"] == 1
 
-    # Unresolved Allele with an excluded + plausible pair sharing MGI:1 drops duplicate allele_candidates.
+    # Unresolved Allele with an excluded + plausible pair sharing ALLELE:1 drops duplicate allele_candidates.
     unresolved = {
         "status": "unresolved",
         "validator_agent": validator_agent,
         "resolved_values": {},
         "resolved_objects": [],
         "candidates": [
-            _candidate("MGI:1", label="a1", disposition="excluded"),
-            _candidate("MGI:1", label="a1", disposition="plausible"),
-            _candidate("MGI:2", label="b2", disposition="plausible"),
+            _candidate("ALLELE:1", label="a1", disposition="excluded"),
+            _candidate("ALLELE:1", label="a1", disposition="plausible"),
+            _candidate("ALLELE:2", label="b2", disposition="plausible"),
         ],
         "allele_candidates": [
-            {"allele_id": "MGI:1", "symbol": "a1"},
-            {"allele_id": "MGI:2", "symbol": "b2"},
+            {"allele_id": "ALLELE:1", "symbol": "a1"},
+            {"allele_id": "ALLELE:2", "symbol": "b2"},
         ],
     }
     unresolved_answer = _packet_answer(
         _attempt([_evidence()], binding_id="allele_validation", validator_agent=validator_agent),
         {"state": "completed", "result": unresolved},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert "allele_candidates" not in (unresolved_answer.get("additional_fields") or {})
 
 
 def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identity_values():
-    gene_agent = {"package_id": "agr.alliance", "agent_id": "gene_validation"}
+    gene_schema = _verified_schema("GeneResultEnvelope")
+    gene_agent = {"package_id": "fixture.pkg", "agent_id": "gene_validation"}
     gene_result = {
         "status": "resolved",
         "validator_agent": gene_agent,
-        "resolved_values": {"symbol": "WB:WBGene00009999"},
+        "resolved_values": {"symbol": "GENE:00009999"},
         "resolved_objects": [],
         "candidates": [
-            {"value": "WB:WBGene00001234", "label": "WB:WBGene00009999", "details": {}},
-            {"value": "WB:WBGene00009999", "label": "other-gene", "details": {}},
+            {"value": "GENE:00001234", "label": "GENE:00009999", "details": {}},
+            {"value": "GENE:00009999", "label": "other-gene", "details": {}},
         ],
         "gene_candidates": [
-            {"gene_id": "WB:WBGene00001234", "symbol": "WB:WBGene00009999"},
-            {"gene_id": "WB:WBGene00009999", "symbol": "other-gene"},
+            {"gene_id": "GENE:00001234", "symbol": "GENE:00009999"},
+            {"gene_id": "GENE:00009999", "symbol": "other-gene"},
         ],
     }
     gene_answer = _packet_answer(
         _attempt([_evidence()], binding_id="gene_validation", validator_agent=gene_agent),
         {"state": "completed", "result": gene_result},
         _PacketEvidence(),
+        result_schema=gene_schema,
     )
     assert len(gene_answer["additional_fields"]["gene_candidates"]) == 2
     assert "gene_candidates_other_count" not in gene_answer["additional_fields"]
 
-    cond_agent = {"package_id": "agr.alliance", "agent_id": "experimental_condition_validation"}
+    cond_schema = _verified_schema("ExperimentalConditionValidationResult")
+    cond_agent = {"package_id": "fixture.pkg", "agent_id": "experimental_condition_validation"}
     cond_result = {
         "status": "resolved",
         "validator_agent": cond_agent,
@@ -541,6 +575,7 @@ def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identit
         _attempt([_evidence()], binding_id="experimental_condition", validator_agent=cond_agent),
         {"state": "completed", "result": cond_result},
         _PacketEvidence(),
+        result_schema=cond_schema,
     )
     comp = cond_answer["additional_fields"]["component_validations"][0]
     assert [c["value"] for c in comp["candidates"]] == ["7", "42"]
@@ -549,7 +584,8 @@ def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identit
 
 
 def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_duplicate_list():
-    validator_agent = {"package_id": "agr.alliance", "agent_id": "reference_validation"}
+    schema = _verified_schema("ReferenceValidationResult")
+    validator_agent = {"package_id": "fixture.pkg", "agent_id": "reference_validation"}
     ref_one = {
         "reference_id": 101000000924191,
         "curie": "AGRKB:101000000924191",
@@ -640,6 +676,7 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
         {"state": "completed", "result": result},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert "candidate_references" not in answer["additional_fields"]
     assert answer["additional_fields"]["ambiguity"] == result["ambiguity"]
@@ -704,6 +741,7 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
         {"state": "completed", "result": ambiguous_correspondence},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert preserved["additional_fields"]["candidate_references"] == ambiguous_correspondence["candidate_references"]
 
@@ -726,6 +764,7 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
         {"state": "completed", "result": reverse_ambiguous},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert all("short_citation" not in c and "title" not in c for c in reverse_preserved["candidates"])
     assert reverse_preserved["additional_fields"]["candidate_references"] == reverse_ambiguous["candidate_references"]
@@ -749,6 +788,7 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
         _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
         {"state": "completed", "result": cross_id_ambiguous},
         _PacketEvidence(),
+        result_schema=schema,
     )
     assert all("short_citation" not in c and "title" not in c for c in cross_preserved["candidates"])
     assert cross_preserved["additional_fields"]["candidate_references"] == cross_id_ambiguous["candidate_references"]
@@ -775,13 +815,15 @@ def test_unresolved_reference_validation_preserves_citation_cues_when_dropping_d
             _attempt([_evidence()], binding_id="source_reference_validation", validator_agent=validator_agent),
             {"state": "completed", "result": swapped_cross_id},
             _PacketEvidence(),
+            result_schema=schema,
         )
         assert all("short_citation" not in c and "title" not in c for c in swapped_preserved["candidates"])
         assert swapped_preserved["additional_fields"]["candidate_references"] == swapped_cross_id["candidate_references"]
 
 
 def test_experimental_condition_component_validations_strip_source_records_and_trim_resolved_components():
-    validator_agent = {"package_id": "agr.alliance", "agent_id": "experimental_condition_validation"}
+    schema = _verified_schema("ExperimentalConditionValidationResult")
+    validator_agent = {"package_id": "fixture.pkg", "agent_id": "experimental_condition_validation"}
     component_only_evidence = _evidence(
         evidence_record_id="comp-evidence-2",
         verified_quote="Treated with 10 mM NaCl in embryo medium.",
@@ -842,7 +884,7 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
                         source_record={"raw_db_blob": "Z" * 500},
                     ),
                 ],
-                "lookup_attempts": [{"provider": "agr_curation_query", "method": "search_ontology_terms", "query": {}}],
+                "lookup_attempts": [{"provider": "lookup_tool", "method": "search_ontology_terms", "query": {}}],
                 "explanation": "Exact match to ZECO:0000105.",
             },
             {
@@ -878,7 +920,7 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
                         source_record={"raw_db_blob": "V" * 500},
                     ),
                 ],
-                "lookup_attempts": [{"provider": "agr_curation_query", "method": "search_ontology_terms", "query": {}}],
+                "lookup_attempts": [{"provider": "lookup_tool", "method": "search_ontology_terms", "query": {}}],
                 "explanation": "Two ChEBI terms remain plausible.",
             },
             {
@@ -918,6 +960,7 @@ def test_experimental_condition_component_validations_strip_source_records_and_t
         _attempt([_evidence()], binding_id="experimental_condition", validator_agent=validator_agent),
         {"state": "completed", "result": result},
         evidence,
+        result_schema=schema,
     )
     assert result == original, "saved completion dict must stay untouched"
 

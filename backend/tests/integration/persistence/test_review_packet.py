@@ -850,37 +850,37 @@ def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(p
 
     def base_for(job, agent_id, *, status="resolved"):
         payload = _result_payload(job.request, status=status)
-        payload["validator_agent"] = {"package_id": "agr.alliance", "agent_id": agent_id}
+        payload["validator_agent"] = {"package_id": "fixture.pkg", "agent_id": agent_id}
         return payload
 
     gene_result = gene_schema.model_validate({
         **base_for(jobs[0], "gene_validation", status="resolved"),
-        "resolved_values": {"curie": "WB:WBGene00001234"},
-        "resolved_objects": [{"gene_id": "WB:WBGene00001234", "symbol": "daf-16"}],
+        "resolved_values": {"curie": "GENE:00001234"},
+        "resolved_objects": [{"gene_id": "GENE:00001234", "symbol": "daf-16"}],
         "candidates": [
             {
-                "value": "WB:WBGene00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
+                "value": "GENE:00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
                 "matched_fields": {"symbol": "daf-16"},
-                "details": {"source_record": {"gene_id": "WB:WBGene00001234", "raw": "G" * 300},
+                "details": {"source_record": {"gene_id": "GENE:00001234", "raw": "G" * 300},
                             "scientific_assessment": {"disposition": "selected", "explanation": "Exact match."}},
             },
             {
-                "value": "WB:WBGene00009991", "label": "daf-18", "object_type": "Gene", "score": 0.3,
+                "value": "GENE:00009991", "label": "daf-18", "object_type": "Gene", "score": 0.3,
                 "matched_fields": {},
-                "details": {"source_record": {"gene_id": "WB:WBGene00009991", "raw": "H" * 300},
+                "details": {"source_record": {"gene_id": "GENE:00009991", "raw": "H" * 300},
                             "scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
             },
             {
-                "value": "WB:WBGene00009992", "label": "daf-2", "object_type": "Gene", "score": 0.2,
+                "value": "GENE:00009992", "label": "daf-2", "object_type": "Gene", "score": 0.2,
                 "matched_fields": {},
-                "details": {"source_record": {"gene_id": "WB:WBGene00009992", "raw": "I" * 300},
+                "details": {"source_record": {"gene_id": "GENE:00009992", "raw": "I" * 300},
                             "scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
             },
         ],
         "gene_candidates": [
-            {"gene_id": "WB:WBGene00001234", "symbol": "daf-16", "species": "Caenorhabditis elegans"},
-            {"gene_id": "WB:WBGene00009991", "symbol": "daf-18", "species": "Caenorhabditis elegans"},
-            {"gene_id": "WB:WBGene00009992", "symbol": "daf-2", "species": "Caenorhabditis elegans"},
+            {"gene_id": "GENE:00001234", "symbol": "daf-16", "species": "Caenorhabditis elegans"},
+            {"gene_id": "GENE:00009991", "symbol": "daf-18", "species": "Caenorhabditis elegans"},
+            {"gene_id": "GENE:00009992", "symbol": "daf-2", "species": "Caenorhabditis elegans"},
         ],
     })
 
@@ -995,7 +995,7 @@ def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(p
     packet_text = json.dumps(page)
     assert "CLASS_RAW_" not in packet_text and "CLASS_ALT_" not in packet_text
     assert "CHEM_RAW_" not in packet_text and "CHEM_ALT_" not in packet_text
-    assert "WB:WBGene00009991" not in packet_text and "WB:WBGene00009992" not in packet_text
+    assert "GENE:00009991" not in packet_text and "GENE:00009992" not in packet_text
 
     answers = [entry for record in page["records"] for entry in record["review"]
                if entry.get("review") == "validator_answer"]
@@ -1003,7 +1003,7 @@ def test_packet_trims_validator_candidates_while_saved_history_stays_untouched(p
     ref_answer = next(a for a in answers if "ambiguity" in (a.get("additional_fields") or {}))
     cond_answer = next(a for a in answers if "component_validations" in (a.get("additional_fields") or {}))
 
-    assert [row["gene_id"] for row in gene_answer["additional_fields"]["gene_candidates"]] == ["WB:WBGene00001234"]
+    assert [row["gene_id"] for row in gene_answer["additional_fields"]["gene_candidates"]] == ["GENE:00001234"]
     assert gene_answer["additional_fields"]["gene_candidates_other_count"] == 2
 
     assert "candidate_references" not in ref_answer["additional_fields"]
@@ -1047,24 +1047,24 @@ def test_unverified_or_missing_saved_result_schema_preserves_full_extra_fields(p
     job = replace(item.plan.initial_jobs[0], history_episode_id=item.ep)
     gene_schema = resolve_output_schema("GeneResultEnvelope")
     payload = _result_payload(job.request, status="resolved")
-    payload["validator_agent"] = {"package_id": "agr.alliance", "agent_id": "gene_validation"}
+    payload["validator_agent"] = {"package_id": "fixture.pkg", "agent_id": "gene_validation"}
     gene_result = gene_schema.model_validate({
         **payload,
-        "resolved_values": {"curie": "WB:WBGene00001234"},
-        "resolved_objects": [{"gene_id": "WB:WBGene00001234", "symbol": "daf-16"}],
+        "resolved_values": {"curie": "GENE:00001234"},
+        "resolved_objects": [{"gene_id": "GENE:00001234", "symbol": "daf-16"}],
         "candidates": [
             {
-                "value": "WB:WBGene00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
+                "value": "GENE:00001234", "label": "daf-16", "object_type": "Gene", "score": 1.0,
                 "details": {"scientific_assessment": {"disposition": "selected", "explanation": "Exact match."}},
             },
             {
-                "value": "WB:WBGene00009991", "label": "daf-18", "object_type": "Gene", "score": 0.2,
+                "value": "GENE:00009991", "label": "daf-18", "object_type": "Gene", "score": 0.2,
                 "details": {"scientific_assessment": {"disposition": "excluded", "explanation": "Different gene."}},
             },
         ],
         "gene_candidates": [
-            {"gene_id": "WB:WBGene00001234", "symbol": "daf-16"},
-            {"gene_id": "WB:WBGene00009991", "symbol": "daf-18"},
+            {"gene_id": "GENE:00001234", "symbol": "daf-16"},
+            {"gene_id": "GENE:00009991", "symbol": "daf-18"},
         ],
     })
     invocation = runtime.begin_jobs(item.plan.history_binding, [job], operation_id="drifted-schema", receipt={})
@@ -1075,8 +1075,8 @@ def test_unverified_or_missing_saved_result_schema_preserves_full_extra_fields(p
     before_answer = next(entry for record in before_recipe["records"] for entry in record["review"]
                          if entry.get("review") == "validator_answer")
     assert [row["gene_id"] for row in before_answer["additional_fields"]["gene_candidates"]] == [
-        "WB:WBGene00001234",
-        "WB:WBGene00009991",
+        "GENE:00001234",
+        "GENE:00009991",
     ]
     assert "gene_candidates_other_count" not in before_answer["additional_fields"]
 
@@ -1098,7 +1098,7 @@ def test_unverified_or_missing_saved_result_schema_preserves_full_extra_fields(p
     answer = next(entry for record in page["records"] for entry in record["review"]
                   if entry.get("review") == "validator_answer")
     assert [row["gene_id"] for row in answer["additional_fields"]["gene_candidates"]] == [
-        "WB:WBGene00001234",
-        "WB:WBGene00009991",
+        "GENE:00001234",
+        "GENE:00009991",
     ]
     assert "gene_candidates_other_count" not in answer["additional_fields"]

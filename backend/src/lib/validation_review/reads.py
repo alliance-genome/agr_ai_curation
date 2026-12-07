@@ -704,33 +704,14 @@ def _verified_schema_from_descriptor(descriptor, cache=None):
     return schema
 
 
-def _resolve_result_schema(result, attempt=None):
-    agent = result.get("validator_agent") if isinstance(result, dict) else None
-    if not isinstance(agent, dict) and isinstance(attempt, dict):
-        agent = ((attempt.get("input") or {}).get("request") or {}).get("validator_agent")
-    if not isinstance(agent, dict):
-        return None
-    package_id, agent_id = agent.get("package_id"), agent.get("agent_id")
-    if not (isinstance(package_id, str) and isinstance(agent_id, str)):
-        return None
-    from src.lib.config.agent_loader import get_agent_definition_for_package
-    from src.lib.config.schema_discovery import resolve_output_schema
-
-    definition = get_agent_definition_for_package(package_id, agent_id)
-    if definition is None or not definition.output_schema:
-        return None
-    return resolve_output_schema(definition.output_schema)
-
-
-def _packet_contract(result, *, attempt=None, result_schema=None):
+def _packet_contract(result_schema):
     from src.schemas.domain_validator import ValidatorPacketContract
 
-    schema = result_schema if result_schema is not None else _resolve_result_schema(result, attempt=attempt)
-    contract = getattr(schema, "__packet_contract__", None) if schema is not None else None
+    contract = getattr(result_schema, "__packet_contract__", None) if result_schema is not None else None
     return contract if contract is not None else ValidatorPacketContract()
 
 
-def _packet_result(result, evidence, *, attempt=None, result_schema=None):
+def _packet_result(result, evidence, *, result_schema):
     """The validator's own judgment; lookup logs and provider detail stay in history."""
     from src.schemas.domain_validator import DomainValidatorResultBase
 
@@ -749,7 +730,7 @@ def _packet_result(result, evidence, *, attempt=None, result_schema=None):
                 for item in result.get("resolved_objects") or []]
     if any(resolved):
         view["resolved"] = [item for item in resolved if item]
-    contract = _packet_contract(result, attempt=attempt, result_schema=result_schema)
+    contract = _packet_contract(result_schema)
     top_candidates = result.get("candidates") or []
     pairs_by_field = {}
     if result.get("status") != "resolved":
@@ -845,7 +826,7 @@ def _packet_request(attempt, evidence, review):
     return item
 
 
-def _packet_answer(attempt, completion, evidence, *, result_schema=None):
+def _packet_answer(attempt, completion, evidence, *, result_schema):
     item = _packet_request(attempt, evidence, "validator_answer")
     if completion["state"] != "completed":
         item["outcome"] = completion["state"]
@@ -853,7 +834,7 @@ def _packet_answer(attempt, completion, evidence, *, result_schema=None):
         if reason:
             item["outcome_reason"] = reason
     item.update(_packet_result(
-        completion.get("result") or {}, evidence, attempt=attempt, result_schema=result_schema,
+        completion.get("result") or {}, evidence, result_schema=result_schema,
     ))
     return item
 
