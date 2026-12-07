@@ -2433,7 +2433,7 @@ def get_document_source_import_concurrency() -> int:
 
 
 # How long an import waits on the provider, and how often it reads its listing.
-# Each poll is one provider request: at 30 s a one-hour wait is about 121 reads.
+# Each interval reads status and listing.
 DOCUMENT_SOURCE_MIN_POLL_INTERVAL_SECONDS = 5.0
 # At 1 a living iteration (a poll plus two provider requests) can pass the threshold.
 DOCUMENT_SOURCE_MIN_DEAD_WAIT_POLLS = 2
@@ -2460,8 +2460,8 @@ def get_document_source_poll_interval_seconds() -> float:
 def get_document_source_dead_wait_polls() -> int:
     """Missed polls after which a cancel finalizes a provider wait no task is polling.
 
-    A living wait records activity at least once per poll interval plus one
-    provider request; this many of those without activity means it is dead.
+    A living wait records activity at least once per poll interval plus the
+    status and listing requests; this many of those without activity means it is dead.
     """
     name = "DOCUMENT_SOURCE_DEAD_WAIT_POLLS"
     value = _get_env_int_with_fallback(name, 3)
@@ -2477,13 +2477,7 @@ def get_document_source_import_timeout_seconds() -> float:
 
     In-flight storage drains before terminal failure.
 
-    ABC fact (KANBAN-2191 / ALL-1725): the main paper's wait is timed from the
-    paper's own on-demand request, and only before that request's deadline does
-    it ask ABC once more why the main text has not appeared. ABC reports a
-    failure without converting again for one hour after it failed (and it cannot
-    fail before the request), so at 3,600 s or less that late request falls
-    inside the hour; above it, the late request can start a new ABC conversion
-    job. Not checked here: it is ABC's rule.
+    The wait is timed from the paper's own on-demand request. Polling is read-only.
     """
     name = "DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS"
     value = _get_env_float_with_fallback(name, 3600.0)
@@ -2527,8 +2521,7 @@ def get_document_supplement_add_reserve_seconds() -> float:
 def get_document_supplement_listing_poll_seconds() -> float:
     """Interval between the supplement wait's reads of the provider's file listing.
 
-    The wait only reads the listing (never the conversion request), so a file
-    joins at most this long after the provider has converted it.
+    Each poll reads conversion status and then checks the current listing.
     """
     name = "DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS"
     value = _finite_seconds(name, 60.0)
@@ -2543,7 +2536,7 @@ def get_document_supplement_listing_poll_seconds() -> float:
 def get_document_source_listing_max_failed_reads() -> int:
     """Failed reads of the provider's file listing, in a row, after which a wait ends.
 
-    Both waits (the main paper's and the supplements') only read the listing, so
+    Both waits read status and listing together, so
     one failed read is tried again at the next interval; a good read resets the
     count, and a refused login still ends the wait at once. 1 ends a wait at the
     first failed read.
@@ -2559,8 +2552,8 @@ def get_document_supplement_max_concurrent_waits() -> int:
 def get_document_source_max_polls_per_wait() -> int:
     """Most polls one of our waits may send to the document-source provider (ALL-1678).
 
-    Our own polling cap, counted per wait: the listing reads a wait makes while
-    it waits, plus the main paper's wait's two conversion requests. Start-up
+    Our own polling cap, counted per wait: the status and listing reads while
+    waiting, plus the main paper's initial conversion submission. Start-up
     refuses wait settings whose worst case exceeds it. It is NOT a protection
     for ABC's API workers and does not count downloads or full listings: ABC
     recycles each API worker after about 1,000 requests from all of its clients,
@@ -2576,36 +2569,17 @@ def get_document_source_max_polls_per_wait() -> int:
 
 
 def main_wait_max_polls(*, deadline_seconds: float, poll_seconds: float) -> int:
-    """Worst case for the main paper's wait: its listing reads plus two conversion requests.
-
-    Reads: one at the start, one after each sleep, and the re-read straight after
-    the end request. The sleeps are full polls plus at most two shorter ones (cut
-    at the end-request window and at the deadline), both longer than zero, and
-    together they last less than the deadline: so at most ``ceil(deadline / poll)
-    - 1`` full ones. Reads: at most ``ceil(deadline / poll) + 3``. Conversion
-    requests: the wait's own on-demand request (when the import did not send it)
-    and the end request. Not counted: the main text's download and the
-    ingestion's reads once the text is found.
-    """
-    return math.ceil(deadline_seconds / poll_seconds) + 5
+    """Submission, initial and deadline listings, and two reads per intervening poll."""
+    return 3 + 2 * (math.ceil(deadline_seconds / poll_seconds) - 1)
 
 
 def supplement_wait_max_polls(*, wait_seconds: float, listing_poll_seconds: float) -> int:
-    """Worst case for a supplement wait: its reads of the provider's listing.
-
-    A read follows each full listing poll that ends before the wait's limit: at
-    most ``ceil(wait / listing poll) - 1``. Not counted: the stage's first
-    listing (a reference lookup and a listing read), check downloads for
-    unchecked converted texts, and the add's file downloads (the stage reuses
-    each poll's listing rows and its last listing instead of re-listing).
-    """
-    return math.ceil(wait_seconds / listing_poll_seconds) - 1
+    """A status read and a listing after each sleep ending before the deadline."""
+    return 2 * (math.ceil(wait_seconds / listing_poll_seconds) - 1)
 
 
-def _smallest_interval(wait_seconds: float, most_intervals: int) -> float | None:
+def _smallest_interval(wait_seconds: float, most_intervals: int) -> float:
     """The smallest interval with ``ceil(wait / interval) <= most_intervals``, to 0.01 s."""
-    if most_intervals < 1:
-        return None
     return math.ceil(wait_seconds / most_intervals * 100) / 100
 
 
@@ -2634,78 +2608,41 @@ def validate_document_source_wait_settings() -> None:
         get_document_supplement_max_concurrent_waits()
     except ValueError as error:
         raise DocumentSourceWaitSettingsError(str(error)) from error
-    request_timeout_seconds = get_document_source_request_timeout_seconds()
-    if request_timeout_seconds >= deadline_seconds - poll_seconds:
-        # The main paper's wait asks the provider once more near its deadline, only
-        # while that request can be answered before it (KANBAN-2191 / ALL-1725).
-        raise DocumentSourceWaitSettingsError(
-            f"DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS ({request_timeout_seconds:g}) leaves no room "
-            f"for the main paper's end request before DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS "
-            f"({deadline_seconds:g}) minus DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS ({poll_seconds:g}); "
-            f"set DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS below {deadline_seconds - poll_seconds:g}"
-        )
-    # Each wait's worst-case number of polls (ALL-1678): our own polling cap, not a
-    # protection for the provider's workers (see get_document_source_max_polls_per_wait).
     main_polls = main_wait_max_polls(deadline_seconds=deadline_seconds, poll_seconds=poll_seconds)
     if main_polls > max_polls:
-        # Every valid main wait satisfies poll < deadline - request_timeout < deadline,
-        # so ceil(deadline / poll) >= 2 and main_wait_max_polls >= 7. Only suggest a
-        # poll interval when it also leaves room for the end request.
-        proposed_poll = _smallest_interval(deadline_seconds, max_polls - 5) if max_polls > 6 else None
-        if (
-            proposed_poll is not None
-            and proposed_poll >= DOCUMENT_SOURCE_MIN_POLL_INTERVAL_SECONDS
-            and request_timeout_seconds < deadline_seconds - proposed_poll
-            and main_wait_max_polls(deadline_seconds=deadline_seconds, poll_seconds=proposed_poll) <= max_polls
-        ):
+        if max_polls >= 3:
+            proposed_poll = _smallest_interval(deadline_seconds, (max_polls - 1) // 2)
             remediation = (
                 f"set DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS to at least {_format_interval_seconds(proposed_poll)}, "
                 "lower DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS, or raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"
             )
-        elif max_polls <= 6:
-            remediation = (
-                "a valid main wait needs at least 7 polls; "
-                "raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT to at least 7"
-            )
         else:
-            remediation = (
-                "raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT, or adjust "
-                "DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS, DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS, "
-                "and DOCUMENT_SOURCE_REQUEST_TIMEOUT_SECONDS so the end request still fits"
-            )
+            remediation = "raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT to at least 3"
         raise DocumentSourceWaitSettingsError(
             f"DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS / DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS "
             f"({deadline_seconds:g} / {poll_seconds:g}) lets one main paper's wait make up to "
-            f"{main_polls} polls (listing reads and its two conversion requests), more than "
+            f"{main_polls} requests (submission and read-only polls), more than "
             f"DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT ({max_polls}), our own polling cap; {remediation}"
         )
     supplement_polls = supplement_wait_max_polls(
         wait_seconds=supplement_wait_seconds, listing_poll_seconds=listing_poll_seconds,
     )
-    if supplement_polls > max_polls:
-        proposed_listing_poll = _smallest_interval(supplement_wait_seconds, max_polls + 1)
-        if (
-            proposed_listing_poll is not None
-            and proposed_listing_poll >= DOCUMENT_SOURCE_MIN_POLL_INTERVAL_SECONDS
-            and supplement_wait_max_polls(
-                wait_seconds=supplement_wait_seconds, listing_poll_seconds=proposed_listing_poll,
-            )
-            <= max_polls
-        ):
-            remediation = (
-                f"set DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS to at least "
-                f"{_format_interval_seconds(proposed_listing_poll)}, "
-                "lower DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS, or raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"
-            )
-        else:
-            remediation = (
-                "lower DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS or raise DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT"
-            )
+    # Uploaded supplements submit once and check the listing at the deadline like
+    # main imports, but use the supplement interval and the shorter of the two waits.
+    upload_wait = min(deadline_seconds, supplement_wait_seconds)
+    upload_polls = main_wait_max_polls(deadline_seconds=upload_wait, poll_seconds=listing_poll_seconds)
+    if max(supplement_polls, upload_polls) > max_polls:
+        proposed_listing_poll = max(
+            _smallest_interval(supplement_wait_seconds, max_polls // 2 + 1),
+            _smallest_interval(upload_wait, (max_polls - 1) // 2),
+        )
         raise DocumentSourceWaitSettingsError(
-            f"DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS / DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS "
-            f"({supplement_wait_seconds:g} / {listing_poll_seconds:g}) lets one supplement wait make "
-            f"up to {supplement_polls} listing reads, more than DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT "
-            f"({max_polls}), our own polling cap; {remediation}"
+            f"At DOCUMENT_SUPPLEMENT_WAIT_TIMEOUT_SECONDS={supplement_wait_seconds:g} and "
+            f"DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS={listing_poll_seconds:g}, a supplement stage can make "
+            f"{supplement_polls} polling requests and a manual supplement upload can make {upload_polls}. "
+            f"To fit DOCUMENT_SOURCE_MAX_POLLS_PER_WAIT ({max_polls}), our own polling cap, set "
+            f"DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS to at least {_format_interval_seconds(proposed_listing_poll)}, "
+            "shorten the wait or raise the cap"
         )
     # A deadline pinned below the default (an old override) is not unsafe and is
     # not refused; stating the effective values makes it visible.

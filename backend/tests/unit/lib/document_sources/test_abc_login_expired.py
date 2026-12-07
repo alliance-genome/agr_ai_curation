@@ -44,7 +44,7 @@ class _RefusingClient(FakeABCLiteratureClient):
     async def download_referencefile(self, artifact_id, *, request_bearer_token=None, max_bytes=None):
         raise _http(self.status, "/reference/referencefile/download_file/1")
 
-    async def request_referencefile_conversion(self, reference, *, wait=False, request_bearer_token=None):
+    async def request_referencefile_conversion(self, reference, *, wait=False, dry_run=False, request_bearer_token=None):
         raise _http(self.status, "/reference/referencefile/conversion_request/AGRKB:101")
 
 
@@ -52,6 +52,7 @@ CALLS = {
     "conversion request": lambda provider: provider.request_conversion(
         "AGRKB:101", request_bearer_token="expired-token"
     ),
+    "status": lambda provider: provider.check_conversion_status("AGRKB:101", request_bearer_token="expired-token"),
     "listing": lambda provider: provider.list_artifacts(
         "AGRKB:101", request_bearer_token="expired-token"
     ),
@@ -65,6 +66,7 @@ CALLS = {
 # What each call failed with before P7b, for any ABC error, a 401 included.
 TEXT_BEFORE = {
     "conversion request": "ABC Literature conversion request failed",
+    "status": "ABC Literature conversion request failed",
     "listing": "ABC Literature artifact listing failed",
     "download": "ABC Literature artifact download failed",
     "checksum lookup": "ABC Literature checksum lookup failed",

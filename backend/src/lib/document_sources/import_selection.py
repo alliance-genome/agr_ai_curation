@@ -13,6 +13,7 @@ from src.lib.document_sources.main_text import select_preferred_main_text_artifa
 from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceProvider,
+    DocumentSourceUnavailable,
     ProviderBearerKind,
     SourceAccessPolicy,
     SourceAccessScope,
@@ -695,6 +696,28 @@ def _plain_conversion_value(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_plain_conversion_value(item) for item in value]
     return value
+
+
+async def poll_conversion_status(
+    provider: DocumentSourceProvider,
+    reference: SourceReference | SourceArtifact | str,
+    *,
+    request_bearer_token: str | None,
+    job_id: str,
+    document_id: str,
+) -> SourceConversionResult | DocumentSourceUnavailable:
+    """Return status or a temporary outage so the wait can still inspect the listing.
+
+    A wait charges the outage to its retry budget only for files still missing.
+    Login refusal and other provider errors propagate immediately.
+    """
+    try:
+        answer = await provider.check_conversion_status(reference, request_bearer_token=request_bearer_token)
+    except DocumentSourceUnavailable as outage:
+        return outage
+    if answer.status is SourceConversionStatus.FAILED:
+        log_provider_conversion_details(answer, job_id=job_id, document_id=document_id)
+    return answer
 
 
 def log_provider_conversion_details(

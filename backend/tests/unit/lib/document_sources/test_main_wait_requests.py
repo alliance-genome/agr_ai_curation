@@ -1,21 +1,8 @@
-"""How often the main paper's wait asks ABC to convert (KANBAN-2191 / ALL-1725).
-
-Chris's decision of 23 Nov 2026: the import sends ABC's on-demand conversion
-request once, the wait then watches ABC's read-only ``show_all`` listing for the
-main paper's converted text, and asks ABC again exactly once at the end, only to
-learn why nothing appeared (inside ABC's one-hour failure hold, the request
-reports a failure rather than starting a new job).
-
-Counted at the HTTP boundary: the real Alliance ABC adapter and its HTTP client
-on an ``httpx.MockTransport`` serving ABC's recorded shapes. The job store is an
-in-memory stand-in that keeps the job's metadata (the persistence lane covers
-the real row). All values are made up.
-"""
+"""Main conversion waits at the HTTP boundary with the Alliance provider and a mock ABC transport."""
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -58,13 +45,13 @@ class _Abc:
     is the ``show_all`` read from which the converted main text is listed."""
 
     def __init__(self, *, answers=(), main_after: int | None = None,
-                 failing_reads: set[int] | None = None, read_status: int = 502, read_seconds: float = 0.0):
-        self.read_seconds = read_seconds
+                 failing_reads: set[int] | None = None, read_status: int = 502):
         self.answers = list(answers)
         self.main_after = main_after
         self.failing_reads = failing_reads or set()
         self.read_status = read_status
         self.requests: list[str] = []
+        self.status_reads = 0
         self.main = _abc_show_all_main_pdf(10, "WB")
         self.main.update({"reference_id": 101, "source": None})
 
@@ -72,12 +59,13 @@ class _Abc:
         path = unquote(request.url.path)
         self.requests.append(path)
         if path == CONVERSION_PATH:
-            return httpx.Response(202, json=self.answers.pop(0) if len(self.answers) > 1 else self.answers[0])
+            if request.url.params.get("dry_run") == "true":
+                self.status_reads += 1
+            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+            if isinstance(answer, httpx.Response):
+                return answer
+            return httpx.Response(202 if answer["status"] == "running" else 200, json=answer)
         if path == SHOW_ALL_PATH:
-            if self.read_seconds:
-                import time
-
-                time.sleep(self.read_seconds)  # ABC's listing takes this long to answer
             if self.show_all_reads in self.failing_reads:
                 return httpx.Response(self.read_status, json={"detail": "made-up failure"})
             rows = [self.main]
@@ -94,7 +82,7 @@ class _Abc:
 
     @property
     def conversion_requests(self) -> int:
-        return self.requests.count(CONVERSION_PATH)
+        return self.requests.count(CONVERSION_PATH) - self.status_reads
 
     @property
     def show_all_reads(self) -> int:
@@ -111,8 +99,7 @@ class _Abc:
 class _Job:
     """The durable job: its status, cancel flag and metadata, as the job service keeps them."""
 
-    def __init__(self, *, metadata=None, record_delay: float = 0.0):
-        self.record_delay = record_delay
+    def __init__(self, *, metadata=None):
         self.status = "pending"
         self.cancel_requested = False
         self.metadata: dict = dict(metadata or {})
@@ -131,12 +118,9 @@ class _Job:
             if kwargs.get("metadata"):
                 self.metadata.update(kwargs["metadata"])
 
-        def _record(*, job_id, which):
-            import time
-
-            time.sleep(self.record_delay)  # a slow database write
+        def _record(*, job_id):
             requests = dict(self.metadata.get(jobs.CONVERSION_REQUESTS_KEY) or {})
-            requests[which] = "2026-11-23T12:00:00+00:00"
+            requests["on_demand_sent_at"] = "2026-11-23T12:00:00+00:00"
             self.metadata[jobs.CONVERSION_REQUESTS_KEY] = requests
             return True
 
@@ -167,10 +151,9 @@ def quiet(monkeypatch):
     monkeypatch.setattr(UploadExecutionService, "_sync_provider_conversion_sql_selection", _nothing)
     monkeypatch.setattr(UploadExecutionService, "_report_execution_failure", lambda *_a, **_k: None)
     monkeypatch.setattr(UploadExecutionService, "_sync_tracker_from_terminal_job", _nothing)
-    # A 3-second wait read every 0.2 s; the last read that fits ends at 3 - (0.2 + 0.5) s.
+    # Use short intervals for the real-clock cancellation and deadline cases.
     monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: 3.0)
     monkeypatch.setattr(service_module, "get_document_source_poll_interval_seconds", lambda: 0.2)
-    monkeypatch.setattr(service_module, "get_document_source_request_timeout_seconds", lambda: 0.5)
 
 
 def _service(abc: _Abc, ingested: list):
@@ -228,17 +211,49 @@ async def test_a_paper_abc_converts_is_imported_with_no_further_conversion_reque
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_one_request(
+@pytest.mark.parametrize("published", [False, True])
+async def test_status_outage_still_checks_listing_for_main_text(monkeypatch, quiet, published):
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "1")
+    abc = _Abc(answers=[httpx.Response(503)], main_after=2 if published else None)
+    job = _Job(metadata=_sent_at_import()).install(monkeypatch)
+    ingested = []
+
+    await _service(abc, ingested).execute_provider_conversion(_request())
+
+    assert (abc.conversion_requests, abc.status_reads, abc.show_all_reads) == (0, 1, 2)
+    if published:
+        assert ingested == ["doc-1"]
+        assert job.ended == [("completed", "Processing completed")]
+    else:
+        assert ingested == []
+        assert job.ended == [("failed", "ABC Literature conversion status unavailable")]
+
+
+@pytest.mark.asyncio
+async def test_login_refused_by_status_stops_before_listing_main_text(monkeypatch, quiet):
+    abc = _Abc(answers=[httpx.Response(401)], main_after=2)
+    job = _Job(metadata=_sent_at_import()).install(monkeypatch)
+    ingested = []
+
+    await _service(abc, ingested).execute_provider_conversion(_request())
+
+    assert (abc.conversion_requests, abc.status_reads, abc.show_all_reads) == (0, 1, 1)
+    assert ingested == []
+    assert job.ended == [("failed", "ABC Literature conversion request failed")]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_reports_worker_failure_without_restarting_it(
     monkeypatch, quiet, caplog,
 ):
-    abc = _Abc(answers=[FAILED])
+    abc = _Abc(answers=[{**FAILED, "failure_reason": "worker_exited", "would_start": True}])
     job = _Job(metadata=_sent_at_import()).install(monkeypatch)
     ingested: list = []
 
     with caplog.at_level("WARNING", logger="src.lib.document_sources.import_selection"):
         await _service(abc, ingested).execute_provider_conversion(_request())
 
-    assert abc.conversion_requests == 1  # the one request at the end
+    assert (abc.conversion_requests, abc.status_reads) == (0, 1)
     assert ingested == []
     # ALL-1343: curator-visible failure keeps only aggregate status + job ID;
     # raw provider error_message and per-file details stay server-side only.
@@ -248,17 +263,18 @@ async def test_a_paper_abc_fails_is_reported_at_the_end_with_abcs_reason_after_o
         "conversion_job_id": "made-up-job",
     }
     assert any("Made-up PDF could not be parsed" in rec.getMessage() for rec in caplog.records)
-    assert job.metadata[service_module.pdf_job_service.CONVERSION_REQUESTS_KEY]["end_sent_at"]
+    assert set(job.metadata[service_module.pdf_job_service.CONVERSION_REQUESTS_KEY]) == {"on_demand_sent_at"}
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_never_converts_times_out_after_one_request_at_the_end(monkeypatch, quiet):
+async def test_a_running_paper_times_out_without_another_submission(monkeypatch, quiet):
     abc = _Abc(answers=[RUNNING])
     job = _Job(metadata=_sent_at_import()).install(monkeypatch)
 
     await _service(abc, []).execute_provider_conversion(_request())
 
-    assert abc.conversion_requests == 1
+    assert abc.conversion_requests == 0
+    assert abc.status_reads > 1
     assert job.ended == [
         (
             "failed",
@@ -320,35 +336,20 @@ async def test_a_cancel_during_the_wait_sends_no_request(monkeypatch, quiet):
 
 @pytest.mark.asyncio
 async def test_a_wait_run_again_after_a_restart_never_repeats_a_stored_request(monkeypatch, quiet):
-    """A backend restart ends the wait's task. Nothing resumes a started job (the replay
-    guard skips it); and even a run of the same job while it is still pending reads the
-    stored record of what was sent, so neither request is sent twice."""
-
     abc = _Abc(answers=[RUNNING])
     job = _Job(metadata=_sent_at_import()).install(monkeypatch)
     service = _service(abc, [])
-
-    # First run: killed (the process ends) after the end request was sent.
     first = asyncio.create_task(service.execute_provider_conversion(_request()))
-    while abc.conversion_requests < 1:
+    while not abc.status_reads:
         await asyncio.sleep(0.05)
     first.cancel()
     with pytest.raises(asyncio.CancelledError):
         await first
-    assert abc.conversion_requests == 1
-    stored = job.metadata[service_module.pdf_job_service.CONVERSION_REQUESTS_KEY]
-    assert stored["on_demand_sent_at"] and stored["end_sent_at"]
-
-    # A run of the same job while it reads running is skipped (replay guard).
     job.status = "running"
+    reads = abc.status_reads
     await service.execute_provider_conversion(_request())
-    assert abc.conversion_requests == 1
-
-    # Even a run while it still reads pending sends nothing: both requests are stored as sent.
-    job.status = "pending"
-    await service.execute_provider_conversion(_request(import_answer=None))
-    assert abc.conversion_requests == 1
-
+    assert abc.status_reads == reads
+    assert abc.conversion_requests == 0
 
 
 @pytest.mark.asyncio
@@ -406,27 +407,27 @@ async def test_a_good_read_resets_the_main_waits_count_of_failed_reads(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_abcs_reason_from_the_end_request_is_kept_when_the_next_read_fails(monkeypatch, quiet):
-    class _ListingDownAfterTheEndRequest(_Abc):
+async def test_abcs_failure_from_status_is_kept_when_the_next_read_fails(monkeypatch, quiet):
+    class _ListingDownAfterStatus(_Abc):
         def handle(self, request):
-            if unquote(request.url.path) == SHOW_ALL_PATH and self.conversion_requests:
+            if unquote(request.url.path) == SHOW_ALL_PATH and self.status_reads:
                 self.requests.append(SHOW_ALL_PATH)
                 return httpx.Response(502, json={"detail": "made-up failure"})
             return super().handle(request)
 
-    abc = _ListingDownAfterTheEndRequest(answers=[FAILED])
+    abc = _ListingDownAfterStatus(answers=[FAILED])
     job = _Job(metadata=_sent_at_import()).install(monkeypatch)
 
     await _service(abc, []).execute_provider_conversion(_request())
 
-    assert abc.conversion_requests == 1
+    assert (abc.conversion_requests, abc.status_reads) == (0, 1)
     assert job.ended == [("failed", "ABC Literature conversion failed (job made-up-job)")]
 
 
 @pytest.mark.asyncio
 async def test_a_wait_that_starts_after_its_deadline_reads_once_and_never_asks_abc(monkeypatch, quiet):
     """Queued behind other papers past its deadline (timed from its own request): one
-    listing read, no request outside ABC's failure hold, then the existing timeout."""
+    listing read for output and then the existing timeout."""
 
     abc = _Abc(answers=[FAILED])
     job = _Job(metadata=_sent_at_import(seconds_ago=4.0)).install(monkeypatch)
@@ -457,156 +458,20 @@ async def test_a_paper_abc_converted_while_it_was_queued_is_still_imported(monke
     assert job.ended == [("completed", "Processing completed")]
 
 
-class _Jobs:
-    """Several durable jobs, for a batch."""
-
-    def __init__(self, metadata_by_job):
-        self.jobs = {job_id: _Job(metadata=metadata) for job_id, metadata in metadata_by_job.items()}
-
-    def install(self, monkeypatch):
-        jobs = service_module.pdf_job_service
-
-        def _job(kwargs):
-            return self.jobs[str(kwargs["job_id"])]
-
-        def _view(**kwargs):
-            job = _job(kwargs)
-            return SimpleNamespace(status=job.status, cancel_requested=job.cancel_requested,
-                                   metadata=dict(job.metadata))
-
-        def _progress(**kwargs):
-            job = _job(kwargs)
-            if kwargs.get("status"):
-                job.status = kwargs["status"]
-            if kwargs.get("metadata"):
-                job.metadata.update(kwargs["metadata"])
-
-        def _record(*, job_id, which):
-            job = self.jobs[str(job_id)]
-            requests = dict(job.metadata.get(jobs.CONVERSION_REQUESTS_KEY) or {})
-            requests[which] = "recorded"
-            job.metadata[jobs.CONVERSION_REQUESTS_KEY] = requests
-            return True
-
-        def _end(status):
-            def _mark(**kwargs):
-                job = _job(kwargs)
-                job.status = status
-                job.ended.append((status, kwargs.get("message") or kwargs.get("reason") or ""))
-            return _mark
-
-        monkeypatch.setattr(jobs, "get_job_by_id", _view)
-        monkeypatch.setattr(jobs, "is_cancel_requested", lambda **kwargs: _job(kwargs).cancel_requested)
-        monkeypatch.setattr(jobs, "update_progress", _progress)
-        monkeypatch.setattr(jobs, "record_provider_conversion_request", _record)
-        monkeypatch.setattr(jobs, "touch_pending_jobs", lambda *, job_ids: 0)
-        monkeypatch.setattr(jobs, "mark_completed", _end("completed"))
-        monkeypatch.setattr(jobs, "mark_failed", _end("failed"))
-        monkeypatch.setattr(jobs, "mark_cancelled", _end("cancelled"))
-        return self
-
-
-class _TimedAbc(_Abc):
-    """Records when each conversion request was sent."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.request_times: list[float] = []
-
-    def handle(self, request: httpx.Request) -> httpx.Response:
-        import time
-
-        if unquote(request.url.path) == CONVERSION_PATH:
-            self.request_times.append(time.time())
-        return super().handle(request)
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first_paper_answer", "second_paper_requests"), [
-    # ABC failed both papers early: paper 1's end answer ends it at about 2.3 s; paper 2
-    # starts then and still asks inside its own deadline.
-    (FAILED, 1),
-    # ABC never answers for paper 1: it uses its whole deadline, so paper 2 starts after
-    # its own deadline (both requests were sent at import) and asks nothing.
-    (RUNNING, 0),
-], ids=["first_fails_early", "first_never_converts"])
-async def test_in_a_batch_no_end_request_comes_after_that_papers_deadline(
-    monkeypatch, quiet, first_paper_answer, second_paper_requests,
-):
-    """Finding 1 of #1137's review: a request's papers run one after another, so each
-    paper's wait is timed from its own on-demand request, never from when it starts."""
-
-    import time
-
-    from fastapi import BackgroundTasks
-
-    started = time.time()
-    abc = _TimedAbc(answers=[first_paper_answer])
-    jobs = _Jobs({"job-1": _sent_at_import(), "job-2": _sent_at_import()}).install(monkeypatch)
-    service = _service(abc, [])
-    background_tasks = BackgroundTasks()
-    for job_id in ("job-1", "job-2"):
-        request = dataclasses.replace(_request(), job_id=job_id, document_id=f"doc-{job_id}")
-        await service.dispatch_provider_conversion_execution(background_tasks=background_tasks, request=request)
-
-    await background_tasks()
-
-    deadline = 3.0
-    assert all(sent_at - started <= deadline for sent_at in abc.request_times), [
-        round(sent_at - started, 2) for sent_at in abc.request_times
-    ]
-    assert len(abc.request_times) == 1 + second_paper_requests
-    assert [status for status, _ in jobs.jobs["job-2"].ended] == ["failed"]
-
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("seconds_ago", "record_delay"), [
-    (2.7, 0.0),  # starts 0.3 s before its deadline: no room for a request (0.5 s timeout)
-    (2.0, 0.8),  # room at first, but the record write ends too close to the deadline
-], ids=["starts_0.3s_before_the_deadline", "slow_record_write"])
-async def test_the_end_request_is_sent_only_while_it_can_be_answered_before_the_deadline(
-    monkeypatch, quiet, seconds_ago, record_delay,
-):
-    """Re-review of #1137: the end request is sent only while now plus the request
-    timeout is still before the wait's end, so it is sent and answered inside it."""
-
-    abc = _Abc(answers=[FAILED])
-    job = _Job(metadata=_sent_at_import(seconds_ago=seconds_ago), record_delay=record_delay).install(monkeypatch)
-
-    await _service(abc, []).execute_provider_conversion(_request())
-
-    assert abc.conversion_requests == 0
-    # The whole seconds actually waited since the request (2.7 s and up, depending on the case).
-    assert [status for status, _ in job.ended] == ["failed"]
-    assert job.ended[0][1] in {
-        "ABC had not converted this paper 2 seconds after the import started, "
-        "so the import stopped. The time includes any wait behind other imports.",
-        "ABC had not converted this paper 3 seconds after the import started, "
-        "so the import stopped. The time includes any wait behind other imports.",
-    }
-
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("phase", [0.0, 0.04, 0.08, 0.12, 0.16, 0.2])
-async def test_every_start_phase_sends_exactly_one_end_request_when_abc_never_converts(monkeypatch, quiet, phase):
-    """The end request's window is one poll long while reads come one poll plus the
-    read's own time apart: a read is made to land at its start, whatever the phase
-    (a slow listing, 0.15 s against a 0.2 s poll, makes a skipped window likely)."""
-
-    abc = _Abc(answers=[RUNNING], read_seconds=0.15)
-    job = _Job(metadata=_sent_at_import(seconds_ago=phase)).install(monkeypatch)
-
-    await _service(abc, []).execute_provider_conversion(_request())
-
-    assert abc.conversion_requests == 1
-    assert [status for status, _ in job.ended] == ["failed"]
-
-
-# --- ALL-1678: the polling cap per main wait (owner's option b, 24 Nov 2026), proven at the HTTP
-# boundary. The cap counts our polls: the listing reads the wait makes while it waits and its two
-# conversion requests. Each test also reports every request the wait really sends.
+@pytest.mark.parametrize("published", [False, True])
+async def test_redeploy_loses_running_job_and_one_fresh_listing_confirms_completion(monkeypatch, quiet, published):
+    missing = {**_answer_payload("not_converted", [_job_entry(10, "main", "pending")]), "job_id": None}
+    abc = _Abc(answers=[RUNNING, missing], main_after=3 if published else None)
+    job = _Job(metadata=_sent_at_import()).install(monkeypatch)
+    ingested = []
+    await _service(abc, ingested).execute_provider_conversion(_request())
+    assert (abc.conversion_requests, abc.status_reads, abc.show_all_reads) == (0, 2, 3)
+    if published:
+        assert ingested == ["doc-1"]
+    else:
+        assert job.metadata["document_source"] == {"conversion_status": "not_converted"}
+        assert job.ended == [("failed", "No active conversion or converted main text was found. You can retry the import.")]
 
 
 class _ReadFailures(_Abc):
@@ -642,7 +507,6 @@ async def _one_main_wait(monkeypatch, *, deadline, poll, fails=lambda n: False, 
     monkeypatch.setattr(service_module, "time", SimpleNamespace(time=lambda: clock.now))
     monkeypatch.setattr(service_module, "get_document_source_import_timeout_seconds", lambda: float(deadline))
     monkeypatch.setattr(service_module, "get_document_source_poll_interval_seconds", lambda: float(poll))
-    monkeypatch.setattr(service_module, "get_document_source_request_timeout_seconds", lambda: 10.0)
     abc = _ReadFailures(fails, answers=[RUNNING], main_after=main_after)
     _Job().install(monkeypatch)  # no record: the wait sends its own on-demand request
     await _service(abc, []).execute_provider_conversion(_request(import_answer=None))
@@ -651,14 +515,14 @@ async def _one_main_wait(monkeypatch, *, deadline, poll, fails=lambda n: False, 
 
 @pytest.mark.asyncio
 async def test_at_the_edge_of_the_cap_a_main_wait_makes_exactly_the_bound(monkeypatch, quiet):
-    """3,600 s at 9.12 s, the smallest poll the default cap allows. ABC never converts: every
-    read, the read the capped sleep adds, the end request and its re-read."""
+    """3,600 s at 18.10 s, the smallest poll the default cap allows. ABC never converts: every
+    read, the status checks, the submission and the deadline listing."""
     from src.lib.openai_agents.config import main_wait_max_polls
 
-    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=9.12)
+    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=18.10)
 
-    assert polls == main_wait_max_polls(deadline_seconds=3600, poll_seconds=9.12) == 400
-    assert total == 400  # nothing else is sent when ABC never converts
+    assert polls == main_wait_max_polls(deadline_seconds=3600, poll_seconds=18.10) == 399
+    assert total == 399  # nothing else is sent when ABC never converts
 
 
 @pytest.mark.asyncio
@@ -668,10 +532,10 @@ async def test_a_main_text_found_on_the_last_read_adds_requests_the_cap_does_not
     read and figure downloads, which this harness does not reach)."""
     from src.lib.openai_agents.config import main_wait_max_polls
 
-    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=9.12, main_after=398)
+    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=18.10, main_after=200)
 
-    assert polls == main_wait_max_polls(deadline_seconds=3600, poll_seconds=9.12) == 400
-    assert total == 401  # the polls, plus the main text's download
+    assert polls == main_wait_max_polls(deadline_seconds=3600, poll_seconds=18.10) == 399
+    assert total == 400  # the polls, plus the main text's download
 
 
 @pytest.mark.asyncio
@@ -679,9 +543,9 @@ async def test_at_the_edge_with_every_allowed_failed_read_a_main_wait_stays_with
     """Two failed reads in a row, then a good one, all the way (three in a row would end it)."""
     from src.lib.openai_agents.config import main_wait_max_polls
 
-    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=9.12, fails=lambda n: n % 3 != 0)
+    polls, total = await _one_main_wait(monkeypatch, deadline=3600, poll=18.10, fails=lambda n: n % 3 != 0)
 
-    assert polls == total <= main_wait_max_polls(deadline_seconds=3600, poll_seconds=9.12)
+    assert polls == total <= main_wait_max_polls(deadline_seconds=3600, poll_seconds=18.10)
 
 
 @pytest.mark.asyncio

@@ -146,6 +146,7 @@ class _Abc:
             self.supplement["md5sum"] = hashlib.md5(supplement_pdf).hexdigest()
         self.rows = [self.main, self.supplement]
         self.conversion_requests: list[str] = []  # "main" or "stage", by when it was sent
+        self.status_checks = []
         self.stage_reads = 0
         self.stage_requests: list[str] = []
         self.main_ready = False
@@ -183,9 +184,14 @@ class _Abc:
             return httpx.Response(200, json=list(self.rows))
         if path == f"/reference/referencefile/conversion_request/{REFERENCE}":
             assert request.headers["authorization"] == "Bearer made-up-token"
-            self.conversion_requests.append("stage" if self.main_ready else "main")
-            if len(self.conversion_requests) == 1:
+            if request.url.params.get("dry_run") != "true":
+                self.conversion_requests.append("stage" if self.main_ready else "main")
                 return httpx.Response(202, json=_answer([_entry(10, "main", "pending"), _entry(30, "supplement", "pending")]))
+            self.status_checks.append("stage" if self.main_ready else "main")
+            if self.main_ready and self.stage_reads == 2:
+                # Job record is gone just before the converted supplement is published on read 3.
+                return httpx.Response(200, json={**_answer([_entry(30, "supplement", "pending")]),
+                                                 "status": "not_converted", "job_id": None})
             if self.never_converts:
                 return httpx.Response(202, json=_answer([_entry(10, "main", "pending"), _entry(30, "supplement", "pending")]))
             if self.fails_main:
@@ -367,11 +373,10 @@ async def test_an_imported_supplement_joins_once_abc_lists_it_with_no_conversion
     abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}")
     document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
 
-    # KANBAN-2191 / ALL-1725: the import's one on-demand request; the main wait then
-    # only read the listing until the main text appeared; the supplement wait never asked.
+    # The main text appears on the first worker listing. Only the supplement needs status polls.
+    assert abc.status_checks == ["stage", "stage"]
     assert abc.conversion_requests == ["main"]
-    # Two reads by the wait (the second listed the main text), one by the main ingestion's
-    # figure lookup.
+    # Intake re-list, first worker listing, and ingestion figure lookup.
     assert abc.main_reads == 3
     main_job = _main_job(document_id)
     assert main_job.status == "completed"
@@ -382,12 +387,14 @@ async def test_an_imported_supplement_joins_once_abc_lists_it_with_no_conversion
     # - 3 show_all reads (the stage's first listing + 2 cheap poll reads; none on full
     #   listing or add)
     # - 2 download_file reads (1 check download on the reused listing + 1 add download)
-    # Total: 6 requests (down from 10 before ALL-1751).
+    # Two dry-run checks precede their confirming listings.
     assert abc.stage_reads == 3
     assert abc.stage_requests == [
         f"/reference/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
+        f"/reference/referencefile/conversion_request/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
+        f"/reference/referencefile/conversion_request/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
         "/reference/referencefile/download_file/31",
         "/reference/referencefile/download_file/31",
@@ -408,6 +415,29 @@ async def test_an_imported_supplement_joins_once_abc_lists_it_with_no_conversion
     assert stage_job.metadata_json["supplements"][0]["display_name"] == "Made_up_S30.xlsx"
     latest = job_service.get_latest_paper_job_for_document(document_id=document_id, user_id=owner_id)
     assert latest.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_absent_office_conversion_closes_supplement_and_keeps_main_paper_ready(owner, monkeypatch, tmp_path):
+    _, subject = owner
+    abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}")
+    monkeypatch.setattr(abc, "abc_stores_the_supplement_text", lambda: None)
+    document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
+
+    assert abc.conversion_requests == ["main"]
+    assert abc.status_checks == ["stage", "stage"]
+    assert abc.stage_reads == 3
+    with SessionLocal() as db:
+        paper = db.get(PDFDocument, document_id)
+        assert paper.status == "completed"
+        assert all(row.role != "supplement" for row in paper.files)
+        jobs = db.scalars(select(PdfProcessingJob).where(PdfProcessingJob.document_id == document_id))
+        wait, = [job for job in jobs if (job.metadata_json or {}).get("job_kind") == "supplement_wait"]
+        assert wait.status == "completed"
+        entry, = wait.metadata_json["supplements"]
+        assert (entry["provider_file_id"], entry["state"], entry["reason_code"]) == (
+            "30", "left_out", "provider_not_converted",
+        )
 
 
 @pytest.mark.asyncio
@@ -450,7 +480,7 @@ async def test_curator_requests_conversion_once_on_a_converted_paper(owner, monk
         requester = _main_job(document_id) if route == "identifier" else wait
         receipt = requester.metadata_json["provider_conversion_requests"]
         assert set(receipt) == {"on_demand_sent_at"}
-        assert not job_service.record_provider_conversion_request(job_id=requester.id, which="on_demand_sent_at")
+        assert not job_service.record_provider_conversion_request(job_id=requester.id)
         assert job_service.conversion_requests_sent(job_service.get_job_by_id(job_id=requester.id)) == receipt
 
 
@@ -459,7 +489,7 @@ async def test_an_imported_pdf_supplement_reuses_the_stage_listing_and_downloads
     owner, monkeypatch, tmp_path,
 ):
     """ALL-1751 + #1126: a PDF supplement sends 1 GET /reference, 3 show_all reads, 1 check
-    download, 1 add text download, and 1 add original PDF download (7 requests total)."""
+    download, 1 add text download, 1 add original PDF download, and 2 status reads."""
     _owner_id, subject = owner
     pdf_bytes = _sample_pdf(2)
     abc = _Abc(
@@ -474,7 +504,9 @@ async def test_an_imported_pdf_supplement_reuses_the_stage_listing_and_downloads
     assert abc.stage_requests == [
         f"/reference/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
+        f"/reference/referencefile/conversion_request/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
+        f"/reference/referencefile/conversion_request/{REFERENCE}",
         f"/reference/referencefile/show_all/{REFERENCE}",
         "/reference/referencefile/download_file/31",
         "/reference/referencefile/download_file/31",
@@ -491,13 +523,10 @@ async def test_an_imported_pdf_supplement_reuses_the_stage_listing_and_downloads
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_fails_is_reported_at_the_end_with_aggregate_failure_after_one_more_request(
+async def test_dry_run_failure_persists_only_aggregate_detail_without_resubmission(
     owner, monkeypatch, tmp_path,
 ):
-    """A 12-second main wait read every 5 s; the one late request goes out once another
-    read would not fit (12 - (5 + 1) s), inside ABC's failure hold.
-
-    ALL-1343: curator-visible job/document state records only aggregate failure wording
+    """ALL-1343: curator-visible job/document state records only aggregate failure wording
     and the conversion job ID, never ABC's raw error_message or per-file progress."""
 
     owner_id, subject = owner
@@ -507,7 +536,8 @@ async def test_a_paper_abc_fails_is_reported_at_the_end_with_aggregate_failure_a
     document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
 
     expected_error = "ABC Literature conversion failed (job made-up-job)"
-    assert abc.conversion_requests == ["main", "main"]  # the import's, and the one at the end
+    assert abc.conversion_requests == ["main"]
+    assert abc.status_checks and set(abc.status_checks) == {"main"}
     main_job = _main_job(document_id)
     assert (main_job.status, main_job.message, main_job.error_message) == (
         "failed",
@@ -518,7 +548,7 @@ async def test_a_paper_abc_fails_is_reported_at_the_end_with_aggregate_failure_a
         "conversion_status": "failed",
         "conversion_job_id": "made-up-job",
     }
-    assert set(main_job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at", "end_sent_at"}
+    assert set(main_job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at"}
     latest = job_service.get_latest_paper_job_for_document(document_id=document_id, user_id=owner_id)
     assert latest is not None
     assert (latest.status, latest.message, latest.error_message) == (
@@ -538,8 +568,8 @@ async def test_a_paper_abc_fails_is_reported_at_the_end_with_aggregate_failure_a
 
 
 @pytest.mark.asyncio
-async def test_a_paper_abc_never_converts_gets_exactly_one_request_at_the_end(owner, monkeypatch, tmp_path):
-    """The end request is sent once, and the wait then times out at the deadline of the
+async def test_a_running_paper_times_out_without_resubmission(owner, monkeypatch, tmp_path):
+    """Read-only checks observe running until the deadline of the
     import's own request (a 12-second deadline here)."""
 
     owner_id, subject = owner
@@ -548,14 +578,15 @@ async def test_a_paper_abc_never_converts_gets_exactly_one_request_at_the_end(ow
     abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}", never_converts=True)
     document_id = await _import_with_a_chosen_supplement(abc, subject, monkeypatch, tmp_path)
 
-    assert abc.conversion_requests == ["main", "main"]  # the import's, and the one at the end
+    assert abc.conversion_requests == ["main"]
+    assert abc.status_checks and set(abc.status_checks) == {"main"}
     main_job = _main_job(document_id)
     assert (main_job.status, main_job.error_message) == (
         "failed",
         "ABC had not converted this paper 12 seconds after the import started, "
         "so the import stopped. The time includes any wait behind other imports.",
     )
-    assert set(main_job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at", "end_sent_at"}
+    assert set(main_job.metadata_json["provider_conversion_requests"]) == {"on_demand_sent_at"}
     assert [
         (entry["provider_file_id"], entry["display_name"], entry["state"], entry["reason_code"])
         for entry in main_job.metadata_json["supplements"]

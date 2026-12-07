@@ -185,6 +185,7 @@ class FakeABCLiteratureClient:
         reference: str,
         *,
         wait: bool = False,
+        dry_run: bool = False,
         request_bearer_token: str | None = None,
     ) -> dict[str, Any]:
         self.calls.append(
@@ -193,6 +194,7 @@ class FakeABCLiteratureClient:
                 {
                     "reference": reference,
                     "wait": wait,
+                    "dry_run": dry_run,
                     "request_bearer_token": request_bearer_token,
                 },
             )
@@ -1299,6 +1301,7 @@ async def test_request_conversion_delegates_with_safe_defaults() -> None:
             {
                 "reference": "AGRKB:101",
                 "wait": False,
+                "dry_run": False,
                 "request_bearer_token": "curator-token",
             },
         )
@@ -1430,6 +1433,7 @@ async def test_request_conversion_can_wait() -> None:
             {
                 "reference": "AGRKB:101",
                 "wait": True,
+                "dry_run": False,
                 "request_bearer_token": None,
             },
         )
@@ -3886,3 +3890,33 @@ def test_validate_markdown_malformed_parser_result_raises_validator_unavailable(
     assert not isinstance(caught.value, DocumentSourceIngestionError)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "reason", "would_start"), [
+    ("failed", "worker_exited", True),
+    ("failed", "conversion_failed", False),
+    ("not_converted", None, True),
+    ("no_sources", None, False),
+    ("converted", None, False),
+    ("running", None, False),
+])
+async def test_read_only_conversion_status_preserves_provider_detail(status, reason, would_start):
+    client = FakeABCLiteratureClient()
+    progress = {
+        "source": {"referencefile_id": 10},
+        "status": "pending",
+        "converted": {"display_name": "paper_merged", "file_class": "converted_merged_main"},
+    }
+    client.conversion_payload = {
+        "status": status, "failure_reason": reason, "would_start": would_start,
+        "error_message": "ABC worker exited" if reason else None, "per_file_progress": [progress],
+    }
+    answer = await provider_from_fake(client).check_conversion_status("AGRKB:101", request_bearer_token="reader")
+    assert client.calls == [("request_referencefile_conversion", {
+        "reference": "AGRKB:101", "wait": False, "dry_run": True, "request_bearer_token": "reader",
+    })]
+    assert answer.status is SourceConversionStatus(status)
+    assert answer.metadata["failure_reason"] == reason
+    assert answer.metadata["would_start"] is would_start
+    assert answer.error_message == client.conversion_payload["error_message"]
+    assert answer.per_file_progress == (progress,)

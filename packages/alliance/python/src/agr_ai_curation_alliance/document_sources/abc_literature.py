@@ -534,6 +534,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         if result.status in {
             SourceConversionStatus.FAILED,
             SourceConversionStatus.NO_SOURCES,
+            SourceConversionStatus.NOT_CONVERTED,
         }:
             return 100
         return 15
@@ -550,6 +551,8 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             return self.conversion_failure_message(result)
         if result.status is SourceConversionStatus.NO_SOURCES:
             return "ABC Literature found no convertible source files"
+        if result.status is SourceConversionStatus.NOT_CONVERTED:
+            return "ABC Literature has no active conversion"
         return "Waiting for ABC Literature conversion status"
 
     def conversion_failure_message(self, result: SourceConversionResult) -> str:
@@ -1026,11 +1029,20 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         except ABCLiteratureClientError as exc:
             raise DocumentSourceError("ABC Literature artifact download failed") from exc
 
+    async def check_conversion_status(
+        self,
+        reference: SourceReference | SourceArtifact | str,
+        *,
+        request_bearer_token: str | None = None,
+    ) -> SourceConversionResult:
+        return await self.request_conversion(reference, dry_run=True, request_bearer_token=request_bearer_token)
+
     async def request_conversion(
         self,
         reference: SourceReference | SourceArtifact | str,
         *,
         wait: bool = False,
+        dry_run: bool = False,
         request_bearer_token: str | None = None,
     ) -> SourceConversionResult:
         reference_lookup = _conversion_reference_lookup_value(reference)
@@ -1038,12 +1050,15 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
             payload = await self._client.request_referencefile_conversion(
                 reference_lookup,
                 wait=wait,
+                dry_run=dry_run,
                 request_bearer_token=request_bearer_token,
             )
         except ABCLiteratureClientError as exc:
             _raise_if_login_refused(exc, "ABC Literature conversion request failed")
             if isinstance(exc, ABCLiteratureHTTPError) and exc.status_code == 403:
                 raise DocumentSourceAccessDenied("Document-source conversion access was denied") from exc
+            if dry_run and isinstance(exc, ABCLiteratureHTTPError) and 500 <= exc.status_code < 600:
+                raise DocumentSourceUnavailable("ABC Literature conversion status unavailable") from exc
             raise DocumentSourceError("ABC Literature conversion request failed") from exc
         return _map_conversion_result(payload, provider=self.provider_id)
 
@@ -1335,6 +1350,8 @@ def _map_conversion_result(
 
 def _map_conversion_status(status: str | None) -> SourceConversionStatus:
     normalized = (status or "").strip().lower()
+    if normalized == "not_converted":
+        return SourceConversionStatus.NOT_CONVERTED
     if normalized == "converted":
         return SourceConversionStatus.CONVERTED
     if normalized == "running":

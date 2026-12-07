@@ -169,6 +169,14 @@ class SourceConversionStatus(str, Enum):
     RUNNING = "running"
     FAILED = "failed"
     NO_SOURCES = "no_sources"
+    NOT_CONVERTED = "not_converted"
+
+    @property
+    def is_final(self) -> bool:
+        return self in (
+            SourceConversionStatus.CONVERTED, SourceConversionStatus.FAILED,
+            SourceConversionStatus.NO_SOURCES, SourceConversionStatus.NOT_CONVERTED,
+        )
 
 
 class SourceConversionFileStatus(str, Enum):
@@ -461,6 +469,18 @@ class DocumentSourceProvider(Protocol):
         """
         raise NotImplementedError
 
+    async def check_conversion_status(
+        self,
+        reference: SourceReference | SourceArtifact | str,
+        *,
+        request_bearer_token: str | None = None,
+    ) -> SourceConversionResult:
+        """Read current state without starting or retrying conversion.
+
+        Confirm NOT_CONVERTED against a fresh artifact listing before ending a wait.
+        """
+        raise NotImplementedError
+
     async def request_conversion(
         self,
         reference: SourceReference | SourceArtifact | str,
@@ -468,7 +488,7 @@ class DocumentSourceProvider(Protocol):
         wait: bool = False,
         request_bearer_token: str | None = None,
     ) -> SourceConversionResult:
-        """Request or poll provider-side conversion when the provider supports it."""
+        """Request provider-side conversion when the provider supports it."""
         raise NotImplementedError
 
     async def health(self) -> DocumentSourceHealth:

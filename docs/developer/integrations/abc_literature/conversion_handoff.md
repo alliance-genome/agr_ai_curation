@@ -73,6 +73,7 @@ ABC exposes provider conversion state through the `conversion_request` response:
 | `status=converted` with canonical main Markdown | Re-list/download/import provider Markdown. |
 | `status=converted` but no canonical main Markdown | Fail locally with a clear missing-main-text message. |
 | `status=failed` | If an authorized canonical main Markdown artifact is listed for this paper, import it; otherwise fail locally with aggregate-only ABC failure wording (optional job ID only; never expose other files' names or error text) and log per-file details server-side. |
+| `status=not_converted` | Read the listing once after the status response. Import published output if present. Otherwise report the missing conversion and end the wait. |
 | `status=no_sources` | Fail locally as no convertible provider source files. |
 
 The ABC adapter owns interpretation of all three main-text readiness signals,
@@ -115,9 +116,10 @@ Core AI Curation code should depend on document-source concepts, not ABC
 endpoint names:
 
 - `DocumentSourceProvider.request_conversion(reference, wait=False)` is an
-  optional provider capability.
+  optional provider capability. Providers supporting conversion waits also implement
+  `check_conversion_status(reference)` for read-only checks.
 - `SourceConversionResult` carries provider-neutral status values:
-  `converted`, `running`, `failed`, and `no_sources`.
+  `converted`, `running`, `failed`, `no_sources`, and `not_converted`.
 - Provider hooks own conversion readiness, canonical-main identification, and
   main-text ranking. Reusable upload/import code applies only the normalized
   `AVAILABLE` requirement and provider-declared hooks.
@@ -146,10 +148,9 @@ Timeout, polling, retry, and stale recovery are defined in
 - do not persist or return bearer credentials;
 - use `wait=false` in production import flows;
 - keep polling bounded by `DOCUMENT_SOURCE_IMPORT_TIMEOUT_SECONDS`;
-- poll at `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS` and never send the request
-  again after a final answer (`converted`, `failed`, `no_sources`): after
-  ABC's one-hour hold on a failed job, or at once after an inline Office
-  failure, the same request starts a new conversion;
+- poll at `DOCUMENT_SOURCE_POLL_INTERVAL_SECONDS` using `dry_run=true` and the
+  artifact listing. This preserves a failed worker's details and observes
+  missing job records after redeployment or inline conversion failures;
 - stop local work on cancellation when observed;
 - do not attempt to cancel ABC conversion, because ABC exposes no cancellation
   contract for this endpoint.

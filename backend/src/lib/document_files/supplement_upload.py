@@ -71,7 +71,10 @@ from src.lib.document_sources.file_listing import (
     download_provider_file,
 )
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
-from src.lib.document_sources.import_selection import page_provenance_artifact_for_converted_text
+from src.lib.document_sources.import_selection import (
+    page_provenance_artifact_for_converted_text,
+    poll_conversion_status,
+)
 from src.lib.document_sources.ingestion import (
     DocumentSourceMarkdownValidationError,
     _save_processed_json,
@@ -94,7 +97,6 @@ from src.lib.document_sources.models import (
     SourceArtifactFormat,
     SourceConversionFileStatus,
     SourceConversionResult,
-    SourceConversionStatus,
     SourceSupplementUploadResult,
 )
 from src.lib.document_sources.registry import (
@@ -166,11 +168,6 @@ _ACTIVE_JOB_STATUSES = (
     PdfJobStatus.RUNNING.value,
     PdfJobStatus.CANCEL_REQUESTED.value,
 )
-_FINAL_CONVERSION_STATUSES = frozenset({
-    SourceConversionStatus.CONVERTED,
-    SourceConversionStatus.FAILED,
-    SourceConversionStatus.NO_SOURCES,
-})
 _ASSESSMENT_REFUSAL_MESSAGES: dict[FileReason, str] = {
     FileReason.TOO_LARGE: "Converted supplement text exceeds the maximum allowed size.",
     FileReason.INVALID_TEXT: "Supplement text contains invalid characters or could not be decoded as UTF-8.",
@@ -2360,23 +2357,50 @@ async def run_provider_uploaded_supplement_job(
         converted_artifact: SourceArtifact | None = None
         artifacts: list[SourceArtifact] = []
 
+        poll_status = False
         while True:
             await checkpoint(pdf_job_service.WAITING_FOR_SUPPLEMENTS_STAGE)
             try:
+                poll_answer = None
+                if poll_status and clock() < deadline:
+                    poll_answer = await poll_conversion_status(
+                        provider, resolved_reference, request_bearer_token=token,
+                        job_id=str(job_id), document_id=str(document_id),
+                    )
+                    if not isinstance(poll_answer, DocumentSourceUnavailable):
+                        conversion_answer = poll_answer
+                poll_status = True
+                # The fresh listing confirms availability for this upload, including a just-published file.
                 artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
+                source_artifact, converted_artifact = _find_converted_artifact_for_source(
+                    provider,
+                    artifacts,
+                    provider_file_id=request.provider_file_id,
+                    authorized_group_ids=authorized_groups,
+                )
+                if source_artifact is not None and converted_artifact is not None:
+                    break
+                if isinstance(poll_answer, DocumentSourceUnavailable):
+                    raise poll_answer
                 failed_reads = 0
             except DocumentSourceLoginExpired:
                 await fail_with_reason(FileReason.LOGIN_EXPIRED, "Your sign-in expired before conversion completed.")
                 return
-            except DocumentSourceError:
+            except DocumentSourceError as exc:
                 failed_reads += 1
+                remaining = deadline - clock()
+                if isinstance(exc, DocumentSourceUnavailable) and (failed_reads >= max_failed_reads or remaining <= 0):
+                    _report_supplement_failure(
+                        exc, operation="manual_supplement_conversion_poll_unavailable",
+                        message="Provider unavailable while checking uploaded supplement conversion",
+                        level="warning",
+                    )
                 if failed_reads >= max_failed_reads:
                     await fail_with_reason(
                         FileReason.SOURCE_UNAVAILABLE,
                         "The upstream document source became unavailable while waiting for conversion.",
                     )
                     return
-                remaining = deadline - clock()
                 if remaining <= 0:
                     await fail_with_reason(
                         FileReason.NOT_CONVERTED_IN_TIME,
@@ -2386,27 +2410,18 @@ async def run_provider_uploaded_supplement_job(
                 await sleep(min(poll_seconds, remaining))
                 continue
 
-            source_artifact, converted_artifact = _find_converted_artifact_for_source(
-                provider,
-                artifacts,
-                provider_file_id=request.provider_file_id,
-                authorized_group_ids=authorized_groups,
-            )
-            if source_artifact is not None and converted_artifact is not None:
-                break
-
-            if conversion_answer.status in _FINAL_CONVERSION_STATUSES:
-                file_statuses = provider.conversion_file_statuses(conversion_answer)
-                if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:
-                    await fail_with_reason(
-                        FileReason.PROVIDER_CONVERSION_FAILED,
-                        "The upstream document source could not convert this supplement.",
-                    )
-                else:
-                    await fail_with_reason(
-                        FileReason.PROVIDER_NOT_CONVERTED,
-                        "The upstream document source finished without producing converted text for this supplement.",
-                    )
+            file_statuses = provider.conversion_file_statuses(conversion_answer)
+            if file_statuses.get(request.provider_file_id) is SourceConversionFileStatus.FAILED:
+                await fail_with_reason(
+                    FileReason.PROVIDER_CONVERSION_FAILED,
+                    "The upstream document source could not convert this supplement.",
+                )
+                return
+            if conversion_answer.status.is_final:
+                await fail_with_reason(
+                    FileReason.PROVIDER_NOT_CONVERTED,
+                    "No converted text is available for this supplement.",
+                )
                 return
 
             remaining = deadline - clock()

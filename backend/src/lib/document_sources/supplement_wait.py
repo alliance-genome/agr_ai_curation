@@ -10,7 +10,7 @@ size limits) is not known here.
 ``run_supplement_stage`` is the supplement stage of an import (KANBAN-1976 /
 ALL-1460, P7b): after the main paper is ready, it waits for the provider to
 convert the chosen supplements, then adds the converted ones in one write. The
-poll loop only reads the provider's listing. An Add Files job may first
+poll loop reads conversion status and then the current file listing. An Add Files job may first
 request conversion once for its revalidated selection. ``start_supplement_stage`` runs it as its own in-process
 task, so the next paper of the request starts meanwhile.
 """
@@ -28,6 +28,7 @@ from uuid import UUID
 
 from src.lib.document_sources.file_listing import FileListing, FileListingError
 from src.lib.document_sources.file_reasons import FileReason, SupplementState
+from src.lib.document_sources.import_selection import poll_conversion_status
 from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices, request_supplement_conversion
 from src.lib.document_sources.supplement_plan import SupplementPlan
 from src.lib.document_sources.models import (
@@ -66,13 +67,6 @@ CONVERTED = "converted"
 # The provider is still working and has not reported on the file.
 WAITING = "waiting"
 
-_FINAL_ANSWERS = frozenset({
-    SourceConversionStatus.CONVERTED,
-    SourceConversionStatus.FAILED,
-    SourceConversionStatus.NO_SOURCES,
-})
-
-
 class UnclassifiableConversionAnswer(ValueError):
     """The answer's overall status is neither running nor final."""
 
@@ -96,7 +90,7 @@ def classify_conversion_answer(
 
     if answer.status is SourceConversionStatus.RUNNING:
         final = False
-    elif answer.status in _FINAL_ANSWERS:
+    elif answer.status.is_final:
         final = True
     else:
         raise UnclassifiableConversionAnswer(
@@ -421,7 +415,7 @@ class _Stage:
         await self.checkpoint()
         assert listing.reference is not None
         claimed = await asyncio.to_thread(
-            pdf_job_service.record_provider_conversion_request, job_id=self.job_id, which="on_demand_sent_at",
+            pdf_job_service.record_provider_conversion_request, job_id=self.job_id,
         )
         if not claimed:
             raise _StopStage()
@@ -430,6 +424,18 @@ class _Stage:
             for file_id in waiting:
                 self.leave_out(file_id, refusal)
         return answer
+
+    def apply_answer(
+        self, provider: DocumentSourceProvider, answer: SourceConversionResult, listing: FileListing,
+    ) -> None:
+        waiting = self.ids_in(SupplementState.WAITING)
+        try:
+            classified = classify_conversion_answer(answer, provider.conversion_file_statuses(answer), waiting, listing)
+        except (DocumentSourceError, UnclassifiableConversionAnswer):
+            for file_id in waiting:
+                self.leave_out(file_id, FileReason.PROVIDER_ANSWER_UNKNOWN)
+        else:
+            self.apply(classified, listing)
 
     def apply(self, classified: Mapping[str, str], listing: FileListing) -> None:
         listed = {item.provider_file_id: item for item in listing.files}
@@ -467,13 +473,8 @@ async def run_supplement_stage(
     depends on this). Add Files can request conversion once before polling.
     If the provider's last answer was already final, the stage classifies
     the chosen files once from it; otherwise it reads the provider's read-only
-    file listing every ``DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS`` and ends at the
-    first of: every chosen file converted; the wait limit (from
-    ``main_ready_at``); the login's expiry minus the add reserve; the first
-    provider error; a cancel; or the job made terminal elsewhere (then nothing
-    more is written). A file the provider fails during the wait ends
-    ``not_converted_in_time``. Every entry ends ``added`` or ``left_out`` with a
-    reason.
+    conversion status and file listing every ``DOCUMENT_SUPPLEMENT_LISTING_POLL_SECONDS``.
+    Every entry ends added or left out with a reason.
     """
 
     stage = _Stage(job_id=job_id, plan=plan, main_ready_at=main_ready_at, clock=clock)
@@ -591,16 +592,7 @@ async def run_supplement_stage(
             elif last_answer.status is not SourceConversionStatus.RUNNING:
                 # The main phase already had the provider's final answer:
                 # classify once and never ask again.
-                try:
-                    classified = classify_conversion_answer(
-                        last_answer, provider.conversion_file_statuses(last_answer),
-                        stage.ids_in(SupplementState.WAITING), listing,
-                    )
-                except (DocumentSourceError, UnclassifiableConversionAnswer):
-                    for provider_file_id in stage.ids_in(SupplementState.WAITING):
-                        stage.leave_out(provider_file_id, FileReason.PROVIDER_ANSWER_UNKNOWN)
-                else:
-                    stage.apply(classified, listing)
+                stage.apply_answer(provider, last_answer, listing)
             else:
                 add_allowed, listing, revalidation_unavailable = await _poll_until_done(
                     stage=stage, provider=provider,
@@ -752,21 +744,10 @@ async def _poll_until_done(
 ) -> tuple[bool, FileListing | None, bool]:
     """Watch the provider's read-only file listing until every chosen file is converted.
 
-    Never sends the conversion request. Each poll is one listing read using the
-    resolved reference from the stage's initial listing; a chosen file counts as
-    converted once a listed converted supplement text names it (structural, as
-    the file listing decides it). Only when a new such text appears does it
-    build the full per-paper listing from that poll's already-fetched rows and
-    resolved reference, for that text's id and checks (sending no second
-    reference lookup and no second artifact listing). Before returning with
-    queued files to add, if any successful poll ran after the last built
-    listing, the listing is rebuilt once from that latest poll's rows (no extra
-    ``list_artifacts`` request) so queued files reflect the latest access rules,
-    linkage, and checksums. A file the provider failed stays waiting and ends
-    ``not_converted_in_time`` when the wait ends. A failed read (or a failed
-    reused-listing build) is tried again at the next interval, up to
-    ``DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS`` in a row (only a fully
-    successful poll resets the count); a refused login ends the wait at once.
+    Each poll reads status, then artifacts using the resolved reference. This
+    fresh listing confirms files published concurrently with a terminal status.
+    Reuse the rows for access and checksum checks and for pre-add revalidation.
+    Transient read failures share the existing consecutive-failure budget.
 
     Returns ``(add_allowed, listing, revalidation_unavailable)``: whether the
     converted files may still be added (False once the curator's login was
@@ -801,77 +782,58 @@ async def _poll_until_done(
         await stage.checkpoint()
         if stage.clock() >= stage.wait_ends_at:
             break
-        try:
-            artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
-        except DocumentSourceLoginExpired:
-            for provider_file_id in stage.ids_in(SupplementState.WAITING):
-                stage.leave_out(provider_file_id, FileReason.LOGIN_EXPIRED)
-            return False, listing, False
-        except DocumentSourceUnavailable:
-            # A pure read: tried again at the next interval, up to the tolerated
-            # number in a row; then the wait ends and converted files still join.
-            failed_reads += 1
-            unavailable_reads += 1
-            if failed_reads >= max_failed_reads:
-                poll_exhausted_unavailable = True
-                break
-            continue
-        except DocumentSourceError:
-            # A pure read: tried again at the next interval, up to the tolerated
-            # number in a row; then the wait ends and converted files still join.
-            failed_reads += 1
-            if failed_reads >= max_failed_reads:
-                poll_exhausted_unavailable = unavailable_reads > 0
-                break
-            continue
-        latest_artifacts = artifacts
         waiting = set(stage.ids_in(SupplementState.WAITING))
-        new_texts = {
-            artifact.artifact_id
-            for artifact in artifacts
-            if provider.is_listed_converted_supplement_text(artifact)
-            and artifact.parent_artifact_id in waiting
-            and artifact.artifact_id not in seen_texts
-        }
-        if not new_texts:
-            failed_reads = 0
-            unavailable_reads = 0
-            continue
         try:
-            listing = await list_files_from_artifacts(
-                UUID(document_id),
-                owner_user_id=owner_user_id,
-                provider=provider,
-                context=stage.plan.request_context,
-                reference=resolved_reference,
-                artifacts=artifacts,
-                conversion_result=last_answer,
-                caller_reports_download_outages=True,
+            poll_answer = await poll_conversion_status(
+                provider, resolved_reference, request_bearer_token=token, job_id=stage.job_id, document_id=document_id,
             )
+            if not isinstance(poll_answer, DocumentSourceUnavailable):
+                last_answer = poll_answer
+            artifacts = await provider.list_artifacts(resolved_reference, request_bearer_token=token)
+            latest_artifacts = artifacts
+            new_texts = {
+                artifact.artifact_id
+                for artifact in artifacts
+                if provider.is_listed_converted_supplement_text(artifact)
+                and artifact.parent_artifact_id in waiting
+                and artifact.artifact_id not in seen_texts
+            }
+            if new_texts or (
+                isinstance(poll_answer, SourceConversionResult)
+                and poll_answer.status is not SourceConversionStatus.RUNNING
+            ):
+                listing = await list_files_from_artifacts(
+                    UUID(document_id),
+                    owner_user_id=owner_user_id,
+                    provider=provider,
+                    context=stage.plan.request_context,
+                    reference=resolved_reference,
+                    artifacts=artifacts,
+                    conversion_result=last_answer,
+                    caller_reports_download_outages=True,
+                )
+                latest_artifacts = None
+                seen_texts |= new_texts
+            if isinstance(poll_answer, DocumentSourceUnavailable):
+                stage.apply(_converted_in(listing, waiting), listing)
+                if stage.ids_in(SupplementState.WAITING):
+                    raise poll_answer
+            else:
+                stage.apply_answer(provider, poll_answer, listing)
         except DocumentSourceLoginExpired:
-            for provider_file_id in stage.ids_in(SupplementState.WAITING):
-                stage.leave_out(provider_file_id, FileReason.LOGIN_EXPIRED)
+            for file_id in waiting:
+                stage.leave_out(file_id, FileReason.LOGIN_EXPIRED)
             return False, listing, False
-        except DocumentSourceUnavailable:
-            # Counted as a failed read; the new texts are looked at again next time.
+        except DocumentSourceError as error:
             failed_reads += 1
-            unavailable_reads += 1
-            if failed_reads >= max_failed_reads:
-                poll_exhausted_unavailable = True
-                break
-            continue
-        except DocumentSourceError:
-            # Counted as a failed read; the new texts are looked at again next time.
-            failed_reads += 1
+            if isinstance(error, DocumentSourceUnavailable):
+                unavailable_reads += 1
             if failed_reads >= max_failed_reads:
                 poll_exhausted_unavailable = unavailable_reads > 0
                 break
             continue
         failed_reads = 0
         unavailable_reads = 0
-        latest_artifacts = None
-        seen_texts |= new_texts
-        stage.apply(_converted_in(listing, stage.ids_in(SupplementState.WAITING)), listing)
     waiting_left_out = stage.ids_in(SupplementState.WAITING)
     if poll_exhausted_unavailable and outage is not None:
         outage.record(

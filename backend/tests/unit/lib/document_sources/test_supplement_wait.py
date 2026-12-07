@@ -118,7 +118,7 @@ async def _answer(payload: dict[str, Any]):
     client = FakeABCLiteratureClient()
     client.conversion_payload = payload
     provider = provider_from_fake(client)
-    result = await provider.request_conversion("AGRKB:101", request_bearer_token="curator-token")
+    result = await provider.check_conversion_status("AGRKB:101", request_bearer_token="curator-token")
     return provider, result
 
 
