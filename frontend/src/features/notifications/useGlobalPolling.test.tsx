@@ -247,3 +247,36 @@ it('auto-resumes paused supplement waits on any visible tab, respects 401 backof
   });
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('allows at most one in-flight overflow paused-job discovery scan across repeated global polling ticks', async () => {
+  vi.stubEnv('VITE_GLOBAL_POLL_INTERVAL_MS', '1000');
+  vi.stubEnv('VITE_SUPPLEMENT_RESUME_TIMEOUT_MS', '60000');
+  let overflowCalls = 0;
+  let resolveOverflow!: (res: Response) => void;
+  handler = async (url) => {
+    if (url.includes('/api/weaviate/pdf-jobs') && url.includes('status=paused')) {
+      overflowCalls += 1;
+      return await new Promise<Response>((resolve) => {
+        resolveOverflow = resolve;
+      });
+    }
+    if (url.includes('/api/weaviate/pdf-jobs')) {
+      return response({ jobs: [{ job_id: 'job-completed-1', status: 'completed' }], total: 100 });
+    }
+    return standard(url);
+  };
+
+  const view = render(<Owner path="/weaviate/documents" />);
+  await tick();
+  expect(overflowCalls).toBe(1);
+
+  // Three more ticks while the first filtered scan is still pending must NOT pile up duplicate scans.
+  await tick(1000);
+  await tick(1000);
+  await tick(1000);
+  expect(overflowCalls).toBe(1);
+
+  resolveOverflow(response({ jobs: [], total: 0 }));
+  await tick();
+  view.unmount();
+});

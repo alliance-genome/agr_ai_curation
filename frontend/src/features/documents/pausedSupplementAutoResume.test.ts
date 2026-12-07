@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   autoResumePausedSupplementJobs,
   discoverPausedSupplementJobs,
+  getPausedSupplementResumeConflictMessage,
   markVisibleTabReturn,
   resetPausedSupplementAutoResumeState,
   subscribePausedSupplementResumeEvents,
@@ -157,6 +158,7 @@ describe('pausedSupplementAutoResume', () => {
     const job = makePausedJob({ job_id: 'job-dedup' });
     autoResumePausedSupplementJobs([job], { userId: 'user-1' });
     autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+    await Promise.resolve();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     resolveResume(jsonResponse(makeResumedJob('job-dedup')));
@@ -300,6 +302,7 @@ describe('pausedSupplementAutoResume', () => {
       userId: 'user-1',
       signal: callerController.signal,
     });
+    await Promise.resolve();
     expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
 
     callerController.abort();
@@ -441,13 +444,228 @@ describe('pausedSupplementAutoResume', () => {
     expect(discovered.map((job) => job.job_id)).toEqual(['job-old-paused-1', 'job-old-paused-2']);
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
-      '/api/weaviate/pdf-jobs?status=paused&limit=1&offset=0',
+      '/api/weaviate/pdf-jobs?status=paused&window_days=7&limit=1&offset=0',
       expect.objectContaining({ credentials: 'include' }),
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
-      '/api/weaviate/pdf-jobs?status=paused&limit=1&offset=1',
+      '/api/weaviate/pdf-jobs?status=paused&window_days=7&limit=1&offset=1',
       expect.objectContaining({ credentials: 'include' }),
     );
+  });
+
+  it('ignores stale out-of-order snapshots older than an auth_expired re-pause without bypassing backoff', async () => {
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '10000');
+    const fetchMock = vi.fn(async () => jsonResponse(makeResumedJob('job-stale-order')));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const snapshotA = makePausedJob({
+      job_id: 'job-stale-order',
+      updated_at: '2026-12-07T10:00:00Z',
+      metadata: { job_kind: 'supplement_wait', pause_reason: 'auth_expired' },
+    });
+    const snapshotB = makePausedJob({
+      job_id: 'job-stale-order',
+      updated_at: '2026-12-07T10:00:05Z',
+      metadata: { job_kind: 'supplement_wait', pause_reason: 'auth_expired' },
+    });
+
+    // Pause A -> 200 resume.
+    autoResumePausedSupplementJobs([snapshotA], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Worker re-pauses with auth_expired at B -> blocked until tab return.
+    autoResumePausedSupplementJobs([snapshotB], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Late stale snapshot A arrives out of order -> MUST be ignored, not reset B's guard!
+    autoResumePausedSupplementJobs([snapshotA], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Fresh visible return after backoff unlocks retry cleanly.
+    markVisibleTabReturn();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('remembers permanent 409 recovery instructions for views mounted later without issuing another POST', async () => {
+    const recoveryMessage = 'The original selection is unavailable. Cancel this wait and select the files again.';
+    const fetchMock = vi.fn(async () => jsonResponse({ detail: recoveryMessage }, 409));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pausedJob = makePausedJob({ job_id: 'job-remember-409', updated_at: '2026-12-07T10:00:00Z' });
+    autoResumePausedSupplementJobs([pausedJob], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Later mounted view reads the remembered instruction without triggering a second POST.
+    expect(getPausedSupplementResumeConflictMessage(pausedJob)).toBe(recoveryMessage);
+    autoResumePausedSupplementJobs([pausedJob], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // A newer pause snapshot clears the stale conflict message.
+    const newerPause = makePausedJob({ job_id: 'job-remember-409', updated_at: '2026-12-07T12:00:00Z' });
+    expect(getPausedSupplementResumeConflictMessage(newerPause)).toBeNull();
+  });
+
+  it('resolves two contending tabs to a single POST when navigator.locks is unavailable', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(makeResumedJob('job-fallback-race')));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Load two independent coordinator instances with distinct TAB_IDs sharing window.localStorage.
+    let nextUuid = 0;
+    const uuidSpy = vi
+      .spyOn(window.crypto, 'randomUUID')
+      .mockImplementation(() => `00000000-0000-4000-8000-00000000000${++nextUuid}` as `${string}-${string}-${string}-${string}-${string}`);
+
+    vi.resetModules();
+    const tab1 = await import('./pausedSupplementAutoResume');
+    vi.resetModules();
+    const tab2 = await import('./pausedSupplementAutoResume');
+
+    const job = makePausedJob({ job_id: 'job-fallback-race', updated_at: '2026-12-07T10:00:00Z' });
+    const originalGetItem = Storage.prototype.getItem;
+    let tab1LeaseReads = 0;
+    let interleaved = false;
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+      const value = originalGetItem.call(this, key);
+      if (key.includes('job-fallback-race')) {
+        tab1LeaseReads += 1;
+        // Interleave Tab 2 right on Tab 1's final pre-write read inside runSingleJobResume
+        // so both tabs pass hasActiveRemoteLease and write their own localStorage lease.
+        if (!interleaved && tab1LeaseReads === 2) {
+          interleaved = true;
+          tab2.autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+        }
+      }
+      return value;
+    });
+
+    try {
+      tab1.autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(interleaved).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      getItemSpy.mockRestore();
+      uuidSpy.mockRestore();
+      tab1.resetPausedSupplementAutoResumeState();
+      tab2.resetPausedSupplementAutoResumeState();
+    }
+  });
+
+  it('falls back cleanly when navigator.locks.request rejects', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(makeResumedJob('job-lock-reject')));
+    vi.stubGlobal('fetch', fetchMock);
+    const originalLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: {
+        request: () => Promise.reject(new DOMException('Locks blocked', 'SecurityError')),
+      },
+    });
+
+    try {
+      autoResumePausedSupplementJobs([makePausedJob({ job_id: 'job-lock-reject' })], {
+        userId: 'user-1',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
+    }
+  });
+
+  it('isolates in-flight resume completions after resetPausedSupplementAutoResumeState (logout / user switch)', async () => {
+    let resolveFetch!: (response: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const events: string[] = [];
+    const unsubscribe = subscribePausedSupplementResumeEvents((event) => {
+      events.push(event.type);
+    });
+
+    try {
+      const job = makePausedJob({ job_id: 'job-reset-race' });
+      autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Logout/reset fires right before the stale HTTP response resolves.
+      resetPausedSupplementAutoResumeState();
+      resolveFetch(jsonResponse(makeResumedJob('job-reset-race')));
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Stale completion must NOT notify subscribers or poison state for the next user.
+      expect(events).toEqual([]);
+      autoResumePausedSupplementJobs([job], { userId: 'user-2' });
+      await Promise.resolve();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('restores deferred 503 import_disabled retries after tab hide and visible return', async () => {
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '5000');
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_MAX_MS', '10000');
+
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({ detail: { error: 'document_source_import_disabled' } }, 503);
+      }
+      return jsonResponse(makeResumedJob('job-disabled-return'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const job = makePausedJob({ job_id: 'job-disabled-return' });
+    autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Hide the tab while cooldown is active (clears scheduled timer).
+    setVisibility('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Return visible before cooldown ends -> timer is restored and fires when cooldown finishes.
+    setVisibility('visible');
+    markVisibleTabReturn();
+    await vi.advanceTimersByTimeAsync(5999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts stalled discoverPausedSupplementJobs requests at VITE_GLOBAL_POLL_TIMEOUT_MS', async () => {
+    vi.stubEnv('VITE_GLOBAL_POLL_TIMEOUT_MS', '4000');
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const promise = discoverPausedSupplementJobs({ pageSize: 10 });
+    await vi.advanceTimersByTimeAsync(4000);
+    await expect(promise).resolves.toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

@@ -21,6 +21,7 @@ import {
 import { ExpandLess, ExpandMore, FileOpen } from '@mui/icons-material';
 import PreparedReviewAndCurateButton from '@/features/curation/components/PreparedReviewAndCurateButton';
 import { PDF_JOB_WINDOW_DAYS } from '@/features/documents/documentIntakeConfig';
+import { getPausedSupplementResumeConflictMessage } from '@/features/documents/pausedSupplementAutoResume';
 import { isSupplementAddJob } from '@/features/documents/pdfTerminalNotifications';
 import {
   getJobSupplementProgress,
@@ -293,7 +294,9 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
           {pagedJobs.map((job) => {
             const progress = Math.max(0, Math.min(100, job.progress_percentage ?? 0));
             const isPaused = job.status === 'paused';
-            const conflictInstruction = isPaused ? resumeConflictMessages?.[job.job_id]?.trim() : undefined;
+            const conflictInstruction = isPaused
+              ? (resumeConflictMessages?.[job.job_id]?.trim() || getPausedSupplementResumeConflictMessage(job) || undefined)
+              : undefined;
             const message = isPaused
               ? (conflictInstruction || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT)
               : (job.error_message || job.message || 'Processing...');

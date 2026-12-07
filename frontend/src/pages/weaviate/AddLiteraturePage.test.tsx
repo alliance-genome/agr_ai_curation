@@ -1,6 +1,6 @@
 import { act } from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { fireEvent, screen, within } from '../../test/test-utils';
+import { fireEvent, screen, waitFor, within } from '../../test/test-utils';
 import { render, userEvent } from '../../test/test-utils';
 import fileListingFixture from '@/test/fixtures/supplements/file_listing.json';
 import { uploadPdfDocument } from '@/features/documents/pdfUploadFlow';
@@ -1997,6 +1997,115 @@ describe('AddLiteraturePage', () => {
         ),
       ).toBeInTheDocument();
       vi.unstubAllEnvs();
+    });
+
+    it('discovers older paused jobs on visible return after a hidden initial load and ignores late history responses after unmount', async () => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      const olderPausedJob = {
+        job_id: 'job-older-paused-page2',
+        document_id: 'doc-older-paused',
+        filename: 'older-paused.pdf',
+        status: 'paused',
+        current_stage: 'waiting_for_supplements',
+        progress_percentage: 20,
+        message: 'Sign in to resume waiting for supplements.',
+        cancel_requested: false,
+        error_message: null,
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+          pause_reason: 'auth_expired',
+        },
+        created_at: '2026-12-07T08:00:00Z',
+        updated_at: '2026-12-07T09:00:00Z',
+        completed_at: null,
+      };
+      const resumedOlderJob = {
+        ...olderPausedJob,
+        status: 'pending',
+        message: 'Resuming supplement wait',
+        updated_at: '2026-12-07T10:05:00Z',
+      };
+
+      let filteredDiscoveryCalls = 0;
+      let resumeOlderCalls = 0;
+      let releaseSecondHistory: ((res: Response) => void) | null = null;
+      let historyCalls = 0;
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return okJson(defaultProviderConfiguration);
+        }
+        if (url.includes('/api/weaviate/pdf-jobs') && url.includes('status=paused')) {
+          filteredDiscoveryCalls += 1;
+          return okJson({ jobs: [olderPausedJob], total: 1, limit: 50, offset: 0 });
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-older-paused-page2/resume') && init?.method === 'POST') {
+          resumeOlderCalls += 1;
+          return okJson(resumedOlderJob);
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          historyCalls += 1;
+          if (historyCalls === 2) {
+            return await new Promise<Response>((resolve) => {
+              releaseSecondHistory = resolve;
+            });
+          }
+          return okJson({
+            jobs: [
+              {
+                ...olderPausedJob,
+                job_id: 'job-completed-newest',
+                document_id: 'doc-newest',
+                filename: 'newest.pdf',
+                status: 'completed',
+                current_stage: 'completed',
+                progress_percentage: 100,
+              },
+            ],
+            total: 100,
+            limit: 50,
+            offset: 0,
+          });
+        }
+        return okJson(defaultImportResponse);
+      }));
+
+      const view = render(<AddLiteraturePage />);
+      await waitFor(() => {
+        expect(historyCalls).toBe(1);
+      });
+      // Initial hidden load must NOT call filtered discovery or resume.
+      expect(filteredDiscoveryCalls).toBe(0);
+      expect(resumeOlderCalls).toBe(0);
+
+      // Returning visible triggers filtered discovery and resumes the older paused job on page 2.
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => {
+        expect(filteredDiscoveryCalls).toBe(1);
+        expect(resumeOlderCalls).toBe(1);
+      });
+      view.unmount();
+
+      // Mount a second instance whose initial history fetch resolves AFTER unmount:
+      // the late response must NOT kick off filtered discovery or call resume without a signal.
+      const secondView = render(<AddLiteraturePage />);
+      await waitFor(() => {
+        expect(historyCalls).toBe(2);
+        expect(releaseSecondHistory).not.toBeNull();
+      });
+      secondView.unmount();
+      releaseSecondHistory!(okJson({
+        jobs: [{ ...olderPausedJob, job_id: 'job-completed-after-unmount', status: 'completed' }],
+        total: 100,
+        limit: 50,
+        offset: 0,
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(filteredDiscoveryCalls).toBe(1);
+      expect(resumeOlderCalls).toBe(1);
     });
   });
 });

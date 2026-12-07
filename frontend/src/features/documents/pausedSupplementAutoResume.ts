@@ -1,5 +1,6 @@
 import {
   PDF_JOB_LIMIT,
+  PDF_JOB_WINDOW_DAYS,
   getSupplementResumeLeaseMs,
   getSupplementResumeRetryInitialMs,
   getSupplementResumeRetryMaxMs,
@@ -64,6 +65,8 @@ interface JobResumeState {
   awaitingTabReturn: boolean;
   /** True after this tab resumed the job until the user leaves/returns to a visible tab. */
   resumedWithoutTabReturn: boolean;
+  /** Remembered backend recovery instruction when POST /resume returns 409 conflict. */
+  conflictMessage?: string;
 }
 
 interface CrossTabLease {
@@ -96,6 +99,7 @@ let importDisabledUntilMs = 0;
 let activeUserId: string | null = null;
 let sharedChannel: BroadcastChannel | null = null;
 let hiddenCleanupAttached = false;
+let resetGeneration = 0;
 
 function isDocumentVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState !== 'hidden';
@@ -103,6 +107,29 @@ function isDocumentVisible(): boolean {
 
 function getSnapshotKey(job: PausedSupplementCandidate): string {
   return typeof job.updated_at === 'string' ? job.updated_at : '';
+}
+
+function parseSnapshotTimeMs(snapshotKey: string): number | null {
+  if (!snapshotKey) {
+    return null;
+  }
+  const parsed = Date.parse(snapshotKey);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isOlderOrLessSpecificSnapshot(
+  incomingSnapshotKey: string,
+  existingSnapshotKey: string,
+): boolean {
+  if (!existingSnapshotKey) {
+    return false;
+  }
+  if (!incomingSnapshotKey) {
+    return true;
+  }
+  const incomingMs = parseSnapshotTimeMs(incomingSnapshotKey);
+  const existingMs = parseSnapshotTimeMs(existingSnapshotKey);
+  return incomingMs !== null && existingMs !== null && incomingMs < existingMs;
 }
 
 function getNavigatorLocks(): NavigatorLocksLike | null {
@@ -199,6 +226,10 @@ function ensureChannel(): BroadcastChannel | null {
         && typeof data.job.job_id === 'string'
         && typeof data.snapshotKey === 'string'
       ) {
+        const existing = stateByJobId.get(data.job.job_id);
+        if (existing && isOlderOrLessSpecificSnapshot(data.snapshotKey, existing.snapshotKey)) {
+          return;
+        }
         const leaseMs = getSupplementResumeLeaseMs();
         remoteLeasesByJobId.delete(data.job.job_id);
         clearPendingRetryEntry(data.job.job_id);
@@ -218,6 +249,11 @@ function ensureChannel(): BroadcastChannel | null {
         && typeof data.jobId === 'string'
         && typeof data.snapshotKey === 'string'
       ) {
+        const existing = stateByJobId.get(data.jobId);
+        if (existing && isOlderOrLessSpecificSnapshot(data.snapshotKey, existing.snapshotKey)) {
+          return;
+        }
+        const message = typeof data.message === 'string' ? data.message.trim() : '';
         remoteLeasesByJobId.delete(data.jobId);
         clearPendingRetryEntry(data.jobId);
         stateByJobId.set(data.jobId, {
@@ -227,11 +263,12 @@ function ensureChannel(): BroadcastChannel | null {
           attempts: 0,
           awaitingTabReturn: false,
           resumedWithoutTabReturn: false,
+          conflictMessage: message || undefined,
         });
         notifyListeners({
           type: 'conflict',
           jobId: data.jobId,
-          message: typeof data.message === 'string' ? data.message : '',
+          message,
         });
         return;
       }
@@ -283,12 +320,21 @@ function readStorageLease(jobId: string): CrossTabLease | null {
   return null;
 }
 
-function writeStorageLease(jobId: string, lease: CrossTabLease): void {
+function writeStorageLease(jobId: string, lease: CrossTabLease): boolean {
   try {
     window.localStorage.setItem(`${RESUME_LEASE_PREFIX}${jobId}`, JSON.stringify(lease));
+    return true;
   } catch {
     // Ignore unavailable or restricted localStorage.
+    return false;
   }
+}
+
+function yieldFallbackLeaseSettle(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return Promise.resolve();
 }
 
 function clearOwnStorageLease(jobId: string): void {
@@ -398,6 +444,10 @@ function evaluateJobEligibility(
   }
 
   if (existing.snapshotKey !== snapshotKey) {
+    // Ignore stale out-of-order snapshots older than the state we already processed.
+    if (isOlderOrLessSpecificSnapshot(snapshotKey, existing.snapshotKey)) {
+      return { kind: 'skip' };
+    }
     // If this tab just resumed the job and the worker immediately paused again with
     // `auth_expired` before the user left/returned, gate further retries on a fresh
     // tab return plus backoff instead of looping with the same expired provider token.
@@ -449,13 +499,39 @@ export interface AutoResumePausedJobsOptions {
 }
 
 /**
+ * Return any remembered permanent 409 recovery instruction for a paused job snapshot so views
+ * mounted after global polling already reconciled the conflict can display it without another POST.
+ */
+export function getPausedSupplementResumeConflictMessage(
+  job: PausedSupplementCandidate | null | undefined,
+): string | null {
+  if (!job || !isPausedSupplementWaitJob(job)) {
+    return null;
+  }
+  const existing = stateByJobId.get(job.job_id);
+  if (!existing || existing.outcome !== 'conflict' || !existing.conflictMessage) {
+    return null;
+  }
+  const snapshotKey = getSnapshotKey(job);
+  if (
+    existing.snapshotKey === snapshotKey
+    || isOlderOrLessSpecificSnapshot(snapshotKey, existing.snapshotKey)
+  ) {
+    return existing.conflictMessage;
+  }
+  return null;
+}
+
+/**
  * Paginate `GET /api/weaviate/pdf-jobs?status=paused` without triggering global 401
  * redirects so paused waits older than page one of unfiltered job history are still found.
  */
 export async function discoverPausedSupplementJobs(
-  options?: { signal?: AbortSignal; pageSize?: number },
+  options?: { signal?: AbortSignal; pageSize?: number; windowDays?: number },
 ): Promise<PdfProcessingJob[]> {
   const pageSize = options?.pageSize ?? PDF_JOB_LIMIT;
+  const windowDays = options?.windowDays ?? PDF_JOB_WINDOW_DAYS;
+  const timeoutMs = getSupplementResumeTimeoutMs();
   const paused: PdfProcessingJob[] = [];
   let offset = 0;
   let hasMore = true;
@@ -466,26 +542,44 @@ export async function discoverPausedSupplementJobs(
     }
     const query = new URLSearchParams({
       status: 'paused',
+      window_days: String(windowDays),
       limit: String(pageSize),
       offset: String(offset),
     });
-    const response = await fetch(`/api/weaviate/pdf-jobs?${query.toString()}`, {
-      credentials: 'include',
-      signal: options?.signal,
-    });
-    if (!response.ok) {
-      return paused;
-    }
-    const payload = (await response.json()) as Partial<PdfJobListResponse> | null;
-    const pageJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
-    for (const job of pageJobs) {
-      if (isPausedSupplementWaitJob(job)) {
-        paused.push(job);
+    const pageController = new AbortController();
+    const timeoutId = setTimeout(() => {
+      pageController.abort();
+    }, timeoutMs);
+    const handleCallerAbort = () => {
+      clearTimeout(timeoutId);
+      pageController.abort();
+    };
+    options?.signal?.addEventListener('abort', handleCallerAbort, { once: true });
+
+    try {
+      const response = await fetch(`/api/weaviate/pdf-jobs?${query.toString()}`, {
+        credentials: 'include',
+        signal: pageController.signal,
+      });
+      if (!response.ok) {
+        return paused;
       }
+      const payload = (await response.json()) as Partial<PdfJobListResponse> | null;
+      const pageJobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
+      for (const job of pageJobs) {
+        if (isPausedSupplementWaitJob(job)) {
+          paused.push(job);
+        }
+      }
+      offset += pageJobs.length;
+      const total = typeof payload?.total === 'number' ? payload.total : pageJobs.length;
+      hasMore = pageJobs.length > 0 && offset < total;
+    } catch {
+      return options?.signal?.aborted ? [] : paused;
+    } finally {
+      clearTimeout(timeoutId);
+      options?.signal?.removeEventListener('abort', handleCallerAbort);
     }
-    offset += pageJobs.length;
-    const total = typeof payload?.total === 'number' ? payload.total : pageJobs.length;
-    hasMore = pageJobs.length > 0 && offset < total;
   }
 
   return paused;
@@ -500,7 +594,7 @@ export function markVisibleTabReturn(): void {
     return;
   }
   const now = Date.now();
-  for (const [jobId, state] of stateByJobId.entries()) {
+  for (const [jobId, state] of Array.from(stateByJobId.entries())) {
     if (state.outcome === 'resumed' && state.resumedWithoutTabReturn) {
       state.resumedWithoutTabReturn = false;
     }
@@ -518,6 +612,20 @@ export function markVisibleTabReturn(): void {
       } else {
         scheduleRetryAt(pending.job, state.retryAfterMs, pending.options);
       }
+    }
+  }
+
+  // Also restore pending retries that were deferred by global import_disabled (503) backoff
+  // without creating a per-job stateByJobId entry.
+  for (const [jobId, pending] of Array.from(pendingRetryEntries.entries())) {
+    if (stateByJobId.has(jobId) || pending.options?.signal?.aborted) {
+      continue;
+    }
+    if (now >= importDisabledUntilMs) {
+      clearScheduledRetry(jobId);
+      autoResumePausedSupplementJobs([pending.job], pending.options);
+    } else {
+      scheduleRetryAt(pending.job, importDisabledUntilMs, pending.options);
     }
   }
 }
@@ -539,10 +647,17 @@ export function subscribePausedSupplementResumeEvents(
 async function runSingleJobResume(
   job: PausedSupplementCandidate,
   snapshotKey: string,
-  options?: AutoResumePausedJobsOptions,
+  options: AutoResumePausedJobsOptions | undefined,
+  generation: number,
+  holdsExclusiveLock: boolean,
 ): Promise<void> {
   const jobId = job.job_id;
-  if (inFlightControllers.has(jobId) || !isDocumentVisible() || options?.signal?.aborted) {
+  if (
+    generation !== resetGeneration
+    || inFlightControllers.has(jobId)
+    || !isDocumentVisible()
+    || options?.signal?.aborted
+  ) {
     return;
   }
   const now = Date.now();
@@ -557,30 +672,75 @@ async function runSingleJobResume(
   clearScheduledRetry(jobId);
 
   const leaseExpiresAt = now + leaseMs;
-  writeStorageLease(jobId, { tabId: TAB_ID, snapshotKey, expiresAt: leaseExpiresAt });
-  postBroadcast({
-    type: 'attempting',
-    jobId,
+  const wroteStorageLease = writeStorageLease(jobId, {
+    tabId: TAB_ID,
     snapshotKey,
     expiresAt: leaseExpiresAt,
-    senderId: TAB_ID,
   });
 
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const handleCallerAbort = () => {
-    clearTimeout(timeoutId);
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+      timeoutId = undefined;
+    }
     controller.abort();
   };
   options?.signal?.addEventListener('abort', handleCallerAbort, { once: true });
 
   try {
+    if (!holdsExclusiveLock && wroteStorageLease) {
+      // When navigator.locks is unavailable, verify our localStorage claim survived one
+      // macrotask so two tabs interleaving between getItem and setItem pick a single winner.
+      await yieldFallbackLeaseSettle(controller.signal);
+      if (
+        generation !== resetGeneration
+        || controller.signal.aborted
+        || options?.signal?.aborted
+        || !isDocumentVisible()
+      ) {
+        return;
+      }
+      const settledLease = readStorageLease(jobId);
+      if (
+        settledLease !== null
+        && settledLease.tabId !== TAB_ID
+        && settledLease.snapshotKey === snapshotKey
+        && settledLease.expiresAt > Date.now()
+      ) {
+        return;
+      }
+    }
+
+    if (
+      generation !== resetGeneration
+      || controller.signal.aborted
+      || options?.signal?.aborted
+      || !isDocumentVisible()
+    ) {
+      return;
+    }
+
+    postBroadcast({
+      type: 'attempting',
+      jobId,
+      snapshotKey,
+      expiresAt: leaseExpiresAt,
+      senderId: TAB_ID,
+    });
+
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
     const result = await resumePdfJob(jobId, { signal: controller.signal });
-    if (options?.signal?.aborted) {
+    if (
+      generation !== resetGeneration
+      || controller.signal.aborted
+      || options?.signal?.aborted
+    ) {
       return;
     }
     const finishedAt = Date.now();
@@ -608,6 +768,7 @@ async function runSingleJobResume(
     }
 
     if (result.kind === 'conflict') {
+      const conflictMessage = result.message.trim();
       clearPendingRetryEntry(jobId);
       stateByJobId.set(jobId, {
         snapshotKey,
@@ -616,16 +777,17 @@ async function runSingleJobResume(
         attempts: 0,
         awaitingTabReturn: false,
         resumedWithoutTabReturn: false,
+        conflictMessage: conflictMessage || undefined,
       });
       postBroadcast({
         type: 'conflict',
         jobId,
         snapshotKey,
-        message: result.message,
+        message: conflictMessage,
         senderId: TAB_ID,
       });
-      options?.onConflict?.(jobId, result.message);
-      notifyListeners({ type: 'conflict', jobId, message: result.message });
+      options?.onConflict?.(jobId, conflictMessage);
+      notifyListeners({ type: 'conflict', jobId, message: conflictMessage });
       return;
     }
 
@@ -686,7 +848,11 @@ async function runSingleJobResume(
     });
     scheduleRetryAt(job, retryAtMs, options);
   } catch (error) {
-    if (options?.signal?.aborted) {
+    if (
+      generation !== resetGeneration
+      || options?.signal?.aborted
+      || (!timedOut && controller.signal.aborted)
+    ) {
       return;
     }
     const isAbortError =
@@ -708,7 +874,9 @@ async function runSingleJobResume(
       scheduleRetryAt(job, retryAtMs, options);
     }
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
     options?.signal?.removeEventListener('abort', handleCallerAbort);
     if (inFlightControllers.get(jobId) === controller) {
       inFlightControllers.delete(jobId);
@@ -748,6 +916,7 @@ export function autoResumePausedSupplementJobs(
   ensureChannel();
   const now = Date.now();
   const locks = getNavigatorLocks();
+  const generation = resetGeneration;
 
   for (const job of pausedJobs) {
     const jobId = job.job_id;
@@ -755,7 +924,11 @@ export function autoResumePausedSupplementJobs(
     const decision = evaluateJobEligibility(job, snapshotKey, now);
     if (decision.kind === 'skip') {
       const existing = stateByJobId.get(jobId);
-      if (existing?.outcome === 'unauthorized' && existing.awaitingTabReturn) {
+      if (
+        existing?.outcome === 'unauthorized'
+        && existing.awaitingTabReturn
+        && existing.snapshotKey === snapshotKey
+      ) {
         recordPendingRetryEntry(job, options);
       }
       continue;
@@ -766,24 +939,31 @@ export function autoResumePausedSupplementJobs(
     }
 
     if (locks) {
-      void locks.request(
-        `${RESUME_LOCK_PREFIX}${jobId}`,
-        { mode: 'exclusive', ifAvailable: true },
-        async (lock) => {
-          if (!lock) {
-            return;
+      void locks
+        .request(
+          `${RESUME_LOCK_PREFIX}${jobId}`,
+          { mode: 'exclusive', ifAvailable: true },
+          async (lock) => {
+            if (!lock || generation !== resetGeneration) {
+              return;
+            }
+            await runSingleJobResume(job, snapshotKey, options, generation, true);
+          },
+        )
+        .catch(() => {
+          if (generation === resetGeneration && !options?.signal?.aborted) {
+            void runSingleJobResume(job, snapshotKey, options, generation, false);
           }
-          await runSingleJobResume(job, snapshotKey, options);
-        },
-      );
+        });
     } else {
-      void runSingleJobResume(job, snapshotKey, options);
+      void runSingleJobResume(job, snapshotKey, options, generation, false);
     }
   }
 }
 
 /** Abort any in-flight auto-resume requests and clear in-memory backoff state (logout / tests). */
 export function resetPausedSupplementAutoResumeState(): void {
+  resetGeneration += 1;
   for (const [jobId, controller] of inFlightControllers.entries()) {
     controller.abort();
     clearOwnStorageLease(jobId);

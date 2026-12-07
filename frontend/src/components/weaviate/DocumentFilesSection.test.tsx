@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -5888,6 +5888,100 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
       expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
     })
     resetPausedSupplementAutoResumeState()
+  })
+
+  it('does not abort an in-flight POST /resume when a status poll returns the same paused snapshot', async () => {
+    localStorage.clear()
+    resetPausedSupplementAutoResumeState()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+
+    const mainPdfFile = singleMainPdfFile()
+    const pausedUploadJob = makeJob({
+      job_id: 'job-slow-resume-poll',
+      status: 'paused',
+      current_stage: 'waiting_for_supplements',
+      message: 'Sign in to resume waiting for supplements.',
+      updated_at: '2026-12-07T10:00:00Z',
+      metadata: {
+        job_kind: 'supplement_add',
+        pause_reason: 'auth_expired',
+        supplements: [
+          {
+            provider_file_id: 'upload-supp-1',
+            display_name: 'Uploaded_S1.pdf',
+            state: 'waiting',
+            reason_code: null,
+          },
+        ],
+      },
+    })
+    const resumedUploadJob = makeJob({
+      ...pausedUploadJob,
+      status: 'pending',
+      message: 'Resuming supplement wait',
+      updated_at: '2026-12-07T10:01:00Z',
+    })
+
+    let resumeSignalAborted = false
+    let resolveResume!: (response: Response) => void
+    let pollCalls = 0
+    const onResumeJob = vi.fn((_jobId: string, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => {
+        resumeSignalAborted = true
+      })
+      return new Promise<Response>((resolve) => {
+        resolveResume = resolve
+      })
+    })
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () =>
+        jsonResponse({
+          jobs: [pausedUploadJob],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        }),
+      onFetchJob: () => {
+        pollCalls += 1
+        // Return a fresh object clone with the identical paused snapshot on every poll.
+        return jsonResponse({ ...pausedUploadJob })
+      },
+      onResumeJob,
+    })
+
+    // Use a fast poll interval + override fallback interval check isn't needed if poll fires once on mount?
+    // Wait: UploadedSupplementJobTracker polls at effectivePollDelayMs = max(pollIntervalMs, 5000ms) on paused.
+    // Verify with fake timers? Actually renderSection uses userEvent/real timers, so wait for onFetchJob via short fake timers!
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      renderSection({ providerLabel: null, pollIntervalMs: 500 })
+
+      await waitFor(() => {
+        expect(onResumeJob).toHaveBeenCalledTimes(1)
+      })
+
+      // Advance past the 5s gentle paused poll so GET /pdf-jobs/{id} returns a fresh identical paused object.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5200)
+      })
+      await waitFor(() => {
+        expect(pollCalls).toBeGreaterThanOrEqual(1)
+      })
+
+      // The in-flight POST /resume MUST still be alive (never aborted or duplicated by the poll).
+      expect(resumeSignalAborted).toBe(false)
+      expect(onResumeJob).toHaveBeenCalledTimes(1)
+
+      resolveResume(jsonResponse(resumedUploadJob))
+      await waitFor(() => {
+        expect(screen.getByText('Resuming supplement wait')).toBeInTheDocument()
+      })
+    } finally {
+      vi.useRealTimers()
+      resetPausedSupplementAutoResumeState()
+    }
   })
 })
 

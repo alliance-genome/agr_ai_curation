@@ -44,6 +44,7 @@ import {
   type PaperSourceListedFile,
 } from '@/features/documents/paperSourceFiles'
 import {
+  getJobPauseReason,
   hasLeftOutSupplements,
   isActivelyWaitingForSupplementsJob,
   isPausedSupplementWaitJob,
@@ -52,6 +53,7 @@ import {
 } from '@/features/documents/supplementProgress'
 import {
   autoResumePausedSupplementJobs,
+  getPausedSupplementResumeConflictMessage,
   markVisibleTabReturn,
   subscribePausedSupplementResumeEvents,
 } from '@/features/documents/pausedSupplementAutoResume'
@@ -1050,9 +1052,16 @@ function UploadedSupplementJobTracker({
     }
   }, [acceptedUploadJob, documentId, open, pollRetryCount])
 
+  const trackedJobRef = useRef<PdfProcessingJob | null>(trackedJob)
+  trackedJobRef.current = trackedJob
+
   const trackedJobId = trackedJob?.job_id ?? null
   const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
   const isTrackedJobPaused = trackedJob !== null && trackedJob.status === 'paused'
+  const isTrackedJobPausedSupplementWait = trackedJob !== null && isPausedSupplementWaitJob(trackedJob)
+  const trackedJobUpdatedAt = trackedJob?.updated_at ?? null
+  const trackedJobKind = typeof trackedJob?.metadata?.job_kind === 'string' ? trackedJob.metadata.job_kind : null
+  const trackedJobPauseReason = trackedJob ? getJobPauseReason(trackedJob) : null
 
   useEffect(() => {
     setCancellingJob(false)
@@ -1061,11 +1070,11 @@ function UploadedSupplementJobTracker({
   }, [documentId, open, trackedJobId])
 
   useEffect(() => {
-    if (!open || !trackedJob || !isPausedSupplementWaitJob(trackedJob)) {
+    if (!open || !trackedJobId || !isTrackedJobPausedSupplementWait) {
       return
     }
     const targetDocumentId = documentId
-    const targetJobId = trackedJob.job_id
+    const targetJobId = trackedJobId
     const controller = new AbortController()
 
     const applyResumed = (resumedJob: PdfProcessingJob) => {
@@ -1114,7 +1123,11 @@ function UploadedSupplementJobTracker({
     }
 
     const runAutoResume = () => {
-      autoResumePausedSupplementJobs([trackedJob], {
+      const currentJob = trackedJobRef.current
+      if (!currentJob || currentJob.job_id !== targetJobId || !isPausedSupplementWaitJob(currentJob)) {
+        return
+      }
+      autoResumePausedSupplementJobs([currentJob], {
         signal: controller.signal,
       })
     }
@@ -1144,7 +1157,15 @@ function UploadedSupplementJobTracker({
       document.removeEventListener('visibilitychange', handleVisibleReturn)
       window.removeEventListener('focus', handleVisibleReturn)
     }
-  }, [documentId, open, trackedJob])
+  }, [
+    documentId,
+    isTrackedJobPausedSupplementWait,
+    open,
+    trackedJobId,
+    trackedJobKind,
+    trackedJobPauseReason,
+    trackedJobUpdatedAt,
+  ])
 
   const effectivePollDelayMs = isTrackedJobPaused
     ? Math.max(pollIntervalMs, PDF_JOB_FALLBACK_POLL_INTERVAL_MS)
@@ -1307,7 +1328,9 @@ function UploadedSupplementJobTracker({
               <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
                 <Chip size="small" label={PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL} color="warning" />
                 <Typography variant="body2">
-                  {resumeConflictMessage || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
+                  {resumeConflictMessage
+                    || getPausedSupplementResumeConflictMessage(trackedJob)
+                    || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
                 </Typography>
               </Stack>
             </Alert>
@@ -1645,9 +1668,15 @@ function ProviderFilesPart({
   }, [acceptedUploadJob, documentId, open])
 
   const trackedJob = trackedJobState?.job ?? null
+  const trackedJobRef = useRef<PdfProcessingJob | null>(trackedJob)
+  trackedJobRef.current = trackedJob
   const trackedJobId = trackedJob?.job_id ?? null
   const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
   const isTrackedJobPaused = trackedJob !== null && trackedJob.status === 'paused'
+  const isTrackedJobPausedSupplementWait = trackedJob !== null && isPausedSupplementWaitJob(trackedJob)
+  const trackedJobUpdatedAt = trackedJob?.updated_at ?? null
+  const trackedJobKind = typeof trackedJob?.metadata?.job_kind === 'string' ? trackedJob.metadata.job_kind : null
+  const trackedJobPauseReason = trackedJob ? getJobPauseReason(trackedJob) : null
 
   useEffect(() => {
     setCancellingJob(false)
@@ -1656,11 +1685,11 @@ function ProviderFilesPart({
   }, [documentId, open, trackedJobId])
 
   useEffect(() => {
-    if (!open || !trackedJob || !isPausedSupplementWaitJob(trackedJob)) {
+    if (!open || !trackedJobId || !isTrackedJobPausedSupplementWait) {
       return
     }
     const targetDocumentId = documentId
-    const targetJobId = trackedJob.job_id
+    const targetJobId = trackedJobId
     const controller = new AbortController()
 
     const applyResumed = (resumedJob: PdfProcessingJob) => {
@@ -1715,7 +1744,11 @@ function ProviderFilesPart({
     }
 
     const runAutoResume = () => {
-      autoResumePausedSupplementJobs([trackedJob], {
+      const currentJob = trackedJobRef.current
+      if (!currentJob || currentJob.job_id !== targetJobId || !isPausedSupplementWaitJob(currentJob)) {
+        return
+      }
+      autoResumePausedSupplementJobs([currentJob], {
         signal: controller.signal,
       })
     }
@@ -1745,7 +1778,15 @@ function ProviderFilesPart({
       document.removeEventListener('visibilitychange', handleVisibleReturn)
       window.removeEventListener('focus', handleVisibleReturn)
     }
-  }, [documentId, open, trackedJob])
+  }, [
+    documentId,
+    isTrackedJobPausedSupplementWait,
+    open,
+    trackedJobId,
+    trackedJobKind,
+    trackedJobPauseReason,
+    trackedJobUpdatedAt,
+  ])
 
   const effectivePollDelayMs = isTrackedJobPaused
     ? Math.max(pollIntervalMs, PDF_JOB_FALLBACK_POLL_INTERVAL_MS)
@@ -2213,7 +2254,9 @@ function ProviderFilesPart({
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
         <Chip size="small" label={PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL} color="warning" />
         <Typography variant="body2">
-          {resumeConflictMessage || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
+          {resumeConflictMessage
+            || getPausedSupplementResumeConflictMessage(trackedJob)
+            || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
         </Typography>
       </Stack>
     </Alert>

@@ -573,6 +573,7 @@ const AddLiteraturePage: React.FC = () => {
   const jobsPollingRef = React.useRef<number | null>(null);
   const latestJobsRef = React.useRef<PdfProcessingJob[]>([]);
   const resumeAbortControllerRef = React.useRef<AbortController | null>(null);
+  const overflowScanInFlightRef = React.useRef(false);
   const seenTerminalNotificationsRef = React.useRef<Set<string>>(new Set());
   const seededTerminalNotificationsRef = React.useRef(false);
   const isWorking = pendingAction !== null;
@@ -928,7 +929,33 @@ const AddLiteraturePage: React.FC = () => {
     [notifyTerminalJobTransitions],
   );
 
+  const runOverflowPausedDiscovery = React.useCallback((ownerSignal: AbortSignal | undefined) => {
+    if (
+      !ownerSignal
+      || ownerSignal.aborted
+      || document.visibilityState === 'hidden'
+      || overflowScanInFlightRef.current
+    ) {
+      return;
+    }
+    overflowScanInFlightRef.current = true;
+    void discoverPausedSupplementJobs({ signal: ownerSignal })
+      .then((allPaused) => {
+        if (ownerSignal.aborted || document.visibilityState === 'hidden' || allPaused.length === 0) {
+          return;
+        }
+        autoResumePausedSupplementJobs(allPaused, { signal: ownerSignal });
+      })
+      .catch(() => {
+        // Best-effort overflow paused-job discovery.
+      })
+      .finally(() => {
+        overflowScanInFlightRef.current = false;
+      });
+  }, []);
+
   const refreshJobs = React.useCallback(async (silent = false) => {
+    const ownerSignal = resumeAbortControllerRef.current?.signal;
     if (!silent) {
       setJobsLoading(true);
     }
@@ -939,38 +966,33 @@ const AddLiteraturePage: React.FC = () => {
         limit: PDF_JOB_LIMIT,
         offset: 0,
       });
+      if (ownerSignal?.aborted) {
+        return;
+      }
       applyJobsUpdate(payload.jobs);
       const hasMoreHistoryPages =
         (typeof payload.total === 'number' && payload.total > payload.jobs.length)
         || payload.jobs.length >= PDF_JOB_LIMIT;
       if (hasMoreHistoryPages && document.visibilityState !== 'hidden') {
-        void discoverPausedSupplementJobs({
-          signal: resumeAbortControllerRef.current?.signal,
-        })
-          .then((allPaused) => {
-            if (allPaused.length > 0) {
-              autoResumePausedSupplementJobs(allPaused, {
-                signal: resumeAbortControllerRef.current?.signal,
-              });
-            }
-          })
-          .catch(() => {
-            // Best-effort overflow paused-job discovery.
-          });
+        runOverflowPausedDiscovery(ownerSignal ?? resumeAbortControllerRef.current?.signal);
       }
     } catch (error) {
       console.error('Error fetching PDF jobs:', error);
     } finally {
-      if (!silent) {
+      if (!silent && !ownerSignal?.aborted) {
         setJobsLoading(false);
       }
     }
-  }, [applyJobsUpdate]);
+  }, [applyJobsUpdate, runOverflowPausedDiscovery]);
 
   const triggerPausedAutoResume = React.useCallback(
     (candidateJobs: PdfProcessingJob[]) => {
+      const ownerSignal = resumeAbortControllerRef.current?.signal;
+      if (ownerSignal?.aborted) {
+        return;
+      }
       autoResumePausedSupplementJobs(candidateJobs, {
-        signal: resumeAbortControllerRef.current?.signal,
+        signal: ownerSignal,
       });
     },
     [],
@@ -1000,6 +1022,7 @@ const AddLiteraturePage: React.FC = () => {
       if (latestJobsRef.current.length > 0) {
         triggerPausedAutoResume(latestJobsRef.current);
       }
+      runOverflowPausedDiscovery(controller.signal);
     };
     document.addEventListener('visibilitychange', handleReturnToVisibleTab);
     window.addEventListener('focus', handleReturnToVisibleTab);
@@ -1012,7 +1035,7 @@ const AddLiteraturePage: React.FC = () => {
       document.removeEventListener('visibilitychange', handleReturnToVisibleTab);
       window.removeEventListener('focus', handleReturnToVisibleTab);
     };
-  }, [refreshJobs, replaceSingleJob, triggerPausedAutoResume]);
+  }, [refreshJobs, replaceSingleJob, runOverflowPausedDiscovery, triggerPausedAutoResume]);
 
   React.useEffect(() => {
     if (jobs.length > 0) {

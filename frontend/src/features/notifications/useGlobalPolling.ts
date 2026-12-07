@@ -53,6 +53,31 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const resumeController = new AbortController();
     let latestPausedJobs: GlobalPolledPdfJob[] = [];
+    let overflowScanInFlight = false;
+    let lastHistoryHadOverflow = false;
+    const runOverflowPausedDiscovery = () => {
+      if (overflowScanInFlight || !valid() || !visible()) {
+        return;
+      }
+      overflowScanInFlight = true;
+      void discoverPausedSupplementJobs({ signal: resumeController.signal })
+        .then((allPaused) => {
+          if (!valid() || !visible() || allPaused.length === 0) {
+            return;
+          }
+          latestPausedJobs = allPaused;
+          autoResumePausedSupplementJobs(allPaused, {
+            userId,
+            signal: resumeController.signal,
+          });
+        })
+        .catch(() => {
+          // Best-effort overflow paused-job discovery; next visible poll retries.
+        })
+        .finally(() => {
+          overflowScanInFlight = false;
+        });
+    };
     const unsubscribeResume = subscribePausedSupplementResumeEvents((event) => {
       const targetJobId = event.type === 'resumed' ? event.job.job_id : event.jobId;
       if (latestPausedJobs.some((job) => job.job_id === targetJobId)) {
@@ -178,21 +203,9 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
           const hasMoreHistoryPages =
             (typeof data.total === 'number' && data.total > data.jobs.length)
             || data.jobs.length >= PDF_JOB_LIMIT;
+          lastHistoryHadOverflow = hasMoreHistoryPages;
           if (hasMoreHistoryPages) {
-            void discoverPausedSupplementJobs({ signal: resumeController.signal })
-              .then((allPaused) => {
-                if (!valid() || !visible() || allPaused.length === 0) {
-                  return;
-                }
-                latestPausedJobs = allPaused;
-                autoResumePausedSupplementJobs(allPaused, {
-                  userId,
-                  signal: resumeController.signal,
-                });
-              })
-              .catch(() => {
-                // Best-effort overflow paused-job discovery; next visible poll retries.
-              });
+            runOverflowPausedDiscovery();
           }
           pdfSeeded = true;
           flush();
@@ -218,6 +231,9 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
           userId,
           signal: resumeController.signal,
         });
+      }
+      if (lastHistoryHadOverflow) {
+        runOverflowPausedDiscovery();
       }
     };
     wake();
