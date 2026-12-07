@@ -1219,6 +1219,7 @@ def test_record_evidence_summary_verified_payload_invalid_fields_logs_error_and_
         entity="SecretEntityName",
         verified_quote="Confidential paper sentence that must not enter Sentry.",
         evidence_record_id="evidence-secret-id",
+        **{"sensitive_custom_key_from_paper": "ignored"},
     )
     output.pop("file_id")
     output.pop("file_name")
@@ -1239,6 +1240,7 @@ def test_record_evidence_summary_verified_payload_invalid_fields_logs_error_and_
     assert "SecretEntityName" not in error_records[0].getMessage()
     assert "Confidential paper sentence" not in error_records[0].getMessage()
     assert "evidence-secret-id" not in error_records[0].getMessage()
+    assert "sensitive_custom_key_from_paper" not in error_records[0].getMessage()
 
     assert len(reports) == 1
     exc, kwargs = reports[0]
@@ -1395,7 +1397,70 @@ def test_record_evidence_summary_non_verified_and_other_tools_stay_quiet(
     assert caplog.records == []
 
 
-def test_normalize_evidence_records_reports_dropped_verified_record_but_keeps_non_verified_quiet(
+def test_record_evidence_summary_rejects_non_string_core_fields(monkeypatch, caplog):
+    import logging
+
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+    output = _page_less_tool_output(
+        entity=123,
+        verified_quote={"text": "abc"},
+        chunk_id=["chunk-1"],
+    )
+
+    with caplog.at_level(logging.ERROR, logger="src.lib.openai_agents.evidence_summary"):
+        result = build_record_evidence_summary_record(
+            tool_name="record_evidence",
+            tool_input={"entity": 123, "chunk_id": ["chunk-1"]},
+            tool_output=output,
+        )
+
+    assert result is None
+    assert len(reports) == 1
+    ctx = reports[0][1]["context"]
+    assert ctx["invalid_entity"] is True
+    assert ctx["invalid_quote"] is True
+    assert ctx["invalid_locator_id"] is True
+    assert ctx["invalid_field_count"] == 3
+
+
+def test_chat_tool_event_projection_does_not_duplicate_runner_drop_report(
+    monkeypatch,
+    caplog,
+):
+    import logging
+
+    from src.api.chat_common import _build_evidence_record_from_tool_event
+
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+    broken_output = _page_less_tool_output()
+    broken_output.pop("file_id")
+    broken_output.pop("file_name")
+
+    event = {
+        "type": "TOOL_COMPLETE",
+        "details": {"toolName": "record_evidence"},
+        "internal": {
+            "tool_input": {"entity": "abc-1"},
+            "tool_output": broken_output,
+        },
+    }
+
+    with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.evidence_summary"):
+        assert _build_evidence_record_from_tool_event(event) is None
+
+    assert reports == []
+    assert caplog.records == []
+
+
+def test_generic_normalization_and_model_written_verified_status_stay_quiet(
     monkeypatch,
     caplog,
 ):
@@ -1407,24 +1472,87 @@ def test_normalize_evidence_records_reports_dropped_verified_record_but_keeps_no
         lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
     )
 
-    broken_verified = _page_less_tool_output()
-    broken_verified.pop("file_id")
-    broken_verified.pop("file_name")
+    broken_model_written = _page_less_tool_output()
+    broken_model_written.pop("file_id")
+    broken_model_written.pop("file_name")
+    broken_model_written.pop("source_fragments")
 
-    discarded_verified = {**broken_verified, "workspace_status": "discarded"}
-    non_verified_probe = {"gene": {"symbol": "flcn"}}
+    persisted_domain_object = {
+        "extracted_objects": [
+            {
+                "object_type": "gene_mention",
+                "payload": {"status": "verified", "symbol": "flcn"},
+            }
+        ]
+    }
+    model_payload = {
+        "items": [{"label": "abc-1", "entity_type": "gene", "source_mentions": ["abc-1"],
+                   "evidence_record_ids": []}],
+        "evidence_records": [broken_model_written],
+        "run_summary": {"kept_count": 1},
+    }
 
     with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.evidence_summary"):
-        assert normalize_evidence_records([discarded_verified, non_verified_probe]) == []
+        assert normalize_evidence_records([broken_model_written]) == []
+        assert extract_evidence_records_from_structured_result(
+            persisted_domain_object, payload_evidence="persisted"
+        ) == []
+        canonical = canonicalize_structured_result_payload(
+            model_payload, payload_evidence="model_written", preferred_evidence_records=[]
+        )
+
+    assert canonical["evidence_records"] == []
+    assert reports == []
+    assert caplog.records == []
+
+
+def test_recorded_registry_reports_corrupted_preferred_records_without_status_and_skips_discarded(
+    monkeypatch,
+    caplog,
+):
+    import logging
+
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+
+    # Corrupted summary record (status already stripped by build_record_evidence_summary_record)
+    corrupted_summary = _recorded_record()
+    corrupted_summary.pop("file_id")
+    corrupted_summary.pop("file_name")
+    corrupted_summary.pop("page")
+
+    discarded_recorded = {**corrupted_summary, "workspace_status": "discarded"}
+    not_found_recorded = {**corrupted_summary, "status": "not_found"}
+
+    base_payload = {
+        "items": [{"label": "abc-1", "entity_type": "gene", "source_mentions": ["abc-1"],
+                   "evidence_record_ids": []}],
+        "evidence_records": [],
+        "run_summary": {"kept_count": 1},
+    }
+
+    with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.evidence_summary"):
+        canonicalize_structured_result_payload(
+            base_payload,
+            payload_evidence="model_written",
+            preferred_evidence_records=[discarded_recorded, not_found_recorded],
+        )
         assert reports == []
         assert caplog.records == []
 
-        assert normalize_evidence_records([broken_verified]) == []
+        canonicalize_structured_result_payload(
+            base_payload,
+            payload_evidence="model_written",
+            preferred_evidence_records=[corrupted_summary],
+        )
 
     assert len(reports) == 1
     assert reports[0][1]["component"] == "evidence_summary"
     assert reports[0][1]["operation"] == "verified_evidence_dropped"
-    assert reports[0][1]["context"]["step"] == "normalize_record"
+    assert reports[0][1]["context"]["step"] == "recorded_registry"
     assert reports[0][1]["context"]["invalid_page"] is True
     assert "has_input_payload" not in reports[0][1]["context"]
     assert any(

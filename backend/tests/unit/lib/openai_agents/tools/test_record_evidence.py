@@ -959,3 +959,59 @@ async def test_record_evidence_fails_loudly_when_summary_invariants_fail_before_
         evidence_workspace.reset_active_evidence_records(token)
 
     assert workspace_records == [existing_record]
+
+
+@pytest.mark.asyncio
+async def test_record_evidence_rejects_invalid_field_path_before_verified_and_keeps_valid_through_workspace(
+    monkeypatch,
+):
+    from src.lib.observability.tool_results import ToolOutcome, classify_tool_result
+    from src.lib.openai_agents.evidence_summary import build_record_evidence_summary_record
+    from src.schemas.evidence_workspace import normalize_workspace_records
+
+    chunk_id = _chunk_uuid("chunk-field-path")
+    chunk_text = "Exact sentence supporting a curatable field."
+    span_id = _span_ids(chunk_id, chunk_text)[0]
+
+    async def _fake_get_chunk_by_id(**_kwargs):
+        return _chunk(chunk_id=chunk_id, text=chunk_text, page_number=4, section="Results")
+
+    monkeypatch.setattr(record_evidence, "get_chunk_by_id", _fake_get_chunk_by_id)
+    tool = record_evidence._create_canonical_evidence_recorder("doc-123", "user-1")
+
+    rejected = await tool(
+        entity="wg",
+        span_ids=[span_id],
+        object_id="obj-1",
+        field_path="items[",
+    )
+    assert rejected["status"] == "invalid_arguments"
+    assert rejected["error_code"] == "invalid_tool_arguments"
+    assert rejected["saved"] is False
+    assert "evidence_record_id" not in rejected
+    assert rejected["argument_errors"][0]["field"] == "field_path"
+    assert classify_tool_result(rejected) == ToolOutcome(success=False, operational_code=None)
+    assert (
+        build_record_evidence_summary_record(
+            tool_name="record_evidence",
+            tool_input={"entity": "wg", "field_path": "items["},
+            tool_output=rejected,
+        )
+        is None
+    )
+
+    verified = await tool(
+        entity="wg",
+        span_ids=[span_id],
+        object_id="obj-1",
+        field_path="items[0].symbol",
+    )
+    assert verified["status"] == "verified"
+    summary = build_record_evidence_summary_record(
+        tool_name="record_evidence",
+        tool_input={"entity": "wg", "field_path": "items[0].symbol"},
+        tool_output=verified,
+    )
+    assert summary is not None
+    normalized = normalize_workspace_records([summary])
+    assert [record["evidence_record_id"] for record in normalized] == [verified["evidence_record_id"]]

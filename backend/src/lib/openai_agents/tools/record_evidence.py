@@ -38,7 +38,8 @@ from src.lib.openai_agents.evidence_summary import (
     evidence_record_status,
     validate_evidence_summary_fields,
 )
-from src.schemas.evidence_workspace import EvidenceIntegrityError
+from src.schemas.domain_envelope import validate_field_path_syntax
+from src.schemas.evidence_workspace import EvidenceIntegrityError, project_to_provenance
 from src.lib.openai_agents.tools.evidence_workspace import (
     find_active_evidence_record,
     find_evidence_record_in_records,
@@ -481,7 +482,7 @@ def _build_envelope_target_fields(
     if normalized_object_type:
         target["object_type"] = normalized_object_type
     if normalized_field_path:
-        target["field_path"] = normalized_field_path
+        target["field_path"] = validate_field_path_syntax(normalized_field_path)
     if normalized_validation_finding_id:
         target["validation_finding_id"] = normalized_validation_finding_id
 
@@ -755,6 +756,25 @@ def _create_canonical_evidence_recorder(
                 "target_requires_field_path": True,
                 "supplied_target": supplied_target,
             }
+        if normalized_field_path:
+            try:
+                validate_field_path_syntax(normalized_field_path)
+            except ValueError as exc:
+                return {
+                    "status": "invalid_arguments",
+                    "error_code": "invalid_tool_arguments",
+                    "saved": False,
+                    "argument_errors": [
+                        {
+                            "field": "field_path",
+                            "message": str(exc),
+                        }
+                    ],
+                    "message": (
+                        f"Nothing was saved. Invalid field_path: {exc}. "
+                        "Provide a valid dotted/indexed field path or omit field_path."
+                    ),
+                }
         return None
 
     async def record_evidence(
@@ -1218,6 +1238,10 @@ def _create_canonical_evidence_recorder(
             if revision_history:
                 payload["evidence_revision_history"] = revision_history
             payload["updated_at"] = _now_iso()
+
+        project_to_provenance(payload, strict=True)
+
+        if existing_record is not None:
             if defer_source_updates:
                 from src.lib.openai_agents.document_references import stage_evidence_update
                 stage_evidence_update(existing_record, payload)

@@ -1407,6 +1407,43 @@ async def test_a_stored_page_counts_only_for_a_file_with_real_pages(store, scope
     assert summary.get("page") == shown and summary["file_name"] == "paper.pdf"
 
 
+@pytest.mark.asyncio
+async def test_public_record_evidence_preserves_evidence_integrity_error_without_wrapping_as_read_error(
+    store, scope, monkeypatch,
+):
+    from dataclasses import replace
+
+    from agr_ai_curation_runtime.document_errors import DocumentReadError
+    from src.schemas.evidence_workspace import EvidenceIntegrityError
+
+    piece = _section_chunk(10, "Wingless was absent from the wing disc.")
+    piece["page_number"] = None
+    piece["parent_section"] = ""
+    piece["section_title"] = ""
+    piece["metadata"] = {}
+    readable = files("doc-a", ("paper.pdf", 0, 11))
+    blank_file_id_readable = replace(
+        readable,
+        files=(replace(readable.files[0], file_id=""),),
+    )
+    tools = _section_reading_setup(store, scope, monkeypatch, [piece], readable=blank_file_id_readable)
+    files_shown_calls = []
+    monkeypatch.setattr(
+        "src.lib.openai_agents.tools.record_evidence.record_files_shown",
+        AsyncMock(side_effect=lambda indexes: files_shown_calls.append(indexes)),
+    )
+
+    await _invoke(tools["read_chunk"], {"chunk_index": 10})
+    with pytest.raises(EvidenceIntegrityError, match="section,page") as caught:
+        await _invoke(
+            tools["record_evidence"],
+            {"entity": "wg", "selections": [{"chunk_index": 10, "span_index": 0}]},
+        )
+
+    assert not isinstance(caught.value, DocumentReadError)
+    assert files_shown_calls == []
+
+
 # A files-read entry names each file as it was when read: the uploaded main PDF has
 # no converted artifact; the supplement has the provider's artifact and its sha256.
 MAIN_READ = {"file_id": "file-0", "file_name": "paper.pdf", "role": "main",

@@ -205,6 +205,13 @@ def _copy_span_provenance_fields(
         evidence_record["source_fragments"] = source_fragments
 
 
+def _normalize_required_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
 def validate_evidence_summary_fields(
     record: Mapping[str, Any],
     *,
@@ -219,16 +226,16 @@ def validate_evidence_summary_fields(
     """
 
     entity_source = record.get("entity")
-    if entity_source in (None, "") or not str(entity_source).strip():
+    if entity_source is None or (isinstance(entity_source, str) and not entity_source.strip()):
         entity_source = entity_fallback
-    entity = str(entity_source or "").strip()
+    entity = _normalize_required_text(entity_source)
 
     chunk_id_source = record.get("chunk_id")
-    if chunk_id_source in (None, "") or not str(chunk_id_source).strip():
+    if chunk_id_source is None or (isinstance(chunk_id_source, str) and not chunk_id_source.strip()):
         chunk_id_source = chunk_id_fallback
-    chunk_id = str(chunk_id_source or "").strip()
+    chunk_id = _normalize_required_text(chunk_id_source)
 
-    verified_quote = str(record.get("verified_quote") or "").strip()
+    verified_quote = _normalize_required_text(record.get("verified_quote"))
     section_valid, section = evidence_record_section(record)
     page_valid, page = evidence_record_page(record)
 
@@ -261,7 +268,7 @@ def validate_evidence_summary_fields(
 
 def _report_dropped_verified_evidence(
     *,
-    source: Literal["tool_summary", "normalize_record"],
+    source: Literal["tool_summary", "recorded_registry"],
     invalid_fields: tuple[str, ...],
     record: Mapping[str, Any],
     has_input_payload: Optional[bool] = None,
@@ -321,12 +328,11 @@ def _report_dropped_verified_evidence(
 
     logger.error(
         "Dropped verified record_evidence payload failing summary validation: "
-        "source=%s invalid_fields=%s has_file_id=%s has_evidence_record_id=%s keys=%s",
+        "source=%s invalid_fields=%s has_file_id=%s has_evidence_record_id=%s",
         source,
         invalid_fields_csv,
         has_file_id,
         has_evidence_record_id,
-        sorted(str(key) for key in record.keys()),
         extra={"sentry_skip_event": True},
     )
 
@@ -335,6 +341,7 @@ def _normalize_evidence_record(
     value: Any,
     *,
     entity_fallback: Optional[str] = None,
+    report_recorded_drops: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Normalize one evidence record and guarantee a stable evidence_record_id."""
 
@@ -354,17 +361,17 @@ def _normalize_evidence_record(
         entity_fallback=entity_fallback,
     )
     if core_fields is None:
-        if str(record_dict.get("status") or "").strip().lower() == "verified":
+        raw_status = str(record_dict.get("status") or "").strip().lower()
+        if report_recorded_drops and raw_status in ("", "verified", "active"):
             _report_dropped_verified_evidence(
-                source="normalize_record",
+                source="recorded_registry",
                 invalid_fields=invalid_fields,
                 record=record_dict,
             )
         else:
             logger.debug(
-                "Dropping malformed evidence record with invalid fields %s; keys=%s",
+                "Dropping malformed evidence record with invalid fields %s",
                 ",".join(invalid_fields),
-                sorted(record_dict.keys()),
             )
         return None
 
@@ -747,7 +754,7 @@ class _EvidenceRegistry:
     def add_recorded(self, values: Any) -> None:
         """Add record_evidence output; later recordings of an ID replace earlier ones."""
 
-        for evidence_record_id in self.add_many(values):
+        for evidence_record_id in self.add_many(values, report_recorded_drops=True):
             self._recorded_ids.add(evidence_record_id)
 
     def add_model_written(
@@ -842,6 +849,7 @@ class _EvidenceRegistry:
         *,
         entity_fallback: Optional[str] = None,
         allow_locator_fallback: bool = False,
+        report_recorded_drops: bool = False,
     ) -> List[str]:
         if not isinstance(values, list):
             return []
@@ -852,6 +860,7 @@ class _EvidenceRegistry:
                 value,
                 entity_fallback=entity_fallback,
                 allow_locator_fallback=allow_locator_fallback,
+                report_recorded_drops=report_recorded_drops,
             )
             if evidence_record_id:
                 added_ids.append(evidence_record_id)
@@ -863,10 +872,12 @@ class _EvidenceRegistry:
         *,
         entity_fallback: Optional[str] = None,
         allow_locator_fallback: bool = False,
+        report_recorded_drops: bool = False,
     ) -> Optional[str]:
         normalized_record = _normalize_evidence_record(
             value,
             entity_fallback=entity_fallback,
+            report_recorded_drops=report_recorded_drops,
         )
         if normalized_record is None:
             return None
@@ -1065,6 +1076,7 @@ def build_record_evidence_summary_record(
     tool_name: str,
     tool_input: Any,
     tool_output: Any,
+    report_drops: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Build a normalized evidence summary record from a record_evidence tool event."""
 
@@ -1090,12 +1102,19 @@ def build_record_evidence_summary_record(
         chunk_id_fallback=input_payload.get("chunk_id") if input_payload is not None else None,
     )
     if core_fields is None:
-        _report_dropped_verified_evidence(
-            source="tool_summary",
-            invalid_fields=invalid_fields,
-            record=output_payload,
-            has_input_payload=input_payload is not None,
-        )
+        if report_drops:
+            _report_dropped_verified_evidence(
+                source="tool_summary",
+                invalid_fields=invalid_fields,
+                record=output_payload,
+                has_input_payload=input_payload is not None,
+            )
+        else:
+            logger.debug(
+                "Skipping verified record_evidence summary projection with invalid fields %s "
+                "(already owned by runner)",
+                ",".join(invalid_fields),
+            )
         return None
 
     evidence_record: Dict[str, Any] = dict(core_fields)
