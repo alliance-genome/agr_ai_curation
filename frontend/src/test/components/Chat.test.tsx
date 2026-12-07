@@ -3187,4 +3187,132 @@ describe('Chat local container auto-scroll', () => {
       '/curation/review-after-file',
     )
   })
+
+  it('deduplicates FILE_READY download cards when durable replay re-delivers the same file on the turn', async () => {
+    const fileEvent = {
+      type: 'FILE_READY',
+      session_id: 'session-file-replay-dedup',
+      turn_id: 'turn-file-replay-dedup',
+      timestamp: '2026-12-06T00:00:00Z',
+      details: {
+        file_id: 'file-reagents-1',
+        filename: 'reagents.tsv',
+        format: 'tsv',
+        download_url: '/api/files/file-reagents-1/download',
+        formatter_node_id: 'tsv-node',
+      },
+    }
+
+    renderChat({
+      sessionId: 'session-file-replay-dedup',
+      events: [
+        fileEvent,
+        fileEvent,
+        {
+          type: 'TEXT_MESSAGE_CONTENT',
+          session_id: 'session-file-replay-dedup',
+          turn_id: 'turn-file-replay-dedup',
+          timestamp: '2026-12-06T00:00:01Z',
+          content: 'No re-embedding is needed; the TSV is ready above.',
+        },
+        {
+          type: 'turn_completed',
+          session_id: 'session-file-replay-dedup',
+          turn_id: 'turn-file-replay-dedup',
+          timestamp: '2026-12-06T00:00:02Z',
+        },
+      ],
+    })
+
+    expect(await screen.findByText('No re-embedding is needed; the TSV is ready above.')).toBeInTheDocument()
+    expect(screen.getAllByText('reagents.tsv')).toHaveLength(1)
+  })
+
+  it('deduplicates replayed FILE_READY and reconciled text against a turn restored from durable history', async () => {
+    const answerText = 'No re-embedding is needed; the TSV is ready above.'
+    const restoredTranscript = {
+      sessionId: 'session-restored-file-replay',
+      messages: [
+        {
+          id: 'db-message-uuid-1',
+          role: 'assistant' as const,
+          content: 'Generated file: reagents.tsv',
+          timestamp: '2026-12-06T00:00:00Z',
+          turnId: 'turn-restored-file-replay',
+          type: 'file_download' as const,
+          fileData: {
+            file_id: 'file-reagents-2',
+            filename: 'reagents.tsv',
+            format: 'tsv',
+            download_url: '/api/files/file-reagents-2/download',
+            formatter_node_id: 'tsv-node',
+          },
+        },
+        {
+          id: 'db-message-uuid-2',
+          role: 'assistant' as const,
+          content: answerText,
+          timestamp: '2026-12-06T00:00:01Z',
+          turnId: 'turn-restored-file-replay',
+          type: 'text' as const,
+        },
+      ],
+    }
+    const baseProps = {
+      sessionId: 'session-restored-file-replay',
+      restoredTranscript,
+      events: [] as any[],
+      eventStreamVersion: 0,
+      processedEventCount: 0,
+      isLoading: false,
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      markEventsProcessed: vi.fn(),
+      onSessionChange: vi.fn(),
+    }
+    const { rerender } = renderChat(baseProps)
+    expect(await screen.findByText('reagents.tsv')).toBeInTheDocument()
+    expect(screen.getByText(answerText)).toBeInTheDocument()
+
+    rerender(
+      <MemoryRouter>
+        <Chat
+          {...baseProps}
+          eventStreamVersion={1}
+          events={[
+            {
+              type: 'FILE_READY',
+              session_id: 'session-restored-file-replay',
+              turn_id: 'turn-restored-file-replay',
+              timestamp: '2026-12-06T00:00:01Z',
+              details: {
+                file_id: 'file-reagents-2',
+                filename: 'reagents.tsv',
+                format: 'tsv',
+                download_url: '/api/files/file-reagents-2/download',
+                formatter_node_id: 'tsv-node',
+              },
+            },
+            {
+              type: 'TEXT_MESSAGE_CONTENT',
+              session_id: 'session-restored-file-replay',
+              turn_id: 'turn-restored-file-replay',
+              timestamp: '2026-12-06T00:00:02Z',
+              content: answerText,
+              observer_reconcile: true,
+            },
+            {
+              type: 'turn_completed',
+              session_id: 'session-restored-file-replay',
+              turn_id: 'turn-restored-file-replay',
+              timestamp: '2026-12-06T00:00:03Z',
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText(answerText)).toBeInTheDocument()
+    expect(screen.getAllByText(answerText)).toHaveLength(1)
+    expect(screen.getAllByText('reagents.tsv')).toHaveLength(1)
+  })
 })

@@ -20,6 +20,7 @@ _MACHINE_FAILURE_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$")
 # contract (ALL-1275); the terminal outcome must not capture it again.
 FORMATTER_OUTPUT_FAILURE_REPORTED = "formatter_output_failure_reported"
 FLOW_FAILURE_REASONS_REPORTED_UPSTREAM = {
+    "closing_answer_failed",
     "extraction_persistence_empty_result",
     "extraction_persistence_failed",
     "extraction_persistence_partial_result",
@@ -155,6 +156,7 @@ class FlowRunOutcome:
                 self.failure_already_reported = (
                     incoming_failure_type
                     in FLOW_FAILURE_REASONS_REPORTED_UPSTREAM
+                    or self.failure_reported_upstream(event)
                 )
             self.failure_phase = (
                 self.failure_phase
@@ -252,7 +254,11 @@ class FlowRunOutcome:
         events: list[dict[str, Any]] = []
         if self.status == "completed":
             events.extend(dict(event) for event in self._success_output_events)
-            if not self._has_chat_output and self._run_finished_event is not None:
+            if (
+                not self._has_chat_output
+                and self._run_finished_event is not None
+                and self.visible_event_text(self._run_finished_event) is not None
+            ):
                 events.append(dict(self._run_finished_event))
         elif self.status == "failed" or self.status in REVIEW_STOP_STATUSES:
             events.extend(dict(event) for event in self._success_output_events)
@@ -268,13 +274,21 @@ class FlowRunOutcome:
             # so live delivery and replay receive the exact same partial notice.
             text_event = next((item for item in events if item.get("type") in {"CHAT_OUTPUT_READY", "RUN_FINISHED"}), None)
             if text_event is None:
-                events.append({"type": "RUN_FINISHED", "response": self._partial_notice()})
+                partial_event = (
+                    dict(self._run_finished_event)
+                    if not self._has_chat_output and self._run_finished_event is not None
+                    else {"type": "RUN_FINISHED"}
+                )
+                partial_event["response"] = self._partial_notice()
+                events.append(partial_event)
             elif text_event["type"] == "CHAT_OUTPUT_READY":
                 details = dict(text_event.get("details") or {})
-                details["output"] = self._partial_notice() + "\n\n" + str(details.get("output") or text_event.get("output") or "")
+                existing = self.visible_event_text(text_event)
+                details["output"] = self._partial_notice() + ("\n\n" + existing if existing else "")
                 text_event["details"] = details
             else:
-                text_event["response"] = self._partial_notice() + "\n\n" + str(text_event.get("response") or "")
+                existing = self.visible_event_text(text_event)
+                text_event["response"] = self._partial_notice() + ("\n\n" + existing if existing else "")
         if self._flow_finished_event is not None:
             events.append(dict(self._flow_finished_event))
         return events

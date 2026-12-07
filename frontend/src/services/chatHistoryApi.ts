@@ -239,6 +239,7 @@ function extractFileData(payload: Record<string, unknown> | null): FileInfo | nu
       size_bytes: readNumber(candidate.size_bytes) ?? undefined,
       mime_type: readString(candidate.mime_type) ?? undefined,
       created_at: readString(candidate.created_at) ?? undefined,
+      formatter_node_id: readString(candidate.formatter_node_id) ?? undefined,
       flow_run_id: readString(candidate.flow_run_id) ?? undefined,
       document_id: readString(candidate.document_id) ?? undefined,
       set_aside: readOutputSetAside(candidate.set_aside) ?? undefined,

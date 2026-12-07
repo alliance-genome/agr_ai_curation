@@ -60,6 +60,36 @@ def test_file_without_substantive_answer_keeps_no_visible_text(response):
         outcome.observe({"type": "RUN_FINISHED", "response": response})
     outcome.observe({"type": "FLOW_FINISHED", "status": "completed"})
     assert outcome.final_user_visible_text is None
+    assert [event["type"] for event in outcome.events_for_persistence()] == [
+        "FILE_READY",
+        "FLOW_FINISHED",
+    ]
+
+
+@pytest.mark.parametrize("response", ["", " \n ", "CSV saved; JSON skipped."])
+def test_partial_file_outcome_normalizes_blank_and_substantive_run_finished(response):
+    outcome = FlowRunOutcome()
+    outcome.observe({"type": "FILE_READY", "details": {"file_id": "one"}})
+    outcome.observe(
+        {
+            "type": "RUN_FINISHED",
+            "session_id": "sess-1",
+            "turn_id": "turn-1",
+            "trace_id": "trace-1",
+            "response": response,
+        }
+    )
+    outcome.observe({"type": "FLOW_FINISHED", "status": "completed", "output_status": "partial"})
+    persisted = outcome.events_for_persistence()
+    run_finished = next(event for event in persisted if event["type"] == "RUN_FINISHED")
+    assert run_finished["session_id"] == "sess-1"
+    assert run_finished["turn_id"] == "turn-1"
+    assert run_finished["trace_id"] == "trace-1"
+    assert run_finished["response"] == outcome.final_user_visible_text
+    if response.strip():
+        assert run_finished["response"].endswith("\n\nCSV saved; JSON skipped.")
+    else:
+        assert not run_finished["response"].endswith("\n\n")
 
 
 @pytest.mark.parametrize("persistence_failure", [False, True])

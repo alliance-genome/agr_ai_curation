@@ -769,6 +769,7 @@ async def chat_stream_endpoint(
                         turn_id=prepared_turn.turn_id,
                         trace_id=prepared_turn.replay_assistant_turn.trace_id,
                         content=review_response,
+                        observer_reconcile=True,
                     )
                 )
             if review_status is not None:
@@ -1298,6 +1299,7 @@ async def chat_stream_endpoint(
                             turn_id=current_turn_id,
                             trace_id=assistant_turn.trace_id or trace_id,
                             content=assistant_turn.content,
+                            observer_reconcile=True,
                         )
                     )
                 yield _stream_event_sse(

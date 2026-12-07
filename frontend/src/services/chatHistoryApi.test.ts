@@ -351,11 +351,11 @@ it.each([
     created_at: '2026-11-19T00:00:00Z',
     payload_json: { type: 'FILE_READY', details: {
       file_id: 'file-1', filename: 'reagents.tsv', format: 'tsv', download_url: '/api/files/file-1/download',
-      flow_run_id: 'run-1', document_id: 'doc-1', set_aside: setAside,
+      formatter_node_id: 'tsv-node', flow_run_id: 'run-1', document_id: 'doc-1', set_aside: setAside,
     } },
   }])
   expect(message.fileData).toMatchObject({
-    flow_run_id: 'run-1', document_id: 'doc-1', set_aside: setAside,
+    formatter_node_id: 'tsv-node', flow_run_id: 'run-1', document_id: 'doc-1', set_aside: setAside,
   })
 })
 

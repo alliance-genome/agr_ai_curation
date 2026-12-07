@@ -549,10 +549,8 @@ export function useChatController({
       return bufferedContent
     }
 
-    const assistantMessage = latestMessagesRef.current.find(
-      (message) => message.role === 'assistant' && message.turnId === turnId,
-    )
-    return assistantMessage?.content ?? ''
+    const assistantIndex = findAssistantMessageIndex(latestMessagesRef.current, turnId)
+    return assistantIndex >= 0 ? latestMessagesRef.current[assistantIndex].content : ''
   }, [])
 
   const handleAssistantRescue = useCallback(async (
@@ -1275,19 +1273,39 @@ export function useChatController({
         }
         debug.log('[FILE_READY] File ready for download:', fileData.filename)
 
-        setMessages(prev => [
-          ...prev,
-          {
+        const fileMessageId = `file-${fileData.file_id}-${fileData.formatter_node_id ?? 'formatter'}`
+        const incomingFormatterNodeId = fileData.formatter_node_id ?? ''
+        setMessages(prev => {
+          const nextMessage: Message = {
             role: 'assistant',
             content: `File ready: ${fileData.filename}`,
             timestamp: messageTimestamp,
-            id: `file-${fileData.file_id}-${fileData.formatter_node_id ?? 'formatter'}`,
+            id: fileMessageId,
             turnId: turnId ?? undefined,
             type: 'file_download',
             fileData,
             traceIds: mergeTraceIds([...sessionTraceIds.current], parsed.trace_id),
-          },
-        ])
+          }
+          const existingIndex = prev.findIndex(
+            message =>
+              message.type === 'file_download'
+              && message.fileData?.file_id === fileData.file_id
+              && (message.fileData?.formatter_node_id ?? '') === incomingFormatterNodeId
+              && (turnId ? message.turnId === turnId : !message.turnId),
+          )
+          if (existingIndex === -1) {
+            return [...prev, nextMessage]
+          }
+          const existing = prev[existingIndex]
+          const updated = [...prev]
+          updated[existingIndex] = {
+            ...existing,
+            ...nextMessage,
+            id: existing.id,
+            traceIds: mergeTraceIds(existing.traceIds ?? [], parsed.trace_id),
+          }
+          return updated
+        })
         return
       }
 

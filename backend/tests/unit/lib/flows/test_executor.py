@@ -5472,6 +5472,280 @@ class TestExecuteFlowTermination:
         assert flow_finished["data"]["status"] == "completed"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "file_only",
+            "file_and_chat_output",
+            "failed_after_file_and_run_finished",
+            "late_budget_expired",
+            "closing_answer_failed",
+        ],
+    )
+    async def test_file_formatter_run_finished_precedence_and_failure_suppression(
+        self, monkeypatch, caplog, scenario
+    ):
+        """File-only completions yield RUN_FINISHED; chat outputs and failures suppress it."""
+        from src.lib.flows.outcome import FlowRunOutcome
+        from src.lib.openai_agents.paper_run_budget import PaperRunBudgetExceededError
+
+        nodes = [
+            _task_input_node(),
+            _agent_node("n1", "gene_extractor", step_goal="Extract genes"),
+            _agent_node("n2", "tsv_formatter", step_goal="Save TSV"),
+        ]
+        output_node_ids: str | list[str] = "n2"
+        ordered_tools = [
+            "ask_gene_extractor_specialist",
+            "ask_tsv_formatter_specialist",
+        ]
+        if scenario == "file_and_chat_output":
+            nodes.append(
+                _agent_node("n3", "chat_output_formatter", step_goal="Render summary")
+            )
+            output_node_ids = ["n2", "n3"]
+            ordered_tools.append("ask_chat_output_formatter_specialist")
+
+        flow = _make_output_attachment_flow(
+            nodes,
+            source_node_id="n1",
+            output_node_id=output_node_ids,
+        )
+        extraction_step = (
+            _make_completed_step(
+                agent_id="gene_extractor",
+                agent_name="Gene Extractor",
+                tool_name="ask_gene_extractor_specialist",
+                step=1,
+                adapter_key="gene",
+                payload=_structured_step_output(
+                    "FBgn0001",
+                    actor="gene_extractor",
+                    destination="gene",
+                ),
+            )
+            if scenario == "failed_after_file_and_run_finished"
+            else {
+                "step": 1,
+                "node_id": "n1",
+                "agent_id": "gene_extractor",
+                "agent_name": "Gene Extractor",
+                "tool_name": "ask_gene_extractor_specialist",
+                "output": "Extracted reagents.",
+                "candidate": None,
+                "evidence_records": [],
+                "evidence_count": 0,
+            }
+        )
+        extraction_step["node_id"] = "n1"
+        tsv_step = {
+            "step": 2,
+            "node_id": "n2",
+            "agent_id": "tsv_formatter",
+            "agent_name": "TSV Formatter",
+            "tool_name": "ask_tsv_formatter_specialist",
+            "output": '{"file_id": "file-tsv"}',
+            "candidate": None,
+            "evidence_records": [],
+            "evidence_count": 0,
+        }
+        chat_step = {
+            "step": 3,
+            "node_id": "n3",
+            "agent_id": "chat_output_formatter",
+            "agent_name": "Chat Output Formatter",
+            "tool_name": "ask_chat_output_formatter_specialist",
+            "output": '{"delivered": true}',
+            "candidate": None,
+            "evidence_records": [],
+            "evidence_count": 0,
+        }
+        supervisor = MagicMock(name="Flow Supervisor")
+        supervisor._flow_unavailable_steps = []
+        supervisor._flow_execution_state = _make_flow_execution_state(
+            extraction_step,
+            ordered_tool_names=ordered_tools,
+        )
+        runtime_reports = []
+        if scenario == "closing_answer_failed":
+            supervisor._flow_execution_state["user_query_requires_answer"] = True
+            monkeypatch.setattr(
+                "src.lib.flows.executor.report_runtime_exception",
+                lambda exc, **kwargs: runtime_reports.append({"exc": exc, **kwargs}) or True,
+            )
+        monkeypatch.setattr(
+            "src.lib.flows.executor.create_flow_supervisor",
+            lambda **_kwargs: supervisor,
+        )
+        monkeypatch.setattr(
+            "src.lib.flows.executor.build_flow_prompt",
+            lambda *_args, **_kwargs: "run flow",
+        )
+        if scenario == "failed_after_file_and_run_finished":
+            monkeypatch.setattr(
+                "src.lib.flows.executor.DocumentContext.fetch",
+                AsyncMock(return_value=SimpleNamespace(section_count=lambda: 0)),
+            )
+            monkeypatch.setattr(
+                "src.lib.flows.executor.persist_idempotent_extraction_results",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("persistence unavailable")
+                ),
+            )
+            monkeypatch.setattr(
+                "src.lib.flows.executor.report_runtime_exception",
+                lambda *_args, **_kwargs: True,
+            )
+        elif scenario == "late_budget_expired":
+            wall_clock_calls = 0
+
+            def _check_wall_clock():
+                nonlocal wall_clock_calls
+                wall_clock_calls += 1
+                if wall_clock_calls >= 2:
+                    raise PaperRunBudgetExceededError(
+                        limit_type="wall_clock_seconds",
+                        limit=60.0,
+                        observed=61.0,
+                    )
+
+            budget = SimpleNamespace(exceeded_error=None, check_wall_clock=_check_wall_clock)
+            monkeypatch.setattr("src.lib.flows.executor.current_paper_run_budget", lambda: budget)
+            monkeypatch.setattr(
+                "src.lib.flows.executor.report_paper_run_budget_exceeded",
+                lambda *_args, **_kwargs: True,
+            )
+
+        supervisor_answer = (
+            "No re-embedding is needed; the spreadsheet is indexed and the TSV is ready."
+        )
+        canonical_chat = "Canonical chat table summary."
+
+        async def _fake_run_agent_streamed(**_kwargs):
+            yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-file-answer"}}
+            yield {
+                "type": "FILE_READY",
+                "details": {
+                    "file_id": "file-tsv",
+                    "filename": "reagents.tsv",
+                    "format": "tsv",
+                    "download_url": "/api/files/file-tsv/download",
+                    "formatter_node_id": "n2",
+                    "source_node_id": "n1",
+                    "source_node_ids": ["n1"],
+                },
+            }
+            supervisor._flow_execution_state["completed_steps"].append(tsv_step)
+            yield {
+                "type": "TOOL_COMPLETE",
+                "details": {"toolName": "ask_tsv_formatter_specialist"},
+            }
+            if scenario == "closing_answer_failed":
+                raise RuntimeError("PRIVATE_SENTINEL closing supervisor call failed")
+            if scenario == "file_and_chat_output":
+                yield {
+                    "type": "CHAT_OUTPUT_READY",
+                    "details": {
+                        "output": canonical_chat,
+                        "formatter_node_id": "n3",
+                        "source_node_id": "n1",
+                        "source_node_ids": ["n1"],
+                    },
+                }
+                supervisor._flow_execution_state["completed_steps"].append(chat_step)
+                yield {
+                    "type": "TOOL_COMPLETE",
+                    "details": {"toolName": "ask_chat_output_formatter_specialist"},
+                }
+            yield {
+                "type": "RUN_FINISHED",
+                "data": {"response": supervisor_answer, "agents_used": ["TSV Formatter"]},
+            }
+
+        monkeypatch.setattr(
+            "src.lib.openai_agents.runner.run_agent_streamed",
+            _fake_run_agent_streamed,
+        )
+
+        events = [
+            event
+            async for event in execute_flow(
+                flow,
+                user_id="u1",
+                session_id="s1",
+                document_id="doc-1" if scenario == "failed_after_file_and_run_finished" else None,
+            )
+        ]
+        event_types = [event.get("type") for event in events]
+
+        outcome = FlowRunOutcome()
+        for event in events:
+            flat_event = {"type": str(event.get("type") or ""), **(event.get("data") or {})}
+            if "details" in event:
+                flat_event["details"] = event["details"]
+            outcome.observe(flat_event)
+
+        if scenario == "file_only":
+            assert "FLOW_ERROR" not in event_types
+            assert "FILE_READY" in event_types
+            assert "RUN_FINISHED" in event_types
+            assert event_types.index("FILE_READY") < event_types.index("RUN_FINISHED")
+            assert event_types.index("RUN_FINISHED") < event_types.index("FLOW_FINISHED")
+            assert outcome.status == "completed"
+            assert outcome.final_user_visible_text == supervisor_answer
+            assert [e["type"] for e in outcome.events_for_persistence()] == [
+                "FILE_READY",
+                "RUN_FINISHED",
+                "FLOW_FINISHED",
+            ]
+        elif scenario == "file_and_chat_output":
+            assert "FLOW_ERROR" not in event_types
+            assert "RUN_FINISHED" not in event_types
+            assert outcome.status == "completed"
+            assert outcome.final_user_visible_text == canonical_chat
+            assert [e["type"] for e in outcome.events_for_persistence()] == [
+                "FILE_READY",
+                "CHAT_OUTPUT_READY",
+                "FLOW_FINISHED",
+            ]
+        elif scenario == "late_budget_expired":
+            assert "FILE_READY" in event_types
+            assert "FLOW_ERROR" in event_types
+            assert "RUN_FINISHED" not in event_types
+            flow_finished = next(e for e in events if e.get("type") == "FLOW_FINISHED")
+            assert flow_finished["data"]["status"] == "failed"
+            assert flow_finished["data"]["output_status"] == "partial"
+            assert outcome.status == "failed"
+            assert outcome.final_user_visible_text is None
+            assert any(e["type"] == "FILE_READY" for e in outcome.events_for_persistence())
+            assert all(e["type"] != "RUN_FINISHED" for e in outcome.events_for_persistence())
+        elif scenario == "closing_answer_failed":
+            assert "FILE_READY" in event_types
+            assert "FLOW_ERROR" in event_types
+            assert "RUN_FINISHED" not in event_types
+            flow_error = next(e for e in events if e.get("type") == "FLOW_ERROR")
+            assert flow_error["details"]["reason"] == "closing_answer_failed"
+            flow_finished = next(e for e in events if e.get("type") == "FLOW_FINISHED")
+            assert flow_finished["data"]["status"] == "failed"
+            assert flow_finished["data"]["output_status"] == "partial"
+            assert outcome.status == "failed"
+            assert outcome.failure_already_reported is True
+            assert len(runtime_reports) == 1
+            assert runtime_reports[0]["tags"]["flow_failure_type"] == "RuntimeError"
+            assert "PRIVATE_SENTINEL" not in repr(runtime_reports)
+            assert "PRIVATE_SENTINEL" not in caplog.text
+            assert "PRIVATE_SENTINEL" not in json.dumps(events, default=str)
+            assert outcome.final_user_visible_text is None
+            assert any(e["type"] == "FILE_READY" for e in outcome.events_for_persistence())
+            assert all(e["type"] != "RUN_FINISHED" for e in outcome.events_for_persistence())
+        else:
+            assert "FLOW_ERROR" in event_types
+            assert "RUN_FINISHED" not in event_types
+            assert outcome.status == "failed"
+            assert outcome.final_user_visible_text is None
+            assert all(e["type"] != "RUN_FINISHED" for e in outcome.events_for_persistence())
+
+    @pytest.mark.asyncio
     async def test_surfaces_independent_terminal_specialist_text_with_file_output(
         self, monkeypatch
     ):
@@ -8017,6 +8291,387 @@ async def test_supervisor_model_turns_after_step_completion(monkeypatch, mode, e
         assert json.loads(run.final_output)["formatter_node_id"] == outputs[-1]
     else:
         assert run.final_output == "Output ready."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["saved", "direct"])
+@pytest.mark.parametrize("user_query", [None, "Does the spreadsheet need re-embedding?"])
+async def test_file_only_flow_tool_short_circuit_vs_supervisor_answer_with_scripted_sdk_model(
+    monkeypatch, mode, user_query
+):
+    """Distinguish tool-receipt short-circuits from authored supervisor prose end to end."""
+    from agents import Runner
+    from src.lib.flows.outcome import FlowRunOutcome
+    from src.lib.openai_agents.streaming_tools import add_specialist_event, set_live_event_list
+    from tests.unit.lib.flows.test_formatter_completion_stop_flow import _ScriptedStreamingFormatterModel
+
+    executor = _executor_module()
+    nodes = [
+        _task_input_node(),
+        _agent_node("source", "gene"),
+        _agent_node("file", "csv_formatter"),
+    ]
+    if mode == "direct":
+        nodes[-1]["data"]["export_execution_mode"] = "direct"
+    flow = _make_output_attachment_flow(nodes, source_node_id="source", output_node_id="file")
+
+    file_details = {
+        "status": "ok",
+        "file_id": "saved-csv",
+        "filename": "reagents.csv",
+        "format": "csv",
+        "download_url": "/api/files/saved-csv/download",
+        "formatter_node_id": "file",
+        "source_node_id": "source",
+        "source_node_ids": ["source"],
+    }
+    receipt = json.dumps(file_details)
+
+    def file_tool(*, tool_name, tool_description, **_kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def export(query: str, output_filename_descriptor: str = "") -> str:
+            if mode == "saved":
+                add_specialist_event(
+                    {
+                        "type": "TOOL_COMPLETE",
+                        "details": {"toolName": "finalize_and_save"},
+                        "internal": {"tool_output": receipt},
+                    }
+                )
+            return receipt
+
+        return export
+
+    def source_tool(*, tool_name, tool_description, **_kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def analyze(query: str) -> str:
+            return "Analysis complete"
+
+        return analyze
+
+    monkeypatch.setattr(executor, "_make_flow_runtime_formatter_tool", file_tool)
+    monkeypatch.setattr(executor, "_create_streaming_tool", source_tool)
+    monkeypatch.setattr(executor, "get_agent_by_id", lambda *_a, **_kw: MagicMock(spec=Agent))
+    monkeypatch.setattr(executor, "_flow_step_candidate_expected_sources", lambda **_kw: [])
+    monkeypatch.setattr(
+        executor,
+        "get_agent_config",
+        lambda _: SimpleNamespace(model="gpt-6.1-sol", temperature=0.0, reasoning=None),
+    )
+    model = _ScriptedStreamingFormatterModel([])
+    monkeypatch.setattr(executor, "get_model_for_agent", lambda *a, **kw: model)
+
+    async def _run_with_real_sdk(**kwargs):
+        supervisor_agent = kwargs["agent"]
+        state = supervisor_agent._flow_execution_state
+        model.steps = [(name, {"query": "run"}) for name in state["ordered_tool_names"]]
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-sdk-file"}}
+        live_events = []
+        set_live_event_list(live_events)
+        try:
+            run = Runner.run_streamed(
+                supervisor_agent,
+                "Run",
+                run_config=SDKRunConfig(tracing_disabled=True),
+            )
+            async for sdk_event in run.stream_events():
+                if sdk_event.type != "run_item_stream_event":
+                    continue
+                if sdk_event.item.type == "tool_call_output_item":
+                    completed = state["completed_steps"][-1]
+                    if completed["node_id"] == "file":
+                        yield {"type": "FILE_READY", "details": file_details}
+                    yield {
+                        "type": "TOOL_COMPLETE",
+                        "details": {"toolName": completed["tool_name"]},
+                    }
+        finally:
+            set_live_event_list(None)
+        # Mirrors runner.py:2604 copying run.final_output into RUN_FINISHED.response
+        # when the SDK run ended via tools_to_final_output with no streamed prose.
+        yield {"type": "RUN_FINISHED", "data": {"response": str(run.final_output)}}
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", _run_with_real_sdk)
+
+    events = [
+        event
+        async for event in execute_flow(
+            flow,
+            user_id="u1",
+            session_id="s1",
+            user_query=user_query,
+        )
+    ]
+    event_types = [event.get("type") for event in events]
+
+    outcome = FlowRunOutcome()
+    for event in events:
+        flat_event = {"type": str(event.get("type") or ""), **(event.get("data") or {})}
+        if "details" in event:
+            flat_event["details"] = event["details"]
+        outcome.observe(flat_event)
+
+    assert "FILE_READY" in event_types
+    assert outcome.status == "completed"
+    if user_query is None:
+        # No curator chat question: SDK stops at tool delivery and raw JSON receipt is never surfaced.
+        assert len(model.requests) == 2
+        assert "RUN_FINISHED" not in event_types
+        assert outcome.final_user_visible_text is None
+    else:
+        # Curator chat question present on file-only flow: supervisor runs closing turn and prose is preserved.
+        assert len(model.requests) == 3
+        assert "RUN_FINISHED" in event_types
+        assert outcome.final_user_visible_text == "Output ready."
+        assert "file_id" not in outcome.final_user_visible_text
+
+
+@pytest.mark.asyncio
+async def test_mixed_independent_terminal_specialist_with_user_query_skips_extra_supervisor_turn(
+    monkeypatch,
+):
+    """Mixed file + independent terminal specialist text stops on tool delivery even with user_query."""
+    from agents import Runner
+    from src.lib.flows.outcome import FlowRunOutcome
+    from src.lib.openai_agents.streaming_tools import add_specialist_event, set_live_event_list
+    from tests.unit.lib.flows.test_formatter_completion_stop_flow import _ScriptedStreamingFormatterModel
+
+    executor = _executor_module()
+    flow = _make_output_attachment_flow(
+        [
+            _task_input_node(),
+            _agent_node("source", "gene"),
+            _agent_node("priority", "disease"),
+            _agent_node("file", "csv_formatter"),
+        ],
+        source_node_id="source",
+        output_node_id="file",
+    )
+    file_details = {
+        "status": "ok",
+        "file_id": "saved-mixed-csv",
+        "filename": "mixed.csv",
+        "format": "csv",
+        "download_url": "/api/files/saved-mixed-csv/download",
+        "formatter_node_id": "file",
+        "source_node_id": "source",
+        "source_node_ids": ["source"],
+    }
+    receipt = json.dumps(file_details)
+
+    def file_tool(*, tool_name, tool_description, **_kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def export(query: str, output_filename_descriptor: str = "") -> str:
+            add_specialist_event(
+                {
+                    "type": "TOOL_COMPLETE",
+                    "details": {"toolName": "finalize_and_save"},
+                    "internal": {"tool_output": receipt},
+                }
+            )
+            return receipt
+
+        return export
+
+    def source_tool(*, tool_name, tool_description, **kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def analyze(query: str) -> str:
+            if "disease" in tool_name:
+                return "Priority: High — relevant terms found."
+            return "Extracted rows."
+
+        return analyze
+
+    monkeypatch.setattr(executor, "_make_flow_runtime_formatter_tool", file_tool)
+    monkeypatch.setattr(executor, "_create_streaming_tool", source_tool)
+    monkeypatch.setattr(executor, "get_agent_by_id", lambda *_a, **_kw: MagicMock(spec=Agent))
+    monkeypatch.setattr(executor, "_flow_step_candidate_expected_sources", lambda **_kw: [])
+    monkeypatch.setattr(
+        executor,
+        "get_agent_config",
+        lambda _: SimpleNamespace(model="gpt-6.1-sol", temperature=0.0, reasoning=None),
+    )
+    model = _ScriptedStreamingFormatterModel([])
+    monkeypatch.setattr(executor, "get_model_for_agent", lambda *a, **kw: model)
+
+    async def _run_with_real_sdk(**kwargs):
+        supervisor_agent = kwargs["agent"]
+        state = supervisor_agent._flow_execution_state
+        model.steps = [(name, {"query": "run"}) for name in state["ordered_tool_names"]]
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-sdk-mixed"}}
+        live_events = []
+        set_live_event_list(live_events)
+        try:
+            run = Runner.run_streamed(
+                supervisor_agent,
+                "Run",
+                run_config=SDKRunConfig(tracing_disabled=True),
+            )
+            async for sdk_event in run.stream_events():
+                if sdk_event.type != "run_item_stream_event":
+                    continue
+                if sdk_event.item.type == "tool_call_output_item":
+                    completed = state["completed_steps"][-1]
+                    if completed["node_id"] == "file":
+                        yield {"type": "FILE_READY", "details": file_details}
+                    yield {
+                        "type": "TOOL_COMPLETE",
+                        "details": {"toolName": completed["tool_name"]},
+                    }
+        finally:
+            set_live_event_list(None)
+        yield {"type": "RUN_FINISHED", "data": {"response": str(run.final_output)}}
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", _run_with_real_sdk)
+
+    events = [
+        event
+        async for event in execute_flow(
+            flow,
+            user_id="u1",
+            session_id="s1",
+            user_query="Does the spreadsheet need re-embedding?",
+        )
+    ]
+    event_types = [event.get("type") for event in events]
+    assert len(model.requests) == 3  # 1 per step; no extra closing model call
+    assert "CHAT_OUTPUT_READY" in event_types
+    assert "FILE_READY" in event_types
+    assert "RUN_FINISHED" not in event_types
+    outcome = FlowRunOutcome()
+    for event in events:
+        flat_event = {"type": str(event.get("type") or ""), **(event.get("data") or {})}
+        if "details" in event:
+            flat_event["details"] = event["details"]
+        outcome.observe(flat_event)
+    assert outcome.final_user_visible_text == "Priority: High — relevant terms found."
+
+
+@pytest.mark.asyncio
+async def test_mixed_finalized_empty_and_file_formatter_skips_extra_supervisor_turn(
+    monkeypatch,
+):
+    """A finalized-empty step alongside a file formatter already supplies canonical chat text."""
+    from agents import Runner
+    from src.lib.flows.outcome import FlowRunOutcome
+    from src.lib.openai_agents.streaming_tools import add_specialist_event, set_live_event_list
+    from tests.unit.lib.flows.test_formatter_completion_stop_flow import _ScriptedStreamingFormatterModel
+
+    executor = _executor_module()
+    flow = _make_output_attachment_flow(
+        [
+            _task_input_node(),
+            _agent_node("source", "gene"),
+            _agent_node("empty_step", "disease"),
+            _agent_node("file", "csv_formatter"),
+        ],
+        source_node_id="source",
+        output_node_id="file",
+    )
+    file_details = {
+        "status": "ok",
+        "file_id": "saved-mixed-empty-csv",
+        "filename": "mixed_empty.csv",
+        "format": "csv",
+        "download_url": "/api/files/saved-mixed-empty-csv/download",
+        "formatter_node_id": "file",
+        "source_node_id": "source",
+        "source_node_ids": ["source"],
+    }
+    receipt = json.dumps(file_details)
+
+    def file_tool(*, tool_name, tool_description, **_kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def export(query: str, output_filename_descriptor: str = "") -> str:
+            add_specialist_event(
+                {
+                    "type": "TOOL_COMPLETE",
+                    "details": {"toolName": "finalize_and_save"},
+                    "internal": {"tool_output": receipt},
+                }
+            )
+            return receipt
+
+        return export
+
+    def source_tool(*, tool_name, tool_description, **kwargs):
+        @function_tool(name_override=tool_name, description_override=tool_description)
+        async def analyze(query: str) -> str:
+            if "disease" in tool_name:
+                return ""
+            return "Extracted rows."
+
+        return analyze
+
+    monkeypatch.setattr(executor, "_make_flow_runtime_formatter_tool", file_tool)
+    monkeypatch.setattr(executor, "_create_streaming_tool", source_tool)
+    monkeypatch.setattr(executor, "get_agent_by_id", lambda *_a, **_kw: MagicMock(spec=Agent))
+    monkeypatch.setattr(executor, "_flow_step_candidate_expected_sources", lambda **_kw: [])
+    monkeypatch.setattr(
+        executor,
+        "get_agent_config",
+        lambda _: SimpleNamespace(model="gpt-6.1-sol", temperature=0.0, reasoning=None),
+    )
+    model = _ScriptedStreamingFormatterModel([])
+    monkeypatch.setattr(executor, "get_model_for_agent", lambda *a, **kw: model)
+
+    async def _run_with_real_sdk(**kwargs):
+        supervisor_agent = kwargs["agent"]
+        state = supervisor_agent._flow_execution_state
+        model.steps = [(name, {"query": "run"}) for name in state["ordered_tool_names"]]
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-sdk-mixed-empty"}}
+        live_events = []
+        set_live_event_list(live_events)
+        try:
+            run = Runner.run_streamed(
+                supervisor_agent,
+                "Run",
+                run_config=SDKRunConfig(tracing_disabled=True),
+            )
+            async for sdk_event in run.stream_events():
+                if sdk_event.type != "run_item_stream_event":
+                    continue
+                if sdk_event.item.type == "tool_call_output_item":
+                    completed = state["completed_steps"][-1]
+                    if completed["node_id"] == "empty_step":
+                        completed["extraction_handoff_audit"] = {
+                            "candidateExpected": False,
+                            "finalizedEmptyExtraction": True,
+                        }
+                    if completed["node_id"] == "file":
+                        yield {"type": "FILE_READY", "details": file_details}
+                    yield {
+                        "type": "TOOL_COMPLETE",
+                        "details": {"toolName": completed["tool_name"]},
+                    }
+        finally:
+            set_live_event_list(None)
+        yield {"type": "RUN_FINISHED", "data": {"response": str(run.final_output)}}
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", _run_with_real_sdk)
+
+    events = [
+        event
+        async for event in execute_flow(
+            flow,
+            user_id="u1",
+            session_id="s1",
+            user_query="Does the spreadsheet need re-embedding?",
+        )
+    ]
+    event_types = [event.get("type") for event in events]
+    assert len(model.requests) == 3  # 1 per step; no extra closing call
+    assert "CHAT_OUTPUT_READY" in event_types
+    assert "FILE_READY" in event_types
+    assert "RUN_FINISHED" not in event_types
+    outcome = FlowRunOutcome()
+    for event in events:
+        flat_event = {"type": str(event.get("type") or ""), **(event.get("data") or {})}
+        if "details" in event:
+            flat_event["details"] = event["details"]
+        outcome.observe(flat_event)
+    assert outcome.status == "completed"
+    assert "finalized with no results" in (outcome.final_user_visible_text or "")
 
 
 class TestFlowStepProgressEvents:

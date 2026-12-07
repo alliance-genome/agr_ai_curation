@@ -2572,6 +2572,259 @@ def test_preferred_flow_answer_and_file_live_persisted_and_replayed(monkeypatch,
             assert text == [expected]
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    ["file_only_answer", "file_only_blank", "file_and_chat_output", "failed_run"],
+)
+def test_preferred_flow_unmocked_executor_persists_supervisor_answer_and_file(
+    monkeypatch, scenario
+):
+    """End-to-end unmocked execute_flow + FlowRunOutcome + durable chat persistence."""
+    flow_id = uuid4()
+    nodes = [
+        {"id": "source", "type": "agent", "data": {"agent_id": "reagent_extractor"}},
+        {"id": "export", "type": "output", "data": {"agent_id": "tsv_formatter"}},
+    ]
+    edges = [
+        {"id": "att-tsv", "source": "source", "target": "export", "role": "output_attachment"}
+    ]
+    ordered_tools = ["ask_tsv_formatter_specialist"]
+    if scenario == "file_and_chat_output":
+        nodes.append(
+            {"id": "chat_out", "type": "output", "data": {"agent_id": "chat_output_formatter"}}
+        )
+        edges.append(
+            {"id": "att-chat", "source": "source", "target": "chat_out", "role": "output_attachment"}
+        )
+        ordered_tools.append("ask_chat_output_formatter_specialist")
+
+    flow = SimpleNamespace(
+        id=flow_id,
+        name="Reagent Extractor (TSV)",
+        flow_definition={"version": "1.1", "entry_node_id": "source", "nodes": nodes, "edges": edges},
+    )
+    request = chat.ChatMessage(
+        message="Does the supplemental spreadsheet need re-embedding before exporting the TSV?",
+        session_id="session-unmocked-file-answer",
+        turn_id="turn-unmocked-file-answer",
+    )
+    file_event = {
+        "type": "FILE_READY",
+        "details": {
+            "file_id": "file-reagents-tsv",
+            "filename": "reagents.tsv",
+            "format": "tsv",
+            "download_url": "/api/files/file-reagents-tsv/download",
+            "formatter_node_id": "export",
+            "source_node_id": "source",
+            "source_node_ids": ["source"],
+        },
+    }
+    supervisor_answer = (
+        "No re-embedding is needed; the supplemental spreadsheet is already indexed "
+        "and the 148-row TSV is available below."
+    )
+    canonical_chat = "Canonical summary table from chat output formatter."
+
+    saved_assistant_rows = []
+    saved_flow_rows = []
+    executions = []
+    completion_db = Mock()
+    completion_db.execute.return_value.scalars.return_value.all.return_value = []
+
+    def append_message(**kwargs):
+        if kwargs["role"] == "flow":
+            saved_flow_rows.append(
+                {
+                    "role": kwargs["role"],
+                    "message_type": kwargs["message_type"],
+                    "content": kwargs["content"],
+                    "payload_json": kwargs["payload_json"],
+                    "turn_id": kwargs["turn_id"],
+                }
+            )
+            return SimpleNamespace(message=None, created=True)
+        record = _assistant_record(
+            session_id=kwargs["session_id"],
+            turn_id=kwargs["turn_id"],
+            content=kwargs["content"],
+            payload_json=kwargs["payload_json"],
+        )
+        saved_assistant_rows.append(record)
+        return SimpleNamespace(message=record, created=True)
+
+    repository = SimpleNamespace(
+        list_recent_messages=lambda **_: [],
+        get_session=lambda **_: request.session_id,
+        get_message_by_turn_id=lambda **_: saved_assistant_rows[0] if saved_assistant_rows else None,
+        append_message=append_message,
+    )
+
+    _patch_chat_impl(monkeypatch, "register_active_stream", AsyncMock(return_value=True))
+    _patch_chat_impl(monkeypatch, "unregister_active_stream", AsyncMock())
+    _patch_chat_impl(monkeypatch, "clear_cancel_signal", AsyncMock())
+    _patch_chat_impl(monkeypatch, "check_cancel_signal", AsyncMock(return_value=False))
+    _patch_chat_impl(monkeypatch, "document_state", SimpleNamespace(get_document=lambda _: None))
+    _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _: [])
+    _patch_chat_impl(monkeypatch, "_get_chat_history_repository", lambda _: repository)
+    _patch_chat_impl(monkeypatch, "SessionLocal", lambda: completion_db)
+    _patch_chat_impl(monkeypatch, "_persist_completed_chat_stream_turn", _persist_completed_chat_stream_turn)
+    _patch_chat_impl(
+        monkeypatch,
+        "_prepare_chat_stream_turn",
+        lambda **_: chat.PreparedChatStreamTurn(
+            turn_id=request.turn_id,
+            effective_user_message=request.message,
+            user_turn_created=not saved_assistant_rows,
+            route=chat.ResolvedChatRoute(
+                mode="flow",
+                target_id=str(flow_id),
+                flow_run_id="run-unmocked-file-answer",
+            ),
+            replay_assistant_turn=saved_assistant_rows[0] if saved_assistant_rows else None,
+        ),
+    )
+
+    completed_steps = []
+    if scenario == "failed_run":
+        completed_steps.append(
+            {
+                "step": 1,
+                "node_id": "source",
+                "agent_id": "reagent_extractor",
+                "agent_name": "Reagent Extractor",
+                "tool_name": "ask_reagent_extractor_specialist",
+                "output": "{}",
+                "candidate": None,
+                "evidence_records": [],
+                "evidence_count": 0,
+                "extraction_handoff_audit": {
+                    "step": 1,
+                    "toolName": "ask_reagent_extractor_specialist",
+                    "agentId": "reagent_extractor",
+                    "agentName": "Reagent Extractor",
+                    "candidateExpected": True,
+                    "candidateBuilt": False,
+                    "candidateRejectReason": "internal_payload_missing",
+                    "adapterKeyResolved": False,
+                    "evidenceCount": 0,
+                    "internalPayloadFound": False,
+                    "internalEventFoundByFlow": False,
+                },
+            }
+        )
+
+    supervisor = SimpleNamespace(
+        _flow_unavailable_steps=[],
+        _flow_execution_state={
+            "ordered_tool_names": ordered_tools,
+            "completed_steps": completed_steps,
+            "evidence_registry": SimpleNamespace(records=lambda: []),
+            "persisted_extraction_results": [],
+        },
+    )
+    monkeypatch.setattr("src.lib.flows.executor.create_flow_supervisor", lambda **_: supervisor)
+    monkeypatch.setattr("src.lib.flows.executor.build_flow_prompt", lambda *_: request.message)
+    monkeypatch.setattr("src.lib.flows.executor.report_runtime_exception", lambda *_, **__: True)
+    _patch_chat_impl(monkeypatch, "report_runtime_exception", lambda *_, **__: True)
+
+    async def runner(**_kwargs):
+        executions.append(True)
+        yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-unmocked-1"}}
+        # Provisional prose must neither duplicate the final answer nor leak on failure.
+        yield {"type": "TEXT_MESSAGE_CONTENT", "data": {"content": "Provisional draft text"}}
+        yield file_event
+        completed_steps.append({"tool_name": "ask_tsv_formatter_specialist", "node_id": "export"})
+        yield {"type": "TOOL_COMPLETE", "details": {"toolName": "ask_tsv_formatter_specialist"}}
+        if scenario == "file_and_chat_output":
+            yield {
+                "type": "CHAT_OUTPUT_READY",
+                "details": {
+                    "output": canonical_chat,
+                    "formatter_node_id": "chat_out",
+                    "source_node_id": "source",
+                    "source_node_ids": ["source"],
+                },
+            }
+            completed_steps.append(
+                {"tool_name": "ask_chat_output_formatter_specialist", "node_id": "chat_out"}
+            )
+            yield {
+                "type": "TOOL_COMPLETE",
+                "details": {"toolName": "ask_chat_output_formatter_specialist"},
+            }
+        response_text = (
+            " \n "
+            if scenario == "file_only_blank"
+            else "Unfinalized text must not leak."
+            if scenario == "failed_run"
+            else supervisor_answer
+        )
+        yield {"type": "RUN_FINISHED", "data": {"response": response_text}}
+
+    monkeypatch.setattr("src.lib.openai_agents.runner.run_agent_streamed", runner)
+
+    def consume():
+        response = asyncio.run(
+            chat.chat_stream_endpoint(
+                chat_message=request,
+                user={"sub": "auth-sub", "cognito:groups": []},
+                db=SimpleNamespace(get=lambda *_: flow, rollback=lambda: None),
+            )
+        )
+        return asyncio.run(_consume_stream(response))
+
+    live = consume()
+    replay = consume()
+    assert len(executions) == 1
+    assert len(saved_assistant_rows) == 1
+    reloaded_assistant = saved_assistant_rows[0]
+
+    if scenario == "failed_run":
+        assert reloaded_assistant.payload_json["terminal_state"] == "turn_failed"
+        assert "Unfinalized text must not leak." not in reloaded_assistant.content
+        for events in (live, replay):
+            assert events[-1]["type"] == "turn_failed"
+            assert not any(event["type"] == "turn_completed" for event in events)
+            assert "Unfinalized text must not leak." not in json.dumps(events)
+        return
+
+    expected_text = (
+        canonical_chat
+        if scenario == "file_and_chat_output"
+        else "Flow 'Reagent Extractor (TSV)' completed. Review the generated results above."
+        if scenario == "file_only_blank"
+        else supervisor_answer
+    )
+    assert reloaded_assistant.content == expected_text
+    assert len(saved_flow_rows) == 1
+    assert saved_flow_rows[0]["message_type"] == "file_download"
+    assert saved_flow_rows[0]["payload_json"]["type"] == "FILE_READY"
+    assert saved_flow_rows[0]["payload_json"]["details"] == file_event["details"]
+
+    for events in (live, replay):
+        assert sum(event["type"] == "FILE_READY" for event in events) == 1
+        assert next(
+            event["details"] for event in events if event["type"] == "FILE_READY"
+        ) == file_event["details"]
+        assert events[-1]["type"] == "turn_completed"
+        assert sum(event["type"] == "turn_completed" for event in events) == 1
+        assert "Provisional draft text" not in json.dumps(events)
+        text_events = [
+            event for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"
+        ]
+        if scenario == "file_and_chat_output":
+            assert text_events == []
+            assert [
+                event["details"]["output"]
+                for event in events
+                if event["type"] == "CHAT_OUTPUT_READY"
+            ] == [canonical_chat]
+        else:
+            assert [event["content"] for event in text_events] == [expected_text]
+            assert all(event.get("observer_reconcile") is True for event in text_events)
+
+
 @pytest.mark.parametrize("interruption", [
     "task_cancel", "stop_at_handoff", "review_stop", "save_failed",
     "stop_at_tool_complete", "cancel_during_runner_drain",
