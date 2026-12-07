@@ -3,7 +3,7 @@
 Every evidence record written since 0.12.0 names the paper file it quotes
 (``file_id``). Before a result's envelopes become a review session, each such id
 must still be a ready file of the paper. The check is structural: it collects the
-ids from the stored envelope (any ``file_id`` key) and compares them with the
+ids from the envelope's evidence sources and compares them with the
 paper's file rows; it never reads the quoted text. Records saved before files were
 recorded carry no ``file_id`` and pass, as before.
 
@@ -41,22 +41,47 @@ class ResultQuotesRemovedFile(ValueError):
         super().__init__(_MESSAGE)
 
 
+# Review source selection and extraction normalization write the envelope registries.
+# Builders also save evidence copies in object payloads. "*" is one array element.
+_RECORD_PATHS = (
+    ("metadata", "evidence_records", "*"),
+    ("metadata", "extraction_metadata", "evidence_records", "*"),
+    ("extracted_objects", "*", "payload", "evidence_records", "*"),
+)
+_FILE_PATHS = tuple(
+    record + source + locator
+    for record in _RECORD_PATHS
+    for source in ((), ("evidence_revision_history", "*", "previous_source"))
+    for locator in (("file_id",), ("source_fragments", "*", "file_id"))
+)
+
+
+def _values_at_path(node: Any, path: tuple[str, ...]) -> Iterator[Any]:
+    if not path:
+        yield node
+    elif path[0] == "*":
+        if isinstance(node, list):
+            for item in node:
+                yield from _values_at_path(item, path[1:])
+    elif isinstance(node, dict) and path[0] in node:
+        yield from _values_at_path(node[path[0]], path[1:])
+
+
 def quoted_file_ids(envelope_json: Any) -> set[str]:
-    """Every ``file_id`` value in a stored envelope (evidence records and their fragments)."""
+    """File IDs on canonical evidence sources and their fragments."""
+    return {
+        value for path in _FILE_PATHS for value in _values_at_path(envelope_json, path)
+        if isinstance(value, str) and value
+    }
 
-    return {value for value in _file_id_values(envelope_json) if isinstance(value, str) and value}
 
-
-def _file_id_values(node: Any) -> Iterator[Any]:
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key == "file_id":
-                yield value
-            else:
-                yield from _file_id_values(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _file_id_values(item)
+def quoted_file_patterns(file_id: UUID) -> Iterator[dict[str, Any]]:
+    """Exact JSONB containment patterns for the same locations checked during Prepare."""
+    for path in _FILE_PATHS:
+        pattern: Any = str(file_id)
+        for key in reversed(path):
+            pattern = [pattern] if key == "*" else {key: pattern}
+        yield pattern
 
 
 def require_quoted_files_ready(db: Session, *, document_id: str, envelope_jsons: Iterable[Any]) -> None:

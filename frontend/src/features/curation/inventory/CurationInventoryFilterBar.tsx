@@ -348,7 +348,7 @@ export default function CurationInventoryFilterBar({
               'aria-label': 'Search sessions',
             }}
             onChange={(event) => onSearchChange(event.target.value)}
-            placeholder="Filter paper, PMID, AGRKB..."
+            placeholder="Search papers or sessions"
             sx={{
               flex: 1,
               minWidth: 0,

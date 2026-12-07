@@ -810,7 +810,8 @@ services:
 
   # Redis for cross-worker state (stream cancellation, etc.) and Langfuse
   redis:
-    image: docker.io/redis:7-alpine
+    # Redis 7.4.12-alpine (multi-architecture manifest digest).
+    image: docker.io/redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: always
     command: >
       --requirepass ${REDIS_AUTH:-CHANGE_ME_REDIS_PASSWORD}
@@ -960,7 +961,8 @@ services:
 
   # PostgreSQL for PDF viewer metadata and feedback storage
   postgres:
-    image: docker.io/postgres:16
+    # PostgreSQL 16.16 on Debian trixie-slim (multi-architecture manifest digest).
+    image: docker.io/postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
     restart: always
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]

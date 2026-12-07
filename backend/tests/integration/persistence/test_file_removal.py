@@ -87,7 +87,13 @@ def cleanup_sessions():
             cleanup_document_curation_dependencies(db, stored.id)
 
 
-def _session_quoting(paper: UUID, *, anchor_file: UUID | None = None, envelope_file: UUID | None = None) -> UUID:
+def _file_evidence(file_id: UUID) -> dict:
+    return {"metadata": {"extraction_metadata": {"evidence_records": [
+        {"evidence_record_id": "ev-1", "file_id": str(file_id), "verified_quote": "Made-up."},
+    ]}}}
+
+
+def _session_quoting(paper: UUID, *, anchor_file: UUID | None = None, envelope: dict | None = None) -> UUID:
     with SessionLocal.begin() as db:
         session_row = CurationReviewSession(
             id=uuid4(), status=CurationSessionStatus.IN_PROGRESS, adapter_key="fixture_adapter",
@@ -110,14 +116,14 @@ def _session_quoting(paper: UUID, *, anchor_file: UUID | None = None, envelope_f
                 candidate_id=candidate.id, source=CurationEvidenceSource.MANUAL,
                 anchor={"snippet_text": "Made-up quote."}, source_file_id=anchor_file,
             ))
-        if envelope_file is not None:
+        if envelope is not None:
             from src.schemas.domain_envelope import DomainEnvelopeStatus
 
             db.add(DomainEnvelopeModel(
                 envelope_id=f"env-{uuid4()}", project_key="example", domain_pack_key="example",
                 adapter_key="example", source_payload_hash="a" * 64, status=DomainEnvelopeStatus.EXTRACTED,
                 document_id=paper, session_id=session_row.id,
-                envelope_json={"objects": [{"evidence": [{"file_id": str(envelope_file), "quote": "Made-up."}]}]},
+                envelope_json=envelope,
             ))
         return session_row.id
 
@@ -199,7 +205,7 @@ async def test_a_file_quoted_in_a_review_session_is_refused_with_the_session(
     session_id = await asyncio.to_thread(
         _session_quoting, paper,
         anchor_file=supplement.id if by == "anchor" else None,
-        envelope_file=supplement.id if by == "envelope" else None,
+        envelope=_file_evidence(supplement.id) if by == "envelope" else None,
     )
     _wire(monkeypatch, owner_id)
 
@@ -216,9 +222,52 @@ async def test_a_file_quoted_in_a_review_session_is_refused_with_the_session(
 async def test_an_envelope_quoting_another_file_does_not_block(owner_id, index, monkeypatch, cleanup_sessions):
     paper = await _paper_with_supplements(owner_id, index, 20)
     main, supplement = _rows(paper)
-    await asyncio.to_thread(_session_quoting, paper, envelope_file=main.id)
+    await asyncio.to_thread(_session_quoting, paper, envelope=_file_evidence(main.id))
     _wire(monkeypatch, owner_id)
     assert (await _remove(paper, supplement.id))["removed"] is True
+
+
+def test_gate_and_removal_query_match_the_same_evidence_sources(owner_id, index, cleanup_sessions):
+    from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile, require_quoted_files_ready
+    from src.lib.document_files.file_removal import quoting_session_ids
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+    paper = _paper(owner_id, index, main_end=1)
+    missing_file = uuid4()
+    file_ref = {"file_id": str(missing_file)}
+    ordinary = DomainEnvelope(
+        envelope_id="example-result",
+        domain_pack_id="example",
+        metadata=file_ref,
+        extracted_objects=[CuratableObjectEnvelope(
+            object_id="example",
+            object_type="Example",
+            payload={**file_ref, "attachments": [{"evidence_records": [file_ref]}]},
+            metadata={
+                **file_ref,
+                "evidence_records": [file_ref],
+                "extraction_metadata": {"evidence_records": [file_ref]},
+            },
+        )],
+    ).model_dump(mode="json")
+    _session_quoting(paper, envelope=ordinary)
+    previous = {"evidence_revision_history": [{"previous_source": file_ref}]}
+    fragments = {"source_fragments": [file_ref]}
+    previous_fragments = {"evidence_revision_history": [{"previous_source": fragments}]}
+    quoting_envelopes = [
+        _file_evidence(missing_file),
+        {"metadata": {"evidence_records": [fragments]}},
+        {"extracted_objects": [{"payload": {"evidence_records": [previous]}}]},
+        {"extracted_objects": [{"payload": {"evidence_records": [previous_fragments]}}]},
+    ]
+    quoting_sessions = [_session_quoting(paper, envelope=envelope) for envelope in quoting_envelopes]
+
+    with SessionLocal() as db:
+        require_quoted_files_ready(db, document_id=str(paper), envelope_jsons=[ordinary])
+        for envelope in quoting_envelopes:
+            with pytest.raises(ResultQuotesRemovedFile):
+                require_quoted_files_ready(db, document_id=str(paper), envelope_jsons=[envelope])
+        assert quoting_session_ids(db, document_id=paper, file_id=missing_file) == sorted(map(str, quoting_sessions))
 
 
 @pytest.mark.asyncio
@@ -351,7 +400,7 @@ def _assert_gone_for_every_reader(paper: UUID, file_id: UUID, owner_id: int) -> 
         assert refused.value.status_code == 400 and refused.value.detail["code"] == "file_not_in_paper"
         with pytest.raises(ResultQuotesRemovedFile):
             require_quoted_files_ready(
-                db, document_id=str(paper), envelope_jsons=[{"evidence": [{"file_id": str(file_id)}]}],
+                db, document_id=str(paper), envelope_jsons=[_file_evidence(file_id)],
             )
 
 
@@ -653,7 +702,7 @@ def _envelope_quoting(paper: UUID, file_id: UUID, *, session_id: UUID | None = N
             session_id=session_id,
             # A result not yet prepared is owned by its extraction result.
             source_extraction_result_id=None if session_id is not None else str(uuid4()),
-            envelope_json={"objects": [{"evidence": [{"file_id": str(file_id), "quote": "Made-up."}]}]},
+            envelope_json=_file_evidence(file_id),
         ))
     return envelope_id
 
@@ -686,14 +735,14 @@ async def test_preparation_refuses_a_result_that_quotes_a_removed_file(owner_id,
     with pytest.raises(ResultQuotesRemovedFile):
         with SessionLocal.begin() as db:
             require_quoted_files_ready(
-                db, document_id=str(paper), envelope_jsons=[{"evidence": [{"file_id": str(other_main.id)}]}],
+                db, document_id=str(paper), envelope_jsons=[_file_evidence(other_main.id)],
             )
 
 
 def test_a_result_saved_before_files_were_recorded_prepares():
     from src.lib.curation_workspace.removed_file_gate import quoted_file_ids, require_quoted_files_ready
 
-    older = {"objects": [{"evidence": [{"quote": "Made-up.", "page": 2}]}]}
+    older = {"metadata": {"evidence_records": [{"verified_quote": "Made-up.", "page": 2}]}}
     assert quoted_file_ids(older) == set()
     with SessionLocal() as db:
         require_quoted_files_ready(db, document_id=str(uuid4()), envelope_jsons=[older])
