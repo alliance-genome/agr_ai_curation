@@ -937,3 +937,127 @@ def test_round2_guards_attempt_token_duplicate_names_flow_pin_and_deferred_snaps
         expired_row = db.get(PDFDocumentFile, expired_file_id)
         assert expired_row is not None
         assert expired_row.status == FILE_STATUS_FAILED
+
+    # 7) Flow preparation race: S1 completes ready BETWEEN reading pending and reading ready
+    #    while S2 stays pending -> S1 is included in SelectedFilesScope and ONLY S2 is warned!
+    #    Also retrying an interrupted flow after clearing Reading restores its saved scope,
+    #    and retrying against a different paper is rejected with HTTP 400.
+    from fastapi import HTTPException
+    from src.lib.document_files import pending_supplements as pending_mod
+
+    race_paper = _make_paper(owner_id)
+    other_paper = _make_paper(owner_id)
+    s1_file_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.add(
+            PdfProcessingJob(
+                document_id=race_paper.id,
+                user_id=owner_id,
+                filename=race_paper.filename,
+                status=PdfJobStatus.RUNNING.value,
+                current_stage=job_service.WAITING_FOR_SUPPLEMENTS_STAGE,
+                progress_percentage=40,
+                message="Waiting",
+                cancel_requested=False,
+                metadata_json={
+                    job_service.JOB_KIND_KEY: job_service.SUPPLEMENT_WAIT_JOB_KIND,
+                    "supplements": [
+                        {"provider_file_id": "pf-race-1", "display_name": "S1.xlsx", "state": "adding", "file_id": None},
+                        {"provider_file_id": "pf-race-2", "display_name": "S2.pdf", "state": "waiting", "file_id": None},
+                    ],
+                },
+            )
+        )
+
+    orig_pending_for_doc = pending_mod.pending_supplements_for_document
+
+    def _complete_s1_between_reads(session, document_id, *, now=None):
+        items = orig_pending_for_doc(session, document_id, now=now)
+        if document_id == race_paper.id:
+            with SessionLocal.begin() as side_db:
+                side_db.add(
+                    PDFDocumentFile(
+                        id=s1_file_id,
+                        document_id=race_paper.id,
+                        role=FILE_ROLE_SUPPLEMENT,
+                        display_name="S1.xlsx",
+                        status=FILE_STATUS_READY,
+                        tab_order=1,
+                        display_mode=DISPLAY_MODE_TEXT,
+                        file_path=f"{auth_sub}/{race_paper.id}/{s1_file_id}.md",
+                        file_hash="7" * 64,
+                        file_size=40,
+                        source_provider_source_file_id="pf-race-1",
+                    )
+                )
+        return items
+
+    race_session_id = f"race-flow-{uuid4()}"
+    race_turn_id = f"turn-{uuid4().hex[:8]}"
+    pending_mod.pending_supplements_for_document = _complete_s1_between_reads
+    try:
+        with SessionLocal() as db:
+            flow_row = db.get(CurationFlow, flow_id)
+            assert flow_row is not None
+            repo = ChatHistoryRepository(db)
+            prepared_race = _prepare_execute_flow_turn(
+                db=db,
+                repository=repo,
+                flow=flow_row,
+                session_id=race_session_id,
+                user_id=auth_sub,
+                user_message="Run race flow",
+                requested_turn_id=race_turn_id,
+                active_document_id=race_paper.id,
+                flow_document_id=race_paper.id,
+            )
+            assert isinstance(prepared_race.reading_scope, SelectedFilesScope)
+            assert str(s1_file_id) in prepared_race.reading_scope.file_ids
+            assert [p.display_name for p in (prepared_race.pending_supplements or ())] == ["S2.pdf"]
+    finally:
+        pending_mod.pending_supplements_for_document = orig_pending_for_doc
+
+    # Clear the curator's mutable Reading selection to empty [], then retry the interrupted turn:
+    # it must restore the original pinned scope & pending snapshot instead of failing with 400!
+    with SessionLocal.begin() as db:
+        db.execute(
+            update(ChatSession)
+            .where(ChatSession.session_id == race_session_id)
+            .values(
+                reading_customized=True,
+                reading_document_id=race_paper.id,
+                reading_file_ids=[],
+            )
+        )
+    with SessionLocal() as db:
+        flow_row = db.get(CurationFlow, flow_id)
+        assert flow_row is not None
+        repo = ChatHistoryRepository(db)
+        retried = _prepare_execute_flow_turn(
+            db=db,
+            repository=repo,
+            flow=flow_row,
+            session_id=race_session_id,
+            user_id=auth_sub,
+            user_message="Run race flow",
+            requested_turn_id=race_turn_id,
+            active_document_id=race_paper.id,
+            flow_document_id=race_paper.id,
+        )
+        assert isinstance(retried.reading_scope, SelectedFilesScope)
+        assert str(s1_file_id) in retried.reading_scope.file_ids
+        assert [p.display_name for p in (retried.pending_supplements or ())] == ["S2.pdf"]
+
+        with pytest.raises(HTTPException) as mismatch_exc:
+            _prepare_execute_flow_turn(
+                db=db,
+                repository=repo,
+                flow=flow_row,
+                session_id=race_session_id,
+                user_id=auth_sub,
+                user_message="Run race flow",
+                requested_turn_id=race_turn_id,
+                active_document_id=other_paper.id,
+                flow_document_id=other_paper.id,
+            )
+        assert mismatch_exc.value.status_code == 400

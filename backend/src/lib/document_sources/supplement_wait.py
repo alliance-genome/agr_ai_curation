@@ -921,7 +921,12 @@ async def _add_ready_supplements(
         if stage.login_gone():
             raise DocumentSourceLoginExpired("Curator sign-in expired")
         entry.state = SupplementState.ADDING
-        await stage.record(pdf_job_service.ADDING_SUPPLEMENTS_STAGE, "Adding supplements")
+        await stage.record(
+            pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
+            "Adding supplements",
+            outage_counts=outage_counts,
+        )
+        outage_counts_before = dict(outage_counts) if outage_counts is not None else None
         settled_outcomes: dict[str, Any] = {}
         display_names: dict[str, str | None] = {}
         add_kwargs: dict[str, Any] = {
@@ -1027,7 +1032,7 @@ async def _add_ready_supplements(
                 outage_counts=outage_counts,
             )
         else:
-            settled_outage = False
+            had_left_out = False
             for outcome in result.files:
                 outcome_entry = stage.entries[outcome.provider_file_id]
                 cleaned_name = _clean_display_name(outcome.display_name)
@@ -1037,6 +1042,7 @@ async def _add_ready_supplements(
                     outcome_entry.state = SupplementState.ADDED
                     outcome_entry.file_id = str(outcome.file_id)
                 else:
+                    had_left_out = True
                     if (
                         caller_reports_download_outages
                         and download_unavailable_ids is not None
@@ -1048,14 +1054,17 @@ async def _add_ready_supplements(
                                 outage_counts["download_unavailable_count"] = (
                                     outage_counts.get("download_unavailable_count", 0) + 1
                                 )
-                                settled_outage = True
                     stage.leave_out(
                         outcome.provider_file_id,
                         outcome.reason_code,
                         measured_value=outcome.measured_value,
                         limit_value=outcome.limit_value,
                     )
-            if settled_outage:
+            if (
+                had_left_out
+                and outage_counts is not None
+                and outage_counts != outage_counts_before
+            ):
                 await stage.record(
                     pdf_job_service.ADDING_SUPPLEMENTS_STAGE,
                     "Adding supplements",

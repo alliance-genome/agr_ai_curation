@@ -78,6 +78,16 @@ export function usePaperFiles(
   const queryClient = useQueryClient()
   const normalizedDocumentId = documentId?.trim() || null
   const hasKnownPending = Boolean(options?.hasKnownPendingSupplements)
+  const mountNetworkFetchSeqRef = useRef<{ docId: string | null; seq: number }>({
+    docId: normalizedDocumentId,
+    seq: normalizedDocumentId ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0) : 0,
+  })
+  if (mountNetworkFetchSeqRef.current.docId !== normalizedDocumentId) {
+    mountNetworkFetchSeqRef.current = {
+      docId: normalizedDocumentId,
+      seq: normalizedDocumentId ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0) : 0,
+    }
+  }
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(normalizedDocumentId ?? ''),
@@ -92,11 +102,20 @@ export function usePaperFiles(
     refetchOnWindowFocus: false,
     refetchOnMount: hasKnownPending ? 'always' : undefined,
     staleTime: hasKnownPending ? 0 : undefined,
-    refetchInterval: (query) => (
-      (query.state.data?.pending_supplements?.length ?? 0) > 0
-        ? PAPER_FILES_PENDING_POLL_INTERVAL_MS
-        : false
-    ),
+    refetchInterval: (query) => {
+      if ((query.state.data?.pending_supplements?.length ?? 0) > 0) {
+        return PAPER_FILES_PENDING_POLL_INTERVAL_MS
+      }
+      if (
+        hasKnownPending
+        && normalizedDocumentId
+        && (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0)
+          <= mountNetworkFetchSeqRef.current.seq
+      ) {
+        return PAPER_FILES_PENDING_POLL_INTERVAL_MS
+      }
+      return false
+    },
   })
 
   const lastPublishedFilesRef = useRef<{ documentId: string; files: ViewerFile[] } | null>(null)
@@ -184,6 +203,12 @@ export function usePaperFiles(
     ? (paperFilesNetworkFetchSeqByDoc.get(normalizedDocumentId) ?? 0)
     : 0
 
+  const hasFreshData = Boolean(
+    normalizedDocumentId
+    && filesQuery.data !== undefined
+    && networkFetchSeq > mountNetworkFetchSeqRef.current.seq,
+  )
+
   return {
     files,
     readyFiles,
@@ -191,7 +216,7 @@ export function usePaperFiles(
     networkFetchSeq,
     isLoading: Boolean(normalizedDocumentId) && filesQuery.isPending,
     isFetching: Boolean(normalizedDocumentId) && filesQuery.isFetching,
-    hasFreshData: Boolean(normalizedDocumentId) && filesQuery.isFetchedAfterMount && filesQuery.data !== undefined,
+    hasFreshData,
     isError: Boolean(normalizedDocumentId) && filesQuery.isError,
     error,
     refetch: () => {

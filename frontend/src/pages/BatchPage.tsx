@@ -638,6 +638,7 @@ const BatchPage: React.FC = () => {
   const shortcutByDocIdRef = useRef<Record<string, BatchReadingShortcut>>({});
   const customizedDocIdsRef = useRef<Set<string>>(new Set());
   const trailingBackgroundFetchDocIdsRef = useRef<Set<string>>(new Set());
+  const refreshSignalSeqByDocIdRef = useRef<Record<string, number>>({});
   const [isStartingBatch, setIsStartingBatch] = useState(false);
 
   // Track in-flight Recent Batch detail fetches so Start Batch / Start New Batch / unmount supersede stale responses
@@ -712,20 +713,21 @@ const BatchPage: React.FC = () => {
   ) => {
     const background = Boolean(options?.background);
     const fromRefreshSignal = Boolean(options?.fromRefreshSignal);
+    if (fromRefreshSignal) {
+      refreshSignalSeqByDocIdRef.current[docId] = (refreshSignalSeqByDocIdRef.current[docId] ?? 0) + 1;
+      setUnconfirmedRefreshDocIds((prev) => {
+        if (prev.has(docId)) return prev;
+        const next = new Set(prev);
+        next.add(docId);
+        return next;
+      });
+    }
     const existingController = fileFetchControllersRef.current.get(docId);
     if (existingController) {
       if (background) {
         // Queue one trailing background refresh so an admission/completion signal
         // arriving during an in-flight GET is never lost.
         trailingBackgroundFetchDocIdsRef.current.add(docId);
-        if (fromRefreshSignal) {
-          setUnconfirmedRefreshDocIds((prev) => {
-            if (prev.has(docId)) return prev;
-            const next = new Set(prev);
-            next.add(docId);
-            return next;
-          });
-        }
         return;
       }
       trailingBackgroundFetchDocIdsRef.current.delete(docId);
@@ -733,6 +735,7 @@ const BatchPage: React.FC = () => {
     }
     const controller = new AbortController();
     fileFetchControllersRef.current.set(docId, controller);
+    const requestSignalSeq = refreshSignalSeqByDocIdRef.current[docId] ?? 0;
 
     if (!background) {
       setFilesByDocId((prev) => ({
@@ -764,12 +767,16 @@ const BatchPage: React.FC = () => {
           error: null,
         },
       }));
-      setUnconfirmedRefreshDocIds((prev) => {
-        if (!prev.has(docId)) return prev;
-        const next = new Set(prev);
-        next.delete(docId);
-        return next;
-      });
+      // Clear the unconfirmed refresh marker ONLY if no newer refresh signal arrived
+      // after this GET started.
+      if ((refreshSignalSeqByDocIdRef.current[docId] ?? 0) <= requestSignalSeq) {
+        setUnconfirmedRefreshDocIds((prev) => {
+          if (!prev.has(docId)) return prev;
+          const next = new Set(prev);
+          next.delete(docId);
+          return next;
+        });
+      }
       const docShortcut = shortcutByDocIdRef.current[docId] ?? defaultReadingShortcutRef.current;
       const isCustomized = customizedDocIdsRef.current.has(docId);
       setSelectedFileIdsByDocId((prev) => {
@@ -805,14 +812,6 @@ const BatchPage: React.FC = () => {
         return;
       }
       console.error(`Failed to load files for document ${docId}:`, error);
-      if (fromRefreshSignal) {
-        setUnconfirmedRefreshDocIds((prev) => {
-          if (prev.has(docId)) return prev;
-          const next = new Set(prev);
-          next.add(docId);
-          return next;
-        });
-      }
       setFilesByDocId((prev) => {
         if (background && prev[docId]?.status === 'ready') {
           // Preserve loaded files and pending warnings across transient poll errors.
@@ -858,6 +857,7 @@ const BatchPage: React.FC = () => {
       customizedDocIdsRef.current.clear();
       shortcutByDocIdRef.current = {};
       defaultReadingShortcutRef.current = 'all';
+      refreshSignalSeqByDocIdRef.current = {};
       setUnconfirmedRefreshDocIds(new Set());
       return;
     }
@@ -889,6 +889,11 @@ const BatchPage: React.FC = () => {
     for (const docId of Object.keys(shortcutByDocIdRef.current)) {
       if (!currentSet.has(docId)) {
         delete shortcutByDocIdRef.current[docId];
+      }
+    }
+    for (const docId of Object.keys(refreshSignalSeqByDocIdRef.current)) {
+      if (!currentSet.has(docId)) {
+        delete refreshSignalSeqByDocIdRef.current[docId];
       }
     }
     setUnconfirmedRefreshDocIds((prev) => {
@@ -939,19 +944,6 @@ const BatchPage: React.FC = () => {
     setClearedBySupplementsOnlyDocIds((prev) => {
       const next = new Set<string>();
       let changed = false;
-      for (const docId of prev) {
-        if (currentSet.has(docId)) {
-          next.add(docId);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-
-    setUnconfirmedRefreshDocIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
       for (const docId of prev) {
         if (currentSet.has(docId)) {
           next.add(docId);

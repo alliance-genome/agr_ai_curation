@@ -71,6 +71,7 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
     lookups, traced = [], []
     monkeypatch.setattr(results, "files_read_for_result",
                         lambda db, **kwargs: lookups.append(kwargs) or FILES)
+    monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(

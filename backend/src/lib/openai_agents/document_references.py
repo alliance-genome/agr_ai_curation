@@ -278,6 +278,7 @@ class SourceBinding:
                 "role": file.role,
                 "converted_artifact_id": file.converted_artifact_id,
                 "converted_artifact_sha256": file.converted_artifact_sha256,
+                **({"pending_keys": list(file.pending_keys)} if file.pending_keys else {}),
             }
             for file_id, file in shown.items()
             if file_id not in already
