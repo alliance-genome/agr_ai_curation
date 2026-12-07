@@ -44,6 +44,10 @@ class PendingSupplementRef(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    pending_key: str | None = Field(
+        default=None,
+        description="Opaque document-scoped key for lossless deduplication across status transitions",
+    )
     display_name: str | None = Field(
         default=None,
         description="Human-readable file name when known; null when unnamed",

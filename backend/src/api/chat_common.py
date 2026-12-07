@@ -1716,6 +1716,11 @@ def _prepare_chat_stream_turn(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
         )
+    scope_pending_supplements = None
+    if active_document_id is not None:
+        from src.lib.document_files.pending_supplements import pending_supplements_for_document
+
+        scope_pending_supplements = tuple(pending_supplements_for_document(db, active_document_id))
 
     if existing_user_turn is None:
         route = _new_chat_route(
@@ -1786,6 +1791,7 @@ def _prepare_chat_stream_turn(
         route=route,
         user_turn_created=user_turn.created,
         reading_scope=resolved_reading.scope,
+        pending_supplements=scope_pending_supplements,
     )
 
 

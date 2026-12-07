@@ -1554,6 +1554,7 @@ class UploadExecutionService:
                         list_files=list_files_for_paper,
                         list_files_from_artifacts=list_files_for_paper_from_artifacts,
                         add_files=add_files_to_paper_with_listing,
+                        caller_reports_download_outages=True,
                     )
                 finally:
                     await _close_provider(provider, operation="supplement_stage_provider_close_failed")

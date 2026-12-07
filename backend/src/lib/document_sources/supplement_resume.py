@@ -80,6 +80,7 @@ def schedule_resumed_wait(
             job.document_id,
             plan,
             resume_entries=entries,
+            resume_outage_counts=claim.outage_counts,
             lifetime_ends_at=deadline,
         )
     finally:

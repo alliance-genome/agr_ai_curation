@@ -42,11 +42,22 @@ function viewerFileListsMatch(
   return true
 }
 
+export interface UsePaperFilesOptions {
+  /**
+   * When the caller already received pending supplements from another authoritative
+   * endpoint (such as workspace session load), force a fresh mount check so a stale
+   * cached `pending_supplements: []` entry cannot suppress live warnings or polling.
+   */
+  hasKnownPendingSupplements?: boolean
+}
+
 export interface UsePaperFilesResult {
   files: ViewerFile[]
   readyFiles: ViewerFile[]
   pendingSupplements: PendingSupplement[]
   isLoading: boolean
+  isFetching: boolean
+  hasFreshData: boolean
   isError: boolean
   error: Error | null
   refetch: () => void
@@ -56,9 +67,13 @@ export interface UsePaperFilesResult {
  * Subscribe to a paper's files through the shared `paperFilesQueryKey(documentId)`
  * React Query cache plus same-tab and cross-tab viewer file refresh events.
  */
-export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
+export function usePaperFiles(
+  documentId: string | null,
+  options?: UsePaperFilesOptions,
+): UsePaperFilesResult {
   const queryClient = useQueryClient()
   const normalizedDocumentId = documentId?.trim() || null
+  const hasKnownPending = Boolean(options?.hasKnownPendingSupplements)
 
   const filesQuery = useQuery({
     queryKey: paperFilesQueryKey(normalizedDocumentId ?? ''),
@@ -66,6 +81,8 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
     enabled: Boolean(normalizedDocumentId),
     retry: false,
     refetchOnWindowFocus: false,
+    refetchOnMount: hasKnownPending ? 'always' : undefined,
+    staleTime: hasKnownPending ? 0 : undefined,
     refetchInterval: (query) => (
       (query.state.data?.pending_supplements?.length ?? 0) > 0
         ? PAPER_FILES_PENDING_POLL_INTERVAL_MS
@@ -108,13 +125,17 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
       queryClient.setQueryData<ViewerFilesPayload>(
         paperFilesQueryKey(normalizedDocumentId),
         (existing) => {
-          if (existing && viewerFileListsMatch(existing.files, combined)) {
+          // Never fabricate a cache entry with `pending_supplements: []` when the
+          // full `/files` payload has not been fetched yet — let `filesQuery` load it.
+          if (!existing) {
+            return existing
+          }
+          if (viewerFileListsMatch(existing.files, combined)) {
             return existing
           }
           return {
-            document_id: normalizedDocumentId,
+            ...existing,
             files: combined,
-            pending_supplements: existing?.pending_supplements ?? [],
           }
         },
       )
@@ -155,6 +176,8 @@ export function usePaperFiles(documentId: string | null): UsePaperFilesResult {
     readyFiles,
     pendingSupplements,
     isLoading: Boolean(normalizedDocumentId) && filesQuery.isPending,
+    isFetching: Boolean(normalizedDocumentId) && filesQuery.isFetching,
+    hasFreshData: Boolean(normalizedDocumentId) && filesQuery.isFetchedAfterMount && !filesQuery.isError,
     isError: Boolean(normalizedDocumentId) && filesQuery.isError,
     error,
     refetch: () => {

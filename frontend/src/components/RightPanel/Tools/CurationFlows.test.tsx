@@ -188,4 +188,22 @@ describe('CurationFlows Reading context', () => {
     )
     expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
   })
+
+  it('disables Run while initial paper files and pending-supplement status are still loading', async () => {
+    renderFlows({
+      documentId: 'doc-1',
+      readyFiles: [],
+      pendingSupplements: [],
+      selectedFileIds: [],
+      customized: false,
+      label: 'Loading files…',
+      tooltip: '',
+      isEmptySelection: false,
+      isLoadingFiles: true,
+    })
+
+    expect(await screen.findByText('Gene Extraction')).toBeInTheDocument()
+    expect(screen.getByText('Loading files…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+  })
 })

@@ -350,13 +350,23 @@ def list_document_files(
     user: dict = get_auth_dependency(),
 ) -> DocumentFilesResponse:
     """Every file of the paper, in tab order, with URLs for the files the viewer can show."""
-    from src.lib.document_files.pending_supplements import pending_supplements_for_document
+    from src.lib.document_files.pending_supplements import (
+        filter_ready_pending_supplements,
+        pending_supplements_for_document,
+    )
 
     record = _get_document(db, document_id, user).record
+    # Read pending supplements BEFORE refreshing record.files so a final supplement
+    # committing between the two reads never yields stale files alongside pending=[].
+    pending = pending_supplements_for_document(db, record.id)
+    if isinstance(db, Session):
+        db.expire(record, ["files"])
+    files = viewer_file_refs(record)
+    pending = filter_ready_pending_supplements(record.id, pending, record.files)
     return DocumentFilesResponse(
         document_id=record.id,
-        files=viewer_file_refs(record),
-        pending_supplements=pending_supplements_for_document(db, record.id),
+        files=files,
+        pending_supplements=pending,
     )
 
 

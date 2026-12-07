@@ -32,6 +32,7 @@ from src.lib.document_files.pending_supplements import (
     pending_supplements_for_document,
     serialize_pending_supplements,
 )
+from src.lib.document_files.readable import current_pending_supplements_snapshot
 from src.lib.openai_agents.extraction_trace_events import write_extraction_trace_event
 from src.models.sql.database import SessionLocal
 from src.schemas.curation_workspace import (
@@ -1006,7 +1007,14 @@ def _build_extraction_result_record(
     require_recorded_resolution_states(request.payload_json, adapter_key=request.adapter_key)
     metadata = dict(request.metadata)
     if request.input_files_read is None and PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY not in metadata:
-        pending = pending_supplements_for_document(session, UUID(str(request.document_id)))
+        if request.pending_supplements_at_extraction is not None:
+            pending = request.pending_supplements_at_extraction
+        else:
+            captured = current_pending_supplements_snapshot(request.document_id)
+            if captured is not None:
+                pending = list(captured)
+            else:
+                pending = pending_supplements_for_document(session, UUID(str(request.document_id)))
         if pending:
             metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(pending)
     return CurationExtractionResultRecordModel(

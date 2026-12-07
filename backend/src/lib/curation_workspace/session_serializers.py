@@ -250,7 +250,7 @@ def _session_document_ref(
         provider_supplement_count=(
             provider_supplement_count(document) if include_curator_link else 0
         ),
-        pending_supplements=list(pending_supplements or ()),
+        pending_supplements=list(pending_supplements or ()) if include_curator_link else [],
     )
 
 
@@ -798,7 +798,14 @@ def _session_detail(
     from src.lib.document_files.pending_supplements import pending_supplements_for_documents
 
     adapter = load_curation_adapter_registry().get_export_adapter(session.adapter_key)
-    pending_by_doc = pending_supplements_for_documents(db, (session.document_id,))
+    session_owner = user_map.get(session.created_by_id) if session.created_by_id else None
+    viewer_user_id = session_owner.id if session_owner is not None else None
+    doc = document_map.get(session.document_id)
+    pending_by_doc = (
+        pending_supplements_for_documents(db, (session.document_id,))
+        if doc is not None and _curator_link_visible_to_viewer(doc, viewer_user_id)
+        else {}
+    )
     summary = _session_summary(
         session,
         document_map,

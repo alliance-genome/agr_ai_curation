@@ -2214,9 +2214,12 @@ describe('BatchPage', () => {
               status: 'completed',
               selected_file_ids: ['f-main'],
               files_read: [{ file_id: 'f-main', file_name: 'paper.pdf', role: 'main', removed: false }],
-              pending_supplements: [],
+              pending_supplements: [
+                { pending_key: 'k-live-2', display_name: 'Figure_S2.pdf', state: 'adding', pause_reason: null },
+              ],
               extraction_pending_supplements: [
-                { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+                { pending_key: 'k-hist-1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+                { pending_key: 'k-live-2', display_name: 'Figure_S2.pdf', state: 'waiting', pause_reason: null },
               ],
               skip_reason: null,
               result_files: [],
@@ -2240,7 +2243,7 @@ describe('BatchPage', () => {
               text_url: null,
             }],
             pending_supplements: [
-              { display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+              { pending_key: 'k-hist-1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
             ],
           }))
         }
@@ -2255,9 +2258,151 @@ describe('BatchPage', () => {
       expect(screen.getByRole('button', { name: 'Reading: Main paper, 1 pending' })).toBeInTheDocument()
 
       fireEvent.click(await screen.findByText('Evidence Flow'))
-      expect(await screen.findByTestId('batch-run-pending-warning-doc-1')).toHaveTextContent(
-        '1 supplement was pending during extraction and was not read (Table_S1.xlsx)',
+      const runNote = await screen.findByTestId('batch-run-pending-warning-doc-1')
+      expect(runNote).toHaveTextContent('1 supplement is still being added (Figure_S2.pdf)')
+      expect(runNote).toHaveTextContent(
+        '1 supplement was pending for this extraction and was not read (Table_S1.xlsx)',
       )
+    })
+
+    it('background Setup refresh preserves interactivity and auto-selects newly ready supplements under All files', async () => {
+      let filesFetchCount = 0
+      const submittedBodies: Array<{ documents: Array<{ document_id: string; selected_file_ids: string[] }> }> = []
+
+      mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === `/api/flows?page=1&page_size=${DEFAULT_FLOW_LIST_PAGE_SIZE}`) {
+          return Promise.resolve(jsonResponse({
+            flows: [{
+              id: 'flow-1', user_id: 7, name: 'Evidence Flow', description: 'Flow 1',
+              step_count: 2, execution_count: 1, last_executed_at: null,
+              created_at: '2026-04-02T00:00:00Z', updated_at: '2026-04-03T00:00:00Z',
+            }],
+            total: 1, page: 1, page_size: DEFAULT_FLOW_LIST_PAGE_SIZE,
+          }))
+        }
+        if (url === '/api/batches' && init?.method === 'POST') {
+          submittedBodies.push(JSON.parse(String(init.body)))
+          return Promise.resolve(jsonResponse({
+            id: 'batch-after-refresh',
+            flow_id: 'flow-1',
+            flow_name: 'Evidence Flow',
+            status: 'pending',
+            total_documents: 1,
+            completed_documents: 0,
+            failed_documents: 0,
+            skipped_documents: 0,
+            review_pending_documents: 0,
+            review_exhausted_documents: 0,
+            interrupted_documents: 0,
+            created_at: '2026-04-03T00:00:00Z',
+            started_at: null,
+            completed_at: null,
+            documents: [{
+              id: 'bd-1',
+              document_id: 'doc-1',
+              document_title: 'Alpha paper',
+              position: 0,
+              status: 'pending',
+              selected_file_ids: ['f-main', 'f-supp1'],
+              files_read: null,
+              result_files: [],
+            }],
+          }))
+        }
+        if (url === '/api/flows/flow-1/validate-batch') {
+          return Promise.resolve(jsonResponse({ valid: true, errors: [] }))
+        }
+        if (url === '/api/batches' || url.startsWith('/api/batches?status=terminal') || url === '/api/batches?status=active') {
+          return Promise.resolve(jsonResponse({ batches: [] }))
+        }
+        if (url === '/api/pdf-viewer/documents/doc-1/files') {
+          filesFetchCount += 1
+          if (filesFetchCount === 1) {
+            return Promise.resolve(jsonResponse({
+              document_id: 'doc-1',
+              files: [{
+                file_id: 'f-main',
+                role: 'main',
+                display_name: 'paper.pdf',
+                display_mode: 'local_pdf',
+                status: 'ready',
+                tab_order: 0,
+                page_count: 10,
+                content_url: '/api/pdf-viewer/documents/doc-1/files/f-main/content',
+                download_url: '/api/weaviate/documents/doc-1/files/f-main/download',
+                text_url: null,
+              }],
+              pending_supplements: [
+                { pending_key: 'k-s1', display_name: 'Table_S1.xlsx', state: 'waiting', pause_reason: null },
+              ],
+            }))
+          }
+          return Promise.resolve(jsonResponse({
+            document_id: 'doc-1',
+            files: [
+              {
+                file_id: 'f-main',
+                role: 'main',
+                display_name: 'paper.pdf',
+                display_mode: 'local_pdf',
+                status: 'ready',
+                tab_order: 0,
+                page_count: 10,
+                content_url: '/api/pdf-viewer/documents/doc-1/files/f-main/content',
+                download_url: '/api/weaviate/documents/doc-1/files/f-main/download',
+                text_url: null,
+              },
+              {
+                file_id: 'f-supp1',
+                role: 'supplement',
+                display_name: 'Table_S1.xlsx',
+                display_mode: 'text',
+                status: 'ready',
+                tab_order: 1,
+                page_count: null,
+                content_url: null,
+                download_url: '/api/weaviate/documents/doc-1/files/f-supp1/download',
+                text_url: '/api/pdf-viewer/documents/doc-1/files/f-supp1/text',
+              },
+            ],
+            pending_supplements: [],
+          }))
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`))
+      })
+
+      renderPage([{ id: 'doc-1', title: 'Alpha paper' }])
+      expect(await screen.findByRole('button', { name: 'Reading: Main paper, 1 pending' })).toBeInTheDocument()
+
+      // Simulate cross-tab paper-files refresh when Table_S1.xlsx becomes ready.
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: 'agr:paper-files-refresh',
+            newValue: JSON.stringify({
+              documentId: 'doc-1',
+              timestamp: Date.now(),
+              nonce: 'refresh-1',
+              senderId: 'other-tab',
+            }),
+          }),
+        )
+      })
+
+      expect(await screen.findByRole('button', { name: 'Reading: Both files' })).toBeInTheDocument()
+      expect(screen.queryByTestId('batch-setup-pending-supplements-alert')).not.toBeInTheDocument()
+
+      // Select the flow and start the batch — both main + newly ready supplement must be submitted.
+      fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Curation flow' }))
+      fireEvent.click(await screen.findByRole('option', { name: 'Evidence Flow' }))
+      const startBtn = await screen.findByRole('button', { name: 'Run batch' })
+      await waitFor(() => expect(startBtn).toBeEnabled())
+      fireEvent.click(startBtn)
+      await waitFor(() => expect(submittedBodies.length).toBe(1))
+      expect(submittedBodies[0]!.documents).toEqual([
+        { document_id: 'doc-1', selected_file_ids: ['f-main', 'f-supp1'] },
+      ])
     })
   })
 })

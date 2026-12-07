@@ -678,6 +678,7 @@ def _build_persistence_request(
     from src.lib.document_files.pending_supplements import (
         PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY,
         collect_extraction_pending_supplements,
+        filter_pending_supplements_read_in_files,
         serialize_pending_supplements,
     )
 
@@ -695,6 +696,14 @@ def _build_persistence_request(
     }
     extraction_pending = collect_extraction_pending_supplements(
         record.metadata for record in extraction_results
+    )
+    all_read_files = [
+        entry
+        for record in extraction_results
+        for entry in (record.files_read or ())
+    ]
+    extraction_pending = filter_pending_supplements_read_in_files(
+        extraction_pending, all_read_files
     )
     if extraction_pending:
         prep_metadata[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY] = serialize_pending_supplements(

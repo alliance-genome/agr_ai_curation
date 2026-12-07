@@ -2378,9 +2378,9 @@ export function useChatController({
           ? [UNSUPPORTED_CURATION_REVIEW_MESSAGE]
           : prepPreview.blocking_reasons,
         pending_supplements:
-          prepPreview.pending_supplements && prepPreview.pending_supplements.length > 0
-            ? prepPreview.pending_supplements
-            : paperFiles.pendingSupplements,
+          activeDocumentId && !paperFiles.isLoading && !paperFiles.isError
+            ? paperFiles.pendingSupplements
+            : (prepPreview.pending_supplements ?? paperFiles.pendingSupplements),
       }
     : null
   const prepSupplementalNotice = prepPreview?.ready && hasUnsupportedEvidenceMessages

@@ -40,20 +40,17 @@ export function pendingSupplementStateLabel(
   }
 }
 
+/**
+ * Format the already-bounded per-paper pending supplement names without
+ * introducing an arbitrary hardcoded truncation cap.
+ */
 export function formatPendingSupplementNames(
   items: readonly PendingSupplement[],
-  maxShown: number = 2,
 ): string {
   if (items.length === 0) {
     return ''
   }
-  const names = items.map(pendingSupplementName)
-  if (names.length <= maxShown) {
-    return names.join(', ')
-  }
-  const shown = names.slice(0, maxShown).join(', ')
-  const remaining = names.length - maxShown
-  return `${shown}, and ${remaining} more`
+  return items.map(pendingSupplementName).join(', ')
 }
 
 export function formatPendingSupplementsCountLabel(
@@ -76,6 +73,36 @@ function pendingVerbPhrase(items: readonly PendingSupplement[]): string {
     return items.length === 1 ? 'is still converting' : 'are still converting'
   }
   return items.length === 1 ? 'is still pending' : 'are still pending'
+}
+
+function distinctHistoricalPendingSupplements(
+  livePending: readonly PendingSupplement[],
+  extractionPending: readonly PendingSupplement[],
+): PendingSupplement[] {
+  if (extractionPending.length === 0) {
+    return []
+  }
+  if (livePending.length === 0) {
+    return [...extractionPending]
+  }
+  const liveKeys = new Set(
+    livePending
+      .map((item) => item.pending_key?.trim())
+      .filter((key): key is string => Boolean(key)),
+  )
+  const liveNames = new Set(
+    livePending
+      .map((item) => item.display_name?.trim())
+      .filter((name): name is string => Boolean(name)),
+  )
+  return extractionPending.filter((item) => {
+    const key = item.pending_key?.trim()
+    if (key) {
+      return !liveKeys.has(key)
+    }
+    const name = item.display_name?.trim()
+    return Boolean(name) && !liveNames.has(name!)
+  })
 }
 
 export function formatFlowPendingSupplementsWarning(
@@ -110,8 +137,28 @@ export function formatBatchRunPendingSupplementsNote(
     return `${count} ${noun} ${verb} (${names})`
   }
   return count === 1
-    ? `1 supplement was pending during extraction and was not read (${names})`
-    : `${count} supplements were pending during extraction and were not read (${names})`
+    ? `1 supplement was pending for this extraction and was not read (${names})`
+    : `${count} supplements were pending for this extraction and were not read (${names})`
+}
+
+export function formatBatchRunCombinedPendingSupplementsNote(
+  livePending: readonly PendingSupplement[],
+  extractionPending: readonly PendingSupplement[],
+): string | null {
+  const hasLive = livePending.length > 0
+  const historicalOnly = distinctHistoricalPendingSupplements(livePending, extractionPending)
+  if (!hasLive && historicalOnly.length === 0) {
+    return null
+  }
+  if (!hasLive) {
+    return formatBatchRunPendingSupplementsNote(historicalOnly, 'at_extraction')
+  }
+  const liveNote = formatBatchRunPendingSupplementsNote(livePending, 'live')
+  if (historicalOnly.length === 0) {
+    return liveNote
+  }
+  const historicalNote = formatBatchRunPendingSupplementsNote(historicalOnly, 'at_extraction')
+  return `${liveNote}; ${historicalNote}`
 }
 
 export function formatCurationPendingSupplementsWarning(
@@ -127,36 +174,26 @@ export function formatCurationPendingSupplementsWarning(
     const count = livePending.length
     const noun = count === 1 ? 'supplement' : 'supplements'
     const verb = pendingVerbPhrase(livePending)
-    const names = formatPendingSupplementNames(livePending, 3)
+    const names = formatPendingSupplementNames(livePending)
     const pauseHint = livePending.some((item) => item.state === 'paused')
       ? ' Resume the wait in PDF Jobs to finish adding them.'
       : ''
     const liveMessage = `${count} ${noun} ${verb} on this paper and ${count === 1 ? 'has' : 'have'} not been read yet (${names}).${pauseHint}`
-    if (hasExtraction) {
-      const liveNames = new Set(
-        livePending
-          .map((item) => item.display_name?.trim())
-          .filter((name): name is string => Boolean(name)),
-      )
-      const finishedSinceExtraction = extractionPending.filter((item) => {
-        const name = item.display_name?.trim()
-        return Boolean(name) && !liveNames.has(name!)
-      })
-      if (finishedSinceExtraction.length > 0) {
-        const finishedCount = finishedSinceExtraction.length
-        const finishedNoun = finishedCount === 1 ? 'supplement' : 'supplements'
-        const finishedNames = formatPendingSupplementNames(finishedSinceExtraction, 3)
-        return `${liveMessage} ${finishedCount} other ${finishedNoun} finished after extraction and ${finishedCount === 1 ? 'was' : 'were'} not read (${finishedNames}).`
-      }
+    const otherAtExtraction = distinctHistoricalPendingSupplements(livePending, extractionPending)
+    if (otherAtExtraction.length > 0) {
+      const otherCount = otherAtExtraction.length
+      const otherNoun = otherCount === 1 ? 'supplement' : 'supplements'
+      const otherNames = formatPendingSupplementNames(otherAtExtraction)
+      return `${liveMessage} ${otherCount} other ${otherNoun} ${otherCount === 1 ? 'was' : 'were'} pending for this extraction and ${otherCount === 1 ? 'was' : 'were'} not read (${otherNames}).`
     }
     return liveMessage
   }
   const count = extractionPending.length
   const noun = count === 1 ? 'supplement' : 'supplements'
-  const names = formatPendingSupplementNames(extractionPending, 3)
+  const names = formatPendingSupplementNames(extractionPending)
   return count === 1
-    ? `1 ${noun} was still pending when extraction ran and was not read (${names}). Re-run extraction if you want it included.`
-    : `${count} ${noun} were still pending when extraction ran and were not read (${names}). Re-run extraction if you want them included.`
+    ? `1 ${noun} was pending for this extraction and was not read (${names}). Re-run extraction if you want it included.`
+    : `${count} ${noun} were pending for this extraction and were not read (${names}). Re-run extraction if you want them included.`
 }
 
 export function formatCurationHeaderPendingLabel(
@@ -182,6 +219,9 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
   if (typeof record.state !== 'string' || !VALID_STATES.has(record.state)) {
     return null
   }
+  const pendingKey = typeof record.pending_key === 'string'
+    ? (record.pending_key.trim() || null)
+    : null
   const displayName = typeof record.display_name === 'string'
     ? (record.display_name.trim() || null)
     : null
@@ -193,6 +233,7 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
       ? (record.pause_reason as PendingSupplementPauseReason)
       : null
   return {
+    ...(pendingKey !== null ? { pending_key: pendingKey } : {}),
     display_name: displayName,
     state,
     pause_reason: pauseReason,
@@ -200,38 +241,69 @@ function parseMetadataPendingEntry(raw: unknown): PendingSupplement | null {
 }
 
 export function extractPendingSupplementsFromExtractionResults(
-  extractionResults: ReadonlyArray<{ metadata?: Record<string, unknown> | null }> | null | undefined,
+  extractionResults: ReadonlyArray<{
+    metadata?: Record<string, unknown> | null
+    files_read?: ReadonlyArray<{ role?: string | null; file_name?: string | null }> | null
+  }> | null | undefined,
 ): PendingSupplement[] {
   if (!extractionResults || extractionResults.length === 0) {
     return []
   }
-  const named: PendingSupplement[] = []
-  const seenNamed = new Set<string>()
-  const unnamedMaxByKey = new Map<string, { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }>()
+  const ordered: PendingSupplement[] = []
+  const indexByKey = new Map<string, number>()
+  const legacySeenNamed = new Set<string>()
+  const legacyUnnamedMaxByKey = new Map<
+    string,
+    { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }
+  >()
+  const readSupplementNames = new Set<string>()
 
   for (const result of extractionResults) {
+    if (Array.isArray(result.files_read)) {
+      for (const fileEntry of result.files_read) {
+        if (fileEntry?.role === 'supplement' && typeof fileEntry.file_name === 'string') {
+          const trimmed = fileEntry.file_name.trim()
+          if (trimmed) {
+            readSupplementNames.add(trimmed)
+          }
+        }
+      }
+    }
     const rawList = result.metadata?.[PENDING_SUPPLEMENTS_AT_EXTRACTION_KEY]
     if (!Array.isArray(rawList)) {
       continue
     }
-    const unnamedInResult = new Map<string, { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }>()
+    const legacyUnnamedInResult = new Map<
+      string,
+      { state: PendingSupplementState; pause_reason: PendingSupplementPauseReason | null; count: number }
+    >()
     for (const rawEntry of rawList) {
       const parsed = parseMetadataPendingEntry(rawEntry)
       if (!parsed) {
         continue
       }
+      if (parsed.pending_key) {
+        const existingIdx = indexByKey.get(parsed.pending_key)
+        if (existingIdx === undefined) {
+          indexByKey.set(parsed.pending_key, ordered.length)
+          ordered.push(parsed)
+        } else if (ordered[existingIdx]!.display_name === null && parsed.display_name !== null) {
+          ordered[existingIdx] = { ...ordered[existingIdx]!, display_name: parsed.display_name }
+        }
+        continue
+      }
       if (parsed.display_name !== null) {
-        if (!seenNamed.has(parsed.display_name)) {
-          seenNamed.add(parsed.display_name)
-          named.push(parsed)
+        if (!legacySeenNamed.has(parsed.display_name)) {
+          legacySeenNamed.add(parsed.display_name)
+          ordered.push(parsed)
         }
       } else {
         const key = `${parsed.state}:${parsed.pause_reason ?? ''}`
-        const existing = unnamedInResult.get(key)
+        const existing = legacyUnnamedInResult.get(key)
         if (existing) {
           existing.count += 1
         } else {
-          unnamedInResult.set(key, {
+          legacyUnnamedInResult.set(key, {
             state: parsed.state,
             pause_reason: parsed.pause_reason,
             count: 1,
@@ -239,22 +311,38 @@ export function extractPendingSupplementsFromExtractionResults(
         }
       }
     }
-    for (const [key, entry] of unnamedInResult.entries()) {
-      const prev = unnamedMaxByKey.get(key)
+    for (const [key, entry] of legacyUnnamedInResult.entries()) {
+      const prev = legacyUnnamedMaxByKey.get(key)
       if (!prev || entry.count > prev.count) {
-        unnamedMaxByKey.set(key, entry)
+        legacyUnnamedMaxByKey.set(key, entry)
       }
     }
   }
 
-  for (const entry of unnamedMaxByKey.values()) {
+  for (const entry of legacyUnnamedMaxByKey.values()) {
     for (let i = 0; i < entry.count; i += 1) {
-      named.push({
+      ordered.push({
         display_name: null,
         state: entry.state,
         pause_reason: entry.pause_reason,
       })
     }
   }
-  return named
+
+  if (readSupplementNames.size === 0) {
+    return ordered
+  }
+  const nameCounts = new Map<string, number>()
+  for (const item of ordered) {
+    if (item.display_name) {
+      nameCounts.set(item.display_name, (nameCounts.get(item.display_name) ?? 0) + 1)
+    }
+  }
+  return ordered.filter(
+    (item) => !(
+      item.display_name
+      && nameCounts.get(item.display_name) === 1
+      && readSupplementNames.has(item.display_name)
+    ),
+  )
 }

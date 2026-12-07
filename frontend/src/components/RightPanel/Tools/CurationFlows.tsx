@@ -179,7 +179,8 @@ export default function CurationFlows({
   const pendingSupplements = readingSummary?.documentId
     ? (readingSummary.pendingSupplements ?? [])
     : []
-  const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError)
+  const isReadingLoading = Boolean(readingSummary?.documentId && readingSummary.isLoadingFiles)
+  const isReadingBlocked = isReadingSelectionEmpty || Boolean(readingFilesError) || isReadingLoading
   const run = async (flow: FlowSummaryResponse) => {
     if (!sessionId || isExecuting || isReadingBlocked) return
     setRunError(null)

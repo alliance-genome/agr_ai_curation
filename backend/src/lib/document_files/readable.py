@@ -59,10 +59,38 @@ ReadableFingerprint = tuple[SelectedFilesScope | None, tuple[tuple[str, int, int
 _READING_SCOPE: ContextVar[ReadingScope | SelectedFilesScope] = ContextVar(
     "document_reading_scope", default=ReadingScope.ALL_READY_FILES,
 )
+_PENDING_SUPPLEMENTS_SNAPSHOT: ContextVar[tuple[str, tuple[object, ...]] | None] = ContextVar(
+    "document_pending_supplements_snapshot", default=None,
+)
 
 
 def current_reading_scope() -> ReadingScope | SelectedFilesScope:
     return _READING_SCOPE.get()
+
+
+def current_pending_supplements_snapshot(document_id: UUID | str) -> tuple[object, ...] | None:
+    """Return the pending-supplement snapshot captured when this run established its reading scope."""
+    captured = _PENDING_SUPPLEMENTS_SNAPSHOT.get()
+    if captured is None:
+        return None
+    captured_doc_id, items = captured
+    if captured_doc_id != str(UUID(str(document_id))):
+        return None
+    return items
+
+
+@contextmanager
+def pending_supplements_snapshot_scope(
+    document_id: UUID | str,
+    pending: tuple[object, ...] | list[object],
+) -> Iterator[None]:
+    """Bind the scope-lock pending-supplement snapshot for ``document_id`` during an agent run."""
+    normalized_id = str(UUID(str(document_id)))
+    token = _PENDING_SUPPLEMENTS_SNAPSHOT.set((normalized_id, tuple(pending)))
+    try:
+        yield
+    finally:
+        _PENDING_SUPPLEMENTS_SNAPSHOT.reset(token)
 
 
 @contextmanager

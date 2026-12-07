@@ -3024,6 +3024,14 @@ class CurationExtractionPersistenceRequest(CurationWorkspaceBaseModel):
             "input has none recorded; no history lookup is made"
         ),
     )
+    pending_supplements_at_extraction: Optional[list[PendingSupplementRef]] = Field(
+        default=None,
+        description=(
+            "Optional snapshot of supplements that were still pending when the producing run "
+            "established its reading scope. None falls back to active scope context or DB lookup; "
+            "an empty list explicitly records that no supplements were pending."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_curation_prep_adapter_key(self) -> "CurationExtractionPersistenceRequest":

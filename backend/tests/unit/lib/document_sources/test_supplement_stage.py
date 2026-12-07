@@ -243,10 +243,12 @@ def job(monkeypatch):
         stage.pdf_job_service, "update_progress",
         lambda **kwargs: state.progress.append(kwargs),
     )
-    def pause(*, job_id, reason, supplements):
+    def pause(*, job_id, reason, supplements, outage_counts=None):
         assert job_id == JOB_ID and reason == "auth_expired"
         state.status = "paused"
-        state.progress.append({"stage": "paused", "metadata": {"supplements": supplements}})
+        state.progress.append(
+            {"stage": "paused", "metadata": {"supplements": supplements, "outage_counts": outage_counts}}
+        )
 
     monkeypatch.setattr(stage.pdf_job_service, "pause_supplement_wait", pause)
     for name in (
@@ -1634,7 +1636,10 @@ def _install_fake_add_storage(monkeypatch, store, tmp_path):
 
     monkeypatch.setattr("src.lib.document_files.service.reserve_file_chunk_range", _reserve)
     monkeypatch.setattr("src.lib.pipeline.store.store_added_file_pieces", _store_pieces)
-    monkeypatch.setattr("src.lib.document_files.service.mark_files_ready", lambda items: ready.update(items))
+    monkeypatch.setattr(
+        "src.lib.document_files.service.mark_files_ready",
+        lambda items, on_ready_in_session=None: ready.update(items),
+    )
     monkeypatch.setattr(supplement_add, "_after_add", _after_add)
     monkeypatch.setattr(
         supplement_add,
@@ -3753,3 +3758,72 @@ async def test_resume_skips_already_added_and_adds_newly_converted_immediately(j
     assert [[f.provider_file_id for f in call] for call in add.calls] == [["40"], ["50"]]
     assert outcomes.ended == ["completed"]
     assert _final_entries(job) == {"30": ("added", None), "40": ("added", None), "50": ("added", None)}
+
+
+@pytest.mark.asyncio
+async def test_download_outage_counts_survive_pause_and_direct_unavailable_exception(job, monkeypatch):
+    """Pre-pause download outages and direct DocumentSourceUnavailable exceptions report once on completion."""
+    clock = _Clock()
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "WB"), *_pair(30, "WB"), *_pair(40, "WB")],
+        payloads={"31": GOOD_TABLE, "41": GOOD_TABLE},
+    )
+    reported = []
+    monkeypatch.setattr(
+        stage,
+        "report_download_outage",
+        lambda **kwargs: reported.append(kwargs),
+    )
+
+    paused_calls = []
+    monkeypatch.setattr(
+        stage.pdf_job_service,
+        "pause_supplement_wait",
+        lambda **kwargs: paused_calls.append(kwargs),
+    )
+
+    class _UnavailableThenLoginExpired(_Add):
+        async def __call__(self, *args, **kwargs):
+            files = args[3]
+            if files[0].provider_file_id == "30":
+                raise DocumentSourceUnavailable("503 while downloading")
+            raise DocumentSourceLoginExpired("401 expired")
+
+    client = _AbcClient([RUNNING], paper=paper)
+    provider = provider_from_fake(client)
+    plan = SupplementPlan(
+        chosen=(_chosen("30", converted_md5=GOOD_TABLE_MD5), _chosen("40", converted_md5=GOOD_TABLE_MD5)),
+        request_context=_context(), login_expires_at=None, owner_user_id=7,
+    )
+    outcomes = _Outcomes()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7, plan=plan,
+        conversion_requested=False, last_answer=None,
+        main_ready_at=clock(), provider=provider, weaviate_client=None, outcomes=outcomes,
+        list_files=paper.list_files, list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=_UnavailableThenLoginExpired(), caller_reports_download_outages=False,
+        clock=clock, sleep=clock.sleep,
+    )
+    assert len(paused_calls) == 1
+    assert paused_calls[0]["outage_counts"] == {
+        "download_unavailable_count": 1,
+        "provenance_unavailable_count": 0,
+    }
+    assert reported == []
+
+    # Resuming with the persisted outage counts finishes 40 and reports the single aggregate warning.
+    outcomes_resumed = _Outcomes()
+    await stage.run_supplement_stage(
+        job_id=JOB_ID, document_id=DOCUMENT_ID, owner_user_id=7, plan=plan,
+        resume_entries=paused_calls[0]["supplements"],
+        resume_outage_counts=paused_calls[0]["outage_counts"],
+        conversion_requested=False, last_answer=None,
+        main_ready_at=clock(), provider=provider, weaviate_client=None, outcomes=outcomes_resumed,
+        list_files=paper.list_files, list_files_from_artifacts=paper.list_files_from_artifacts,
+        add_files=_Add(), caller_reports_download_outages=False,
+        clock=clock, sleep=clock.sleep,
+    )
+    assert outcomes_resumed.ended == ["completed"]
+    assert len(reported) == 1
+    assert reported[0]["operation"] == "supplement_add_download_unavailable"
+    assert reported[0]["counts"] == {"unavailable_count": 1, "added_count": 1, "chosen_count": 2}

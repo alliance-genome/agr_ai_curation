@@ -734,6 +734,7 @@ class BatchService:
         """
         from src.lib.document_files.pending_supplements import (
             collect_extraction_pending_supplements,
+            serialize_pending_supplements,
         )
 
         metadata: dict[UUID, dict[str, Any]] = {
@@ -824,6 +825,6 @@ class BatchService:
                     extraction_metadatas_by_batch_doc.setdefault(batch_doc_id, []).append(row_meta)
         for batch_doc_id, metas in extraction_metadatas_by_batch_doc.items():
             metadata[batch_doc_id]["extraction_pending_supplements"] = (
-                collect_extraction_pending_supplements(metas)
+                serialize_pending_supplements(collect_extraction_pending_supplements(metas))
             )
         return metadata

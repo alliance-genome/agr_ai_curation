@@ -641,6 +641,11 @@ def _prepare_execute_flow_turn(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=EMPTY_READING_SELECTION_ERROR_DETAIL,
         )
+    scope_pending_supplements = None
+    if flow_document_id is not None:
+        from src.lib.document_files.pending_supplements import pending_supplements_for_document
+
+        scope_pending_supplements = tuple(pending_supplements_for_document(db, flow_document_id))
 
     user_turn = repository.append_message(
         session_id=session_id,
@@ -743,6 +748,7 @@ def _prepare_execute_flow_turn(
         replay_events=[],
         resume_trace_id=stored_trace_id,
         reading_scope=resolved_reading.scope,
+        pending_supplements=scope_pending_supplements,
     )
 
 
@@ -1080,8 +1086,16 @@ async def execute_flow_endpoint(
             flow_run_id=prepared_turn.flow_run_id,
         )
 
+        from contextlib import nullcontext
+        from src.lib.document_files.readable import pending_supplements_snapshot_scope
+
+        pending_ctx = (
+            pending_supplements_snapshot_scope(request.document_id, prepared_turn.pending_supplements)
+            if request.document_id and prepared_turn.pending_supplements is not None
+            else nullcontext()
+        )
         try:
-            with reading_scope(prepared_turn.reading_scope):
+            with reading_scope(prepared_turn.reading_scope), pending_ctx:
                 async with aclosing(execute_flow(
                     flow=flow,
                     user_id=user_id,

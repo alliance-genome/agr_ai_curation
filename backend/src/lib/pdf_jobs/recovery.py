@@ -66,7 +66,9 @@ def reconcile_stale_jobs_once(*, after: UUID | None = None, now: datetime | None
                      activity <= current_time - timedelta(seconds=stale_seconds)),
                 PdfProcessingJob.metadata_json["spool_cleanup_pending"].as_boolean().is_(True),
                 and_(PdfProcessingJob.status.in_(("pending", "running", "paused")),
-                     PdfProcessingJob.current_stage == service.WAITING_FOR_SUPPLEMENTS_STAGE,
+                     PdfProcessingJob.current_stage.in_(
+                         (service.WAITING_FOR_SUPPLEMENTS_STAGE, service.ADDING_SUPPLEMENTS_STAGE)
+                     ),
                      PdfProcessingJob.metadata_json[service.JOB_KIND_KEY].astext.in_(service._FILE_JOB_KINDS),
                      PdfProcessingJob.created_at <=
                      current_time - timedelta(seconds=get_document_supplement_wait_max_lifetime_seconds())),

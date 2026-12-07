@@ -298,6 +298,9 @@ export function FileReadingMenu({
               py: size === 'small' ? 0.25 : 0.5,
               px: 1,
               minHeight: size === 'small' ? 28 : 34,
+              '@media (pointer: coarse)': {
+                minHeight: 44,
+              },
               minWidth: 0,
               maxWidth: '100%',
               whiteSpace: 'nowrap',

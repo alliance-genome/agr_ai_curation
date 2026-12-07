@@ -57,6 +57,7 @@ def build_chat_curation_prep_preview(
 
     from src.lib.document_files.pending_supplements import (
         collect_extraction_pending_supplements,
+        filter_pending_supplements_read_in_files,
         pending_supplements_for_document,
     )
 
@@ -72,6 +73,14 @@ def build_chat_curation_prep_preview(
             pending_supplements = pending_supplements_for_document(db, doc_uuid)
     extraction_pending_supplements = collect_extraction_pending_supplements(
         record.metadata for record in context.extraction_results
+    )
+    all_read_files = [
+        entry
+        for record in context.extraction_results
+        for entry in (record.files_read or ())
+    ]
+    extraction_pending_supplements = filter_pending_supplements_read_in_files(
+        extraction_pending_supplements, all_read_files
     )
 
     return CurationPrepChatPreviewResponse(

@@ -278,6 +278,7 @@ def in_memory_batch_env(monkeypatch):
     monkeypatch.setattr(BatchService, "release_batch_lease_for_recovery", release_lease)
     monkeypatch.setattr(BatchService, "recompute_batch_counters", recompute)
     monkeypatch.setattr(processor, "_resolve_batch_document_reading_scope", fake_resolve_scope)
+    monkeypatch.setattr(processor, "_capture_document_pending_supplements", lambda *_a, **_kw: ())
     monkeypatch.setattr(processor, "inaccessible_flow_agent_keys", lambda *_a, **_kw: [])
     monkeypatch.setattr(
         processor,

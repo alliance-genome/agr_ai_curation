@@ -363,12 +363,16 @@ def test_files_list_gives_every_file_in_tab_order_with_urls_only_for_ready_files
         ],
         "pending_supplements": [
             {
+                "pending_key": body["pending_supplements"][0]["pending_key"],
                 "display_name": "Table_S3.docx",
                 "state": "adding",
                 "pause_reason": None,
             },
         ],
     }
+    assert isinstance(body["pending_supplements"][0]["pending_key"], str)
+    assert len(body["pending_supplements"][0]["pending_key"]) == 16
+    assert str(PENDING_ID) not in body["pending_supplements"][0]["pending_key"]
 
 
 def test_files_list_of_a_supplements_only_paper_needs_no_main_file():

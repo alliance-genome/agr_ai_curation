@@ -20,7 +20,6 @@ of the request starts meanwhile.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -278,20 +277,27 @@ def _maybe_report_listing_outage(
 def _maybe_report_add_download_outages(
     *,
     stage: _Stage,
-    download_unavailable_ids: set[str],
+    download_unavailable_count: int,
+    provenance_unavailable_count: int = 0,
 ) -> None:
-    if not download_unavailable_ids:
-        return
-    report_download_outage(
-        component="document_files",
-        operation="supplement_add_download_unavailable",
-        message="Document source unavailable for some chosen supplements",
-        counts={
-            "unavailable_count": len(download_unavailable_ids),
-            "added_count": len(stage.ids_in(SupplementState.ADDED)),
-            "chosen_count": len(stage.entries),
-        },
-    )
+    if download_unavailable_count > 0:
+        report_download_outage(
+            component="document_files",
+            operation="supplement_add_download_unavailable",
+            message="Document source unavailable for some chosen supplements",
+            counts={
+                "unavailable_count": download_unavailable_count,
+                "added_count": len(stage.ids_in(SupplementState.ADDED)),
+                "chosen_count": len(stage.entries),
+            },
+        )
+    if provenance_unavailable_count > 0:
+        report_download_outage(
+            component="document_files",
+            operation="supplement_page_provenance_download_unavailable",
+            message="Document source unavailable while downloading supplement page provenance",
+            counts={"unavailable_count": provenance_unavailable_count},
+        )
 
 
 @dataclass(slots=True)
@@ -491,6 +497,8 @@ async def run_supplement_stage(
     add_files: Callable[..., Awaitable[Any]],
     request_for_add: bool = False,
     resume_entries: list[dict] | None = None,
+    resume_outage_counts: Mapping[str, int] | None = None,
+    caller_reports_download_outages: bool | None = None,
     lifetime_ends_at: float | None = None,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -506,6 +514,10 @@ async def run_supplement_stage(
     """
 
     stage = _Stage(job_id=job_id, plan=plan, main_ready_at=main_ready_at, clock=clock)
+    if caller_reports_download_outages is None:
+        from src.lib.document_sources.supplement_add import add_files_to_paper_with_listing
+
+        caller_reports_download_outages = add_files is add_files_to_paper_with_listing
     lifetime_end = (main_ready_at + get_document_supplement_wait_max_lifetime_seconds()
                     if lifetime_ends_at is None else lifetime_ends_at)
     stage.wait_ends_at = min(stage.wait_ends_at, lifetime_end)
@@ -537,6 +549,17 @@ async def run_supplement_stage(
         for file_id in stage.ids_in(SupplementState.WAITING):
             stage.leave_out(file_id, plan.conversion_refusal)
 
+    outage = _ListingOutage()
+    prior_download_unavailable_count = max(
+        0, int((resume_outage_counts or {}).get("download_unavailable_count", 0))
+    )
+    outage_counts: dict[str, int] = {
+        "provenance_unavailable_count": max(
+            0, int((resume_outage_counts or {}).get("provenance_unavailable_count", 0))
+        ),
+    }
+    download_unavailable_ids: set[str] = set()
+
     try:
         await stage.checkpoint()
         if clock() >= lifetime_end:
@@ -548,8 +571,6 @@ async def run_supplement_stage(
         if plan.conversion_refusal is FileReason.LOGIN_EXPIRED or (time_used_up and stage.login_ended()):
             raise DocumentSourceLoginExpired("Curator sign-in expired")
 
-        outage = _ListingOutage()
-        download_unavailable_ids: set[str] = set()
         initial_failed_reads = 0
         initial_listing_unavailable = False
         revalidation_failed_reads = 0
@@ -613,7 +634,11 @@ async def run_supplement_stage(
             if await outcomes.completed():
                 _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
                 _maybe_report_add_download_outages(
-                    stage=stage, download_unavailable_ids=download_unavailable_ids,
+                    stage=stage,
+                    download_unavailable_count=(
+                        prior_download_unavailable_count + len(download_unavailable_ids)
+                    ),
+                    provenance_unavailable_count=outage_counts["provenance_unavailable_count"],
                 )
 
         if time_used_up:
@@ -656,6 +681,8 @@ async def run_supplement_stage(
                 listing=listing,
                 outage=outage,
                 download_unavailable_ids=download_unavailable_ids,
+                outage_counts=outage_counts,
+                caller_reports_download_outages=caller_reports_download_outages,
                 lifetime_end=lifetime_end,
                 clock=clock,
             )
@@ -669,6 +696,8 @@ async def run_supplement_stage(
                     weaviate_client=weaviate_client, add_files=add_files,
                     lifetime_end=lifetime_end, clock=clock,
                     outage=outage, download_unavailable_ids=download_unavailable_ids,
+                    outage_counts=outage_counts,
+                    caller_reports_download_outages=caller_reports_download_outages,
                     resuming=True, initial_retries=initial_failed_reads,
                 )
                 if refused_code is not None:
@@ -710,6 +739,8 @@ async def run_supplement_stage(
                     listing=listing,
                     outage=outage,
                     download_unavailable_ids=download_unavailable_ids,
+                    outage_counts=outage_counts,
+                    caller_reports_download_outages=caller_reports_download_outages,
                     lifetime_end=lifetime_end,
                     clock=clock,
                 )
@@ -726,6 +757,8 @@ async def run_supplement_stage(
                         lifetime_end=lifetime_end, clock=clock,
                         last_answer=last_answer,
                         outage=outage, download_unavailable_ids=download_unavailable_ids,
+                        outage_counts=outage_counts,
+                        caller_reports_download_outages=caller_reports_download_outages,
                         initial_retries=initial_failed_reads,
                     )
                     if refused_code is not None:
@@ -744,6 +777,8 @@ async def run_supplement_stage(
             listing=listing,
             outage=outage,
             download_unavailable_ids=download_unavailable_ids,
+            outage_counts=outage_counts,
+            caller_reports_download_outages=caller_reports_download_outages,
             lifetime_end=lifetime_end,
             clock=clock,
             initial_listing_unavailable=initial_listing_unavailable,
@@ -758,14 +793,29 @@ async def run_supplement_stage(
         if await outcomes.completed():
             _maybe_report_listing_outage(stage=stage, provider=provider, outage=outage)
             _maybe_report_add_download_outages(
-                stage=stage, download_unavailable_ids=download_unavailable_ids,
+                stage=stage,
+                download_unavailable_count=(
+                    prior_download_unavailable_count + len(download_unavailable_ids)
+                ),
+                provenance_unavailable_count=outage_counts["provenance_unavailable_count"],
             )
     except DocumentSourceLoginExpired:
         # The add unwinds its anonymous spools before returning a refused login.
         for key in stage.ids_in(SupplementState.ADDING):
             stage.entries[key].state = SupplementState.QUEUED
-        await asyncio.to_thread(pdf_job_service.pause_supplement_wait, job_id=job_id,
-                                reason="auth_expired", supplements=[e.as_metadata() for e in stage.entries.values()])
+        persisted_outage_counts = {
+            "download_unavailable_count": (
+                prior_download_unavailable_count + len(download_unavailable_ids)
+            ),
+            "provenance_unavailable_count": outage_counts["provenance_unavailable_count"],
+        }
+        await asyncio.to_thread(
+            pdf_job_service.pause_supplement_wait,
+            job_id=job_id,
+            reason="auth_expired",
+            supplements=[e.as_metadata() for e in stage.entries.values()],
+            outage_counts=persisted_outage_counts,
+        )
     except (_StopStage, pdf_job_service.WaitAttemptEnded):
         logger.info("Supplement stage worker for job %s stopped", job_id)
     except PDFCancellationError:
@@ -796,6 +846,8 @@ async def _add_ready_supplements(
     listing: FileListing | None,
     outage: _ListingOutage,
     download_unavailable_ids: set[str] | None = None,
+    outage_counts: dict[str, int] | None = None,
+    caller_reports_download_outages: bool = False,
     lifetime_end: float,
     clock: Callable[[], float],
     initial_listing_unavailable: bool = False,
@@ -844,10 +896,6 @@ async def _add_ready_supplements(
         key=lambda entry: listing_order.get(entry.provider_file_id, len(listing_order)),
     )
 
-    supports_caller_outage_report = (
-        "caller_reports_download_outages" in inspect.signature(add_files).parameters
-    )
-
     for entry in to_add:
         await stage.checkpoint()
         if clock() >= lifetime_end:
@@ -869,8 +917,32 @@ async def _add_ready_supplements(
             "settled_outcomes": settled_outcomes,
             "display_names": display_names,
         }
-        if supports_caller_outage_report:
+        if caller_reports_download_outages:
+            def _record_ready_in_session(session: Any, committed_result: Any) -> None:
+                snapshot: list[dict[str, Any]] = []
+                outcomes_by_id = {
+                    item.provider_file_id: item for item in committed_result.files
+                }
+                for current in stage.entries.values():
+                    meta = current.as_metadata()
+                    committed_item = outcomes_by_id.get(current.provider_file_id)
+                    if committed_item is not None and committed_item.outcome == "added":
+                        cleaned_name = _clean_display_name(committed_item.display_name)
+                        if cleaned_name is not None:
+                            meta["display_name"] = cleaned_name
+                        meta["state"] = SupplementState.ADDED.value
+                        meta["file_id"] = str(committed_item.file_id)
+                    snapshot.append(meta)
+                pdf_job_service.record_supplement_added_in_session(
+                    session,
+                    job_id=stage.job_id,
+                    document_id=document_id,
+                    supplements=snapshot,
+                )
+
             add_kwargs["caller_reports_download_outages"] = True
+            add_kwargs["outage_sink"] = outage_counts
+            add_kwargs["on_ready_in_session"] = _record_ready_in_session
         try:
             result = await add_files(
                 UUID(document_id),
@@ -913,9 +985,11 @@ async def _add_ready_supplements(
             raise
         except DocumentSourceMarkdownValidatorUnavailable:
             raise
-        except DocumentSourceError:
+        except DocumentSourceError as exc:
             # The provider failed while adding this supplement: leave only this
             # supplement out so already-added and still-waiting siblings continue.
+            if isinstance(exc, DocumentSourceUnavailable) and download_unavailable_ids is not None:
+                download_unavailable_ids.add(entry.provider_file_id)
             stage.leave_out(entry.provider_file_id, FileReason.SOURCE_UNAVAILABLE)
         else:
             for outcome in result.files:
@@ -928,7 +1002,7 @@ async def _add_ready_supplements(
                     outcome_entry.file_id = str(outcome.file_id)
                 else:
                     if (
-                        supports_caller_outage_report
+                        caller_reports_download_outages
                         and download_unavailable_ids is not None
                         and outcome.reason_code is FileReason.SOURCE_UNAVAILABLE
                     ):
@@ -965,6 +1039,8 @@ async def _poll_until_done(
     last_answer: SourceConversionResult | None = None,
     outage: _ListingOutage | None = None,
     download_unavailable_ids: set[str] | None = None,
+    outage_counts: dict[str, int] | None = None,
+    caller_reports_download_outages: bool = False,
     resuming: bool = False,
     initial_retries: int = 0,
 ) -> tuple[FileListing | None, int, str | None]:
@@ -1099,6 +1175,8 @@ async def _poll_until_done(
             listing=revalidated,
             outage=outage if outage is not None else _ListingOutage(),
             download_unavailable_ids=download_unavailable_ids,
+            outage_counts=outage_counts,
+            caller_reports_download_outages=caller_reports_download_outages,
             lifetime_end=lifetime_end,
             clock=clock,
             revalidation_failed_reads=rev_failures,

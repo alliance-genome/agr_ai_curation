@@ -2,6 +2,7 @@
 
 interface ImportMetaEnv {
   readonly VITE_QUERY_STALE_TIME_MS?: string;
+  readonly VITE_PAPER_FILES_PENDING_POLL_INTERVAL_MS?: string;
   readonly VITE_GLOBAL_POLL_OVERLAP_MS: string;
   readonly VITE_GLOBAL_POLL_PAGE_SIZE: string;
   readonly VITE_GLOBAL_POLL_TIMEOUT_MS: string;

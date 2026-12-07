@@ -14,6 +14,7 @@ export type PendingSupplementState = 'queued' | 'waiting' | 'adding' | 'paused'
 export type PendingSupplementPauseReason = 'auth_expired' | 'backend_restart'
 
 export interface PendingSupplement {
+  pending_key?: string | null
   display_name: string | null
   state: PendingSupplementState
   pause_reason: PendingSupplementPauseReason | null
@@ -220,6 +221,11 @@ export function parsePendingSupplement(value: unknown): PendingSupplement {
   if (!isRecord(value)) {
     throw new ViewerFilesContractError('A pending supplement must be an object')
   }
+  const rawKey = value.pending_key
+  if (rawKey !== undefined && rawKey !== null && typeof rawKey !== 'string') {
+    throw new ViewerFilesContractError('Pending supplement field "pending_key" must be a string or null')
+  }
+  const pendingKey = typeof rawKey === 'string' ? (rawKey.trim() || null) : null
   const rawName = value.display_name
   if (rawName !== undefined && rawName !== null && typeof rawName !== 'string') {
     throw new ViewerFilesContractError('Pending supplement field "display_name" must be a string or null')
@@ -232,6 +238,7 @@ export function parsePendingSupplement(value: unknown): PendingSupplement {
     pauseReason = requireOneOf(value, 'pause_reason', PENDING_SUPPLEMENT_PAUSE_REASONS)
   }
   return {
+    ...(pendingKey !== null ? { pending_key: pendingKey } : {}),
     display_name: displayName,
     state,
     pause_reason: state === 'paused' ? pauseReason : null,

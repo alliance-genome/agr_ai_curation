@@ -446,6 +446,8 @@ async def add_files_to_paper_with_listing(
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
     caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     """Add the chosen converted supplements using a listing the caller already holds.
 
@@ -503,6 +505,8 @@ async def add_files_to_paper_with_listing(
         settled_outcomes=settled_outcomes,
         display_names=display_names,
         caller_reports_download_outages=caller_reports_download_outages,
+        outage_sink=outage_sink,
+        on_ready_in_session=on_ready_in_session,
     )
     if not result.added and not caller_reports_download_outages:
         # No ready-file commit reported this import's download outages.
@@ -526,6 +530,8 @@ async def _add_files_using_listing(
     settled_outcomes: dict[str, FileOutcome] | None = None,
     display_names: dict[str, str | None] | None = None,
     caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> AddResult:
     from src.lib.openai_agents.config import (
         get_document_file_max_converted_text_bytes,
@@ -568,6 +574,8 @@ async def _add_files_using_listing(
             commit_state=commit,
             complete_job_id=complete_job_id,
             caller_reports_download_outages=caller_reports_download_outages,
+            outage_sink=outage_sink,
+            on_ready_in_session=on_ready_in_session,
         )
     finally:
         for item in accepted:
@@ -598,6 +606,8 @@ async def _check_and_write(
     commit_state: SupplementAddCommit,
     complete_job_id: UUID | None = None,
     caller_reports_download_outages: bool = False,
+    outage_sink: dict[str, int] | None = None,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> None:
     from src.lib.openai_agents.config import get_document_file_max_pdf_bytes
 
@@ -715,12 +725,17 @@ async def _check_and_write(
             ))
     finally:
         if provenance_outage_count:
-            report_download_outage(
-                component="document_files",
-                operation="supplement_page_provenance_download_unavailable",
-                message="Document source unavailable while downloading supplement page provenance",
-                counts={"unavailable_count": provenance_outage_count},
-            )
+            if caller_reports_download_outages and outage_sink is not None:
+                outage_sink["provenance_unavailable_count"] = (
+                    outage_sink.get("provenance_unavailable_count", 0) + provenance_outage_count
+                )
+            else:
+                report_download_outage(
+                    component="document_files",
+                    operation="supplement_page_provenance_download_unavailable",
+                    message="Document source unavailable while downloading supplement page provenance",
+                    counts={"unavailable_count": provenance_outage_count},
+                )
 
     if accepted:
         skipped = await _write(
@@ -735,6 +750,7 @@ async def _check_and_write(
             outcomes=outcomes,
             complete_job_id=complete_job_id,
             caller_reports_download_outages=caller_reports_download_outages,
+            on_ready_in_session=on_ready_in_session,
         )
         for item in accepted:
             provider_file_id = item.listed.provider_file_id
@@ -1131,6 +1147,7 @@ async def _write(
     outcomes: Mapping[str, FileOutcome],
     complete_job_id: UUID | None = None,
     caller_reports_download_outages: bool = False,
+    on_ready_in_session: Callable[[Any, AddResult], None] | None = None,
 ) -> dict[str, tuple[FileReason, int | None, int | None]]:
     from src.lib.document_files.service import DocumentFileError, mark_files_ready
     from src.lib.document_sources.ingestion import _save_processed_json, _save_source_markdown
@@ -1177,6 +1194,12 @@ async def _write(
                 mark_files_ready,
                 sizes,
                 on_ready_in_session=complete_job_in_session,
+            )
+        elif on_ready_in_session is not None:
+            await asyncio.to_thread(
+                mark_files_ready,
+                sizes,
+                on_ready_in_session=lambda session: on_ready_in_session(session, committed_result),
             )
         else:
             await asyncio.to_thread(mark_files_ready, sizes)
@@ -1932,7 +1955,22 @@ def start_supplement_add(
         # The paper's name, never its id, names the job; its kind keeps it out of the paper's status.
         return create_job_in_session(
             session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
-            metadata={JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND},
+            metadata={
+                JOB_KIND_KEY: SUPPLEMENT_ADD_JOB_KIND,
+                "supplements": [
+                    {
+                        "provider_file_id": chosen.provider_file_id,
+                        "display_name": None,
+                        "state": SupplementState.ADDING.value,
+                        "reason_code": None,
+                        "observed_at": None,
+                        "file_id": None,
+                        "measured_value": None,
+                        "limit_value": None,
+                    }
+                    for chosen in files
+                ],
+            },
         )
 
 
@@ -2150,7 +2188,9 @@ def _login_expired_entries(
 
 def start_add_wait(
     job_id: str, document_id: str, plan: SupplementPlan, *,
-    resume_entries: list[dict] | None = None, lifetime_ends_at: float | None = None,
+    resume_entries: list[dict] | None = None,
+    resume_outage_counts: dict[str, int] | None = None,
+    lifetime_ends_at: float | None = None,
 ) -> asyncio.Task:
     from src.lib.document_sources import supplement_wait
     from src.lib.document_sources.file_listing_service import list_files_for_paper, list_files_for_paper_from_artifacts
@@ -2166,10 +2206,12 @@ def start_add_wait(
             await supplement_wait.run_supplement_stage(
                 job_id=job_id, document_id=document_id, owner_user_id=plan.owner_user_id,
                 plan=plan, conversion_requested=False, last_answer=None, main_ready_at=started_at,
-                request_for_add=resume_entries is None, resume_entries=resume_entries, lifetime_ends_at=lifetime_ends_at,
+                request_for_add=resume_entries is None, resume_entries=resume_entries,
+                resume_outage_counts=resume_outage_counts, lifetime_ends_at=lifetime_ends_at,
                 provider=provider, weaviate_client=get_connection(caller_reports_failure=True),
                 outcomes=outcomes, list_files=list_files_for_paper,
                 list_files_from_artifacts=list_files_for_paper_from_artifacts, add_files=add_files_to_paper_with_listing,
+                caller_reports_download_outages=True,
             )
         finally:
             await _close_provider(provider)

@@ -1288,6 +1288,16 @@ def _report_document_failure(
     )
 
 
+def _capture_document_pending_supplements(
+    db: Session,
+    document_id: UUID,
+) -> tuple[Any, ...]:
+    """Capture live pending supplements when locking a batch document's reading scope."""
+    from src.lib.document_files.pending_supplements import pending_supplements_for_document
+
+    return tuple(pending_supplements_for_document(db, document_id))
+
+
 def _resolve_batch_document_reading_scope(
     db: Session,
     batch: Batch,
@@ -1509,6 +1519,11 @@ def _process_single_document(
             document_name, selected_scope = _resolve_batch_document_reading_scope(
                 scope_db, scope_batch, scope_doc
             )
+            from src.lib.document_files.readable import pending_supplements_snapshot_scope
+
+            scope_pending_supplements = _capture_document_pending_supplements(
+                scope_db, scope_doc.document_id
+            )
             # Re-verify running status immediately before releasing the DB session
             # so cancellation during agent authorization prevents flow start.
             _require_running_batch(scope_db, scope_batch, lease_owner=lease_owner)
@@ -1517,7 +1532,11 @@ def _process_single_document(
 
         # Phase 2: Execute async flow with ZERO DB session held by the processor.
         tracker.sample()
-        with reading_scope(selected_scope), paper_run_budget_scope(run_kind="batch"):
+        with (
+            reading_scope(selected_scope),
+            pending_supplements_snapshot_scope(scope_doc.document_id, scope_pending_supplements),
+            paper_run_budget_scope(run_kind="batch"),
+        ):
             result = asyncio.run(_run_document_until_cancelled(
                 flow=flow,
                 document_id=document_id_str,

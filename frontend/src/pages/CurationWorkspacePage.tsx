@@ -1331,10 +1331,10 @@ function CurationWorkspacePageContent({
   ])
 
   const initialPendingSupplements = workspace.session.document.pending_supplements ?? []
-  const polledPaperFiles = usePaperFiles(
-    initialPendingSupplements.length > 0 ? workspace.session.document.document_id : null,
-  )
-  const livePendingSupplements = initialPendingSupplements.length > 0 && !polledPaperFiles.isLoading && !polledPaperFiles.isError
+  const polledPaperFiles = usePaperFiles(workspace.session.document.document_id, {
+    hasKnownPendingSupplements: initialPendingSupplements.length > 0,
+  })
+  const livePendingSupplements = polledPaperFiles.hasFreshData
     ? polledPaperFiles.pendingSupplements
     : initialPendingSupplements
   const extractionPendingSupplements = useMemo(

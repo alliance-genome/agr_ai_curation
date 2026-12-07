@@ -22,7 +22,7 @@ import {
 } from '@mui/icons-material'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
+import { publishPaperFilesRefresh, showPaperFilesInViewer } from '@/components/pdfViewer/pdfEvents'
 import { normalizePdfViewerDocumentUrl } from '@/components/pdfViewer/viewerDocumentUrl'
 import {
   UNNAMED_FILE_LABEL,
@@ -2051,6 +2051,8 @@ function ProviderFilesPart({
       setSubmitting(false)
       if (isActivePdfJobStatus(acceptedJob.status)) {
         setRetainedAddJobId(documentId, acceptedJob.job_id)
+        void queryClient.invalidateQueries({ queryKey: paperFilesQueryKey(documentId) })
+        publishPaperFilesRefresh(documentId)
       } else {
         pendingAddJobIdsByDocument.delete(documentId)
         await handleTrackedJobFinishedRef.current(documentId)
@@ -2814,6 +2816,7 @@ export default function DocumentFilesSection({
       if (acceptedJob) {
         if (isActivePdfJobStatus(acceptedJob.status)) {
           setRetainedAddJobId(targetDocumentId, acceptedJob.job_id)
+          publishPaperFilesRefresh(targetDocumentId)
         }
         setAcceptedUploadJob(acceptedJob)
         if (!providerLabel) {

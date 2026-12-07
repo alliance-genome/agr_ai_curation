@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Literal, Optional
@@ -39,8 +39,10 @@ from src.lib.pipeline.processing_receipt import (
 from src.models.sql.database import SessionLocal
 from src.models.sql.pdf_document import (
     FILE_ROLE_MAIN,
+    FILE_ROLE_SUPPLEMENT,
     FILE_STATUS_FAILED,
     FILE_STATUS_PENDING,
+    FILE_STATUS_READY,
     PDFDocument,
     PDFDocumentFile,
 )
@@ -374,8 +376,71 @@ def _pause_wait(job: PdfProcessingJob, reason: Literal["auth_expired", "backend_
     job.metadata_json = {**(job.metadata_json or {}), "pause_reason": reason}
 
 
+def _is_resumable_supplement_wait(job: PdfProcessingJob) -> bool:
+    """Whether ``job`` still has an open supplement conversion wait that can pause and resume."""
+    if not is_supplement_add_job(job):
+        return False
+    if job.current_stage == WAITING_FOR_SUPPLEMENTS_STAGE:
+        return True
+    return job.current_stage == ADDING_SUPPLEMENTS_STAGE and _has_waiting_supplement_entries(job)
+
+
+def _reconcile_interrupted_adding_entries(session, job: PdfProcessingJob) -> None:
+    """Reconcile any ``adding`` supplement entries before pausing a mixed add/wait job.
+
+    If a supplement finished committing its ready ``PDFDocumentFile`` row before the crash,
+    preserve it as ``added`` with its ``file_id``; otherwise move it back to ``queued`` so
+    resume re-checks and adds it cleanly alongside its still-``waiting`` siblings.
+    """
+    metadata = job.metadata_json if isinstance(job.metadata_json, dict) else None
+    if not metadata:
+        return
+    entries = metadata.get("supplements")
+    if not isinstance(entries, list) or not any(
+        isinstance(entry, dict) and entry.get("state") == "adding" for entry in entries
+    ):
+        return
+    ready_rows = session.execute(
+        select(
+            PDFDocumentFile.id,
+            PDFDocumentFile.source_provider_source_file_id,
+            PDFDocumentFile.source_provider_pdf_artifact_id,
+        ).where(
+            PDFDocumentFile.document_id == job.document_id,
+            PDFDocumentFile.role == FILE_ROLE_SUPPLEMENT,
+            PDFDocumentFile.status == FILE_STATUS_READY,
+        )
+    ).all()
+    ready_by_provider: dict[str, str] = {}
+    for file_id, source_id, pdf_artifact_id in ready_rows:
+        if source_id:
+            ready_by_provider[source_id] = str(file_id)
+        if pdf_artifact_id:
+            ready_by_provider[pdf_artifact_id] = str(file_id)
+
+    updated_entries: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            updated_entries.append(entry)
+            continue
+        if entry.get("state") == "adding":
+            provider_file_id = entry.get("provider_file_id")
+            ready_file_id = ready_by_provider.get(provider_file_id) if isinstance(provider_file_id, str) else None
+            if ready_file_id is not None:
+                updated_entries.append({**entry, "state": "added", "file_id": ready_file_id})
+            else:
+                updated_entries.append({**entry, "state": "queued"})
+        else:
+            updated_entries.append(entry)
+    job.metadata_json = {**metadata, "supplements": updated_entries}
+
+
 def pause_supplement_wait(
-    *, job_id: UUID | str, reason: Literal["auth_expired", "backend_restart"], supplements: list[dict] | None = None,
+    *,
+    job_id: UUID | str,
+    reason: Literal["auth_expired", "backend_restart"],
+    supplements: list[dict] | None = None,
+    outage_counts: dict[str, int] | None = None,
 ) -> None:
     with SessionLocal.begin() as session:
         job = session.get(PdfProcessingJob, _to_uuid(job_id), with_for_update=True)
@@ -384,15 +449,50 @@ def pause_supplement_wait(
         _require_current_attempt(job)
         if not is_supplement_add_job(job):
             raise WaitNotResumable("Only a supplement job can pause for a provider wait.")
-        if reason == "backend_restart" and job.current_stage != WAITING_FOR_SUPPLEMENTS_STAGE:
+        if reason == "backend_restart" and not _is_resumable_supplement_wait(job):
             return
+        updated_meta = dict(job.metadata_json or {})
         if supplements is not None:
-            job.metadata_json = {**(job.metadata_json or {}), "supplements": supplements}
+            updated_meta["supplements"] = supplements
+        if outage_counts:
+            clean_counts = {
+                str(k): int(v)
+                for k, v in outage_counts.items()
+                if isinstance(k, str) and isinstance(v, int) and v > 0
+            }
+            if clean_counts:
+                updated_meta["outage_counts"] = clean_counts
+        job.metadata_json = updated_meta
+        if reason == "backend_restart" and job.current_stage == ADDING_SUPPLEMENTS_STAGE:
+            _reconcile_interrupted_adding_entries(session, job)
         now = datetime.now(timezone.utc)
         if job.cancel_requested:
             _finalize_cancelled(session, job, now=now)
         elif not _expire_wait(job, now):
             _pause_wait(job, reason)
+
+
+def record_supplement_added_in_session(
+    session,
+    *,
+    job_id: UUID | str,
+    document_id: UUID | str,
+    supplements: list[dict],
+) -> None:
+    """Persist updated supplement metadata atomically inside the ready-file transaction.
+
+    Locks the job row, verifies worker attempt ownership and non-cancellation before
+    allowing the ready ``PDFDocumentFile`` row to commit.
+    """
+    job = session.get(PdfProcessingJob, _to_uuid(job_id), with_for_update=True)
+    expected_doc = _to_uuid(document_id)
+    if job is None or job.document_id != expected_doc or job.status in _TERMINAL_STATUSES:
+        raise WaitAttemptEnded()
+    if job.cancel_requested or job.status == PdfJobStatus.CANCEL_REQUESTED.value:
+        raise PDFCancellationError("Processing cancelled by user request")
+    _require_current_attempt(job)
+    job.metadata_json = {**(job.metadata_json or {}), "supplements": supplements}
+    job.updated_at = datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -401,6 +501,7 @@ class ResumedWait:
     attempt: str
     selection_checksums: dict[str, dict[str, str | None]]
     uploaded_supplement: dict | None
+    outage_counts: dict[str, int] = field(default_factory=dict)
 
 
 def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
@@ -424,6 +525,16 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
         entries = metadata.get("supplements")
         checksums = metadata.get("selection_checksums", {})
         uploaded = metadata.get("uploaded_supplement")
+        raw_outage_counts = metadata.pop("outage_counts", None)
+        outage_counts = (
+            {
+                str(k): int(v)
+                for k, v in raw_outage_counts.items()
+                if isinstance(k, str) and isinstance(v, int) and v > 0
+            }
+            if isinstance(raw_outage_counts, dict)
+            else {}
+        )
         if not entries or (uploaded is None and any(
             entry["provider_file_id"] not in checksums for entry in entries if entry["state"] not in _FINAL_SUPPLEMENT_STATES
         )):
@@ -434,7 +545,7 @@ def claim_paused_wait(*, job_id: UUID, user_id: int) -> ResumedWait | None:
         job.status = PdfJobStatus.PENDING.value
         job.updated_at = now
         job.message = "Resuming supplement wait"
-        claim = ResumedWait(_to_response(job), metadata["wait_attempt"], checksums, uploaded)
+        claim = ResumedWait(_to_response(job), metadata["wait_attempt"], checksums, uploaded, outage_counts)
         session.commit()
         return claim
 
@@ -462,7 +573,7 @@ def _reconcile_stale_job(
     if job.status not in _ACTIVE_STATUSES:
         return False
 
-    waiting = job.current_stage == WAITING_FOR_SUPPLEMENTS_STAGE and is_supplement_add_job(job)
+    waiting = _is_resumable_supplement_wait(job)
     if waiting and not job.cancel_requested and _expire_wait(job, now):
         return True
     if job.status == PdfJobStatus.PAUSED.value:
@@ -477,6 +588,8 @@ def _reconcile_stale_job(
         return False
 
     if waiting and not job.cancel_requested:
+        if job.current_stage == ADDING_SUPPLEMENTS_STAGE:
+            _reconcile_interrupted_adding_entries(session, job)
         _pause_wait(job, "backend_restart")
         return True
 
@@ -1569,9 +1682,15 @@ def supplement_wait_active(session, document_id: UUID | str) -> bool:
     ).scalar_one_or_none()
     if job is None:
         return False
+    now = datetime.now(timezone.utc)
     if job.current_stage == ADDING_SUPPLEMENTS_STAGE:
-        return _has_waiting_supplement_entries(job)
-    return not _polling_stopped(job, now=datetime.now(timezone.utc))
+        if not _has_waiting_supplement_entries(job):
+            return False
+        stale_seconds = _stale_timeout_seconds()
+        if stale_seconds > 0 and (now - _last_activity_timestamp(job)).total_seconds() > stale_seconds:
+            return False
+        return True
+    return not _polling_stopped(job, now=now)
 
 
 def _finalize_cancelled(session, job: PdfProcessingJob, *, now: datetime) -> None:
