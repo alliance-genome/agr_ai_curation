@@ -3620,11 +3620,12 @@ def test_only_a_waiting_supplement_stage_is_ended_by_a_delete():
             metadata={"job_kind": kind} if kind else None, created_at=now, updated_at=now,
         )
 
-    assert is_waiting_supplement_stage(_job("waiting_for_supplements", "supplement_wait")) is True
-    assert is_waiting_supplement_stage(_job("adding_supplements", "supplement_wait")) is False
-    assert is_waiting_supplement_stage(_job("waiting_for_supplements", "supplement_wait", "completed")) is False
+    for kind in ("supplement_wait", "supplement_add"):
+        assert is_waiting_supplement_stage(_job("waiting_for_supplements", kind)) is True
+        assert is_waiting_supplement_stage(_job("adding_supplements", kind)) is False
+        assert is_waiting_supplement_stage(_job("waiting_for_supplements", kind, "completed")) is False
+    assert is_waiting_supplement_stage(_job("waiting_for_supplements", None)) is False
     assert is_waiting_supplement_stage(_job("parsing", None)) is False
-    assert is_waiting_supplement_stage(_job("waiting_for_supplements", "supplement_add")) is False
     assert is_waiting_supplement_stage(None) is False
 
 
