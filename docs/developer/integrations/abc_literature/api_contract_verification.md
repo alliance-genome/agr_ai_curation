@@ -344,9 +344,14 @@ Null-MOD access decision (aligned with ABC's `download_file` in ALL-1543):
 
 - A null MOD on a converted Markdown row is not an access grant. Converted
   Markdown inherits access from the matched source/main PDF.
-- A checksum match with `open_access: true` grants global access directly.
-  For other checksum rows, AI Curation fetches the matched reference with the
-  request bearer before applying MOD rules. A named license with an unset flag
+- A checksum match with `open_access: true` grants global access directly,
+  and AI Curation still fetches the matched reference (`GET /reference/{curie}`)
+  with the request bearer so publication `external_ids` (PMID, DOI, and
+  cross-references) are populated synchronously on the uploaded document.
+  For non-open-access checksum rows, AI Curation reuses that same reference
+  lookup to verify license metadata before applying MOD rules and to populate
+  `external_ids`. If the reference lookup fails, the checksum-matched upload
+  fails cleanly with no silent fallback. A named license with an unset flag
   denies the import before provider download or ingestion, including under
   the service reader. Conversion follow-up and figure-metadata listings made
   from a bare curie or id apply MOD rows to files for an already authorized

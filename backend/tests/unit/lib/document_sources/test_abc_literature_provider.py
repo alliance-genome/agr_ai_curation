@@ -1756,6 +1756,9 @@ async def test_null_mod_on_converted_row_is_still_not_an_access_grant() -> None:
 @pytest.mark.asyncio
 async def test_checksum_open_access_reference_maps_named_mod_pdf_to_global() -> None:
     fake_client = FakeABCLiteratureClient()
+    fake_client.show_reference_payload = _abc_reference_record(
+        copyright_license_open_access=True
+    )
     fake_client.by_md5_payload = [_abc_by_md5_main_pdf("WB", open_access=True)]
     provider = provider_from_fake(fake_client)
 
@@ -1769,17 +1772,170 @@ async def test_checksum_open_access_reference_maps_named_mod_pdf_to_global() -> 
     assert converted_artifact.access_policy == source_artifact.access_policy
     # ABC serves open-access files even to a caller with no MOD access.
     assert source_artifact_is_authorized(source_artifact, authorized_group_ids=())
+    assert source_artifact.metadata["external_ids"] == {
+        "pmid": "41000001",
+        "cross_references": ["PMID:41000001", "WB:WBPaper00067001"],
+    }
 
 
 @pytest.mark.asyncio
 async def test_checksum_open_access_reference_maps_entryless_pdf_to_global() -> None:
     fake_client = FakeABCLiteratureClient()
+    fake_client.show_reference_payload = _abc_reference_record(
+        copyright_license_open_access=True
+    )
     fake_client.by_md5_payload = [_abc_by_md5_main_pdf(open_access=True)]
     provider = provider_from_fake(fake_client)
 
     source_artifact, _converted = await provider.find_artifacts_by_checksum("abc123")
 
     assert source_artifact.access_policy.scope is SourceAccessScope.GLOBAL
+    assert source_artifact.metadata["external_ids"] == {
+        "pmid": "41000001",
+        "cross_references": ["PMID:41000001", "WB:WBPaper00067001"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_restricted_checksum_match_reuses_single_reference_lookup_for_pmid_and_doi(
+    monkeypatch,
+) -> None:
+    fake_client = FakeABCLiteratureClient()
+    reference_payload = _abc_reference_record(
+        copyright_license_name="Closed license",
+        copyright_license_open_access=False,
+    )
+    reference_payload["cross_references"] = [
+        {"curie": "PMID:41000001", "curie_prefix": "PMID", "is_obsolete": False},
+        {"curie": "DOI:10.1234/restricted-paper", "curie_prefix": "DOI", "is_obsolete": False},
+        {"curie": "WB:WBPaper00067001", "curie_prefix": "WB", "is_obsolete": False},
+    ]
+    fake_client.show_reference_payload = reference_payload
+    first_row = _abc_by_md5_main_pdf("FB", open_access=False)
+    duplicate_curie_row = first_row | {"referencefile_id": 20, "converted_referencefiles": []}
+    fake_client.by_md5_payload = [first_row, duplicate_curie_row]
+    provider = provider_from_fake(fake_client)
+    resolve_spy = AsyncMock(wraps=provider.resolve_reference)
+    monkeypatch.setattr(provider, "resolve_reference", resolve_spy)
+
+    artifacts = await provider.find_artifacts_by_checksum(
+        "abc123", request_bearer_token="curator-token"
+    )
+
+    resolve_spy.assert_awaited_once_with("AGRKB:101", request_bearer_token="curator-token")
+    assert fake_client.calls == [
+        (
+            "lookup_referencefile_by_md5",
+            {"md5sum": "abc123", "request_bearer_token": "curator-token"},
+        ),
+        (
+            "show_reference",
+            {"reference": "AGRKB:101", "request_bearer_token": "curator-token"},
+        ),
+    ]
+    expected_external_ids = {
+        "pmid": "41000001",
+        "doi": "10.1234/restricted-paper",
+        "cross_references": [
+            "PMID:41000001",
+            "DOI:10.1234/restricted-paper",
+            "WB:WBPaper00067001",
+        ],
+    }
+    assert artifacts[0].metadata["external_ids"] == expected_external_ids
+    assert artifacts[2].metadata["external_ids"] == expected_external_ids
+
+
+@pytest.mark.asyncio
+async def test_open_access_checksum_match_fetches_reference_once_for_pmid_and_doi(
+    monkeypatch,
+) -> None:
+    fake_client = FakeABCLiteratureClient()
+    reference_payload = _abc_reference_record(copyright_license_open_access=True)
+    reference_payload["cross_references"] = [
+        {"curie": "PMID:41000002", "curie_prefix": "PMID", "is_obsolete": False},
+        {"curie": "DOI:10.1234/open-paper", "curie_prefix": "DOI", "is_obsolete": False},
+        {"curie": "WB:WBPaper00067001", "curie_prefix": "WB", "is_obsolete": False},
+    ]
+    fake_client.show_reference_payload = reference_payload
+    fake_client.by_md5_payload = [_abc_by_md5_main_pdf("WB", open_access=True)]
+    provider = provider_from_fake(fake_client)
+    resolve_spy = AsyncMock(wraps=provider.resolve_reference)
+    monkeypatch.setattr(provider, "resolve_reference", resolve_spy)
+
+    source_artifact, _converted = await provider.find_artifacts_by_checksum(
+        "abc123", request_bearer_token="curator-token"
+    )
+
+    resolve_spy.assert_awaited_once_with("AGRKB:101", request_bearer_token="curator-token")
+    assert fake_client.calls == [
+        (
+            "lookup_referencefile_by_md5",
+            {"md5sum": "abc123", "request_bearer_token": "curator-token"},
+        ),
+        (
+            "show_reference",
+            {"reference": "AGRKB:101", "request_bearer_token": "curator-token"},
+        ),
+    ]
+    assert source_artifact.access_policy == SourceAccessPolicy(
+        scope=SourceAccessScope.GLOBAL
+    )
+    assert source_artifact.metadata["external_ids"] == {
+        "pmid": "41000002",
+        "doi": "10.1234/open-paper",
+        "cross_references": [
+            "PMID:41000002",
+            "DOI:10.1234/open-paper",
+            "WB:WBPaper00067001",
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_open_access_checksum_without_reference_curie_fails_closed() -> None:
+    fake_client = FakeABCLiteratureClient()
+    row = _abc_by_md5_main_pdf("WB", open_access=True)
+    del row["reference_curie"]
+    fake_client.by_md5_payload = [row]
+
+    with pytest.raises(DocumentSourceError, match="missing reference_curie"):
+        await provider_from_fake(fake_client).find_artifacts_by_checksum("abc123")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_access", [False, True], ids=["restricted", "open_access"])
+@pytest.mark.parametrize(
+    ("status_code", "expected_exc"),
+    [
+        (503, DocumentSourceError),
+        (404, DocumentSourceReferenceNotFound),
+    ],
+)
+async def test_checksum_lookup_propagates_reference_lookup_failure_without_fallback(
+    monkeypatch,
+    open_access: bool,
+    status_code: int,
+    expected_exc: type[DocumentSourceError],
+) -> None:
+    fake_client = FakeABCLiteratureClient()
+    fake_client.by_md5_payload = [_abc_by_md5_main_pdf("FB", open_access=open_access)]
+    monkeypatch.setattr(
+        fake_client,
+        "show_reference",
+        AsyncMock(
+            side_effect=ABCLiteratureHTTPError(
+                f"ABC Literature returned HTTP {status_code}",
+                status_code=status_code,
+                endpoint="/reference/AGRKB:101",
+            )
+        ),
+    )
+
+    with pytest.raises(expected_exc):
+        await provider_from_fake(fake_client).find_artifacts_by_checksum(
+            "abc123", request_bearer_token="curator-token"
+        )
 
 
 @pytest.mark.asyncio

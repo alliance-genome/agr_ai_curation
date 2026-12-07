@@ -821,9 +821,16 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         for payload in payloads:
             curie = _first_string(payload, "reference_curie")
             reference = None
-            if payload.get("open_access") is not True and curie is not None:
-                # by_md5 collapses an unset license flag to false. Applying MOD
-                # rules here without the reference could authorize a refused file.
+            is_open_access = payload.get("open_access") is True
+            if is_open_access and curie is None:
+                raise DocumentSourceError(
+                    "ABC Literature checksum match missing reference_curie"
+                )
+            if curie is not None:
+                # by_md5 omits cross_references (PMID/DOI) for every match and
+                # collapses an unset license flag to false for non-open-access
+                # rows. Fetch the reference once per curie so both license
+                # checks and external_ids come from the authoritative record.
                 if curie not in references:
                     references[curie] = await self.resolve_reference(
                         curie, request_bearer_token=request_bearer_token
@@ -834,7 +841,7 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
                     reference_id is not None and reference.reference_id != reference_id
                 ):
                     raise DocumentSourceError("ABC Literature checksum reference mismatch")
-                if (
+                if not is_open_access and (
                     "copyright_license_name" not in reference.metadata
                     or "copyright_license_open_access" not in reference.metadata
                 ):
@@ -1130,6 +1137,11 @@ class ABCLiteratureDocumentSourceProvider(DocumentSourceProvider):
         if source_referencefile_id is not None:
             metadata["source_referencefile_id"] = source_referencefile_id
         metadata["abc_display_name"] = _first_string(payload, "display_name")
+        if isinstance(reference, SourceReference) and reference.external_ids:
+            metadata["external_ids"] = {
+                key: list(value) if isinstance(value, (list, tuple)) else value
+                for key, value in reference.external_ids.items()
+            }
 
         return SourceArtifact(
             provider=self.provider_id,

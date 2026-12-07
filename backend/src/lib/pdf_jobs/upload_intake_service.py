@@ -834,6 +834,7 @@ class UploadIntakeService:
                 provider=decision.provider,
                 reference_id=source_provenance.get("reference_id"),
                 reference_curie=source_provenance.get("reference_curie"),
+                external_ids=source_provenance.get("external_ids") or {},
                 open_access=(
                     decision.selected.source_artifact.access_policy.scope
                     is SourceAccessScope.GLOBAL
