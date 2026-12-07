@@ -1581,26 +1581,65 @@ def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_l
     corrupted_live.pop("file_name")
     corrupted_live.pop("page")
 
-    raw_output = json.dumps(
-        {
-            "summary": "Retained one gene.",
-            "items": [
-                {
-                    "label": "abc-1",
-                    "entity_type": "gene",
-                    "source_mentions": ["abc-1"],
-                    "evidence_record_ids": ["ev-valid"],
-                }
-            ],
-            "evidence_records": [],
-            "run_summary": {"kept_count": 1},
-        }
-    )
+    rejected_payload = {
+        "summary": "Retained one gene with missing ref.",
+        "curatable_objects": [
+            {
+                "object_type": "gene",
+                "pending_ref_id": "gene-abc-1",
+                "payload": {"mention": "abc-1", "normalized_id": "FB:FBgn0000001"},
+                "evidence_record_ids": [],
+            }
+        ],
+        "metadata": {"evidence_records": []},
+        "run_summary": {"kept_count": 1},
+    }
+    valid_payload = {
+        "summary": "Retained one gene.",
+        "curatable_objects": [
+            {
+                "object_type": "gene",
+                "pending_ref_id": "gene-abc-1",
+                "payload": {"mention": "abc-1", "normalized_id": "FB:FBgn0000001"},
+                "evidence_record_ids": ["ev-valid"],
+            }
+        ],
+        "metadata": {"evidence_records": []},
+        "run_summary": {"kept_count": 1},
+    }
 
+    read_tool_calls = [
+        streaming_tools.SpecialistToolCall(tool_name="read_chunk", tool_args={"chunk_index": 0})
+    ]
+    reported_drop_ids: set[int] = set()
+    rejected_feedback = streaming_tools._structured_specialist_finalization_feedback(
+        rejected_payload,
+        expected_output_type=GeneExtractionResultEnvelope,
+        finalization_config={"checks": ["pdf_evidence"]},
+        tool_calls=read_tool_calls,
+        live_evidence_records=[valid_live, corrupted_live],
+        reported_drop_ids=reported_drop_ids,
+    )
+    assert rejected_feedback.accepted_payload is None
+    assert len(reports) == 1
+
+    accepted_feedback = streaming_tools._structured_specialist_finalization_feedback(
+        valid_payload,
+        expected_output_type=GeneExtractionResultEnvelope,
+        finalization_config={"checks": ["pdf_evidence"]},
+        tool_calls=read_tool_calls,
+        live_evidence_records=[valid_live, corrupted_live],
+        reported_drop_ids=reported_drop_ids,
+    )
+    assert accepted_feedback.accepted_payload is not None
+    assert len(reports) == 1
+
+    raw_output = json.dumps(valid_payload)
     canonical_text = streaming_tools._canonicalize_structured_output_text(
         raw_output,
         expected_output_type=GeneExtractionResultEnvelope,
         preferred_evidence_records=[valid_live, corrupted_live],
+        reported_drop_ids=reported_drop_ids,
     )
     streaming_tools._emit_specialist_evidence_summary_or_raise(
         specialist_name="Gene Extractor",

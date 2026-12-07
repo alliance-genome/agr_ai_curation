@@ -506,6 +506,7 @@ class _StructuredSpecialistFinalizationState:
     incomplete_payload: Optional[Dict[str, Any]] = None
     last_rejection: Optional[Dict[str, Any]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)
+    reported_recorded_drop_ids: set[int] = field(default_factory=set)
 
     @property
     def accepted(self) -> bool:
@@ -1330,6 +1331,7 @@ def _canonicalize_structured_output_text(
     *,
     expected_output_type: Any,
     preferred_evidence_records: List[Dict[str, Any]],
+    reported_drop_ids: Optional[set[int]] = None,
 ) -> str:
     """Collapse duplicate normalized items before the supervisor reads structured output."""
 
@@ -1348,6 +1350,7 @@ def _canonicalize_structured_output_text(
         payload,
         preferred_evidence_records=preferred_evidence_records,
         payload_evidence="model_written",
+        reported_drop_ids=reported_drop_ids,
     )
     if not isinstance(canonical_payload, dict):
         return final_output
@@ -2397,6 +2400,7 @@ def _structured_specialist_finalization_feedback(
     tool_calls: List["SpecialistToolCall"],
     live_evidence_records: List[Dict[str, Any]],
     compact_result: DomainValidatorResultBase | None = None,
+    reported_drop_ids: Optional[set[int]] = None,
 ) -> _StructuredSpecialistFinalizationFeedback:
     output_type_name = _output_type_name(expected_output_type)
     finalization_config = finalization_config or {}
@@ -2470,7 +2474,7 @@ def _structured_specialist_finalization_feedback(
             raw_payload,
             preferred_evidence_records=live_evidence_records,
             payload_evidence="model_written",
-            report_recorded_drops=False,
+            reported_drop_ids=reported_drop_ids,
         )
         if not isinstance(canonical_payload, dict):
             canonical_payload = validated.model_dump()
@@ -2731,6 +2735,7 @@ def _build_structured_specialist_finalization_tool(
                     tool_calls=tool_calls,
                     live_evidence_records=live_evidence_records,
                     compact_result=assembled,
+                    reported_drop_ids=finalization_state.reported_recorded_drop_ids,
                 )
             except (TypeError, KeyError):
                 if compact_runtime is None:
@@ -6510,6 +6515,7 @@ async def _stream_specialist(
         final_output,
         expected_output_type=expected_output_type,
         preferred_evidence_records=live_evidence_records,
+        reported_drop_ids=structured_finalization_state.reported_recorded_drop_ids,
     )
     builder_finalization = builder_workspace.finalization
     if builder_materializer_agent:

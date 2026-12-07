@@ -1464,6 +1464,12 @@ async def test_public_record_evidence_preserves_evidence_integrity_error_without
     with pytest.raises(EvidenceIntegrityError, match="section,page"):
         await _invoke(delegated, {"query": "extract"})
 
+    from src.lib.openai_agents.curator_errors import classify_failure
+
+    failure = classify_failure(caught.value)
+    assert failure.category == "invalid_result"
+    assert failure.retryable is False
+
 
 # A files-read entry names each file as it was when read: the uploaded main PDF has
 # no converted artifact; the supplement has the provider's artifact and its sha256.

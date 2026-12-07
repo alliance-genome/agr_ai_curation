@@ -2579,7 +2579,10 @@ async def _run_agent_with_owned_resources(
         structured_result = finalization.payload
         if not full_response:
             full_response = str(getattr(result, "final_output", "") or "Extraction finalized.")
-    elif hasattr(result, "final_output"):
+    elif hasattr(result, "final_output") and not (
+        structured_finalization_state.required
+        and structured_finalization_state.accepted_payload is not None
+    ):
         final_output = result.final_output
         if final_output:
             if hasattr(final_output, "model_dump"):
