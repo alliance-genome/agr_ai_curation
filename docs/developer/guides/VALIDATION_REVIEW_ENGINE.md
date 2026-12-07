@@ -223,11 +223,23 @@ equal; any other copy keeps its own fields and points at the first entry with
   fields, per-component decisions and the scalar fields of resolved objects. An
   unresolved answer keeps every candidate it considered, with each candidate's own
   assessment. Fields a validator's own result schema adds, such as a policy decision
-  or its violations, are shown as returned under `additional_fields`. A dependent
+  or its violations, are shown under `additional_fields`. When a validator result
+  schema declares a `ValidatorPacketContract` (`__packet_contract__`), compact
+  packets trim resolved extra candidate lists (and resolved component candidate
+  lists) to the chosen candidate(s) plus a `<field>_other_count` when other
+  candidates were omitted, drop duplicate extra candidate lists on unresolved
+  answers when the compact top-level `candidates` list already covers them
+  (lifting any declared compact label/detail cues onto top-level `candidates`),
+  and strip raw `source_record` payloads from component-level candidates while
+  preserving each candidate's assessment and non-`source_record` detail fields.
+  When a saved `candidate` recipe records a `result_schema` descriptor, the packet
+  verifies its schema digest before applying that schema's contract; completions
+  without a verified saved descriptor preserve full extra fields. A dependent
   answer's `prerequisites` lists each selection it used and the answer or source that
   selection chose, as exact references for `read_validation_history`. An item decided
-  before shows `earlier_decision` (`earlier_decisions` per component). Lookup logs and
-  request bookkeeping stay in exact history.
+  before shows `earlier_decision` (`earlier_decisions` per component). Complete
+  candidate lists, raw provider source records, lookup logs and request bookkeeping
+  stay untouched in exact history.
 - `optional_input_absent` and `lookup_not_supported`: the declared absence or the
   configured refusal, with the values and evidence the binding would have sent.
 - `uncertain_outcome`: a validation that stopped without an answer and has a recorded

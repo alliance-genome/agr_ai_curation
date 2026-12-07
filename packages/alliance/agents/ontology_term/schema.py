@@ -1,12 +1,14 @@
 """Generic ontology term validation agent schema."""
 
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from pydantic import Field, StrictStr
 
 from src.schemas.domain_validator import (
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
 )
 
 
@@ -60,6 +62,14 @@ class OntologyTermValidationResult(DomainValidatorResultBase):
     """Canonical result schema for generic Alliance ontology term validators."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="ontology_term_candidates",
+                identity_fields=("curie",),
+            ),
+        ),
+    )
 
     ontology_term_candidates: list[OntologyTermCandidateDetail] = Field(
         default_factory=list,

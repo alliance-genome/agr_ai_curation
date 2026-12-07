@@ -1,12 +1,14 @@
 """Data provider validation agent schema."""
 
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from pydantic import Field, StrictBool, StrictStr
 
 from src.schemas.domain_validator import (
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
 )
 
 
@@ -64,6 +66,14 @@ class DataProviderValidationResult(DomainValidatorResultBase):
     """Canonical result schema for Alliance data provider validators."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="data_provider_candidates",
+                identity_fields=("abbreviation",),
+            ),
+        ),
+    )
 
     data_provider_candidates: list[DataProviderCandidateDetail] = Field(
         default_factory=list,

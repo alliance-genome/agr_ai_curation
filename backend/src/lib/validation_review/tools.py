@@ -148,7 +148,11 @@ def create_tools(context, *, checkpoint_provider, refresh_inputs=None, rebind_re
         another use of an earlier quote) and review items. Items with a D handle
         are decided with record_validation_review using this packet_id: record
         (the extracted record itself; no validator ran), validator_answer
-        (additional_fields holds the validator's own verdict fields; prerequisites
+        (additional_fields holds the validator's own verdict fields, with
+        resolved extra candidate lists trimmed to the chosen answer plus an
+        other-candidate count, unresolved duplicate extra lists omitted when
+        top-level candidates already cover them, and raw component source_record
+        payloads stripped—complete records stay in exact history; prerequisites
         lists each selection a dependent answer used and the answer or source it
         chose, as exact references for read_validation_history),
         optional_input_absent, lookup_not_supported, or uncertain_outcome (a

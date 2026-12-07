@@ -1,6 +1,6 @@
 """Allele validation agent schema."""
 
-from typing import Optional
+from typing import ClassVar, Optional
 
 from pydantic import Field, StrictStr
 
@@ -8,6 +8,8 @@ from src.schemas.domain_validator import (
     CandidateSearchSummary,
     DomainValidatorBaseModel,
     DomainValidatorResultBase,
+    ValidatorPacketCandidateList,
+    ValidatorPacketContract,
 )
 
 
@@ -64,6 +66,15 @@ class AlleleResultEnvelope(DomainValidatorResultBase):
     """Canonical result schema for Alliance allele validator agents."""
 
     __envelope_class__ = True
+    __packet_contract__: ClassVar[ValidatorPacketContract] = ValidatorPacketContract(
+        candidate_lists=(
+            ValidatorPacketCandidateList(
+                field_name="allele_candidates",
+                identity_fields=("allele_id",),
+                omits_excluded=True,
+            ),
+        ),
+    )
 
     search_summary: CandidateSearchSummary | None = Field(
         default=None, description="Runtime accounting for allele discovery and scientific assessment",

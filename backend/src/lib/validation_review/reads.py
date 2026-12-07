@@ -428,7 +428,290 @@ def _cite(evidence, records):
     return list(dict.fromkeys(evidence.handle(record) for record in records or []))
 
 
-def _packet_result(result, evidence):
+def _scalar_identity(value):
+    if isinstance(value, bool) or not _filled(value):
+        return None
+    if isinstance(value, (str, int)):
+        return str(value)
+    return None
+
+
+def _row_identities(row, identity_fields):
+    if not isinstance(row, dict):
+        return set()
+    found = set()
+    for field in identity_fields:
+        identity = _scalar_identity(row.get(field))
+        if identity is not None:
+            found.add(identity)
+    return found
+
+
+def _candidate_disposition(candidate):
+    if not isinstance(candidate, dict):
+        return None
+    details = candidate.get("details")
+    if not isinstance(details, dict):
+        return None
+    assessment = details.get("scientific_assessment")
+    if not isinstance(assessment, dict):
+        return None
+    disposition = assessment.get("disposition")
+    return disposition if isinstance(disposition, str) else None
+
+
+def _candidate_detail_value(candidate, key, extra_row=None):
+    details = candidate.get("details") if isinstance(candidate, dict) else None
+    if isinstance(details, dict):
+        source_record = details.get("source_record")
+        if isinstance(source_record, dict) and _filled(source_record.get(key)):
+            return source_record[key]
+        if _filled(details.get(key)):
+            return details[key]
+    if isinstance(extra_row, dict) and _filled(extra_row.get(key)):
+        return extra_row[key]
+    return None
+
+
+def _compact_candidate(
+    candidate,
+    evidence,
+    *,
+    label_fields=(),
+    detail_fields=(),
+    extra_row=None,
+    keep_non_source_details=False,
+):
+    if not isinstance(candidate, dict):
+        return candidate
+    item = {key: candidate[key] for key in ("value", "label", "object_type", "score", "matched_fields")
+            if _filled(candidate.get(key))}
+    if "label" not in item:
+        for key in label_fields:
+            value = _candidate_detail_value(candidate, key, extra_row)
+            if _filled(value):
+                item["label"] = evidence.inline(value)
+                break
+    for key in detail_fields:
+        if key not in item:
+            value = _candidate_detail_value(candidate, key, extra_row)
+            if _filled(value) and not (key in label_fields and value == item.get("label")):
+                item[key] = evidence.inline(value)
+    details = candidate.get("details")
+    assessment = details.get("scientific_assessment") if isinstance(details, dict) else None
+    if isinstance(assessment, dict):
+        assessment = {key: value for key, value in assessment.items() if _filled(value)}
+        if "evidence_record_ids" in assessment:
+            assessment["evidence"] = [evidence.known(identity)
+                                      for identity in assessment.pop("evidence_record_ids")]
+        if assessment:
+            item["assessment"] = assessment
+    if keep_non_source_details and isinstance(details, dict):
+        kept_details = {
+            key: evidence.inline(value)
+            for key, value in details.items()
+            if key not in ("source_record", "scientific_assessment") and _filled(value)
+        }
+        if kept_details:
+            item["details"] = kept_details
+    return item
+
+
+def _aligned_candidate_indices(top_candidates, spec):
+    if not isinstance(top_candidates, list):
+        return []
+    if spec.omits_excluded and all(_candidate_disposition(candidate) is not None for candidate in top_candidates):
+        return [
+            (index, candidate) for index, candidate in enumerate(top_candidates)
+            if _candidate_disposition(candidate) != "excluded"
+        ]
+    return list(enumerate(top_candidates))
+
+
+def _rows_align_with_candidates(rows, candidates, identity_fields):
+    if not isinstance(candidates, list) or len(rows) != len(candidates):
+        return False
+    for row, candidate in zip(rows, candidates):
+        candidate_id = _scalar_identity(candidate.get("value")) if isinstance(candidate, dict) else None
+        if candidate_id is None or candidate_id not in _row_identities(row, identity_fields):
+            return False
+    return True
+
+
+def _unique_row_candidate_pairs(rows, top_candidates, spec):
+    if not isinstance(rows, list) or not rows or not isinstance(top_candidates, list) or not top_candidates:
+        return []
+    cand_count = {}
+    cand_first = {}
+    for cand_index, candidate in _aligned_candidate_indices(top_candidates, spec):
+        if not isinstance(candidate, dict):
+            continue
+        cand_id = _scalar_identity(candidate.get("value"))
+        if cand_id is not None:
+            cand_count[cand_id] = cand_count.get(cand_id, 0) + 1
+            cand_first.setdefault(cand_id, cand_index)
+    if not cand_count:
+        return []
+    row_identities = [_row_identities(row, spec.identity_fields) for row in rows]
+    row_id_count = {}
+    for identities in row_identities:
+        for identity in identities:
+            row_id_count[identity] = row_id_count.get(identity, 0) + 1
+    pairs = []
+    for row_index, identities in enumerate(row_identities):
+        total_cands = 0
+        matched_id = None
+        for identity in identities:
+            count = cand_count.get(identity, 0)
+            if count:
+                total_cands += count
+                matched_id = identity
+                if total_cands > 1:
+                    break
+        if total_cands == 1 and row_id_count.get(matched_id) == 1:
+            pairs.append((cand_first[matched_id], row_index))
+    return pairs
+
+
+def _extra_rows_for_candidates(result, contract, top_candidates, pairs_by_field):
+    if not (contract.candidate_label_fields or contract.candidate_detail_fields) or not top_candidates:
+        return [None] * len(top_candidates)
+    matched = [None] * len(top_candidates)
+    for spec in contract.candidate_lists:
+        rows = result.get(spec.field_name)
+        if not isinstance(rows, list) or not rows:
+            continue
+        for cand_index, row_index in pairs_by_field.get(spec.field_name, ()):
+            row = rows[row_index]
+            if matched[cand_index] is None and isinstance(row, dict):
+                matched[cand_index] = row
+    return matched
+
+
+def _chosen_candidate_list_rows(result, rows, spec):
+    top_candidates = result.get("candidates") or []
+    aligned = [candidate for _, candidate in _aligned_candidate_indices(top_candidates, spec)]
+    if (_rows_align_with_candidates(rows, aligned, spec.identity_fields)
+            and all(_candidate_disposition(candidate) is not None for candidate in aligned)):
+        chosen = [row for row, candidate in zip(rows, aligned)
+                  if _candidate_disposition(candidate) == "selected"]
+        if chosen:
+            return chosen
+    chosen_ids = {
+        identity for candidate in top_candidates
+        if _candidate_disposition(candidate) == "selected"
+        for identity in (_scalar_identity(candidate.get("value")),)
+        if identity is not None
+    }
+    if not chosen_ids:
+        for obj in result.get("resolved_objects") or []:
+            chosen_ids.update(_row_identities(obj, spec.identity_fields))
+    if not chosen_ids:
+        chosen_ids.update(_row_identities(result.get("resolved_values"), spec.identity_fields))
+        chosen_ids.update(_row_identities(result, spec.identity_fields))
+    if not chosen_ids:
+        return None
+    chosen = [row for row in rows if _row_identities(row, spec.identity_fields) & chosen_ids]
+    return chosen or None
+
+
+def _unresolved_list_covered_by_candidates(rows, pairs):
+    return bool(rows) and len(pairs) == len(rows)
+
+
+def _component_identity_fields(component, spec):
+    if spec.component_key_field is not None and spec.resolved_identity_fields_by_key:
+        component_key = component.get(spec.component_key_field)
+        if isinstance(component_key, str):
+            by_key = dict(spec.resolved_identity_fields_by_key)
+            if component_key in by_key:
+                return by_key[component_key]
+        return ()
+    return spec.resolved_identity_fields
+
+
+def _compact_component_entry(component, spec, evidence):
+    if not isinstance(component, dict):
+        return evidence.inline(component)
+    updated = {
+        key: evidence.inline(value)
+        for key, value in component.items()
+        if key != spec.candidates_field
+    }
+    raw_candidates = component.get(spec.candidates_field)
+    if not isinstance(raw_candidates, list):
+        if spec.candidates_field in component:
+            updated[spec.candidates_field] = evidence.inline(raw_candidates)
+        return updated
+    if not raw_candidates:
+        updated[spec.candidates_field] = []
+        return updated
+    if component.get(spec.status_field) == "resolved":
+        chosen = [candidate for candidate in raw_candidates
+                  if _candidate_disposition(candidate) == "selected"]
+        if not chosen:
+            identity_fields = _component_identity_fields(component, spec)
+            if identity_fields:
+                resolved_ids = _row_identities(component.get(spec.resolved_values_field), identity_fields)
+                if resolved_ids:
+                    chosen = [
+                        candidate for candidate in raw_candidates
+                        if isinstance(candidate, dict) and _scalar_identity(candidate.get("value")) in resolved_ids
+                    ]
+        if chosen:
+            updated[spec.candidates_field] = [
+                _compact_candidate(candidate, evidence, keep_non_source_details=True)
+                for candidate in chosen
+            ]
+            other_count = len(raw_candidates) - len(chosen)
+            if other_count > 0:
+                updated[f"{spec.candidates_field}_other_count"] = other_count
+        else:
+            updated[spec.candidates_field] = [
+                _compact_candidate(candidate, evidence, keep_non_source_details=True)
+                for candidate in raw_candidates
+            ]
+    else:
+        updated[spec.candidates_field] = [
+            _compact_candidate(candidate, evidence, keep_non_source_details=True)
+            for candidate in raw_candidates
+        ]
+    return updated
+
+
+def _verified_schema_from_descriptor(descriptor, cache=None):
+    from src.lib.config.schema_discovery import resolve_output_schema
+    from src.schemas.domain_validator import (
+        DomainValidatorResultBase,
+        is_domain_validator_result_schema,
+    )
+
+    if (not isinstance(descriptor, dict)
+            or set(descriptor) != {"key", "sha256"}
+            or not isinstance(descriptor["key"], str)
+            or not isinstance(descriptor["sha256"], str)):
+        return DomainValidatorResultBase
+    cache_key = (descriptor["key"], descriptor["sha256"])
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    key = descriptor["key"]
+    schema = DomainValidatorResultBase if key == "DomainValidatorResultBase" else resolve_output_schema(key)
+    if (schema is None or not is_domain_validator_result_schema(schema)
+            or store.canonical(schema.model_json_schema())[0] != descriptor["sha256"]):
+        schema = DomainValidatorResultBase
+    if cache is not None:
+        cache[cache_key] = schema
+    return schema
+
+
+def _packet_contract(result_schema):
+    from src.schemas.domain_validator import ValidatorPacketContract
+
+    contract = getattr(result_schema, "__packet_contract__", None) if result_schema is not None else None
+    return contract if contract is not None else ValidatorPacketContract()
+
+
+def _packet_result(result, evidence, *, result_schema):
     """The validator's own judgment; lookup logs and provider detail stay in history."""
     from src.schemas.domain_validator import DomainValidatorResultBase
 
@@ -447,27 +730,67 @@ def _packet_result(result, evidence):
                 for item in result.get("resolved_objects") or []]
     if any(resolved):
         view["resolved"] = [item for item in resolved if item]
+    contract = _packet_contract(result_schema)
+    top_candidates = result.get("candidates") or []
+    pairs_by_field = {}
     if result.get("status") != "resolved":
-        candidates = []
-        for candidate in result.get("candidates") or []:
-            item = {key: candidate[key] for key in ("value", "label", "object_type", "score", "matched_fields")
-                    if _filled(candidate.get(key))}
-            assessment = (candidate.get("details") or {}).get("scientific_assessment")
-            if isinstance(assessment, dict):
-                assessment = {key: value for key, value in assessment.items() if _filled(value)}
-                if "evidence_record_ids" in assessment:
-                    assessment["evidence"] = [evidence.known(identity)
-                                              for identity in assessment.pop("evidence_record_ids")]
-                if assessment:
-                    item["assessment"] = assessment
-            candidates.append(item)
+        pairs_by_field = {
+            spec.field_name: _unique_row_candidate_pairs(result.get(spec.field_name), top_candidates, spec)
+            for spec in contract.candidate_lists
+        }
+        extra_rows = _extra_rows_for_candidates(result, contract, top_candidates, pairs_by_field)
+        candidates = [
+            _compact_candidate(
+                candidate, evidence,
+                label_fields=contract.candidate_label_fields,
+                detail_fields=contract.candidate_detail_fields,
+                extra_row=extra_row,
+            )
+            for candidate, extra_row in zip(top_candidates, extra_rows)
+        ]
         if candidates:
             view["candidates"] = candidates
     # Validator-specific result fields can hold the whole verdict, so they are
-    # shown as returned; only lookup logs stay in exact history, at any depth.
-    additional = _without_lookup_logs(evidence.inline({
-        key: value for key, value in result.items()
-        if key not in DomainValidatorResultBase.model_fields and _filled(value)}), evidence)
+    # shown as returned except for lookup logs and candidate lists declared by
+    # the validator schema's packet contract; complete records stay in history.
+    candidate_specs = {spec.field_name: spec for spec in contract.candidate_lists}
+    component_specs = {spec.field_name: spec for spec in contract.component_lists}
+    additional = {}
+    for key, value in result.items():
+        if key in DomainValidatorResultBase.model_fields or not _filled(value):
+            continue
+        if key in candidate_specs or key in component_specs:
+            continue
+        additional[key] = evidence.inline(value)
+    for field_name, spec in candidate_specs.items():
+        if field_name not in result or not _filled(result[field_name]):
+            continue
+        rows = result[field_name]
+        if not isinstance(rows, list):
+            additional[field_name] = evidence.inline(rows)
+        elif result.get("status") == "resolved":
+            chosen = _chosen_candidate_list_rows(result, rows, spec)
+            if chosen is not None:
+                additional[field_name] = evidence.inline(chosen)
+                other_count = len(rows) - len(chosen)
+                if other_count > 0:
+                    additional[f"{field_name}_other_count"] = other_count
+            else:
+                additional[field_name] = evidence.inline(rows)
+        else:
+            if (spec.duplicates_top_level and view.get("candidates")
+                    and _unresolved_list_covered_by_candidates(rows, pairs_by_field.get(field_name, ()))):
+                continue
+            additional[field_name] = evidence.inline(rows)
+    for field_name, spec in component_specs.items():
+        if field_name not in result or not _filled(result[field_name]):
+            continue
+        entries = result[field_name]
+        if isinstance(entries, list):
+            additional[field_name] = [_compact_component_entry(entry, spec, evidence) for entry in entries]
+        else:
+            additional[field_name] = evidence.inline(entries)
+    additional = _without_lookup_logs(additional, evidence)
     if additional:
         view["additional_fields"] = additional
     return view
@@ -503,14 +826,16 @@ def _packet_request(attempt, evidence, review):
     return item
 
 
-def _packet_answer(attempt, completion, evidence):
+def _packet_answer(attempt, completion, evidence, *, result_schema):
     item = _packet_request(attempt, evidence, "validator_answer")
     if completion["state"] != "completed":
         item["outcome"] = completion["state"]
         reason = (completion.get("diagnostics") or {}).get("reason")
         if reason:
             item["outcome_reason"] = reason
-    item.update(_packet_result(completion.get("result") or {}, evidence))
+    item.update(_packet_result(
+        completion.get("result") or {}, evidence, result_schema=result_schema,
+    ))
     return item
 
 
@@ -635,6 +960,32 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
             specs[object_type] = record_specs(packs[0], object_type)
         return specs[object_type]
 
+    answer_attempt_ids = {
+        subject
+        for unit_map in grouped.values()
+        for unit_id, unit_rows in unit_map.items()
+        for kind, subject in subjects(unit_id, unit_rows)
+        if kind == "answer"
+    }
+    candidate_schemas = {}
+    if answer_attempt_ids:
+        completion_ids = list(db.scalars(select(ValidationFact.id).where(
+            ValidationFact.artifact_id == ep.artifact_id,
+            ValidationFact.kind == "completion",
+            ValidationFact.parent_id.in_(answer_attempt_ids),
+        )))
+        if completion_ids:
+            candidate_schemas = dict(db.execute(
+                select(ValidationFact.parent_id, ValidationBody.content["result_schema"])
+                .join(ValidationBody, ValidationBody.sha256 == ValidationFact.body_sha)
+                .where(
+                    ValidationFact.artifact_id == ep.artifact_id,
+                    ValidationFact.kind == "candidate",
+                    ValidationFact.parent_id.in_(completion_ids),
+                )
+            ).all())
+    verified_schemas = {}
+
     evidence = _PacketEvidence()
     records, handles, index, record_labels = [], {}, [], {}
     numbered = 0
@@ -693,7 +1044,11 @@ def _build_packet(db, scope, ep, episode_id, check_followup):
                             ValidationFact.artifact_id == ep.artifact_id, ValidationFact.kind == "completion",
                             ValidationFact.parent_id == attempt.id))
                         frozen = store._content(db, attempt)
-                        entry = _packet_answer(frozen, store._content(db, completion), evidence)
+                        completion_body = store._content(db, completion)
+                        schema = _verified_schema_from_descriptor(
+                            candidate_schemas.get(completion.id), cache=verified_schemas
+                        )
+                        entry = _packet_answer(frozen, completion_body, evidence, result_schema=schema)
                         if frozen["input"].get("prerequisites"):
                             entry["prerequisites"] = prerequisite_refs(frozen["input"]["prerequisites"])
                         reads_.extend([["attempt", attempt.body_sha], ["completion", completion.body_sha]])
