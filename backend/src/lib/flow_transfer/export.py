@@ -14,7 +14,8 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from src.lib.agent_studio.execution_revision_service import get_execution_revision
+from src.lib.agent_studio.execution_revision_service import ExecutionRevisionNotFoundError, get_execution_revision
+from src.lib.agent_studio.profile_mapping_service import ProfileMappingError, validate_profile_mappings
 from src.lib.benchmarks.saved_flows import flow_summary
 from src.lib.flows.access import visible_flow_filter
 from src.lib.flows.execution_revisions import resolve_flow_execution_revisions
@@ -99,20 +100,22 @@ def _closure(db: Session, curator: ExportCurator,
     agents: dict[UUID, dict[str, Any]] = {}
     profiles: dict[UUID, dict[str, Any]] = {}
     seen: set[UUID] = set()
-    for receipt in pins:
-        if receipt.agent_revision_id in seen:
+    pending = [(receipt.agent_id, receipt.agent_revision_id) for receipt in pins]
+    while pending:
+        agent_id, revision_id = pending.pop()
+        if revision_id in seen:
             continue
-        seen.add(receipt.agent_revision_id)
-        row, saved = get_execution_revision(db, receipt.agent_id, receipt.agent_revision_id,
+        seen.add(revision_id)
+        row, saved = get_execution_revision(db, agent_id, revision_id,
                                             curator.user_id, active_group_ids=curator.groups)
-        if receipt.agent_id not in agents:
-            source = db.get(Agent, receipt.agent_id)
-            agents[receipt.agent_id] = {
+        if agent_id not in agents:
+            source = db.get(Agent, agent_id)
+            agents[agent_id] = {
                 "source_agent_id": str(source.id), "source_agent_key": source.agent_key,
                 "name": source.name, "description": source.description, "icon": source.icon,
                 "category": source.category, "revisions": [],
             }
-        agents[receipt.agent_id]["revisions"].append({
+        agents[agent_id]["revisions"].append({
             "source_revision_id": str(row.id), "revision": row.revision,
             "fingerprint": row.fingerprint, "snapshot": row.snapshot,
         })
@@ -132,6 +135,12 @@ def _closure(db: Session, curator: ExportCurator,
                     "source_revision_id": str(revision.id), "revision": revision.revision,
                     "fingerprint": revision.fingerprint, "contract": revision.contract,
                 })
+                capabilities = validate_profile_mappings(revision.contract, db=db, user_id=curator.user_id,
+                                                         active_group_ids=curator.groups)
+                for capability in capabilities:
+                    validator = capability.binding.raw.get("custom_validator")
+                    if validator is not None:
+                        pending.append((UUID(validator["agent_id"]), UUID(validator["revision_id"])))
     per_agent = get_flow_transfer_max_revisions_per_agent()
     if (len(agents) > get_flow_transfer_max_agents()
             or any(len(agent["revisions"]) > per_agent for agent in agents.values())
@@ -151,7 +160,10 @@ def _bundle(db: Session, flow: CurationFlow, curator: ExportCurator, version: st
     reason, pins = _gate(db, flow, curator)
     if reason is not None:
         return reason, None
-    closure = _closure(db, curator, pins)
+    try:
+        closure = _closure(db, curator, pins)
+    except (ExecutionRevisionNotFoundError, ProfileMappingError):
+        return "step_unavailable", None
     if closure is None:
         return "too_large", None
     agents, profiles = closure

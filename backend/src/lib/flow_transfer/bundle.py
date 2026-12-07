@@ -2,8 +2,8 @@
 
 Main AI Curation builds a bundle from canonical rows. The benchmark resolver trusts
 nothing in it until the signature verifies (``signing.verify_bundle``) and
-``check_bundle`` confirms it is exactly the closure of the flow: every custom step's
-pinned revision, and every output structure revision those revisions name, nothing more.
+``check_bundle`` confirms it contains exactly the flow's pinned step revisions, their output
+structures, and the custom validator revisions those structures reference.
 """
 
 import hashlib
@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
+from src.lib.agent_studio.custom_profile_validators import split_custom_validator_ref
 from src.lib.openai_agents.config import (get_flow_transfer_bundle_max_bytes,
                                           get_flow_transfer_max_agents,
                                           get_flow_transfer_max_output_structure_revisions,
@@ -129,6 +130,7 @@ class CheckedBundle:
     receipts: dict[str, dict[str, Any]]
     # source revision id -> its verified snapshot
     snapshots: dict[UUID, AgentExecutionSnapshot]
+    validators: dict[UUID, tuple[BundleAgent, BundleAgentRevision]]
 
 
 def check_bundle(bundle_json: dict[str, Any]) -> CheckedBundle:
@@ -179,13 +181,15 @@ def check_bundle(bundle_json: dict[str, Any]) -> CheckedBundle:
             raise InvalidBundle("receipt")
         pins[node.id] = (agent.source_agent_id, revision.source_revision_id)
         receipts[node.id] = receipt.model_dump(mode="json")
-    if {revision_id for _, revision_id in pins.values()} != set(revisions):
-        raise InvalidBundle("extra revision")
+    direct = {revision_id for _, revision_id in pins.values()}
     expected = {}
-    for saved in snapshots.values():
-        ref = saved.output_contract.generic_profile_ref
-        if ref is not None:
-            expected[ref.profile_revision_id] = ref
+    for revision_id in direct:
+        ref = snapshots[revision_id].output_contract.generic_profile_ref
+        if ref is None:
+            continue
+        if ref.profile_revision_id in expected and expected[ref.profile_revision_id] != ref:
+            raise InvalidBundle("profile identity")
+        expected[ref.profile_revision_id] = ref
     bundled: dict[UUID, tuple[BundleProfile, BundleProfileRevision]] = {}
     for profile in bundle.profiles:
         for revision in profile.revisions:
@@ -194,6 +198,7 @@ def check_bundle(bundle_json: dict[str, Any]) -> CheckedBundle:
             bundled[revision.source_revision_id] = (profile, revision)
     if set(bundled) != set(expected):
         raise InvalidBundle("profile closure")
+    validators = {}
     for revision_id, (profile, revision) in bundled.items():
         ref = expected[revision_id]
         try:
@@ -203,5 +208,14 @@ def check_bundle(bundle_json: dict[str, Any]) -> CheckedBundle:
         if (parsed.fingerprint() != revision.fingerprint or ref.fingerprint != revision.fingerprint
                 or ref.profile_id != profile.source_profile_id or ref.revision != revision.revision):
             raise InvalidBundle("profile identity")
+        for mapping in parsed.validator_mappings:
+            parts = split_custom_validator_ref(mapping.capability_ref)
+            if parts is not None:
+                _, validator_id = parts
+                if validator_id not in snapshots or snapshots[validator_id].output_contract.output_mode != "domain":
+                    raise InvalidBundle("validator revision")
+                validators[validator_id] = revisions[validator_id]
+    if direct | validators.keys() != revisions.keys():
+        raise InvalidBundle("extra revision")
     return CheckedBundle(bundle=bundle, sha256=bundle_sha256(bundle_json), pins=pins,
-                         receipts=receipts, snapshots=snapshots)
+                         receipts=receipts, snapshots=snapshots, validators=validators)

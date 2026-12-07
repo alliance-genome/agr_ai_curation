@@ -1,11 +1,14 @@
 from copy import deepcopy
+from uuid import UUID
 
 import pytest
 
 from src.lib.flow_transfer.bundle import (BundleTooLarge, InvalidBundle, bundle_sha256,
                                           check_bundle)
 
-from .support import make_bundle
+from src.schemas.agent_execution_revision import AgentExecutionSnapshot
+
+from .support import PROFILE_CONTRACT, make_bundle, snapshot_data
 
 
 def test_a_valid_bundle_is_exactly_its_closure():
@@ -21,6 +24,31 @@ def test_a_valid_bundle_is_exactly_its_closure():
 def test_a_bundle_with_an_output_structure_carries_exactly_that_revision():
     checked = check_bundle(make_bundle(with_profile=True))
     assert len(checked.bundle.profiles) == 1
+
+
+def test_profile_mapping_requires_exact_custom_revision_and_packaged_binding_needs_no_copy():
+    [validator] = make_bundle()["agents"]
+    [revision] = validator["revisions"]
+    saved = AgentExecutionSnapshot.model_validate(snapshot_data(output_contract={
+        "output_state": "structured_extraction", "output_mode": "domain", "output_schema_key": "ValidatorResult"}))
+    revision.update(snapshot=saved.model_dump(mode="json"), fingerprint=saved.fingerprint())
+    ref = {"binding_id": "lookup--custom--review", "package_id": "example", "package_version": "1",
+           "domain_pack_id": "example", "domain_pack_version": "1"}
+    mapping = {"mapping_id": "check", "capability_ref": ref, "capability_fingerprint": "sha256:" + "a" * 64,
+               "inputs": {}, "outputs": {}, "policy": {"unresolved": "error", "blocks_readiness": True}}
+    contract = {**PROFILE_CONTRACT, "validator_mappings": [mapping]}
+    assert not check_bundle(make_bundle(with_profile=True, profile_contract=contract)).validators
+    ref["binding_id"] += f"--custom--{revision['source_revision_id']}"
+    raw = make_bundle(with_profile=True, profile_contract=contract)
+    with pytest.raises(InvalidBundle, match="validator revision"):
+        check_bundle(raw)
+    raw["agents"].append(validator)
+    checked = check_bundle(raw)
+    assert list(checked.validators) == [UUID(revision["source_revision_id"])]
+    assert set(checked.pins) == {"node_0"}
+    revision.update(snapshot=snapshot_data(), fingerprint=AgentExecutionSnapshot.model_validate(snapshot_data()).fingerprint())
+    with pytest.raises(InvalidBundle, match="validator revision"):
+        check_bundle(raw)
 
 
 def test_a_flow_of_only_standard_agents_is_a_valid_bundle():

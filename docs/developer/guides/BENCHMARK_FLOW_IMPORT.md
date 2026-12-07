@@ -15,7 +15,22 @@ Main signs each bundle (Ed25519, `aud=agr-ai-curation-flow-import`, 10 minutes b
 default, bound to the curator's `sub` and issuer); the portal relays it; the resolver verifies
 it with the public key and imports as that same curator. Copies get `uuid5` ids
 (`backend/src/lib/flow_transfer/ids.py`), so a re-import updates the same flow in
-place. Each import adds an append-only `benchmark_flow_imports` row.
+place. Each new version adds an append-only `benchmark_flow_imports` row.
+Repeating an unchanged import reuses the existing version.
+
+For a profile that uses a Workshop validator, the signed bundle includes the
+exact validator revision that the exporting curator can access. The resolver
+copies that revision first, checks the source capability fingerprint against
+the installed package, and saves the profile with the destination capability
+reference and fingerprint. The copied extraction step and its saved automatic
+checks use the new profile fingerprint. Earlier versions keep their immutable
+pins when a curator imports an updated flow.
+
+On first and repeat imports, the resolver checks execution permission for the
+saved step tools selected for the curator's active groups. A custom validator's
+selected tools must also satisfy the installed package's validator-role policy.
+If either check fails, the resolver returns `step_unavailable` and preserves
+any previously imported version.
 
 Before committing private dependencies, the resolver checks every imported
 snapshot and the actual revision it will activate as each agent's head against
