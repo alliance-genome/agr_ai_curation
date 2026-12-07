@@ -9,11 +9,12 @@ import logging
 import math
 import os
 import re
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
 import httpx
 
+from agr_ai_curation_runtime.observability import report_runtime_exception, sanitized_runtime_error
 from src.lib.curation_workspace.submission_adapters.base import (
     SubmissionAuthContext,
     SubmissionReadinessResult,
@@ -39,6 +40,10 @@ from .constants import (
 
 logger = logging.getLogger(__name__)
 
+_OutageReason = Literal[
+    "timeout", "transport_error", "upstream_http_error", "invalid_json", "invalid_body", "missing_tag_id"
+]
+
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _AGRKB_CURIE_RE = re.compile(r"^AGRKB:[A-Za-z0-9._-]+$")
 _TAG_METADATA_SCALAR_KEYS = (
@@ -53,6 +58,20 @@ _TAG_METADATA_SCALAR_KEYS = (
     "date_created",
     "date_updated",
 )
+
+
+def _report_abc_failure(phase: Literal["preflight", "write"], reason: _OutageReason) -> None:
+    try:
+        report_runtime_exception(
+            sanitized_runtime_error("ABC topic entity tag submission operation failed."),
+            component="topic_entity_tag",
+            operation="abc_direct_submission",
+            tags={"phase": phase, "failure_type": reason},
+            fingerprint=("abc_direct_submission", phase, reason),
+            include_request=False,
+        )
+    except Exception:
+        logger.warning("Could not report ABC submission failure", extra={"sentry_skip_event": True})
 
 
 @cache
@@ -421,6 +440,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                     follow_redirects=False,
                 )
         except httpx.TimeoutException:
+            _report_abc_failure("preflight", "timeout")
             return (
                 (
                     f"Timed out checking ABC corpus membership for {reference_curie}. "
@@ -430,6 +450,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 "upstream_unavailable",
             )
         except httpx.RequestError:
+            _report_abc_failure("preflight", "transport_error")
             return (
                 (
                     f"Could not reach ABC to verify corpus membership for "
@@ -452,6 +473,8 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
                 "auth_rejected",
             )
         if response.status_code != 200:
+            if not response.is_client_error or response.status_code in {408, 429}:
+                _report_abc_failure("preflight", "upstream_http_error")
             return (
                 (
                     f"Could not verify ABC corpus membership for {reference_curie} "
@@ -468,6 +491,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
         try:
             body = response.json()
         except ValueError:
+            _report_abc_failure("preflight", "invalid_json")
             return (
                 (
                     f"ABC returned an unreadable response while checking corpus "
@@ -478,6 +502,7 @@ class TopicTagAbcSubmissionAdapter(SubmissionTransportAdapter):
             )
 
         if not isinstance(body, Mapping):
+            _report_abc_failure("preflight", "invalid_body")
             return (
                 (
                     f"ABC returned an unexpected response while checking corpus "
@@ -853,9 +878,10 @@ def _pending_uncertain_result(
     idempotency_key: str,
     canonical: _CanonicalTopicTagSubmission,
     message: str,
-    reason: str,
+    reason: _OutageReason,
     http_status: int | None = None,
 ) -> SubmissionTransportResult:
+    _report_abc_failure("write", reason)
     state: dict[str, Any] = {
         "reference_curie": canonical.reference_curie,
         "topic": canonical.topic,
