@@ -3519,3 +3519,194 @@ async def test_abc_checksum_upload_fails_cleanly_when_reference_lookup_fails(
     assert report_mock.call_args.kwargs["context"] == {
         "exception_type": "DocumentSourceUnavailable",
     }
+
+
+@pytest.mark.asyncio
+async def test_service_reader_local_pdf_checksum_match_preserves_pmid_and_doi(tmp_path):
+    from agr_ai_curation_alliance.document_sources.abc_literature import (
+        ABCLiteratureDocumentSourceProvider,
+    )
+    from src.lib.curation_workspace.session_serializers import _document_ref
+    from src.lib.document_sources.provenance import build_document_source_provenance
+    from tests.unit.lib.document_sources.test_abc_literature_provider import (
+        FakeABCLiteratureClient,
+    )
+
+    fake_client = FakeABCLiteratureClient()
+    fake_client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "Service reader matched main paper",
+        "cross_references": [
+            {"curie": "PMID:41000123", "curie_prefix": "PMID", "is_obsolete": False},
+            {"curie": "DOI:10.1234/service-local-pdf", "curie_prefix": "DOI", "is_obsolete": False},
+        ],
+        "copyright_license_name": "Closed license",
+        "copyright_license_open_access": False,
+    }
+    fake_client.by_md5_payload = [
+        {
+            "referencefile_id": 10,
+            "reference_id": 101,
+            "reference_curie": "AGRKB:101",
+            "display_name": "paper.pdf",
+            "file_class": "main",
+            "file_publication_status": "final",
+            "file_extension": "pdf",
+            "pdf_type": "pdf",
+            "md5sum": FAKE_UPLOAD_MD5,
+            "open_access": False,
+            "referencefile_mods": [{"mod_abbreviation": "FB"}],
+            "converted_referencefiles": [],
+        }
+    ]
+    provider = ABCLiteratureDocumentSourceProvider(fake_client)
+
+    session = _FakeSession()
+    dispatch = _DispatchRecorder()
+    create_document_calls = []
+
+    async def _create_document(user_sub, document):
+        create_document_calls.append((user_sub, document))
+
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: session,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(
+            storage_path=storage_path,
+            checksum="sha256-service-local-pdf",
+        ),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=_create_document,
+        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-service-local"),
+        tenant_name_resolver=lambda _sub: "tenant-user-1",
+        document_source_import_enabled_fn=lambda: True,
+        document_source_provider_factory=lambda: provider,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+    )
+
+    result = await service.intake_upload(
+        background_tasks=BackgroundTasks(),
+        file=UploadFile(filename="paper.pdf", file=BytesIO(b"%PDF-1.7")),
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.SERVICE,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token="service-reader-token",
+        ),
+    )
+
+    assert result.job_id == "job-service-local"
+    assert [name for name, _ in fake_client.calls] == [
+        "lookup_referencefile_by_md5",
+        "show_reference",
+    ]
+    assert len(dispatch.calls) == 1
+    assert dispatch.provider_markdown_calls == []
+    assert dispatch.provider_conversion_calls == []
+    expected_external_ids = {
+        "pmid": "41000123",
+        "doi": "10.1234/service-local-pdf",
+        "cross_references": [
+            "PMID:41000123",
+            "DOI:10.1234/service-local-pdf",
+        ],
+    }
+    assert create_document_calls[0][1].source_provenance["external_ids"] == expected_external_ids
+    record = session.added[0]
+    assert record.source_provider == "abc_literature"
+    assert record.source_provider_reference_curie == "AGRKB:101"
+    assert record.source_external_ids == expected_external_ids
+    assert record.main_file.display_mode == "local_pdf"
+    assert record.main_file.source_import_status is None
+    provenance = build_document_source_provenance(record)
+    assert provenance is not None
+    assert provenance["external_ids"] == expected_external_ids
+    review_ref = _document_ref(record)
+    assert review_ref.pmid == "41000123"
+    assert review_ref.doi == "10.1234/service-local-pdf"
+    assert review_ref.reference_curie == "AGRKB:101"
+
+
+@pytest.mark.asyncio
+async def test_abc_checksum_matched_supplement_omits_reference_main_provenance(tmp_path):
+    from agr_ai_curation_alliance.document_sources.abc_literature import (
+        ABCLiteratureDocumentSourceProvider,
+    )
+    from tests.unit.lib.document_sources.test_abc_literature_provider import (
+        FakeABCLiteratureClient,
+    )
+
+    fake_client = FakeABCLiteratureClient()
+    fake_client.show_reference_payload = {
+        "reference_id": 101,
+        "curie": "AGRKB:101",
+        "title": "Main paper for supplement",
+        "cross_references": [
+            {"curie": "PMID:41000123", "curie_prefix": "PMID", "is_obsolete": False},
+            {"curie": "DOI:10.1234/main-paper", "curie_prefix": "DOI", "is_obsolete": False},
+        ],
+        "copyright_license_name": "CC-BY-4.0",
+        "copyright_license_open_access": True,
+    }
+    fake_client.by_md5_payload = [
+        {
+            "referencefile_id": 55,
+            "reference_id": 101,
+            "reference_curie": "AGRKB:101",
+            "display_name": "supplement.pdf",
+            "file_class": "supplement",
+            "file_publication_status": "final",
+            "file_extension": "pdf",
+            "md5sum": FAKE_UPLOAD_MD5,
+            "open_access": True,
+            "referencefile_mods": [{"mod_abbreviation": "FB"}],
+            "converted_referencefiles": [],
+        }
+    ]
+    provider = ABCLiteratureDocumentSourceProvider(fake_client)
+
+    session = _FakeSession()
+    dispatch = _DispatchRecorder()
+    service = UploadIntakeService(
+        upload_execution_service=dispatch,
+        session_factory=lambda: session,
+        storage_path_provider=lambda: tmp_path,
+        upload_handler_factory=lambda storage_path: _UploadHandler(
+            storage_path=storage_path,
+            checksum="sha256-supplement-local",
+        ),
+        principal_from_claims_fn=lambda _claims: SimpleNamespace(subject="user-1"),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=42)),
+        create_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        get_document_fn=lambda *_args, **_kwargs: _async_value({"document": {}}),
+        delete_document_fn=lambda *_args, **_kwargs: _async_value(None),
+        create_job_fn=lambda **_kwargs: SimpleNamespace(job_id="job-supp"),
+        tenant_name_resolver=lambda _sub: "tenant-user-1",
+        document_source_import_enabled_fn=lambda: True,
+        document_source_provider_factory=lambda: provider,
+        find_existing_source_document_fn=lambda *_args, **_kwargs: None,
+    )
+
+    result = await service.intake_upload(
+        background_tasks=BackgroundTasks(),
+        file=UploadFile(filename="supplement.pdf", file=BytesIO(b"%PDF-1.7")),
+        user={"sub": "user-1"},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.SERVICE,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token="service-reader-token",
+        ),
+    )
+
+    assert result.job_id == "job-supp"
+    assert len(dispatch.calls) == 1
+    record = session.added[0]
+    assert record.source_provider is None
+    assert record.source_external_ids is None

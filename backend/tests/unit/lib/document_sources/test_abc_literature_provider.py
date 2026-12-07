@@ -1079,16 +1079,15 @@ async def test_checksum_lookup_maps_source_and_inherited_converted_access(
 
 
 @pytest.mark.asyncio
-async def test_checksum_without_reference_curie_cannot_grant_mod_access() -> None:
+@pytest.mark.parametrize("open_access", [False, True], ids=["restricted", "open_access"])
+async def test_checksum_without_reference_curie_fails_closed(open_access: bool) -> None:
     fake_client = FakeABCLiteratureClient()
-    row = _abc_by_md5_main_pdf("WB")
+    row = _abc_by_md5_main_pdf("WB", open_access=open_access)
     del row["reference_curie"]
     fake_client.by_md5_payload = [row]
 
-    source, child = await provider_from_fake(fake_client).find_artifacts_by_checksum("abc123")
-
-    assert source.access_policy.scope is SourceAccessScope.UNKNOWN
-    assert child.access_policy == source.access_policy
+    with pytest.raises(DocumentSourceError, match="missing reference_curie"):
+        await provider_from_fake(fake_client).find_artifacts_by_checksum("abc123")
 
 
 @pytest.mark.asyncio
@@ -1890,17 +1889,6 @@ async def test_open_access_checksum_match_fetches_reference_once_for_pmid_and_do
             "WB:WBPaper00067001",
         ],
     }
-
-
-@pytest.mark.asyncio
-async def test_open_access_checksum_without_reference_curie_fails_closed() -> None:
-    fake_client = FakeABCLiteratureClient()
-    row = _abc_by_md5_main_pdf("WB", open_access=True)
-    del row["reference_curie"]
-    fake_client.by_md5_payload = [row]
-
-    with pytest.raises(DocumentSourceError, match="missing reference_curie"):
-        await provider_from_fake(fake_client).find_artifacts_by_checksum("abc123")
 
 
 @pytest.mark.asyncio
