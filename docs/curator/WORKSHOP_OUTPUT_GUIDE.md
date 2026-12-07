@@ -57,7 +57,12 @@ with each record. None of them is added unless you choose it.
 
 General PDF extraction results with no saved output structure offer none of the
 review columns, so records the reviewer set aside are always left out of their
-files. They are still listed in the run's set-aside records view.
+files and shown only in the run's set-aside records view. To include review
+columns and set-aside records in exported files, save a custom output structure
+for the extractor in [Agent Workshop](CUSTOM_OUTPUT_STRUCTURES.md), use that
+saved extractor revision in your flow, and add **Review status** (and
+optionally **Review reason** and **Review uncertainty**) in **Choose output
+fields**.
 
 In Review & Curate, records that were set aside appear undecided. The paper cannot
 be sent to the curation database until you decide them. If you defer or reject one

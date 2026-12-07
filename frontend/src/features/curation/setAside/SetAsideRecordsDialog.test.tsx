@@ -116,12 +116,17 @@ describe('SetAsideRecordsDialog', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2)
   })
 
-  it('replaces the advice with a plain note for general results that offer no review fields', async () => {
+  it('replaces the advice with a viewer-only note and opt-in hint for general results that offer no review fields', async () => {
     mockFetch.mockResolvedValue(jsonResponse(response('doc-1', { review_fields_available: false })))
 
     renderDialog([paper()])
 
-    expect(await screen.findByText(SET_ASIDE_UNPROFILED_NOTE)).toBeInTheDocument()
+    const note = await screen.findByText(SET_ASIDE_UNPROFILED_NOTE)
+    expect(note).toBeInTheDocument()
+    expect(note).toHaveTextContent(/no saved output structure/i)
+    expect(note).toHaveTextContent(/shown here only/i)
+    expect(note).toHaveTextContent(/custom output structure/i)
+    expect(note).toHaveTextContent(/Review status/)
     expect(screen.queryByText(SET_ASIDE_INCLUDE_ADVICE)).not.toBeInTheDocument()
     expect(screen.getByText('Not in the file')).toBeInTheDocument()
   })
