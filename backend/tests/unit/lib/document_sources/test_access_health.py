@@ -73,6 +73,25 @@ async def test_build_document_source_request_context_maps_groups_and_token(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("cookies", "refreshed_token", "expected_token"), [
+    ({"cognito_token": "retired-cookie"}, None, None),
+    ({"auth_token": "old-session-token"}, "refreshed-token", "refreshed-token"),
+])
+async def test_document_source_forwarding_uses_current_credentials(
+    monkeypatch, cookies, refreshed_token, expected_token,
+) -> None:
+    monkeypatch.setattr("src.lib.document_sources.access.development_reader_required", lambda: False)
+    request = request_with_cookies(cookies)
+    request.state = SimpleNamespace(refreshed_id_token=refreshed_token)
+
+    context = await build_document_source_request_context(
+        request=request,  # type: ignore[arg-type]
+        user_claims={"sub": "curator"},
+    )
+    assert context.curator_token == expected_token
+
+
+@pytest.mark.asyncio
 async def test_build_document_source_request_context_ignores_cookie_for_api_key_claims(monkeypatch) -> None:
     monkeypatch.setattr(
         "src.lib.document_sources.access.development_reader_required",

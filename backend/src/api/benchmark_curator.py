@@ -125,7 +125,7 @@ async def verify_benchmark_human(
     audience is not implicitly trusted. No development/API-key bypass applies.
     The caller owns the separate current-account check; this helper never writes.
     """
-    raw_cookie = request.cookies.get("auth_token") or request.cookies.get("cognito_token")
+    raw_cookie = request.cookies.get("auth_token")
     refreshed_token = getattr(getattr(request, "state", None), "refreshed_id_token", None)
     if curator_authorization is not None:
         if raw_cookie or len(curator_authorization.encode("utf-8")) > get_benchmark_curator_auth_max_bytes():
