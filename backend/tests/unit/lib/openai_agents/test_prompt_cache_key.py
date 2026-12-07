@@ -412,12 +412,6 @@ async def test_figure_locator_classifier_key_is_stable_across_batches(monkeypatc
     assert first_key.startswith("figure_locator_classifier:")
 
 
-def test_safety_guardrail_is_an_sdk_agent():
-    from src.lib.openai_agents import guardrails
-
-    assert isinstance(guardrails._safety_guardrail_agent, Agent)
-
-
 def test_structured_retry_agent_gets_its_own_stable_key_only_for_native_openai():
     from src.lib.openai_agents import streaming_tools
 

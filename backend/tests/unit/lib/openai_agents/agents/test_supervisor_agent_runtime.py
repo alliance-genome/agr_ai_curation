@@ -1679,7 +1679,7 @@ def test_create_supervisor_agent_with_zero_specialists_enables_core_only_mode(mo
     assert captured_langfuse["metadata"]["specialist_count"] == 5
 
 
-def test_create_supervisor_agent_with_document_extracts_sections_and_enables_guardrails(monkeypatch):
+def test_create_supervisor_agent_with_document_extracts_sections(monkeypatch):
     captured_dynamic = {}
 
     monkeypatch.setattr(
@@ -1716,8 +1716,6 @@ def test_create_supervisor_agent_with_document_extracts_sections_and_enables_gua
             )[1]
         ),
     )
-    monkeypatch.setattr(supervisor_agent, "safety_guardrail", "safety")
-    monkeypatch.setattr(supervisor_agent, "GUARDRAILS_AVAILABLE", True)
     monkeypatch.setattr(
         supervisor_agent,
         "Agent",
@@ -1728,7 +1726,6 @@ def test_create_supervisor_agent_with_document_extracts_sections_and_enables_gua
         document_id="doc-2",
         user_id="user-2",
         hierarchy={"sections": [{"name": "Introduction"}, {"name": "Methods"}]},
-        enable_guardrails=True,
         current_user_request="Use this exact controlled vocabulary.",
     )
 
@@ -1736,7 +1733,7 @@ def test_create_supervisor_agent_with_document_extracts_sections_and_enables_gua
     assert "RUNTIME TOOL DESCRIPTIONS ARE AUTHORITATIVE" in created.instructions
     assert "questions, notes or qualifications" in created.instructions
     assert "not a failure flag or an automatic retry request" in created.instructions
-    assert created.input_guardrails == ["safety"]
+    assert not hasattr(created, "input_guardrails")
     assert captured_dynamic["sections"] == ["Introduction", "Methods"]
     assert captured_dynamic["authoritative_user_request"] == (
         "Use this exact controlled vocabulary."

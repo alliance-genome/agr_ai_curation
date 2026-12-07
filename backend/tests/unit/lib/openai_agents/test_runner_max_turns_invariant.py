@@ -10,7 +10,6 @@ from src.lib.domain_packs.validator_dispatch import _max_turns_with_validator_fi
 from src.lib.openai_agents.config import (
     get_figure_locator_resolution_batch_max_chars,
     get_figure_locator_resolution_max_turns,
-    get_guardrail_single_shot_max_turns,
     get_hierarchy_resolution_max_turns,
     get_supervisor_max_calls_per_specialist,
     get_supervisor_max_specialist_calls_per_turn,
@@ -136,7 +135,6 @@ def test_supervisor_budget_getters_are_positive_documented_defaults(
 def test_single_shot_runner_budget_getters_are_positive_documented_defaults(
     monkeypatch,
 ) -> None:
-    monkeypatch.delenv("GUARDRAIL_SINGLE_SHOT_MAX_TURNS", raising=False)
     monkeypatch.delenv("HIERARCHY_RESOLUTION_MAX_TURNS", raising=False)
     monkeypatch.delenv("FIGURE_LOCATOR_RESOLUTION_MAX_TURNS", raising=False)
     monkeypatch.delenv(
@@ -144,16 +142,12 @@ def test_single_shot_runner_budget_getters_are_positive_documented_defaults(
         raising=False,
     )
 
-    guardrail_max_turns = get_guardrail_single_shot_max_turns()
     hierarchy_max_turns = get_hierarchy_resolution_max_turns()
     figure_locator_max_turns = get_figure_locator_resolution_max_turns()
     figure_locator_batch_max_chars = (
         get_figure_locator_resolution_batch_max_chars()
     )
 
-    assert isinstance(guardrail_max_turns, int)
-    assert guardrail_max_turns == 10
-    assert guardrail_max_turns >= 1
     assert isinstance(hierarchy_max_turns, int)
     assert hierarchy_max_turns == 10
     assert hierarchy_max_turns >= 1

@@ -1060,7 +1060,7 @@ def test_normal_requests_produce_no_sentry_event(published, sentry_calls):
 
 
 def test_one_shot_helper_runner_entry_is_measured(published):
-    """hierarchy_resolution, figure_locator_resolution and guardrails use this entry."""
+    """hierarchy_resolution and figure_locator_resolution use this entry."""
 
     from src.lib.openai_agents.runner import run_agent_with_owned_openai_resources
 
