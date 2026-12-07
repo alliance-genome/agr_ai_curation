@@ -55,7 +55,7 @@ from src.lib.observability.background_tasks import (
     report_background_task_exception,
 )
 from src.lib.observability.loop_monitor import PeakThreadTracker, get_thread_count_with_source
-from src.lib.observability.runtime import sanitized_runtime_error
+from src.lib.observability.runtime import report_runtime_exception, sanitized_runtime_error
 from src.lib.flows.outcome import FlowRunOutcome
 from src.lib.agent_studio.agent_service import inaccessible_flow_agent_keys
 from src.lib.openai_agents.config import (
@@ -439,19 +439,20 @@ class _BatchStopSignal:
     def trigger_cancelled(self) -> None:
         self._trigger("cancelled")
 
-    def trigger_lease_lost(self) -> None:
-        self._trigger("lease_lost")
+    def trigger_lease_lost(self) -> bool:
+        """Return whether this caller fenced the batch."""
+        return self._trigger("lease_lost")
 
     def trigger_shutdown(self) -> None:
         self._trigger("shutdown")
 
-    def _trigger(self, reason: str) -> None:
+    def _trigger(self, reason: str) -> bool:
         with self._lock:
             if self._stop_reason is not None:
                 # Cancellation takes precedence if both race simultaneously.
                 if reason == "cancelled" and self._stop_reason != "cancelled":
                     self._stop_reason = "cancelled"
-                return
+                return False
             self._stop_reason = reason
             self._event.set()
             # Notify registered documents and event loops while holding _lock so
@@ -468,6 +469,7 @@ class _BatchStopSignal:
 
         for callback in sync_callbacks:
             callback()
+        return True
 
 
 def _require_running_batch(
@@ -500,14 +502,15 @@ def _log_monitor_check_error(
     *,
     message_prefix: str,
     batch_id: UUID,
+    retrying: bool = False,
 ) -> None:
     """Log monitor DB/runtime errors without exposing raw SQLAlchemy SQL or parameters."""
     db_error = _find_sqlalchemy_error(exc)
-    if db_error is not None:
+    if db_error is not None or retrying:
         logger.warning(
             "%s (%s); renewal will retry on the next interval: batch_id=%s",
             message_prefix,
-            type(db_error).__name__,
+            type(db_error if db_error is not None else exc).__name__,
             batch_id,
             extra={"sentry_skip_event": True},
         )
@@ -544,13 +547,27 @@ def _maintain_batch_lease(
     active_timer: list[Optional[threading.Timer]] = [None]
 
     def _on_deadline_expired() -> None:
-        if stopped.is_set() or stop_signal.is_stopped:
+        # The timer and monitor can reach the same deadline concurrently.
+        if stopped.is_set() or not stop_signal.trigger_lease_lost():
             return
         logger.warning(
             "Batch local lease deadline expired; fencing active papers: batch_id=%s",
             batch_id,
+            extra={"sentry_skip_event": True},
         )
-        stop_signal.trigger_lease_lost()
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Batch lease renewal deadline expired"),
+                component="batch",
+                operation="renew_batch_lease",
+                tags={"failure_category": "local_lease_expired"},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report batch lease expiry to Sentry",
+                extra={"sentry_skip_event": True},
+            )
 
     def _arm_deadline_timer(deadline_mono: float) -> None:
         delay = max(0.0, deadline_mono - time.monotonic())
@@ -632,6 +649,7 @@ def _maintain_batch_lease(
                     exc,
                     message_prefix="Batch lease/cancel monitor check failed",
                     batch_id=batch_id,
+                    retrying=True,
                 )
                 if time.monotonic() >= current_deadline:
                     _on_deadline_expired()
