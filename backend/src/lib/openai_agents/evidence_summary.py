@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Dict, List, Literal, Optional, Tuple, get_args, get_origin
 
@@ -204,6 +205,132 @@ def _copy_span_provenance_fields(
         evidence_record["source_fragments"] = source_fragments
 
 
+def validate_evidence_summary_fields(
+    record: Mapping[str, Any],
+    *,
+    entity_fallback: Optional[str] = None,
+    chunk_id_fallback: Optional[str] = None,
+) -> tuple[Optional[Dict[str, Any]], tuple[str, ...]]:
+    """Validate and extract the core fields shared by record_evidence and summaries.
+
+    Returns ``(core_fields, invalid_field_names)``. ``invalid_field_names`` carries
+    only fixed field names so callers can log and report mismatches without leaking
+    document or curator content.
+    """
+
+    entity_source = record.get("entity")
+    if entity_source in (None, "") or not str(entity_source).strip():
+        entity_source = entity_fallback
+    entity = str(entity_source or "").strip()
+
+    chunk_id_source = record.get("chunk_id")
+    if chunk_id_source in (None, "") or not str(chunk_id_source).strip():
+        chunk_id_source = chunk_id_fallback
+    chunk_id = str(chunk_id_source or "").strip()
+
+    verified_quote = str(record.get("verified_quote") or "").strip()
+    section_valid, section = evidence_record_section(record)
+    page_valid, page = evidence_record_page(record)
+
+    invalid_fields: List[str] = []
+    if not entity:
+        invalid_fields.append("entity")
+    if not verified_quote:
+        invalid_fields.append("verified_quote")
+    if not section_valid:
+        invalid_fields.append("section")
+    if not chunk_id:
+        invalid_fields.append("chunk_id")
+    if not page_valid:
+        invalid_fields.append("page")
+
+    if invalid_fields:
+        return None, tuple(invalid_fields)
+
+    return (
+        {
+            "entity": entity,
+            "verified_quote": verified_quote,
+            "page": page,
+            "section": section,
+            "chunk_id": chunk_id,
+        },
+        (),
+    )
+
+
+def _report_dropped_verified_evidence(
+    *,
+    source: Literal["tool_summary", "normalize_record"],
+    invalid_fields: tuple[str, ...],
+    record: Mapping[str, Any],
+    has_input_payload: Optional[bool] = None,
+) -> None:
+    """Log and report a verified record_evidence payload that failed summary validation.
+
+    Reports only fixed field-status booleans and safe step labels so paper quotes,
+    entity names, section titles, and raw identifiers never reach Sentry.
+    """
+
+    invalid_fields_csv = ",".join(invalid_fields) or "unknown"
+    has_file_id = bool(_normalize_optional_text(record.get("file_id")))
+    has_evidence_record_id = bool(_normalize_optional_text(record.get("evidence_record_id")))
+
+    context: Dict[str, Any] = {
+        "step": source,
+        "invalid_field_count": len(invalid_fields),
+        "invalid_entity": "entity" in invalid_fields,
+        "invalid_quote": "verified_quote" in invalid_fields,
+        "invalid_section": "section" in invalid_fields,
+        "invalid_locator_id": "chunk_id" in invalid_fields,
+        "invalid_page": "page" in invalid_fields,
+        "has_file_id": has_file_id,
+        "has_evidence_record_id": has_evidence_record_id,
+    }
+    if has_input_payload is not None:
+        context["has_input_payload"] = has_input_payload
+
+    try:
+        from src.lib.observability.runtime import (
+            report_runtime_exception,
+            sanitized_runtime_error,
+        )
+
+        report_runtime_exception(
+            sanitized_runtime_error(
+                "Verified record_evidence payload failed evidence summary validation"
+            ),
+            component="evidence_summary",
+            operation="verified_evidence_dropped",
+            level="error",
+            tags={
+                "tool_name": "record_evidence",
+                "failure_type": "invalid_verified_summary_fields",
+            },
+            context=context,
+            fingerprint=[
+                "evidence_summary",
+                "verified_evidence_dropped",
+                source,
+                invalid_fields_csv,
+            ],
+            include_request=False,
+        )
+    except Exception:
+        pass  # Best-effort diagnostics must not break summary processing.
+
+    logger.error(
+        "Dropped verified record_evidence payload failing summary validation: "
+        "source=%s invalid_fields=%s has_file_id=%s has_evidence_record_id=%s keys=%s",
+        source,
+        invalid_fields_csv,
+        has_file_id,
+        has_evidence_record_id,
+        sorted(str(key) for key in record.keys()),
+        extra={"sentry_skip_event": True},
+    )
+
+
 def _normalize_evidence_record(
     value: Any,
     *,
@@ -222,49 +349,26 @@ def _normalize_evidence_record(
     if evidence_record_status(record_dict) == "discarded":
         return None
 
-    entity_source = record_dict.get("entity")
-    if entity_source in (None, ""):
-        entity_source = entity_fallback
-    entity = str(entity_source or "").strip()
-    verified_quote = str(record_dict.get("verified_quote") or "").strip()
-    section_valid, section = evidence_record_section(record_dict)
-    chunk_id = str(record_dict.get("chunk_id") or "").strip()
-    page_valid, page = evidence_record_page(record_dict)
-
-    if (
-        not entity
-        or not verified_quote
-        or not section_valid
-        or not chunk_id
-        or not page_valid
-    ):
-        invalid_fields: List[str] = []
-        if not entity:
-            invalid_fields.append("entity")
-        if not verified_quote:
-            invalid_fields.append("verified_quote")
-        if not section_valid:
-            invalid_fields.append("section")
-        if not chunk_id:
-            invalid_fields.append("chunk_id")
-        if not page_valid:
-            invalid_fields.append(f"page={record_dict.get('page')!r}")
-
-        logger.debug(
-            "Dropping malformed evidence record with invalid fields %s; keys=%s entity_fallback=%r",
-            ",".join(invalid_fields),
-            sorted(record_dict.keys()),
-            entity_fallback,
-        )
+    core_fields, invalid_fields = validate_evidence_summary_fields(
+        record_dict,
+        entity_fallback=entity_fallback,
+    )
+    if core_fields is None:
+        if str(record_dict.get("status") or "").strip().lower() == "verified":
+            _report_dropped_verified_evidence(
+                source="normalize_record",
+                invalid_fields=invalid_fields,
+                record=record_dict,
+            )
+        else:
+            logger.debug(
+                "Dropping malformed evidence record with invalid fields %s; keys=%s",
+                ",".join(invalid_fields),
+                sorted(record_dict.keys()),
+            )
         return None
 
-    evidence_record: Dict[str, Any] = {
-        "entity": entity,
-        "verified_quote": verified_quote,
-        "page": page,
-        "section": section,
-        "chunk_id": chunk_id,
-    }
+    evidence_record: Dict[str, Any] = dict(core_fields)
 
     subsection = str(record_dict.get("subsection") or "").strip()
     if subsection:
@@ -970,10 +1074,9 @@ def build_record_evidence_summary_record(
     output_payload = coerce_tool_event_dict(tool_output)
     input_payload = coerce_tool_event_dict(tool_input)
 
-    if output_payload is None or input_payload is None:
+    if output_payload is None:
         logger.debug(
-            "Skipping record_evidence summary event with malformed payloads: input_type=%s output_type=%s",
-            type(tool_input).__name__,
+            "Skipping record_evidence summary event with non-mapping output payload: output_type=%s",
             type(tool_output).__name__,
         )
         return None
@@ -981,35 +1084,21 @@ def build_record_evidence_summary_record(
     if str(output_payload.get("status") or "").strip().lower() != "verified":
         return None
 
-    entity = str(input_payload.get("entity") or "").strip()
-    chunk_id = str(output_payload.get("chunk_id") or input_payload.get("chunk_id") or "").strip()
-    verified_quote = str(output_payload.get("verified_quote") or "").strip()
-    section_valid, section = evidence_record_section(output_payload)
-    page_valid, page = evidence_record_page(output_payload)
-
-    if (
-        not entity
-        or not chunk_id
-        or not verified_quote
-        or not section_valid
-        or not page_valid
-    ):
-        logger.debug(
-            "Skipping verified record_evidence payload with invalid fields: entity=%r chunk_id=%r section=%r page=%r",
-            entity,
-            chunk_id,
-            section,
-            output_payload.get("page"),
+    core_fields, invalid_fields = validate_evidence_summary_fields(
+        output_payload,
+        entity_fallback=input_payload.get("entity") if input_payload is not None else None,
+        chunk_id_fallback=input_payload.get("chunk_id") if input_payload is not None else None,
+    )
+    if core_fields is None:
+        _report_dropped_verified_evidence(
+            source="tool_summary",
+            invalid_fields=invalid_fields,
+            record=output_payload,
+            has_input_payload=input_payload is not None,
         )
         return None
 
-    evidence_record: Dict[str, Any] = {
-        "entity": entity,
-        "verified_quote": verified_quote,
-        "page": page,
-        "section": section,
-        "chunk_id": chunk_id,
-    }
+    evidence_record: Dict[str, Any] = dict(core_fields)
 
     subsection = str(output_payload.get("subsection") or "").strip()
     if subsection:

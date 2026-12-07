@@ -871,3 +871,91 @@ def test_record_evidence_description_says_one_file_per_call(monkeypatch):
         "All selections in one call must come from one file; record each file's "
         "sentences in a separate call."
     ) in description
+
+
+@pytest.mark.asyncio
+async def test_record_evidence_rejects_blank_entity_without_returning_verified(
+    monkeypatch,
+    caplog,
+    runtime_exception_reports,
+):
+    from src.lib.observability.tool_results import ToolOutcome, classify_tool_result
+    from src.lib.openai_agents.evidence_summary import build_record_evidence_summary_record
+
+    async def _unexpected_get_chunk_by_id(**_kwargs):
+        raise AssertionError("blank entity should be rejected before chunk lookup")
+
+    monkeypatch.setattr(record_evidence, "get_chunk_by_id", _unexpected_get_chunk_by_id)
+    tool = record_evidence._create_canonical_evidence_recorder("doc-123", "user-1")
+
+    with caplog.at_level(logging.WARNING, logger="src.lib.openai_agents.evidence_summary"):
+        result = await tool(entity="   ", span_ids=["chunk:s0000:c0000-c0005:aaaabbbb"])
+        summary = build_record_evidence_summary_record(
+            tool_name="record_evidence",
+            tool_input={"entity": "   "},
+            tool_output=result,
+        )
+
+    assert result["status"] == "invalid_arguments"
+    assert result["error_code"] == "invalid_tool_arguments"
+    assert result["saved"] is False
+    assert "evidence_record_id" not in result
+    assert result["argument_errors"] == [
+        {"field": "entity", "message": "entity must be a non-empty string."}
+    ]
+    assert classify_tool_result(result) == ToolOutcome(success=False, operational_code=None)
+    assert summary is None
+    assert runtime_exception_reports == []
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_record_evidence_fails_loudly_when_summary_invariants_fail_before_verified(
+    monkeypatch,
+):
+    from dataclasses import replace
+
+    from src.schemas.evidence_workspace import EvidenceIntegrityError
+
+    chunk_id = _chunk_uuid("chunk-missing-file-id")
+    chunk_text = "Exact verified source sentence."
+    span_id = _span_ids(chunk_id, chunk_text)[0]
+    existing_record = {
+        "evidence_record_id": "ev-active",
+        "entity": "wg",
+        "verified_quote": "Original quote stays untouched.",
+        "page": 2,
+        "section": "Results",
+        "chunk_id": "chunk-old",
+        "document_id": "doc-123",
+        "source_span_ids": ["chunk-old:s0000:c0000-c0031:aaaabbbb"],
+    }
+    workspace_records = [dict(existing_record)]
+
+    readable = single_file("doc-123")
+    blank_file_id_readable = replace(
+        readable,
+        files=(replace(readable.files[0], file_id=""),),
+    )
+
+    async def _fake_get_chunk_by_id(**_kwargs):
+        return _chunk(
+            chunk_id=chunk_id,
+            text=chunk_text,
+            page_number=None,
+            section="",
+            subsection=None,
+        )
+
+    monkeypatch.setattr(record_evidence, "current_readable_files", lambda: blank_file_id_readable)
+    monkeypatch.setattr(record_evidence, "get_chunk_by_id", _fake_get_chunk_by_id)
+
+    token = evidence_workspace.set_active_evidence_records(workspace_records)
+    try:
+        tool = record_evidence._create_canonical_evidence_recorder("doc-123", "user-1")
+        with pytest.raises(EvidenceIntegrityError, match="section,page"):
+            await tool(entity="wg", span_ids=[span_id], evidence_record_id="ev-active")
+    finally:
+        evidence_workspace.reset_active_evidence_records(token)
+
+    assert workspace_records == [existing_record]

@@ -36,7 +36,9 @@ from src.lib.openai_agents.evidence_spans import (
 from src.lib.openai_agents.evidence_summary import (
     build_evidence_record_id,
     evidence_record_status,
+    validate_evidence_summary_fields,
 )
+from src.schemas.evidence_workspace import EvidenceIntegrityError
 from src.lib.openai_agents.tools.evidence_workspace import (
     find_active_evidence_record,
     find_evidence_record_in_records,
@@ -789,6 +791,32 @@ def _create_canonical_evidence_recorder(
 
         normalized_entity = str(entity or "").strip()
         normalized_evidence_record_id = _optional_output_string(evidence_record_id)
+        if not normalized_entity:
+            return _log_record_evidence_result(
+                {
+                    "status": "invalid_arguments",
+                    "error_code": "invalid_tool_arguments",
+                    "saved": False,
+                    "entity": normalized_entity,
+                    **(
+                        {"evidence_record_id": normalized_evidence_record_id}
+                        if normalized_evidence_record_id
+                        else {}
+                    ),
+                    "argument_errors": [
+                        {
+                            "field": "entity",
+                            "message": "entity must be a non-empty string.",
+                        }
+                    ],
+                    "message": (
+                        "Nothing was saved. Call record_evidence again with a non-empty "
+                        "entity label and selections as chunk_index/span_index pairs."
+                    ),
+                },
+                document_id=document_id,
+                verification_method="invalid_entity",
+            )
         target_argument_error = _target_argument_error(
             object_id=object_id,
             pending_ref_id=pending_ref_id,
@@ -1139,6 +1167,22 @@ def _create_canonical_evidence_recorder(
             and not any(fragment.figure_reference_blocked for fragment in fragments)
         ):
             payload["figure_reference"] = figure_references[0]
+
+        _, invalid_summary_fields = validate_evidence_summary_fields(payload)
+        if invalid_summary_fields:
+            invalid_fields_csv = ",".join(invalid_summary_fields)
+            logger.error(
+                "Refusing to emit verified record_evidence payload failing summary validation: "
+                "invalid_fields=%s has_file_id=%s document=%s",
+                invalid_fields_csv,
+                bool(str(payload.get("file_id") or "").strip()),
+                document_id[:8],
+                extra={"sentry_skip_event": True},
+            )
+            raise EvidenceIntegrityError(
+                "Verified record_evidence payload failed summary validation: "
+                + invalid_fields_csv
+            )
 
         payload["evidence_record_id"] = (
             normalized_evidence_record_id

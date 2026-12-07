@@ -789,6 +789,18 @@ still demote damaged records without changing storage when reporting fails.
 Valid historical values and ordinary unresolved outcomes stay quiet. Companion
 read and materialization warnings skip log-event promotion to avoid duplicates.
 
+Verified `record_evidence` payloads that fail evidence-summary validation report
+at `error` level with component `evidence_summary`, operation
+`verified_evidence_dropped`, tags `tool_name=record_evidence` and
+`failure_type=invalid_verified_summary_fields`, and fingerprint
+`["evidence_summary", "verified_evidence_dropped", source, invalid_fields]`.
+Reports use a fixed, chain-free exception, carry only the bounded `step`
+(`tool_summary` or `normalize_record`) and structural field booleans/counts in
+runtime context, set `include_request=False`, and omit quotes, entity labels,
+section titles, and raw identifiers. Companion error logs skip log-event
+promotion (`extra={"sentry_skip_event": True}`), non-verified or discarded
+results stay quiet, and reporting failures never interrupt summary processing.
+
 If a request is cancelled while the transaction marking a file removed is
 running, an unexpected transaction failure reports once under `document_files`
 with operation and fingerprint `file_removal_mark_failed`. The event uses a
