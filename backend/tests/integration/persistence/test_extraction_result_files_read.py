@@ -20,9 +20,12 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import select, text
 
+from src.lib.curation_workspace import extraction_results as extraction_results_module
 from src.lib.curation_workspace.extraction_results import (
     _record_to_schema,
     persist_extraction_result,
+    persist_extraction_results,
+    persist_inline_validated_extraction_result,
 )
 from src.lib.curation_workspace.models import CurationExtractionResultRecord as ExtractionResultModel
 from src.lib.document_cleanup import cleanup_document_curation_dependencies
@@ -443,3 +446,147 @@ def test_the_migration_adds_a_nullable_column_and_refuses_downgrade(historical_m
 
     with pytest.raises(RuntimeError, match="forward-only"):
         command.downgrade(_config(), PREVIOUS_HEAD)
+
+
+def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_saves(
+    paper,
+    monkeypatch,
+):
+    from src.lib.validation_history import runtime as validation_runtime
+
+    document_id, file_ids = paper
+    owner, run_id = f"owner-{uuid4()}", str(uuid4())
+    scope = HistoryScope(owner, run_id, str(uuid4()), "extractor", "x/", "chat-a")
+    _read(document_id, scope, [_shown(file_ids["paper.pdf"], "paper.pdf", "main")])
+
+    traced = []
+    monkeypatch.setattr(
+        extraction_results_module,
+        "write_extraction_trace_event",
+        lambda **kwargs: traced.append(kwargs),
+    )
+    monkeypatch.setattr(validation_runtime, "require_captured_envelope", lambda *_args, **_kwargs: None)
+
+    expected_files = [_saved(file_ids["paper.pdf"], "paper.pdf", "main")]
+    req = _request(document_id, owner, run_id, invocation_id=scope.invocation_id)
+
+    # Caller-owned single and bulk flushes emit nothing on rollback.
+    with SessionLocal() as db:
+        persist_extraction_result(req, db=db)
+        persist_extraction_results([req], db=db)
+        assert traced == []
+        db.rollback()
+        assert traced == []
+
+    # Caller-owned savepoint rollback drops only the savepoint's trace event; outer commit emits the outer save.
+    with SessionLocal() as db:
+        outer_saved = persist_extraction_result(req, db=db).extraction_result
+        try:
+            with db.begin_nested():
+                persist_extraction_results([req], db=db)
+                raise RuntimeError("abort nested save")
+        except RuntimeError:
+            pass
+        assert traced == []
+        db.commit()
+
+    assert traced == [
+        {
+            "event_type": "extraction.files_read",
+            "trace_id": run_id,
+            "output_summary": {
+                "extraction_result_id": outer_saved.extraction_result_id,
+                "files_read": expected_files,
+            },
+        }
+    ]
+    traced.clear()
+
+    # Inline persistence defers until outer commit and skips duplicate trace on idempotent reload.
+    inline_payload = {
+        "envelope_id": f"inline:{uuid4()}",
+        "domain_pack_id": "gene",
+        "domain_pack_version": "0.1.0",
+        "status": "extracted",
+        "extracted_objects": [
+            {
+                "object_type": "gene_mention_evidence",
+                "pending_ref_id": "gene-notch",
+                "payload": {
+                    "mention": "notch",
+                    "gene_symbol": "N",
+                    "primary_external_id": "FB:FBgn0004647",
+                    "taxon": "NCBITaxon:7227",
+                    "resolution_state": "resolved",
+                    "lookup_outcome": "matched",
+                    "validator_explanation": None,
+                },
+                "evidence_record_ids": [],
+            }
+        ],
+        "validation_findings": [],
+        "history": [],
+        "metadata": {"validation_history": {"artifact_id": f"art-{uuid4()}", "session_id": run_id}},
+    }
+
+    with SessionLocal() as db:
+        persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        assert traced == []
+        db.rollback()
+        assert traced == []
+
+        committed_inline = persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        assert committed_inline.created_new is True
+        assert traced == []
+        db.commit()
+
+        assert traced == [
+            {
+                "event_type": "extraction.files_read",
+                "trace_id": run_id,
+                "output_summary": {
+                    "extraction_result_id": committed_inline.extraction_result_id,
+                    "files_read": expected_files,
+                },
+            }
+        ]
+        traced.clear()
+
+        reloaded = persist_inline_validated_extraction_result(
+            payload_json=inline_payload,
+            document_id=document_id,
+            agent_key="gene",
+            adapter_key="gene",
+            tool_name="ask_gene_specialist",
+            source_kind=CurationExtractionSourceKind.CHAT,
+            trace_id=run_id,
+            user_id=owner,
+            history_invocation_ids=[scope.invocation_id],
+            db=db,
+        )
+        db.commit()
+        assert reloaded.created_new is False
+        assert reloaded.extraction_result_id == committed_inline.extraction_result_id
+        assert traced == []

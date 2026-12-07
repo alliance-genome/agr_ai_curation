@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import hashlib
 import logging
@@ -11,7 +12,7 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import ValidationError
@@ -335,10 +336,12 @@ def persist_extraction_result(
         session.add(record)
         if owns_session:
             session.commit()
+            session.refresh(record)
+            _trace_files_read(record)
         else:
             session.flush()
-        session.refresh(record)
-        _trace_files_read(record)
+            session.refresh(record)
+            _defer_trace_files_read(session, record)
 
         return CurationExtractionPersistenceResponse(
             extraction_result=_record_to_schema(record)
@@ -445,7 +448,6 @@ def persist_inline_validated_extraction_result(
             with session.begin_nested():
                 session.add(record)
                 session.flush()
-            _trace_files_read(record)
         except IntegrityError:
             existing = _load_extraction_result_by_idempotency_key(
                 session,
@@ -463,8 +465,11 @@ def persist_inline_validated_extraction_result(
 
         if owns_session:
             session.commit()
-
-        session.refresh(record)
+            session.refresh(record)
+            _trace_files_read(record)
+        else:
+            session.refresh(record)
+            _defer_trace_files_read(session, record)
         return _inline_persistence_result(
             record,
             created_new=True,
@@ -506,11 +511,16 @@ def persist_extraction_results(
             session.commit()
         else:
             session.flush()
-        for record in records:
-            _trace_files_read(record)
 
         for record in records:
             session.refresh(record)
+
+        if owns_session:
+            for record in records:
+                _trace_files_read(record)
+        else:
+            for record in records:
+                _defer_trace_files_read(session, record)
 
         return [
             CurationExtractionPersistenceResponse(
@@ -569,6 +579,7 @@ def persist_idempotent_extraction_results(
     owns_session = db is None
     session = db or SessionLocal()
     authoritative_records: list[CurationExtractionResultRecordModel] = []
+    created_records: list[CurationExtractionResultRecordModel] = []
 
     try:
         for request in unique_requests:
@@ -586,14 +597,15 @@ def persist_idempotent_extraction_results(
                 session,
                 idempotency_key,
             )
+            created_new = False
             if authoritative is None:
                 record = _build_extraction_result_record(request, session=session)
                 try:
                     with session.begin_nested():
                         session.add(record)
                         session.flush()
-                    _trace_files_read(record)
                     authoritative = record
+                    created_new = True
                 except IntegrityError:
                     authoritative = _load_extraction_result_by_idempotency_key(
                         session,
@@ -609,12 +621,20 @@ def persist_idempotent_extraction_results(
             )
             _assert_matching_execution_receipt(request.execution_receipt, getattr(authoritative, "execution_receipt", None))
             authoritative_records.append(authoritative)
+            if created_new:
+                created_records.append(authoritative)
+                if not owns_session:
+                    _defer_trace_files_read(session, authoritative)
 
         if owns_session:
             session.commit()
 
         for record in authoritative_records:
             session.refresh(record)
+
+        if owns_session:
+            for record in created_records:
+                _trace_files_read(record)
 
         return [
             CurationExtractionPersistenceResponse(
@@ -986,16 +1006,117 @@ def _files_read(
     )
 
 
+_PENDING_FILES_READ_TRACE_KEY = "_extraction_files_read_pending_traces"
+_FILES_READ_TRACE_LISTENERS_KEY = "_extraction_files_read_trace_listeners"
+
+
+@dataclass(frozen=True)
+class _FilesReadTracePayload:
+    extraction_result_id: str
+    trace_id: str | None
+    files_read: list[dict[str, Any]]
+
+
+def _files_read_trace_payload(
+    record: CurationExtractionResultRecordModel,
+) -> _FilesReadTracePayload | None:
+    if record.files_read is None:
+        return None
+    return _FilesReadTracePayload(
+        extraction_result_id=str(record.id),
+        trace_id=record.trace_id,
+        files_read=copy.deepcopy(record.files_read),
+    )
+
+
+def _emit_files_read_trace(payload: _FilesReadTracePayload) -> None:
+    write_extraction_trace_event(
+        event_type="extraction.files_read",
+        trace_id=payload.trace_id,
+        output_summary={
+            "extraction_result_id": payload.extraction_result_id,
+            "files_read": payload.files_read,
+        },
+    )
+
+
+def _discard_pending_files_read_traces(session: Session, transaction: Any) -> None:
+    pending = session.info.get(_PENDING_FILES_READ_TRACE_KEY)
+    if not pending:
+        return
+    remaining = [
+        (entry_tx, payload)
+        for entry_tx, payload in pending
+        if entry_tx is not transaction
+    ]
+    if remaining:
+        session.info[_PENDING_FILES_READ_TRACE_KEY] = remaining
+    else:
+        session.info.pop(_PENDING_FILES_READ_TRACE_KEY, None)
+
+
+def _ensure_files_read_trace_listeners(session: Session) -> None:
+    if session.info.get(_FILES_READ_TRACE_LISTENERS_KEY):
+        return
+    session.info[_FILES_READ_TRACE_LISTENERS_KEY] = True
+
+    @event.listens_for(session, "after_commit")
+    def _on_after_commit(committed_session: Session) -> None:
+        nested = committed_session.get_nested_transaction()
+        if nested is not None:
+            pending = committed_session.info.get(_PENDING_FILES_READ_TRACE_KEY)
+            if pending:
+                parent = nested.parent
+                committed_session.info[_PENDING_FILES_READ_TRACE_KEY] = [
+                    (parent if entry_tx is nested else entry_tx, payload)
+                    for entry_tx, payload in pending
+                ]
+            return
+
+        root = committed_session.get_transaction()
+        pending = committed_session.info.pop(_PENDING_FILES_READ_TRACE_KEY, None) or []
+        for entry_tx, payload in pending:
+            if entry_tx is root:
+                _emit_files_read_trace(payload)
+
+    @event.listens_for(session, "after_rollback")
+    def _on_after_rollback(rolled_back_session: Session) -> None:
+        nested = rolled_back_session.get_nested_transaction()
+        if nested is not None:
+            _discard_pending_files_read_traces(rolled_back_session, nested)
+            return
+        rolled_back_session.info.pop(_PENDING_FILES_READ_TRACE_KEY, None)
+
+    @event.listens_for(session, "after_transaction_end")
+    def _on_after_transaction_end(ended_session: Session, transaction: Any) -> None:
+        _discard_pending_files_read_traces(ended_session, transaction)
+
+
+def _defer_trace_files_read(
+    session: Session,
+    record: CurationExtractionResultRecordModel,
+) -> None:
+    """Queue ``extraction.files_read`` until the owning outer transaction commits."""
+
+    payload = _files_read_trace_payload(record)
+    if payload is None or not isinstance(session, Session):
+        return
+
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    if transaction is None:
+        return
+
+    _ensure_files_read_trace_listeners(session)
+    pending = session.info.setdefault(_PENDING_FILES_READ_TRACE_KEY, [])
+    pending.append((transaction, payload))
+
+
 def _trace_files_read(record: CurationExtractionResultRecordModel) -> None:
     """A durable trace event naming the files a saved result read (ids and names only)."""
 
-    if record.files_read is None:
-        return
-    write_extraction_trace_event(
-        event_type="extraction.files_read",
-        trace_id=record.trace_id,
-        output_summary={"extraction_result_id": str(record.id), "files_read": record.files_read},
-    )
+    payload = _files_read_trace_payload(record)
+    if payload is not None:
+        _emit_files_read_trace(payload)
 
 
 def _build_extraction_result_record(
