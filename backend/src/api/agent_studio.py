@@ -4158,6 +4158,16 @@ async def chat_with_opus(
         )
 
         try:
+            if forced_tool_name is not None and forced_tool_name not in authorized_tools.authorized_names:
+                yield _opus_sse_event(
+                    session_id=prepared_turn.session_id,
+                    turn_id=prepared_turn.turn_id,
+                    event_type="ERROR",
+                    trace_id=run_state.trace_id,
+                    message="The Workshop prompt refresh required for this review is not authorized.",
+                    error_source="tool_surface",
+                )
+                return
             # Deferred definitions are transported for hosted tool search but are
             # not model-visible until the provider loads them, so they are
             # sized separately from the initially visible surface (ALL-1279).
