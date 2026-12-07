@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import openpyxl
@@ -640,6 +641,7 @@ def provider_upload(monkeypatch, tmp_path):
 
         def __init__(self) -> None:
             self.expected_token = "curator-jwt"
+            self.request_status = SourceConversionStatus.RUNNING
             self.status = SourceConversionStatus.RUNNING
             self.publish_on_read = 1
             self.conversion_requests: list[str] = []
@@ -653,7 +655,7 @@ def provider_upload(monkeypatch, tmp_path):
             self.conversion_requests.append(str(reference))
             return SourceConversionResult(
                 provider=self.provider_id,
-                status=SourceConversionStatus.RUNNING,
+                status=self.request_status,
                 reference_curie="REF:101",
                 job_id="conv-1",
             )
@@ -771,6 +773,7 @@ def provider_upload(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("status", "published", "reason"), [
     (SourceConversionStatus.RUNNING, True, None),
+    (SourceConversionStatus.UNKNOWN, True, None),
     (SourceConversionStatus.NOT_CONVERTED, True, None),
     (SourceConversionStatus.NOT_CONVERTED, False, "provider_not_converted"),
     (SourceConversionStatus.FAILED, False, "provider_conversion_failed"),
@@ -812,6 +815,27 @@ async def test_run_provider_uploaded_supplement_job_submits_once_and_confirms_st
     assert len(provider_upload.marked_ready) == 1
     assert provider_upload.request.file_id in provider_upload.marked_ready[0]
     assert provider_upload.after_add_calls == [provider_upload.request.document_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resuming", [False, True])
+async def test_unknown_answer_with_empty_listing_fails_without_another_poll(provider_upload, monkeypatch, resuming):
+    provider = provider_upload.provider
+    provider.request_status = provider.status = SourceConversionStatus.UNKNOWN
+    listing = AsyncMock(return_value=[])
+    monkeypatch.setattr(provider, "list_artifacts", listing)
+    now = 0
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    await provider_upload.run(resuming=resuming, clock=lambda: now, sleep=advance)
+
+    assert [failure["metadata"]["error_code"] for failure in provider_upload.failures] == ["provider_answer_unknown"]
+    listing.assert_awaited_once()
+    assert provider.status_calls == (1 if resuming else 0)
+    assert now == 0
 
 
 @pytest.mark.asyncio
