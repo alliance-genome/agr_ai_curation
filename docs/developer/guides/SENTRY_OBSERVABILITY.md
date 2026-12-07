@@ -939,7 +939,9 @@ payloads. Sentry SDK tracing identifiers and the separate SNS payload are unchan
 
 When a batch worker reaches its local lease deadline without a confirmed renewal,
 it fences active papers and reports one `batch` / `renew_batch_lease` event with
-`failure_category=local_lease_expired`. The event omits request data, batch
+`failure_category=local_lease_expired`. A rejected heartbeat or a document
+checkpoint that detects expiry while the worker still owns the lease triggers
+the same alert, even if the local timer has yet to run. The event omits request data, batch
 identifiers and database error details. Retry warnings stay in the logs.
 User cancellation and confirmed ownership transfer do not emit this alert.
 

@@ -343,6 +343,10 @@ class BatchCancelled(BatchProcessingStopped):
     """Raised internally when persisted cancellation wins a checkpoint."""
 
 
+class _BatchLeaseExpired(BatchProcessingStopped):
+    """A checkpoint found an expired lease still held by this worker."""
+
+
 class _BatchStopSignal:
     """Thread-safe batch stop signal that fans out stop/cancel to all active papers."""
 
@@ -439,9 +443,28 @@ class _BatchStopSignal:
     def trigger_cancelled(self) -> None:
         self._trigger("cancelled")
 
-    def trigger_lease_lost(self) -> bool:
-        """Return whether this caller fenced the batch."""
-        return self._trigger("lease_lost")
+    def trigger_lease_lost(self, *, expired: bool = False) -> None:
+        """Fence immediately. Only the caller that wins the fence reports expiry."""
+        if not self._trigger("lease_lost") or not expired:
+            return
+        logger.warning(
+            "Batch local lease deadline expired; fencing active papers: batch_id=%s",
+            self.batch_id,
+            extra={"sentry_skip_event": True},
+        )
+        try:
+            report_runtime_exception(
+                sanitized_runtime_error("Batch lease renewal deadline expired"),
+                component="batch",
+                operation="renew_batch_lease",
+                tags={"failure_category": "local_lease_expired"},
+                include_request=False,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to report batch lease expiry to Sentry",
+                extra={"sentry_skip_event": True},
+            )
 
     def trigger_shutdown(self) -> None:
         self._trigger("shutdown")
@@ -490,11 +513,10 @@ def _require_running_batch(
     if batch.status != BatchStatus.RUNNING:
         raise BatchProcessingStopped(f"Batch {batch.id} is no longer running")
     if lease_owner is not None:
-        now = datetime.now(timezone.utc)
-        if batch.lease_owner != lease_owner or (
-            batch.lease_expires_at is None or batch.lease_expires_at <= now
-        ):
+        if batch.lease_owner != lease_owner or batch.lease_expires_at is None:
             raise BatchProcessingStopped(f"Batch {batch.id} worker lease is no longer owned")
+        if batch.lease_expires_at <= datetime.now(timezone.utc):
+            raise _BatchLeaseExpired(f"Batch {batch.id} worker lease expired")
 
 
 def _log_monitor_check_error(
@@ -547,27 +569,8 @@ def _maintain_batch_lease(
     active_timer: list[Optional[threading.Timer]] = [None]
 
     def _on_deadline_expired() -> None:
-        # The timer and monitor can reach the same deadline concurrently.
-        if stopped.is_set() or not stop_signal.trigger_lease_lost():
-            return
-        logger.warning(
-            "Batch local lease deadline expired; fencing active papers: batch_id=%s",
-            batch_id,
-            extra={"sentry_skip_event": True},
-        )
-        try:
-            report_runtime_exception(
-                sanitized_runtime_error("Batch lease renewal deadline expired"),
-                component="batch",
-                operation="renew_batch_lease",
-                tags={"failure_category": "local_lease_expired"},
-                include_request=False,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to report batch lease expiry to Sentry",
-                extra={"sentry_skip_event": True},
-            )
+        if not stopped.is_set():
+            stop_signal.trigger_lease_lost(expired=True)
 
     def _arm_deadline_timer(deadline_mono: float) -> None:
         delay = max(0.0, deadline_mono - time.monotonic())
@@ -628,12 +631,22 @@ def _maintain_batch_lease(
                             lease_owner,
                             lease_seconds,
                         ):
-                            if service.is_batch_cancelled(batch_id):
+                            batch = monitor_db.get(Batch, batch_id)
+                            if batch is not None and batch.status == BatchStatus.CANCELLED:
                                 logger.info(
                                     "Batch monitor observed cancellation during heartbeat: batch_id=%s",
                                     batch_id,
                                 )
                                 stop_signal.trigger_cancelled()
+                            elif (
+                                batch is not None
+                                and batch.status == BatchStatus.RUNNING
+                                and batch.lease_owner == lease_owner
+                                and batch.lease_expires_at is not None
+                            ):
+                                # For a running row with this owner and a deadline,
+                                # expiry is the only remaining heartbeat rejection predicate.
+                                stop_signal.trigger_lease_lost(expired=True)
                             else:
                                 logger.info(
                                     "Batch lease heartbeat lost ownership: batch_id=%s",
@@ -1003,7 +1016,7 @@ def _execute_batch_document_worker(
                             owner_id=plan.cognito_sub,
                         )
                 elif stop_signal.stop_reason != "shutdown":
-                    stop_signal.trigger_lease_lost()
+                    stop_signal.trigger_lease_lost(expired=isinstance(stopped, _BatchLeaseExpired))
                 logger.info("Batch processing stopped: %s", stopped)
     finally:
         thread_observer.unregister_paper(paper_threads)

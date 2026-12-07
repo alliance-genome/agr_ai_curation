@@ -232,6 +232,8 @@ def in_memory_batch_env(monkeypatch):
                 batch is not None
                 and batch.status == BatchStatus.RUNNING
                 and batch.lease_owner == owner
+                and batch.lease_expires_at is not None
+                and batch.lease_expires_at > datetime.now(timezone.utc)
             )
 
     def release_lease(_service, batch_id, owner):
@@ -585,9 +587,9 @@ def test_lease_loss_stops_all_in_flight_papers_without_cancelling_review_steps(
 def test_cancel_racing_between_cancel_check_and_heartbeat_still_interrupts_documents(
     in_memory_batch_env,
     monkeypatch,
+    runtime_capture,
 ) -> None:
-    """If a batch is cancelled right before heartbeat_batch_lease returns False, re-checking
-    is_batch_cancelled must classify the stop as cancellation (not lease loss)."""
+    """A cancellation committed during renewal must still interrupt the documents."""
     monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
     monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0.02)
@@ -625,6 +627,7 @@ def test_cancel_racing_between_cancel_check_and_heartbeat_still_interrupts_docum
     with lock:
         assert len(interrupted_docs) == 2
     assert in_memory_batch_env.completed_batches == []
+    runtime_capture.assert_not_called()
 
 
 def test_skipped_papers_at_creation_and_runtime_do_not_leak_slots(
@@ -833,6 +836,33 @@ def test_transient_lease_renewal_failure_recovers_without_alerting(
     retry_logs = [r for r in caplog.records if "renewal will retry" in r.getMessage()]
     assert len(retry_logs) == 1
     assert getattr(retry_logs[0], "sentry_skip_event", False)
+
+
+@pytest.mark.parametrize("observer", ["heartbeat", "document_checkpoint"])
+def test_expired_owned_lease_reports_before_deadline_timer(
+    in_memory_batch_env, monkeypatch, runtime_capture, observer,
+) -> None:
+    # Put the database deadline in the past while the local timer is still pending.
+    heartbeat_interval = 0.02 if observer == "heartbeat" else 1800
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: heartbeat_interval)
+    monkeypatch.setattr(processor, "get_batch_worker_lease_seconds", lambda: 3600)
+    batch = in_memory_batch_env.store.add_batch(doc_count=1)
+
+    async def run_paper(*, document_id, **_kwargs):
+        with in_memory_batch_env.store.lock:
+            batch.lease_expires_at = datetime.now(timezone.utc)
+        if observer == "heartbeat":
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=5.0)
+        return _ok_result(document_id)
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", run_paper)
+    processor.process_batch_task(batch.id)
+
+    assert batch.status == BatchStatus.RUNNING
+    assert batch.documents[0].status == BatchDocumentStatus.PROCESSING
+    assert in_memory_batch_env.released_leases == []
+    runtime_capture.assert_called_once()
+    assert runtime_capture.call_args.kwargs["tags"] == {"failure_category": "local_lease_expired"}
 
 
 @pytest.mark.parametrize("capture_raises", [False, True], ids=["reported", "reporting-failed"])
