@@ -2088,3 +2088,723 @@ def test_retiring_the_history_of_a_paper_without_a_main_file():
     body = h.read_fact(scope, aid, retirement_id)["content"]
     assert body["document_id"] == str(doc)
     assert body["file_hash"] is None
+
+
+def test_import_historical_envelope_keeps_linked_curation_candidates_in_sync(scope):
+    from datetime import datetime, timezone
+
+    from fastapi import HTTPException
+    from sqlalchemy.orm import joinedload
+
+    from src.lib.curation_workspace.models import (
+        CurationCandidate,
+        CurationReviewSession,
+        DomainEnvelopeModel,
+        DomainEnvelopeObject,
+    )
+    from src.lib.curation_workspace.session_serializers import (
+        _candidate_envelope_revision,
+    )
+    from src.lib.domain_envelopes.persistence import (
+        DomainEnvelopeCheckpointRequest,
+        write_domain_envelope_checkpoint,
+    )
+    from src.lib.validation_history.migration import import_historical_envelope
+    from src.models.sql.validation_history import ValidationCheckpoint
+    from src.schemas.curation_workspace import (
+        CurationCandidateSource,
+        CurationCandidateStatus,
+        CurationSessionStatus,
+    )
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+    now = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
+    session_1_id = uuid4()
+    session_2_id = uuid4()
+    env_1 = DomainEnvelope(
+        envelope_id="hist-sync-1-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-a",
+                object_type="gene",
+                payload={"name": "alpha"},
+            ),
+            CuratableObjectEnvelope(
+                object_id="obj-b",
+                object_type="gene",
+                payload={"name": "beta"},
+            ),
+        ],
+    )
+    env_2 = DomainEnvelope(
+        envelope_id="hist-sync-2-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-rev2-current",
+                object_type="gene",
+                payload={"name": "gamma"},
+            ),
+            CuratableObjectEnvelope(
+                object_id="obj-rev2-already-lagging",
+                object_type="gene",
+                payload={"name": "delta"},
+            ),
+        ],
+    )
+
+    with SessionLocal.begin() as db:
+        db.add_all(
+            [
+                CurationReviewSession(
+                    id=session_1_id,
+                    status=CurationSessionStatus.NEW,
+                    adapter_key="fixture",
+                    document_id=scope.document_id,
+                    prepared_at=now,
+                ),
+                CurationReviewSession(
+                    id=session_2_id,
+                    status=CurationSessionStatus.NEW,
+                    adapter_key="fixture",
+                    document_id=scope.document_id,
+                    prepared_at=now,
+                ),
+            ]
+        )
+        db.flush()
+
+        write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="fixture",
+                envelope=env_1,
+                expected_revision=0,
+                document_id=scope.document_id,
+                session_id=session_1_id,
+                adapter_key="fixture",
+                source_extraction_result_id=str(uuid4()),
+            ),
+        )
+        env_2_source = str(uuid4())
+        write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="fixture",
+                envelope=env_2,
+                expected_revision=0,
+                document_id=scope.document_id,
+                session_id=session_2_id,
+                adapter_key="fixture",
+                source_extraction_result_id=env_2_source,
+            ),
+        )
+        write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="fixture",
+                envelope=env_2,
+                expected_revision=1,
+                document_id=scope.document_id,
+                session_id=session_2_id,
+                adapter_key="fixture",
+                source_extraction_result_id=env_2_source,
+            ),
+        )
+
+        cand_a = CurationCandidate(
+            id=uuid4(),
+            session_id=session_1_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_1.envelope_id,
+            object_id="obj-a",
+            envelope_revision=1,
+        )
+        cand_b = CurationCandidate(
+            id=uuid4(),
+            session_id=session_1_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="fixture",
+            envelope_id=env_1.envelope_id,
+            object_id="obj-b",
+            envelope_revision=1,
+        )
+        cand_missing = CurationCandidate(
+            id=uuid4(),
+            session_id=session_1_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=2,
+            adapter_key="fixture",
+            envelope_id=env_1.envelope_id,
+            object_id="obj-not-in-envelope",
+            envelope_revision=1,
+        )
+        cand_env2_current = CurationCandidate(
+            id=uuid4(),
+            session_id=session_2_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_2.envelope_id,
+            object_id="obj-rev2-current",
+            envelope_revision=2,
+        )
+        cand_env2_lagging = CurationCandidate(
+            id=uuid4(),
+            session_id=session_2_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="fixture",
+            envelope_id=env_2.envelope_id,
+            object_id="obj-rev2-already-lagging",
+            envelope_revision=1,
+        )
+        db.add_all(
+            [cand_a, cand_b, cand_missing, cand_env2_current, cand_env2_lagging]
+        )
+        cand_ids = (
+            cand_a.id,
+            cand_b.id,
+            cand_missing.id,
+            cand_env2_current.id,
+            cand_env2_lagging.id,
+        )
+
+    assert import_historical_envelope(env_1.envelope_id) is True
+    assert import_historical_envelope(env_1.envelope_id) is False
+
+    with SessionLocal() as db:
+        row_1 = db.get(DomainEnvelopeModel, env_1.envelope_id)
+        assert row_1 is not None and row_1.revision == 2
+        obj_revisions = {
+            obj.object_id: obj.envelope_revision
+            for obj in db.scalars(
+                select(DomainEnvelopeObject).where(
+                    DomainEnvelopeObject.envelope_id == env_1.envelope_id
+                )
+            )
+        }
+        assert obj_revisions == {"obj-a": 2, "obj-b": 2}
+        assert db.get(ValidationCheckpoint, (env_1.envelope_id, 2)) is not None
+
+        loaded = {
+            cid: db.scalar(
+                select(CurationCandidate)
+                .options(joinedload(CurationCandidate.domain_envelope))
+                .where(CurationCandidate.id == cid)
+            )
+            for cid in cand_ids
+        }
+        assert loaded[cand_ids[0]].envelope_revision == 2
+        assert loaded[cand_ids[1]].envelope_revision == 2
+        assert loaded[cand_ids[2]].envelope_revision == 1
+        assert loaded[cand_ids[3]].envelope_revision == 2
+        assert loaded[cand_ids[4]].envelope_revision == 1
+
+        # Strict serializer check passes for synced candidates and rejects missing-object lag.
+        assert _candidate_envelope_revision(loaded[cand_ids[0]]) == 2
+        assert _candidate_envelope_revision(loaded[cand_ids[1]]) == 2
+        with pytest.raises(HTTPException) as exc_info:
+            _candidate_envelope_revision(loaded[cand_ids[2]])
+        assert exc_info.value.status_code == 500
+
+    # Importing env_2 (revision 2 -> 3) updates only candidates at previous_revision=2.
+    assert import_historical_envelope(env_2.envelope_id) is True
+    with SessionLocal() as db:
+        row_2 = db.get(DomainEnvelopeModel, env_2.envelope_id)
+        assert row_2 is not None and row_2.revision == 3
+        assert db.get(CurationCandidate, cand_ids[3]).envelope_revision == 3
+        assert db.get(CurationCandidate, cand_ids[4]).envelope_revision == 1
+
+
+def test_migration_f2230a1b2c3d_repairs_lagging_historical_candidates_idempotently(scope):
+    import importlib.util
+    from datetime import datetime, timezone
+
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from fastapi import HTTPException
+    from sqlalchemy.orm import joinedload
+
+    from src.lib.curation_workspace.models import (
+        CurationCandidate,
+        CurationReviewSession,
+        DomainEnvelopeModel,
+        DomainEnvelopeObject,
+    )
+    from src.lib.curation_workspace.session_serializers import (
+        _candidate_envelope_revision,
+    )
+    from src.lib.domain_envelopes.persistence import (
+        DomainEnvelopeCheckpointRequest,
+        write_domain_envelope_checkpoint,
+    )
+    from src.lib.validation_history.migration import import_historical_envelope
+    from src.lib.validation_history.runtime import capture_extraction
+    from src.schemas.curation_workspace import (
+        CurationCandidateSource,
+        CurationCandidateStatus,
+        CurationSessionStatus,
+    )
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
+
+    now = datetime(2026, 9, 15, 10, 0, tzinfo=timezone.utc)
+    hist_session_id = uuid4()
+    multi_session_id = uuid4()
+    post_import_bump_session_id = uuid4()
+    ordinary_session_id = uuid4()
+    no_hist_session_id = uuid4()
+    null_hist_session_id = uuid4()
+
+    env_hist = DomainEnvelope(
+        envelope_id="mig-hist-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-intact",
+                object_type="gene",
+                payload={"name": "intact"},
+            ),
+            CuratableObjectEnvelope(
+                object_id="obj-aligned",
+                object_type="gene",
+                payload={"name": "aligned"},
+            ),
+            CuratableObjectEnvelope(
+                object_id="obj-ahead",
+                object_type="gene",
+                payload={"name": "ahead"},
+            ),
+        ],
+    )
+    env_multi = DomainEnvelope(
+        envelope_id="mig-multi-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-multi",
+                object_type="gene",
+                payload={"name": "multi"},
+            ),
+            CuratableObjectEnvelope(
+                object_id="obj-multi-preexisting-lag",
+                object_type="gene",
+                payload={"name": "preexisting-lag"},
+            ),
+        ],
+    )
+    env_post_import_bump = DomainEnvelope(
+        envelope_id="mig-post-bump-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-post-bump",
+                object_type="gene",
+                payload={"name": "post-bump"},
+            )
+        ],
+    )
+    env_ordinary = capture_extraction(
+        scope=h.HistoryScope(scope.owner_id, scope.document_id, str(ordinary_session_id)),
+        producer_id="ordinary:" + uuid4().hex,
+        typed={"items": [{"name": "ordinary"}]},
+        envelope=DomainEnvelope(
+            envelope_id="mig-ordinary-" + uuid4().hex,
+            domain_pack_id="fixture",
+            extracted_objects=[
+                CuratableObjectEnvelope(
+                    object_id="obj-ordinary",
+                    object_type="gene",
+                    payload={"name": "ordinary"},
+                )
+            ],
+        ),
+        provenance={"source_revision": 1},
+        subject_kind="extracted",
+    )
+    env_no_hist = DomainEnvelope(
+        envelope_id="mig-no-hist-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-no-hist",
+                object_type="gene",
+                payload={"name": "no-hist"},
+            )
+        ],
+    )
+    env_null_hist = DomainEnvelope(
+        envelope_id="mig-null-hist-" + uuid4().hex,
+        domain_pack_id="fixture",
+        extracted_objects=[
+            CuratableObjectEnvelope(
+                object_id="obj-null-hist",
+                object_type="gene",
+                payload={"name": "null-hist"},
+            )
+        ],
+        metadata={"validation_history": None},
+    )
+
+    post_bump_source_id = str(uuid4())
+    with SessionLocal.begin() as db:
+        db.add_all(
+            [
+                CurationReviewSession(
+                    id=sid,
+                    status=CurationSessionStatus.NEW,
+                    adapter_key="fixture",
+                    document_id=scope.document_id,
+                    prepared_at=now,
+                )
+                for sid in (
+                    hist_session_id,
+                    multi_session_id,
+                    post_import_bump_session_id,
+                    ordinary_session_id,
+                    no_hist_session_id,
+                    null_hist_session_id,
+                )
+            ]
+        )
+        db.flush()
+
+        for env, sid, src_id in (
+            (env_hist, hist_session_id, str(uuid4())),
+            (env_multi, multi_session_id, str(uuid4())),
+            (env_post_import_bump, post_import_bump_session_id, post_bump_source_id),
+            (env_ordinary, ordinary_session_id, str(uuid4())),
+            (env_no_hist, no_hist_session_id, str(uuid4())),
+            (env_null_hist, null_hist_session_id, str(uuid4())),
+        ):
+            write_domain_envelope_checkpoint(
+                db,
+                DomainEnvelopeCheckpointRequest(
+                    project_key="fixture",
+                    envelope=env,
+                    expected_revision=0,
+                    document_id=scope.document_id,
+                    session_id=sid,
+                    adapter_key="fixture",
+                    source_extraction_result_id=src_id,
+                ),
+            )
+            if env in (env_multi, env_ordinary, env_no_hist, env_null_hist):
+                write_domain_envelope_checkpoint(
+                    db,
+                    DomainEnvelopeCheckpointRequest(
+                        project_key="fixture",
+                        envelope=env,
+                        expected_revision=1,
+                        document_id=scope.document_id,
+                        session_id=sid,
+                        adapter_key="fixture",
+                        source_extraction_result_id=src_id,
+                    ),
+                )
+
+    # Bump env_hist (1 -> 2), env_multi (2 -> 3), and env_post_import_bump (1 -> 2)
+    # via historical import so they carry real subject_kind='historical' artifacts.
+    assert import_historical_envelope(env_hist.envelope_id) is True
+    assert import_historical_envelope(env_multi.envelope_id) is True
+    assert import_historical_envelope(env_post_import_bump.envelope_id) is True
+
+    # Advance env_post_import_bump one more time (2 -> 3) after historical import so
+    # de.revision (3) is no longer source_revision + 1 (2).
+    with SessionLocal.begin() as db:
+        post_bump_row = db.get(DomainEnvelopeModel, env_post_import_bump.envelope_id)
+        assert post_bump_row is not None and post_bump_row.revision == 2
+        write_domain_envelope_checkpoint(
+            db,
+            DomainEnvelopeCheckpointRequest(
+                project_key="fixture",
+                envelope=DomainEnvelope.model_validate(post_bump_row.envelope_json),
+                expected_revision=2,
+                document_id=scope.document_id,
+                session_id=post_import_bump_session_id,
+                adapter_key="fixture",
+                source_extraction_result_id=post_bump_source_id,
+            ),
+        )
+
+    # Seed pre-migration candidate rows simulating lagging rows left behind by
+    # an earlier historical import plus non-qualifying control rows.
+    with SessionLocal.begin() as db:
+        cand_intact = CurationCandidate(
+            id=uuid4(),
+            session_id=hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_hist.envelope_id,
+            object_id="obj-intact",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_missing_obj = CurationCandidate(
+            id=uuid4(),
+            session_id=hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="fixture",
+            envelope_id=env_hist.envelope_id,
+            object_id="obj-missing-at-rev2",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_aligned = CurationCandidate(
+            id=uuid4(),
+            session_id=hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=2,
+            adapter_key="fixture",
+            envelope_id=env_hist.envelope_id,
+            object_id="obj-aligned",
+            envelope_revision=2,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_ahead = CurationCandidate(
+            id=uuid4(),
+            session_id=hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=3,
+            adapter_key="fixture",
+            envelope_id=env_hist.envelope_id,
+            object_id="obj-ahead",
+            envelope_revision=3,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_manual = CurationCandidate(
+            id=uuid4(),
+            session_id=hist_session_id,
+            source=CurationCandidateSource.MANUAL,
+            status=CurationCandidateStatus.PENDING,
+            order=4,
+            adapter_key="fixture",
+            created_at=now,
+            updated_at=now,
+        )
+        cand_multi = CurationCandidate(
+            id=uuid4(),
+            session_id=multi_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_multi.envelope_id,
+            object_id="obj-multi",
+            envelope_revision=2,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_multi_preexisting_lag = CurationCandidate(
+            id=uuid4(),
+            session_id=multi_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="fixture",
+            envelope_id=env_multi.envelope_id,
+            object_id="obj-multi-preexisting-lag",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_post_import_bump = CurationCandidate(
+            id=uuid4(),
+            session_id=post_import_bump_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_post_import_bump.envelope_id,
+            object_id="obj-post-bump",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_post_import_bump_rev2 = CurationCandidate(
+            id=uuid4(),
+            session_id=post_import_bump_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=1,
+            adapter_key="fixture",
+            envelope_id=env_post_import_bump.envelope_id,
+            object_id="obj-post-bump",
+            envelope_revision=2,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_ordinary = CurationCandidate(
+            id=uuid4(),
+            session_id=ordinary_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_ordinary.envelope_id,
+            object_id="obj-ordinary",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_no_hist = CurationCandidate(
+            id=uuid4(),
+            session_id=no_hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_no_hist.envelope_id,
+            object_id="obj-no-hist",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        cand_null_hist = CurationCandidate(
+            id=uuid4(),
+            session_id=null_hist_session_id,
+            source=CurationCandidateSource.EXTRACTED,
+            status=CurationCandidateStatus.PENDING,
+            order=0,
+            adapter_key="fixture",
+            envelope_id=env_null_hist.envelope_id,
+            object_id="obj-null-hist",
+            envelope_revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add_all(
+            [
+                cand_intact,
+                cand_missing_obj,
+                cand_aligned,
+                cand_ahead,
+                cand_manual,
+                cand_multi,
+                cand_multi_preexisting_lag,
+                cand_post_import_bump,
+                cand_post_import_bump_rev2,
+                cand_ordinary,
+                cand_no_hist,
+                cand_null_hist,
+            ]
+        )
+        ids = {
+            "intact": cand_intact.id,
+            "missing_obj": cand_missing_obj.id,
+            "aligned": cand_aligned.id,
+            "ahead": cand_ahead.id,
+            "manual": cand_manual.id,
+            "multi": cand_multi.id,
+            "multi_preexisting_lag": cand_multi_preexisting_lag.id,
+            "post_import_bump": cand_post_import_bump.id,
+            "post_import_bump_rev2": cand_post_import_bump_rev2.id,
+            "ordinary": cand_ordinary.id,
+            "no_hist": cand_no_hist.id,
+            "null_hist": cand_null_hist.id,
+        }
+
+    # Pre-migration: strict serializer check rejects lagging candidate with HTTP 500.
+    with SessionLocal() as db:
+        pre_intact = db.scalar(
+            select(CurationCandidate)
+            .options(joinedload(CurationCandidate.domain_envelope))
+            .where(CurationCandidate.id == ids["intact"])
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            _candidate_envelope_revision(pre_intact)
+        assert exc_info.value.status_code == 500
+
+    migration_path = (
+        Path(__file__).resolve().parents[3]
+        / "alembic"
+        / "versions"
+        / "f2230a1b2c3d_align_curation_candidate_envelope_revisions.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_f2230a1b2c3d", migration_path)
+    assert spec is not None and spec.loader is not None
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    def _run_upgrade() -> None:
+        with SessionLocal.begin() as db:
+            ctx = MigrationContext.configure(db.connection())
+            orig_op = mig.op
+            mig.op = Operations(ctx)
+            try:
+                mig.upgrade()
+            finally:
+                mig.op = orig_op
+
+    # First run repairs intact historical-import rows; second run is idempotent.
+    for _ in range(2):
+        _run_upgrade()
+
+        with SessionLocal() as db:
+            rows = {
+                name: db.scalar(
+                    select(CurationCandidate)
+                    .options(joinedload(CurationCandidate.domain_envelope))
+                    .where(CurationCandidate.id == cid)
+                )
+                for name, cid in ids.items()
+            }
+            assert rows["intact"].envelope_revision == 2
+            assert rows["intact"].updated_at == now
+            assert _candidate_envelope_revision(rows["intact"]) == 2
+            assert rows["multi"].envelope_revision == 3
+            assert _candidate_envelope_revision(rows["multi"]) == 3
+
+            # Non-qualifying rows are untouched and strict serializer checks stay active.
+            for untouched_key, expected_rev in (
+                ("missing_obj", 1),
+                ("multi_preexisting_lag", 1),
+                ("post_import_bump", 1),
+                ("post_import_bump_rev2", 2),
+                ("ordinary", 1),
+                ("no_hist", 1),
+                ("null_hist", 1),
+            ):
+                assert rows[untouched_key].envelope_revision == expected_rev
+                with pytest.raises(HTTPException) as exc_untouched:
+                    _candidate_envelope_revision(rows[untouched_key])
+                assert exc_untouched.value.status_code == 500
+
+            assert rows["aligned"].envelope_revision == 2
+            assert rows["ahead"].envelope_revision == 3
+            assert rows["manual"].envelope_revision is None
+
+    # Confirm the referenced DomainEnvelopeObject rows are untouched at current revision.
+    with SessionLocal() as db:
+        assert db.get(DomainEnvelopeModel, env_hist.envelope_id).revision == 2
+        assert (
+            db.scalar(
+                select(DomainEnvelopeObject.envelope_revision).where(
+                    DomainEnvelopeObject.envelope_id == env_hist.envelope_id,
+                    DomainEnvelopeObject.object_id == "obj-intact",
+                )
+            )
+            == 2
+        )
+
+    with pytest.raises(RuntimeError, match="forward-only"):
+        mig.downgrade()

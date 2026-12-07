@@ -4,9 +4,13 @@ Run only after draining workers. This records observed historical projections;
 it does not infer prevalidation inputs, executions, or supervisor acceptance.
 """
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, or_, select, update
 
-from src.lib.curation_workspace.models import DomainEnvelopeModel
+from src.lib.curation_workspace.models import (
+    CurationCandidate,
+    DomainEnvelopeModel,
+    DomainEnvelopeObject,
+)
 from src.lib.domain_envelopes.persistence import (
     DomainEnvelopeCheckpointRequest,
     write_domain_envelope_checkpoint,
@@ -80,12 +84,13 @@ def import_historical_envelope(envelope_id: str) -> bool:
         )
         # Known old result references remain intact in the checkpoint and baseline.
         # No result is expanded into an invented number of logical attempts.
-        write_domain_envelope_checkpoint(
+        previous_revision = row.revision
+        checkpoint_result = write_domain_envelope_checkpoint(
             db,
             DomainEnvelopeCheckpointRequest(
                 project_key=row.project_key,
                 envelope=envelope,
-                expected_revision=row.revision,
+                expected_revision=previous_revision,
                 document_id=row.document_id,
                 session_id=row.session_id,
                 flow_run_id=row.flow_run_id,
@@ -100,6 +105,27 @@ def import_historical_envelope(envelope_id: str) -> bool:
                 object_model_ref_json=row.object_model_ref_json,
                 model_field_ref_json=row.model_field_ref_json,
             ),
+        )
+        # Keep linked curation_candidates synchronized with the bumped envelope
+        # revision in the same transaction, scoped strictly to rows that were at
+        # previous_revision and still resolve in the regenerated object index.
+        db.execute(
+            update(CurationCandidate)
+            .where(
+                CurationCandidate.envelope_id == row.envelope_id,
+                CurationCandidate.object_id.is_not(None),
+                CurationCandidate.envelope_revision == previous_revision,
+                exists(
+                    select(1).where(
+                        DomainEnvelopeObject.envelope_id
+                        == CurationCandidate.envelope_id,
+                        DomainEnvelopeObject.object_id == CurationCandidate.object_id,
+                        DomainEnvelopeObject.envelope_revision
+                        == checkpoint_result.revision,
+                    )
+                ),
+            )
+            .values(envelope_revision=checkpoint_result.revision)
         )
         return True
 
