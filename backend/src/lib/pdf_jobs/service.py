@@ -984,8 +984,8 @@ def conversion_requests_sent(job: PdfJobResponse | None) -> dict[str, str]:
     return dict((job.metadata or {}).get(CONVERSION_REQUESTS_KEY) or {})
 
 
-def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> None:
-    """Record, before sending it, that the job sends this conversion request."""
+def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> bool:
+    """Claim a request under the job lock. Return False when it was already recorded."""
     if which not in CONVERSION_REQUEST_KINDS:
         raise ValueError(f"Unknown conversion request kind: {which}")
     session = SessionLocal()
@@ -995,16 +995,19 @@ def record_provider_conversion_request(*, job_id: UUID | str, which: str) -> Non
         ).scalar_one()
         metadata = dict(job.metadata_json or {})
         requests = dict(metadata.get(CONVERSION_REQUESTS_KEY) or {})
+        if which in requests:
+            return False
         requests[which] = datetime.now(timezone.utc).isoformat()
         metadata[CONVERSION_REQUESTS_KEY] = requests
         job.metadata_json = metadata
         session.commit()
+        return True
     finally:
         session.close()
 
 
 def is_waiting_supplement_stage(job: PdfJobResponse | None) -> bool:
-    """Whether ``job`` is a new paper's supplement stage that only waits for the provider."""
+    """Whether ``job`` is waiting for supplements and can be ended for deletion."""
     return (
         job is not None
         and job.status in _ACTIVE_STATUSES

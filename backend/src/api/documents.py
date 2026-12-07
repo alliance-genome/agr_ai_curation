@@ -2381,7 +2381,7 @@ async def add_files_to_paper_endpoint(
     document_id: str = Path(..., description="Document ID"),
     user: dict[str, Any] = get_auth_dependency(),
 ):
-    """Add converted supplements from the paper's provider file listing (codes only).
+    """Add selected supplements from the paper's provider file listing (codes only).
 
     Starts one job; the files are checked and added in the background, and each
     file's outcome is in the job's ``metadata.supplements``. Owner only.
@@ -2393,6 +2393,7 @@ async def add_files_to_paper_endpoint(
         SupplementAddRequestError,
         run_supplement_add_job,
         start_supplement_add,
+        supplement_add_wait_plan,
     )
     from ..lib.observability.background_tasks import add_observed_background_task
     from ..lib.pdf_jobs.service import ActiveJobExistsError
@@ -2409,7 +2410,8 @@ async def add_files_to_paper_endpoint(
         for item in payload.files
     )
     try:
-        job = await asyncio.to_thread(start_supplement_add, document_uuid, db_user.id, files)
+        wait_plan = supplement_add_wait_plan(files, db_user.id, context, user)
+        job = await asyncio.to_thread(start_supplement_add, document_uuid, db_user.id, files, wait_plan)
     except SupplementAddRequestError as refused:
         raise HTTPException(
             status_code=422, detail={"error": refused.code, "limit_value": refused.limit_value},
@@ -2424,6 +2426,7 @@ async def add_files_to_paper_endpoint(
         SupplementAddJobRequest(
             job_id=uuid.UUID(job.job_id), document_id=document_uuid, user_id=db_user.auth_sub,
             owner_user_id=db_user.id, context=context, files=files,
+            wait_plan=wait_plan,
         ),
         task_name="supplement_add",
         tags={"document_id": str(document_uuid), "job_id": job.job_id},

@@ -35,6 +35,15 @@ class DocumentSourceRequestContext:
         return bool(self.curator_token)
 
 
+def curator_login_expires_at(user: Mapping[str, Any], bearer_kind: ProviderBearerKind) -> float | None:
+    """The curator's login expiry from the validated claims (``exp``, optional in the claims)."""
+
+    if bearer_kind is not ProviderBearerKind.CURATOR:
+        return None
+    expires = user.get("exp")
+    return float(expires) if expires is not None else None
+
+
 async def build_document_source_request_context(
     *,
     request: Request | None,

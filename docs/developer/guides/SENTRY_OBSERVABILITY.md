@@ -1178,6 +1178,11 @@ and cancellation propagates. These supplement reports use `document_files`, grou
 by operation, omit request metadata, and carry only the exception class as failure
 detail. The caller receives the original cancellation after cleanup.
 
+An unavailable provider during an on-demand supplement conversion request reports
+`supplement_conversion_request_failed` at warning level under `document_sources`.
+The report contains a fixed message and omits request data and provider details.
+Typed access denials and curator login expiry have per-file outcomes and stay quiet.
+
 The supplement stage of an import (`supplement_wait.py`) sends no event for a
 supplement left out for the provider's reasons or for time (not converted,
 conversion failed, not converted in time), none for transient listing retries

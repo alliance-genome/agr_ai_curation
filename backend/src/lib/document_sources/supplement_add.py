@@ -6,8 +6,8 @@ a fresh listing), while an import's supplement stage (P7b, in its own job) calls
 ``add_files_to_paper_with_listing`` to reuse the stage's last listing. The paper
 stays usable throughout.
 
-- No conversion request is ever sent: an add takes only files the provider has
-  already converted.
+- An unconverted selection uses the supplement wait job. The immediate add
+  writes files that already have converted text.
 - **Check phase, nothing written.** ``add_files_to_paper`` lists the paper's files
   again with the curator's login; ``add_files_to_paper_with_listing`` validates the
   prebuilt listing's provenance, per-artifact bindings, and caller authorization
@@ -39,6 +39,7 @@ import hashlib
 import io
 import logging
 import tempfile
+import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -49,7 +50,8 @@ from uuid import UUID
 
 from sqlalchemy import and_, select
 
-from src.lib.document_sources.access import DocumentSourceRequestContext
+from src.lib.document_sources.access import DocumentSourceRequestContext, curator_login_expires_at
+from src.lib.document_sources.supplement_plan import ChosenSupplement, SupplementPlan
 from src.lib.document_sources.file_assessment import (
     FileCheckLimits,
     FileProfile,
@@ -75,6 +77,7 @@ from src.lib.document_sources.models import (
     DocumentSourceError,
     DocumentSourceLoginExpired,
     DocumentSourceProvider,
+    ProviderBearerKind,
     SourceArtifact,
     SourceArtifactFormat,
 )
@@ -110,7 +113,7 @@ class ChosenFile:
 
     provider_file_id: str
     md5: str | None
-    converted_md5: str
+    converted_md5: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1753,6 +1756,7 @@ class SupplementAddJobRequest:
     owner_user_id: int
     context: DocumentSourceRequestContext
     files: tuple[ChosenFile, ...]
+    wait_plan: SupplementPlan | None = None
 
 
 class FileRemovalUnfinished(RuntimeError):
@@ -1770,7 +1774,25 @@ class SupplementAddRequestError(ValueError):
         self.limit_value = limit_value
 
 
-def start_supplement_add(document_id: UUID, owner_user_id: int, files: Sequence[ChosenFile]):
+def supplement_add_wait_plan(
+    files: Sequence[ChosenFile], owner_user_id: int, context: DocumentSourceRequestContext, claims: Mapping[str, Any],
+) -> SupplementPlan | None:
+    from src.lib.openai_agents.config import get_document_source_request_supplement_conversion
+
+    if all(file.converted_md5 is not None for file in files):
+        return None
+    if context.bearer_kind is not ProviderBearerKind.CURATOR or not get_document_source_request_supplement_conversion():
+        raise SupplementAddRequestError(FileReason.FILE_NOT_TICKABLE.value)
+    return SupplementPlan(
+        chosen=tuple(ChosenSupplement(file.provider_file_id, file.md5, file.converted_md5) for file in files),
+        request_context=context, login_expires_at=curator_login_expires_at(claims, context.bearer_kind),
+        owner_user_id=owner_user_id,
+    )
+
+
+def start_supplement_add(
+    document_id: UUID, owner_user_id: int, files: Sequence[ChosenFile], wait_plan: SupplementPlan | None = None,
+):
     """Check the request's shape, lock the paper row and create the add's job, in one transaction.
 
     Raises ``SupplementAddRequestError`` (422 codes), the ownership ``HTTPException``
@@ -1783,6 +1805,8 @@ def start_supplement_add(document_id: UUID, owner_user_id: int, files: Sequence[
     from src.lib.pdf_jobs.service import (
         JOB_KIND_KEY,
         SUPPLEMENT_ADD_JOB_KIND,
+        SUPPLEMENT_WAIT_JOB_KIND,
+        WAITING_FOR_SUPPLEMENTS_STAGE,
         ActiveJobExistsError,
         create_job_in_session,
     )
@@ -1814,6 +1838,16 @@ def start_supplement_add(document_id: UUID, owner_user_id: int, files: Sequence[
         ):
             session.rollback()
             raise FileRemovalUnfinished(document_id)
+        if wait_plan is not None:
+            from src.lib.document_sources.supplement_wait import queued_entries
+
+            if paper.status != PAPER_STATUS_COMPLETED:
+                raise SupplementAddRequestError("paper_not_completed")
+            return create_job_in_session(
+                session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
+                current_stage=WAITING_FOR_SUPPLEMENTS_STAGE,
+                metadata={JOB_KIND_KEY: SUPPLEMENT_WAIT_JOB_KIND, "supplements": queued_entries(wait_plan)},
+            )
         # The paper's name, never its id, names the job; its kind keeps it out of the paper's status.
         return create_job_in_session(
             session, document_id=document_id, user_id=owner_user_id, filename=paper.filename,
@@ -2028,6 +2062,32 @@ def _login_expired_entries(
     return entries
 
 
+async def _run_add_with_wait(request: SupplementAddJobRequest, plan: SupplementPlan) -> None:
+    from src.lib.document_sources import supplement_wait
+    from src.lib.document_sources.file_listing_service import list_files_for_paper, list_files_for_paper_from_artifacts
+    from src.lib.document_sources.registry import get_configured_document_source_provider
+    from src.lib.weaviate_client.connection import get_connection
+
+    job_id = str(request.job_id)
+    outcomes = supplement_wait.SupplementJobOutcomes(job_id)
+    started_at = time.time()
+
+    async def run() -> None:
+        provider = get_configured_document_source_provider()
+        try:
+            await supplement_wait.run_supplement_stage(
+                job_id=job_id, document_id=str(request.document_id), owner_user_id=request.owner_user_id,
+                plan=plan, conversion_requested=False, last_answer=None, main_ready_at=started_at,
+                request_for_add=True, provider=provider, weaviate_client=get_connection(caller_reports_failure=True),
+                outcomes=outcomes, list_files=list_files_for_paper,
+                list_files_from_artifacts=list_files_for_paper_from_artifacts, add_files=add_files_to_paper_with_listing,
+            )
+        finally:
+            await _close_provider(provider)
+
+    await supplement_wait.start_supplement_stage(job_id=job_id, run=run, outcomes=outcomes)
+
+
 @costed_document_processing
 async def run_supplement_add_job(request: SupplementAddJobRequest) -> None:
     """Run one add as its job: completed, failed or cancelled; the paper is never touched."""
@@ -2038,6 +2098,10 @@ async def run_supplement_add_job(request: SupplementAddJobRequest) -> None:
     from src.lib.openai_agents.config import get_document_source_import_timeout_seconds
     from src.lib.pdf_jobs import service as pdf_job_service
     from src.lib.weaviate_client.connection import get_connection
+
+    if request.wait_plan is not None:
+        await _run_add_with_wait(request, request.wait_plan)
+        return
 
     job_id = request.job_id
     document_id = request.document_id

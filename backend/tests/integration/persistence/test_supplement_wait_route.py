@@ -182,6 +182,7 @@ class _Abc:
                     self.abc_stores_the_supplement_text()
             return httpx.Response(200, json=list(self.rows))
         if path == f"/reference/referencefile/conversion_request/{REFERENCE}":
+            assert request.headers["authorization"] == "Bearer made-up-token"
             self.conversion_requests.append("stage" if self.main_ready else "main")
             if len(self.conversion_requests) == 1:
                 return httpx.Response(202, json=_answer([_entry(10, "main", "pending"), _entry(30, "supplement", "pending")]))
@@ -282,7 +283,9 @@ async def _main_ingestion(request, *, weaviate_client, provider=None):
     return SimpleNamespace(validation_warnings=[])
 
 
-async def _import_with_a_chosen_supplement(abc: _Abc, subject: str, monkeypatch, tmp_path) -> UUID:
+async def _import_with_a_chosen_supplement(
+    abc: _Abc, subject: str, monkeypatch, tmp_path, *, choose_supplement: bool = True,
+) -> UUID:
     """POST the import through the real route and run its background work to the end."""
 
     _search_index(monkeypatch)
@@ -322,7 +325,7 @@ async def _import_with_a_chosen_supplement(abc: _Abc, subject: str, monkeypatch,
                 provider_file_id="30",
                 md5=abc.supplement["md5sum"],
                 converted_md5=None,
-            )],
+            )] if choose_supplement else [],
         ),
         background_tasks, request, user,
     )
@@ -405,6 +408,49 @@ async def test_an_imported_supplement_joins_once_abc_lists_it_with_no_conversion
     assert stage_job.metadata_json["supplements"][0]["display_name"] == "Made_up_S30.xlsx"
     latest = job_service.get_latest_paper_job_for_document(document_id=document_id, user_id=owner_id)
     assert latest.status == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["identifier", "paper"])
+async def test_curator_requests_conversion_once_on_a_converted_paper(owner, monkeypatch, tmp_path, route):
+    from src.schemas.document_files import AddFilesRequest
+
+    owner_id, subject = owner
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    abc = _Abc(main_name=f"{PREFIX}{uuid4().hex}")
+    abc.abc_stores_the_main_text()
+    document_id = await _import_with_a_chosen_supplement(
+        abc, subject, monkeypatch, tmp_path, choose_supplement=route == "identifier",
+    )
+    if route == "paper":
+        assert abc.conversion_requests == []
+        monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **_: None)
+        monkeypatch.setattr("src.lib.document_sources.registry.get_configured_document_source_provider", abc.provider)
+        tasks = BackgroundTasks()
+        await documents.add_files_to_paper_endpoint(
+            AddFilesRequest(files=[{"provider_file_id": "30", "md5": abc.supplement["md5sum"], "converted_md5": None}]),
+            tasks, Request({"type": "http", "headers": [(b"cookie", b"auth_token=made-up-token")]}),
+            document_id=str(document_id),
+            user={"sub": subject, "groups": ["made-up-staff"], "exp": int(time.time()) + 86400},
+        )
+        await asyncio.wait_for(tasks(), timeout=60)
+    assert abc.conversion_requests == ["main" if route == "identifier" else "stage"]
+    with SessionLocal() as db:
+        paper = db.get(PDFDocument, document_id)
+        assert paper.status == "completed"
+        assert [(f.source_provider_source_file_id, f.status) for f in paper.files if f.role == "supplement"] == [
+            ("30", "ready"),
+        ]
+        jobs = db.scalars(select(PdfProcessingJob).where(PdfProcessingJob.document_id == document_id)).all()
+        wait, = [job for job in jobs if (job.metadata_json or {}).get("job_kind") == "supplement_wait"]
+        assert wait.status == "completed"
+        entry, = wait.metadata_json["supplements"]
+        assert (entry["provider_file_id"], entry["state"]) == ("30", "added")
+        requester = _main_job(document_id) if route == "identifier" else wait
+        receipt = requester.metadata_json["provider_conversion_requests"]
+        assert set(receipt) == {"on_demand_sent_at"}
+        assert not job_service.record_provider_conversion_request(job_id=requester.id, which="on_demand_sent_at")
+        assert job_service.conversion_requests_sent(job_service.get_job_by_id(job_id=requester.id)) == receipt
 
 
 @pytest.mark.asyncio

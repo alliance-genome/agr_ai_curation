@@ -244,6 +244,21 @@ def _library_lookup(provider_id: str, owner_user_id: int):
     return find
 
 
+async def list_files_for_import_selection(
+    provider: DocumentSourceProvider,
+    reference: SourceReference,
+    context: DocumentSourceRequestContext,
+    *,
+    artifacts: Sequence[SourceArtifact],
+    owner_user_id: int,
+) -> FileListing:
+    """Revalidate selected supplements against the artifacts already fetched by import."""
+    return await _list_resolved(
+        provider, reference, context, (), route=ListingRoute.IDENTIFIER,
+        artifacts=artifacts, owner_user_id=owner_user_id, provider_observations={},
+    )
+
+
 async def list_files_for_identifier(
     identifier: str,
     *,

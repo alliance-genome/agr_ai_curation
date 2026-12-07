@@ -247,19 +247,17 @@ this file through this listing can go ahead", decided from the import's own deci
 - A convertible supplement with no converted text (`no_converted_text`) is tickable only where
   the import asks ABC to convert the paper (decision A1); otherwise `provider_not_converted_yet`.
   `will_ask_provider(decision, *, bearer_kind, route)` (interface I9) answers that from the
-  import's own decision (`decide_reference_import(..., allow_conversion_request=False)`): `READY`
-  with no converted main text, on a curator login, before an import, which is the point where
-  the decision sends its own conversion request. A converted main text, a machine login, or a
-  main text listed as failed means no request. A main text listed as running is excluded on
-  purpose (plan M1) although the import of such a paper then polls with the same request; ABC's
-  listing does not produce that state. A legacy `_tei` main text counts as no main text, as in
-  the import. The per-paper listing never marks one tickable, because an add sends no request.
-- Decision O2 is option (a), decided 22 Nov 2026: on a paper whose supplements ABC does not
-  convert (outside WB, ZFIN and FB today), a ticked unconverted file is later reported as not
-  converted. AI Curation never copies ABC's group or size rules. The choice is one line in
-  `_not_tickable_reason`; `will_ask_provider` keeps meaning "the import will ask ABC" in every
-  option. Conversion on demand (P7d, `DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION`, off by
-  default) adds its one condition to `will_ask_provider`.
+  import's own decision (`decide_reference_import(..., allow_conversion_request=False)`).
+  On identifier import a curator can choose unconverted supplements when the main
+  text also needs conversion. A legacy `_tei` main text still counts as unconverted.
+- With `DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION=true`, both identifier import
+  and the per-paper Add Files API also accept unconverted choices on a reference
+  with a ready, converted main. The backend checks the selected IDs and original
+  checksums against the curator's visible listing. It requests conversion once
+  when at least one selected supplement still needs it. The default is `false`.
+  Machine logins and running or failed main decisions cannot initiate this request.
+- ABC decides which supplements it converts. The supplement job uses the provider's
+  file statuses and read-only listing to report each selected file's outcome.
 - `last_provider_observation` (per-paper listing only) is read from this paper's processing
   jobs, newest first, from `metadata_json.supplements` (interface I1, states in
   `SupplementState`): the first entry for a file decides; a `left_out` entry with a
@@ -277,11 +275,9 @@ The identifier import takes the ticked supplements beside `identifiers`:
 `identifier` is exactly as typed in `identifiers`.
 
 - A converted file (`converted_md5` set) can always be chosen.
-- An unconverted file (`converted_md5: null`) can be chosen only when the import
-  sends today's conversion request for the paper. The import decision records
-  ABC's answer in `conversion_answer` when it sent the request; without one, that
-  identifier ends with the per-identifier error `file_not_tickable`, and the
-  paper is not imported.
+- An unconverted file (`converted_md5: null`) can be chosen when the import is
+  eligible to request conversion. A newly converted choice uses its listed checksum.
+  An ineligible unconverted selection returns the per-identifier error `file_not_tickable`.
 - Whole-request refusals are 422s with `{"code": ...}`: `supplement_identifier_unknown`,
   `file_chosen_twice`, and `paper_file_limit` (which also includes `"limit_value"` set
   to `DOCUMENT_MAX_FILES_PER_PAPER`, the main paper included).

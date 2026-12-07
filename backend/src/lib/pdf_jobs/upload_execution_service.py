@@ -1563,30 +1563,7 @@ class UploadExecutionService:
         if stage_job is not None:
             stage_job_id = str(stage_job.job_id)
 
-            class _Outcomes:
-                async def completed(self) -> bool:
-                    completed_job = await asyncio.to_thread(
-                        pdf_job_service.mark_completed, job_id=stage_job_id,
-                        message="Supplements finished",
-                    )
-                    return (
-                        completed_job is not None
-                        and completed_job.status == PdfJobStatus.COMPLETED.value
-                    )
-
-                async def cancelled(self) -> None:
-                    await asyncio.to_thread(
-                        pdf_job_service.mark_cancelled, job_id=stage_job_id,
-                        reason="Processing cancelled by user request",
-                    )
-
-                async def failed(self, failure_message: str) -> None:
-                    await asyncio.to_thread(
-                        pdf_job_service.mark_failed, job_id=stage_job_id,
-                        message=failure_message, stage=ProcessingStage.FAILED.value,
-                    )
-
-            outcomes = _Outcomes()
+            outcomes = supplement_wait.SupplementJobOutcomes(stage_job_id)
             main_ready_at = time.time()
 
             async def run() -> None:

@@ -16,7 +16,7 @@ import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -46,7 +46,7 @@ from src.lib.document_files.service import (
     remove_committed_paper_stored_files,
     remove_staged_paper_artifacts,
 )
-from src.lib.document_sources.access import DocumentSourceRequestContext
+from src.lib.document_sources.access import DocumentSourceRequestContext, curator_login_expires_at
 from src.lib.document_sources.supplement_plan import ChosenSupplement, SupplementPlan
 from src.lib.document_sources.import_selection import (
     aggregate_conversion_metadata,
@@ -937,7 +937,7 @@ class IdentifierImportService:
             batch_limit=self._import_batch_limit_provider(),
         )
         chosen_by_identifier = _chosen_supplements_by_identifier(raw_identifiers, supplements)
-        login_expires_at = _login_expires_at(user, document_source_context.bearer_kind)
+        login_expires_at = curator_login_expires_at(user, document_source_context.bearer_kind)
         db_user = await self._provision_user(self._principal_from_claims(dict(user)))
 
         curator_token = (document_source_context.curator_token or "").strip()
@@ -1223,7 +1223,7 @@ class IdentifierImportService:
         document_source_context: DocumentSourceRequestContext,
         duplicate_lock: asyncio.Lock,
         stage_pdf: Callable[[bytes], _DownloadedPDF],
-        chosen: tuple[Any, ...],
+        chosen: tuple[ChosenSupplement, ...],
         login_expires_at: float | None,
     ) -> IdentifierImportItemResult | _PreparedImport:
         assert normalized.normalized is not None
@@ -1239,30 +1239,36 @@ class IdentifierImportService:
             )
             if not decision.can_import:
                 return self._error_result_from_decision(normalized, decision)
-            if (
-                any(item.converted_md5 is None for item in chosen)
-                and decision.conversion_answer is None
-            ):
-                # An unconverted file can be chosen only when this import asks
-                # the provider to convert the paper (it did not: for example the
-                # main text became converted after the listing).
-                return IdentifierImportItemResult(
-                    identifier=normalized.original,
-                    normalized_identifier=normalized.normalized,
-                    status="error",
-                    error_code="file_not_tickable",
-                    message=file_not_tickable_message(decision.provider),
+            if decision.conversion_answer is None and any(item.converted_md5 is None for item in chosen):
+                from src.lib.document_sources.file_listing import ListingRoute, will_ask_provider
+                from src.lib.document_sources.file_listing_service import list_files_for_import_selection
+                from src.lib.document_sources.supplement_conversion import reconcile_waiting_choices
+
+                if (
+                    decision.selected is None or decision.selected.converted_artifact is None
+                    or not will_ask_provider(decision, bearer_kind=document_source_context.bearer_kind,
+                                             route=ListingRoute.IDENTIFIER)
+                ):
+                    return self._file_not_tickable(normalized, decision.provider)
+                assert decision.reference is not None
+                listing = await list_files_for_import_selection(
+                    provider, decision.reference, document_source_context,
+                    artifacts=decision.artifacts, owner_user_id=db_user.id,
                 )
-            plan = None
-            if chosen:
-                resolved_chosen = _resolve_chosen_display_names(
+                chosen, refused = reconcile_waiting_choices(chosen, listing)
+                if refused:
+                    return self._file_not_tickable(normalized, decision.provider)
+            elif chosen:
+                chosen = _resolve_chosen_display_names(
                     chosen,
                     decision.artifacts,
                     provider=provider,
                     authorized_group_ids=document_source_context.authorized_group_ids,
                 )
+            plan = None
+            if chosen:
                 plan = SupplementPlan(
-                    chosen=resolved_chosen,
+                    chosen=chosen,
                     request_context=document_source_context,
                     login_expires_at=login_expires_at,
                     owner_user_id=db_user.id,
@@ -1292,6 +1298,13 @@ class IdentifierImportService:
         finally:
             await _close_provider(provider, operation="source_import_provider_close_failed")
 
+    @staticmethod
+    def _file_not_tickable(normalized: NormalizedSourceIdentifier, provider: str) -> IdentifierImportItemResult:
+        return IdentifierImportItemResult(
+            identifier=normalized.original, normalized_identifier=normalized.normalized,
+            status="error", error_code="file_not_tickable", message=file_not_tickable_message(provider),
+        )
+
     async def _finish_import(
         self,
         item: _PreparedImport,
@@ -1314,12 +1327,31 @@ class IdentifierImportService:
                     return duplicate
             if isinstance(item.download, IdentifierImportItemResult):
                 return item.download
+            decision = item.decision
+            plan = item.supplements
+            if (
+                plan is not None and decision.conversion_answer is None
+                and any(choice.converted_md5 is None for choice in plan.chosen)
+            ):
+                # Batch aliases have now passed the ordered duplicate check, and
+                # the ready PDF is staged. No paper or job has been written yet.
+                from src.lib.document_sources.supplement_conversion import request_supplement_conversion
+
+                assert decision.reference is not None
+                provider = self._provider_factory()
+                try:
+                    requested_at = datetime.now(timezone.utc)
+                    answer, refusal = await request_supplement_conversion(provider, decision.reference, plan.request_context)
+                    plan = replace(plan, conversion_refusal=refusal)
+                    decision = replace(decision, conversion_answer=answer, conversion_requested_at=requested_at)
+                finally:
+                    await _close_provider(provider, operation="source_import_provider_close_failed")
             return await self._persist_pdf_backed_import(
                 background_tasks=background_tasks, normalized=item.normalized, user=user, db_user=db_user,
-                pdf=item.download, decision=item.decision, source_provenance=item.provenance,
+                pdf=item.download, decision=decision, source_provenance=item.provenance,
                 curator_token=curator_token, bearer_kind=bearer_kind,
                 authorized_group_ids=authorized_group_ids,
-                wait_for_conversion=item.decision.waits_for_conversion, supplements=item.supplements,
+                wait_for_conversion=decision.waits_for_conversion, supplements=plan,
                 login_expires_at=login_expires_at,
             )
         except DocumentSourceError as exc:
@@ -1375,7 +1407,7 @@ class IdentifierImportService:
         bearer_kind: ProviderBearerKind,
         authorized_group_ids: tuple[str, ...] = (),
         wait_for_conversion: bool = False,
-        supplements: Any = None,
+        supplements: SupplementPlan | None = None,
         login_expires_at: float | None = None,
     ) -> IdentifierImportItemResult:
         assert normalized.normalized is not None
@@ -1516,9 +1548,7 @@ class IdentifierImportService:
         try:
             job_values: dict[str, Any] = {}
             job_metadata: dict[str, Any] = {}
-            if wait_for_conversion and decision.conversion_answer is not None:
-                # This import sent the provider's on-demand request: the job keeps
-                # that fact, so its wait never sends it again (KANBAN-2191 / ALL-1725).
+            if decision.conversion_requested_at is not None and (wait_for_conversion or supplements is not None):
                 job_metadata[pdf_job_service.CONVERSION_REQUESTS_KEY] = {
                     "on_demand_sent_at": decision.conversion_requested_at.isoformat(),
                 }
@@ -1564,7 +1594,7 @@ class IdentifierImportService:
                         file_path=saved_path,
                         supplements=supplements,
                         login_expires_at=login_expires_at,
-                        conversion_requested=decision.conversion_answer is not None,
+                        conversion_requested=decision.conversion_answer is not None or decision.conversion_requested_at is not None,
                         last_conversion_answer=decision.conversion_answer,
                     ),
                 )
@@ -2155,15 +2185,6 @@ def _chosen_supplements_by_identifier(
         if len(chosen) + 1 > file_limit:  # the main paper counts
             raise SupplementSelectionError("paper_file_limit", limit_value=file_limit)
     return {identifier: tuple(chosen) for identifier, chosen in grouped.items()}
-
-
-def _login_expires_at(user: Mapping[str, Any], bearer_kind: ProviderBearerKind) -> float | None:
-    """The curator's login expiry from the validated claims (``exp``, optional in the claims)."""
-
-    if bearer_kind is not ProviderBearerKind.CURATOR:
-        return None
-    expires = user.get("exp")
-    return float(expires) if expires is not None else None
 
 
 def _reference_poll_value(decision: ReferenceImportDecision) -> str:

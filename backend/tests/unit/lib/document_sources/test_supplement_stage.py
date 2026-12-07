@@ -271,7 +271,7 @@ def _chosen(provider_file_id, *, converted_md5=None, display_name=None):
 
 async def _run(*, chosen, paper, last_answer_payload, clock, add=None, abc_answers=None,
                conversion_requested=True, login_expires_in=24 * 3600, on_read=None,
-               read_error=None, failing_reads=None, sleep=None, context=None):
+               read_error=None, failing_reads=None, sleep=None, context=None, request_for_add=False):
     from agr_ai_curation_alliance.document_sources.abc_literature import _map_conversion_result
 
     client = _AbcClient(abc_answers, paper=paper, on_read=on_read, read_error=read_error,
@@ -296,7 +296,7 @@ async def _run(*, chosen, paper, last_answer_payload, clock, add=None, abc_answe
         main_ready_at=clock(), provider=provider, weaviate_client=object(),
         outcomes=outcomes, list_files=paper.list_files,
         list_files_from_artifacts=paper.list_files_from_artifacts, add_files=add,
-        clock=clock, sleep=sleep or clock.sleep,
+        clock=clock, sleep=sleep or clock.sleep, request_for_add=request_for_add,
     )
     return client, add, outcomes
 
@@ -3326,3 +3326,55 @@ async def test_supplement_stage_routes_validator_unavailable_to_stage_failure_an
     assert report_calls[0]["tags"] == {
         "failure_type": "DocumentSourceMarkdownValidatorUnavailable"
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed,expected", [(True, FAILED), (False, NOT_CONVERTED)])
+async def test_add_request_preserves_ready_files_and_provider_refusal_reasons(job, monkeypatch, failed, expected):
+    from tests.unit.lib.document_sources.test_file_listing_tickable import _main_text
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    receipts = []
+    def claim(**kwargs):
+        receipts.append(kwargs)
+        return True
+
+    monkeypatch.setattr(stage.pdf_job_service, "record_provider_conversion_request", claim)
+    paper = _Paper([_abc_show_all_main_pdf(10, "WB"), _main_text(11), _unconverted(30, "pdf"), *_pair(50, "WB")],
+                   payloads={"51": GOOD_TABLE})
+    answer = _answer_payload("failed", [_job_entry(30, "supplement", "failed")]) if failed else _answer_payload("converted", [])
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30"), _chosen("50", converted_md5=GOOD_TABLE_MD5), _chosen("99")],
+        paper=paper, last_answer_payload=None, abc_answers=[answer], clock=_Clock(),
+        conversion_requested=False, request_for_add=True,
+    )
+    assert receipts == [{"job_id": JOB_ID, "which": "on_demand_sent_at"}]
+    assert client.requests == 1
+    assert outcomes.ended == ["completed"]
+    assert [file.provider_file_id for file in add.calls[0]] == ["50"]
+    assert _final_entries(job) == {"30": ("left_out", expected), "50": ("added", None),
+                                   "99": ("left_out", "file_not_in_reference")}
+
+
+@pytest.mark.asyncio
+async def test_conversion_request_outage_reports_only_fixed_context(monkeypatch, caplog):
+    from unittest.mock import AsyncMock, Mock
+    from src.lib.document_sources.models import DocumentSourceUnavailable, SourceReference
+    from src.lib.document_sources.supplement_conversion import request_supplement_conversion
+    from src.lib.document_sources.file_reasons import FileReason
+
+    secret = "fake-private-provider-details"
+    provider = Mock(request_conversion=AsyncMock(side_effect=DocumentSourceUnavailable(secret)))
+    capture = Mock()
+    monkeypatch.setattr("src.lib.observability.runtime.report_runtime_exception", capture)
+    answer, reason = await request_supplement_conversion(
+        provider, SourceReference(provider="test", reference_id="fake-private-id"), _context(),
+    )
+    assert answer is None and reason is FileReason.SOURCE_UNAVAILABLE
+    capture.assert_called_once()
+    error, = capture.call_args.args
+    assert error.__context__ is error.__cause__ is None
+    assert capture.call_args.kwargs["operation"] == "supplement_conversion_request_failed"
+    assert capture.call_args.kwargs["include_request"] is False
+    for private in [secret, "fake-private-id", _context().curator_token]:
+        assert private not in str(capture.call_args) + caplog.text

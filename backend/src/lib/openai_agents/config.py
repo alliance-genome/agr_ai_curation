@@ -2393,6 +2393,11 @@ def get_document_source_import_enabled() -> bool:
     return _get_env_bool("DOCUMENT_SOURCE_IMPORT_ENABLED", False)
 
 
+def get_document_source_request_supplement_conversion() -> bool:
+    """Allow curator conversion requests for supplements of a converted main paper."""
+    return _get_env_bool("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", False)
+
+
 def get_document_source_provider() -> str:
     """Primary document-source provider identifier (DOCUMENT_SOURCE_PROVIDER)."""
     return os.getenv("DOCUMENT_SOURCE_PROVIDER", "local_pdf").strip() or "local_pdf"

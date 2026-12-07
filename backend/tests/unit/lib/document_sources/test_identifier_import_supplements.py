@@ -358,7 +358,9 @@ async def test_an_unconverted_file_is_not_tickable_when_this_import_does_not_ask
 
 
 @pytest.mark.asyncio
-async def test_a_converted_file_on_a_converted_main_goes_through_without_a_wait(tmp_path):
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_a_converted_file_on_a_converted_main_goes_through_without_a_wait(tmp_path, monkeypatch, enabled):
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", str(enabled).lower())
     provider = _FakeProvider(artifacts=(*_ready_artifacts(), _provider_metadata_artifact()))
     dispatch = _DispatchRecorder()
 
@@ -470,3 +472,41 @@ async def test_an_expired_login_on_an_ordinary_import_shows_what_it_showed_befor
         "error", "document_source_unavailable", "Document-source lookup is unavailable.",
     )
     assert reported == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice_id,kind,imported,requests", [
+    ("30", ProviderBearerKind.CURATOR, True, 1),
+    ("20", ProviderBearerKind.CURATOR, True, 0),  # Converted between listing and import.
+    ("999", ProviderBearerKind.CURATOR, False, 0),
+    ("30", ProviderBearerKind.SERVICE, False, 0),
+])
+async def test_ready_main_requests_only_a_current_authorized_unconverted_choice(
+    tmp_path, monkeypatch, choice_id, kind, imported, requests,
+):
+    from tests.unit.lib.document_sources.test_file_listing_tickable import _listing, _main_text, _wb_rows
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_REQUEST_SUPPLEMENT_CONVERSION", "true")
+    listing, _ = await _listing(_wb_rows(_main_text(11)))
+    monkeypatch.setattr("src.lib.document_sources.file_listing_service.list_files_for_import_selection",
+                        AsyncMock(return_value=listing))
+    provider = _FakeConversionProvider(artifacts=_ready_artifacts(), conversion_result=_running_answer())
+    dispatch = _DispatchRecorder()
+    jobs = []
+    result = await _service(provider, tmp_path, dispatch, created_jobs=jobs).import_identifiers(
+        background_tasks=BackgroundTasks(), identifiers="123", user={"sub": "user-1"},
+        document_source_context=_context(kind), supplements=[_choice(choice_id)],
+    )
+    assert len(provider.request_conversion_calls) == requests
+    if not imported:
+        assert result.results[0].error_code == "file_not_tickable"
+        assert jobs == []
+        return
+    request = dispatch.provider_markdown_calls[0]["request"]
+    assert request.conversion_requested is bool(requests)
+    assert request.last_conversion_answer == (provider.conversion_result if requests else None)
+    assert ("provider_conversion_requests" in jobs[0]["metadata"]) is bool(requests)
+    if requests:
+        assert provider.request_conversion_calls[0]["request_bearer_token"] == "curator-token"
+    else:
+        assert request.supplements.chosen[0].converted_md5 == listing.files[1].converted_md5
