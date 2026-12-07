@@ -3,8 +3,8 @@
 services:
   # Langfuse Worker for background processing
   langfuse-worker:
-    # Langfuse 4.21.0 (multi-architecture manifest digest).
-    image: docker.io/langfuse/langfuse-worker@sha256:98dd41e7a7f0112e63f1006086155488d968ca5e637908b4558bf347be7440d4
+    # Langfuse 4.84.0 (multi-architecture manifest digest).
+    image: docker.io/langfuse/langfuse-worker:4.84.0@sha256:34c122feaa110afc8b1174d8c9933ec707d670b67e0e58334aaff43d5ce012f6
     restart: always
     depends_on: &langfuse-depends-on
       postgres:
@@ -72,8 +72,8 @@ services:
 
   # Langfuse Web UI and API
   langfuse:
-    # Langfuse 4.21.0 (multi-architecture manifest digest).
-    image: docker.io/langfuse/langfuse@sha256:e5b04db8e261cc6f8d137f3a84b496efee75d6c4eb1653bd3c7709d1500c763c
+    # Langfuse 4.84.0 (multi-architecture manifest digest).
+    image: docker.io/langfuse/langfuse:4.84.0@sha256:98dda704ccb87c5704a29eeac4a9de313fcfe9f3d1f01e1df9b8adba31f92d3b
     restart: always
     depends_on: *langfuse-depends-on
     ports:

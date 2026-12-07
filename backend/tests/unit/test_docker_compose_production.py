@@ -73,6 +73,15 @@ MINIO_IMAGE = (
     "docker.io/rustfs/rustfs:1.0.7@sha256:"
     "69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c"
 )
+LANGFUSE_VERSION = "4.84.0"
+LANGFUSE_IMAGE = (
+    f"docker.io/langfuse/langfuse:{LANGFUSE_VERSION}@sha256:"
+    "98dda704ccb87c5704a29eeac4a9de313fcfe9f3d1f01e1df9b8adba31f92d3b"
+)
+LANGFUSE_WORKER_IMAGE = (
+    f"docker.io/langfuse/langfuse-worker:{LANGFUSE_VERSION}@sha256:"
+    "34c122feaa110afc8b1174d8c9933ec707d670b67e0e58334aaff43d5ce012f6"
+)
 
 spec = importlib.util.spec_from_file_location("production_compose_preflight", PREFLIGHT_PATH)
 assert spec and spec.loader
@@ -441,6 +450,18 @@ def test_production_compose_uses_published_app_images_without_local_builds():
     assert "${TRACE_REVIEW_BACKEND_IMAGE_TAG:?" in trace_review_backend["image"]
     assert services["weaviate"]["image"] == WEAVIATE_IMAGE
     assert services["minio"]["image"] == MINIO_IMAGE
+    assert services["langfuse"]["image"] == LANGFUSE_IMAGE
+    assert services["langfuse-worker"]["image"] == LANGFUSE_WORKER_IMAGE
+
+
+def test_langfuse_services_pin_matching_digests_in_both_compose_files():
+    prod_services = _load_compose()["services"]
+    dev_services = _load_dev_compose()["services"]
+
+    assert prod_services["langfuse"]["image"] == LANGFUSE_IMAGE
+    assert dev_services["langfuse"]["image"] == LANGFUSE_IMAGE
+    assert prod_services["langfuse-worker"]["image"] == LANGFUSE_WORKER_IMAGE
+    assert dev_services["langfuse-worker"]["image"] == LANGFUSE_WORKER_IMAGE
 
 
 def test_dev_compose_trace_review_defaults_to_local_langfuse_bootstrap_keys():

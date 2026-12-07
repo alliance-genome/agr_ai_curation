@@ -1,6 +1,6 @@
 # Auto-generated lockfile — DO NOT EDIT MANUALLY
-# Updated: 2026-12-01 from backend/requirements.txt in a clean python:3.11-slim container.
-# Security and routine dependency refresh; unrelated pins constrained to their existing versions.
+# Updated: 2026-12-07 from backend/requirements.txt in a clean python:3.11-slim container.
+# Langfuse Python SDK 4.18.0 and OpenTelemetry 1.45.2 refresh; unrelated pins constrained to their existing versions.
 # Clean install and pip check passed.
 # Upgrade-gated exact SDK pin openai-agents 0.25.0 / openai 3.48.0.
 # Future openai-agents bumps require dev_release_smoke.py PASS evidence.
@@ -76,7 +76,7 @@ jsonasobj2==1.0.4
 jsonpointer==3.1.1
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
-langfuse==4.7.1
+langfuse==4.18.0
 librt==0.11.0
 linkml==1.11.1
 linkml-runtime==1.11.1
@@ -100,13 +100,15 @@ openinference-semantic-conventions==0.1.30
 openpyxl==3.1.5
 opensearch-protobufs==1.2.0
 opensearch-py==3.2.0
-opentelemetry-api==1.42.1
-opentelemetry-exporter-otlp-proto-common==1.42.1
-opentelemetry-exporter-otlp-proto-http==1.42.1
-opentelemetry-instrumentation==0.63b1
-opentelemetry-proto==1.42.1
-opentelemetry-sdk==1.42.1
-opentelemetry-semantic-conventions==0.63b1
+opentelemetry-api==1.45.2
+opentelemetry-exporter-http-transport==0.66b2
+opentelemetry-exporter-otlp-common==0.66b2
+opentelemetry-exporter-otlp-proto-common==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.2
+opentelemetry-instrumentation==0.66b2
+opentelemetry-proto==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-semantic-conventions==0.66b2
 packaging==26.2
 parse==1.22.1
 pathspec==1.1.1

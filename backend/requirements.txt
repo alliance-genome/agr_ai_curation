@@ -19,7 +19,7 @@ openai
 tiktoken  # Token preflight checks for embedding limits
 openai-agents==0.25.0  # Exact, upgrade-gated pin. Bumps require dev_release_smoke.py PASS evidence because extractor/flow finalization depends on SDK behavior.
 aiohttp>=3.14.5  # Async HTTP client for PDFX service
-langfuse>=4.0.0,<5.0.0  # Observability for LLM applications (v4 API: start_as_current_observation + propagate_attributes)
+langfuse>=4.18.0,<5.0.0  # Observability for LLM applications (v4 API: start_as_current_observation + propagate_attributes)
 openinference-instrumentation-openai-agents==1.6.1  # Export OpenAI Agents SDK spans to Langfuse via OpenTelemetry.
 sentry-sdk[fastapi]>=2.75.0,<3  # Application error reporting; disabled unless SENTRY_DSN is configured.
 

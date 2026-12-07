@@ -17,7 +17,7 @@ The Compose files default to:
 
 | Component | Version |
 | --- | --- |
-| Langfuse web/worker | 4.21.0, pinned multi-architecture digests |
+| Langfuse web/worker | 4.84.0, pinned multi-architecture digests |
 | ClickHouse | 25.12, pinned multi-architecture digest |
 | PostgreSQL | 16 |
 | Redis | 7 with `noeviction` and a durable `/data` volume |

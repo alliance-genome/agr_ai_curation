@@ -840,7 +840,7 @@ def test_standalone_worker_emits_sanitized_sentry_event_and_flushes_at_exit(log_
             patch("src.lib.weaviate_client.connection.get_connection"),
             patch("langfuse.api.projects.client.ProjectsClient.get",
                   side_effect=AttributeError("synthetic-private-auth")),
-            patch("opentelemetry.exporter.otlp.proto.http.trace_exporter.time", return_value=100),
+            patch("opentelemetry.exporter.otlp.common.http.time.time", return_value=100),
             patch("requests.Session.send", autospec=True, side_effect=collector) as send,
             patch("src.lib.openai_agents.langfuse_client._instrument_openai_agents_tracing"),
             patch.object(worker.BenchmarkWorker, "run_forever", AsyncMock(side_effect=run)),
