@@ -504,6 +504,53 @@ def test_zfin_normalization_does_not_rewrite_other_cross_references(identifier) 
     assert provider.normalize_identifier(identifier).normalized == identifier
 
 
+@pytest.mark.parametrize(
+    ("raw_identifier", "expected_normalized"),
+    [
+        ("123", "PMID:123"),
+        ("  123  ", "PMID:123"),
+        ("PMID:123", "PMID:123"),
+        ("pmid: 123", "PMID:123"),
+        ("PubMed ID 123", "PMID:123"),
+        ("PubMed ID: 123", "PMID:123"),
+        ("PubMed ID#123", "PMID:123"),
+        ("agrkb:101", "AGRKB:101"),
+        ("abc:ABC-1", "ABC:ABC-1"),
+        ("FBrf0223182", "FBrf0223182"),
+    ],
+)
+def test_abc_provider_normalizes_supported_identifier_forms(
+    raw_identifier: str,
+    expected_normalized: str,
+) -> None:
+    provider = provider_from_fake(FakeABCLiteratureClient())
+    result = provider.normalize_identifier(raw_identifier)
+    assert result.is_valid is True
+    assert result.normalized == expected_normalized
+
+
+@pytest.mark.parametrize(
+    ("raw_identifier", "expected_error"),
+    [
+        ("", "Identifier is empty"),
+        ("   ", "Identifier is empty"),
+        ("doi:10.123/example", "Unsupported identifier"),
+        ("https://example.org/123", "Unsupported identifier"),
+        ("not an identifier", "Unsupported identifier"),
+    ],
+)
+def test_abc_provider_rejects_empty_and_unsupported_identifiers(
+    raw_identifier: str,
+    expected_error: str,
+) -> None:
+    provider = provider_from_fake(FakeABCLiteratureClient())
+    result = provider.normalize_identifier(raw_identifier)
+    assert result.is_valid is False
+    assert result.normalized is None
+    assert result.error is not None
+    assert expected_error in result.error
+
+
 def _abc_external_lookup(
     external_curie: str,
     *,

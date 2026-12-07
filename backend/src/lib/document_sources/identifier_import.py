@@ -121,8 +121,6 @@ from src.services.user_service import principal_from_claims, provision_user_asyn
 
 logger = logging.getLogger(__name__)
 
-_PMID_RE = re.compile(r"^(?:PMID|PUBMED(?:\s+ID)?)\s*[:#]?\s*(\d+)$", re.IGNORECASE)
-
 
 def _report_source_failure(exc: Exception, operation: str) -> None:
     """Capture only unexpected source failures; reporting never changes imports."""
@@ -399,12 +397,28 @@ def parse_source_identifier_batch(raw_identifiers: str, *, batch_limit: int | No
     return identifiers
 
 
+def _require_provider_normalizer(
+    provider: DocumentSourceProvider,
+) -> Callable[[str], NormalizedSourceIdentifier]:
+    """Return the provider's mandatory identifier normalizer or fail fast."""
+
+    # DocumentSourceProvider.normalize_identifier supersedes the legacy core PMID fallback.
+    normalize_identifier = provider.normalize_identifier
+    if not callable(normalize_identifier):
+        raise TypeError(
+            "Document-source provider must implement callable normalize_identifier"
+        )
+    return normalize_identifier
+
+
 def normalize_source_identifier(
     identifier: str,
     *,
-    provider: DocumentSourceProvider | None = None,
+    provider: DocumentSourceProvider,
 ) -> NormalizedSourceIdentifier:
-    """Normalize generic PMID/PubMed identifiers or delegate provider syntax."""
+    """Normalize an identifier via the configured document-source provider."""
+
+    normalize_identifier = _require_provider_normalizer(provider)
 
     original = (identifier or "").strip()
     if not original:
@@ -413,30 +427,7 @@ def normalize_source_identifier(
             normalized=None,
             error="Identifier is empty",
         )
-
-    normalize_identifier = getattr(provider, "normalize_identifier", None)
-    if callable(normalize_identifier):
-        typed_normalize_identifier = cast(
-            Callable[[str], NormalizedSourceIdentifier],
-            normalize_identifier,
-        )
-        return typed_normalize_identifier(original)
-
-    if original.isdigit():
-        return NormalizedSourceIdentifier(original=original, normalized=f"PMID:{original}")
-
-    pmid_match = _PMID_RE.match(original)
-    if pmid_match:
-        return NormalizedSourceIdentifier(
-            original=original,
-            normalized=f"PMID:{pmid_match.group(1)}",
-        )
-
-    return NormalizedSourceIdentifier(
-        original=original,
-        normalized=None,
-        error="Unsupported identifier. Use PMID, PubMed ID, or a provider-supported identifier.",
-    )
+    return normalize_identifier(original)
 
 
 async def select_reference_import_candidate(
@@ -954,7 +945,6 @@ class IdentifierImportService:
             return _batch_document_source_token_unavailable(raw_identifiers)
 
         concurrency = get_document_source_import_concurrency()
-        normalization_provider: DocumentSourceProvider | None = None
         try:
             normalization_provider = self._provider_factory()
         except (DocumentSourceConfigError, DocumentSourceError) as exc:
@@ -1015,9 +1005,11 @@ class IdentifierImportService:
                         duplicate_lock=duplicate_lock, stage_pdf=stage_pdf,
                     )
 
-            tasks = [asyncio.create_task(prepare(raw)) for raw in raw_identifiers]
+            tasks: list[asyncio.Task[IdentifierImportItemResult | _PreparedImport]] = []
             imported = 0
             try:
+                _require_provider_normalizer(normalization_provider)
+                tasks = [asyncio.create_task(prepare(raw)) for raw in raw_identifiers]
                 # Commit in input order: aliases and identical PDFs still belong
                 # to the first successful identifier, even if its download was last.
                 for task in tasks:
@@ -1041,7 +1033,8 @@ class IdentifierImportService:
                     if result.status == "imported":
                         imported += 1
             except BaseException as primary:
-                await drain_shielded(_cancel_preparations(tasks, primary))
+                if tasks:
+                    await drain_shielded(_cancel_preparations(tasks, primary))
                 raise
             finally:
                 await _close_provider(
@@ -1081,7 +1074,6 @@ class IdentifierImportService:
             return _batch_document_source_token_unavailable(raw_identifiers)
 
         results: list[IdentifierImportItemResult] = []
-        normalization_provider: DocumentSourceProvider | None = None
         try:
             normalization_provider = self._provider_factory()
         except (DocumentSourceConfigError, DocumentSourceError) as exc:
@@ -1104,6 +1096,7 @@ class IdentifierImportService:
                 error_count=len(raw_identifiers),
             )
         try:
+            _require_provider_normalizer(normalization_provider)
             for raw_identifier in raw_identifiers:
                 normalized = normalize_source_identifier(
                     raw_identifier,
