@@ -23,6 +23,7 @@ import openai
 from agents import FunctionTool, MaxTurnsExceeded, ModelBehaviorError, ModelRefusalError
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Request
 from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .auth import get_auth_dependency
@@ -135,7 +136,7 @@ from src.lib.agent_studio.catalog_service import (
     tool_requires_document,
 )
 from src.lib.prompts.assembly import build_agent_prompt_layers
-from src.lib.agent_studio.tool_policy_service import get_tool_policy_cache
+from src.lib.agent_studio.tool_policy_service import get_tool_policy_cache, require_registered_tool_policies
 from src.lib.agent_studio.tool_idea_service import (
     create_tool_idea_request,
     get_primary_project_id_for_user,
@@ -4580,18 +4581,27 @@ async def _process_suggestion_background(
     """Submit AI-assisted feedback through a forced Agents SDK tool call."""
 
     state = AgentStudioRunState(trace_id=uuid.uuid4().hex)
+    suggestion_name = SUGGESTION_TOOL["name"]
+
+    async def require_suggestion_policy() -> None:
+        try:
+            return await asyncio.to_thread(require_registered_tool_policies, (suggestion_name,))
+        except SQLAlchemyError:
+            failure = sanitized_runtime_error("Could not read the suggestion tool policy.")
+        raise failure
 
     async def execute_tool(
         tool_name: str,
         tool_input: dict[str, Any],
         call_id: str | None,
     ) -> ToolExecutionResult:
-        if tool_name != "submit_prompt_suggestion":
+        if tool_name != suggestion_name:
             result: dict[str, Any] = {
                 "success": False,
                 "error": "Only submit_prompt_suggestion is allowed in this run.",
             }
         else:
+            await require_suggestion_policy()
             result = await _handle_tool_call(
                 tool_name=tool_name,
                 tool_input=tool_input,
@@ -4607,6 +4617,7 @@ async def _process_suggestion_background(
         )
 
     try:
+        await require_suggestion_policy()
         execution = await run_forced_agent_studio_tool(
             instructions=studio_prompt.instructions,
             run_developer_context=studio_prompt.run_developer_context,
