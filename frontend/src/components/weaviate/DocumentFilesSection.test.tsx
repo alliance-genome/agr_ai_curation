@@ -4274,6 +4274,72 @@ describe('DocumentFilesSection (Library Remove)', () => {
     },
   )
 
+  it('still emits one viewer refresh if an in-flight recovery GET resolves after the 5-minute TTL', async () => {
+    const user = userEvent.setup()
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const viewerEvents: PDFViewerDocumentChangedDetail[] = []
+    const unsubscribeViewer = onPDFDocumentChanged((event) => viewerEvents.push(event.detail))
+    const baseNow = Date.now()
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow)
+    let paperFilesCalls = 0
+    let resolveRecovery!: (response: Response) => void
+
+    stubApi({
+      paperFiles: () => {
+        paperFilesCalls += 1
+        if (paperFilesCalls === 1) {
+          return jsonResponse(FOUR_FILES_PAYLOAD)
+        }
+        if (paperFilesCalls === 2) {
+          return jsonResponse({ detail: 'Temporarily unavailable' }, 503)
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRecovery = resolve
+        })
+      },
+      onRemovalCheck: () => jsonResponse(removalCheckFor('removable_plain')),
+      onRemoveFile: (fileId) =>
+        jsonResponse({
+          document_id: DOCUMENT_ID,
+          file_id: fileId,
+          removed: true,
+          cleanup_finished: true,
+          ready_file_count: 2,
+        }),
+    })
+
+    try {
+      renderSection({ providerLabel: PROVIDER, providerShortLabel: PROVIDER_SHORT }, client)
+
+      const removeButton = await screen.findByRole('button', { name: 'Remove Table_S1.xlsx' })
+      await waitFor(() => expect(removeButton).toBeEnabled())
+      await user.click(removeButton)
+      const dialog = await screen.findByRole('dialog', { name: 'Remove Table_S1.xlsx?' })
+      await user.click(within(dialog).getByRole('button', { name: 'Remove file' }))
+
+      await waitFor(() => expect(paperFilesCalls).toBe(3))
+
+      // Advance clock past PAPER_SOURCE_FILES_STALE_MS while recovery GET #3 is still in flight.
+      dateNowSpy.mockReturnValue(baseNow + PAPER_SOURCE_FILES_STALE_MS + 1)
+      expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(true)
+
+      resolveRecovery(jsonResponse(THREE_FILES_AFTER_REMOVAL))
+
+      await waitFor(() => {
+        expect(viewerEvents).toHaveLength(1)
+        expect(hasTrackedViewerRefreshGeneration(DOCUMENT_ID)).toBe(false)
+      })
+      expect(viewerEvents[0]!.files.map((file) => file.file_id)).toEqual([
+        MAIN_FILE_ID,
+        PDF_SUPPLEMENT_FILE_ID,
+      ])
+      expect(hasPendingViewerRefresh(DOCUMENT_ID)).toBe(false)
+    } finally {
+      dateNowSpy.mockRestore()
+      unsubscribeViewer()
+    }
+  })
+
   it('clears a stale completed "Adding files" summary after a subsequent file removal succeeds', async () => {
     const user = userEvent.setup()
     let paperFilesCalls = 0

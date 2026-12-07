@@ -240,6 +240,9 @@ function pruneStalePending404Refreshes(now = Date.now()): void {
 
 function pruneStalePendingViewerRefreshes(now = Date.now()): void {
   for (const [docId, entry] of pendingViewerRefreshByDocument.entries()) {
+    if (activeViewerRecoveryByDocument.get(docId)?.generation === entry.generation) {
+      continue
+    }
     if (now - entry.recordedAt > PAPER_SOURCE_FILES_STALE_MS) {
       pendingViewerRefreshByDocument.delete(docId)
       pruneViewerRefreshGenerationIfIdle(docId)
