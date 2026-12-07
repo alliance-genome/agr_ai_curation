@@ -3,6 +3,15 @@ import type { BatchListResponse, BatchLookupResponse, BatchSummary, BatchTermina
 import { getEnvVar } from '../../utils/env';
 import { buildPdfTerminalNotification, type PdfTerminalNotificationJob } from '../documents/pdfTerminalNotifications';
 import { PDF_JOB_LIMIT, PDF_JOB_WINDOW_DAYS } from '../documents/documentIntakeConfig';
+import {
+  autoResumePausedSupplementJobs,
+  markVisibleTabReturn,
+} from '../documents/pausedSupplementAutoResume';
+import { isPausedSupplementWaitJob } from '../documents/supplementProgress';
+
+type GlobalPolledPdfJob = PdfTerminalNotificationJob & {
+  updated_at?: string | null;
+};
 
 export interface BatchCounts { running_count: number; pending_documents: number }
 export const BatchCountsContext = createContext<BatchCounts | null>(null);
@@ -40,6 +49,8 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     const controllers = new Set<AbortController>();
     const busy = new Set<string>();
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    const resumeController = new AbortController();
+    let latestPausedJobs: GlobalPolledPdfJob[] = [];
 
     const flush = () => {
       if (!valid() || !visible()) return;
@@ -138,12 +149,23 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
       }
       if (current.current.pathname.replace(/\/+$/, '') !== '/weaviate/add-literature') {
         const query = new URLSearchParams({ window_days: String(PDF_JOB_WINDOW_DAYS), limit: String(PDF_JOB_LIMIT), offset: '0' });
-        task<{ jobs: PdfTerminalNotificationJob[] }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
+        task<{ jobs: GlobalPolledPdfJob[] }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
+          const pausedJobs: GlobalPolledPdfJob[] = [];
           for (const job of data.jobs) {
+            if (isPausedSupplementWaitJob(job)) {
+              pausedJobs.push(job);
+            }
             const notification = buildPdfTerminalNotification(job);
             if (!notification || pdfSeen.has(notification.key)) continue;
             pdfSeen.add(notification.key);
             if (pdfSeeded) pending.push({ kind: 'pdf', notification });
+          }
+          latestPausedJobs = pausedJobs;
+          if (pausedJobs.length > 0) {
+            autoResumePausedSupplementJobs(pausedJobs, {
+              userId,
+              signal: resumeController.signal,
+            });
           }
           pdfSeeded = true;
           flush();
@@ -155,16 +177,32 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     let resume: ReturnType<typeof setTimeout> | undefined;
     const wake = () => {
       clearTimeout(resume);
-      if (visible()) resume = setTimeout(tick, 0);
+      if (visible()) {
+        markVisibleTabReturn();
+        resume = setTimeout(tick, 0);
+      }
+    };
+    const onFocus = () => {
+      if (!valid() || !visible()) return;
+      markVisibleTabReturn();
+      if (latestPausedJobs.length > 0) {
+        autoResumePausedSupplementJobs(latestPausedJobs, {
+          userId,
+          signal: resumeController.signal,
+        });
+      }
     };
     wake();
     const interval = setInterval(tick, intervalMs);
     document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', onFocus);
     return () => {
       alive = false;
       clearInterval(interval);
       clearTimeout(resume);
       document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', onFocus);
+      resumeController.abort();
       for (const timer of timers) clearTimeout(timer);
       for (const controller of controllers) controller.abort();
     };

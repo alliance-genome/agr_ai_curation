@@ -77,4 +77,23 @@ describe('PDF progress runtime configuration', () => {
     window.__APP_RUNTIME_CONFIG__ = { [key]: '-1' };
     await expect(import('./documentIntakeConfig')).rejects.toThrow(`${key} must be a positive integer.`);
   });
+
+  it('reads supplement auto-resume operational limits with defaults and positive overrides', async () => {
+    const config = await import('./documentIntakeConfig');
+    expect(config.getSupplementResumeRetryInitialMs()).toBe(15000);
+    expect(config.getSupplementResumeRetryMaxMs()).toBe(300000);
+    expect(config.getSupplementResumeLeaseMs()).toBe(15000);
+
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '2500');
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_MAX_MS', '45000');
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_LEASE_MS', '8000');
+    expect(config.getSupplementResumeRetryInitialMs()).toBe(2500);
+    expect(config.getSupplementResumeRetryMaxMs()).toBe(45000);
+    expect(config.getSupplementResumeLeaseMs()).toBe(8000);
+
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '0');
+    expect(() => config.getSupplementResumeRetryInitialMs()).toThrow(
+      'VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS must be a positive integer.',
+    );
+  });
 });

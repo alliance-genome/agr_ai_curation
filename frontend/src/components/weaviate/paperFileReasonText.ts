@@ -203,7 +203,9 @@ export function sourceFileStatusText(file: PaperSourceListedFile, provider: stri
     return UNRECOGNIZED_FILE_TEXT
   }
   if (file.tickable) {
-    // Only a supplement with converted text is ever tickable (checked when parsed).
+    if (file.status === 'no_converted_text') {
+      return unconvertedLibrarySupplementText(provider)
+    }
     return ADDABLE_TEXT(provider)
   }
   if (file.not_tickable_reason === 'check_not_passed') {
@@ -223,6 +225,15 @@ export function sourceFileStatusText(file: PaperSourceListedFile, provider: stri
 
 /** Approved post-main label for a converted supplement still waiting in `queued` state. */
 export const QUEUED_AFTER_MAIN_READY_TEXT = 'Waiting to be added'
+
+/** Curator-facing chip label for a paused durable supplement wait job. */
+export const PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL = 'Paused'
+
+/** Curator-facing status copy for a paused durable supplement wait job. */
+export const PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT = 'Paused — open AI Curation to continue'
+
+/** Action button on a terminal job card with left-out supplements to open the paper's Files panel. */
+export const RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT = 'Retry / Add in Library'
 
 export interface SupplementStateTextOptions extends SupplementProviderLabelOptions {
   /** True once the main paper is ready (post-main `queued` entries show "Waiting to be added"). */
@@ -416,6 +427,21 @@ export const ADD_LITERATURE_TEXT = {
 /** N3: description for an unconverted supplement that can be ticked before import. */
 export function unconvertedTickableSupplementText(provider: string): string {
   return `Not converted by ${provider} yet. If you choose it, the import asks ${provider} to convert it; the main paper does not wait for it.`
+}
+
+/** Description for an unconverted supplement that can be ticked in the Library Files panel. */
+export function unconvertedLibrarySupplementText(provider: string): string {
+  return `Not converted by ${provider} yet. If you add it, AI Curation asks ${provider} to convert it.`
+}
+
+/** Explicit retry button label in the Library Files panel when left-out supplements can be retried. */
+export function retryLeftOutFilesButtonText(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) {
+    return 'Retry'
+  }
+  return count === 1
+    ? 'Retry 1 file'
+    : `Retry ${count.toLocaleString('en-US')} files`
 }
 
 /** N4: Import button label when one or more supplements are selected. */

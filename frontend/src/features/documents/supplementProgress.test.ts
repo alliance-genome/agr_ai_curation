@@ -10,10 +10,14 @@ import {
   ADDING_SUPPLEMENTS_STAGE,
   DocumentFileRemovalContractError,
   WAITING_FOR_SUPPLEMENTS_STAGE,
+  getJobPauseReason,
   getJobSupplementProgress,
+  hasLeftOutSupplements,
   hasWaitingSupplements,
   isKnownSupplementOutcomeReasonCode,
+  isPausedSupplementWaitJob,
   isPostMainSupplementPhase,
+  isSupplementFileJob,
   isValidIsoTimestampWithTz,
   parseDocumentFileRemovalCheckResponse,
   parseDocumentFileRemovalResponse,
@@ -190,6 +194,37 @@ describe('supplementProgress parser (interface I1)', () => {
       ],
     })
     expect(hasWaitingSupplements(parsed)).toBe(false)
+    expect(hasLeftOutSupplements(parsed)).toBe(true)
+  })
+
+  it('classifies paused supplement wait jobs and pause_reason values cleanly', () => {
+    const authPaused = {
+      status: 'paused',
+      metadata: { job_kind: 'supplement_wait', pause_reason: 'auth_expired' },
+    }
+    const restartPaused = {
+      status: 'paused',
+      metadata: { job_kind: 'supplement_add', pause_reason: 'backend_restart' },
+    }
+    const runningWait = {
+      status: 'running',
+      metadata: { job_kind: 'supplement_wait' },
+    }
+    const nonSupplementPaused = {
+      status: 'paused',
+      metadata: { pause_reason: 'unknown_reason' },
+    }
+
+    expect(isSupplementFileJob(authPaused)).toBe(true)
+    expect(isSupplementFileJob(restartPaused)).toBe(true)
+    expect(isSupplementFileJob(nonSupplementPaused)).toBe(false)
+    expect(isPausedSupplementWaitJob(authPaused)).toBe(true)
+    expect(isPausedSupplementWaitJob(restartPaused)).toBe(true)
+    expect(isPausedSupplementWaitJob(runningWait)).toBe(false)
+    expect(isPausedSupplementWaitJob(nonSupplementPaused)).toBe(false)
+    expect(getJobPauseReason(authPaused)).toBe('auth_expired')
+    expect(getJobPauseReason(restartPaused)).toBe('backend_restart')
+    expect(getJobPauseReason(nonSupplementPaused)).toBeNull()
   })
 
   it('validates supplement_wait_ends_at strictly as an ISO-8601 timestamp with timezone', () => {

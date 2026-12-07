@@ -25,16 +25,24 @@ import { isSupplementAddJob } from '@/features/documents/pdfTerminalNotification
 import {
   WAITING_FOR_SUPPLEMENTS_STAGE,
   getJobSupplementProgress,
+  hasLeftOutSupplements,
+  isSupplementFileJob,
 } from '@/features/documents/supplementProgress';
 import { useLoadDocumentForChat } from '@/features/documents/useLoadDocumentForChat';
-import type { PdfProcessingJob } from '../../services/weaviate';
-import { LIBRARY_ADD_TEXT } from './paperFileReasonText';
+import { isActivePdfJobStatus, type PdfProcessingJob } from '../../services/weaviate';
+import {
+  LIBRARY_ADD_TEXT,
+  PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL,
+  PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT,
+  RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT,
+} from './paperFileReasonText';
 import SupplementFilesList from './SupplementFilesList';
 
 export interface PdfJobsPanelProps {
   jobs: PdfProcessingJob[];
   loading?: boolean;
   onCancelJob?: (jobId: string) => Promise<void>;
+  onOpenPaperFiles?: (documentId: string) => void;
   /** Configured provider short label for job/supplement copy (e.g. from `providerMetadata.shortLabel`). */
   providerShortLabel?: string | null;
   /** Configured provider display label fallback (e.g. from `providerMetadata.displayLabel`). */
@@ -45,6 +53,7 @@ const statusColor = (status: PdfProcessingJob['status']): 'default' | 'primary' 
   switch (status) {
     case 'running':
       return 'primary';
+    case 'paused':
     case 'cancel_requested':
       return 'warning';
     case 'completed':
@@ -60,6 +69,8 @@ const statusColor = (status: PdfProcessingJob['status']): 'default' | 'primary' 
 
 const labelForStatus = (status: PdfProcessingJob['status']): string => {
   switch (status) {
+    case 'paused':
+      return PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL;
     case 'cancel_requested':
       return 'Cancel Requested';
     case 'cancelled':
@@ -76,11 +87,11 @@ const labelForStatus = (status: PdfProcessingJob['status']): string => {
 };
 
 const isActiveJob = (job: PdfProcessingJob): boolean => {
-  return job.status === 'pending' || job.status === 'running' || job.status === 'cancel_requested';
+  return isActivePdfJobStatus(job.status);
 };
 
 const canCancel = (job: PdfProcessingJob): boolean => {
-  return job.status === 'pending' || job.status === 'running';
+  return job.status === 'pending' || job.status === 'running' || job.status === 'paused';
 };
 
 const canDismiss = (job: PdfProcessingJob): boolean => {
@@ -92,6 +103,19 @@ const canDismiss = (job: PdfProcessingJob): boolean => {
 // Load for chat and Review & Curate.
 const canOpenDocument = (job: PdfProcessingJob): boolean => {
   return job.status === 'completed' && Boolean(job.document_id);
+};
+
+const canRetryOrAddSupplementsInLibrary = (
+  job: PdfProcessingJob,
+  hasLeftOut: boolean,
+): boolean => {
+  if (!job.document_id || !hasLeftOut) {
+    return false;
+  }
+  if (job.status === 'completed') {
+    return true;
+  }
+  return isSupplementFileJob(job) && (job.status === 'failed' || job.status === 'cancelled');
 };
 
 const conversionSummary = (
@@ -126,6 +150,7 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
   jobs,
   loading = false,
   onCancelJob,
+  onOpenPaperFiles,
   providerShortLabel,
   providerLabel,
 }) => {
@@ -264,13 +289,16 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
         >
           {pagedJobs.map((job) => {
             const progress = Math.max(0, Math.min(100, job.progress_percentage ?? 0));
-            const message = job.error_message || job.message || 'Processing...';
+            const isPaused = job.status === 'paused';
+            const message = isPaused
+              ? PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT
+              : (job.error_message || job.message || 'Processing...');
             const updatedLabel = job.updated_at ? new Date(job.updated_at).toLocaleString() : 'unknown';
             const providerConversionSummary = conversionSummary(job, configuredProviderName);
             const rawSupplementProgress = getJobSupplementProgress(job);
             const isSupplementAdd = isSupplementAddJob(job);
             const isActivelyWaitingForSupplements =
-              canCancel(job)
+              (job.status === 'pending' || job.status === 'running')
               && !job.cancel_requested
               && job.current_stage === WAITING_FOR_SUPPLEMENTS_STAGE;
             const supplementProgress = rawSupplementProgress
@@ -278,6 +306,10 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
                 ? rawSupplementProgress
                 : { ...rawSupplementProgress, supplement_wait_ends_at: null })
               : null;
+            const showOpenDocumentActions = canOpenDocument(job);
+            const showRetryOrAddInLibrary = Boolean(
+              onOpenPaperFiles && canRetryOrAddSupplementsInLibrary(job, hasLeftOutSupplements(supplementProgress)),
+            );
 
             return (
               <Box key={job.job_id} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1.5 }}>
@@ -356,6 +388,7 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
                 <LinearProgress
                   variant="determinate"
                   value={progress}
+                  color={isPaused ? 'warning' : 'primary'}
                   sx={{ mt: 1, height: 6, borderRadius: 3 }}
                 />
                 <Typography
@@ -394,23 +427,37 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
                 }}>
                   Updated: {updatedLabel}
                 </Typography>
-                {canOpenDocument(job) && (
+                {(showOpenDocumentActions || showRetryOrAddInLibrary) && (
                   <Stack direction="row" spacing={1} sx={{ mt: 1, flexWrap: 'wrap', rowGap: 1 }}>
-                    <Button
-                      size="small"
-                      variant="outlined"
-                      color="success"
-                      startIcon={<FileOpen fontSize="small" />}
-                      onClick={() => loadDocumentForChat({ id: job.document_id, filename: job.filename })}
-                    >
-                      Load for chat
-                    </Button>
-                    <PreparedReviewAndCurateButton
-                      documentId={job.document_id}
-                      label="Load for curation"
-                      variant="outlined"
-                      size="small"
-                    />
+                    {showOpenDocumentActions && (
+                      <>
+                        <Button
+                          size="small"
+                          variant="outlined"
+                          color="success"
+                          startIcon={<FileOpen fontSize="small" />}
+                          onClick={() => loadDocumentForChat({ id: job.document_id, filename: job.filename })}
+                        >
+                          Load for chat
+                        </Button>
+                        <PreparedReviewAndCurateButton
+                          documentId={job.document_id}
+                          label="Load for curation"
+                          variant="outlined"
+                          size="small"
+                        />
+                      </>
+                    )}
+                    {showRetryOrAddInLibrary && onOpenPaperFiles && (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        color="primary"
+                        onClick={() => onOpenPaperFiles(job.document_id)}
+                      >
+                        {RETRY_OR_ADD_IN_LIBRARY_BUTTON_TEXT}
+                      </Button>
+                    )}
                   </Stack>
                 )}
               </Box>

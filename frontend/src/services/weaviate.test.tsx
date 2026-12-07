@@ -30,6 +30,7 @@ import {
   isActivePdfJobStatus,
   removeDocumentFile,
   resolveSourceIdentifiers,
+  resumePdfJob,
   SourceIdentifierImportError,
   useDocument,
   useDocumentChunks,
@@ -410,9 +411,10 @@ describe('weaviate service', () => {
     });
 
     it('paginates across all active jobs in fetchActivePdfJobsForDocument, preserves ApiHttpError status on fetchPdfJob, and forwards AbortSignal', async () => {
-      expect(ACTIVE_PDF_JOB_STATUSES).toEqual(['pending', 'running', 'cancel_requested']);
+      expect(ACTIVE_PDF_JOB_STATUSES).toEqual(['pending', 'running', 'paused', 'cancel_requested']);
       expect(isActivePdfJobStatus('pending')).toBe(true);
       expect(isActivePdfJobStatus('running')).toBe(true);
+      expect(isActivePdfJobStatus('paused')).toBe(true);
       expect(isActivePdfJobStatus('cancel_requested')).toBe(true);
       expect(isActivePdfJobStatus('completed')).toBe(false);
       expect(isActivePdfJobStatus('failed')).toBe(false);
@@ -460,12 +462,12 @@ describe('weaviate service', () => {
       expect(activeForDocA).toEqual([targetJobOnPage2]);
       expect(mockFetch).toHaveBeenNthCalledWith(
         1,
-        '/api/weaviate/pdf-jobs?status=pending&status=running&status=cancel_requested&document_id=doc-a&limit=1',
+        '/api/weaviate/pdf-jobs?status=pending&status=running&status=paused&status=cancel_requested&document_id=doc-a&limit=1',
         expect.objectContaining({ signal: controller.signal }),
       );
       expect(mockFetch).toHaveBeenNthCalledWith(
         2,
-        '/api/weaviate/pdf-jobs?status=pending&status=running&status=cancel_requested&document_id=doc-a&limit=1&offset=1',
+        '/api/weaviate/pdf-jobs?status=pending&status=running&status=paused&status=cancel_requested&document_id=doc-a&limit=1&offset=1',
         expect.objectContaining({ signal: controller.signal }),
       );
 
@@ -486,6 +488,66 @@ describe('weaviate service', () => {
       }
       expect(caught).toBeInstanceOf(ApiHttpError);
       expect((caught as ApiHttpError).httpStatus).toBe(404);
+
+      // resumePdfJob calls POST /resume and maps status outcomes without redirecting on 401.
+      const resumedSnapshot = {
+        ...otherJob,
+        job_id: 'job-paused-1',
+        status: 'pending' as const,
+        message: 'Resuming supplement wait',
+      };
+      mockFetch
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => resumedSnapshot })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 401,
+          json: async () => ({ detail: 'Sign in to resume this supplement wait.' }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 409,
+          json: async () => ({ detail: 'The supplement wait has expired.' }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          json: async () => ({ detail: 'PDF job not found' }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          json: async () => ({ detail: { error: 'document_source_import_disabled' } }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 502,
+          json: async () => ({ detail: 'Bad gateway' }),
+        });
+
+      const originalHref = window.location.href;
+      expect(await resumePdfJob('job-paused-1')).toEqual({ kind: 'resumed', job: resumedSnapshot });
+      expect(await resumePdfJob('job-paused-1')).toEqual({
+        kind: 'unauthorized',
+        message: 'Sign in to resume this supplement wait.',
+      });
+      expect(window.location.href).toBe(originalHref);
+      expect(await resumePdfJob('job-paused-1')).toEqual({
+        kind: 'conflict',
+        message: 'The supplement wait has expired.',
+      });
+      expect(await resumePdfJob('job-paused-1')).toEqual({
+        kind: 'not_found',
+        message: 'PDF job not found',
+      });
+      expect(await resumePdfJob('job-paused-1')).toEqual({
+        kind: 'import_disabled',
+        message: 'HTTP 503',
+      });
+      expect(await resumePdfJob('job-paused-1')).toEqual({
+        kind: 'transient_error',
+        status: 502,
+        message: 'Bad gateway',
+      });
 
       // fetchPdfJobs forwards document_id and preserves the server payload's total.
       mockFetch.mockResolvedValueOnce({

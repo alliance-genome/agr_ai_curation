@@ -60,6 +60,11 @@ import {
   PDF_JOB_WINDOW_DAYS,
 } from '@/features/documents/documentIntakeConfig';
 import { buildPdfTerminalNotification } from '@/features/documents/pdfTerminalNotifications';
+import {
+  autoResumePausedSupplementJobs,
+  markVisibleTabReturn,
+  subscribePausedSupplementResumeEvents,
+} from '@/features/documents/pausedSupplementAutoResume';
 import { emitGlobalToast } from '@/lib/globalNotifications';
 import PdfJobsPanel from '../../components/weaviate/PdfJobsPanel';
 import {
@@ -564,6 +569,8 @@ const AddLiteraturePage: React.FC = () => {
   const listingRequestVersionRef = React.useRef<Record<string, number>>({});
   const jobsEventSourceRef = React.useRef<EventSource | null>(null);
   const jobsPollingRef = React.useRef<number | null>(null);
+  const latestJobsRef = React.useRef<PdfProcessingJob[]>([]);
+  const resumeAbortControllerRef = React.useRef<AbortController | null>(null);
   const seenTerminalNotificationsRef = React.useRef<Set<string>>(new Set());
   const seededTerminalNotificationsRef = React.useRef(false);
   const isWorking = pendingAction !== null;
@@ -867,8 +874,26 @@ const AddLiteraturePage: React.FC = () => {
 
   const applyJobsUpdate = React.useCallback(
     (nextJobs: PdfProcessingJob[]) => {
+      latestJobsRef.current = nextJobs;
       setJobs((previousJobs) => (areJobsEquivalent(previousJobs, nextJobs) ? previousJobs : nextJobs));
       notifyTerminalJobTransitions(nextJobs);
+    },
+    [notifyTerminalJobTransitions],
+  );
+
+  const replaceSingleJob = React.useCallback(
+    (updatedJob: PdfProcessingJob) => {
+      setJobs((previousJobs) => {
+        const index = previousJobs.findIndex((candidate) => candidate.job_id === updatedJob.job_id);
+        if (index === -1) {
+          return previousJobs;
+        }
+        const nextJobs = previousJobs.slice();
+        nextJobs[index] = updatedJob;
+        latestJobsRef.current = nextJobs;
+        return areJobsEquivalent(previousJobs, nextJobs) ? previousJobs : nextJobs;
+      });
+      notifyTerminalJobTransitions([updatedJob]);
     },
     [notifyTerminalJobTransitions],
   );
@@ -893,6 +918,57 @@ const AddLiteraturePage: React.FC = () => {
       }
     }
   }, [applyJobsUpdate]);
+
+  const triggerPausedAutoResume = React.useCallback(
+    (candidateJobs: PdfProcessingJob[]) => {
+      autoResumePausedSupplementJobs(candidateJobs, {
+        signal: resumeAbortControllerRef.current?.signal,
+        onResumed: replaceSingleJob,
+        onConflict: () => {
+          void refreshJobs(true);
+        },
+      });
+    },
+    [refreshJobs, replaceSingleJob],
+  );
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    resumeAbortControllerRef.current = controller;
+    const unsubscribe = subscribePausedSupplementResumeEvents((event) => {
+      if (event.type === 'resumed') {
+        replaceSingleJob(event.job);
+      } else {
+        void refreshJobs(true);
+      }
+    });
+    const handleReturnToVisibleTab = () => {
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+      markVisibleTabReturn();
+      if (latestJobsRef.current.length > 0) {
+        triggerPausedAutoResume(latestJobsRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', handleReturnToVisibleTab);
+    window.addEventListener('focus', handleReturnToVisibleTab);
+    return () => {
+      controller.abort();
+      if (resumeAbortControllerRef.current === controller) {
+        resumeAbortControllerRef.current = null;
+      }
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleReturnToVisibleTab);
+      window.removeEventListener('focus', handleReturnToVisibleTab);
+    };
+  }, [refreshJobs, replaceSingleJob, triggerPausedAutoResume]);
+
+  React.useEffect(() => {
+    if (jobs.length > 0) {
+      triggerPausedAutoResume(jobs);
+    }
+  }, [jobs, triggerPausedAutoResume]);
 
   React.useEffect(() => {
     const startJobsPolling = () => {
@@ -953,6 +1029,9 @@ const AddLiteraturePage: React.FC = () => {
   const handleCancelJob = React.useCallback(async (jobId: string) => {
     try {
       const response = await cancelPdfJob(jobId);
+      if (response.job) {
+        replaceSingleJob(response.job);
+      }
       emitGlobalToast({ message: response.message, severity: 'info' });
       await refreshJobs(true);
     } catch (error) {
@@ -962,7 +1041,14 @@ const AddLiteraturePage: React.FC = () => {
         severity: 'error',
       });
     }
-  }, [refreshJobs]);
+  }, [refreshJobs, replaceSingleJob]);
+
+  const handleOpenPaperFiles = React.useCallback(
+    (documentId: string) => {
+      navigate(`${libraryDocumentPath(documentId)}?section=files`);
+    },
+    [navigate],
+  );
 
   const handleResolve = React.useCallback(() => {
     const requestVersion = intakeGenerationRef.current + 1;
@@ -1740,6 +1826,7 @@ const AddLiteraturePage: React.FC = () => {
             jobs={jobs}
             loading={jobsLoading}
             onCancelJob={handleCancelJob}
+            onOpenPaperFiles={handleOpenPaperFiles}
             providerShortLabel={providerPresentation?.shortLabel}
             providerLabel={providerPresentation?.displayLabel}
           />

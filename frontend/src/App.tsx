@@ -38,6 +38,10 @@ import { POPUP_CHANGELOG_ENTRY } from './content/changelog'
 import ChangelogDialog from './components/ChangelogDialog'
 import { BatchCountsContext, useGlobalPolling } from './features/notifications/useGlobalPolling'
 import {
+  resetPausedSupplementAutoResumeState,
+  subscribePausedSupplementResumeEvents,
+} from './features/documents/pausedSupplementAutoResume'
+import {
   CHAT_RUN_TERMINAL_EVENT,
   type ChatRunTerminalEventDetail,
 } from './hooks/useChatStream'
@@ -541,9 +545,24 @@ export function AppContent() {
 
     if (lastAuthenticatedUserIdRef.current !== currentUserId) {
       queryClient.clear()
+      resetPausedSupplementAutoResumeState()
     }
 
     lastAuthenticatedUserIdRef.current = currentUserId
+  }, [isAuthenticated, user?.uid])
+
+  useEffect(() => {
+    if (!isAuthenticated || !user?.uid) {
+      return
+    }
+    return subscribePausedSupplementResumeEvents((event) => {
+      void queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] })
+      if (event.type === 'resumed' && event.job.document_id) {
+        void queryClient.invalidateQueries({ queryKey: ['paper-active-jobs', event.job.document_id] })
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ['paper-active-jobs'] })
+      }
+    })
   }, [isAuthenticated, user?.uid])
 
   React.useLayoutEffect(() => {

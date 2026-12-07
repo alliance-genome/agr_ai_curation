@@ -30,6 +30,7 @@ import supplementAddMetadataFixture from '@/test/fixtures/supplements/supplement
 import supplementWaitMetadataFixture from '@/test/fixtures/supplements/supplement_wait_metadata.json'
 
 import DocumentDownloadDialog from './DocumentDownloadDialog'
+import { resetPausedSupplementAutoResumeState } from '@/features/documents/pausedSupplementAutoResume'
 import DocumentFilesSection, {
   PAPER_SOURCE_FILES_STALE_MS,
   clearPendingAddJobIds,
@@ -140,6 +141,8 @@ interface StubApiOptions {
   sourceProvider?: Record<string, unknown>
   onAddFiles?: (body: unknown, init?: RequestInit, url?: string) => Response | Promise<Response>
   onFetchJob?: (jobId: string, init?: RequestInit) => Response | Promise<Response>
+  onCancelJob?: (jobId: string, init?: RequestInit) => Response | Promise<Response>
+  onResumeJob?: (jobId: string, init?: RequestInit) => Response | Promise<Response>
   onRemovalCheck?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
   onRemoveFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
   onDownloadFile?: (fileId: string, init?: RequestInit, url?: string) => Response | Promise<Response>
@@ -191,6 +194,20 @@ function stubApi(options: StubApiOptions = {}) {
       }
       const jobId = decodeURIComponent(url.slice('/api/weaviate/pdf-jobs/'.length))
       return await options.onFetchJob(jobId, init)
+    }
+    const cancelJobMatch = /^\/api\/weaviate\/pdf-jobs\/([^/]+)\/cancel$/.exec(url)
+    if (cancelJobMatch && method === 'POST') {
+      if (!options.onCancelJob) {
+        throw new Error(`Unexpected job cancel without handler: ${url}`)
+      }
+      return await options.onCancelJob(decodeURIComponent(cancelJobMatch[1]!), init)
+    }
+    const resumeJobMatch = /^\/api\/weaviate\/pdf-jobs\/([^/]+)\/resume$/.exec(url)
+    if (resumeJobMatch && method === 'POST') {
+      if (!options.onResumeJob) {
+        throw new Error(`Unexpected job resume without handler: ${url}`)
+      }
+      return await options.onResumeJob(decodeURIComponent(resumeJobMatch[1]!), init)
     }
     const removalCheckMatch = /^\/api\/weaviate\/documents\/[^/]+\/files\/([^/]+)\/removal-check$/.exec(url)
     if (removalCheckMatch && method === 'GET') {
@@ -5542,6 +5559,255 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
     })
+  })
+
+  it('shows Paused status with instant Cancel in Library Files and unlocks Add/Upload immediately upon cancellation', async () => {
+    localStorage.clear()
+    resetPausedSupplementAutoResumeState()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+
+    const pausedJob = makeJob({
+      job_id: 'job-lib-paused-1',
+      status: 'paused',
+      current_stage: 'waiting_for_supplements',
+      message: 'Sign in to resume waiting for supplements.',
+      metadata: {
+        job_kind: 'supplement_wait',
+        pause_reason: 'auth_expired',
+        supplement_wait_ends_at: '2026-12-07T15:30:00Z',
+        supplements: [
+          {
+            provider_file_id: '20',
+            display_name: 'Table_S1.xlsx',
+            state: 'waiting',
+            reason_code: null,
+          },
+        ],
+      },
+    })
+    const cancelledJob = makeJob({
+      ...pausedJob,
+      status: 'cancelled',
+      current_stage: 'cancelled',
+      cancel_requested: true,
+      message: 'Processing cancelled by user request',
+      metadata: {
+        job_kind: 'supplement_wait',
+        supplements: [
+          {
+            provider_file_id: '20',
+            display_name: 'Table_S1.xlsx',
+            state: 'left_out',
+            reason_code: 'import_cancelled',
+          },
+        ],
+      },
+      completed_at: '2026-12-07T11:05:00Z',
+    })
+
+    let cancelled = false
+    const onCancelJob = vi.fn(() => {
+      cancelled = true
+      return jsonResponse({
+        success: true,
+        message: 'Import cancelled. It had already stopped running, so it was ended now.',
+        job: cancelledJob,
+      })
+    })
+    const onResumeJob = vi.fn(() => jsonResponse(pausedJob))
+
+    stubApi({
+      activeJobs: () =>
+        jsonResponse({ jobs: cancelled ? [] : [pausedJob], total: cancelled ? 0 : 1, limit: 50, offset: 0 }),
+      onCancelJob,
+      onResumeJob,
+    })
+
+    renderSection({ providerLabel: 'ABC Literature', providerShortLabel: 'ABC', pollIntervalMs: 15 })
+
+    expect(await screen.findByText('Paused — open AI Curation to continue')).toBeInTheDocument()
+    expect(screen.getByText('Paused')).toBeInTheDocument()
+    expect(screen.queryByText(/still running/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/has until/)).not.toBeInTheDocument()
+    expect(onResumeJob).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Upload file' })).toBeDisabled()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(onCancelJob).toHaveBeenCalledWith('job-lib-paused-1', expect.anything())
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Add files' })).toBeDisabled()
+      expect(screen.getByRole('checkbox', { name: 'Made_up_S20' })).toBeEnabled()
+    })
+
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    resetPausedSupplementAutoResumeState()
+  })
+
+  it('auto-resumes a paused wait on visible tab and offers explicit Retry when read-only resume leaves a file unconverted or failed', async () => {
+    localStorage.clear()
+    resetPausedSupplementAutoResumeState()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+
+    const pausedJob = makeJob({
+      job_id: 'job-lib-resume-retry-1',
+      status: 'paused',
+      current_stage: 'waiting_for_supplements',
+      message: 'Supplement wait interrupted. Resume to check conversion status.',
+      metadata: {
+        job_kind: 'supplement_add',
+        pause_reason: 'backend_restart',
+        supplements: [
+          {
+            provider_file_id: 'supp-retry-1',
+            display_name: 'Retryable_S1.pdf',
+            state: 'waiting',
+            reason_code: null,
+          },
+        ],
+      },
+    })
+    const resumedJob = makeJob({
+      ...pausedJob,
+      status: 'pending',
+      message: 'Resuming supplement wait',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'supp-retry-1',
+            display_name: 'Retryable_S1.pdf',
+            state: 'waiting',
+            reason_code: null,
+          },
+        ],
+      },
+      updated_at: '2026-12-07T11:01:00Z',
+    })
+    const completedFailedConversionJob = makeJob({
+      ...pausedJob,
+      status: 'completed',
+      current_stage: 'completed',
+      progress_percentage: 100,
+      message: 'Supplements finished',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'supp-retry-1',
+            display_name: 'Retryable_S1.pdf',
+            state: 'left_out',
+            reason_code: 'provider_conversion_failed',
+          },
+        ],
+      },
+      completed_at: '2026-12-07T11:02:00Z',
+    })
+    const explicitRetryJob = makeJob({
+      job_id: 'job-explicit-retry-2',
+      status: 'completed',
+      current_stage: 'completed',
+      progress_percentage: 100,
+      message: 'Supplements finished',
+      metadata: {
+        job_kind: 'supplement_add',
+        supplements: [
+          {
+            provider_file_id: 'supp-retry-1',
+            display_name: 'Retryable_S1.pdf',
+            state: 'added',
+            file_id: 'file-retry-1',
+          },
+        ],
+      },
+      completed_at: '2026-12-07T11:03:00Z',
+    })
+
+    const unconvertedTickableListing = {
+      files: [
+        {
+          provider_file_id: 'supp-retry-1',
+          display_name: 'Retryable_S1.pdf',
+          file_role: 'supplement',
+          md5: 'a'.repeat(32),
+          converted_md5: null,
+          category: 'convertible',
+          status: 'no_converted_text',
+          in_this_paper: false,
+          tickable: true,
+          not_tickable_reason: null,
+          last_provider_observation: {
+            code: 'provider_conversion_failed',
+            observed_at: '2026-12-07T11:02:00Z',
+          },
+          check: {
+            status: 'not_checked',
+            reason: null,
+            measured_value: null,
+            limit_value: null,
+            few_characters_count: null,
+          },
+        },
+      ],
+      not_shown_count: 0,
+      duplicate_copies_count: 0,
+    }
+
+    let phase: 'paused' | 'resumed' | 'done' = 'paused'
+    const onResumeJob = vi.fn(() => {
+      phase = 'resumed'
+      return jsonResponse(resumedJob)
+    })
+    const onAddFiles = vi.fn(() => jsonResponse(explicitRetryJob, 202))
+
+    stubApi({
+      listing: { status: 200, payload: unconvertedTickableListing },
+      activeJobs: () =>
+        jsonResponse({
+          jobs: phase === 'done' ? [] : [phase === 'paused' ? pausedJob : resumedJob],
+          total: phase === 'done' ? 0 : 1,
+          limit: 50,
+          offset: 0,
+        }),
+      onResumeJob,
+      onFetchJob: () => {
+        phase = 'done'
+        return jsonResponse(completedFailedConversionJob)
+      },
+      onAddFiles,
+    })
+
+    renderSection({ providerLabel: 'ABC Literature', providerShortLabel: 'ABC', pollIntervalMs: 15 })
+
+    // Auto-resume runs read-only, then polling finishes with clear failure text and NO automatic POST /files.
+    expect(await screen.findByText('ABC tried and could not convert this file.')).toBeInTheDocument()
+    expect(onResumeJob).toHaveBeenCalledTimes(1)
+    expect(onAddFiles).not.toHaveBeenCalled()
+    expect(
+      screen.getByText('Not converted by ABC Literature yet. If you add it, AI Curation asks ABC Literature to convert it.'),
+    ).toBeInTheDocument()
+
+    // Clicking explicit Retry 1 file submits POST /documents/{id}/files with the fresh listing checksums.
+    const retryButton = await screen.findByRole('button', { name: 'Retry 1 file' })
+    await userEvent.click(retryButton)
+
+    await waitFor(() => {
+      expect(onAddFiles).toHaveBeenCalledWith(
+        {
+          files: [
+            {
+              provider_file_id: 'supp-retry-1',
+              md5: 'a'.repeat(32),
+              converted_md5: null,
+            },
+          ],
+        },
+        expect.anything(),
+        `/api/weaviate/documents/${DOCUMENT_ID}/files`,
+      )
+    })
+    resetPausedSupplementAutoResumeState()
   })
 })
 
