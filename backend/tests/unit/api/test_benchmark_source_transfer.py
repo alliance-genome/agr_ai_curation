@@ -281,6 +281,11 @@ def test_bundle_upload_preserves_member_content_and_rejects_checksum_drift(trans
     response, content = post()
     assert response.status_code == 200, response.text
     assert captured[0].content.encode() == content
+    files[0]["file_name"] = " \t "
+    response, _ = post()
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "invalid_bundle_manifest"
+    files[0]["file_name"] = "main"
     files[1]["content"] = "changed"
     response, _ = post()
     assert response.status_code == 422

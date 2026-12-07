@@ -12,7 +12,7 @@ import json
 from typing import Any, Literal, Sequence
 from uuid import UUID
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from .models import BenchmarkFileMetadataText, FrozenStrictModel
@@ -27,6 +27,13 @@ class BundleFileSelection(FrozenStrictModel):
     file_name: BenchmarkFileMetadataText = Field(max_length=255)
     role: Literal["main", "supplement"]
     single_title_required: bool = False
+
+    @field_validator("file_name")
+    @classmethod
+    def require_nonblank_file_name(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Bundle file name must contain a non-whitespace character")
+        return value
 
 
 def validate_bundle_order(files: Sequence[BundleFileSelection]) -> None:

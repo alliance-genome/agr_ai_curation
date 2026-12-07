@@ -478,15 +478,19 @@ def test_freeze_bundle_accepts_wire_uuids_and_checks_owner(harness, monkeypatch)
     seen = []
 
     def freeze(selection, *, owner_subject, service_principal):
-        seen.append((selection.files[0].snapshot_id, owner_subject, service_principal))
+        member = selection.files[0]
+        seen.append((member.snapshot_id, member.file_name, member.file_id, owner_subject, service_principal))
         raise BenchmarkSourceError("missing_source", "A selected snapshot was not found")
 
     monkeypatch.setattr(api, "freeze_snapshot_bundle", freeze)
     key = uuid4()
-    body = {"files": [{"file_id": "../object", "file_name": "paper", "role": "main", "snapshot_id": str(key)}]}
+    body = {"files": [{"file_id": " ../object ", "file_name": " paper ", "role": "main", "snapshot_id": str(key)}]}
     response = harness.client.post(BASE + "/bundles", json=body)
     assert response.status_code == 404, response.text
-    assert seen == [(key, PRINCIPAL["sub"], PRINCIPAL["client_id"])]
+    assert seen == [(key, " paper ", " ../object ", PRINCIPAL["sub"], PRINCIPAL["client_id"])]
+    body["files"][0]["file_name"] = " \t "
+    assert harness.client.post(BASE + "/bundles", json=body).status_code == 422
+    body["files"][0]["file_name"] = " paper "
     body["files"][0]["role"] = "supplement"
     assert harness.client.post(BASE + "/bundles", json=body).status_code == 422
     assert len(seen) == 1

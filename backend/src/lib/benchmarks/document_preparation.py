@@ -142,6 +142,10 @@ def verify_prepared_document(
                 or receipt.processed_json_path != str(prefix / "elements.json")
                 or rows[0].processed_json_path != receipt.processed_json_path):
             raise ValueError("Prepared document artifact paths do not match its identity")
+        main = rows[0]
+        if (main.status != FILE_STATUS_READY or main.chunk_index_start != 0
+                or main.chunk_index_end != receipt.chunk_count - 1 or main.chunk_count != receipt.chunk_count):
+            raise ValueError("Prepared main file is not ready with the recorded chunk range")
         _verify_artifact(root / receipt.source_path, receipt.snapshot_digest, rows[0].file_size)
         _verify_artifact(root / receipt.processed_json_path, receipt.processed_json_digest)
 
@@ -239,21 +243,31 @@ def _decode_inputs(content: bytes, content_type: str, digest: str) -> list[_File
 
 def _decode_bundle_member(file: FrozenBundleFile, limits: FileCheckLimits, index: int) -> _FileInput:
     raw = file.content.encode()
-    # Assess Markdown before cleanup. For a converted snapshot use the stored
-    # elements, including the structural level of a stripped top-level heading.
     elements = None
+    top_level_titles = None
     if file.content_type == "application/json":
         elements = decode_frozen_document(raw, content_type=file.content_type)
-        text = "\n\n".join(
-            "# " + e["text"] if e.get("type") == "Title" and e.get("metadata", {}).get("hierarchy_level") == 1
-            else e["text"] for e in elements
-        ).encode()
+        parts = []
+        top_level_titles = 0
+        for element in elements:
+            part = element["text"]
+            if element.get("type") == "Title":
+                level = element.get("metadata", {}).get("heading_level")
+                if type(level) is int and 1 <= level <= 6:
+                    top_level_titles += int(level == 1)
+                    part = "#" * level + " " + part
+                elif file.single_title_required:
+                    raise BenchmarkDocumentError("missing_heading_level", index)
+            parts.append(part)
+        text = "\n\n".join(parts).encode()
     elif file.content_type == "application/xml":
         from agr_abc_document_parsers import convert_xml_to_markdown
         text = convert_xml_to_markdown(raw).encode()
     else:
         text = raw
-    assessment = assess_converted_file(text, FileProfile(file.single_title_required), limits)
+    assessment = assess_converted_file(
+        text, FileProfile(file.single_title_required), limits, top_level_title_count=top_level_titles,
+    )
     if assessment.refused:
         assert assessment.reason is not None
         raise BenchmarkDocumentError(assessment.reason.value, index)

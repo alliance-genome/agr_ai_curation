@@ -83,8 +83,10 @@ def _refused(reason: FileReason, measured: int | None = None, limit: int | None 
     return FileAssessment(refused=True, reason=reason, measured_value=measured, limit_value=limit)
 
 
-def assess_converted_file(content: bytes, profile: FileProfile, limits: FileCheckLimits) -> FileAssessment:
-    """Run checks R1 to R7 on one converted text file."""
+def assess_converted_file(
+    content: bytes, profile: FileProfile, limits: FileCheckLimits, *, top_level_title_count: int | None = None,
+) -> FileAssessment:
+    """Run R1–R7, using recorded heading ranks for structured element inputs."""
 
     from src.lib.pipeline.table_chunking import is_table_separator_row, split_table_cells
 
@@ -145,6 +147,8 @@ def assess_converted_file(content: bytes, profile: FileProfile, limits: FileChec
             continue
         readable += len("".join(stripped.split()))
 
+    if top_level_title_count is not None:
+        titles = top_level_title_count
     if profile.single_title_required and titles != 1:
         return _refused(FileReason.TITLE_COUNT, titles, 1)
     return FileAssessment(

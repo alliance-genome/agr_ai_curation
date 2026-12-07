@@ -102,8 +102,13 @@ SHA-256 header for the complete body. Each member supplies a unique opaque
 `file_id`, `file_name`, `role`, `content_type`, `content`, `checksum`
 (`sha256:` plus the lowercase digest of its UTF-8 content), and
 `text_preparation_version`. A file whose conversion promises one top-level
-title can declare `single_title_required: true`. The composition endpoint
-fills in checksums, media types, and the current preparation version.
+title can declare `single_title_required: true`. For JSON elements, this
+check uses the original Markdown rank (`metadata.heading_level`, 1–6) of
+each `Title`. A required check fails if any title lacks its rank. Existing
+JSON snapshots can still be used without the optional title requirement.
+The API preserves display names verbatim and rejects whitespace-only names.
+The composition endpoint fills in checksums, media types, and the current
+preparation version.
 
 Use the bundle's snapshot UUID, version, and digest with the
 `frozen_snapshot` resolver. On first preparation, the worker verifies the

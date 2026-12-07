@@ -1124,6 +1124,8 @@ def markdown_to_pipeline_elements(
         content_type: str,
         original_type: str,
         line_index: int,
+        *,
+        heading_level: int | None = None,
     ) -> None:
         nonlocal index
         if not clean_text:
@@ -1161,6 +1163,8 @@ def markdown_to_pipeline_elements(
             "content_type": content_type,
             "original_type": original_type,
         }
+        if heading_level is not None:
+            metadata["heading_level"] = heading_level
         elements.append(
             {
                 "index": index,
@@ -1196,7 +1200,7 @@ def markdown_to_pipeline_elements(
             section_path = section_path[: level - 1]
             if title:
                 section_path.append(title)
-                add_element("Title", title, "heading", "markdown_heading", i)
+                add_element("Title", title, "heading", "markdown_heading", i, heading_level=level)
             i += 1
             continue
 

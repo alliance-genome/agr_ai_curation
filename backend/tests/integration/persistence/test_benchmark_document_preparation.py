@@ -367,6 +367,21 @@ async def test_frozen_copy_uses_normal_owned_ingestion_and_preserves_source(
         )
         assert reused == receipt
         assert authorization.await_count == 4
+        # Replay a journal entry in the pre-0.12 shape. Reuse must verify
+        # the stored range without re-running ingestion to obtain a version.
+        with SessionLocal() as session:
+            event = session.scalars(select(BenchmarkEvent).where(
+                BenchmarkEvent.job_id == job_id,
+                BenchmarkEvent.event_type == "document_preparation.completed",
+            )).one()
+            historic = dict(event.payload["receipt"])
+            del historic["text_preparation_version"]
+            event.payload = {**event.payload, "receipt": historic}
+            session.commit()
+        reused, _ = await preparation_service.prepare_job_document(
+            job_id=job_id, snapshot_id=snapshot_id, lease_owner=lease_owner,
+        )
+        assert reused == receipt.model_copy(update={"text_preparation_version": None})
         # Reuse must verify both artifacts, not merely find a completed event.
         for relative in (receipt.source_path, receipt.processed_json_path):
             artifact = tmp_path / relative
@@ -403,6 +418,21 @@ async def test_frozen_copy_uses_normal_owned_ingestion_and_preserves_source(
                 )
         finally:
             artifact.write_bytes(original_bytes)
+        case = plan.cells[0].model_copy(update={"reading_scope": "main_only"})
+        with SessionLocal() as session:
+            stored_cell = session.get_one(BenchmarkCell, cell_id)
+            session.expunge(stored_cell)
+        for status, start in [("failed", 0), ("ready", 1)]:
+            with SessionLocal() as session:
+                main = session.get_one(PDFDocument, document_id).main_file
+                main.status = status
+                main.chunk_index_start = start
+                main.chunk_index_end = start + receipt.chunk_count - 1
+                session.commit()
+            target = AsyncMock()
+            with pytest.raises(ValueError, match="recorded chunk range"):
+                await worker._execute_authorized_target(target, case, "run", stored_cell)
+            target.assert_not_awaited()
         authorization.side_effect = PermissionError("synthetic revocation")
         with pytest.raises(PermissionError, match="revocation"):
             await preparation_service.prepare_job_document(
