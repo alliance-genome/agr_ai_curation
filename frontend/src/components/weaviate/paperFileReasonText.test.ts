@@ -140,11 +140,11 @@ describe('paperFileReasonText: one table for every code', () => {
     })).toThrow('The per-paper listing never offers the main file for adding')
   })
 
-  it('refuses a supplement offered for adding without converted text', () => {
+  it('refuses a ready supplement offered for adding without a converted checksum', () => {
     expect(() => parsePaperSourceListing({
       ...PAPER_LISTING,
       files: [{ ...PAPER_LISTING.files[1], converted_text_id: null, converted_md5: null }],
-    })).toThrow('A supplement that can be added must have converted text')
+    })).toThrow('A converted supplement that can be chosen must have converted text')
   })
 
   it('keeps a file with an unknown code as its own row, never showing the code', () => {
