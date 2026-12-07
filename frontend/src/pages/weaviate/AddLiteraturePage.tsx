@@ -62,6 +62,7 @@ import {
 import { buildPdfTerminalNotification } from '@/features/documents/pdfTerminalNotifications';
 import {
   autoResumePausedSupplementJobs,
+  discoverPausedSupplementJobs,
   markVisibleTabReturn,
   subscribePausedSupplementResumeEvents,
 } from '@/features/documents/pausedSupplementAutoResume';
@@ -553,6 +554,7 @@ const AddLiteraturePage: React.FC = () => {
   const [uploadMessage, setUploadMessage] = React.useState<string | null>(null);
   const [jobs, setJobs] = React.useState<PdfProcessingJob[]>([]);
   const [jobsLoading, setJobsLoading] = React.useState(false);
+  const [resumeConflictMessages, setResumeConflictMessages] = React.useState<Record<string, string>>({});
   const [providerPresentation, setProviderPresentation] =
     React.useState<DocumentSourceProviderMetadata | null>(null);
   const [providerPresentationError, setProviderPresentationError] =
@@ -876,6 +878,24 @@ const AddLiteraturePage: React.FC = () => {
     (nextJobs: PdfProcessingJob[]) => {
       latestJobsRef.current = nextJobs;
       setJobs((previousJobs) => (areJobsEquivalent(previousJobs, nextJobs) ? previousJobs : nextJobs));
+      setResumeConflictMessages((previous) => {
+        if (Object.keys(previous).length === 0) {
+          return previous;
+        }
+        const pausedIds = new Set(
+          nextJobs.filter((job) => job.status === 'paused').map((job) => job.job_id),
+        );
+        let changed = false;
+        const next: Record<string, string> = {};
+        for (const [jobId, msg] of Object.entries(previous)) {
+          if (pausedIds.has(jobId)) {
+            next[jobId] = msg;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
       notifyTerminalJobTransitions(nextJobs);
     },
     [notifyTerminalJobTransitions],
@@ -883,6 +903,16 @@ const AddLiteraturePage: React.FC = () => {
 
   const replaceSingleJob = React.useCallback(
     (updatedJob: PdfProcessingJob) => {
+      if (updatedJob.status !== 'paused') {
+        setResumeConflictMessages((previous) => {
+          if (!Object.prototype.hasOwnProperty.call(previous, updatedJob.job_id)) {
+            return previous;
+          }
+          const next = { ...previous };
+          delete next[updatedJob.job_id];
+          return next;
+        });
+      }
       setJobs((previousJobs) => {
         const index = previousJobs.findIndex((candidate) => candidate.job_id === updatedJob.job_id);
         if (index === -1) {
@@ -910,6 +940,24 @@ const AddLiteraturePage: React.FC = () => {
         offset: 0,
       });
       applyJobsUpdate(payload.jobs);
+      const hasMoreHistoryPages =
+        (typeof payload.total === 'number' && payload.total > payload.jobs.length)
+        || payload.jobs.length >= PDF_JOB_LIMIT;
+      if (hasMoreHistoryPages && document.visibilityState !== 'hidden') {
+        void discoverPausedSupplementJobs({
+          signal: resumeAbortControllerRef.current?.signal,
+        })
+          .then((allPaused) => {
+            if (allPaused.length > 0) {
+              autoResumePausedSupplementJobs(allPaused, {
+                signal: resumeAbortControllerRef.current?.signal,
+              });
+            }
+          })
+          .catch(() => {
+            // Best-effort overflow paused-job discovery.
+          });
+      }
     } catch (error) {
       console.error('Error fetching PDF jobs:', error);
     } finally {
@@ -923,13 +971,9 @@ const AddLiteraturePage: React.FC = () => {
     (candidateJobs: PdfProcessingJob[]) => {
       autoResumePausedSupplementJobs(candidateJobs, {
         signal: resumeAbortControllerRef.current?.signal,
-        onResumed: replaceSingleJob,
-        onConflict: () => {
-          void refreshJobs(true);
-        },
       });
     },
-    [refreshJobs, replaceSingleJob],
+    [],
   );
 
   React.useEffect(() => {
@@ -939,6 +983,12 @@ const AddLiteraturePage: React.FC = () => {
       if (event.type === 'resumed') {
         replaceSingleJob(event.job);
       } else {
+        if (event.message.trim()) {
+          setResumeConflictMessages((previous) => ({
+            ...previous,
+            [event.jobId]: event.message.trim(),
+          }));
+        }
         void refreshJobs(true);
       }
     });
@@ -1827,6 +1877,7 @@ const AddLiteraturePage: React.FC = () => {
             loading={jobsLoading}
             onCancelJob={handleCancelJob}
             onOpenPaperFiles={handleOpenPaperFiles}
+            resumeConflictMessages={resumeConflictMessages}
             providerShortLabel={providerPresentation?.shortLabel}
             providerLabel={providerPresentation?.displayLabel}
           />

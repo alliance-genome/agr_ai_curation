@@ -5,7 +5,9 @@ import { buildPdfTerminalNotification, type PdfTerminalNotificationJob } from '.
 import { PDF_JOB_LIMIT, PDF_JOB_WINDOW_DAYS } from '../documents/documentIntakeConfig';
 import {
   autoResumePausedSupplementJobs,
+  discoverPausedSupplementJobs,
   markVisibleTabReturn,
+  subscribePausedSupplementResumeEvents,
 } from '../documents/pausedSupplementAutoResume';
 import { isPausedSupplementWaitJob } from '../documents/supplementProgress';
 
@@ -51,6 +53,12 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const resumeController = new AbortController();
     let latestPausedJobs: GlobalPolledPdfJob[] = [];
+    const unsubscribeResume = subscribePausedSupplementResumeEvents((event) => {
+      const targetJobId = event.type === 'resumed' ? event.job.job_id : event.jobId;
+      if (latestPausedJobs.some((job) => job.job_id === targetJobId)) {
+        latestPausedJobs = latestPausedJobs.filter((job) => job.job_id !== targetJobId);
+      }
+    });
 
     const flush = () => {
       if (!valid() || !visible()) return;
@@ -149,7 +157,7 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
       }
       if (current.current.pathname.replace(/\/+$/, '') !== '/weaviate/add-literature') {
         const query = new URLSearchParams({ window_days: String(PDF_JOB_WINDOW_DAYS), limit: String(PDF_JOB_LIMIT), offset: '0' });
-        task<{ jobs: GlobalPolledPdfJob[] }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
+        task<{ jobs: GlobalPolledPdfJob[]; total?: number }>('PDF', `/api/weaviate/pdf-jobs?${query}`, data => {
           const pausedJobs: GlobalPolledPdfJob[] = [];
           for (const job of data.jobs) {
             if (isPausedSupplementWaitJob(job)) {
@@ -166,6 +174,25 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
               userId,
               signal: resumeController.signal,
             });
+          }
+          const hasMoreHistoryPages =
+            (typeof data.total === 'number' && data.total > data.jobs.length)
+            || data.jobs.length >= PDF_JOB_LIMIT;
+          if (hasMoreHistoryPages) {
+            void discoverPausedSupplementJobs({ signal: resumeController.signal })
+              .then((allPaused) => {
+                if (!valid() || !visible() || allPaused.length === 0) {
+                  return;
+                }
+                latestPausedJobs = allPaused;
+                autoResumePausedSupplementJobs(allPaused, {
+                  userId,
+                  signal: resumeController.signal,
+                });
+              })
+              .catch(() => {
+                // Best-effort overflow paused-job discovery; next visible poll retries.
+              });
           }
           pdfSeeded = true;
           flush();
@@ -184,6 +211,7 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
     };
     const onFocus = () => {
       if (!valid() || !visible()) return;
+      if (current.current.pathname.replace(/\/+$/, '') === '/weaviate/add-literature') return;
       markVisibleTabReturn();
       if (latestPausedJobs.length > 0) {
         autoResumePausedSupplementJobs(latestPausedJobs, {
@@ -202,6 +230,7 @@ export function useGlobalPolling(userId: string | null, pathname: string, publis
       clearTimeout(resume);
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('focus', onFocus);
+      unsubscribeResume();
       resumeController.abort();
       for (const timer of timers) clearTimeout(timer);
       for (const controller of controllers) controller.abort();

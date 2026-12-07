@@ -1914,5 +1914,89 @@ describe('AddLiteraturePage', () => {
       expect(await screen.findByText('Cancelled')).toBeInTheDocument();
       expect(cancelCalls).toBe(1);
     });
+
+    it('recovers automatically after a transient 503 while SSE is quiet and surfaces a permanent 409 recovery instruction beside Cancel', async () => {
+      vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '30');
+      vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_MAX_MS', '120');
+
+      const transientJob = {
+        job_id: 'job-transient-503',
+        document_id: 'doc-transient-503',
+        user_id: 7,
+        filename: 'recover-paper.pdf',
+        status: 'paused',
+        current_stage: WAITING_FOR_SUPPLEMENTS_STAGE,
+        progress_percentage: 20,
+        message: 'Supplement wait interrupted. Resume to check conversion status.',
+        cancel_requested: false,
+        error_message: null,
+        metadata: {
+          ...supplementWaitMetadataFixture.mixed_waiting,
+          pause_reason: 'backend_restart',
+        },
+        created_at: '2026-12-07T09:00:00Z',
+        updated_at: '2026-12-07T10:00:00Z',
+        completed_at: null,
+      };
+      const resumedTransientJob = {
+        ...transientJob,
+        status: 'pending',
+        message: 'Resuming supplement wait',
+        metadata: { ...supplementWaitMetadataFixture.mixed_waiting },
+        updated_at: '2026-12-07T10:01:00Z',
+      };
+      const permanent409Job = {
+        ...transientJob,
+        job_id: 'job-preupgrade-409',
+        document_id: 'doc-preupgrade-409',
+        filename: 'legacy-wait.pdf',
+      };
+
+      let transientAttempts = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/weaviate/documents/source-provider')) {
+          return okJson(defaultProviderConfiguration);
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-transient-503/resume') && init?.method === 'POST') {
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            return new Response(JSON.stringify({ detail: 'Upstream busy' }), { status: 503 });
+          }
+          return okJson(resumedTransientJob);
+        }
+        if (url.endsWith('/api/weaviate/pdf-jobs/job-preupgrade-409/resume') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              detail: 'The original selection is unavailable. Cancel this wait and select the files again.',
+            }),
+            { status: 409 },
+          );
+        }
+        if (url.includes('/api/weaviate/pdf-jobs')) {
+          return okJson({
+            jobs: [transientAttempts >= 2 ? resumedTransientJob : transientJob, permanent409Job],
+            total: 2,
+            limit: 50,
+            offset: 0,
+          });
+        }
+        return okJson(defaultImportResponse);
+      }));
+
+      render(<AddLiteraturePage />);
+
+      // Transient 503 recovers automatically after cooldown even though SSE emitted nothing.
+      expect(await screen.findByText('20% • Resuming supplement wait')).toBeInTheDocument();
+      expect(transientAttempts).toBe(2);
+
+      // Permanent 409 displays the backend's recovery instruction beside Cancel.
+      expect(
+        await screen.findByText(
+          '20% • The original selection is unavailable. Cancel this wait and select the files again.',
+        ),
+      ).toBeInTheDocument();
+      vi.unstubAllEnvs();
+    });
   });
 });

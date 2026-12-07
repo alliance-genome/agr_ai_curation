@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   autoResumePausedSupplementJobs,
+  discoverPausedSupplementJobs,
   markVisibleTabReturn,
   resetPausedSupplementAutoResumeState,
   subscribePausedSupplementResumeEvents,
@@ -302,7 +303,151 @@ describe('pausedSupplementAutoResume', () => {
     expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
 
     callerController.abort();
-    await vi.advanceTimersByTimeAsync(0);
+    const abortedAt = Date.now();
+    await vi.runOnlyPendingTimersAsync();
+    // Node BroadcastChannel/setImmediate may advance fake timers by ~1ms; verify the 15s timeout was cancelled.
+    expect(Date.now() - abortedAt).toBeLessThan(1000);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('prevents a 200 -> worker auth_expired loop until a fresh visible tab return plus backoff', async () => {
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '10000');
+    const fetchMock = vi.fn(async () => jsonResponse(makeResumedJob('job-auth-loop')));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // First resume succeeds with HTTP 200.
+    autoResumePausedSupplementJobs(
+      [makePausedJob({ job_id: 'job-auth-loop', updated_at: '2026-12-07T10:00:00Z' })],
+      { userId: 'user-1' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Worker hits expired provider token and pauses again with a NEW updated_at while user stayed on tab.
+    const rePaused = makePausedJob({
+      job_id: 'job-auth-loop',
+      updated_at: '2026-12-07T10:00:05Z',
+      metadata: { job_kind: 'supplement_wait', pause_reason: 'auth_expired' },
+    });
+    autoResumePausedSupplementJobs([rePaused], { userId: 'user-1' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    // Must NOT loop without a fresh visible return!
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Returning to the tab unlocks retry (backoff already elapsed).
+    markVisibleTabReturn();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('automatically schedules and runs a bounded visible-tab retry after a 503 failure without needing another poll', async () => {
+    vi.stubEnv('VITE_SUPPLEMENT_RESUME_RETRY_INITIAL_MS', '5000');
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({ detail: 'Service temporarily unavailable' }, 503);
+      }
+      return jsonResponse(makeResumedJob('job-auto-retry'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onResumed = vi.fn();
+    autoResumePausedSupplementJobs([makePausedJob({ job_id: 'job-auto-retry' })], {
+      userId: 'user-1',
+      onResumed,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onResumed).not.toHaveBeenCalled();
+
+    // No second call to autoResumePausedSupplementJobs; scheduled retry fires at 5000ms.
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onResumed).toHaveBeenCalledTimes(1);
+  });
+
+  it('coordinates simultaneous cross-tab contenders atomically when Web Locks API is available', async () => {
+    const heldLocks = new Set<string>();
+    const fakeLocks = {
+      request: async (
+        name: string,
+        options: { ifAvailable?: boolean },
+        cb: (lock: unknown | null) => Promise<void> | void,
+      ) => {
+        if (options.ifAvailable && heldLocks.has(name)) {
+          await cb(null);
+          return;
+        }
+        heldLocks.add(name);
+        try {
+          await cb({ name });
+        } finally {
+          heldLocks.delete(name);
+        }
+      },
+    };
+    const originalLocks = (navigator as Navigator & { locks?: unknown }).locks;
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: fakeLocks });
+
+    try {
+      let resolveResume!: (response: Response) => void;
+      const fetchMock = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveResume = resolve;
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const job = makePausedJob({ job_id: 'job-lock-race' });
+      // Simulate two simultaneous contenders acquiring the same named Web Lock.
+      autoResumePausedSupplementJobs([job], { userId: 'user-1' });
+      // Second contender attempts the same lock while the first holds it.
+      let secondLockGranted = false;
+      await fakeLocks.request(
+        'ai-curation:paused-supplement-resume-lock:job-lock-race',
+        { ifAvailable: true },
+        (lock) => {
+          secondLockGranted = lock !== null;
+        },
+      );
+      expect(secondLockGranted).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      resolveResume(jsonResponse(makeResumedJob('job-lock-race')));
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      Object.defineProperty(navigator, 'locks', { configurable: true, value: originalLocks });
+    }
+  });
+
+  it('paginates GET /api/weaviate/pdf-jobs?status=paused in discoverPausedSupplementJobs', async () => {
+    const page1Job = makePausedJob({ job_id: 'job-old-paused-1' });
+    const page2Job = makePausedJob({ job_id: 'job-old-paused-2' });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('offset=0')) {
+        return jsonResponse({ jobs: [page1Job], total: 2, limit: 1, offset: 0 });
+      }
+      if (url.includes('offset=1')) {
+        return jsonResponse({ jobs: [page2Job], total: 2, limit: 1, offset: 1 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const discovered = await discoverPausedSupplementJobs({ pageSize: 1 });
+    expect(discovered.map((job) => job.job_id)).toEqual(['job-old-paused-1', 'job-old-paused-2']);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/weaviate/pdf-jobs?status=paused&limit=1&offset=0',
+      expect.objectContaining({ credentials: 'include' }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/weaviate/pdf-jobs?status=paused&limit=1&offset=1',
+      expect.objectContaining({ credentials: 'include' }),
+    );
   });
 });

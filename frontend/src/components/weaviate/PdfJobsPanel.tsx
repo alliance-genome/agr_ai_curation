@@ -23,9 +23,9 @@ import PreparedReviewAndCurateButton from '@/features/curation/components/Prepar
 import { PDF_JOB_WINDOW_DAYS } from '@/features/documents/documentIntakeConfig';
 import { isSupplementAddJob } from '@/features/documents/pdfTerminalNotifications';
 import {
-  WAITING_FOR_SUPPLEMENTS_STAGE,
   getJobSupplementProgress,
   hasLeftOutSupplements,
+  isActivelyWaitingForSupplementsJob,
   isSupplementFileJob,
 } from '@/features/documents/supplementProgress';
 import { useLoadDocumentForChat } from '@/features/documents/useLoadDocumentForChat';
@@ -43,6 +43,8 @@ export interface PdfJobsPanelProps {
   loading?: boolean;
   onCancelJob?: (jobId: string) => Promise<void>;
   onOpenPaperFiles?: (documentId: string) => void;
+  /** Optional per-job recovery instruction surfaced after a permanent 409 on a still-paused wait. */
+  resumeConflictMessages?: Record<string, string>;
   /** Configured provider short label for job/supplement copy (e.g. from `providerMetadata.shortLabel`). */
   providerShortLabel?: string | null;
   /** Configured provider display label fallback (e.g. from `providerMetadata.displayLabel`). */
@@ -151,6 +153,7 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
   loading = false,
   onCancelJob,
   onOpenPaperFiles,
+  resumeConflictMessages,
   providerShortLabel,
   providerLabel,
 }) => {
@@ -290,17 +293,15 @@ const PdfJobsPanel: React.FC<PdfJobsPanelProps> = ({
           {pagedJobs.map((job) => {
             const progress = Math.max(0, Math.min(100, job.progress_percentage ?? 0));
             const isPaused = job.status === 'paused';
+            const conflictInstruction = isPaused ? resumeConflictMessages?.[job.job_id]?.trim() : undefined;
             const message = isPaused
-              ? PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT
+              ? (conflictInstruction || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT)
               : (job.error_message || job.message || 'Processing...');
             const updatedLabel = job.updated_at ? new Date(job.updated_at).toLocaleString() : 'unknown';
             const providerConversionSummary = conversionSummary(job, configuredProviderName);
             const rawSupplementProgress = getJobSupplementProgress(job);
             const isSupplementAdd = isSupplementAddJob(job);
-            const isActivelyWaitingForSupplements =
-              (job.status === 'pending' || job.status === 'running')
-              && !job.cancel_requested
-              && job.current_stage === WAITING_FOR_SUPPLEMENTS_STAGE;
+            const isActivelyWaitingForSupplements = isActivelyWaitingForSupplementsJob(job);
             const supplementProgress = rawSupplementProgress
               ? (isActivelyWaitingForSupplements
                 ? rawSupplementProgress

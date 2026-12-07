@@ -5809,6 +5809,86 @@ describe('DocumentFilesSection (Manual Supplement Upload)', () => {
     })
     resetPausedSupplementAutoResumeState()
   })
+
+  it('renders a permanent 409 recovery instruction on a still-paused wait and transitions UploadedSupplementJobTracker from null to paused without hook errors', async () => {
+    localStorage.clear()
+    resetPausedSupplementAutoResumeState()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+
+    const mainPdfFile = singleMainPdfFile()
+    const pausedUploadJob = makeJob({
+      job_id: 'job-nonprovider-paused-409',
+      status: 'paused',
+      current_stage: 'waiting_for_supplements',
+      message: 'Sign in to resume waiting for supplements.',
+      metadata: {
+        job_kind: 'supplement_add',
+        pause_reason: 'auth_expired',
+        supplement_wait_ends_at: '2026-12-07T15:30:00Z',
+        supplements: [
+          {
+            provider_file_id: 'upload-supp-1',
+            display_name: 'Uploaded_S1.pdf',
+            state: 'waiting',
+            reason_code: null,
+          },
+        ],
+      },
+    })
+    const cancelledUploadJob = makeJob({
+      ...pausedUploadJob,
+      status: 'cancelled',
+      current_stage: 'cancelled',
+      cancel_requested: true,
+      message: 'Processing cancelled by user request',
+      completed_at: '2026-12-07T11:10:00Z',
+    })
+
+    let cancelled = false
+    const onCancelJob = vi.fn(() => {
+      cancelled = true
+      return jsonResponse({
+        success: true,
+        message: 'Import cancelled. It had already stopped running, so it was ended now.',
+        job: cancelledUploadJob,
+      })
+    })
+    const onResumeJob = vi.fn(() =>
+      jsonResponse(
+        { detail: 'The original selection is unavailable. Cancel this wait and select the files again.' },
+        409,
+      ),
+    )
+
+    stubApi({
+      paperFiles: { document_id: DOCUMENT_ID, files: [mainPdfFile] },
+      activeJobs: () =>
+        jsonResponse({
+          jobs: cancelled ? [] : [pausedUploadJob],
+          total: cancelled ? 0 : 1,
+          limit: 50,
+          offset: 0,
+        }),
+      onFetchJob: () => jsonResponse(cancelled ? cancelledUploadJob : pausedUploadJob),
+      onResumeJob,
+      onCancelJob,
+    })
+
+    renderSection({ providerLabel: null, pollIntervalMs: 500 })
+
+    // Transitions cleanly from null -> paused (no Rules of Hooks crash) and surfaces 409 instruction.
+    expect(
+      await screen.findByText('The original selection is unavailable. Cancel this wait and select the files again.'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/has until/)).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(onCancelJob).toHaveBeenCalledWith('job-nonprovider-paused-409', expect.anything())
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Upload file' })).toBeEnabled()
+    })
+    resetPausedSupplementAutoResumeState()
+  })
 })
 
 describe('listedProviderLabel', () => {

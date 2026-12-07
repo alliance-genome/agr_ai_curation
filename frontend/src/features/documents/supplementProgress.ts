@@ -484,6 +484,25 @@ export function isPausedSupplementWaitJob(
 }
 
 /**
+ * True ONLY while a job is actively running in `waiting_for_supplements` without a cancel
+ * request — the sole state where `metadata.supplement_wait_ends_at` reflects a live deadline
+ * rather than a stale pre-pause or terminal timestamp.
+ */
+export function isActivelyWaitingForSupplementsJob(
+  job: {
+    status?: string | null
+    cancel_requested?: boolean | null
+    current_stage?: string | null
+  } | null | undefined,
+): boolean {
+  return (
+    job?.status === 'running'
+    && !job.cancel_requested
+    && job.current_stage === WAITING_FOR_SUPPLEMENTS_STAGE
+  )
+}
+
+/**
  * True when the job is past the main paper phase (supplement wait or supplement add stage),
  * so a `queued` supplement is waiting to be added rather than waiting for the main paper.
  */

@@ -45,6 +45,7 @@ import {
 } from '@/features/documents/paperSourceFiles'
 import {
   hasLeftOutSupplements,
+  isActivelyWaitingForSupplementsJob,
   isPausedSupplementWaitJob,
   parseSupplementJobProgress,
   type DocumentFileRemovalCheckResponse,
@@ -912,6 +913,7 @@ function UploadedSupplementJobTracker({
   const [pollRetryCount, setPollRetryCount] = useState(0)
   const [cancellingJob, setCancellingJob] = useState(false)
   const [cancelError, setCancelError] = useState<string | null>(null)
+  const [resumeConflictMessage, setResumeConflictMessage] = useState<string | null>(null)
   const [reconcilingRetainedJob, setReconcilingRetainedJob] = useState(
     () => open && acceptedUploadJob === null && getRetainedAddJobId(documentId) !== null,
   )
@@ -1051,11 +1053,11 @@ function UploadedSupplementJobTracker({
   const trackedJobId = trackedJob?.job_id ?? null
   const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
   const isTrackedJobPaused = trackedJob !== null && trackedJob.status === 'paused'
-  const isTrackedJobPolling = isTrackedJobActive && !isTrackedJobPaused
 
   useEffect(() => {
     setCancellingJob(false)
     setCancelError(null)
+    setResumeConflictMessage(null)
   }, [documentId, open, trackedJobId])
 
   useEffect(() => {
@@ -1078,11 +1080,11 @@ function UploadedSupplementJobTracker({
       setTrackedJob(resumedJob)
       onTrackedJobChangeRef.current?.(resumedJob)
       setCancelError(null)
+      setResumeConflictMessage(null)
       setPollError(null)
-      void queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] })
     }
 
-    const reconcileConflict = async () => {
+    const reconcileConflict = async (conflictMessage?: string) => {
       try {
         const latest = await fetchPdfJob(targetJobId, { signal: controller.signal })
         if (
@@ -1095,22 +1097,25 @@ function UploadedSupplementJobTracker({
         }
         setTrackedJob(latest)
         onTrackedJobChangeRef.current?.(latest)
+        if (latest.status === 'paused' && conflictMessage?.trim()) {
+          setResumeConflictMessage(conflictMessage.trim())
+        } else {
+          setResumeConflictMessage(null)
+        }
         if (!isActivePdfJobStatus(latest.status)) {
           deleteRetainedAddJobIdIfMatches(targetDocumentId, targetJobId)
           await finishJobRef.current(targetDocumentId)
         }
       } catch {
-        // Ignore transient reconciliation errors; user can refresh or cancel manually.
+        if (!controller.signal.aborted && mountedRef.current && conflictMessage?.trim()) {
+          setResumeConflictMessage(conflictMessage.trim())
+        }
       }
     }
 
     const runAutoResume = () => {
       autoResumePausedSupplementJobs([trackedJob], {
         signal: controller.signal,
-        onResumed: applyResumed,
-        onConflict: () => {
-          void reconcileConflict()
-        },
       })
     }
 
@@ -1118,7 +1123,7 @@ function UploadedSupplementJobTracker({
       if (event.type === 'resumed' && event.job.job_id === targetJobId) {
         applyResumed(event.job)
       } else if (event.type === 'conflict' && event.jobId === targetJobId) {
-        void reconcileConflict()
+        void reconcileConflict(event.message)
       }
     })
 
@@ -1139,10 +1144,14 @@ function UploadedSupplementJobTracker({
       document.removeEventListener('visibilitychange', handleVisibleReturn)
       window.removeEventListener('focus', handleVisibleReturn)
     }
-  }, [documentId, open, queryClient, trackedJob])
+  }, [documentId, open, trackedJob])
+
+  const effectivePollDelayMs = isTrackedJobPaused
+    ? Math.max(pollIntervalMs, PDF_JOB_FALLBACK_POLL_INTERVAL_MS)
+    : pollIntervalMs
 
   useEffect(() => {
-    if (!open || !trackedJobId || !isTrackedJobPolling) {
+    if (!open || !trackedJobId || !isTrackedJobActive) {
       return
     }
     let cancelled = false
@@ -1151,6 +1160,14 @@ function UploadedSupplementJobTracker({
     const polledDocumentId = documentId
 
     const pollOnce = async () => {
+      if (isTrackedJobPaused && document.visibilityState === 'hidden') {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => {
+            void pollOnce()
+          }, effectivePollDelayMs)
+        }
+        return
+      }
       try {
         const latest = await fetchPdfJob(trackedJobId, { signal: controller.signal })
         if (cancelled || controller.signal.aborted) {
@@ -1162,6 +1179,9 @@ function UploadedSupplementJobTracker({
         }
         setTrackedJob(latest)
         onTrackedJobChangeRef.current?.(latest)
+        if (latest.status !== 'paused') {
+          setResumeConflictMessage(null)
+        }
         setPollError(null)
         if (!isActivePdfJobStatus(latest.status)) {
           deleteRetainedAddJobIdIfMatches(polledDocumentId, trackedJobId)
@@ -1186,13 +1206,13 @@ function UploadedSupplementJobTracker({
       if (!cancelled) {
         timerId = window.setTimeout(() => {
           void pollOnce()
-        }, pollIntervalMs)
+        }, effectivePollDelayMs)
       }
     }
 
     timerId = window.setTimeout(() => {
       void pollOnce()
-    }, pollIntervalMs)
+    }, effectivePollDelayMs)
 
     return () => {
       cancelled = true
@@ -1201,7 +1221,7 @@ function UploadedSupplementJobTracker({
         window.clearTimeout(timerId)
       }
     }
-  }, [documentId, isTrackedJobPolling, open, pollIntervalMs, pollRetryCount, trackedJobId])
+  }, [documentId, effectivePollDelayMs, isTrackedJobActive, isTrackedJobPaused, open, pollRetryCount, trackedJobId])
 
   const handleCancelTrackedJob = useCallback(async () => {
     if (!trackedJob || cancellingJob) {
@@ -1249,14 +1269,14 @@ function UploadedSupplementJobTracker({
     return null
   }
 
-  const trackedProgress = useMemo(() => {
-    const rawTrackedProgress = trackedJob
-      ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
-      : null
-    return rawTrackedProgress && isTrackedJobPaused
-      ? { ...rawTrackedProgress, supplement_wait_ends_at: null }
-      : rawTrackedProgress
-  }, [isTrackedJobPaused, trackedJob])
+  const rawTrackedProgress = trackedJob
+    ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
+    : null
+  const trackedProgress = rawTrackedProgress
+    ? (isActivelyWaitingForSupplementsJob(trackedJob)
+      ? rawTrackedProgress
+      : { ...rawTrackedProgress, supplement_wait_ends_at: null })
+    : null
   const terminalAlertText =
     trackedJob && !isTrackedJobActive && (trackedJob.status === 'failed' || trackedJob.status === 'cancelled')
       ? trackedJob.error_message || trackedJob.message || (trackedJob.status === 'cancelled' ? 'Cancelled' : 'Adding files failed.')
@@ -1286,7 +1306,9 @@ function UploadedSupplementJobTracker({
             >
               <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
                 <Chip size="small" label={PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL} color="warning" />
-                <Typography variant="body2">{PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}</Typography>
+                <Typography variant="body2">
+                  {resumeConflictMessage || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
+                </Typography>
               </Stack>
             </Alert>
           ) : isTrackedJobActive ? (
@@ -1382,6 +1404,7 @@ function ProviderFilesPart({
   const [submitting, setSubmitting] = useState(false)
   const [cancellingJob, setCancellingJob] = useState(false)
   const [cancelError, setCancelError] = useState<string | null>(null)
+  const [resumeConflictMessage, setResumeConflictMessage] = useState<string | null>(null)
   const [addRefusal, setAddRefusal] = useState<AddRefusalBanner | null>(null)
   const [importDisabled, setImportDisabled] = useState(false)
   const [trackedJobState, setTrackedJobState] = useState<TrackedJobState | null>(null)
@@ -1422,6 +1445,7 @@ function ProviderFilesPart({
     setSubmitting(false)
     setCancellingJob(false)
     setCancelError(null)
+    setResumeConflictMessage(null)
     setAddRefusal(null)
     setImportDisabled(false)
     setTrackedJobState(null)
@@ -1624,11 +1648,11 @@ function ProviderFilesPart({
   const trackedJobId = trackedJob?.job_id ?? null
   const isTrackedJobActive = trackedJob !== null && isActivePdfJobStatus(trackedJob.status)
   const isTrackedJobPaused = trackedJob !== null && trackedJob.status === 'paused'
-  const isTrackedJobPolling = isTrackedJobActive && !isTrackedJobPaused
 
   useEffect(() => {
     setCancellingJob(false)
     setCancelError(null)
+    setResumeConflictMessage(null)
   }, [documentId, open, trackedJobId])
 
   useEffect(() => {
@@ -1654,11 +1678,11 @@ function ProviderFilesPart({
           : current,
       )
       setCancelError(null)
+      setResumeConflictMessage(null)
       setPollError(null)
-      void queryClient.invalidateQueries({ queryKey: ['pdf-jobs'] })
     }
 
-    const reconcileConflict = async () => {
+    const reconcileConflict = async (conflictMessage?: string) => {
       try {
         const latest = await fetchPdfJob(targetJobId, { signal: controller.signal })
         if (
@@ -1674,22 +1698,25 @@ function ProviderFilesPart({
             ? { ...current, job: latest }
             : current,
         )
+        if (latest.status === 'paused' && conflictMessage?.trim()) {
+          setResumeConflictMessage(conflictMessage.trim())
+        } else {
+          setResumeConflictMessage(null)
+        }
         if (!isActivePdfJobStatus(latest.status)) {
           deleteRetainedAddJobIdIfMatches(targetDocumentId, targetJobId)
           await handleTrackedJobFinishedRef.current(targetDocumentId)
         }
       } catch {
-        // Ignore transient reconciliation errors; user can refresh or cancel manually.
+        if (!controller.signal.aborted && mountedRef.current && conflictMessage?.trim()) {
+          setResumeConflictMessage(conflictMessage.trim())
+        }
       }
     }
 
     const runAutoResume = () => {
       autoResumePausedSupplementJobs([trackedJob], {
         signal: controller.signal,
-        onResumed: applyResumed,
-        onConflict: () => {
-          void reconcileConflict()
-        },
       })
     }
 
@@ -1697,7 +1724,7 @@ function ProviderFilesPart({
       if (event.type === 'resumed' && event.job.job_id === targetJobId) {
         applyResumed(event.job)
       } else if (event.type === 'conflict' && event.jobId === targetJobId) {
-        void reconcileConflict()
+        void reconcileConflict(event.message)
       }
     })
 
@@ -1718,10 +1745,14 @@ function ProviderFilesPart({
       document.removeEventListener('visibilitychange', handleVisibleReturn)
       window.removeEventListener('focus', handleVisibleReturn)
     }
-  }, [documentId, open, queryClient, trackedJob])
+  }, [documentId, open, trackedJob])
+
+  const effectivePollDelayMs = isTrackedJobPaused
+    ? Math.max(pollIntervalMs, PDF_JOB_FALLBACK_POLL_INTERVAL_MS)
+    : pollIntervalMs
 
   useEffect(() => {
-    if (!open || !trackedJobId || !isTrackedJobPolling) {
+    if (!open || !trackedJobId || !isTrackedJobActive) {
       return
     }
     let cancelled = false
@@ -1730,6 +1761,14 @@ function ProviderFilesPart({
     const polledDocumentId = documentId
 
     const pollOnce = async () => {
+      if (isTrackedJobPaused && document.visibilityState === 'hidden') {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => {
+            void pollOnce()
+          }, effectivePollDelayMs)
+        }
+        return
+      }
       try {
         const latest = await fetchPdfJob(trackedJobId, { signal: controller.signal })
         if (cancelled || controller.signal.aborted) {
@@ -1744,6 +1783,9 @@ function ProviderFilesPart({
             ? { ...current, job: latest }
             : current,
         )
+        if (latest.status !== 'paused') {
+          setResumeConflictMessage(null)
+        }
         setPollError(null)
         if (!isActivePdfJobStatus(latest.status)) {
           deleteRetainedAddJobIdIfMatches(polledDocumentId, trackedJobId)
@@ -1794,13 +1836,13 @@ function ProviderFilesPart({
       if (!cancelled) {
         timerId = window.setTimeout(() => {
           void pollOnce()
-        }, pollIntervalMs)
+        }, effectivePollDelayMs)
       }
     }
 
     timerId = window.setTimeout(() => {
       void pollOnce()
-    }, pollIntervalMs)
+    }, effectivePollDelayMs)
 
     return () => {
       cancelled = true
@@ -1809,7 +1851,7 @@ function ProviderFilesPart({
         window.clearTimeout(timerId)
       }
     }
-  }, [open, documentId, trackedJobId, isTrackedJobPolling, pollIntervalMs, pollRetryCount])
+  }, [open, documentId, trackedJobId, isTrackedJobActive, isTrackedJobPaused, effectivePollDelayMs, pollRetryCount])
 
   const listingResult = listingQuery.data
   const others = useMemo(
@@ -2125,10 +2167,12 @@ function ProviderFilesPart({
     const rawTrackedProgress = trackedJob
       ? parseSupplementJobProgress(trackedJob.metadata, { currentStage: trackedJob.current_stage })
       : null
-    return rawTrackedProgress && isTrackedJobPaused
-      ? { ...rawTrackedProgress, supplement_wait_ends_at: null }
-      : rawTrackedProgress
-  }, [isTrackedJobPaused, trackedJob])
+    return rawTrackedProgress
+      ? (isActivelyWaitingForSupplementsJob(trackedJob)
+        ? rawTrackedProgress
+        : { ...rawTrackedProgress, supplement_wait_ends_at: null })
+      : null
+  }, [trackedJob])
   const retryableLeftOutFiles = useMemo(() => {
     if (
       !trackedJob
@@ -2168,7 +2212,9 @@ function ProviderFilesPart({
     >
       <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
         <Chip size="small" label={PAUSED_SUPPLEMENT_WAIT_CHIP_LABEL} color="warning" />
-        <Typography variant="body2">{PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}</Typography>
+        <Typography variant="body2">
+          {resumeConflictMessage || PAUSED_SUPPLEMENT_WAIT_STATUS_TEXT}
+        </Typography>
       </Stack>
     </Alert>
   ) : null
