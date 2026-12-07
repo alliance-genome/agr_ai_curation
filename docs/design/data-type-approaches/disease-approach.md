@@ -145,7 +145,7 @@ evidence_codes (ECO), data_provider — matching the LinkML `required` set.
   LinkML per-subtype subset comment.)
 - **Genetic sex** (`genetic_sex`, CV 'Genetic Sex'): `hermaphrodite` (1,586),
   `male` (12) — almost entirely WormBase; near-absent elsewhere.
-- **single_reference** (`evidenceitem_id` → `informationcontententity.curie`):
+- **single_reference** (`evidenceitem_id` → `reference.curie`):
   `AGRKB:` curies, e.g. `AGRKB:101000000829489`. (No raw PMID in this column;
   references are pre-resolved to AGRKB.)
 - **Subject identity** (`diseaseannotationsubject_id → biologicalentity.primaryexternalid`):

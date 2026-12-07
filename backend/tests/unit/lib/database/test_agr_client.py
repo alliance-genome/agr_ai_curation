@@ -9,7 +9,6 @@ from src.lib.database import agr_client
     "fn_name,kwargs",
     [
         ("get_genes_for_species", {"taxon_id": "NCBITaxon:9606", "limit": 5}),
-        ("get_disease_annotations_for_species", {"taxon_id": "NCBITaxon:9606"}),
         ("get_expression_annotations_for_species", {"taxon_id": "NCBITaxon:9606"}),
         ("get_available_species", {}),
     ],

@@ -190,11 +190,11 @@ def _blocked_export_behavior() -> dict[str, Any]:
         "verified_targets": [
             "public.allele_reference",
             "public.allelegeneassociation",
-            "public.allelegeneassociation_informationcontententity",
+            "public.allelegeneassociation_reference",
         ],
         "blocked_targets": [
             "public.allele_reference",
-            "public.allelegeneassociation_informationcontententity",
+            "public.allelegeneassociation_reference",
         ],
     }
 

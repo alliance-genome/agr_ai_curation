@@ -89,7 +89,7 @@ def _resolved_allele_association_envelope():
         if obj.object_type == "Reference":
             payload["reference_id"] = 247320
         elif obj.object_type == "EvidenceQuote":
-            payload["information_content_entity_id"] = 269867
+            payload["reference_id"] = 269867
         elif obj.object_type == "AllelePaperEvidenceAssociation":
             payload["association_id"] = 210252399
             # What the allele validator's write-back leaves on the association.
@@ -664,7 +664,7 @@ def test_allele_pack_records_grounded_metadata_and_blocks_writes():
         "public.reference",
         "public.allele_reference",
         "public.allelegeneassociation",
-        "public.allelegeneassociation_informationcontententity",
+        "public.allelegeneassociation_reference",
     }
     assert tables["public.allele_reference"]["verified_constraints"] == [
         "allele_reference_allele_id_fk references public.allele(id)",
@@ -680,7 +680,7 @@ def test_allele_pack_records_grounded_metadata_and_blocks_writes():
     assert write_behavior["verified_targets"] == [
         "public.allele_reference",
         "public.allelegeneassociation",
-        "public.allelegeneassociation_informationcontententity",
+        "public.allelegeneassociation_reference",
     ]
     assert "update public.allele" in write_behavior["blocked_operations"]
     assert (
@@ -840,7 +840,7 @@ def test_allele_submission_plan_emits_only_verified_non_mutating_operations_when
     assert plan["blockers"] == []
     assert [operation["target_table"] for operation in plan["operations"]] == [
         "public.allele_reference",
-        "public.allelegeneassociation_informationcontententity",
+        "public.allelegeneassociation_reference",
     ]
     assert all(
         operation["mutates_base_rows"] is False for operation in plan["operations"]
@@ -902,7 +902,7 @@ def test_allele_export_adapter_preserves_verified_operations_from_workspace_snap
     assert plan["blockers"] == []
     assert [operation["target_table"] for operation in plan["operations"]] == [
         "public.allele_reference",
-        "public.allelegeneassociation_informationcontententity",
+        "public.allelegeneassociation_reference",
     ]
 
 

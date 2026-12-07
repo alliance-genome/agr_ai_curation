@@ -809,7 +809,7 @@ object_definitions:
               class: DiseaseAnnotationDTO
               slot: reference_curie
               range: string
-              db_table: informationcontententity
+              db_table: reference
               db_column: curie
       - field_path: evidence_code_curies
         field_type: array
@@ -2138,7 +2138,7 @@ object_definitions:
               class: DiseaseAnnotationDTO
               slot: reference_curie
               range: string
-              db_table: informationcontententity
+              db_table: reference
               db_column: curie
       - field_path: evidence_code_curies
         field_type: array
@@ -3458,7 +3458,7 @@ object_definitions:
               class: DiseaseAnnotationDTO
               slot: reference_curie
               range: string
-              db_table: informationcontententity
+              db_table: reference
               db_column: curie
       - field_path: evidence_code_curies
         field_type: array
@@ -4780,7 +4780,7 @@ object_definitions:
               class: DiseaseAnnotationDTO
               slot: reference_curie
               range: string
-              db_table: informationcontententity
+              db_table: reference
               db_column: curie
       - field_path: evidence_code_curies
         field_type: array

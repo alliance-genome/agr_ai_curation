@@ -86,20 +86,6 @@ def get_genes_for_species(taxon_id: str, limit: Optional[int] = None) -> list:
     return db.get_genes_by_taxon(taxon_id, limit=limit)
 
 
-def get_disease_annotations_for_species(taxon_id: str) -> list:
-    """
-    Convenience function to get disease annotations for a species.
-
-    Args:
-        taxon_id: NCBI Taxon ID (e.g., 'NCBITaxon:10090')
-
-    Returns:
-        List of dictionaries with disease annotation data
-    """
-    db = _require_agr_db_client()
-    return db.get_disease_annotations(taxon_id)
-
-
 def get_expression_annotations_for_species(taxon_id: str) -> list:
     """
     Convenience function to get expression annotations for a species.
