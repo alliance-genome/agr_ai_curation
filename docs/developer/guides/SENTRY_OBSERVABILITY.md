@@ -942,6 +942,14 @@ shared identifier hash function. Tool, source, and error classification remain
 tags; raw application trace/session/curator IDs are omitted from custom Sentry
 payloads. Sentry SDK tracing identifiers and the separate SNS payload are unchanged.
 
+When a batch worker reaches its local lease deadline without a confirmed renewal,
+it fences active papers and reports one `batch` / `renew_batch_lease` event with
+`failure_category=local_lease_expired`. A rejected heartbeat or a document
+checkpoint that detects expiry while the worker still owns the lease triggers
+the same alert, even if the local timer has yet to run. The event omits request data, batch
+identifiers and database error details. Retry warnings stay in the logs.
+User cancellation and confirmed ownership transfer do not emit this alert.
+
 Batch ZIP downloads report recoverable member write/compression failures with
 component `batch_zip` and operation `entry_write_failed`. A failed construction
 whose requesting coroutine was cancelled reports `abandoned_build_failed` when

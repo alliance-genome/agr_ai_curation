@@ -12,6 +12,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -179,6 +180,13 @@ class _InMemoryBatchStore:
 
 
 @pytest.fixture
+def runtime_capture(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr(processor, "report_runtime_exception", capture)
+    return capture
+
+
+@pytest.fixture
 def in_memory_batch_env(monkeypatch):
     processor.reset_batch_paper_pool()
     store = _InMemoryBatchStore()
@@ -224,6 +232,8 @@ def in_memory_batch_env(monkeypatch):
                 batch is not None
                 and batch.status == BatchStatus.RUNNING
                 and batch.lease_owner == owner
+                and batch.lease_expires_at is not None
+                and batch.lease_expires_at > datetime.now(timezone.utc)
             )
 
     def release_lease(_service, batch_id, owner):
@@ -468,6 +478,7 @@ def test_process_wide_cap_enforced_across_two_concurrent_batches(
 def test_batch_cancellation_fans_out_stop_to_all_in_flight_papers(
     in_memory_batch_env,
     monkeypatch,
+    runtime_capture,
 ) -> None:
     monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
@@ -525,12 +536,14 @@ def test_batch_cancellation_fans_out_stop_to_all_in_flight_papers(
     assert {doc_id for _run_id, doc_id, _owner in interrupted_calls} == set(cancelled_docs)
     assert in_memory_batch_env.completed_batches == []
     assert batch.status == BatchStatus.CANCELLED
+    runtime_capture.assert_not_called()
     assert sum(d.status == BatchDocumentStatus.PENDING for d in batch.documents) == 1
 
 
 def test_lease_loss_stops_all_in_flight_papers_without_cancelling_review_steps(
     in_memory_batch_env,
     monkeypatch,
+    runtime_capture,
 ) -> None:
     monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
@@ -568,14 +581,15 @@ def test_lease_loss_stops_all_in_flight_papers_without_cancelling_review_steps(
     # Lease loss does NOT mark review steps as batch_cancelled; takeover/recovery owns them.
     assert interrupted_calls == []
     assert in_memory_batch_env.completed_batches == []
+    runtime_capture.assert_not_called()
 
 
 def test_cancel_racing_between_cancel_check_and_heartbeat_still_interrupts_documents(
     in_memory_batch_env,
     monkeypatch,
+    runtime_capture,
 ) -> None:
-    """If a batch is cancelled right before heartbeat_batch_lease returns False, re-checking
-    is_batch_cancelled must classify the stop as cancellation (not lease loss)."""
+    """A cancellation committed during renewal must still interrupt the documents."""
     monkeypatch.setenv("BATCH_MAX_PARALLEL_PAPERS", "2")
     monkeypatch.setenv("BATCH_CANCEL_POLL_INTERVAL_SECONDS", "0.02")
     monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0.02)
@@ -613,6 +627,7 @@ def test_cancel_racing_between_cancel_check_and_heartbeat_still_interrupts_docum
     with lock:
         assert len(interrupted_docs) == 2
     assert in_memory_batch_env.completed_batches == []
+    runtime_capture.assert_not_called()
 
 
 def test_skipped_papers_at_creation_and_runtime_do_not_leak_slots(
@@ -726,6 +741,7 @@ def test_shutdown_stops_and_joins_active_batch_and_blocks_pool_respawn(
 def test_independent_lease_deadline_timer_fences_papers_while_heartbeat_blocks(
     in_memory_batch_env,
     monkeypatch,
+    runtime_capture,
 ) -> None:
     """Even when a synchronous DB heartbeat blocks indefinitely, the independent
     lease-deadline Timer must fence all active papers once the lease expires."""
@@ -783,12 +799,79 @@ def test_independent_lease_deadline_timer_fences_papers_while_heartbeat_blocks(
     assert not worker.is_alive()
     assert len(fenced_docs) == 2
     assert in_memory_batch_env.completed_batches == []
+    runtime_capture.assert_called_once()
 
 
+def test_transient_lease_renewal_failure_recovers_without_alerting(
+    in_memory_batch_env, monkeypatch, runtime_capture, caplog,
+) -> None:
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: 0.02)
+    batch = in_memory_batch_env.store.add_batch(doc_count=1)
+    renewed = threading.Event()
+    heartbeat = BatchService.heartbeat_batch_lease
+    attempts = 0
+
+    def retry_heartbeat(service, batch_id, owner, seconds):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("private-monitor-payload")
+        result = heartbeat(service, batch_id, owner, seconds)
+        if result:
+            renewed.set()
+        return result
+
+    async def finish_after_renewal(*, document_id, **_kwargs):
+        assert await asyncio.to_thread(renewed.wait, 5.0)
+        return _ok_result(document_id)
+
+    monkeypatch.setattr(BatchService, "heartbeat_batch_lease", retry_heartbeat)
+    monkeypatch.setattr(processor, "_execute_flow_for_document", finish_after_renewal)
+    processor.process_batch_task(batch.id)
+
+    assert renewed.is_set()
+    assert batch.completed_documents == 1
+    runtime_capture.assert_not_called()
+    assert "private-monitor-payload" not in caplog.text
+    retry_logs = [r for r in caplog.records if "renewal will retry" in r.getMessage()]
+    assert len(retry_logs) == 1
+    assert getattr(retry_logs[0], "sentry_skip_event", False)
+
+
+@pytest.mark.parametrize("observer", ["heartbeat", "document_checkpoint"])
+def test_expired_owned_lease_reports_before_deadline_timer(
+    in_memory_batch_env, monkeypatch, runtime_capture, observer,
+) -> None:
+    # Put the database deadline in the past while the local timer is still pending.
+    heartbeat_interval = 0.02 if observer == "heartbeat" else 1800
+    monkeypatch.setattr(processor, "get_batch_worker_heartbeat_seconds", lambda: heartbeat_interval)
+    monkeypatch.setattr(processor, "get_batch_worker_lease_seconds", lambda: 3600)
+    batch = in_memory_batch_env.store.add_batch(doc_count=1)
+
+    async def run_paper(*, document_id, **_kwargs):
+        with in_memory_batch_env.store.lock:
+            batch.lease_expires_at = datetime.now(timezone.utc)
+        if observer == "heartbeat":
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=5.0)
+        return _ok_result(document_id)
+
+    monkeypatch.setattr(processor, "_execute_flow_for_document", run_paper)
+    processor.process_batch_task(batch.id)
+
+    assert batch.status == BatchStatus.RUNNING
+    assert batch.documents[0].status == BatchDocumentStatus.PROCESSING
+    assert in_memory_batch_env.released_leases == []
+    runtime_capture.assert_called_once()
+    assert runtime_capture.call_args.kwargs["tags"] == {"failure_category": "local_lease_expired"}
+
+
+@pytest.mark.parametrize("capture_raises", [False, True], ids=["reported", "reporting-failed"])
 def test_monitor_fences_active_papers_on_local_lease_expiry_and_sanitizes_db_errors(
     in_memory_batch_env,
     monkeypatch,
     caplog,
+    runtime_capture,
+    capture_raises,
 ) -> None:
     """During a sustained DB outage, the monitor must fence active papers once the
     local confirmed lease deadline passes, and must never log raw SQLAlchemy params."""
@@ -801,10 +884,14 @@ def test_monitor_fences_active_papers_on_local_lease_expiry_and_sanitizes_db_err
 
     batch = in_memory_batch_env.store.add_batch(doc_count=2)
     secret_param = "secret-monitor-sql-param-value"
+    private_url = "postgresql://private-host.invalid/test"
+    fake_password = "private-monitor-credential"
+    if capture_raises:
+        runtime_capture.side_effect = RuntimeError(private_url)
     db_outage = OperationalError(
         "SELECT status FROM batches WHERE secret = %(secret)s",
         {"secret": secret_param},
-        RuntimeError(f"connection lost for {secret_param}"),
+        RuntimeError(f"connection lost for {private_url} with password {fake_password}"),
     )
 
     outage_armed = threading.Event()
@@ -839,9 +926,29 @@ def test_monitor_fences_active_papers_on_local_lease_expiry_and_sanitizes_db_err
 
     assert len(fenced_docs) == 2
     assert in_memory_batch_env.completed_batches == []
+    assert in_memory_batch_env.released_leases == []
+    runtime_capture.assert_called_once()
+    (error,) = runtime_capture.call_args.args
+    assert isinstance(error, RuntimeError)
+    assert str(error) == "Batch lease renewal deadline expired"
+    assert error.__traceback__ is not None
+    assert error.__cause__ is error.__context__ is None
+    assert runtime_capture.call_args.kwargs == {
+        "component": "batch",
+        "operation": "renew_batch_lease",
+        "tags": {"failure_category": "local_lease_expired"},
+        "include_request": False,
+    }
     assert secret_param not in caplog.text
+    assert private_url not in caplog.text
+    assert fake_password not in caplog.text
     assert "OperationalError" in caplog.text
     assert "local lease deadline expired" in caplog.text
+    warnings = [
+        r for r in caplog.records if r.name == processor.__name__ and r.levelno >= logging.WARNING
+    ]
+    assert all(getattr(r, "sentry_skip_event", False) for r in warnings)
+    assert ("Failed to report batch lease expiry to Sentry" in caplog.text) == capture_raises
 
 
 def test_periodic_monitor_ticks_update_active_per_paper_peak_threads(
