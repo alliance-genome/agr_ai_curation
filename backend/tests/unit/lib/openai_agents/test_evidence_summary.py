@@ -1611,7 +1611,7 @@ def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_l
     read_tool_calls = [
         streaming_tools.SpecialistToolCall(tool_name="read_chunk", tool_args={"chunk_index": 0})
     ]
-    reported_drop_ids: set[int] = set()
+    reported_drop_ids: set[str] = set()
     rejected_feedback = streaming_tools._structured_specialist_finalization_feedback(
         rejected_payload,
         expected_output_type=GeneExtractionResultEnvelope,
@@ -1628,17 +1628,29 @@ def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_l
         expected_output_type=GeneExtractionResultEnvelope,
         finalization_config={"checks": ["pdf_evidence"]},
         tool_calls=read_tool_calls,
-        live_evidence_records=[valid_live, corrupted_live],
+        live_evidence_records=[valid_live, dict(corrupted_live)],
         reported_drop_ids=reported_drop_ids,
     )
     assert accepted_feedback.accepted_payload is not None
+    assert len(reports) == 1
+
+    from unittest.mock import Mock
+    from src.lib.openai_agents.extraction_builder_workspace import stage_extraction_payload
+
+    stage_extraction_payload(
+        accepted_feedback.accepted_payload,
+        workspace=Mock(),
+        candidate_id="runner_structured_result",
+        evidence_records=[valid_live, dict(corrupted_live)],
+        reported_drop_ids=reported_drop_ids,
+    )
     assert len(reports) == 1
 
     raw_output = json.dumps(valid_payload)
     canonical_text = streaming_tools._canonicalize_structured_output_text(
         raw_output,
         expected_output_type=GeneExtractionResultEnvelope,
-        preferred_evidence_records=[valid_live, corrupted_live],
+        preferred_evidence_records=[valid_live, dict(corrupted_live)],
         reported_drop_ids=reported_drop_ids,
     )
     streaming_tools._emit_specialist_evidence_summary_or_raise(
@@ -1657,3 +1669,13 @@ def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_l
 
     assert len(reports) == 1
     assert reports[0][1]["context"]["step"] == "recorded_registry"
+
+    # A distinct malformed evidence_record_id is still reported, not suppressed by object reuse.
+    distinct_corrupted = {**corrupted_live, "evidence_record_id": "ev-corrupted-2"}
+    canonicalize_structured_result_payload(
+        valid_payload,
+        payload_evidence="model_written",
+        preferred_evidence_records=[valid_live, distinct_corrupted],
+        reported_drop_ids=reported_drop_ids,
+    )
+    assert len(reports) == 2

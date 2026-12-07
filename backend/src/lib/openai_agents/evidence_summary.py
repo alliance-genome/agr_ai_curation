@@ -342,7 +342,7 @@ def _normalize_evidence_record(
     *,
     entity_fallback: Optional[str] = None,
     report_recorded_drops: bool = False,
-    reported_drop_ids: Optional[set[int]] = None,
+    reported_drop_ids: Optional[set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Normalize one evidence record and guarantee a stable evidence_record_id."""
 
@@ -364,9 +364,9 @@ def _normalize_evidence_record(
     if core_fields is None:
         raw_status = str(record_dict.get("status") or "").strip().lower()
         if report_recorded_drops and raw_status in ("", "verified", "active"):
-            record_key = id(value)
-            if reported_drop_ids is None or record_key not in reported_drop_ids:
-                if reported_drop_ids is not None:
+            record_key = _normalize_optional_text(record_dict.get("evidence_record_id"))
+            if reported_drop_ids is None or record_key is None or record_key not in reported_drop_ids:
+                if reported_drop_ids is not None and record_key is not None:
                     reported_drop_ids.add(record_key)
                 _report_dropped_verified_evidence(
                     source="recorded_registry",
@@ -761,7 +761,7 @@ class _EvidenceRegistry:
         values: Any,
         *,
         report_recorded_drops: bool = True,
-        reported_drop_ids: Optional[set[int]] = None,
+        reported_drop_ids: Optional[set[str]] = None,
     ) -> None:
         """Add record_evidence output; later recordings of an ID replace earlier ones."""
 
@@ -865,7 +865,7 @@ class _EvidenceRegistry:
         entity_fallback: Optional[str] = None,
         allow_locator_fallback: bool = False,
         report_recorded_drops: bool = False,
-        reported_drop_ids: Optional[set[int]] = None,
+        reported_drop_ids: Optional[set[str]] = None,
     ) -> List[str]:
         if not isinstance(values, list):
             return []
@@ -890,7 +890,7 @@ class _EvidenceRegistry:
         entity_fallback: Optional[str] = None,
         allow_locator_fallback: bool = False,
         report_recorded_drops: bool = False,
-        reported_drop_ids: Optional[set[int]] = None,
+        reported_drop_ids: Optional[set[str]] = None,
     ) -> Optional[str]:
         normalized_record = _normalize_evidence_record(
             value,
@@ -1361,7 +1361,7 @@ def canonicalize_structured_result_payload(
     preferred_evidence_records: Any = None,
     payload_evidence: Literal["model_written", "persisted"],
     report_recorded_drops: bool = True,
-    reported_drop_ids: Optional[set[int]] = None,
+    reported_drop_ids: Optional[set[str]] = None,
 ) -> Any:
     """Collapse duplicate retained normalized items in structured extraction payloads.
 

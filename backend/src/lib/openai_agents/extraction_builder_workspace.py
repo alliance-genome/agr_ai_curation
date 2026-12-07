@@ -690,6 +690,7 @@ def stage_extraction_payload(
     workspace: ExtractionBuilderWorkspace,
     candidate_id: str,
     evidence_records: Iterable[Mapping[str, Any]] | None = None,
+    reported_drop_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Stage one canonical payload candidate without finalizing the workspace."""
 
@@ -698,6 +699,7 @@ def stage_extraction_payload(
         dict(payload),
         preferred_evidence_records=preferred_evidence_records,
         payload_evidence="model_written",
+        reported_drop_ids=reported_drop_ids,
     )
     workspace.apply_scope_metadata(
         document_id=_scope_value_from_payload(

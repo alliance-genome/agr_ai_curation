@@ -506,7 +506,7 @@ class _StructuredSpecialistFinalizationState:
     incomplete_payload: Optional[Dict[str, Any]] = None
     last_rejection: Optional[Dict[str, Any]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)
-    reported_recorded_drop_ids: set[int] = field(default_factory=set)
+    reported_recorded_drop_ids: set[str] = field(default_factory=set)
 
     @property
     def accepted(self) -> bool:
@@ -1331,7 +1331,7 @@ def _canonicalize_structured_output_text(
     *,
     expected_output_type: Any,
     preferred_evidence_records: List[Dict[str, Any]],
-    reported_drop_ids: Optional[set[int]] = None,
+    reported_drop_ids: Optional[set[str]] = None,
 ) -> str:
     """Collapse duplicate normalized items before the supervisor reads structured output."""
 
@@ -2400,7 +2400,7 @@ def _structured_specialist_finalization_feedback(
     tool_calls: List["SpecialistToolCall"],
     live_evidence_records: List[Dict[str, Any]],
     compact_result: DomainValidatorResultBase | None = None,
-    reported_drop_ids: Optional[set[int]] = None,
+    reported_drop_ids: Optional[set[str]] = None,
 ) -> _StructuredSpecialistFinalizationFeedback:
     output_type_name = _output_type_name(expected_output_type)
     finalization_config = finalization_config or {}
