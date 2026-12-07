@@ -555,7 +555,7 @@ The view exposes compact JSONB metadata only: context IDs, prompt hashes/lengths
 
 - `GET /api/users/me` – returns the auto-provisioned PostgreSQL record (`id`, `auth_sub`, `email`, `display_name`, timestamps). Triggers provisioning if the user does not exist.
 - `GET /api/auth/login` – redirects to Cognito Hosted UI. Requires browser interaction.
-- `GET /api/auth/callback` – exchanges the authorization code, sets the `cognito_token` cookie.
+- `GET /api/auth/callback` – exchanges the authorization code and sets the `auth_token` session cookie. Users with only the retired `cognito_token` cookie must sign in again.
 - `POST /api/auth/logout` – clears cookies + performs Cognito global logout.
 
 When `DEV_MODE=true` the dependency injects:
@@ -576,8 +576,7 @@ Use `/api/users/me` to confirm env parity before running tests.
 The PDF viewer document list, detail, URL-resolution, and content endpoints
 require authentication and enforce the same database-user ownership policy for
 metadata and PDF bytes. The commands below work without explicit credentials
-only when `DEV_MODE=true`; otherwise, send the authenticated `cognito_token`
-cookie. Endpoints:
+only when `DEV_MODE=true`. Otherwise, send the `auth_token` session cookie.
 
 ```bash
 curl http://localhost:8000/api/pdf-viewer/documents | jq

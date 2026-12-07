@@ -398,9 +398,10 @@ new linked rerun job.
 
 ### Human admission boundary
 
-The submission dependency validates the actual AI Curation `auth_token` (or
-`cognito_token`) cookie through the configured application provider. Service
-callers instead supply an ephemeral `X-Benchmark-Curator-Authorization: Bearer …`
+The submission dependency validates the AI Curation `auth_token` session cookie
+through the configured application provider. It ignores the retired
+`cognito_token` cookie. Service callers instead supply an ephemeral
+`X-Benchmark-Curator-Authorization: Bearer …`
 credential for that same execution target audience. A portal login token issued
 for a different client is not implicitly trusted. Audience verification remains
 enabled; provisioning a new cross-client trust relationship is not part of this
@@ -409,7 +410,7 @@ API implementation.
 Benchmark orchestration authorization remains separate. Non-service callers
 must match the curator's subject; only the existing verified Cognito M2M profile
 may have a distinct service owner. The ABC delegated-source header cannot
-establish human identity. Ambiguous cookie-plus-curator-header requests fail.
+establish human identity. Sending both `auth_token` and the curator header returns HTTP 401.
 `BENCHMARK_CURATOR_AUTH_MAX_BYTES` defaults to 8192 for the human credential.
 
 Admission captures only the existing token-free execution receipt, then checks

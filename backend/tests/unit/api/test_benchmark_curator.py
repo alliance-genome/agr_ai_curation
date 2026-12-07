@@ -13,10 +13,10 @@ from src.models.sql.user import User
 from src.lib.security.redaction import REDACTED, redact_secrets
 
 
-def request(cookie=None, source=None):
+def request(cookie=None, source=None, *, cookie_name="auth_token"):
     headers = []
     if cookie:
-        headers.append((b"cookie", f"auth_token={cookie}".encode()))
+        headers.append((b"cookie", f"{cookie_name}={cookie}".encode()))
     if source:
         headers.append((b"x-benchmark-delegated-source-authorization", source.encode()))
     return Request({"type": "http", "headers": headers})
@@ -57,6 +57,31 @@ async def test_verified_cookie_or_separate_human_token_returns_only_receipt(boun
     provider.validate_token.assert_awaited_once_with(cookie or "human-token")
     current.assert_awaited_once_with(result)
     factory.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_retired_cookie_does_not_conflict_with_curator_header(boundary):
+    req = request("stale-cookie", cookie_name="cognito_token")
+    result = await admission.require_benchmark_curator(req, {"sub": "curator"}, "Bearer human-token")
+    assert result.subject == "curator"
+    boundary[0].validate_token.assert_awaited_once_with("human-token")
+
+
+@pytest.mark.asyncio
+async def test_retired_cookie_alone_is_unauthorized(boundary):
+    req = request("stale-cookie", cookie_name="cognito_token")
+    with pytest.raises(HTTPException) as error:
+        await admission.require_benchmark_curator(req, {"sub": "curator"}, None)
+    assert error.value.status_code == 401
+    boundary[0].validate_token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refreshed_curator_token_takes_precedence_over_session_cookie(boundary):
+    req = request("old-session-token")
+    req.state.refreshed_id_token = "refreshed-token"
+    await admission.require_benchmark_curator(req, {"sub": "curator"}, None)
+    boundary[0].validate_token.assert_awaited_once_with("refreshed-token")
 
 
 @pytest.mark.asyncio
