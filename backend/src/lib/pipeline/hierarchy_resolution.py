@@ -579,7 +579,7 @@ OUTPUT: Refer to sections only by their [n] numbers; never repeat title text. Re
 
             # Record the resolved output while the Sentry span is still active so
             # Tier 2 captures the classifier result details on the span.
-            if resolved is not None:
+            if resolved is not None and sentry_span is not None:
                 set_redacted_ai_span_data(
                     sentry_span,
                     "ai_curation.validation.status",

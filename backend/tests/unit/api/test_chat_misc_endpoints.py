@@ -1093,6 +1093,12 @@ async def test_chat_endpoint_keeps_sentry_transaction_open_for_non_stream(monkey
     _patch_chat_impl(monkeypatch, "get_groups_from_provider_groups", lambda _groups: [])
     _patch_chat_impl(monkeypatch, "get_supervisor_tool_agent_map", lambda _active_groups=None: {})
     _patch_chat_impl(monkeypatch, "gen_ai_workflow_transaction", _fake_transaction)
+    identifier_calls = []
+    _patch_chat_impl(
+        monkeypatch,
+        "set_sentry_transaction_identifiers",
+        lambda **kwargs: identifier_calls.append(kwargs),
+    )
 
     async def _stream(**_kwargs):
         yield {"type": "RUN_STARTED", "data": {"trace_id": "trace-non-stream"}}
@@ -1132,6 +1138,11 @@ async def test_chat_endpoint_keeps_sentry_transaction_open_for_non_stream(monkey
     assert ("data", "ai_curation.agent.output", "final answer") in calls
     assert ("status", "ok") in calls
     assert calls[-1] == ("exit", None)
+    assert identifier_calls == [
+        {"session_id": "session-non-stream-sentry"},
+        {"document_id": doc_non_stream_id},
+        {"trace_id": "trace-non-stream"},
+    ]
     assert commits == ["commit", "commit"]
 
 

@@ -10,7 +10,8 @@ import subprocess
 import sys
 import textwrap
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -1811,7 +1812,7 @@ def test_initialize_sentry_calls_sdk_with_safe_options(monkeypatch, caplog):
     assert init["max_request_body_size"] == "never"
     assert init["send_default_pii"] is False
     assert len(init["integrations"]) == 3
-    assert "stream_gen_ai_spans" not in init
+    assert init["stream_gen_ai_spans"] is False
     assert calls["starlette_integration"] == {
         "failed_request_status_codes": set(),
     }
@@ -1970,7 +1971,7 @@ def test_initialize_sentry_streaming_requires_ai_monitoring_master_flag(monkeypa
     monkeypatch.setenv("SENTRY_GEN_AI_STREAM_SPANS_ENABLED", "true")
 
     assert sentry.initialize_sentry_if_configured() is True
-    assert "stream_gen_ai_spans" not in calls["init"]
+    assert calls["init"]["stream_gen_ai_spans"] is False
 
 
 def test_initialize_sentry_optional_ai_integration_failure_is_non_fatal(
@@ -2510,3 +2511,614 @@ def test_reset_sentry_sdk_state_closes_active_client_and_clears_scope_processors
     assert sentry_sdk.get_global_scope()._event_processors == []
     assert sentry_sdk.get_isolation_scope()._event_processors == []
     assert sentry._INITIALIZED is False
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    ["off", "false", "none", "not-a-rate", "nan", "inf", "-inf", "-1", "-0.01", "1.01", "4"],
+)
+def test_get_sentry_settings_invalid_sample_rates_fall_back_to_disabled(
+    monkeypatch,
+    caplog,
+    raw_value,
+):
+    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", raw_value)
+    monkeypatch.setenv("SENTRY_PROFILES_SAMPLE_RATE", raw_value)
+
+    with caplog.at_level(logging.WARNING, logger=sentry.__name__):
+        settings = sentry.get_sentry_settings()
+
+    assert settings.traces_sample_rate is None
+    assert settings.profiles_sample_rate is None
+    assert "Invalid sample rate for SENTRY_TRACES_SAMPLE_RATE; leaving disabled" in caplog.text
+    assert "Invalid sample rate for SENTRY_PROFILES_SAMPLE_RATE; leaving disabled" in caplog.text
+    if raw_value == "not-a-rate":
+        assert raw_value not in caplog.text
+
+
+@pytest.mark.parametrize("raw_value,expected", [("0", 0.0), ("0.0", 0.0), ("1", 1.0), ("1.0", 1.0)])
+def test_get_sentry_settings_accepts_sample_rate_boundaries(monkeypatch, raw_value, expected):
+    monkeypatch.setenv("SENTRY_TRACES_SAMPLE_RATE", raw_value)
+    monkeypatch.setenv("SENTRY_PROFILES_SAMPLE_RATE", raw_value)
+
+    settings = sentry.get_sentry_settings()
+
+    assert settings.traces_sample_rate == expected
+    assert settings.profiles_sample_rate == expected
+
+
+def test_hash_sentry_identifier_accepts_uuid():
+    raw_uuid = uuid4()
+    assert sentry.hash_sentry_identifier(raw_uuid) == sentry.hash_sentry_identifier(str(raw_uuid))
+    assert sentry.hash_sentry_identifier(raw_uuid).startswith("sha256:")
+
+
+def test_disabled_manual_ai_wrappers_skip_preview_scrubbing_and_keep_langfuse_independent(
+    monkeypatch,
+):
+    from src.lib.openai_agents import langfuse_client
+
+    def _forbid_preview_scrub(*_args, **_kwargs):
+        raise AssertionError("AI preview scrubbing must not run when AI monitoring is disabled")
+
+    def _forbid_sentry_import(_name: str):
+        raise AssertionError("sentry_sdk must not be imported by disabled manual AI wrappers")
+
+    monkeypatch.setattr(sentry, "_scrub_ai_content", _forbid_preview_scrub)
+    monkeypatch.setattr(sentry.importlib, "import_module", _forbid_sentry_import)
+
+    large_preview = {"prompt": "x" * 50000, "messages": ["y" * 50000]}
+    with sentry.gen_ai_workflow_transaction(
+        name="/api/chat/stream",
+        workflow="assistant_chat_stream",
+        conversation_id="session-disabled",
+        document_id="doc-disabled",
+        input_preview=large_preview,
+    ) as tx:
+        assert tx is None
+        sentry.set_redacted_ai_span_data(tx, "ai_curation.agent.output", large_preview)
+        with sentry.gen_ai_conversation_scope("session-disabled"):
+            with sentry.gen_ai_invoke_agent_span(
+                agent_name="Supervisor Agent",
+                model="gpt-6.1-sol",
+                conversation_id="session-disabled",
+                input_preview=large_preview,
+                output_preview=large_preview,
+            ) as span:
+                assert span is None
+                sentry.set_redacted_ai_span_data(span, "ai_curation.agent.output", large_preview)
+
+    # Langfuse client initialization and Agents SDK tracing remain independent of errors-only Sentry.
+    fake_client = Mock()
+    fake_client.auth_check.return_value = True
+    instrument_calls: list[dict] = []
+
+    class FakeInstrumentor:
+        def instrument(self, **kwargs):
+            instrument_calls.append(kwargs)
+
+    from src.lib.observability import cost_tracing
+
+    cost_calls: list[bool] = []
+    monkeypatch.setattr(langfuse_client, "LANGFUSE_HOST", "http://langfuse:3000")
+    monkeypatch.setattr(langfuse_client, "LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setattr(langfuse_client, "LANGFUSE_SECRET_KEY", "sk-lf-test")
+    monkeypatch.setattr(langfuse_client, "_langfuse_client", None)
+    monkeypatch.setattr(langfuse_client, "_openai_agents_instrumented", False)
+    monkeypatch.setattr(
+        cost_tracing,
+        "install_cost_tracing",
+        lambda: cost_calls.append(True),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "langfuse",
+        SimpleNamespace(Langfuse=lambda **_kw: fake_client),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "openinference.instrumentation.openai_agents",
+        SimpleNamespace(OpenAIAgentsInstrumentor=FakeInstrumentor),
+    )
+
+    with patch.dict(os.environ, {}, clear=False):
+        client = langfuse_client.initialize_langfuse()
+    assert client is fake_client
+    assert langfuse_client.is_openai_agents_tracing_enabled() is True
+    assert instrument_calls == [{"exclusive_processor": True}]
+    assert cost_calls == [True]
+
+
+def test_set_sentry_transaction_identifiers_scopes_tags_to_owned_scope_and_never_leaks_on_worker_thread():
+    pytest.importorskip("sentry_sdk")
+    script = textwrap.dedent(
+        """
+        import json
+        import os
+        import threading
+        from uuid import UUID
+
+        import sentry_sdk
+        from sentry_sdk.transport import Transport
+        from src.lib.observability import sentry
+        from src.lib.observability.runtime import report_runtime_exception
+
+        for key in list(os.environ):
+            if key.startswith("SENTRY_"):
+                os.environ.pop(key, None)
+
+        class CaptureTransport(Transport):
+            def __init__(self, options=None):
+                super().__init__(options)
+                self.events = []
+                self.transactions = []
+
+            def capture_envelope(self, envelope):
+                for item in envelope.items:
+                    item_type = item.headers.get("type")
+                    if item_type == "event":
+                        self.events.append(json.loads(item.get_bytes().decode("utf-8")))
+                    elif item_type == "transaction":
+                        self.transactions.append(json.loads(item.get_bytes().decode("utf-8")))
+
+        transport = CaptureTransport()
+        orig_init = sentry_sdk.init
+        sentry_sdk.init = lambda **kw: orig_init(**kw, transport=transport)
+        os.environ["SENTRY_DSN"] = "http://public@example.invalid/1"
+        os.environ["SENTRY_ALLOW_INSECURE_DSN"] = "true"
+        try:
+            assert sentry.initialize_sentry_if_configured() is True
+        finally:
+            sentry_sdk.init = orig_init
+
+        # Top-level call outside an owned scope must not pollute root isolation scope.
+        root_iso = sentry_sdk.get_isolation_scope()
+        sentry.set_sentry_transaction_identifiers(
+            session_id="root-session-must-not-leak",
+            trace_id="root-trace-must-not-leak",
+        )
+        assert "ai_curation.chat.session_id_hash" not in root_iso._tags
+        assert "ai_curation.trace.id_hash" not in root_iso._tags
+
+        # Long-lived worker thread: unowned calls must not leak, and sequential
+        # sentry_correlation_scope() blocks must isolate tags cleanly.
+        worker_errors = []
+        flow_uuid = UUID("11111111-2222-3333-4444-555555555555")
+        doc_uuid = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+        def worker():
+            try:
+                sentry.set_sentry_transaction_identifiers(
+                    session_id="unowned-worker-session",
+                )
+                report_runtime_exception(
+                    RuntimeError("worker unowned event"),
+                    component="worker",
+                    operation="unowned_op",
+                )
+                with sentry.sentry_correlation_scope(
+                    session_id="worker-op-1",
+                    document_id=doc_uuid,
+                    flow_id=flow_uuid,
+                ):
+                    sentry.set_sentry_transaction_identifiers(trace_id="worker-trace-1")
+                    report_runtime_exception(
+                        RuntimeError("worker op 1 error"),
+                        component="worker",
+                        operation="op_1",
+                    )
+                report_runtime_exception(
+                    RuntimeError("worker op 2 unrelated error"),
+                    component="worker",
+                    operation="op_2",
+                )
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        assert not worker_errors, repr(worker_errors)
+        sentry_sdk.flush(timeout=1)
+
+        # Child threads (threading.Thread and asyncio.to_thread) spawned during an
+        # HTTP request must NOT mutate the parent request's scope or shared transaction.
+        import asyncio
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        req_thread_errors = []
+        app = FastAPI()
+        app.add_middleware(sentry.SentryCorrelationScopeMiddleware)
+
+        @app.get("/spawn-thread")
+        async def spawn_thread():
+            sentry.set_sentry_transaction_identifiers(session_id="http-parent-session")
+
+            def child_worker():
+                try:
+                    sentry.set_sentry_transaction_identifiers(
+                        session_id="child-unscoped-session",
+                        trace_id="child-unscoped-trace",
+                    )
+                    report_runtime_exception(
+                        RuntimeError("child thread unrelated error"),
+                        component="worker",
+                        operation="child_unscoped",
+                    )
+                except BaseException as exc:
+                    req_thread_errors.append(exc)
+
+            child = threading.Thread(target=child_worker)
+            child.start()
+            child.join(timeout=10)
+            await asyncio.to_thread(
+                sentry.set_sentry_transaction_identifiers,
+                document_id="to-thread-doc-must-not-leak",
+            )
+            report_runtime_exception(
+                RuntimeError("parent request error after child threads"),
+                component="api",
+                operation="parent_after_threads",
+            )
+            return {"ok": True}
+
+        assert TestClient(app).get("/spawn-thread").status_code == 200
+        assert not req_thread_errors, repr(req_thread_errors)
+
+        # ExecutableRunManager owns the producer correlation scope so escaping
+        # producer failures retain trace/flow/document tags on producer_failed.
+        from src.lib.executable_runs import ExecutableRunManager
+
+        async def _run_failing_producer():
+            manager = ExecutableRunManager()
+
+            async def failing_stream():
+                sentry.set_sentry_transaction_identifiers(
+                    session_id="producer-session-1",
+                    document_id=doc_uuid,
+                    flow_id=flow_uuid,
+                    flow_run_id="producer-flow-run-1",
+                    trace_id="producer-trace-1",
+                )
+                yield "data: started\\n\\n"
+                raise RuntimeError("producer exploded after setting trace")
+
+            run, _ = await manager.get_or_start_stream(
+                run_id="curation_flow_run:producer-session-1:turn-1",
+                kind="curation_flow_run",
+                owner_user_id="user-1",
+                session_id="producer-session-1",
+                turn_id="turn-1",
+                flow_run_id="producer-flow-run-1",
+                stream_factory=failing_stream,
+            )
+            async for _event in manager.observe(run):
+                pass
+
+        asyncio.run(_run_failing_producer())
+        sentry_sdk.flush(timeout=1)
+
+        assert len(transport.events) == 6, len(transport.events)
+        unowned_tags = transport.events[0].get("tags", {})
+        assert "ai_curation.chat.session_id_hash" not in unowned_tags
+
+        op1_tags = transport.events[1].get("tags", {})
+        assert op1_tags.get("ai_curation.chat.session_id_hash") == sentry.hash_sentry_identifier("worker-op-1")
+        assert op1_tags.get("ai_curation.document.id_hash") == sentry.hash_sentry_identifier(str(doc_uuid))
+        assert op1_tags.get("ai_curation.flow.id_hash") == sentry.hash_sentry_identifier(str(flow_uuid))
+        assert op1_tags.get("ai_curation.trace.id_hash") == sentry.hash_sentry_identifier("worker-trace-1")
+
+        op2_tags = transport.events[2].get("tags", {})
+        for leaked_key in (
+            "ai_curation.chat.session_id_hash",
+            "ai_curation.document.id_hash",
+            "ai_curation.flow.id_hash",
+            "ai_curation.trace.id_hash",
+        ):
+            assert leaked_key not in op2_tags, f"{leaked_key} leaked into op 2 on same worker thread"
+
+        child_tags = transport.events[3].get("tags", {})
+        assert child_tags.get("ai_curation.chat.session_id_hash") != sentry.hash_sentry_identifier(
+            "child-unscoped-session"
+        ), f"unscoped child thread write leaked onto thread scope: {child_tags!r}"
+
+        parent_tags = transport.events[4].get("tags", {})
+        assert parent_tags.get("ai_curation.chat.session_id_hash") == sentry.hash_sentry_identifier(
+            "http-parent-session"
+        )
+        assert "ai_curation.document.id_hash" not in parent_tags, (
+            f"asyncio.to_thread write mutated parent request scope: {parent_tags!r}"
+        )
+        assert "ai_curation.trace.id_hash" not in parent_tags
+
+        producer_tags = transport.events[5].get("tags", {})
+        assert producer_tags.get("operation") == "producer_failed"
+        assert producer_tags.get("ai_curation.chat.session_id_hash") == sentry.hash_sentry_identifier("producer-session-1")
+        assert producer_tags.get("ai_curation.document.id_hash") == sentry.hash_sentry_identifier(str(doc_uuid))
+        assert producer_tags.get("ai_curation.flow.id_hash") == sentry.hash_sentry_identifier(str(flow_uuid))
+        assert producer_tags.get("ai_curation.flow.run_id_hash") == sentry.hash_sentry_identifier("producer-flow-run-1")
+        assert producer_tags.get("ai_curation.trace.id_hash") == sentry.hash_sentry_identifier("producer-trace-1")
+
+        sentry_sdk.get_client().close(timeout=0)
+
+        # Also verify sampled-transaction case: neither threading.Thread nor asyncio.to_thread
+        # mutates the parent request's shared transaction tags.
+        sentry._reset_sentry_for_tests()
+        sampled_transport = CaptureTransport()
+        os.environ["SENTRY_TRACES_SAMPLE_RATE"] = "1.0"
+        orig_init = sentry_sdk.init
+        sentry_sdk.init = lambda **kw: orig_init(**kw, transport=sampled_transport)
+        try:
+            assert sentry.initialize_sentry_if_configured() is True
+        finally:
+            sentry_sdk.init = orig_init
+
+        assert TestClient(app).get("/spawn-thread").status_code == 200
+        sentry_sdk.flush(timeout=1)
+        assert len(sampled_transport.transactions) == 1
+        tx_tags = sampled_transport.transactions[0].get("tags", {})
+        assert tx_tags.get("ai_curation.chat.session_id_hash") == sentry.hash_sentry_identifier(
+            "http-parent-session"
+        )
+        assert "ai_curation.trace.id_hash" not in tx_tags, (
+            f"child thread mutated parent transaction: {tx_tags!r}"
+        )
+        assert "ai_curation.document.id_hash" not in tx_tags, (
+            f"to_thread mutated parent transaction: {tx_tags!r}"
+        )
+        sentry_sdk.get_client().close(timeout=0)
+        """
+    )
+
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONOPTIMIZE", None)
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        env=child_env,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
+def test_errors_only_runtime_suppresses_transactions_spans_and_profiles_even_with_incoming_sampled_headers():
+    """Verify errors-only Sentry emits zero transactions/spans/profiles while retaining correlated errors."""
+
+    pytest.importorskip("sentry_sdk")
+    script = textwrap.dedent(
+        """
+        import json
+        import logging
+        import os
+        from uuid import UUID
+
+        from fastapi import FastAPI
+        from fastapi.responses import StreamingResponse
+        from fastapi.testclient import TestClient
+        import sentry_sdk
+        from sentry_sdk.transport import Transport
+
+        from src.lib.http_errors import raise_sanitized_http_exception
+        from src.lib.observability import sentry
+        from src.lib.observability.runtime import report_runtime_exception
+
+        class EnvelopeCaptureTransport(Transport):
+            def __init__(self, options=None):
+                super().__init__(options)
+                self.items = []
+
+            def capture_envelope(self, envelope):
+                for item in envelope.items:
+                    item_type = item.headers.get("type")
+                    raw = item.get_bytes().decode("utf-8", errors="replace")
+                    payload = json.loads(raw) if item_type in {"event", "transaction"} else raw
+                    self.items.append((item_type, payload))
+
+        sampled_headers = {
+            "sentry-trace": "12345678901234567890123456789012-1234567890123456-1",
+            "baggage": (
+                "sentry-trace_id=12345678901234567890123456789012,"
+                "sentry-public_key=public,sentry-sample_rate=1.0,sentry-sampled=true"
+            ),
+        }
+        fake_secret = "sk-" + "errorsonlysecret0123456789"
+        doc_uuid = UUID("12345678-1234-5678-1234-567812345678")
+        flow_uuid = UUID("87654321-4321-8765-4321-876543218765")
+
+        def _init_with_env(extra_env):
+            sentry._reset_sentry_for_tests()
+            for key in list(os.environ):
+                if key.startswith("SENTRY_"):
+                    os.environ.pop(key, None)
+            os.environ["SENTRY_DSN"] = "http://public@example.invalid/1"
+            os.environ["SENTRY_ALLOW_INSECURE_DSN"] = "true"
+            os.environ["SENTRY_ENVIRONMENT"] = "production"
+            os.environ["SENTRY_RELEASE"] = "errors-only-sha"
+            os.environ["SENTRY_LOG_EVENT_LEVEL"] = "ERROR"
+            os.environ["SENTRY_AI_AGENTS_MONITORING_ENABLED"] = "false"
+            os.environ["SENTRY_OPENAI_AGENTS_INTEGRATION_ENABLED"] = "false"
+            os.environ["SENTRY_OPENAI_INTEGRATION_ENABLED"] = "false"
+            os.environ["SENTRY_GEN_AI_STREAM_SPANS_ENABLED"] = "false"
+            for key, value in extra_env.items():
+                os.environ[key] = value
+            transport = EnvelopeCaptureTransport()
+            orig_init = sentry_sdk.init
+            sentry_sdk.init = lambda **kw: orig_init(**kw, transport=transport)
+            try:
+                assert sentry.initialize_sentry_if_configured() is True
+            finally:
+                sentry_sdk.init = orig_init
+            return transport
+
+        def _build_app():
+            app = FastAPI()
+            app.add_middleware(sentry.SentryCorrelationScopeMiddleware)
+
+            @app.get("/ok")
+            def ok():
+                with sentry.pdf_processing_stage_span(stage="parse", document_id="raw-doc-ok"):
+                    return {"ok": True}
+
+            @app.get("/stream-failures")
+            async def stream_failures():
+                async def generate():
+                    sentry.set_sentry_transaction_identifiers(
+                        session_id="raw-session-123",
+                        document_id=doc_uuid,
+                        flow_id=flow_uuid,
+                        flow_run_id="raw-flow-run-101",
+                    )
+                    with sentry.gen_ai_workflow_transaction(
+                        name="/api/chat/stream",
+                        workflow="assistant_chat_stream",
+                        conversation_id="raw-session-123",
+                        document_id=str(doc_uuid),
+                    ) as tx:
+                        assert tx is None
+                        sentry.set_sentry_transaction_identifiers(trace_id="raw-trace-999")
+                        with sentry.gen_ai_conversation_scope("raw-session-123"):
+                            with sentry.gen_ai_invoke_agent_span(
+                                agent_name="Supervisor",
+                                model="gpt-6.1-sol",
+                                conversation_id="raw-session-123",
+                            ) as span:
+                                assert span is None
+                        report_runtime_exception(
+                            RuntimeError(f"caught stream error {fake_secret}"),
+                            component="chat_stream",
+                            operation="synthetic_caught",
+                        )
+                        logging.getLogger("src.api.synthetic_stream").error(
+                            "promoted error log %s",
+                            fake_secret,
+                        )
+                        yield "data: ok\\n\\n"
+                        raise RuntimeError(f"unhandled stream error {fake_secret}")
+
+                return StreamingResponse(generate(), media_type="text/event-stream")
+
+            @app.get("/sanitized-500")
+            def sanitized_500():
+                try:
+                    raise RuntimeError(f"handled 500 error {fake_secret}")
+                except Exception as exc:
+                    raise_sanitized_http_exception(
+                        logging.getLogger("src.api.synthetic_http"),
+                        status_code=500,
+                        detail="safe detail",
+                        log_message="safe log",
+                        exc=exc,
+                    )
+
+            @app.get("/next-request-error")
+            def next_request_error():
+                report_runtime_exception(
+                    RuntimeError("isolated next request failure"),
+                    component="api",
+                    operation="next_request",
+                )
+                return {"ok": True}
+
+            @app.get("/rollback-ai-span")
+            def rollback_ai_span():
+                with sentry.gen_ai_invoke_agent_span(
+                    agent_name="Supervisor",
+                    model="gpt-6.1-sol",
+                    conversation_id="raw-session-rollback",
+                ):
+                    return {"ok": True}
+
+            return app
+
+        # Case A: Errors-only mode (blank SENTRY_TRACES_SAMPLE_RATE and SENTRY_PROFILES_SAMPLE_RATE).
+        transport = _init_with_env({})
+        client = TestClient(_build_app(), raise_server_exceptions=False)
+        assert client.get("/ok").status_code == 200
+        assert client.get("/ok", headers=sampled_headers).status_code == 200
+        client.get("/stream-failures", headers=sampled_headers)
+        assert client.get("/sanitized-500", headers=sampled_headers).status_code == 500
+        assert client.get("/next-request-error").status_code == 200
+        sentry_sdk.flush(timeout=1)
+
+        forbidden_types = {"transaction", "span", "profile", "profile_chunk"}
+        observed_types = [item_type for item_type, _ in transport.items]
+        assert not (forbidden_types & set(observed_types)), f"unexpected telemetry types: {observed_types!r}"
+
+        error_events = [payload for item_type, payload in transport.items if item_type == "event"]
+        assert len(error_events) == 5, f"expected 5 error events without duplicates, got {len(error_events)}"
+
+        expected_corr = {
+            "ai_curation.chat.session_id_hash": sentry.hash_sentry_identifier("raw-session-123"),
+            "ai_curation.document.id_hash": sentry.hash_sentry_identifier(str(doc_uuid)),
+            "ai_curation.flow.id_hash": sentry.hash_sentry_identifier(str(flow_uuid)),
+            "ai_curation.flow.run_id_hash": sentry.hash_sentry_identifier("raw-flow-run-101"),
+            "ai_curation.trace.id_hash": sentry.hash_sentry_identifier("raw-trace-999"),
+        }
+        for event in error_events:
+            assert event.get("release") == "errors-only-sha"
+            assert event.get("environment") == "production"
+            serialized = json.dumps(event)
+            assert fake_secret not in serialized
+            for raw_id in ("raw-session-123", str(doc_uuid), str(flow_uuid), "raw-flow-run-101", "raw-trace-999"):
+                assert raw_id not in serialized
+
+        stream_events = error_events[:3]
+        for event in stream_events:
+            tags = event.get("tags", {})
+            for key, expected_hash in expected_corr.items():
+                assert tags.get(key) == expected_hash, f"missing correlation tag {key} on {tags!r}"
+
+        next_req_tags = error_events[4].get("tags", {})
+        for key in expected_corr:
+            assert key not in next_req_tags, f"correlation tag {key} leaked into subsequent request"
+
+        sentry_sdk.get_client().close(timeout=0)
+
+        # Case B: Non-vacuous contrast check — traces_sample_rate=0 continues incoming sampled traces.
+        zero_transport = _init_with_env({"SENTRY_TRACES_SAMPLE_RATE": "0"})
+        zero_client = TestClient(_build_app(), raise_server_exceptions=False)
+        assert zero_client.get("/ok", headers=sampled_headers).status_code == 200
+        sentry_sdk.flush(timeout=1)
+        zero_types = [item_type for item_type, _ in zero_transport.items]
+        assert "transaction" in zero_types, (
+            f"expected SENTRY_TRACES_SAMPLE_RATE=0 to continue incoming sampled trace, got {zero_types!r}"
+        )
+        sentry_sdk.get_client().close(timeout=0)
+
+        # Case C: Rollback check — SENTRY_GEN_AI_STREAM_SPANS_ENABLED=false keeps GenAI spans
+        # attached to the transaction rather than streaming standalone span items.
+        rollback_transport = _init_with_env({
+            "SENTRY_TRACES_SAMPLE_RATE": "1.0",
+            "SENTRY_AI_AGENTS_MONITORING_ENABLED": "true",
+            "SENTRY_GEN_AI_STREAM_SPANS_ENABLED": "false",
+        })
+        rollback_client = TestClient(_build_app(), raise_server_exceptions=False)
+        assert rollback_client.get("/rollback-ai-span").status_code == 200
+        sentry_sdk.flush(timeout=1)
+        rollback_types = [item_type for item_type, _ in rollback_transport.items]
+        assert "transaction" in rollback_types, f"expected rollback transaction, got {rollback_types!r}"
+        assert "span" not in rollback_types, f"unexpected standalone streamed span items: {rollback_types!r}"
+        rollback_txs = [payload for item_type, payload in rollback_transport.items if item_type == "transaction"]
+        assert any(
+            span.get("op") == "gen_ai.invoke_agent"
+            for tx in rollback_txs
+            for span in tx.get("spans", [])
+        ), "expected gen_ai.invoke_agent span attached to rollback transaction"
+        sentry_sdk.get_client().close(timeout=0)
+        """
+    )
+
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONOPTIMIZE", None)
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        env=child_env,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
