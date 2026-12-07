@@ -97,7 +97,8 @@ services:
       - test-network
 
   redis-test:
-    image: redis:7-alpine
+    # Redis 7.4.12-alpine (multi-architecture manifest digest).
+    image: docker.io/redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     command: >
       --requirepass ${TEST_REDIS_PASSWORD:-CHANGE_ME_TEST_REDIS_PASSWORD}
     healthcheck:
@@ -110,7 +111,8 @@ services:
       - test-network
 
   postgres-test:
-    image: postgres:16-alpine
+    # PostgreSQL 16.16-alpine (multi-architecture manifest digest).
+    image: docker.io/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_USER: ${TEST_DB_USER:-postgres}
       POSTGRES_PASSWORD: ${TEST_DB_PASSWORD:-CHANGE_ME_TEST_DB_PASSWORD}
