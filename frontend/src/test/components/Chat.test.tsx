@@ -3261,7 +3261,7 @@ describe('Chat local container auto-scroll', () => {
     const baseProps = {
       sessionId: 'session-restored-file-replay',
       restoredTranscript,
-      events: [] as any[],
+      events: [] as ComponentProps<typeof Chat>['events'],
       eventStreamVersion: 0,
       processedEventCount: 0,
       isLoading: false,
