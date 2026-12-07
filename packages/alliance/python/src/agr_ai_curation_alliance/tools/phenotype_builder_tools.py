@@ -64,6 +64,7 @@ from .agr_curation import (
     _search_builder_candidates,
     _ok,
     get_builder_patch_max_updates,
+    patch_update_argument,
     patch_updates_for_trace,
     validate_builder_patch_updates,
 )
@@ -670,7 +671,7 @@ def _patch_phenotype_observation_impl(
     candidate_id: str,
     pending_ref_id: str,
     updates: Annotated[
-        List[PhenotypePatchUpdateInput],
+        List[Annotated[Mapping[str, Any], patch_update_argument(PhenotypePatchUpdateInput)]],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:

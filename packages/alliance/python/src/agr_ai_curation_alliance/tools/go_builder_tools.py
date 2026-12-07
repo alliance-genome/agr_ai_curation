@@ -61,6 +61,7 @@ from .agr_curation import (
     _ok,
     _search_builder_candidates,
     get_builder_patch_max_updates,
+    patch_update_argument,
     patch_updates_for_trace,
 )
 from .builder_finalization import finalize_builder_extraction
@@ -656,7 +657,7 @@ _RESOLVABLE_PATCH_FIELDS = frozenset(
 def _patch_go_recommendation_impl(
     candidate_id: str,
     updates: Annotated[
-        List[GOPatchUpdateInput],
+        List[Annotated[Mapping[str, Any], patch_update_argument(GOPatchUpdateInput)]],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:

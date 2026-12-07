@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Optional, List, Dict, Any, Tuple, Literal, Annotated, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PlainValidator, StrictBool, StrictStr, TypeAdapter, ValidationError, field_validator, model_validator
 from typing_extensions import TypeAliasType
 from agr_ai_curation_runtime.function_tools import function_tool
 
@@ -126,10 +126,18 @@ def validate_builder_patch_updates(updates: Sequence[Any]) -> Sequence[Any]:
     return updates
 
 
+_PATCH_UPDATE_OBJECT = TypeAdapter(dict[str, Any])
+
+
+def patch_update_argument(update_model: type[BaseModel]) -> PlainValidator:
+    """Publish the model schema while letting the builder trace and validate each object's fields."""
+    return PlainValidator(_PATCH_UPDATE_OBJECT.validate_python, json_schema_input_type=update_model)
+
+
 def patch_updates_for_trace(
     updates: Sequence[BaseModel | Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    """Record only supplied fields for both SDK models and direct dictionary calls."""
+    """Record only supplied fields for raw objects and direct model calls."""
     return [
         update.model_dump(mode="json", exclude_unset=True) if isinstance(update, BaseModel) else update
         for update in updates or []

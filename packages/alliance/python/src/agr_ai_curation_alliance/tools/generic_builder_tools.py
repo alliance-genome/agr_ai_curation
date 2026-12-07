@@ -52,6 +52,7 @@ from .agr_curation import (
     _ok,
     _search_builder_candidates,
     get_builder_patch_max_updates,
+    patch_update_argument,
     patch_updates_for_trace,
 )
 from .builder_finalization import finalize_builder_extraction
@@ -702,7 +703,7 @@ def _set_nested_patch_value(payload: dict[str, Any], field_path: str, value: Any
 def _patch_generic_object_impl(
     candidate_id: str,
     updates: Annotated[
-        List[GenericPatchUpdateInput],
+        List[Annotated[Mapping[str, Any], patch_update_argument(GenericPatchUpdateInput)]],
         Field(min_length=1, max_length=get_builder_patch_max_updates()),
     ],
 ) -> AgrQueryResult:
