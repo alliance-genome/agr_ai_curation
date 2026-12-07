@@ -1,5 +1,5 @@
 /**
- * Records the automatic review set aside in a finished flow run (ALL-1561).
+ * Records the automatic review set aside in a finished flow run.
  *
  * A paper still finishes when its review sets records aside. The run summary
  * (FLOW_FINISHED `set_aside`, batch `review_details.set_aside`) says how many
@@ -218,6 +218,6 @@ export function setAsidePlacementTag(placement: SetAsidePlacement): string | nul
 
 export const SET_ASIDE_INCLUDE_ADVICE = 'You can include these records in your files. Open your flow, choose output fields, and add Review status, Review reason and Review uncertainty.'
 export const SET_ASIDE_ALREADY_IN_FILE = 'These records are already in your file, marked "set aside" in the Review status column.'
-export const SET_ASIDE_UNPROFILED_NOTE = 'These records come from a general extraction that has no saved output fields. They cannot be added to this flow\'s files yet, so they are shown here only.'
+export const SET_ASIDE_UNPROFILED_NOTE = 'These records come from a general extraction with no saved output structure, so they are shown here only. To include them in exported files, save a custom output structure in Agent Workshop, use that saved extractor revision in your flow, and add Review status in Choose output fields.'
 export const SET_ASIDE_HELD_BY_CURATOR_NOTE = 'A curator is deciding these records in Review & Curate. They are not listed here until that is finished.'
 export const SET_ASIDE_READ_ONLY_NOTE = 'Read only. Nothing here changes your results.'
