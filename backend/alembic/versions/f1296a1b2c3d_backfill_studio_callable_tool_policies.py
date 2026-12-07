@@ -98,5 +98,7 @@ def upgrade():
 
 
 def downgrade():
-    # Operators may have edited any of these policies after upgrade.
-    pass
+    raise RuntimeError(
+        "The Studio tool policy backfill is forward-only. "
+        "Removing these policies could discard operator decisions."
+    )

@@ -210,3 +210,21 @@ def test_upgrade_from_production_head_covers_every_registered_and_saveable_tool(
             _topic_tag_backfill().upgrade()
         session.commit()
         assert _policy_rows(session) == after
+
+
+def test_studio_policy_backfill_refuses_downgrade(historical_migration_database):
+    config = _alembic_config()
+    revision = "f1296a1b2c3d"
+    command.upgrade(config, revision)
+    with SessionLocal() as session:
+        policy = session.query(ToolPolicy).filter_by(tool_key="search_traces").one()
+        policy.allow_execute = False
+        session.commit()
+        before = _policy_rows(session)
+
+    with pytest.raises(RuntimeError, match="forward-only"):
+        command.downgrade(config, "-1")
+
+    with SessionLocal() as session:
+        assert MigrationContext.configure(session.connection()).get_current_revision() == revision
+        assert _policy_rows(session) == before
