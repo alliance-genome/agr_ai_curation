@@ -230,16 +230,26 @@ async def test_an_envelope_quoting_another_file_does_not_block(owner_id, index, 
 def test_gate_and_removal_query_match_the_same_evidence_sources(owner_id, index, cleanup_sessions):
     from src.lib.curation_workspace.removed_file_gate import ResultQuotesRemovedFile, require_quoted_files_ready
     from src.lib.document_files.file_removal import quoting_session_ids
+    from src.schemas.domain_envelope import CuratableObjectEnvelope, DomainEnvelope
 
     paper = _paper(owner_id, index, main_end=1)
     missing_file = uuid4()
     file_ref = {"file_id": str(missing_file)}
-    ordinary = {
-        "metadata": file_ref,
-        "extracted_objects": [{"object_id": "example", "object_type": "Example", "payload": {
-            **file_ref, "attachments": [{"evidence_records": [file_ref]}],
-        }, "metadata": file_ref}],
-    }
+    ordinary = DomainEnvelope(
+        envelope_id="example-result",
+        domain_pack_id="example",
+        metadata=file_ref,
+        extracted_objects=[CuratableObjectEnvelope(
+            object_id="example",
+            object_type="Example",
+            payload={**file_ref, "attachments": [{"evidence_records": [file_ref]}]},
+            metadata={
+                **file_ref,
+                "evidence_records": [file_ref],
+                "extraction_metadata": {"evidence_records": [file_ref]},
+            },
+        )],
+    ).model_dump(mode="json")
     _session_quoting(paper, envelope=ordinary)
     previous = {"evidence_revision_history": [{"previous_source": file_ref}]}
     fragments = {"source_fragments": [file_ref]}
@@ -248,8 +258,7 @@ def test_gate_and_removal_query_match_the_same_evidence_sources(owner_id, index,
         _file_evidence(missing_file),
         {"metadata": {"evidence_records": [fragments]}},
         {"extracted_objects": [{"payload": {"evidence_records": [previous]}}]},
-        {"extracted_objects": [{"metadata": {"evidence_records": [previous_fragments]}}]},
-        {"extracted_objects": [{"metadata": {"extraction_metadata": {"evidence_records": [file_ref]}}}]},
+        {"extracted_objects": [{"payload": {"evidence_records": [previous_fragments]}}]},
     ]
     quoting_sessions = [_session_quoting(paper, envelope=envelope) for envelope in quoting_envelopes]
 

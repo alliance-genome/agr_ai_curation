@@ -41,14 +41,12 @@ class ResultQuotesRemovedFile(ValueError):
         super().__init__(_MESSAGE)
 
 
-# The evidence registries read by candidate_evidence_records, including saved
-# object copies. "*" is one array element. Package dictionaries are never searched.
+# Review source selection and extraction normalization write the envelope registries.
+# Builders also save evidence copies in object payloads. "*" is one array element.
 _RECORD_PATHS = (
     ("metadata", "evidence_records", "*"),
     ("metadata", "extraction_metadata", "evidence_records", "*"),
     ("extracted_objects", "*", "payload", "evidence_records", "*"),
-    ("extracted_objects", "*", "metadata", "evidence_records", "*"),
-    ("extracted_objects", "*", "metadata", "extraction_metadata", "evidence_records", "*"),
 )
 _FILE_PATHS = tuple(
     record + source + locator
