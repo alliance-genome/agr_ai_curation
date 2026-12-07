@@ -795,8 +795,9 @@ at `error` level with component `evidence_summary`, operation
 `failure_type=invalid_verified_summary_fields`, and fingerprint
 `["evidence_summary", "verified_evidence_dropped", source, invalid_fields]`.
 Reports are owned by the authoritative `record_evidence` tool-summary runners
-(`step=tool_summary`) and recorded-evidence registry ingestion
-(`step=recorded_registry`); secondary SSE projection (`report_drops=False`) and
+(`step=tool_summary`) and primary recorded-evidence registry canonicalization
+(`step=recorded_registry`); secondary SSE projection (`report_drops=False`),
+secondary/read-only canonicalization passes (`report_recorded_drops=False`), and
 generic normalization of persisted or model-written payloads stay quiet so a
 single drop is never reported twice or falsely triggered without a tool call.
 Reports use a fixed, chain-free exception, carry only the bounded `step` and

@@ -1239,7 +1239,36 @@ def _create_canonical_evidence_recorder(
                 payload["evidence_revision_history"] = revision_history
             payload["updated_at"] = _now_iso()
 
-        project_to_provenance(payload, strict=True)
+        canonical_projection_detail: str | None = None
+        try:
+            project_to_provenance(payload, strict=True)
+        except EvidenceIntegrityError as exc:
+            cause = exc.__cause__
+            if exc.unknown_fields:
+                canonical_projection_detail = "unknown_fields"
+            elif isinstance(cause, ValidationError):
+                failed_fields = sorted(
+                    {
+                        str(err["loc"][0])
+                        for err in cause.errors(include_url=False, include_input=False)
+                        if err.get("loc")
+                    }
+                )
+                canonical_projection_detail = ",".join(failed_fields) or "schema_validation"
+            else:
+                canonical_projection_detail = "canonical_projection"
+        if canonical_projection_detail is not None:
+            logger.error(
+                "Refusing to emit verified record_evidence payload failing canonical projection: "
+                "detail=%s document=%s",
+                canonical_projection_detail,
+                document_id[:8],
+                extra={"sentry_skip_event": True},
+            )
+            raise EvidenceIntegrityError(
+                "Verified record_evidence payload failed canonical projection: "
+                + canonical_projection_detail
+            )
 
         if existing_record is not None:
             if defer_source_updates:

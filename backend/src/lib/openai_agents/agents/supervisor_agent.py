@@ -783,10 +783,18 @@ def _create_streaming_tool(
     def specialist_error_result(ctx: RunContextWrapper[Any], error: Exception) -> str:
         from agr_ai_curation_runtime.document_errors import raise_if_document_read_failed
         from src.lib.openai_agents.paper_run_budget import paper_run_budget_error
+        from src.schemas.evidence_workspace import EvidenceIntegrityError
         budget_exc = paper_run_budget_error(error)
         if budget_exc is not None:
             raise budget_exc
         raise_if_document_read_failed(error)
+        current_err: Optional[BaseException] = error
+        seen_err_ids: set[int] = set()
+        while current_err is not None and id(current_err) not in seen_err_ids:
+            seen_err_ids.add(id(current_err))
+            if isinstance(current_err, EvidenceIntegrityError):
+                raise current_err
+            current_err = current_err.__cause__ or current_err.__context__
         if provider_policy_error(error) is not None:
             report_chat_policy_failure(
                 error, tool_name=tool_name,

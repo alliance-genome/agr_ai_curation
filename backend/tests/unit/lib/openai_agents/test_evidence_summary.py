@@ -1559,3 +1559,62 @@ def test_recorded_registry_reports_corrupted_preferred_records_without_status_an
         r.levelno == logging.ERROR and getattr(r, "sentry_skip_event", False) is True
         for r in caplog.records
     )
+
+
+def test_specialist_canonicalization_and_evidence_enforcement_report_corrupted_live_record_once(
+    monkeypatch,
+):
+    import json
+
+    from src.lib.openai_agents import streaming_tools
+
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception",
+        lambda exc, **kwargs: reports.append((exc, kwargs)) or True,
+    )
+    monkeypatch.setattr(streaming_tools, "add_specialist_event", lambda _event: None)
+
+    valid_live = _recorded_record(evidence_record_id="ev-valid")
+    corrupted_live = _recorded_record(evidence_record_id="ev-corrupted")
+    corrupted_live.pop("file_id")
+    corrupted_live.pop("file_name")
+    corrupted_live.pop("page")
+
+    raw_output = json.dumps(
+        {
+            "summary": "Retained one gene.",
+            "items": [
+                {
+                    "label": "abc-1",
+                    "entity_type": "gene",
+                    "source_mentions": ["abc-1"],
+                    "evidence_record_ids": ["ev-valid"],
+                }
+            ],
+            "evidence_records": [],
+            "run_summary": {"kept_count": 1},
+        }
+    )
+
+    canonical_text = streaming_tools._canonicalize_structured_output_text(
+        raw_output,
+        expected_output_type=GeneExtractionResultEnvelope,
+        preferred_evidence_records=[valid_live, corrupted_live],
+    )
+    streaming_tools._emit_specialist_evidence_summary_or_raise(
+        specialist_name="Gene Extractor",
+        tool_name="ask_gene_extractor",
+        expected_output_type=GeneExtractionResultEnvelope,
+        final_output=canonical_text,
+        live_evidence_records=[valid_live, corrupted_live],
+        authored_evidence_record_ids={"ev-valid"},
+    )
+    extract_evidence_records_from_structured_result(
+        canonical_text,
+        payload_evidence="model_written",
+        preferred_evidence_records=[valid_live, corrupted_live],
+    )
+
+    assert len(reports) == 1
+    assert reports[0][1]["context"]["step"] == "recorded_registry"

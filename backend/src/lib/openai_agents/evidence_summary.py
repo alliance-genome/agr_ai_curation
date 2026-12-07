@@ -751,10 +751,18 @@ class _EvidenceRegistry:
         self._index_record(evidence_record_id, normalized_record)
         return evidence_record_id
 
-    def add_recorded(self, values: Any) -> None:
+    def add_recorded(
+        self,
+        values: Any,
+        *,
+        report_recorded_drops: bool = True,
+    ) -> None:
         """Add record_evidence output; later recordings of an ID replace earlier ones."""
 
-        for evidence_record_id in self.add_many(values, report_recorded_drops=True):
+        for evidence_record_id in self.add_many(
+            values,
+            report_recorded_drops=report_recorded_drops,
+        ):
             self._recorded_ids.add(evidence_record_id)
 
     def add_model_written(
@@ -1341,6 +1349,7 @@ def canonicalize_structured_result_payload(
     *,
     preferred_evidence_records: Any = None,
     payload_evidence: Literal["model_written", "persisted"],
+    report_recorded_drops: bool = True,
 ) -> Any:
     """Collapse duplicate retained normalized items in structured extraction payloads.
 
@@ -1356,7 +1365,10 @@ def canonicalize_structured_result_payload(
 
     preferred_labels = _collect_preferred_labels(payload)
     registry = _EvidenceRegistry()
-    registry.add_recorded(preferred_evidence_records)
+    registry.add_recorded(
+        preferred_evidence_records,
+        report_recorded_drops=report_recorded_drops,
+    )
     payload_record_lists = (
         payload.get("evidence_records"),
         _metadata_payload(payload).get("evidence_records"),
@@ -1481,6 +1493,7 @@ def extract_evidence_records_from_structured_result(
             value,
             payload_evidence=payload_evidence,
             preferred_evidence_records=preferred_evidence_records,
+            report_recorded_drops=False,
         )
     )
     if not isinstance(payload, dict):

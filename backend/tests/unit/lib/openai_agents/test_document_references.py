@@ -1443,6 +1443,27 @@ async def test_public_record_evidence_preserves_evidence_integrity_error_without
     assert not isinstance(caught.value, DocumentReadError)
     assert files_shown_calls == []
 
+    # Chat supervisor delegation (propagate_errors=False) must re-raise
+    # EvidenceIntegrityError instead of turning it into plain-text tool output.
+    from src.lib.openai_agents.agents import supervisor_agent
+
+    async def _failing_specialist(**_kwargs):
+        try:
+            raise caught.value
+        except EvidenceIntegrityError as exc:
+            raise RuntimeError("specialist wrapper failed") from exc
+
+    monkeypatch.setattr(supervisor_agent, "_run_streaming_specialist_tool", _failing_specialist)
+    delegated = supervisor_agent._create_streaming_tool(
+        agent=object(),
+        tool_name="ask_gene_specialist",
+        tool_description="delegate",
+        specialist_name="Gene Specialist",
+        propagate_errors=False,
+    )
+    with pytest.raises(EvidenceIntegrityError, match="section,page"):
+        await _invoke(delegated, {"query": "extract"})
+
 
 # A files-read entry names each file as it was when read: the uploaded main PDF has
 # no converted artifact; the supplement has the provider's artifact and its sha256.

@@ -1247,6 +1247,7 @@ def _emit_specialist_evidence_summary_or_raise(
         final_output,
         preferred_evidence_records=live_evidence_records,
         payload_evidence="model_written",
+        report_recorded_drops=False,
     )
     authored_record_ids = set(authored_evidence_record_ids)
     canonical_record_ids = _evidence_reference_ids_from_payload(canonical_payload)
@@ -2469,6 +2470,7 @@ def _structured_specialist_finalization_feedback(
             raw_payload,
             preferred_evidence_records=live_evidence_records,
             payload_evidence="model_written",
+            report_recorded_drops=False,
         )
         if not isinstance(canonical_payload, dict):
             canonical_payload = validated.model_dump()

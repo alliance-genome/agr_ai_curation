@@ -1015,3 +1015,53 @@ async def test_record_evidence_rejects_invalid_field_path_before_verified_and_ke
     assert summary is not None
     normalized = normalize_workspace_records([summary])
     assert [record["evidence_record_id"] for record in normalized] == [verified["evidence_record_id"]]
+
+
+@pytest.mark.asyncio
+async def test_record_evidence_strict_projection_error_is_chain_free_and_sanitizes_carried_metadata(
+    monkeypatch,
+    caplog,
+):
+    from src.schemas.evidence_workspace import EvidenceIntegrityError
+
+    chunk_id = _chunk_uuid("chunk-carried-bad-field-path")
+    chunk_text = "Exact replacement sentence."
+    span_id = _span_ids(chunk_id, chunk_text)[0]
+    sensitive_phrase = "SecretCuratorPhraseFromAttachment"
+    existing_record = {
+        "evidence_record_id": "ev-active",
+        "entity": "wg",
+        "verified_quote": "Original quote stays untouched.",
+        "page": 2,
+        "section": "Results",
+        "chunk_id": "chunk-old",
+        "document_id": "doc-123",
+        "source_span_ids": ["chunk-old:s0000:c0000-c0031:aaaabbbb"],
+        "field_path": f"items[{sensitive_phrase}",
+        "field_paths": [f"items[{sensitive_phrase}"],
+    }
+    workspace_records = [dict(existing_record)]
+
+    async def _fake_get_chunk_by_id(**_kwargs):
+        return _chunk(chunk_id=chunk_id, text=chunk_text, page_number=4, section="Results")
+
+    monkeypatch.setattr(record_evidence, "get_chunk_by_id", _fake_get_chunk_by_id)
+    token = evidence_workspace.set_active_evidence_records(workspace_records)
+    try:
+        tool = record_evidence._create_canonical_evidence_recorder("doc-123", "user-1")
+        with caplog.at_level(logging.ERROR, logger=record_evidence.__name__):
+            with pytest.raises(EvidenceIntegrityError) as caught:
+                await tool(entity="wg", span_ids=[span_id], evidence_record_id="ev-active")
+    finally:
+        evidence_workspace.reset_active_evidence_records(token)
+
+    assert workspace_records == [existing_record]
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "field_path" in str(caught.value)
+    assert sensitive_phrase not in str(caught.value)
+    assert all(sensitive_phrase not in r.getMessage() for r in caplog.records)
+    assert any(
+        r.levelno == logging.ERROR and getattr(r, "sentry_skip_event", False) is True
+        for r in caplog.records
+    )
