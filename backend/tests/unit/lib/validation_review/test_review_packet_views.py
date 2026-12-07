@@ -468,6 +468,29 @@ def test_resolved_allele_aligns_non_excluded_rows_and_drops_plausible_duplicate_
     ]
     assert answer["additional_fields"]["allele_candidates_other_count"] == 1
 
+    # Unresolved Allele with an excluded + plausible pair sharing MGI:1 drops duplicate allele_candidates.
+    unresolved = {
+        "status": "unresolved",
+        "validator_agent": validator_agent,
+        "resolved_values": {},
+        "resolved_objects": [],
+        "candidates": [
+            _candidate("MGI:1", label="a1", disposition="excluded"),
+            _candidate("MGI:1", label="a1", disposition="plausible"),
+            _candidate("MGI:2", label="b2", disposition="plausible"),
+        ],
+        "allele_candidates": [
+            {"allele_id": "MGI:1", "symbol": "a1"},
+            {"allele_id": "MGI:2", "symbol": "b2"},
+        ],
+    }
+    unresolved_answer = _packet_answer(
+        _attempt([_evidence()], binding_id="allele_validation", validator_agent=validator_agent),
+        {"state": "completed", "result": unresolved},
+        _PacketEvidence(),
+    )
+    assert "allele_candidates" not in (unresolved_answer.get("additional_fields") or {})
+
 
 def test_resolved_without_explicit_selection_never_matches_arbitrary_non_identity_values():
     gene_agent = {"package_id": "agr.alliance", "agent_id": "gene_validation"}

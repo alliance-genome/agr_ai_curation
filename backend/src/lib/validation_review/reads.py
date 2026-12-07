@@ -543,7 +543,7 @@ def _unique_row_candidate_pairs(rows, top_candidates, spec):
         return []
     cand_count = {}
     cand_first = {}
-    for cand_index, candidate in enumerate(top_candidates):
+    for cand_index, candidate in _aligned_candidate_indices(top_candidates, spec):
         if not isinstance(candidate, dict):
             continue
         cand_id = _scalar_identity(candidate.get("value"))
