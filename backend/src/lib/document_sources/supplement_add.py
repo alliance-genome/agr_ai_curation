@@ -2034,8 +2034,13 @@ async def _close_provider(provider: DocumentSourceProvider | None) -> None:
 def _write_job_terminal_state(write: Callable[[], Any]) -> None:
     """Persist a terminal job status without leaking raw DB errors or masking other outcomes."""
 
+    from src.lib.pdf_jobs.service import WaitAttemptEnded
+
     try:
         write()
+    except WaitAttemptEnded:
+        # The current worker owns subsequent writes for this job.
+        return
     except Exception as exc:
         _report_supplement_failure(
             exc,

@@ -500,3 +500,76 @@ def test_sweep_retries_spool_cleanup_after_cancel_has_committed(owner, monkeypat
     assert not path.exists()
     with SessionLocal() as db:
         assert "spool_cleanup_pending" not in db.get(PdfProcessingJob, job_id).metadata_json
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_failure", ["superseded", "database"])
+async def test_old_upload_worker_preserves_spool_without_terminal_commit(owner, monkeypatch, tmp_path, write_failure):
+    from unittest.mock import AsyncMock, Mock
+    from uuid import UUID
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from src.lib.document_files import supplement_upload
+    from src.lib.document_sources.access import DocumentSourceRequestContext
+    from src.lib.document_sources.models import (
+        DocumentSourceProvider, ProviderBearerKind, SourceConversionResult, SourceConversionStatus,
+    )
+
+    owner_id, _ = owner
+    stage = _stage_with_entries(owner_id)
+    job_id = UUID(stage.job_id)
+    monkeypatch.setattr("src.config.get_pdf_storage_path", lambda: tmp_path)
+    spool = job_service.uploaded_wait_spool_path(job_id)
+    spool.parent.mkdir()
+    spool.write_bytes(b"original spooled PDF")
+    job_service.update_progress(job_id=job_id, metadata={
+        "upload_mode": "provider_conversion",
+        "selection_checksums": {key: {"md5": "a" * 32, "converted_md5": None} for key in ("30", "40")},
+    })
+    reports = []
+    monkeypatch.setattr(
+        "src.lib.observability.runtime.report_runtime_exception", lambda exc, **kw: reports.append((exc, kw)),
+    )
+
+    async def list_at_terminal_write(*args, **kwargs):
+        if write_failure == "superseded":
+            job_service.pause_supplement_wait(job_id=job_id, reason="backend_restart")
+            job_service.claim_paused_wait(job_id=job_id, user_id=owner_id)
+        return []
+
+    if write_failure == "database":
+        def failed_commit(**kwargs):
+            raise SQLAlchemyError("private synthetic SQL parameters")
+        monkeypatch.setattr(job_service, "mark_failed", failed_commit)
+
+    provider = Mock(
+        spec=DocumentSourceProvider,
+        request_conversion=AsyncMock(return_value=SourceConversionResult(
+            provider="example", status=SourceConversionStatus.NOT_CONVERTED,
+        )),
+        resolve_reference=AsyncMock(), list_artifacts=list_at_terminal_write,
+        conversion_file_statuses=lambda answer: {}, aclose=AsyncMock(),
+    )
+    await supplement_upload.run_provider_uploaded_supplement_job(
+        supplement_upload.ProviderUploadedSupplementJobRequest(
+            job_id=job_id, document_id=UUID(stage.document_id), file_id=uuid4(), user_id="owner",
+            owner_user_id=owner_id, display_name="original.pdf", file_extension="pdf",
+            reference_curie="REF:1", provider_file_id="30", uploaded_md5="a" * 32,
+            context=DocumentSourceRequestContext((), (), ProviderBearerKind.CURATOR, "test-token"),
+            spooled_pdf_path=spool,
+        ),
+        provider_factory=lambda: provider,
+    )
+    assert spool.read_bytes() == b"original spooled PDF"
+    with SessionLocal() as db:
+        row = db.get(PdfProcessingJob, job_id)
+        assert row.status == ("pending" if write_failure == "superseded" else "running")
+        assert "spool_cleanup_pending" not in row.metadata_json
+        if write_failure == "superseded":
+            assert row.metadata_json["wait_attempt"]
+    if write_failure == "superseded":
+        assert not reports
+    else:
+        assert [kw["operation"] for _, kw in reports] == ["supplement_add_job_status_write_failed"]
+        assert "private synthetic SQL" not in repr(reports)

@@ -529,7 +529,7 @@ async def run_supplement_stage(
         outage = _ListingOutage()
         initial_failed_reads = 0
         initial_listing_unavailable = False
-        revalidation_unavailable = False
+        revalidation_failed_reads = 0
 
         async def read_listing(answer: SourceConversionResult | None) -> FileListing:
             nonlocal initial_failed_reads
@@ -607,7 +607,7 @@ async def run_supplement_stage(
             for provider_file_id in waiting:
                 stage.leave_out(provider_file_id, FileReason.WAIT_LIMIT_REACHED)
         elif resume_entries is not None and listing is not None:
-            listing, revalidation_unavailable = await _poll_until_done(
+            listing, revalidation_failed_reads = await _poll_until_done(
                 stage=stage, provider=provider, document_id=document_id, owner_user_id=owner_user_id,
                 listing=listing, sleep=sleep, list_files_from_artifacts=list_files_from_artifacts,
                 outage=outage, resuming=True, initial_retries=initial_failed_reads,
@@ -635,13 +635,13 @@ async def run_supplement_stage(
                 # classify once and never ask again.
                 stage.apply_answer(provider, last_answer, listing)
             else:
-                listing, revalidation_unavailable = await _poll_until_done(
+                listing, revalidation_failed_reads = await _poll_until_done(
                     stage=stage, provider=provider,
                     document_id=document_id, owner_user_id=owner_user_id,
                     listing=listing, sleep=sleep,
                     list_files_from_artifacts=list_files_from_artifacts,
                     last_answer=last_answer,
-                    outage=outage,
+                    outage=outage, initial_retries=initial_failed_reads,
                 )
 
         if clock() >= lifetime_end:
@@ -656,11 +656,11 @@ async def run_supplement_stage(
                     left_out_ids=(entry.provider_file_id for entry in to_add),
                     failed_reads=initial_failed_reads,
                 )
-            elif revalidation_unavailable:
+            elif revalidation_failed_reads:
                 outage.record(
                     phase=_OUTAGE_PHASE_PRE_ADD_REVALIDATION,
                     left_out_ids=(entry.provider_file_id for entry in to_add),
-                    failed_reads=1,
+                    failed_reads=revalidation_failed_reads,
                 )
             stage.end_unfinished(FileReason.SOURCE_UNAVAILABLE)
             to_add = []
@@ -791,7 +791,7 @@ async def _poll_until_done(
     outage: _ListingOutage | None = None,
     resuming: bool = False,
     initial_retries: int = 0,
-) -> tuple[FileListing | None, bool]:
+) -> tuple[FileListing | None, int]:
     """Watch the provider's read-only file listing until every chosen file is converted.
 
     Each poll reads status, then artifacts using the resolved reference. This
@@ -799,7 +799,7 @@ async def _poll_until_done(
     Reuse the rows for access and checksum checks and for pre-add revalidation.
     Transient read failures share the existing consecutive-failure budget.
 
-    Returns the current listing and whether the final revalidation was unavailable.
+    Returns the current listing and the number of failed reads on a terminal revalidation outage.
     """
 
     resolved_reference = listing.reference
@@ -919,52 +919,58 @@ async def _poll_until_done(
                 for artifact in (latest_artifacts or ())
             )
         )
-        if latest_artifacts is not None or needs_global_ref_check:
-            await stage.checkpoint()
+
+        async def revalidate(*, refresh_artifacts: bool) -> FileListing | None:
+            reference = resolved_reference
+            rows = latest_artifacts
             if needs_global_ref_check:
-                lookup = (resolved_reference.reference_curie or resolved_reference.reference_id or "").strip()
+                lookup = (reference.reference_curie or reference.reference_id or "").strip()
                 if not lookup:
-                    return None, False
+                    return None
+                reference = await provider.resolve_reference(lookup, request_bearer_token=token)
+            # Access or file identity may have changed during a retry delay.
+            if refresh_artifacts or reference != resolved_reference:
+                rows = await provider.list_artifacts(reference, request_bearer_token=token)
+            if rows is None:
+                return listing
+            return await list_files_from_artifacts(
+                UUID(document_id),
+                owner_user_id=owner_user_id,
+                provider=provider,
+                context=stage.plan.request_context,
+                reference=reference,
+                artifacts=rows,
+                conversion_result=last_answer,
+                check_unchecked=False,
+                caller_reports_download_outages=True,
+            )
+
+        if latest_artifacts is not None or needs_global_ref_check:
+            revalidation_failures = 0
+            while True:
+                await stage.checkpoint()
+                if stage.login_gone():
+                    raise DocumentSourceLoginExpired("Curator sign-in expired")
                 try:
-                    fresh_ref = await provider.resolve_reference(lookup, request_bearer_token=token)
+                    return await revalidate(refresh_artifacts=revalidation_failures > 0), 0
                 except DocumentSourceLoginExpired:
                     raise
                 except DocumentSourceUnavailable:
-                    return None, True
+                    revalidation_failures += 1
+                    remaining = stage.wait_ends_at - stage.clock()
+                    if (
+                        failed_reads + revalidation_failures >= max_failed_reads
+                        or remaining_pairs <= 0
+                        or remaining <= 0
+                    ):
+                        return None, revalidation_failures
+                    await sleep(min(poll_seconds, remaining))
+                    if stage.clock() >= stage.wait_ends_at:
+                        return None, revalidation_failures
+                    remaining_pairs -= 1
                 except DocumentSourceError:
-                    return None, False
-                if fresh_ref != resolved_reference:
-                    resolved_reference = fresh_ref
-                    try:
-                        latest_artifacts = await provider.list_artifacts(
-                            resolved_reference, request_bearer_token=token,
-                        )
-                    except DocumentSourceLoginExpired:
-                        raise
-                    except DocumentSourceUnavailable:
-                        return None, True
-                    except DocumentSourceError:
-                        return None, False
-            if latest_artifacts is not None:
-                try:
-                    listing = await list_files_from_artifacts(
-                        UUID(document_id),
-                        owner_user_id=owner_user_id,
-                        provider=provider,
-                        context=stage.plan.request_context,
-                        reference=resolved_reference,
-                        artifacts=latest_artifacts,
-                        conversion_result=last_answer,
-                        check_unchecked=False,
-                        caller_reports_download_outages=True,
-                    )
-                except DocumentSourceLoginExpired:
-                    raise
-                except DocumentSourceUnavailable:
-                    return None, True
-                except DocumentSourceError:
-                    return None, False
-    return listing, False
+                    return None, 0
+    return listing, 0
 
 
 def _converted_in(listing: FileListing, provider_file_ids: Iterable[str]) -> dict[str, str]:

@@ -191,6 +191,13 @@ def unlink_wait_spool(job_id: UUID) -> None:
 
 def clean_terminal_wait_spool(session, job_id: UUID) -> None:
     """Unlink only after the terminal commit. A failed cleanup remains eligible for the sweep."""
+    pending = session.scalar(select(PdfProcessingJob.id).where(
+        PdfProcessingJob.id == job_id,
+        PdfProcessingJob.status.in_(_TERMINAL_STATUSES),
+        PdfProcessingJob.metadata_json["spool_cleanup_pending"].as_boolean().is_(True),
+    ))
+    if pending is None:
+        return
     unlink_wait_spool(job_id)
     session.execute(update(PdfProcessingJob).where(PdfProcessingJob.id == job_id).values(
         metadata_json=PdfProcessingJob.metadata_json.op("-")("spool_cleanup_pending")

@@ -3521,3 +3521,57 @@ async def test_resume_confirms_terminal_status_and_never_submits(job, status, re
     assert (client.requests, client.status_reads, client.reads) == (0, 3, 3)
     assert outcomes.ended == ["completed"] and not add.calls
     assert _final_entries(job) == {"30": ("left_out", reason)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poll_cap, unavailable_reads, expected_reads, recovered", [
+    pytest.param(6, 1, 2, True, id="one-blip"),
+    pytest.param(2, 1, 1, False, id="request-budget-exhausted"),
+    pytest.param(10, 5, 3, False, id="consecutive-failure-limit"),
+])
+async def test_global_pre_add_retries_transient_reference_read_within_budget(
+    job, monkeypatch, poll_cap, unavailable_reads, expected_reads, recovered,
+):
+    paper = _Paper(
+        [_abc_show_all_main_pdf(10, "FB"), _unconverted(30, "xlsx")],
+        groups=(), licence_open=True, licence_name="CC BY 4.0",
+    )
+
+    def publish():
+        paper.rows = [_abc_show_all_main_pdf(10, "FB"), *_pair(30, "FB")]
+        paper.payloads = {"31": GOOD_TABLE}
+
+    reads = 0
+    original_read = _AbcClient.show_reference
+
+    async def reference_after_blip(self, *args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads <= unavailable_reads:
+            raise DocumentSourceUnavailable("synthetic private upstream error")
+        return await original_read(self, *args, **kwargs)
+
+    monkeypatch.setenv("DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS", "3")
+    monkeypatch.setattr(_AbcClient, "show_reference", reference_after_blip)
+    monkeypatch.setattr(stage, "get_document_source_max_polls_per_wait", lambda: poll_cap)
+    reports = []
+    monkeypatch.setattr(stage, "report_runtime_exception", lambda exc, **kwargs: reports.append(kwargs))
+    client, add, outcomes = await _run(
+        chosen=[_chosen("30")], paper=paper, last_answer_payload=RUNNING,
+        clock=_Clock(), on_read={1: publish},
+    )
+    assert reads == expected_reads
+    assert client.reads == (2 if recovered else 1)
+    assert client.requests == 0
+    assert outcomes.ended == ["completed"]
+    if not recovered:
+        assert not add.calls
+        assert _final_entries(job) == {"30": ("left_out", FileReason.SOURCE_UNAVAILABLE.value)}
+        assert len(reports) == 1
+        assert reports[0]["operation"] == "supplement_stage_listing_unavailable"
+        assert reports[0]["context"]["failed_read_count"] == expected_reads
+        assert "synthetic private upstream error" not in repr(reports)
+    else:
+        assert [chosen.provider_file_id for chosen in add.calls[0]] == ["30"]
+        assert _final_entries(job) == {"30": ("added", None)}
+        assert not reports

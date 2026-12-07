@@ -90,7 +90,12 @@ and returns the job snapshot. A missing or foreign job returns 404, a missing
 curator login returns 401, and an ineligible job returns 409. The worker reads
 conversion status and lists artifacts with the owner's current access. A terminal
 failed or not-converted answer gets one confirming poll when time permits.
-Unfinished files retain their individual outcomes for an explicit Retry or Add.
+If the deadline precludes confirmation, a manually uploaded supplement can
+still use a conversion published in the final listing. Otherwise it ends as
+`not_converted_in_time`. The worker checks the listed source against the MD5 of
+the original upload before downloading its converted text. A replacement with
+the same provider ID receives `file_changed_since_listed`. Per-file outcomes
+remain available for the curator to choose Retry or Add.
 A wait created before the upgrade can lack the curator's selected checksums.
 In that case resume returns 409 and the owner can cancel and select again.
 A manually uploaded PDF spooled by a pre-upgrade worker also lacks a durable
@@ -102,7 +107,9 @@ reopen a job-owned PDF spool are durable. Each resumed task gets an attempt ID
 so an interrupted worker cannot overwrite its progress. The provider credential
 comes from the current request and lives in memory.
 
-`DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` bounds consecutive failed polls.
+`DOCUMENT_SOURCE_LISTING_MAX_FAILED_READS` bounds consecutive failed polls
+and retries of the final access and listing checks. These retries use the
+remaining wait time and request budget.
 `DOCUMENT_SUPPLEMENT_WAIT_MAX_LIFETIME_SECONDS` bounds the total age from job
 creation, including time paused, and defaults to 86400 seconds. At expiry the
 sweep completes the job and marks open files `not_converted_in_time`. Cancel
