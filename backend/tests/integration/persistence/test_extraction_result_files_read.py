@@ -624,3 +624,33 @@ def test_files_read_trace_emits_only_after_commit_across_single_bulk_and_inline_
                 },
             }
         ]
+
+    # Self-managed save under expire_on_commit=True snapshots before commit and emits even if refresh fails.
+    from sqlalchemy.orm import sessionmaker as sa_sessionmaker
+
+    traced.clear()
+    expiring_session_factory = sa_sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=True,
+    )
+
+    def _expiring_session_with_failing_refresh():
+        real_session = expiring_session_factory()
+        real_session.refresh = lambda _record: (_ for _ in ()).throw(
+            RuntimeError("refresh failed after commit")
+        )
+        return real_session
+
+    monkeypatch.setattr(
+        extraction_results_module,
+        "SessionLocal",
+        _expiring_session_with_failing_refresh,
+    )
+    with pytest.raises(RuntimeError, match="refresh failed after commit"):
+        persist_extraction_result(req)
+    assert len(traced) == 1
+    assert traced[0]["event_type"] == "extraction.files_read"
+    assert traced[0]["trace_id"] == run_id
+    assert traced[0]["output_summary"]["files_read"] == expected_files

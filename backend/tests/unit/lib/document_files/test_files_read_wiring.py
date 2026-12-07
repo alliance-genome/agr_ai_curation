@@ -69,10 +69,33 @@ def test_a_recorded_result_serves_its_files_and_an_empty_list_means_none_read():
 
 def test_the_record_stores_the_producing_invocations_files_and_traces_them(monkeypatch):
     lookups, traced = [], []
+
+    class _CommittingSession:
+        def __init__(self):
+            self.record = None
+
+        def add(self, record):
+            self.record = record
+
+        def commit(self):
+            self.record.id = "result-1"
+
+        def refresh(self, record):
+            record.created_at = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    session = _CommittingSession()
+    monkeypatch.setattr(results, "SessionLocal", lambda: session)
     monkeypatch.setattr(results, "files_read_for_result",
                         lambda db, **kwargs: lookups.append(kwargs) or FILES)
     monkeypatch.setattr(results, "read_pending_keys_for_result", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(results, "read_supplement_pending_keys_for_files", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
         document_id=str(uuid4()), adapter_key="reference_adapter", agent_key="gene_extractor",
@@ -80,11 +103,9 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
         payload_json={"items": []}, history_invocation_ids=["invocation-1", "writer-1"],
     )
 
-    record = results._build_extraction_result_record(request, session=object())
-    record.id = "result-1"
-    results._trace_files_read(record)
+    saved = results.persist_extraction_result(request).extraction_result
 
-    assert record.files_read == FILES
+    assert [entry.model_dump(mode="json") for entry in saved.files_read] == FILES
     assert lookups == [{"owner_id": "owner-1", "run_id": "trace-1", "document_id": request.document_id,
                         "invocation_ids": ["invocation-1", "writer-1"]}]
     assert traced == [{"event_type": "extraction.files_read", "trace_id": "trace-1",
@@ -93,6 +114,27 @@ def test_the_record_stores_the_producing_invocations_files_and_traces_them(monke
 
 def test_a_result_without_an_identified_run_records_nothing_and_traces_nothing(monkeypatch):
     traced = []
+
+    class _CommittingSession:
+        def __init__(self):
+            self.record = None
+
+        def add(self, record):
+            self.record = record
+
+        def commit(self):
+            self.record.id = "result-2"
+
+        def refresh(self, record):
+            record.created_at = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(results, "SessionLocal", _CommittingSession)
     monkeypatch.setattr(results, "pending_supplements_for_document", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(results, "write_extraction_trace_event", lambda **kwargs: traced.append(kwargs))
     request = CurationExtractionPersistenceRequest(
@@ -100,10 +142,9 @@ def test_a_result_without_an_identified_run_records_nothing_and_traces_nothing(m
         source_kind=CurationExtractionSourceKind.CHAT, payload_json={"items": []},
     )
 
-    record = results._build_extraction_result_record(request, session=object())
-    results._trace_files_read(record)
+    saved = results.persist_extraction_result(request).extraction_result
 
-    assert record.files_read is None
+    assert saved.files_read is None
     assert traced == []
 
 
@@ -719,9 +760,11 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
             db.close()
 
         # 4) Sessions joined into an external connection transaction wait for the connection's commit/rollback.
+        from unittest.mock import patch
         from sqlalchemy.orm import Session as OrmSession
 
         for join_mode in ("conditional_savepoint", "create_savepoint"):
+            # 4a) External rollback discards queued trace events.
             traced.clear()
             with engine.connect() as conn:
                 ext_tx = conn.begin()
@@ -736,6 +779,26 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
                 ext_tx.rollback()
                 assert traced == []
 
+            # 4b) Failed external DB commit emits zero phantom events.
+            traced.clear()
+            with engine.connect() as conn:
+                ext_tx = conn.begin()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
+                    joined_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        joined_db,
+                        _stub_record(f"ext-fail-{join_mode}", "trace-4", FILES),
+                    )
+                    joined_db.commit()
+                    assert traced == []
+                with patch.object(engine.dialect, "do_commit", side_effect=RuntimeError("driver commit failed")):
+                    with pytest.raises(RuntimeError, match="driver commit failed"):
+                        ext_tx.commit()
+                assert traced == []
+
+            # 4c) External commit publishes surviving entries, including entries in still-open savepoints,
+            #     while discarding rolled-back savepoints (and not dropping earlier rows when a later savepoint aborts).
+            traced.clear()
             with engine.connect() as conn:
                 ext_tx = conn.begin()
                 with OrmSession(bind=conn, join_transaction_mode=join_mode) as joined_db:
@@ -744,6 +807,8 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
                         joined_db,
                         _stub_record(f"ext-ok-{join_mode}", "trace-4", FILES),
                     )
+                    later_sp = conn.begin_nested()
+                    later_sp.rollback()
                     joined_db.commit()
                     assert traced == []
                 try:
@@ -759,6 +824,15 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
                         raise RuntimeError("abort external savepoint")
                 except RuntimeError:
                     pass
+                open_sp = conn.begin_nested()
+                with OrmSession(bind=conn, join_transaction_mode=join_mode) as open_sp_db:
+                    open_sp_db.execute(text("SELECT 1"))
+                    results._defer_trace_files_read(
+                        open_sp_db,
+                        _stub_record(f"ext-open-sp-{join_mode}", "trace-4", FILES[:1]),
+                    )
+                    open_sp_db.commit()
+                assert open_sp.is_active
                 assert traced == []
                 ext_tx.commit()
 
@@ -770,8 +844,30 @@ def test_deferred_files_read_emits_only_on_outer_commit_and_discards_on_rollback
                         "extraction_result_id": f"ext-ok-{join_mode}",
                         "files_read": FILES,
                     },
-                }
+                },
+                {
+                    "event_type": "extraction.files_read",
+                    "trace_id": "trace-4",
+                    "output_summary": {
+                        "extraction_result_id": f"ext-open-sp-{join_mode}",
+                        "files_read": FILES[:1],
+                    },
+                },
             ]
+
+        # 4d) conditional_savepoint: rolling back external root before session.commit() never emits.
+        traced.clear()
+        with engine.connect() as conn:
+            ext_tx = conn.begin()
+            with OrmSession(bind=conn, join_transaction_mode="conditional_savepoint") as joined_db:
+                joined_db.execute(text("SELECT 1"))
+                results._defer_trace_files_read(
+                    joined_db,
+                    _stub_record("ext-rb-before-s-commit", "trace-4", FILES),
+                )
+                ext_tx.rollback()
+                joined_db.commit()
+        assert traced == []
     finally:
         engine.dispose()
 
