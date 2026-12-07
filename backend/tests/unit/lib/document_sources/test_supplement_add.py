@@ -1802,7 +1802,8 @@ async def test_deadline_after_ready_commit_preserves_completed_job_even_if_aclos
     _paper_lookup(monkeypatch)
     monkeypatch.setattr("src.lib.document_sources.registry.get_configured_document_source_provider", lambda: provider)
     monkeypatch.setattr("src.lib.weaviate_client.connection.get_connection", lambda **_kwargs: object())
-    monkeypatch.setattr("src.lib.openai_agents.config.get_document_source_import_timeout_seconds", lambda: 0.05)
+    deadline = asyncio.timeout(None)
+    monkeypatch.setattr(asyncio, "timeout", lambda _seconds: deadline)
     monkeypatch.setattr("src.lib.pdf_jobs.service.is_cancel_requested", lambda **_: False)
     monkeypatch.setattr("src.lib.pdf_jobs.service.update_progress", lambda **_: None)
 
@@ -1824,8 +1825,10 @@ async def test_deadline_after_ready_commit_preserves_completed_job_even_if_aclos
     job_task = asyncio.create_task(supplement_add.run_supplement_add_job(_job_request()))
     try:
         await asyncio.wait_for(started.wait(), timeout=10)
-        # Let the 0.05s job deadline expire while mark_files_ready is still committing.
-        await asyncio.sleep(0.1)
+        # Expire the job deadline while the ready commit is blocked in its worker.
+        deadline.reschedule(loop.time())
+        await asyncio.sleep(0)
+        assert deadline.expired()
     finally:
         release.set()
     await job_task
