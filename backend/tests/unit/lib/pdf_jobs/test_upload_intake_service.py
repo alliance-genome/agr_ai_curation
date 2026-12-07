@@ -3755,8 +3755,15 @@ async def test_upload_intake_duplicate_verification_succeeds_with_one_connection
         assert caller_reports_failure is True
         yield MagicMock()
 
+    existing = SimpleNamespace(
+        id=uuid4(),
+        filename="existing.pdf",
+        upload_timestamp=datetime(2026, 1, 3, 13, 0, tzinfo=timezone.utc),
+    )
     pdf_collection = MagicMock()
-    pdf_collection.data.exists.return_value = index_present
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=str(existing.id)) if index_present else None
+    )
     fake_connection = MagicMock()
     fake_connection.session.side_effect = _weaviate_session
 
@@ -3776,11 +3783,6 @@ async def test_upload_intake_duplicate_verification_succeeds_with_one_connection
     report_mock = MagicMock()
     monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
 
-    existing = SimpleNamespace(
-        id=uuid4(),
-        filename="existing.pdf",
-        upload_timestamp=datetime(2026, 1, 3, 13, 0, tzinfo=timezone.utc),
-    )
     created_sessions: list[_PooledFakeSession] = []
     cleanup_calls = []
 
@@ -3829,7 +3831,9 @@ async def test_upload_intake_duplicate_verification_succeeds_with_one_connection
     finally:
         pool.dispose()
 
-    pdf_collection.data.exists.assert_called_once_with(str(existing.id))
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        str(existing.id), return_properties=[],
+    )
     report_mock.assert_not_called()
 
 

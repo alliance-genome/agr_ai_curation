@@ -3941,8 +3941,11 @@ async def test_identifier_duplicate_verification_succeeds_with_one_connection_po
         assert caller_reports_failure is True
         yield MagicMock()
 
+    existing = SimpleNamespace(id=uuid4(), filename="indexed-paper.pdf")
     pdf_collection = MagicMock()
-    pdf_collection.data.exists.return_value = index_present
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=str(existing.id)) if index_present else None
+    )
     fake_connection = MagicMock()
     fake_connection.session.side_effect = _weaviate_session
 
@@ -3964,7 +3967,6 @@ async def test_identifier_duplicate_verification_succeeds_with_one_connection_po
 
     sessions = []
     cleanup_calls = []
-    existing = SimpleNamespace(id=uuid4(), filename="indexed-paper.pdf")
     service = IdentifierImportService(
         upload_execution_service=_DispatchRecorder(),
         session_factory=lambda: _PooledFakeSession(sessions),
@@ -3993,7 +3995,9 @@ async def test_identifier_duplicate_verification_succeeds_with_one_connection_po
     finally:
         pool.dispose()
 
-    pdf_collection.data.exists.assert_called_once_with(str(existing.id))
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        str(existing.id), return_properties=[],
+    )
     report_mock.assert_not_called()
     if index_present:
         assert result.results[0].status == "duplicate"

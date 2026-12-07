@@ -2135,7 +2135,9 @@ async def test_cli_delete_sql_exception_reports_sanitized_sentry_event():
 async def test_document_exists_checks_tenant_collection_without_opening_sql_session(present):
     doc_uuid = "00000000-0000-0000-0000-000000000997"
     pdf_collection = MagicMock()
-    pdf_collection.data.exists.return_value = present
+    pdf_collection.query.fetch_object_by_id.return_value = (
+        SimpleNamespace(uuid=doc_uuid) if present else None
+    )
     client = MagicMock()
     connection = MagicMock()
     connection.session.return_value.__enter__.return_value = client
@@ -2153,11 +2155,13 @@ async def test_document_exists_checks_tenant_collection_without_opening_sql_sess
     get_conn.assert_called_once_with(caller_reports_failure=True)
     connection.session.assert_called_once_with(caller_reports_failure=True)
     get_cols.assert_called_once_with(client, "user-1")
-    pdf_collection.data.exists.assert_called_once_with(doc_uuid)
+    pdf_collection.query.fetch_object_by_id.assert_called_once_with(
+        doc_uuid, return_properties=[],
+    )
 
 
 @pytest.mark.asyncio
-async def test_document_exists_validates_inputs_connection_and_result_type(caplog):
+async def test_document_exists_validates_inputs_connection_and_propagates_errors(caplog):
     import logging
 
     doc_uuid = "00000000-0000-0000-0000-000000000998"
@@ -2176,15 +2180,9 @@ async def test_document_exists_validates_inputs_connection_and_result_type(caplo
             await documents.document_exists("user-1", doc_uuid)
 
     pdf_collection = MagicMock()
-    pdf_collection.data.exists.return_value = None
     connection = _connection_with_client(MagicMock())
-    with patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
-         patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(MagicMock(), pdf_collection)):
-        with pytest.raises(TypeError, match="non-boolean"):
-            await documents.document_exists("user-1", doc_uuid)
-
     secret_error = ConnectionError("private weaviate outage")
-    pdf_collection.data.exists.side_effect = secret_error
+    pdf_collection.query.fetch_object_by_id.side_effect = secret_error
     with caplog.at_level(logging.ERROR), \
          patch("src.lib.weaviate_client.documents.get_connection", return_value=connection), \
          patch("src.lib.weaviate_client.documents.get_user_collections", return_value=(MagicMock(), pdf_collection)):

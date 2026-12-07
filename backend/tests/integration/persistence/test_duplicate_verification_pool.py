@@ -311,3 +311,78 @@ async def test_identifier_resolve_duplicate_check_works_on_one_connection_postgr
         assert result.duplicate_count == 0
         with SessionLocal() as db:
             assert db.get(PDFDocument, existing_id) is None
+
+
+@pytest.mark.asyncio
+async def test_missing_weaviate_collection_preserves_sql_owner_and_reports_once(
+    tmp_path,
+    owner_id,
+    weaviate_connection,
+    single_connection_pool,
+    monkeypatch,
+):
+    """A missing Weaviate collection must fail lookup and preserve the SQL row, not delete it."""
+    missing_collection_name = f"MissingPDFDocument_{uuid4().hex[:8]}"
+    monkeypatch.setattr(
+        weaviate_docs,
+        "get_user_collections",
+        lambda client, user_id: (
+            MagicMock(),
+            client.collections.get(missing_collection_name).with_tenant(get_tenant_name(user_id)),
+        ),
+    )
+    report_mock = MagicMock()
+    monkeypatch.setattr("src.lib.document_cleanup.runtime.report_runtime_exception", report_mock)
+
+    existing_id = uuid4()
+    with SessionLocal.begin() as db:
+        db.add(
+            new_paper(
+                id=existing_id,
+                user_id=owner_id,
+                filename=f"{PREFIX}missing_collection.pdf",
+                status="completed",
+                file_path=f"{TEST_USER_ID}/{existing_id}/old.pdf",
+                file_hash=existing_id.hex * 2,
+                file_size=18,
+                page_count=1,
+                source_provider="stub_provider",
+                source_provider_reference_id="ref-pool-1",
+                source_provider_reference_curie="AGRKB:POOL1",
+            )
+        )
+
+    service = IdentifierImportService(
+        upload_execution_service=MagicMock(),
+        session_factory=single_connection_pool,
+        storage_path_provider=lambda: tmp_path,
+        principal_from_claims_fn=lambda claims: SimpleNamespace(subject=claims["sub"]),
+        provision_user_fn=AsyncMock(return_value=SimpleNamespace(id=owner_id)),
+        provider_factory=_StubProvider,
+        reference_import_selector=AsyncMock(return_value=_stub_reference_decision()),
+        import_batch_limit_provider=lambda: 10,
+    )
+
+    result = await service.resolve_identifiers(
+        identifiers="AGRKB:POOL1",
+        user={"sub": TEST_USER_ID},
+        document_source_context=DocumentSourceRequestContext(
+            bearer_kind=ProviderBearerKind.CURATOR,
+            provider_groups=("FBStaff",),
+            authorized_group_ids=("FB",),
+            curator_token="curator-token",
+        ),
+    )
+
+    assert result.results[0].status == "duplicate"
+    assert result.results[0].existing_document_id == str(existing_id)
+    with SessionLocal() as db:
+        assert db.get(PDFDocument, existing_id) is not None
+    report_mock.assert_called_once()
+    assert report_mock.call_args.kwargs == {
+        "component": "document_sources",
+        "operation": "duplicate_index_lookup_failed",
+        "context": {"exception_type": "WeaviateQueryError"},
+        "fingerprint": ["duplicate_index_lookup_failed", "document_sources", "WeaviateQueryError"],
+        "include_request": False,
+    }

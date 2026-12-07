@@ -494,8 +494,11 @@ def _check_library_document_access(
 async def document_exists(user_id: str, document_id: str) -> bool:
     """Check whether a tenant-scoped PDFDocument object exists in Weaviate.
 
-    Performs only a tenant-scoped index existence check without opening a SQL
-    session. Callers verify SQL ownership first and own failure reporting.
+    Performs only a tenant-scoped index lookup without opening a SQL session.
+    Uses ``fetch_object_by_id(..., return_properties=[])`` instead of
+    ``data.exists()`` so a missing collection or tenant raises an index error
+    rather than collapsing HTTP 404 into ``False``. Callers verify SQL
+    ownership first and own failure reporting.
     """
     if not user_id or not user_id.strip():
         raise ValueError(
@@ -512,10 +515,11 @@ async def document_exists(user_id: str, document_id: str) -> bool:
 
         with connection.session(caller_reports_failure=True) as client:
             _, pdf_collection = get_user_collections(client, user_id)
-            result = pdf_collection.data.exists(normalized_document_id)
-            if not isinstance(result, bool):
-                raise TypeError("Weaviate existence check returned a non-boolean result")
-            return result
+            obj = pdf_collection.query.fetch_object_by_id(
+                normalized_document_id,
+                return_properties=[],
+            )
+            return obj is not None
 
     return await asyncio.to_thread(_check_exists)
 
